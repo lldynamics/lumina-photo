@@ -129,6 +129,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.match(macFallbackPlist, /\/custom\/node\/bin\/node<\/string>/);
     assert.match(macFallbackPlist, /scripts\/start\.mjs<\/string>/);
     assert.match(macFallbackPlist, /<string>--no-open<\/string>/);
+    assert.match(macFallbackPlist, /<key>LUMINA_DATA_DIR<\/key>\s*<string>\/tmp\/custom-data<\/string>/);
 
     const linuxDesktop = buildLinuxAutostartDesktop({
       projectDir: '/home/user/my photos',
@@ -396,6 +397,22 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
         }
       });
     });
+  });
+
+  it('selects compatible stable releases for the macOS update menu', {
+    skip: process.platform !== 'darwin' || !fs.existsSync('/usr/bin/swiftc'),
+  }, async (t) => {
+    const directory = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-update-tests-'));
+    t.after(() => fsPromises.rm(directory, { recursive: true, force: true }));
+    const executable = path.join(directory, 'desktop-update-tests');
+    const swift = path.join(PROJECT_DIR, 'desktop', 'macos');
+    execFileSync('/usr/bin/swiftc', [
+      '-module-cache-path', path.join(directory, 'modules'),
+      path.join(swift, 'DesktopUpdate.swift'),
+      path.join(swift, 'tests', 'DesktopUpdateTests.swift'),
+      '-o', executable,
+    ]);
+    execFileSync(executable);
   });
 
   it('builds macOS menu bar .app bundle cleanly and shuts down cleanly on IPC shutdown', async () => {

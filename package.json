@@ -1,6 +1,6 @@
 {
   "name": "lumina-photo",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Lumina Photo — Cross-platform local photo & video album for 100k+ media with LAN sharing and fast organization",
   "scripts": {

@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { isLoopbackAddress } from './services/cryptoAuth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverVersion = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+).version as string;
 
 export interface AppConfig {
   port: number;
@@ -119,7 +122,7 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       overrides.adminPasscodeEnv !== undefined
         ? overrides.adminPasscodeEnv
         : process.env.LUMINA_ADMIN_PASSCODE?.trim() || null,
-    version: '1.2.0',
+    version: serverVersion,
   };
 }
 

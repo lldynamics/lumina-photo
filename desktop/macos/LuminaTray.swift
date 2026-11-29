@@ -62,6 +62,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
   private var currentAutostart = false
   private var currentError: String?
   private var copiedFeedback: String?
+  private var checkingForUpdates = false
 
   private var supervisorProcess: Process?
   private var supervisorWriteHandle: FileHandle?
@@ -457,6 +458,15 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       self?.sendAction(["action": "openLogs"])
     }
 
+    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+      addActionItem(
+        checkingForUpdates ? "正在检查更新…" : "检查更新…",
+        enabled: !isQuitting && !checkingForUpdates
+      ) { [weak self] in
+        self?.checkForUpdates(version: version)
+      }
+    }
+
     menu.addItem(.separator())
 
     addActionItem("重启服务", enabled: !isQuitting) { [weak self] in
@@ -499,6 +509,60 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
         NSApp.terminate(nil)
       }
+    }
+  }
+
+  private func checkForUpdates(version: String) {
+    guard !checkingForUpdates, !isQuitting else { return }
+    checkingForUpdates = true
+    rebuildMenu()
+
+    #if arch(arm64)
+    let architecture = "arm64"
+    #else
+    let architecture = "x86_64"
+    #endif
+
+    Task { @MainActor [weak self] in
+      let result: Result<DesktopUpdateResult, Error>
+      do {
+        result = .success(try await DesktopUpdate.check(currentVersion: version, architecture: architecture))
+      } catch {
+        result = .failure(error)
+      }
+      guard let self, !self.isQuitting else { return }
+      self.checkingForUpdates = false
+      self.rebuildMenu()
+      self.showUpdateResult(result, currentVersion: version)
+    }
+  }
+
+  private func showUpdateResult(_ result: Result<DesktopUpdateResult, Error>, currentVersion: String) {
+    let alert = NSAlert()
+    var releasePage: URL?
+    switch result {
+    case .success(.current(let latest)):
+      alert.messageText = latest == "v\(currentVersion)" ? "已是最新稳定版" : "没有更新的稳定版"
+      alert.informativeText = "当前版本 v\(currentVersion)\n公开稳定版 \(latest)"
+    case .success(.available(let tag, let minimumOS, let notes, let page)):
+      alert.messageText = "发现新版本 \(tag)"
+      let excerpt = notes.isEmpty ? "" : "\n\n" + String(notes.prefix(500)) + (notes.count > 500 ? "…" : "")
+      alert.informativeText = "当前版本 v\(currentVersion)\n适用于 Apple Silicon · macOS \(minimumOS) 及以上" + excerpt
+      alert.addButton(withTitle: "打开下载页")
+      releasePage = page
+    case .success(.incompatible(let tag, let page)):
+      alert.messageText = "发现新版 \(tag)"
+      alert.informativeText = "当前版本 v\(currentVersion)\n暂无适用于这台 Mac 的安装包。"
+      alert.addButton(withTitle: "查看发布说明")
+      releasePage = page
+    case .failure:
+      alert.messageText = "暂时无法检查更新"
+      alert.informativeText = "当前版本 v\(currentVersion)\n请检查网络连接，稍后重试。"
+    }
+    alert.addButton(withTitle: releasePage == nil ? "好" : "稍后")
+    NSApp.activate(ignoringOtherApps: true)
+    if alert.runModal() == .alertFirstButtonReturn, let releasePage {
+      NSWorkspace.shared.open(releasePage)
     }
   }
 
@@ -685,11 +749,15 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
   }
 }
 
-let args = CommandLine.arguments
-let ipcMode = args.contains("--ipc")
-let noOpen = args.contains("--no-open") || args.contains("--autostart")
-
-let app = NSApplication.shared
-let controller = LuminaTrayController(isIpcMode: ipcMode, openOnReady: !noOpen)
-app.delegate = controller
-app.run()
+@main
+struct LuminaTrayApp {
+  static func main() {
+    let args = CommandLine.arguments
+    let ipcMode = args.contains("--ipc")
+    let noOpen = args.contains("--no-open") || args.contains("--autostart")
+    let app = NSApplication.shared
+    let controller = LuminaTrayController(isIpcMode: ipcMode, openOnReady: !noOpen)
+    app.delegate = controller
+    withExtendedLifetime(controller) { app.run() }
+  }
+}

@@ -3,16 +3,37 @@ import { AiManager } from './ai/aiManager.js';
 import { createConfig, ensureDataDirs } from './config.js';
 import { openDatabase } from './db/connection.js';
 import { initSchema } from './db/schema.js';
+import { initializeDesktopDatabase } from './db/desktopUpgrade.js';
 import { exiftool } from './media/metadata.js';
 import { ScanManager } from './media/scanner.js';
 import { LanDiscoveryService } from './services/lanDiscovery.js';
+
+function lockDataDirectory(dir: string): DatabaseSync {
+  // SQLite releases this lock when the owning process exits, including after a crash.
+  const lock = new DatabaseSync(path.join(dir, '.process-lock.sqlite'));
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    return lock;
+  } catch (error) {
+    lock.close();
+    if ((error as { errcode?: number }).errcode === 5) {
+      throw new Error('此数据目录已被另一个相册服务使用。', { cause: error });
+    }
+    throw error;
+  }
+}
 
 async function main() {
   const cfg = createConfig();
   ensureDataDirs(cfg);
 
+  const dataLock = lockDataDirectory(cfg.dataDir);
   const db = openDatabase(cfg.dbPath);
-  initSchema(db);
+  if (process.env.LUMINA_BUNDLED_RELEASE === '1') {
+    await initializeDesktopDatabase(db, cfg.backupsDir);
+  } else {
+    initSchema(db);
+  }
 
   const scanner = new ScanManager(db, cfg);
   const ai = new AiManager(db, cfg);
@@ -84,6 +105,8 @@ async function main() {
       db.close();
     } catch (err) {
       console.error('关闭时发生错误:', err);
+    } finally {
+      dataLock.close();
     }
     process.exit(0);
   };
@@ -100,3 +123,5 @@ main().catch((err) => {
   });
   process.exit(1);
 });
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';

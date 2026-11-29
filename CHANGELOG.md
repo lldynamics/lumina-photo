@@ -4,6 +4,12 @@ All notable changes to **自己用的一个相册 (Lumina Photo)** will be docum
 
 ## [Unreleased]
 
+### macOS desktop
+
+- Apple Silicon DMG includes the media processing dependencies for offline first launch.
+- The menu bar can check the stable GitHub release and open the download page for a compatible version.
+- Desktop database upgrades retain a complete local snapshot before applying schema changes.
+
 ### Security
 - **Remote HTTPS Enforcement & Certificate Validation**: Remote access requires HTTPS (`LUMINA_TLS_CERT` / `LUMINA_TLS_KEY` with SAN host/IP verification) by default; plain HTTP stays available on loopback, with explicit opt-in (`LUMINA_ALLOW_INSECURE_LAN=1`) for trusted private tunnels.
 - **Spoof-Resistant Proxy Rate Limiting**: Unified `extractClientIp` across `/api/auth/login`, `/api/folder-privacy/unlock`, and `/api/public/shares/:token/unlock`, selecting the rightmost non-loopback `X-Forwarded-For` hop behind trusted/loopback proxies to prevent leftmost header spoofing and shared tunnel lockouts.

@@ -66,6 +66,7 @@ function computeDesktopFingerprint(projectDir, platform) {
     'package.json',
     'web/public/icon.svg',
     'desktop/macos/LuminaTray.swift',
+    'desktop/macos/DesktopUpdate.swift',
     'desktop/linux/lumina-tray.py',
     'scripts/build-desktop.mjs',
     'scripts/autostart.mjs',
@@ -283,6 +284,7 @@ export async function buildDesktop({
         'LuminaTray.swift',
       );
       const version = readPackageVersion(resolvedProjectDir);
+      const updateSrc = path.join(path.dirname(swiftSrc), 'DesktopUpdate.swift');
       const stageRoot = fs.mkdtempSync(
         path.join(resolvedProjectDir, '.lumina-build-app-'),
       );
@@ -297,9 +299,16 @@ export async function buildDesktop({
         fs.mkdirSync(resDir, { recursive: true });
 
         const trayBin = path.join(macosDir, 'LuminaTray');
-        const swiftArgs = ['-O', '-framework', 'AppKit', '-file-prefix-map', `${resolvedProjectDir}=.`];
+        const swiftArgs = [
+          '-O', '-framework', 'AppKit', '-file-prefix-map', `${resolvedProjectDir}=.`,
+          '-module-cache-path', path.join(stampDir, 'swift-module-cache'),
+        ];
         if (macosDeploymentTarget) swiftArgs.push('-target', `${process.arch}-apple-macosx${macosDeploymentTarget}`);
-        swiftArgs.push(path.relative(resolvedProjectDir, swiftSrc), '-o', trayBin);
+        swiftArgs.push(
+          path.relative(resolvedProjectDir, swiftSrc),
+          path.relative(resolvedProjectDir, updateSrc),
+          '-o', trayBin,
+        );
         execFileSync(swiftcBin, swiftArgs, { cwd: resolvedProjectDir, stdio: 'inherit' });
         fs.chmodSync(trayBin, 0o755);
 

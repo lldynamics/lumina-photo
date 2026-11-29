@@ -7,7 +7,6 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { isAutostartEnabled, setAutostartEnabled } from './autostart.mjs';
 import { buildDesktop, MACOS_APP_BUNDLE_NAME } from './build-desktop.mjs';
-import { prepareBundledRuntime } from './bundled-runtime.mjs';
 
 const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -305,8 +304,6 @@ async function main() {
   let trayChild = null;
   let serverChild = null;
   let shuttingDown = false;
-  const installController = new AbortController();
-  let runtimePreparation;
   let isRestarting = false;
   let initialOpenDone = false;
   let buildHasRun = false;
@@ -573,31 +570,20 @@ async function main() {
     state.error = null;
     pushState();
 
-    let serverProjectDir = PROJECT_DIR;
-    if (opts.bundledRuntime) {
-      state.status = 'building';
-      pushState();
-      runtimePreparation = prepareBundledRuntime(PROJECT_DIR, dataDir, {
-        signal: installController.signal,
-        onOutput: writeLog,
-      }).finally(() => { runtimePreparation = undefined; });
-      serverProjectDir = await runtimePreparation;
-    } else {
-      await ensureBuiltIfNeeded();
-    }
-
+    if (!opts.bundledRuntime) await ensureBuiltIfNeeded();
     if (shuttingDown) return;
 
-    const serverEntry = path.join(serverProjectDir, 'server', 'dist', 'index.js');
-    if (!fs.existsSync(serverEntry)) {
-      throw new Error(`找不到编译后的服务端入口: ${serverEntry}`);
+    if (!fs.existsSync(SERVER_ENTRY)) {
+      throw new Error(`找不到编译后的服务端入口: ${SERVER_ENTRY}`);
     }
 
     let stderrTail = '';
-    const child = fork(serverEntry, [], {
-      cwd: serverProjectDir,
+    const child = fork(SERVER_ENTRY, [], {
+      cwd: PROJECT_DIR,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: process.env,
+      env: opts.bundledRuntime
+        ? { ...process.env, LUMINA_DATA_DIR: dataDir, LUMINA_BUNDLED_RELEASE: '1' }
+        : process.env,
     });
     serverChild = child;
 
@@ -690,7 +676,7 @@ async function main() {
   };
 
   const restartServer = async () => {
-    if (shuttingDown || isRestarting || runtimePreparation) return;
+    if (shuttingDown || isRestarting) return;
     isRestarting = true;
     state.status = 'restarting';
     state.error = null;
@@ -721,11 +707,6 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     writeLog(`[supervisor] shutting down (${reason})...\n`);
-    if (runtimePreparation) {
-      installController.abort();
-      await runtimePreparation.catch(() => {});
-    }
-
     const child = serverChild;
     if (child && child.exitCode === null && child.signalCode === null) {
       try {

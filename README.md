@@ -1,4 +1,4 @@
-# 自己用的一个相册 (v1.2.0)
+# 自己用的一个相册 (v1.2.1)
 
 适用于 **macOS、Linux 和 Windows** 的本地相册。支持浏览和整理 **10 万级照片与视频**、按硬盘目录管理原片，以及在局域网内和家人共享图库。识别、索引和缩略图生成在本机完成。
 
@@ -46,7 +46,13 @@
 
 ### macOS 下载包
 
-Apple Silicon Mac（macOS 14 或更新版本）可从 [GitHub Releases](https://github.com/lldynamics/lumina-photo/releases) 下载文件名以 `-macos-arm64.zip` 结尾的压缩包，解压后打开「自己用的一个相册.app」。下载包自带 Node.js，首次启动需要联网安装锁定的依赖，之后可离线启动。签名状态及首次打开说明见 Releases 页面。
+Apple Silicon Mac（macOS 14 或更新版本）可从 GitHub Releases 下载 `LuminaPhoto-v<版本>-macos-arm64-min14.0.dmg`。打开磁盘镜像，将「自己用的一个相册.app」拖入「应用程序」，再从「应用程序」打开。安装包包含 Node.js、服务端、网页和媒体处理依赖，基础功能首次启动即可离线使用。AI 模型按需下载。 [GitHub Releases](https://github.com/lldynamics/lumina-photo/releases)
+
+随包的 FFmpeg 和 FFprobe 以 GPL 构建，并包含 x264。磁盘镜像中的 `FFmpeg and x264 Source` 提供对应源码和构建脚本，相册包内的 `Contents/Resources/Licenses` 提供许可文本。
+
+从 v1.2.0 升级时，先用旧版菜单栏安全退出，另存旧 App，然后在旧 App 的原位置替换为新版。原片文件夹、整理记录、账号以及已有开机启动配置会沿用。为旧版设置过 `LUMINA_DATA_DIR` 的用户需继续使用同一数据目录。新版首次打开旧数据库时会在数据目录的 `backups/before-desktop-upgrade-*/lumina.db` 创建仅供本机回退的完整快照。
+
+菜单栏中的「检查更新…」会查询公开稳定版，显示适用的 macOS 安装包和更新说明，用户可打开 GitHub 下载页后手动安装。检查需要联网。
 
 ### 从源码启动的环境要求
 - **Node.js 22.16+ 或 24+**（推荐 24 LTS）。使用 Node 内置 `node:sqlite` 的 FTS5 全文搜索，无需安装 Docker 或外部数据库服务。
@@ -132,7 +138,7 @@ npm run install:all    # 安装前后端依赖
 npm run typecheck      # 运行服务端与前端 TypeScript 静态类型检查
 npm run build          # 原子化编译服务端与按需拆包前端静态资源
 npm run build:desktop  # 生成 macOS「自己用的一个相册.app」/ Linux 桌面启动器与图标资源
-npm run package:macos -- /path/to/node-distribution  # 从干净提交生成 Apple Silicon 下载包
+npm run package:macos -- /path/to/node-distribution  # 从干净提交生成 Apple Silicon 离线 DMG
 npm run desktop:install # 将桌面应用快捷方式安装到 ~/Applications 或 ~/.local/share/applications
 npm test               # 运行全部服务端与前端自动化测试（typecheck/test/build 已接入 GitHub Actions CI）
 npm run test:server    # 仅运行服务端单元、性能与安全回归测试
@@ -140,6 +146,8 @@ npm run test:web       # 仅运行前端核心工具单元测试
 npm start              # 启动生产服务并自动显示系统菜单栏 / 托盘图标
 npm run start:headless # 以纯命令行无托盘模式启动
 ```
+
+分发构建可通过 `LUMINA_MACOS_SIGN_IDENTITY` 选择 Developer ID Application 签名身份，再通过 `LUMINA_MACOS_NOTARY_PROFILE` 指定本机钥匙串中的 Apple 公证凭据名称。打包时获取锁定的运行依赖，应用启动时直接使用已签名的随包依赖。 [Apple 分发说明](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
 
 ---
 

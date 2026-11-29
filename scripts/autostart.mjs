@@ -142,6 +142,8 @@ export function buildMacosPlist({
     '  <dict>',
     '    <key>PATH</key>',
     `    <string>${xmlEscape(pathParts.join(':'))}</string>`,
+    '    <key>LUMINA_DATA_DIR</key>',
+    `    <string>${xmlEscape(resolvedDataDir)}</string>`,
     '  </dict>',
     '  <key>RunAtLoad</key>',
     '  <true/>',
