@@ -29,6 +29,7 @@ import {
 } from './components/VirtualTimeline';
 import { useLibraryRealtime } from './hooks/useLibraryRealtime';
 import { useNavHistory } from './hooks/useNavHistory';
+import { useSemanticSearch, type SemanticSearchTarget } from './hooks/useSemanticSearch';
 import {
   buildContextMenuView,
   type AppContextMenuState,
@@ -270,13 +271,6 @@ function MainAlbumApp() {
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword');
-  const [semanticQuery, setSemanticQuery] = useState('');
-  const [semanticSourceItem, setSemanticSourceItem] =
-    useState<MediaItem | null>(null);
-  const [semanticResult, setSemanticResult] =
-    useState<SemanticSearchResponse | null>(null);
-  const [semanticLoading, setSemanticLoading] = useState(false);
-  const [semanticError, setSemanticError] = useState<string | null>(null);
   const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaType | undefined>(
     undefined,
   );
@@ -292,6 +286,23 @@ function MainAlbumApp() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const lastClickedIdRef = useRef<number | null>(null);
   const loadedItemMapRef = useRef<Map<number, MediaItem>>(new Map());
+  const applySemanticResults = useCallback((result: SemanticSearchResponse) => {
+    setTotalCount(result.items.length);
+    loadedItemMapRef.current = new Map(result.items.map(({ media }) => [media.id, media]));
+  }, []);
+  const {
+    search: {
+      query: semanticQuery,
+      source: semanticSourceItem,
+      result: semanticResult,
+      loading: semanticLoading,
+      error: semanticError,
+    },
+    run: loadSemanticSearch,
+    reset: resetSemanticSearch,
+    patchMedia: patchSemanticMedia,
+    removeMedia: removeSemanticMedia,
+  } = useSemanticSearch(applySemanticResults);
 
   const [lightboxId, setLightboxId] = useState<number | null>(null);
   const [lightboxItems, setLightboxItems] = useState<MediaItem[]>([]);
@@ -302,8 +313,6 @@ function MainAlbumApp() {
     filter: MediaFilterParams;
     prefetching: Set<string>;
   }>({ buckets: [], filter: {}, prefetching: new Set() });
-  const semanticAbortRef = useRef<AbortController | null>(null);
-  const semanticSeqRef = useRef(0);
   const viewExport = useRef<Pick<ExportTarget, 'scope' | 'mediaIds' | 'filter'> | null>(null);
   const rememberExportIds = useCallback((ids: number[] | null) => {
     viewExport.current = ids ? { scope: 'selection', mediaIds: [...new Set(ids)] } : null;
@@ -370,7 +379,6 @@ function MainAlbumApp() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
-      semanticAbortRef.current?.abort();
     };
   }, []);
 
@@ -410,13 +418,7 @@ function MainAlbumApp() {
       filter: {},
       prefetching: new Set(),
     };
-    semanticAbortRef.current?.abort();
-    semanticSeqRef.current += 1;
-    setSemanticResult(null);
-    setSemanticQuery('');
-    setSemanticSourceItem(null);
-    setSemanticError(null);
-    setSemanticLoading(false);
+    resetSemanticSearch();
     if (fullReset) {
       setActiveFolder(null);
       setActiveAlbumId(null);
@@ -428,7 +430,7 @@ function MainAlbumApp() {
       setSearchMode('keyword');
       setSection('all');
     }
-  }, []);
+  }, [resetSemanticSearch]);
 
   useEffect(() => {
     if (authStatus && authStatus.authRequired && !authStatus.authenticated) {
@@ -460,84 +462,20 @@ function MainAlbumApp() {
     return () => clearTimeout(t);
   }, [searchInput]);
 
-  const runSemanticSearch = useCallback(async (rawQuery: string) => {
-    const q = rawQuery.trim();
-    semanticAbortRef.current?.abort();
-    const seq = ++semanticSeqRef.current;
+  const runSemanticSearch = useCallback((target: SemanticSearchTarget) => {
     setSection('semantic');
     setSearchMode('semantic');
-    setSemanticSourceItem(null);
-    setSemanticQuery(q);
-    setSemanticError(null);
-    setSemanticResult(null);
     setTotalCount(0);
     setSelectedIds(new Set());
     loadedItemMapRef.current.clear();
-    if (!q) {
-      setSemanticLoading(false);
-      return;
-    }
-    const ctrl = new AbortController();
-    semanticAbortRef.current = ctrl;
-    setSemanticLoading(true);
-    try {
-      const res = await api.semanticSearch(q, 60, ctrl.signal);
-      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
-      setSemanticResult(res);
-      setTotalCount(res.items.length);
-      const map = new Map<number, MediaItem>();
-      for (const row of res.items) map.set(row.media.id, row.media);
-      loadedItemMapRef.current = map;
-    } catch (err) {
-      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
-      if ((err as Error).name === 'AbortError') return;
-      setSemanticError((err as Error).message || 'AI 语义搜索失败');
-    } finally {
-      if (seq === semanticSeqRef.current) {
-        setSemanticLoading(false);
-      }
-    }
-  }, []);
+    return loadSemanticSearch(target);
+  }, [loadSemanticSearch]);
 
   const refreshAfterPrivacyChange = useCallback(() => {
     clearSensitiveClientState(false);
-    if (section === 'semantic' && semanticQuery) void runSemanticSearch(semanticQuery);
+    if (section === 'semantic' && semanticQuery) void runSemanticSearch({ query: semanticQuery });
     else if (section === 'semantic') setTotalCount(0);
   }, [section, semanticQuery, runSemanticSearch, clearSensitiveClientState]);
-
-  const handleFindVisualSimilar = useCallback(async (item: MediaItem) => {
-    semanticAbortRef.current?.abort();
-    const seq = ++semanticSeqRef.current;
-    const ctrl = new AbortController();
-    semanticAbortRef.current = ctrl;
-    setSection('semantic');
-    setSearchMode('semantic');
-    setSemanticSourceItem(item);
-    setSemanticQuery('');
-    setSemanticError(null);
-    setSemanticResult(null);
-    setTotalCount(0);
-    setSelectedIds(new Set());
-    loadedItemMapRef.current.clear();
-    setSemanticLoading(true);
-    try {
-      const res = await api.findSimilarVisual(item.id, 30, ctrl.signal);
-      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
-      setSemanticResult(res);
-      setTotalCount(res.items.length);
-      const map = new Map<number, MediaItem>();
-      for (const row of res.items) map.set(row.media.id, row.media);
-      loadedItemMapRef.current = map;
-    } catch (err) {
-      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
-      if ((err as Error).name === 'AbortError') return;
-      setSemanticError((err as Error).message || '以图搜图失败');
-    } finally {
-      if (seq === semanticSeqRef.current) {
-        setSemanticLoading(false);
-      }
-    }
-  }, []);
 
   const handleJumpToPerson = useCallback((personId: number) => {
     setSection('people');
@@ -1254,18 +1192,7 @@ function MainAlbumApp() {
         onOpenBatchDate: openBatchDateForIds,
         onPatchRotated: (media) => {
           loadedItemMapRef.current.set(media.id, media);
-          setSemanticResult((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  items: prev.items.map((x) =>
-                    x.media.id === media.id
-                      ? { ...x, media: { ...x.media, ...media } }
-                      : x,
-                  ),
-                }
-              : null,
-          );
+          patchSemanticMedia(media);
           mutationSeqRef.current += 1;
           setInlineMutation({
             seq: mutationSeqRef.current,
@@ -1294,6 +1221,7 @@ function MainAlbumApp() {
       openBatchDateForIds,
       openCompareForIds,
       openFolderPrivacy,
+      patchSemanticMedia,
       refreshLightweightStatsAndTags,
       showToast,
     ],
@@ -1667,13 +1595,13 @@ function MainAlbumApp() {
             if (nextMode === 'semantic') {
               setSection('semantic');
               if (searchInput.trim()) {
-                void runSemanticSearch(searchInput);
+                void runSemanticSearch({ query: searchInput });
               }
             } else if (section === 'semantic') {
               setSection('all');
             }
           }}
-          onRunSemanticSearch={(q) => void runSemanticSearch(q)}
+          onRunSemanticSearch={(query) => void runSemanticSearch({ query })}
           mediaTypeFilter={mediaTypeFilter}
           onMediaTypeChange={setMediaTypeFilter}
           minRating={minRating}
@@ -1889,9 +1817,9 @@ function MainAlbumApp() {
               aiStatus={aiStatus}
               selectedIds={selectedIds}
               onToggleSelect={handleToggleSelect}
-              onQuickQuery={(q) => {
-                setSearchInput(q);
-                void runSemanticSearch(q);
+              onQuickQuery={(query) => {
+                setSearchInput(query);
+                void runSemanticSearch({ query });
               }}
               onOpenLightbox={(item, list) => {
                 openLightbox(item, list, { boundary: false });
@@ -2138,18 +2066,7 @@ function MainAlbumApp() {
                   it.id === updated.id ? { ...it, ...updated } : it,
                 ),
               );
-              setSemanticResult((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      items: prev.items.map((x) =>
-                        x.media.id === updated.id
-                          ? { ...x, media: { ...x.media, ...updated } }
-                          : x,
-                      ),
-                    }
-                  : null,
-              );
+              patchSemanticMedia(updated);
               mutationSeqRef.current += 1;
               setInlineMutation({
                 seq: mutationSeqRef.current,
@@ -2184,14 +2101,7 @@ function MainAlbumApp() {
                 return next;
               });
               setLightboxItems((prev) => prev.filter((it) => it.id !== id));
-              setSemanticResult((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      items: prev.items.filter((x) => x.media.id !== id),
-                    }
-                  : null,
-              );
+              removeSemanticMedia(id);
               mutationSeqRef.current += 1;
               setInlineMutation({
                 seq: mutationSeqRef.current,
@@ -2215,7 +2125,7 @@ function MainAlbumApp() {
               }
             }}
             onJumpToPerson={handleJumpToPerson}
-            onFindVisualSimilar={(item) => void handleFindVisualSimilar(item)}
+            onFindVisualSimilar={(source) => void runSemanticSearch({ source })}
             onMutated={(opts) => {
               // Reload view if item sort order/filter membership may have changed
               const filterMayExclude =
