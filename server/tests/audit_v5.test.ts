@@ -759,6 +759,23 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
       aliceId,
     );
 
+    const seedDerivedData = () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO media_ai_state (media_id, clip_done, face_done, ocr_done, ocr_text, updated_at)
+        VALUES (?, 1, 1, 1, 'old text', ?)
+      `).run(quadId, now);
+      db.prepare('INSERT OR REPLACE INTO media_embeddings VALUES (?, ?, ?, ?, ?)')
+        .run(quadId, 'fixture', 1, Buffer.alloc(4), now);
+    };
+    const assertDerivedDataReset = (faceDone: number) => {
+      const state = db.prepare(`
+        SELECT clip_done, face_done, ocr_done, ocr_text FROM media_ai_state WHERE media_id = ?
+      `).get(quadId);
+      assert.deepEqual({ ...state }, { clip_done: 0, face_done: faceDone, ocr_done: 0, ocr_text: null });
+      assert.equal(db.prepare('SELECT 1 FROM media_embeddings WHERE media_id = ?').get(quadId), undefined);
+    };
+    seedDerivedData();
+
     // Apply transform: rotate 90° CW -> Red quadrant moves to Top-Right [0.5..1, 0..0.5];
     // then flipH: true -> Red quadrant mirrors to Top-Left [0..0.5, 0..0.5];
     // then crop Top-Left [0..0.5, 0..0.5] of post-rotated 200x400 -> 100x200 pure RED!
@@ -777,6 +794,7 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     assert.equal(editedMedia1.width, 100);
     assert.equal(editedMedia1.height, 200);
     assert.equal(editedMedia1.hasOriginalBackup, true);
+    assertDerivedDataReset(1);
 
     // Verify center pixel of edited quad_studio.jpg is RED and EXIF Make survived!
     const editedSample = await sharp(quadPath)
@@ -816,6 +834,7 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     assert.equal(edit2.json().media.hasOriginalBackup, true);
 
     // Revert to original -> restores exact initial 400x200 file byte-for-byte!
+    seedDerivedData();
     const revertRes = await app.inject({
       method: 'POST',
       url: `/api/media/${quadId}/revert-original`,
@@ -825,6 +844,8 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     assert.equal(revertedMedia.width, 400);
     assert.equal(revertedMedia.height, 200);
     assert.equal(revertedMedia.hasOriginalBackup, false);
+    assert.equal(revertedMedia.faces.length, 0);
+    assertDerivedDataReset(0);
 
     const restoredBytes = await fsPromises.readFile(quadPath);
     assert.equal(

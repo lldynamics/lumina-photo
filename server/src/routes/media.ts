@@ -27,6 +27,7 @@ import {
 import { albumHasUnauthorizedMedia } from './albums.js';
 import { getAllowedLibraryIds } from './auth.js';
 import { computeFullHash } from '../media/dedup.js';
+import { refreshEditedPhotoIndex } from '../media/editedPhotoIndex.js';
 import { acquireActiveStagingPath, transferMediaFiles } from '../media/fileTransfer.js';
 import {
   cleanupEmptyDeletedFoldersAfterPurge,
@@ -50,7 +51,6 @@ import {
   renderTransformedPhotoCopyBuffer,
   revertPhotoToOriginal,
   rotatePhotoFile,
-  transformFaceBoxes,
   transformPhotoFile,
 } from '../media/imagePipeline.js';
 import { formatBucketsFromDate } from '../media/metadata.js';
@@ -1361,63 +1361,11 @@ export function registerMediaRoutes(
               angle as 90 | 180 | 270,
             );
             rememberEditedOriginal(db, id, info.libraryId, info.relPath, rot);
-            const oldFaceIds = (
-              db
-                .prepare('SELECT id FROM media_faces WHERE media_id = ?')
-                .all(id) as Array<{ id: number | bigint }>
-            ).map((r) => toNumber(r.id));
-
-            await deleteCachedThumbs(cfg, id, oldFaceIds);
-            const [quickHash, thumbRes] = await Promise.all([
-              computeQuickHash(absPath, rot.fileSize),
-              generateSmallThumbAndHash(
-                cfg,
-                id,
-                absPath,
-                info.ext,
-                info.mediaType,
-                info.durationMs,
-              ).catch(() => null),
-            ]);
-
-            const nowIso = new Date().toISOString();
-            withTransaction(db, () => {
-              db.prepare('DELETE FROM media_faces WHERE media_id = ?').run(id);
-              db.prepare('DELETE FROM media_embeddings WHERE media_id = ?').run(
-                id,
-              );
-              db.prepare(
-                `
-                UPDATE media_ai_state
-                SET clip_done = 0, face_done = 0, ocr_done = 0, ocr_text = NULL, updated_at = ?
-                WHERE media_id = ?
-                `,
-              ).run(nowIso, id);
-              db.prepare(
-                `
-                UPDATE media
-                SET width = ?, height = ?, orientation = 1, file_size = ?, mtime_ms = ?,
-                    quick_hash = ?, full_hash = ?, thumbhash = ?, phash = ?,
-                    thumb_ready = ?, updated_at = ?
-                WHERE id = ?
-                `,
-              ).run(
-                rot.width || thumbRes?.width || 0,
-                rot.height || thumbRes?.height || 0,
-                rot.fileSize,
-                rot.mtimeMs,
-                quickHash,
-                rot.outputHash,
-                thumbRes?.thumbhash ?? null,
-                thumbRes?.phash ?? null,
-                thumbRes ? 1 : 0,
-                nowIso,
-                id,
-              );
-              syncMediaFts(db, id);
-              reconcilePeopleIntegrity(db);
-            });
-            ai?.removeMediaVectors([id]);
+            await refreshEditedPhotoIndex(db, cfg, {
+              media: info,
+              absPath,
+              edit: { ...rot, orientation: 1, fullHash: rot.outputHash },
+            }, ai);
 
             return { media: getMediaDetail(db, id, allowed)!, originalBackup: rot.originalBackup };
           },
@@ -1675,93 +1623,12 @@ export function registerMediaRoutes(
               transformOpts,
             );
             rememberEditedOriginal(db, id, info.libraryId, info.relPath, edited);
-            const existingFaces = (
-              db
-                .prepare(
-                  'SELECT id, box_x, box_y, box_w, box_h FROM media_faces WHERE media_id = ?',
-                )
-                .all(id) as Array<{
-                id: number | bigint;
-                box_x: number;
-                box_y: number;
-                box_w: number;
-                box_h: number;
-              }>
-            ).map((f) => ({
-              id: toNumber(f.id),
-              boxX: Number(f.box_x),
-              boxY: Number(f.box_y),
-              boxW: Number(f.box_w),
-              boxH: Number(f.box_h),
-            }));
-            const mappedFaces = transformFaceBoxes(existingFaces, transformOpts);
-
-            await deleteCachedThumbs(
-              cfg,
-              id,
-              existingFaces.map((f) => f.id),
-            );
-            const [quickHash, thumbRes] = await Promise.all([
-              computeQuickHash(absPath, edited.fileSize),
-              generateSmallThumbAndHash(
-                cfg,
-                id,
-                absPath,
-                info.ext,
-                info.mediaType,
-                info.durationMs,
-              ).catch(() => null),
-            ]);
-
-            const nowIso = new Date().toISOString();
-            withTransaction(db, () => {
-              const updFace = db.prepare(
-                'UPDATE media_faces SET box_x = ?, box_y = ?, box_w = ?, box_h = ? WHERE id = ?',
-              );
-              for (const kf of mappedFaces.kept) {
-                updFace.run(kf.boxX, kf.boxY, kf.boxW, kf.boxH, kf.id);
-              }
-              if (mappedFaces.droppedIds.length > 0) {
-                const delFace = db.prepare('DELETE FROM media_faces WHERE id = ?');
-                for (const did of mappedFaces.droppedIds) {
-                  delFace.run(did);
-                }
-              }
-              db.prepare('DELETE FROM media_embeddings WHERE media_id = ?').run(
-                id,
-              );
-              db.prepare(
-                `
-                UPDATE media_ai_state
-                SET clip_done = 0, ocr_done = 0, ocr_text = NULL, updated_at = ?
-                WHERE media_id = ?
-                `,
-              ).run(nowIso, id);
-              db.prepare(
-                `
-                UPDATE media
-                SET width = ?, height = ?, orientation = 1, file_size = ?, mtime_ms = ?,
-                    quick_hash = ?, full_hash = ?, thumbhash = ?, phash = ?,
-                    thumb_ready = ?, updated_at = ?
-                WHERE id = ?
-                `,
-              ).run(
-                edited.width || thumbRes?.width || 0,
-                edited.height || thumbRes?.height || 0,
-                edited.fileSize,
-                edited.mtimeMs,
-                quickHash,
-                edited.outputHash,
-                thumbRes?.thumbhash ?? null,
-                thumbRes?.phash ?? null,
-                thumbRes ? 1 : 0,
-                nowIso,
-                id,
-              );
-              syncMediaFts(db, id);
-              reconcilePeopleIntegrity(db);
-            });
-            ai?.removeMediaVectors([id]);
+            await refreshEditedPhotoIndex(db, cfg, {
+              media: info,
+              absPath,
+              edit: { ...edited, orientation: 1, fullHash: edited.outputHash },
+              faceTransform: transformOpts,
+            }, ai);
 
             return {
               ok: true,
@@ -1836,64 +1703,11 @@ export function registerMediaRoutes(
           async () => {
             const rev = await revertPhotoToOriginal(absPath, info.ext, original);
             db.prepare('DELETE FROM edit_originals WHERE media_id = ?').run(id);
-            const oldFaceIds = (
-              db
-                .prepare('SELECT id FROM media_faces WHERE media_id = ?')
-                .all(id) as Array<{ id: number | bigint }>
-            ).map((r) => toNumber(r.id));
-            await deleteCachedThumbs(cfg, id, oldFaceIds);
-
-            const [quickHash, thumbRes] = await Promise.all([
-              computeQuickHash(absPath, rev.fileSize),
-              generateSmallThumbAndHash(
-                cfg,
-                id,
-                absPath,
-                info.ext,
-                info.mediaType,
-                info.durationMs,
-              ).catch(() => null),
-            ]);
-
-            const nowIso = new Date().toISOString();
-            withTransaction(db, () => {
-              db.prepare('DELETE FROM media_faces WHERE media_id = ?').run(id);
-              db.prepare('DELETE FROM media_embeddings WHERE media_id = ?').run(
-                id,
-              );
-              db.prepare(
-                `
-                UPDATE media_ai_state
-                SET clip_done = 0, face_done = 0, ocr_done = 0, ocr_text = NULL, updated_at = ?
-                WHERE media_id = ?
-                `,
-              ).run(nowIso, id);
-              db.prepare(
-                `
-                UPDATE media
-                SET width = ?, height = ?, orientation = ?, file_size = ?, mtime_ms = ?,
-                    quick_hash = ?, full_hash = ?, thumbhash = ?, phash = ?,
-                    thumb_ready = ?, updated_at = ?
-                WHERE id = ?
-                `,
-              ).run(
-                rev.width || thumbRes?.width || 0,
-                rev.height || thumbRes?.height || 0,
-                rev.orientation,
-                rev.fileSize,
-                rev.mtimeMs,
-                quickHash,
-                original.originalHash,
-                thumbRes?.thumbhash ?? null,
-                thumbRes?.phash ?? null,
-                thumbRes ? 1 : 0,
-                nowIso,
-                id,
-              );
-              syncMediaFts(db, id);
-              reconcilePeopleIntegrity(db);
-            });
-            ai?.removeMediaVectors([id]);
+            await refreshEditedPhotoIndex(db, cfg, {
+              media: info,
+              absPath,
+              edit: { ...rev, fullHash: original.originalHash },
+            }, ai);
 
             return getMediaDetail(db, id, allowed)!;
           },
