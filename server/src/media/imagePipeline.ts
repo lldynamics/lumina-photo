@@ -1,21 +1,68 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
+import { createWriteStream, type BigIntStats } from 'node:fs';
+import { pipeline as pump } from 'node:stream/promises';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import sharp from 'sharp';
+import sharp, { type Sharp } from 'sharp';
 import { copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
-import { atomicFileOps } from './atomicFile.js';
-import { syncDirectory } from './hash.js';
+import { assertAtomicExchangeSupported, atomicFileOps } from './atomicFile.js';
+import { acquireActiveStagingPath } from './fileTransfer.js';
+import { fileRevision, syncDirectory } from './hash.js';
 import { rgbaToThumbHash } from 'thumbhash';
 import type { AppConfig } from '../config.js';
-import type { MediaType } from '../types.js';
+import type { MediaType, PhotoCropRect } from '../types.js';
 import { HEIC_EXTS, RAW_EXTS } from './formats.js';
 import { exiftool } from './metadata.js';
+import { safeExifToolPath } from './exifTool.js';
 import { extractVideoPoster, FFMPEG_BIN } from './videoPipeline.js';
+import { openCheckedReadFile } from './osTrash.js';
 
 const execFileAsync = promisify(execFile);
+const MAX_EDIT_INPUT_BYTES = 128 * 1024 * 1024;
+const MAX_EDIT_PIXELS = 80_000_000;
+let activeFullResolutionJobs = 0;
+
+function reserveFullResolutionJob() {
+  if (activeFullResolutionJobs >= 2) {
+    throw Object.assign(new Error('高分辨率照片正在处理，请稍后重试'), { statusCode: 429 });
+  }
+  activeFullResolutionJobs++;
+  return () => { activeFullResolutionJobs--; };
+}
+
+function checkEditInputSize(size: number) {
+  if (size > MAX_EDIT_INPUT_BYTES) {
+    throw Object.assign(new Error('图片文件超过 128 MiB 的编辑上限'), { statusCode: 413 });
+  }
+}
+
+function checkEditDimensions(meta: { width?: number; height?: number }) {
+  if ((meta.width ?? 0) * (meta.height ?? 0) > MAX_EDIT_PIXELS) {
+    throw Object.assign(new Error('图片超过 8000 万像素的处理上限'), { statusCode: 413 });
+  }
+}
+
+async function readEditInput(file: string) {
+  const { handle, stat } = await openCheckedReadFile(file);
+  try {
+    const size = Number(stat.size);
+    checkEditInputSize(size);
+    const buffer = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
+      if (bytesRead === 0) throw new Error('图片在读取期间已变化');
+      offset += bytesRead;
+    }
+    const current = await handle.stat({ bigint: true });
+    if (current.size !== stat.size || current.ctimeNs !== stat.ctimeNs) throw new Error('图片在读取期间已变化');
+    return { stat, buffer };
+  } finally {
+    await handle.close();
+  }
+}
 
 // libvips' operation cache can retain memory-mapped originals after thumbnailing,
 // keeping an otherwise idle removable volume busy. Finished thumbnails live on disk.
@@ -105,6 +152,38 @@ async function convertHeicFallback(
   };
 }
 
+type PreviewAccess = { libraryRoot: string; checkAccess: () => void; fullResolution?: boolean };
+
+async function stageCheckedPhoto(cfg: AppConfig, file: string, ext: string, access: PreviewAccess) {
+  access.checkAccess();
+  const { handle, stat } = await openCheckedReadFile(file, access.libraryRoot);
+  let staging: string | undefined;
+  const cleanup = async () => {
+    if (staging) await fs.rm(staging, { recursive: true, force: true });
+  };
+  try {
+    const size = Number(stat.size);
+    if (access.fullResolution) checkEditInputSize(size);
+    if (!Number.isSafeInteger(size) || size <= 0) throw new Error('照片尺寸无效');
+    const space = await fs.statfs(cfg.tmpDir, { bigint: true });
+    if (space.bavail * space.bsize < stat.size) throw new Error('可用空间不足，无法准备照片输入');
+    staging = await fs.mkdtemp(path.join(cfg.tmpDir, 'share-photo-'));
+    const saved = path.join(staging, /^[a-z0-9]{1,8}$/i.test(ext) ? 'source.' + ext : 'source');
+    await pump(handle.createReadStream({ start: 0, end: size - 1, autoClose: false }),
+      createWriteStream(saved, { flags: 'wx', mode: 0o600 }));
+    if (fileRevision(await handle.stat({ bigint: true })) !== fileRevision(stat)) {
+      throw new Error('照片在准备期间已变化');
+    }
+    access.checkAccess();
+    return { saved, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function decodeToSharpSource(
   cfg: AppConfig,
   inputPath: string,
@@ -113,16 +192,37 @@ export async function decodeToSharpSource(
   durationMs: number | null,
   maxDim: number,
   forceHeicFallback = false,
+  access?: PreviewAccess,
 ): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
   if (mediaType === 'video') {
     const tmpPoster = await makeTempFile(cfg, 'jpg');
-    await extractVideoPoster(inputPath, tmpPoster, durationMs);
+    try {
+      await extractVideoPoster(inputPath, tmpPoster, durationMs,
+        access && { ...access, tmpDir: cfg.tmpDir });
+    } catch (error) {
+      await fs.unlink(tmpPoster).catch(() => {});
+      throw error;
+    }
     return {
       filePath: tmpPoster,
       cleanup: async () => {
         await fs.unlink(tmpPoster).catch(() => {});
       },
     };
+  }
+
+  if (access) {
+    const staged = await stageCheckedPhoto(cfg, inputPath, ext, access);
+    try {
+      const decoded = await decodeToSharpSource(cfg, staged.saved, ext, mediaType, durationMs, maxDim, forceHeicFallback);
+      return { filePath: decoded.filePath, cleanup: async () => {
+        try { await decoded.cleanup(); }
+        finally { await staged.cleanup(); }
+      } };
+    } catch (error) {
+      await staged.cleanup();
+      throw error;
+    }
   }
 
   if (HEIC_EXTS.has(ext)) {
@@ -135,7 +235,7 @@ export async function decodeToSharpSource(
   if (RAW_EXTS.has(ext)) {
     const tmpJpg = await makeTempFile(cfg, 'jpg');
     try {
-      await exiftool.extractPreview(inputPath, tmpJpg);
+      await exiftool.extractPreview(safeExifToolPath(inputPath), safeExifToolPath(tmpJpg));
       if (await fileExistsNonEmpty(tmpJpg)) {
         return {
           filePath: tmpJpg,
@@ -149,7 +249,7 @@ export async function decodeToSharpSource(
     }
 
     try {
-      await exiftool.extractJpgFromRaw(inputPath, tmpJpg);
+      await exiftool.extractJpgFromRaw(safeExifToolPath(inputPath), safeExifToolPath(tmpJpg));
       if (await fileExistsNonEmpty(tmpJpg)) {
         return {
           filePath: tmpJpg,
@@ -217,6 +317,7 @@ export async function generateSmallThumbAndHash(
   ext: string,
   mediaType: MediaType,
   durationMs: number | null,
+  access?: PreviewAccess,
 ): Promise<SmallThumbResult> {
   const existingPromise = smallInFlight.get(mediaId);
   if (existingPromise) return existingPromise;
@@ -234,6 +335,7 @@ export async function generateSmallThumbAndHash(
         durationMs,
         400,
         forceHeicFallback,
+        access,
       );
 
       try {
@@ -335,6 +437,7 @@ export async function ensureLargePreview(
   ext: string,
   mediaType: MediaType,
   durationMs: number | null,
+  access?: PreviewAccess,
 ): Promise<string> {
   const outPath = getLargeThumbPath(cfg, mediaId);
   if (await fileExistsNonEmpty(outPath)) {
@@ -358,6 +461,7 @@ export async function ensureLargePreview(
         durationMs,
         1800,
         forceHeicFallback,
+        access,
       );
       try {
         const tmpOut = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -501,17 +605,17 @@ export async function renderPrivacyStrippedPhotoBuffer(
   cfg: AppConfig,
   inputPath: string,
   ext: string,
+  libraryRoot: string,
+  checkAccess: () => void,
 ): Promise<{ buffer: Buffer; mimeType: string; downloadExt: string }> {
-  const source = await decodeToSharpSource(
-    cfg,
-    inputPath,
-    ext,
-    'photo',
-    null,
-    4096,
-  );
+  const release = reserveFullResolutionJob();
+  let source: Awaited<ReturnType<typeof decodeToSharpSource>> | undefined;
   try {
-    const pipeline = sharp(source.filePath, { failOn: 'none' }).rotate();
+    source = await decodeToSharpSource(cfg, inputPath, ext, 'photo', null, 4096, false,
+      { libraryRoot, checkAccess, fullResolution: true });
+    const pipeline = sharp(source.filePath, { failOn: 'none', limitInputPixels: MAX_EDIT_PIXELS });
+    checkEditDimensions(await pipeline.metadata());
+    pipeline.rotate();
     if (ext === 'png') {
       return {
         buffer: await pipeline.png().toBuffer(),
@@ -532,7 +636,7 @@ export async function renderPrivacyStrippedPhotoBuffer(
       downloadExt: '.jpg',
     };
   } finally {
-    await source.cleanup();
+    try { await source?.cleanup(); } finally { release(); }
   }
 }
 
@@ -567,11 +671,383 @@ function jpegHasExtraContent(data: Buffer): boolean {
   throw new Error('JPEG 原件结构不完整，已停止旋转');
 }
 
+function pixelFileHash(bytes: Buffer): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+export function isEditableInPlaceExt(ext: string): boolean {
+  return ROTATABLE_PIXEL_EXTS.has(ext.toLowerCase());
+}
+
+export interface PhotoTransformOptions {
+  rotate?: 0 | 90 | 180 | 270;
+  flipH?: boolean;
+  flipV?: boolean;
+  crop?: PhotoCropRect | null;
+}
+
+export function normalizeCropRect(
+  crop: PhotoCropRect | null | undefined,
+): PhotoCropRect | null {
+  if (!crop) return null;
+  const x = Number(crop.x);
+  const y = Number(crop.y);
+  const width = Number(crop.width);
+  const height = Number(crop.height);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    throw Object.assign(new Error('裁剪区域坐标无效'), { statusCode: 400 });
+  }
+  const cx = Math.max(0, Math.min(0.99, x));
+  const cy = Math.max(0, Math.min(0.99, y));
+  const cw = Math.max(0.01, Math.min(1 - cx, width));
+  const ch = Math.max(0.01, Math.min(1 - cy, height));
+  if (cx === 0 && cy === 0 && cw >= 0.9999 && ch >= 0.9999) {
+    return null;
+  }
+  return { x: cx, y: cy, width: cw, height: ch };
+}
+
+export function transformFaceBoxes<
+  T extends { id: number; boxX: number; boxY: number; boxW: number; boxH: number },
+>(
+  faces: T[],
+  opts: PhotoTransformOptions,
+): {
+  kept: Array<{ id: number; boxX: number; boxY: number; boxW: number; boxH: number }>;
+  droppedIds: number[];
+} {
+  const angle = opts.rotate ?? 0;
+  const flipH = Boolean(opts.flipH);
+  const flipV = Boolean(opts.flipV);
+  const crop = normalizeCropRect(opts.crop);
+
+  const kept: Array<{
+    id: number;
+    boxX: number;
+    boxY: number;
+    boxW: number;
+    boxH: number;
+  }> = [];
+  const droppedIds: number[] = [];
+
+  for (const f of faces) {
+    let x = f.boxX;
+    let y = f.boxY;
+    let w = f.boxW;
+    let h = f.boxH;
+
+    if (angle === 90) {
+      const nx = 1 - (y + h);
+      const ny = x;
+      x = nx;
+      y = ny;
+      [w, h] = [h, w];
+    } else if (angle === 180) {
+      x = 1 - (x + w);
+      y = 1 - (y + h);
+    } else if (angle === 270) {
+      const nx = y;
+      const ny = 1 - (x + w);
+      x = nx;
+      y = ny;
+      [w, h] = [h, w];
+    }
+
+    if (flipH) {
+      x = 1 - (x + w);
+    }
+    if (flipV) {
+      y = 1 - (y + h);
+    }
+
+    if (crop) {
+      const ix1 = Math.max(x, crop.x);
+      const iy1 = Math.max(y, crop.y);
+      const ix2 = Math.min(x + w, crop.x + crop.width);
+      const iy2 = Math.min(y + h, crop.y + crop.height);
+      const iw = ix2 - ix1;
+      const ih = iy2 - iy1;
+      const origArea = Math.max(1e-6, w * h);
+      if (iw <= 0.008 || ih <= 0.008 || (iw * ih) / origArea < 0.35) {
+        droppedIds.push(f.id);
+        continue;
+      }
+      x = (ix1 - crop.x) / crop.width;
+      y = (iy1 - crop.y) / crop.height;
+      w = iw / crop.width;
+      h = ih / crop.height;
+    }
+
+    kept.push({
+      id: f.id,
+      boxX: Math.max(0, Math.min(1, x)),
+      boxY: Math.max(0, Math.min(1, y)),
+      boxW: Math.max(0.01, Math.min(1, w)),
+      boxH: Math.max(0.01, Math.min(1, h)),
+    });
+  }
+
+  return { kept, droppedIds };
+}
+
+async function applySharpTransformStages(
+  inputSource: Buffer | string,
+  srcOrientation: number | undefined,
+  opts: PhotoTransformOptions,
+  failOn: 'warning' | 'none' = 'warning',
+): Promise<Sharp> {
+  const angle = opts.rotate ?? 0;
+  const flipH = Boolean(opts.flipH);
+  const flipV = Boolean(opts.flipV);
+  const crop = normalizeCropRect(opts.crop);
+
+  // Use lossless PNG intermediate ONLY when chaining incompatible Sharp stages
+  // (e.g. non-1 EXIF orientation + explicit angle, or rotation/flip + pixel extract),
+  // completely avoiding Sharp's default Q80 JPEG intermediate generation loss!
+  let workSource: Buffer | string = inputSource;
+  if (srcOrientation && srcOrientation !== 1) {
+    workSource = await sharp(workSource, { failOn })
+      .rotate()
+      .keepMetadata()
+      .withMetadata({ orientation: 1 })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+  }
+
+  // Sharp internally executes .flip() / .flop() BEFORE .rotate(angle) on a single instance.
+  // To achieve post-rotation screen-space Flip(flipH, flipV) ∘ Rotate(angle), swap preFlop <-> preFlip when angle is 90° or 270°!
+  const swapAxes = angle === 90 || angle === 270;
+  const preFlop = swapAxes ? flipV : flipH;
+  const preFlip = swapAxes ? flipH : flipV;
+
+  if (crop && (angle !== 0 || flipH || flipV)) {
+    let stage = sharp(workSource, { failOn });
+    if (angle !== 0) stage = stage.rotate(angle);
+    if (preFlop) stage = stage.flop();
+    if (preFlip) stage = stage.flip();
+    workSource = await stage
+      .keepMetadata()
+      .withMetadata({ orientation: 1 })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+
+    const meta = await sharp(workSource, { failOn: 'none' }).metadata();
+    const W = meta.width ?? 0;
+    const H = meta.height ?? 0;
+    if (W < 2 || H < 2) {
+      throw Object.assign(new Error('图片尺寸过小，无法执行裁剪'), { statusCode: 400 });
+    }
+    const left = Math.max(0, Math.min(W - 1, Math.round(crop.x * W)));
+    const top = Math.max(0, Math.min(H - 1, Math.round(crop.y * H)));
+    const width = Math.max(1, Math.min(W - left, Math.round(crop.width * W)));
+    const height = Math.max(1, Math.min(H - top, Math.round(crop.height * H)));
+    return sharp(workSource, { failOn })
+      .extract({ left, top, width, height })
+      .keepMetadata()
+      .withMetadata({ orientation: 1 });
+  }
+
+  if (crop) {
+    const meta = await sharp(workSource, { failOn: 'none' }).metadata();
+    const W = meta.width ?? 0;
+    const H = meta.height ?? 0;
+    if (W < 2 || H < 2) {
+      throw Object.assign(new Error('图片尺寸过小，无法执行裁剪'), { statusCode: 400 });
+    }
+    const left = Math.max(0, Math.min(W - 1, Math.round(crop.x * W)));
+    const top = Math.max(0, Math.min(H - 1, Math.round(crop.y * H)));
+    const width = Math.max(1, Math.min(W - left, Math.round(crop.width * W)));
+    const height = Math.max(1, Math.min(H - top, Math.round(crop.height * H)));
+    return sharp(workSource, { failOn })
+      .extract({ left, top, width, height })
+      .keepMetadata()
+      .withMetadata({ orientation: 1 });
+  }
+
+  let pipeline = sharp(workSource, { failOn });
+  if (angle !== 0) pipeline = pipeline.rotate(angle);
+  if (preFlop) pipeline = pipeline.flop();
+  if (preFlip) pipeline = pipeline.flip();
+  return pipeline.keepMetadata().withMetadata({ orientation: 1 });
+}
+
+async function encodeSharpToExt(
+  pipeline: Sharp,
+  lowerExt: string,
+): Promise<Buffer> {
+  if (lowerExt === 'png') {
+    return pipeline.png().toBuffer();
+  }
+  if (lowerExt === 'webp') {
+    return pipeline.webp({ quality: 93 }).toBuffer();
+  }
+  if (lowerExt === 'avif') {
+    return pipeline.avif({ quality: 82 }).toBuffer();
+  }
+  if (lowerExt === 'tif' || lowerExt === 'tiff') {
+    return pipeline.tiff().toBuffer();
+  }
+  return pipeline
+    .jpeg({ quality: 95, mozjpeg: true, chromaSubsampling: '4:4:4' })
+    .toBuffer();
+}
+
+export async function renderTransformedPhotoCopyBuffer(
+  cfg: AppConfig,
+  absPath: string,
+  ext: string,
+  opts: PhotoTransformOptions,
+  access?: PreviewAccess,
+): Promise<{
+  buffer: Buffer;
+  outExt: string;
+  mimeType: string;
+  width: number;
+  height: number;
+}> {
+  const lowerExt = ext.toLowerCase();
+  const release = reserveFullResolutionJob();
+  let source: Awaited<ReturnType<typeof decodeToSharpSource>> | undefined;
+  try {
+    if (!access) checkEditInputSize((await fs.stat(absPath)).size);
+    source = await decodeToSharpSource(cfg, absPath, lowerExt, 'photo', null, 8192, false,
+      access && { ...access, fullResolution: true });
+    const srcMeta = await sharp(source.filePath, { failOn: 'none' }).metadata();
+    checkEditDimensions(srcMeta);
+    const pipeline = await applySharpTransformStages(
+      source.filePath,
+      srcMeta.orientation,
+      opts,
+      'none',
+    );
+    const outExt =
+      lowerExt === 'png' ? 'png' : lowerExt === 'webp' ? 'webp' : 'jpg';
+    const mimeType =
+      outExt === 'png'
+        ? 'image/png'
+        : outExt === 'webp'
+          ? 'image/webp'
+          : 'image/jpeg';
+    const buffer = await encodeSharpToExt(pipeline, outExt);
+    const outMeta = await sharp(buffer).metadata();
+    return {
+      buffer,
+      outExt,
+      mimeType,
+      width: outMeta.width ?? 0,
+      height: outMeta.height ?? 0,
+    };
+  } finally {
+    try { await source?.cleanup(); } finally { release(); }
+  }
+}
+
+export async function transformPhotoFile(
+  absPath: string,
+  ext: string,
+  opts: PhotoTransformOptions,
+): Promise<{
+  width: number;
+  height: number;
+  fileSize: number;
+  mtimeMs: number;
+  originalBackup: string;
+  inputHash: string;
+  outputHash: string;
+}> {
+  const lowerExt = ext.toLowerCase();
+  if (!ROTATABLE_PIXEL_EXTS.has(lowerExt)) {
+    throw Object.assign(
+      new Error(
+        '暂不支持直接覆写 RAW/HEIC 原文件，请选择「另存为新照片」以无损保留原文件',
+      ),
+      { statusCode: 400 },
+    );
+  }
+
+  const angle = opts.rotate ?? 0;
+  const crop = normalizeCropRect(opts.crop);
+  if (angle === 0 && !opts.flipH && !opts.flipV && !crop) {
+    throw Object.assign(new Error('未指定任何旋转、翻转或裁剪调整'), {
+      statusCode: 400,
+    });
+  }
+
+  if (process.platform !== 'win32') {
+    await assertAtomicExchangeSupported(path.dirname(absPath));
+  }
+
+  const release = reserveFullResolutionJob();
+  const releaseActive = acquireActiveStagingPath(path.dirname(absPath));
+  try {
+    const { stat: before, buffer: inputBuf } = await readEditInput(absPath);
+    const avifSequence = inputBuf.toString('ascii', 4, 12) === 'ftypavis';
+    if (avifSequence || jpegHasExtraContent(inputBuf)) {
+      throw Object.assign(
+        new Error('照片包含多帧或附加影像，已保留原件（可使用「另存为新照片」）'),
+        { statusCode: 409 },
+      );
+    }
+    const srcMeta = await sharp(inputBuf, { failOn: 'warning' }).metadata();
+    checkEditDimensions(srcMeta);
+    let animatedPng = false;
+    if (srcMeta.format === 'png') {
+      for (
+        let offset = 8;
+        offset + 12 <= inputBuf.length;
+        offset += 12 + inputBuf.readUInt32BE(offset)
+      ) {
+        const type = inputBuf.toString('ascii', offset + 4, offset + 8);
+        if (type === 'IDAT') break;
+        if (type === 'acTL') {
+          animatedPng = true;
+          break;
+        }
+      }
+    }
+    if ((srcMeta.pages ?? 1) > 1 || srcMeta.subifds || animatedPng) {
+      throw Object.assign(
+        new Error('多帧或多页照片暂不支持原地改写，全部原始内容已保留'),
+        { statusCode: 409 },
+      );
+    }
+
+    const transformedPipeline = await applySharpTransformStages(
+      inputBuf,
+      srcMeta?.orientation,
+      { ...opts, crop },
+      'warning',
+    );
+    const outBuf = await encodeSharpToExt(transformedPipeline, lowerExt);
+
+    const result = process.platform === 'win32'
+      ? await rotateWindowsWithBackup(absPath, before, inputBuf, outBuf)
+      : await commitPosixInPlaceWithBackup(absPath, lowerExt, before, inputBuf, outBuf);
+    return { ...result, inputHash: pixelFileHash(inputBuf), outputHash: pixelFileHash(outBuf) };
+  } finally {
+    releaseActive();
+    release();
+  }
+}
+
 export async function rotatePhotoFile(
   absPath: string,
   ext: string,
   angle: 90 | 180 | 270,
-): Promise<{ width: number; height: number; fileSize: number; mtimeMs: number; originalBackup: string }> {
+): Promise<{
+  width: number;
+  height: number;
+  fileSize: number;
+  mtimeMs: number;
+  originalBackup: string;
+  inputHash: string;
+  outputHash: string;
+}> {
   const lowerExt = ext.toLowerCase();
   if (!ROTATABLE_PIXEL_EXTS.has(lowerExt)) {
     throw Object.assign(
@@ -581,60 +1057,22 @@ export async function rotatePhotoFile(
       { statusCode: 400 },
     );
   }
+  return transformPhotoFile(absPath, ext, { rotate: angle });
+}
 
-  const before = await fs.stat(absPath, { bigint: true });
-  const inputBuf = await fs.readFile(absPath);
-  const avifSequence = inputBuf.toString('ascii', 4, 12) === 'ftypavis';
-  if (avifSequence || jpegHasExtraContent(inputBuf)) {
-    throw Object.assign(new Error('照片包含多帧或附加影像，已保留原件'), {statusCode: 409});
-  }
-  const srcMeta = await sharp(inputBuf, { failOn: 'warning' }).metadata();
-  // libvips can report only the first page of an APNG. Its animation control
-  // chunk precedes the pixel data, even when the decoder has no APNG support.
-  let animatedPng = false;
-  if (srcMeta.format === 'png') {
-    for (let offset = 8; offset + 12 <= inputBuf.length; offset += 12 + inputBuf.readUInt32BE(offset)) {
-      const type = inputBuf.toString('ascii', offset + 4, offset + 8);
-      if (type === 'IDAT') break;
-      if (type === 'acTL') { animatedPng = true; break; }
-    }
-  }
-  if ((srcMeta.pages ?? 1) > 1 || srcMeta.subifds || animatedPng) {
-    throw Object.assign(new Error('多帧或多页照片暂不支持物理旋转，全部原始内容已保留'), { statusCode: 409 });
-  }
-
-  // Normalize non-trivial EXIF orientation before applying pixel rotation so
-  // Sharp rotates relative to what the user actually sees on screen.
-  const workBuf =
-    srcMeta?.orientation && srcMeta.orientation !== 1
-      ? await sharp(inputBuf, { failOn: 'warning' })
-          .rotate()
-          .keepMetadata()
-          .toBuffer()
-      : inputBuf;
-
-  const rotatedPipeline = sharp(workBuf, { failOn: 'warning' })
-    .rotate(angle)
-    .keepMetadata()
-    .withMetadata({ orientation: 1 });
-
-  let outBuf: Buffer;
-  if (lowerExt === 'png') {
-    outBuf = await rotatedPipeline.png().toBuffer();
-  } else if (lowerExt === 'webp') {
-    outBuf = await rotatedPipeline.webp({ quality: 92 }).toBuffer();
-  } else if (lowerExt === 'avif') {
-    outBuf = await rotatedPipeline.avif({ quality: 80 }).toBuffer();
-  } else if (lowerExt === 'tif' || lowerExt === 'tiff') {
-    outBuf = await rotatedPipeline.tiff().toBuffer();
-  } else {
-    outBuf = await rotatedPipeline.jpeg({ quality: 95, mozjpeg: true }).toBuffer();
-  }
-
-  if (process.platform === 'win32') {
-    return rotateWindowsWithBackup(absPath, before, inputBuf, outBuf);
-  }
-
+async function commitPosixInPlaceWithBackup(
+  absPath: string,
+  lowerExt: string,
+  before: BigIntStats,
+  inputBuf: Buffer,
+  outBuf: Buffer,
+): Promise<{
+  width: number;
+  height: number;
+  fileSize: number;
+  mtimeMs: number;
+  originalBackup: string;
+}> {
   let originalBackup: string;
   const tmpPath = path.join(
     path.dirname(absPath),
@@ -645,19 +1083,29 @@ export async function rotatePhotoFile(
   try {
     await fs.writeFile(tmpPath, outBuf, { flag: 'wx' });
     const tmpStat = await fs.lstat(tmpPath, { bigint: true });
-    if (!tmpStat.isFile() || tmpStat.nlink !== 1n || (tmpStat.dev === before.dev && tmpStat.ino === before.ino)) {
+    if (
+      !tmpStat.isFile() ||
+      tmpStat.nlink !== 1n ||
+      (tmpStat.dev === before.dev && tmpStat.ino === before.ino)
+    ) {
       throw new Error('旋转临时文件身份不安全，已保留原片');
     }
     tmpOwned = tmpStat;
     await preserveFileMetadata(absPath, tmpPath, before, tmpStat);
-    // The new pixels are a new revision even when metadata copying preserves timestamps.
-    const rotatedAt = new Date();
+    // Guarantee mtime strictly advances so immutable/ETag caches invalidate even within the same ms
+    const nextMs = Math.max(Date.now(), Math.round(Number(before.mtimeMs)) + 2);
+    const rotatedAt = new Date(nextMs);
     await fs.utimes(tmpPath, rotatedAt, rotatedAt);
     tmpOwned = await fs.lstat(tmpPath, { bigint: true });
     // Never replace the working image until an exact original has been saved.
     const backupRoot = path.join(path.dirname(absPath), '.lumina-originals');
-    await fs.mkdir(backupRoot).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
-    if (!(await fs.lstat(backupRoot)).isDirectory()) throw new Error('原片保存目录无法使用');
+    await fs
+      .mkdir(backupRoot)
+      .catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'EEXIST') throw err;
+      });
+    if (!(await fs.lstat(backupRoot)).isDirectory())
+      throw new Error('原片保存目录无法使用');
     const revision = await fs.mkdtemp(path.join(backupRoot, 'rotation-'));
     recoveryDirectory = revision;
     originalBackup = path.join(revision, path.basename(absPath));
@@ -667,69 +1115,108 @@ export async function rotatePhotoFile(
       await original.writeFile(inputBuf);
       await original.sync();
       backupCreated = await original.stat({ bigint: true });
+    } finally {
+      await original.close();
     }
-    finally { await original.close(); }
     await preserveFileMetadata(absPath, originalBackup, before, backupCreated);
     const savedOriginal = await fs.open(originalBackup, 'r');
     try {
       const opened = await savedOriginal.stat({ bigint: true });
-      if (!opened.isFile() || opened.dev !== backupCreated.dev || opened.ino !== backupCreated.ino ||
-          !inputBuf.equals(await savedOriginal.readFile())) throw new Error('保存原片时内容发生变化');
+      if (
+        !opened.isFile() ||
+        opened.dev !== backupCreated.dev ||
+        opened.ino !== backupCreated.ino ||
+        !inputBuf.equals(await savedOriginal.readFile())
+      )
+        throw new Error('保存原片时内容发生变化');
       await savedOriginal.sync();
       const afterBackup = await savedOriginal.stat({ bigint: true });
       const backupPath = await fs.lstat(originalBackup, { bigint: true });
-      if (opened.dev !== afterBackup.dev || opened.ino !== afterBackup.ino ||
-          opened.size !== afterBackup.size || opened.mtimeNs !== afterBackup.mtimeNs ||
-          opened.ctimeNs !== afterBackup.ctimeNs || afterBackup.dev !== backupPath.dev ||
-          afterBackup.ino !== backupPath.ino) throw new Error('保存原片时文件已变化');
-    } finally { await savedOriginal.close(); }
-    const now = await fs.stat(absPath, { bigint: true });
-    if (now.dev !== before.dev || now.ino !== before.ino || now.ctimeNs !== before.ctimeNs ||
-        now.mtimeNs !== before.mtimeNs || now.size !== before.size) {
-      throw Object.assign(new Error('原片在旋转期间发生变化，请重新打开'), { statusCode: 409 });
+      if (
+        opened.dev !== afterBackup.dev ||
+        opened.ino !== afterBackup.ino ||
+        opened.size !== afterBackup.size ||
+        opened.mtimeNs !== afterBackup.mtimeNs ||
+        opened.ctimeNs !== afterBackup.ctimeNs ||
+        afterBackup.dev !== backupPath.dev ||
+        afterBackup.ino !== backupPath.ino
+      )
+        throw new Error('保存原片时文件已变化');
+    } finally {
+      await savedOriginal.close();
     }
-    // A hard link keeps the exact source inode alive even if an external writer
-    // still holds it open or the process stops during the subsequent exchange.
+    const now = await fs.stat(absPath, { bigint: true });
+    if (
+      now.dev !== before.dev ||
+      now.ino !== before.ino ||
+      now.ctimeNs !== before.ctimeNs ||
+      now.mtimeNs !== before.mtimeNs ||
+      now.size !== before.size
+    ) {
+      throw Object.assign(new Error('原片在旋转期间发生变化，请重新打开'), {
+        statusCode: 409,
+      });
+    }
     const guard = path.join(revision, '.live-original');
     await fs.link(absPath, guard);
     const guarded = await fs.lstat(guard, { bigint: true });
-    if (!guarded.isFile() || guarded.dev !== before.dev || guarded.ino !== before.ino ||
-        guarded.size !== before.size || guarded.mtimeNs !== before.mtimeNs) {
-      throw Object.assign(new Error(`原片在旋转期间发生变化，已保留 ${guard}`), { statusCode: 409 });
+    if (
+      !guarded.isFile() ||
+      guarded.dev !== before.dev ||
+      guarded.ino !== before.ino ||
+      guarded.size !== before.size ||
+      guarded.mtimeNs !== before.mtimeNs
+    ) {
+      throw Object.assign(
+        new Error(`原片在旋转期间发生变化，已保留 ${guard}`),
+        { statusCode: 409 },
+      );
     }
     await syncDirectory(revision);
     await syncDirectory(path.dirname(absPath));
     const tmpReady = await fs.lstat(tmpPath, { bigint: true });
-    if (tmpReady.dev !== tmpOwned.dev || tmpReady.ino !== tmpOwned.ino ||
-        tmpReady.size !== tmpOwned.size || tmpReady.mtimeNs !== tmpOwned.mtimeNs ||
-        tmpReady.ctimeNs !== tmpOwned.ctimeNs || !outBuf.equals(await fs.readFile(tmpPath))) {
+    if (
+      tmpReady.dev !== tmpOwned.dev ||
+      tmpReady.ino !== tmpOwned.ino ||
+      tmpReady.size !== tmpOwned.size ||
+      tmpReady.mtimeNs !== tmpOwned.mtimeNs ||
+      tmpReady.ctimeNs !== tmpOwned.ctimeNs ||
+      !outBuf.equals(await fs.readFile(tmpPath))
+    ) {
       throw new Error('旋转临时文件已变化，已保留原片');
     }
 
-    // The exchange never discards either entry, even if the source was
-    // replaced after the last check. A crash leaves the displaced entry at
-    // tmpPath and the earlier snapshot/guard in the revision directory.
     await atomicFileOps.exchangeFiles(tmpPath, absPath);
     const displaced = await fs.lstat(tmpPath, { bigint: true });
     const published = await fs.lstat(absPath, { bigint: true });
-    if (!displaced.isFile() || displaced.dev !== before.dev || displaced.ino !== before.ino ||
-        displaced.size !== before.size || displaced.mtimeNs !== before.mtimeNs ||
-        !inputBuf.equals(await fs.readFile(tmpPath)) || published.dev !== tmpReady.dev ||
-        published.ino !== tmpReady.ino || !outBuf.equals(await fs.readFile(absPath))) {
-      throw Object.assign(new Error(`旋转提交时文件发生变化；被替换的文件保存在 ${tmpPath}`), { statusCode: 409 });
+    if (
+      !displaced.isFile() ||
+      displaced.dev !== before.dev ||
+      displaced.ino !== before.ino ||
+      displaced.size !== before.size ||
+      displaced.mtimeNs !== before.mtimeNs ||
+      !inputBuf.equals(await fs.readFile(tmpPath)) ||
+      published.dev !== tmpReady.dev ||
+      published.ino !== tmpReady.ino ||
+      !outBuf.equals(await fs.readFile(absPath))
+    ) {
+      throw Object.assign(
+        new Error(`旋转提交时文件发生变化；被替换的文件保存在 ${tmpPath}`),
+        { statusCode: 409 },
+      );
     }
     const displacedBackup = path.join(revision, '.displaced-original');
     await atomicFileOps.renameNoReplace(tmpPath, displacedBackup);
     await syncDirectory(path.dirname(absPath));
     await syncDirectory(revision);
   } catch (err) {
-    // A path can be replaced between an identity check and unlink. Retain it
-    // on failure rather than risk deleting another process's file.
     if (tmpOwned) {
       const retained = await fs.lstat(tmpPath).catch(() => null);
-      if (retained && err instanceof Error) err.message += `；临时文件保存在 ${tmpPath}`;
+      if (retained && err instanceof Error)
+        err.message += `；临时文件保存在 ${tmpPath}`;
     }
-    if (recoveryDirectory && err instanceof Error) err.message += `；恢复文件保存在 ${recoveryDirectory}`;
+    if (recoveryDirectory && err instanceof Error)
+      err.message += `；恢复文件保存在 ${recoveryDirectory}`;
     throw err;
   }
 
@@ -737,14 +1224,120 @@ export async function rotatePhotoFile(
     sharp(outBuf).metadata(),
     fs.stat(absPath),
   ]);
+  let width = meta.width ?? 0;
+  let height = meta.height ?? 0;
+  if ((meta.orientation ?? 1) >= 5 && (meta.orientation ?? 1) <= 8) {
+    [width, height] = [height, width];
+  }
 
   return {
-    width: meta.width ?? 0,
-    height: meta.height ?? 0,
+    width,
+    height,
     fileSize: st.size,
     mtimeMs: Math.round(st.mtimeMs),
     originalBackup: path.relative(path.dirname(absPath), originalBackup),
   };
+}
+
+export async function revertPhotoToOriginal(
+  absPath: string,
+  ext: string,
+  original: { backupFile: string; originalHash: string; editedHash: string },
+): Promise<{
+  width: number;
+  height: number;
+  orientation: number;
+  fileSize: number;
+  mtimeMs: number;
+}> {
+  const lowerExt = ext.toLowerCase();
+  if (process.platform !== 'win32') {
+    await assertAtomicExchangeSupported(path.dirname(absPath));
+  }
+
+  const release = reserveFullResolutionJob();
+  const releaseActive = acquireActiveStagingPath(path.dirname(absPath));
+  try {
+    const { stat: before, buffer: currentBuf } = await readEditInput(absPath);
+    const { stat: origStat, buffer: origBuf } = await readEditInput(original.backupFile);
+
+    if (pixelFileHash(currentBuf) !== original.editedHash || pixelFileHash(origBuf) !== original.originalHash) {
+      throw Object.assign(new Error('照片或备份内容已更改，无法确认编辑历史'), { statusCode: 409 });
+    }
+
+    if (process.platform === 'win32') {
+      const res = await rotateWindowsWithBackup(absPath, before, currentBuf, origBuf);
+      const origMeta = await sharp(origBuf, { failOn: 'none' }).metadata();
+      let width = origMeta.width ?? res.width;
+      let height = origMeta.height ?? res.height;
+      const orient = origMeta.orientation ?? 1;
+      if (orient >= 5 && orient <= 8) [width, height] = [height, width];
+      return {
+        width,
+        height,
+        orientation: orient,
+        fileSize: res.fileSize,
+        mtimeMs: res.mtimeMs,
+      };
+    }
+
+    const tmpPath = path.join(
+      path.dirname(absPath),
+      `.lumina-rot-${crypto.randomUUID()}.${lowerExt}`,
+    );
+    await fs.writeFile(tmpPath, origBuf, { flag: 'wx' });
+    const tmpStat = await fs.lstat(tmpPath, { bigint: true });
+    await preserveFileMetadata(original.backupFile, tmpPath, origStat, tmpStat);
+    const nextMs = Math.max(Date.now(), Math.round(Number(before.mtimeMs)) + 2);
+    const revertedAt = new Date(nextMs);
+    await fs.utimes(tmpPath, revertedAt, revertedAt);
+
+    const now = await fs.stat(absPath, { bigint: true });
+    if (
+      now.dev !== before.dev ||
+      now.ino !== before.ino ||
+      now.size !== before.size ||
+      now.mtimeNs !== before.mtimeNs
+    ) {
+      throw Object.assign(new Error('当前文件在还原期间发生变化，请重试'), {
+        statusCode: 409,
+      });
+    }
+
+    const localBackups = path.join(path.dirname(absPath), '.lumina-originals');
+    await fs.mkdir(localBackups, { recursive: true });
+    const displacedDir = await fs.mkdtemp(path.join(localBackups, 'revert-'));
+    await atomicFileOps.exchangeFiles(tmpPath, absPath);
+    // Keep the displaced version on the same volume as the current photo.
+    const displacedEdited = path.join(
+      displacedDir,
+      `.reverted-edited-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    await atomicFileOps.renameNoReplace(tmpPath, displacedEdited);
+    await syncDirectory(path.dirname(absPath));
+
+    const [origMeta, st] = await Promise.all([
+      sharp(origBuf, { failOn: 'none' }).metadata(),
+      fs.stat(absPath),
+    ]);
+    let width = origMeta.width ?? 0;
+    let height = origMeta.height ?? 0;
+    const orient = origMeta.orientation ?? 1;
+    if (orient >= 5 && orient <= 8) {
+      [width, height] = [height, width];
+    }
+
+    return {
+      width,
+      height,
+      orientation: orient,
+      fileSize: st.size,
+      mtimeMs: Math.round(st.mtimeMs),
+    };
+  } finally {
+    releaseActive();
+    release();
+  }
 }
 
 async function rotateWindowsWithBackup(absPath: string, before: BigIntStats, inputBuf: Buffer, outBuf: Buffer) {

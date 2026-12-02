@@ -2,8 +2,11 @@ import {
   CalendarClock,
   Columns2,
   Copy,
+  Crop,
   Download,
   Eye,
+  Film,
+  FolderArchive,
   FolderInput,
   FolderPlus,
   Heart,
@@ -19,7 +22,11 @@ import {
 import type { ContextMenuEntry } from '../components/ContextMenu';
 import type { ExportTarget } from '../components/ExportModal';
 import { api } from './api';
-import { mediaOriginalUrl } from './format';
+import {
+  mediaLiveBundleUrl,
+  mediaLiveVideoUrl,
+  mediaOriginalUrl,
+} from './format';
 import type {
   ActiveFolderSelection,
   BatchActionType,
@@ -94,10 +101,12 @@ export interface BuildContextMenuArgs {
   ) => Promise<void>;
   onRequestPurge: (ids: number[]) => void;
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
+  onOpenLightboxCrop?: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onOpenCompare: (ids: number[]) => void;
   onOpenBatchDate: (ids: number[], sample: MediaItem) => void;
   onPatchRotated: (updated: MediaItem) => void;
   onNotify: (msg: string) => void;
+  isSelectionInLockedFolder?: boolean;
 }
 
 export function buildContextMenuView(
@@ -121,10 +130,12 @@ export function buildContextMenuView(
     onRunBatch,
     onRequestPurge,
     onOpenLightbox,
+    onOpenLightboxCrop,
     onOpenCompare,
     onOpenBatchDate,
     onPatchRotated,
     onNotify,
+    isSelectionInLockedFolder = false,
   } = args;
 
   if (!contextMenu) return null;
@@ -362,13 +373,44 @@ export function buildContextMenuView(
         }),
     });
     if (!isMulti) {
+      if (item.hasLivePhoto) {
+        entries.push(
+          {
+            type: 'item',
+            label: '打包下载实况套装 (.zip)',
+            icon: <FolderArchive className="w-3.5 h-3.5 text-amber-500" />,
+            onClick: () => {
+              const a = document.createElement('a');
+              a.href = mediaLiveBundleUrl(item.id);
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+            },
+          },
+          {
+            type: 'item',
+            label: '仅下载实况视频 (.mov)',
+            icon: <Film className="w-3.5 h-3.5 text-emerald-500" />,
+            onClick: () => {
+              const a = document.createElement('a');
+              a.href = mediaLiveVideoUrl(item.id, undefined, {
+                download: true,
+                versionMs: item.mtimeMs,
+              });
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+            },
+          },
+        );
+      }
       entries.push({
         type: 'item',
-        label: '下载原文件',
+        label: item.hasLivePhoto ? '仅下载静态原图' : '下载原文件',
         icon: <Download className="w-3.5 h-3.5 text-zinc-500" />,
         onClick: () => {
           const a = document.createElement('a');
-          a.href = mediaOriginalUrl(item.id, true);
+          a.href = mediaOriginalUrl(item.id, true, undefined, item.mtimeMs);
           a.download = item.filename;
           document.body.appendChild(a);
           a.click();
@@ -479,32 +521,48 @@ export function buildContextMenuView(
       ? [
           {
             type: 'item' as const,
-            label: '顺时针旋转 90°',
-            icon: <RotateCw className="w-3.5 h-3.5 text-indigo-500" />,
-            onClick: async () => {
-              try {
-                const res = await api.rotateMedia(item.id, 90);
-                onPatchRotated(res.media);
-                onNotify(`已顺时针旋转 90°，原片已保存至同目录 ${res.originalBackup}`);
-              } catch (err) {
-                onNotify((err as Error).message);
-              }
-            },
+            label: '裁剪与翻转...',
+            icon: <Crop className="w-3.5 h-3.5 text-sky-500" />,
+            shortcut: 'C',
+            onClick: () =>
+              (onOpenLightboxCrop ?? onOpenLightbox)(item, orderedItems),
           },
-          {
-            type: 'item' as const,
-            label: '逆时针旋转 90°',
-            icon: <RotateCcw className="w-3.5 h-3.5 text-indigo-500" />,
-            onClick: async () => {
-              try {
-                const res = await api.rotateMedia(item.id, 270);
-                onPatchRotated(res.media);
-                onNotify(`已逆时针旋转 90°，原片已保存至同目录 ${res.originalBackup}`);
-              } catch (err) {
-                onNotify((err as Error).message);
-              }
-            },
-          },
+          ...(!item.hasLivePhoto
+            ? [
+                {
+                  type: 'item' as const,
+                  label: '顺时针旋转 90°',
+                  icon: <RotateCw className="w-3.5 h-3.5 text-indigo-500" />,
+                  onClick: async () => {
+                    try {
+                      const res = await api.rotateMedia(item.id, 90);
+                      onPatchRotated(res.media);
+                      onNotify(
+                        `已顺时针旋转 90°，原片已保存至同目录 ${res.originalBackup}`,
+                      );
+                    } catch (err) {
+                      onNotify((err as Error).message);
+                    }
+                  },
+                },
+                {
+                  type: 'item' as const,
+                  label: '逆时针旋转 90°',
+                  icon: <RotateCcw className="w-3.5 h-3.5 text-indigo-500" />,
+                  onClick: async () => {
+                    try {
+                      const res = await api.rotateMedia(item.id, 270);
+                      onPatchRotated(res.media);
+                      onNotify(
+                        `已逆时针旋转 90°，原片已保存至同目录 ${res.originalBackup}`,
+                      );
+                    } catch (err) {
+                      onNotify((err as Error).message);
+                    }
+                  },
+                },
+              ]
+            : []),
         ]
       : []),
     { type: 'divider' },
@@ -524,29 +582,64 @@ export function buildContextMenuView(
             : item.filename.replace(/\.[^.]+$/, ''),
         }),
     },
-    {
-      type: 'item',
-      label: '局域网分享...',
-      icon: <Share2 className="w-3.5 h-3.5 text-emerald-500" />,
-      onClick: () =>
-        onOpenShare({
-          shareType: 'selection',
-          mediaIds: targetIds,
-          defaultTitle: isMulti
-            ? `精选照片分享 (${targetIds.length}项)`
-            : item.filename,
-        }),
-    },
+    ...(!isSelectionInLockedFolder
+      ? [
+          {
+            type: 'item' as const,
+            label: '局域网分享...',
+            icon: <Share2 className="w-3.5 h-3.5 text-emerald-500" />,
+            onClick: () =>
+              onOpenShare({
+                shareType: 'selection' as const,
+                mediaIds: targetIds,
+                defaultTitle: isMulti
+                  ? `精选照片分享 (${targetIds.length}项)`
+                  : item.filename,
+              }),
+          },
+        ]
+      : []),
   );
 
   if (!isMulti) {
+    if (item.hasLivePhoto) {
+      entries.push(
+        {
+          type: 'item',
+          label: '打包下载实况套装 (.zip)',
+          icon: <FolderArchive className="w-3.5 h-3.5 text-amber-500" />,
+          onClick: () => {
+            const a = document.createElement('a');
+            a.href = mediaLiveBundleUrl(item.id);
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          },
+        },
+        {
+          type: 'item',
+          label: '仅下载实况视频 (.mov)',
+          icon: <Film className="w-3.5 h-3.5 text-emerald-500" />,
+          onClick: () => {
+            const a = document.createElement('a');
+            a.href = mediaLiveVideoUrl(item.id, undefined, {
+              download: true,
+              versionMs: item.mtimeMs,
+            });
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          },
+        },
+      );
+    }
     entries.push({
       type: 'item',
-      label: '下载原文件',
+      label: item.hasLivePhoto ? '仅下载静态原图' : '下载原文件',
       icon: <Download className="w-3.5 h-3.5 text-zinc-500" />,
       onClick: () => {
         const a = document.createElement('a');
-        a.href = mediaOriginalUrl(item.id, true);
+        a.href = mediaOriginalUrl(item.id, true, undefined, item.mtimeMs);
         a.download = item.filename;
         document.body.appendChild(a);
         a.click();

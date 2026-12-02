@@ -14,7 +14,7 @@ import type {
 } from '../types.js';
 import { rootAvailable } from './libraryRoots.js';
 import { buildPrivacySqlCondition } from './folderPrivacy.js';
-import { computeQuickHash } from './hash.js';
+import { computeQuickHash, fileIdentity } from './hash.js';
 import { resolveSafeMediaPath } from './osTrash.js';
 
 const inFlightFullHashes = new Map<string, Promise<string>>();
@@ -84,7 +84,7 @@ export async function findDuplicateInLibrary(
       AND (m.live_photo_rel_path IS NOT NULL) = ? ${extraSql}
   `).all(fileSize, quickHash, liveFile ? 1 : 0, ...scope.params, ...lockCond.params);
   for (const row of candidates) {
-    const identity = await storedIdentity(db, row);
+    const identity = await storedIdentity(row);
     if (identity?.key === contentKey) {
       return { isDuplicate: true, quickHash, fullHash, contentKey, match: {
         id: toNumber(row.id), libraryName: String(row.library_name), folderPath: String(row.folder_path),
@@ -95,18 +95,19 @@ export async function findDuplicateInLibrary(
   return { isDuplicate: false, quickHash, fullHash, contentKey, match: null };
 }
 
-async function storedIdentity(db: DatabaseSync, row: Record<string, unknown>) {
+async function storedIdentity(row: Record<string, unknown>) {
   try {
     const root = String(row.root_path);
     if (!rootAvailable(root, row.root_identity)) return null;
     const primary = resolveSafeMediaPath(root, String(row.rel_path));
-    const stat = await fs.promises.stat(primary, { bigint: true });
-    const hash = await computeFullHash(primary);
+    const { hash, stat } = await fileIdentity(primary);
+    // Duplicate discovery reads the current filesystem. It cannot assign those bytes to
+    // a different indexed revision or change the catalog's existing identity.
+    if (row.full_hash && row.full_hash !== hash) return null;
     const live = row.live_photo_rel_path ? resolveSafeMediaPath(root, String(row.live_photo_rel_path)) : null;
-    const key = live ? hash + ':' + await computeFullHash(live) : hash;
-    if (row.full_hash !== hash) db.prepare('UPDATE media SET full_hash = ? WHERE id = ?').run(hash, toNumber(row.id));
-    const motion = live ? await fs.promises.stat(live, { bigint: true }) : null;
-    const physical = motion ? `${stat.dev}:${stat.ino}/${motion.dev}:${motion.ino}` : `${stat.dev}:${stat.ino}`;
+    const motion = live ? await fileIdentity(live) : null;
+    const key = motion ? `${hash}:${motion.hash}` : hash;
+    const physical = motion ? `${stat.dev}:${stat.ino}/${motion.stat.dev}:${motion.stat.ino}` : `${stat.dev}:${stat.ino}`;
     return { key, physical };
   } catch {
     return null;
@@ -178,7 +179,7 @@ export async function verifyDuplicateGroupsInLibrary(
     const byFullHash = new Map<string, DuplicateMediaItem[]>();
     const physicalFiles = new Set<string>();
     for (const row of rows) {
-      const identity = await storedIdentity(db, row);
+      const identity = await storedIdentity(row);
       if (!identity || physicalFiles.has(identity.physical)) continue;
       physicalFiles.add(identity.physical);
       const fullHash = identity.key;
@@ -211,20 +212,21 @@ export async function verifyDuplicateGroupsInLibrary(
   return verifiedGroups;
 }
 
-function hammingDistance64(a: bigint, b: bigint): number {
-  let x = a ^ b;
-  let dist = 0;
-  while (x > 0n) {
-    x &= x - 1n;
-    dist++;
-  }
-  return dist;
+function countBits32(value: number): number {
+  // Count set bits in pairs, then nibbles, then sum all four byte counts.
+  value -= (value >>> 1) & 0x55555555;
+  value = (value & 0x33333333) + ((value >>> 2) & 0x33333333);
+  value = (value + (value >>> 4)) & 0x0f0f0f0f;
+  return Math.imul(value, 0x01010101) >>> 24;
 }
 
 /**
  * Groups visually similar / burst photos using 64-bit dHash perceptual fingerprints,
  * excluding byte-identical files (already covered by exact duplicates).
  */
+export const SIMILAR_CANDIDATE_LIMIT = 8000;
+export const SIMILAR_NEIGHBORS = 249;
+
 export function findSimilarGroupsInLibrary(
   db: DatabaseSync,
   maxDistance = 8,
@@ -252,10 +254,10 @@ export function findSimilarGroupsInLibrary(
       WHERE m.deleted_at IS NULL
         AND m.media_type = 'photo'
         AND m.phash IS NOT NULL
-        AND LENGTH(m.phash) = 16
+        AND LENGTH(m.phash) = 16 AND m.phash NOT GLOB '*[^0-9A-Fa-f]*'
         ${libSql}
       ORDER BY m.taken_at_ts DESC, m.id DESC
-      LIMIT 8000
+      LIMIT ${SIMILAR_CANDIDATE_LIMIT}
       `,
     )
     .all(...libCond.params, ...privCond.params) as Array<Record<string, unknown>>;
@@ -263,7 +265,8 @@ export function findSimilarGroupsInLibrary(
   if (rows.length < 2) return [];
 
   interface Candidate {
-    hash: bigint;
+    high: number;
+    low: number;
     phashHex: string;
     quickHash: string | null;
     item: DuplicateMediaItem;
@@ -272,41 +275,33 @@ export function findSimilarGroupsInLibrary(
   const candidates: Candidate[] = [];
   for (const r of rows) {
     const hex = String(r.phash);
-    try {
-      const hash = BigInt(`0x${hex}`);
-      candidates.push({
-        hash,
-        phashHex: hex,
-        quickHash: r.quick_hash === null ? null : String(r.quick_hash),
-        item: {
-          ...mapMediaRow(r),
-          relPath: String(r.rel_path),
-          folderPath: String(r.folder_path),
-          libraryName: String(r.library_name),
-        },
-      });
-    } catch {
-      // ignore malformed phash
-    }
+    candidates.push({
+      high: Number.parseInt(hex.slice(0, 8), 16),
+      low: Number.parseInt(hex.slice(8), 16),
+      phashHex: hex,
+      quickHash: r.quick_hash === null ? null : String(r.quick_hash),
+      item: {
+        ...mapMediaRow(r),
+        relPath: String(r.rel_path),
+        folderPath: String(r.folder_path),
+        libraryName: String(r.library_name),
+      },
+    });
   }
 
   const visited = new Uint8Array(candidates.length);
   const groups: SimilarGroup[] = [];
-  // Compare within a sliding window (recent/nearby timestamps + exact phash bucket)
-  const WINDOW = 250;
-
-  // Also index by 16-bit prefix chunks (pigeonhole principle: <=8 bits diff guarantees >=1 of 4 16-bit chunks is <=2 bits, or exact match)
   for (let i = 0; i < candidates.length && groups.length < limit; i++) {
     if (visited[i]) continue;
     const anchor = candidates[i];
     const cluster: Candidate[] = [anchor];
     let worstDist = 0;
 
-    const maxJ = Math.min(candidates.length, i + WINDOW);
+    const maxJ = Math.min(candidates.length, i + 1 + SIMILAR_NEIGHBORS);
     for (let j = i + 1; j < maxJ; j++) {
       if (visited[j]) continue;
       const other = candidates[j];
-      const dist = hammingDistance64(anchor.hash, other.hash);
+      const dist = countBits32(anchor.high ^ other.high) + countBits32(anchor.low ^ other.low);
       if (dist <= maxDistance) {
         visited[j] = 1;
         cluster.push(other);

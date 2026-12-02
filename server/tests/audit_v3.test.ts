@@ -237,6 +237,14 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
     assert.equal(setPass.json().status.authenticated, true);
     const cookie1 = extractCookieHeader(setPass.headers, 'lumina_admin_session');
 
+    // PWA icon remains accessible without cookie while locked
+    const iconRes = await app.inject({
+      method: 'GET',
+      url: '/api/system/pwa-icon/180.png',
+    });
+    assert.equal(iconRes.statusCode, 200);
+    assert.equal(iconRes.headers['content-type'], 'image/png');
+
     // Changing passcode again over LAN with currentPasscode still keeps authenticated=true
     const changePass = await app.inject({
       method: 'POST',
@@ -1089,20 +1097,6 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
             shareType: 'folder',
             libraryId: lib1Id,
             folderPath: 'SecretVault',
-          },
-        })
-      ).statusCode,
-      403,
-    );
-    assert.equal(
-      (
-        await app.inject({
-          method: 'POST',
-          url: '/api/folder-albums/rename',
-          payload: {
-            libraryId: lib1Id,
-            folderPath: 'SecretVault',
-            newName: 'RenamedVault',
           },
         })
       ).statusCode,

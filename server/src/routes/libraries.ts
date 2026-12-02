@@ -1,7 +1,7 @@
 import { rootIdentity } from '../media/libraryRoots.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
@@ -10,6 +10,7 @@ import { getLibraries, reconcilePeopleIntegrity } from '../db/queries.js';
 import { invalidateFolderTreeCache } from '../media/folderAlbums.js';
 import { deleteCachedThumbs } from '../media/imagePipeline.js';
 import { isPathWithinAllowedRoots } from '../media/osTrash.js';
+import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import type { ScanManager } from '../media/scanner.js';
 import { getRequestAuth, getAllowedLibraryIds, isLibraryAllowed } from './auth.js';
 
@@ -19,10 +20,24 @@ export function registerLibraryRoutes(
   db: DatabaseSync,
   scanner: ScanManager,
   ai?: AiManager,
+  sessionStillCurrent?: (req: FastifyRequest) => boolean,
 ): void {
+  const manualScans = new Map<number, boolean>();
+  function queueManualScan(req: FastifyRequest, libraryId: number, forcePrune = false) {
+    const existing = manualScans.get(libraryId);
+    if (existing !== undefined) return existing || !forcePrune;
+    manualScans.set(libraryId, forcePrune);
+    void scanner.queueLibraryScan(libraryId, {
+      forcePrune,
+      beforeScan: () => (!sessionStillCurrent || sessionStillCurrent(req)) && isLibraryAllowed(req, libraryId),
+    }).catch((error) => {
+      req.log.error({ err: error }, 'Manual library scan failed');
+    }).finally(() => manualScans.delete(libraryId));
+    return true;
+  }
   app.get('/api/libraries', async (req) => {
     const allowed = getAllowedLibraryIds(req);
-    const list = getLibraries(db).filter((l) =>
+    const list = getLibraries(db, getUnlockedFolderKeys(req)).filter((l) =>
       allowed ? allowed.includes(l.id) : true,
     );
     return {
@@ -178,26 +193,20 @@ export function registerLibraryRoutes(
     }
     const forcePrune =
       req.query.forcePrune === '1' || req.query.forcePrune === 'true';
-    if (forcePrune && getRequestAuth(req)?.currentUser?.role !== 'admin') {
+    if (forcePrune && (getRequestAuth(req)?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null)) {
       return reply.code(403).send({ error: '清理缺失索引需要管理员权限' });
     }
-    scanner.queueLibraryScan(id, { forcePrune }).catch((err) => {
-      console.error('[libraries] Manual scan failed:', err);
-    });
+    if (!queueManualScan(req, id, forcePrune)) {
+      return reply.code(409).send({ error: '该图库正在扫描，请在完成后重试清理' });
+    }
     return { ok: true };
   });
 
   app.post('/api/libraries/scan-all', async (req) => {
-    const allowed = getAllowedLibraryIds(req);
-    if (allowed !== null) {
-      for (const libId of allowed) {
-        scanner.queueLibraryScan(libId).catch(() => {});
-      }
-      return { ok: true };
+    for (const row of db.prepare('SELECT id FROM libraries ORDER BY id').all()) {
+      const id = toNumber(row.id);
+      if (isLibraryAllowed(req, id)) queueManualScan(req, id);
     }
-    scanner.queueAllLibrariesScan().catch((err) => {
-      console.error('[libraries] Scan-all failed:', err);
-    });
     return { ok: true };
   });
 }

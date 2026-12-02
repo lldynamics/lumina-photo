@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Album,
   CalendarClock,
@@ -87,6 +87,7 @@ interface TopBarProps {
   tags: TagItem[];
   userRole?: UserRole;
   isAdmin?: boolean;
+  isSelectionInLockedFolder?: boolean;
 }
 
 function flattenAlbumOptions(
@@ -147,16 +148,42 @@ export const TopBar: React.FC<TopBarProps> = ({
   tags,
   userRole = 'admin',
   isAdmin: isAdminProp,
+  isSelectionInLockedFolder = false,
 }) => {
   const canEdit = userRole !== 'viewer';
   const isAdmin = isAdminProp ?? userRole === 'admin';
   const [activePopover, setActivePopover] = useState<
     'move' | 'album' | 'tag' | 'rate' | null
   >(null);
+  const actionClusterRef = useRef<HTMLDivElement | null>(null);
   const [moveMode, setMoveMode] = useState<'move' | 'copy'>('move');
   const [tagMode, setTagMode] = useState<'add' | 'remove'>('add');
   const [newSubName, setNewSubName] = useState('');
   const [newTagInput, setNewTagInput] = useState('');
+
+  useEffect(() => {
+    if (!activePopover) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (
+        actionClusterRef.current &&
+        !actionClusterRef.current.contains(ev.target as Node)
+      ) {
+        setActivePopover(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        setActivePopover(null);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [activePopover]);
 
   const flatFolders = useMemo(
     () => flattenFolderTrees(folderTrees),
@@ -182,7 +209,10 @@ export const TopBar: React.FC<TopBarProps> = ({
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 relative">
+        <div
+          ref={actionClusterRef}
+          className="flex flex-wrap items-center gap-1.5 relative"
+        >
           {!canEdit ? (
             <>
               <button
@@ -281,7 +311,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                             parentPath,
                             name,
                             moveMode,
-                          );
+                          ).catch(() => {});
                           setNewSubName('');
                           setActivePopover(null);
                         }}
@@ -558,14 +588,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={onShareSelection}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1"
-              >
-                <Share2 className="w-3.5 h-3.5 text-indigo-500" />
-                分享
-              </button>
+              {!isSelectionInLockedFolder && (
+                <button
+                  type="button"
+                  onClick={onShareSelection}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-indigo-500" />
+                  分享
+                </button>
+              )}
 
               <button
                 type="button"
@@ -734,6 +766,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         {canEdit &&
+          searchMode !== 'semantic' &&
           (mediaTypeFilter || minRating > 0 || screenshotsOnly || search.trim()) &&
           onSaveSmartAlbum && (
             <button

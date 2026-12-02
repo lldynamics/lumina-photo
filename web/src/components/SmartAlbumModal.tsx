@@ -69,7 +69,7 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
     setHasLivePhotoOnly(Boolean(f.hasLivePhotoOnly));
     setMinSizeMb(
       f.minFileSizeBytes
-        ? String(Math.round(f.minFileSizeBytes / (1024 * 1024)))
+        ? String(f.minFileSizeBytes / (1024 * 1024))
         : '',
     );
     setRecentDays(f.recentDays ? String(f.recentDays) : '');
@@ -81,7 +81,9 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
     setError(null);
   }, [open, editing, initialFilter]);
 
-  const modalRef = useModalFocus(open);
+  const modalRef = useModalFocus(open, () => {
+    if (!saving) onClose();
+  });
 
   if (!open) return null;
 
@@ -92,8 +94,32 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
       setError('请输入智能相册名称');
       return;
     }
+    if (dateFrom.trim() && dateTo.trim() && dateFrom.trim() > dateTo.trim()) {
+      setError('起始日期不能晚于结束日期');
+      return;
+    }
 
+    const seed = editing?.filter ?? initialFilter;
     const filter: MediaFilterParams = {};
+    if (seed?.matchNone) filter.matchNone = true;
+    if (seed?.personId) filter.personId = seed.personId;
+    if (seed?.inboxOnly) filter.inboxOnly = true;
+    if (seed?.maxFileSizeBytes) filter.maxFileSizeBytes = seed.maxFileSizeBytes;
+    if (seed?.libraryId !== undefined) {
+      filter.libraryId = seed.libraryId;
+    }
+    if (seed?.folderPath !== undefined) {
+      filter.folderPath = seed.folderPath;
+      if (seed.includeSubfolders !== undefined) {
+        filter.includeSubfolders = seed.includeSubfolders;
+      }
+    }
+    if (seed?.albumId !== undefined) {
+      filter.albumId = seed.albumId;
+      if (seed.includeSubAlbums !== undefined) {
+        filter.includeSubAlbums = seed.includeSubAlbums;
+      }
+    }
     if (mediaType === 'photo' || mediaType === 'video') {
       filter.mediaType = mediaType;
     }
@@ -117,6 +143,11 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
     if (tagPath.trim()) filter.tagPath = tagPath.trim();
     if (location.trim()) filter.location = location.trim();
     if (search.trim()) filter.search = search.trim();
+
+    if (Object.keys(filter).length === 0) {
+      setError('请至少设置一项筛选条件（如星级、类型、时间窗口、标签或关键词）');
+      return;
+    }
 
     setSaving(true);
     setError(null);

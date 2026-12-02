@@ -1,3 +1,4 @@
+import { intersectToolbarFilter } from './lib/timelineFilter';
 import {
   lazy,
   Suspense,
@@ -36,9 +37,11 @@ import {
 } from './lib/buildContextMenu';
 import { getUserPermissions } from './lib/permissions';
 import {
+  loadMapPreferences,
   loadUserPreferences,
   normalizeUserPreferences,
   resolveThemeIsDark,
+  saveMapPreferences,
   saveUserPreferences,
   type UserPreferences,
 } from './lib/preferences';
@@ -109,11 +112,12 @@ const TrashView = lazy(() =>
 );
 import { api } from './lib/api';
 import { findFolderNode } from './lib/folderTree';
-import { formatBytes } from './lib/format';
+import { formatBytes, formatTrashRestoreResult } from './lib/format';
 import type {
   ActiveFolderSelection,
   AlbumNode,
   BatchActionType,
+  BatchActionResult,
   GridDensity,
   MediaFilterParams,
   MediaItem,
@@ -154,7 +158,7 @@ export function App() {
 }
 
 function MainAlbumApp() {
-  const [preferences, setPreferences] = useState<UserPreferences>(() =>
+  const [sharedPreferences, setSharedPreferences] = useState<UserPreferences>(() =>
     loadUserPreferences(),
   );
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(
@@ -171,17 +175,9 @@ function MainAlbumApp() {
   }, []);
 
   const darkMode = resolveThemeIsDark(
-    preferences.themeMode,
+    sharedPreferences.themeMode,
     systemPrefersDark,
   );
-
-  const updatePreferences = useCallback((patch: Partial<UserPreferences>) => {
-    setPreferences((prev) => {
-      const next = normalizeUserPreferences({ ...prev, ...patch });
-      saveUserPreferences(next);
-      return next;
-    });
-  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -213,7 +209,39 @@ function MainAlbumApp() {
     setAiStatus,
     refreshMetadata,
     refreshLightweightStatsAndTags,
+    resetRealtimeState,
   } = useLibraryRealtime(triggerReload);
+
+  const mapUser = authStatus?.authenticated ? authStatus.currentUser : null;
+  const mapOwner = mapUser ? JSON.stringify([mapUser.id, mapUser.username]) : null;
+  const savedMapPreferences = useMemo(() => loadMapPreferences(mapOwner), [mapOwner]);
+  const [mapOverride, setMapOverride] = useState<{
+    owner: string; prefs: ReturnType<typeof loadMapPreferences>;
+  } | null>(null);
+  const preferences = { ...sharedPreferences,
+    ...(mapOverride && mapOverride.owner === mapOwner ? mapOverride.prefs : savedMapPreferences) };
+  const updatePreferences = useCallback((patch: Partial<UserPreferences>) => {
+    const { mapBasemap, mapCustomTileUrl, ...sharedPatch } = patch;
+    if (mapOwner && (mapBasemap !== undefined || mapCustomTileUrl !== undefined)) {
+      setMapOverride(current => {
+        const base = current?.owner === mapOwner ? current.prefs : savedMapPreferences;
+        const next = normalizeUserPreferences({
+          mapBasemap: mapBasemap ?? base.mapBasemap,
+          mapCustomTileUrl: mapCustomTileUrl ?? base.mapCustomTileUrl,
+        });
+        const prefs = { mapBasemap: next.mapBasemap, mapCustomTileUrl: next.mapCustomTileUrl };
+        saveMapPreferences(mapOwner, prefs);
+        return { owner: mapOwner, prefs };
+      });
+    }
+    if (Object.keys(sharedPatch).length) {
+      setSharedPreferences(prev => {
+        const next = normalizeUserPreferences({ ...prev, ...sharedPatch });
+        saveUserPreferences(next);
+        return next;
+      });
+    }
+  }, [mapOwner, savedMapPreferences]);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [folderPrivacyTarget, setFolderPrivacyTarget] =
@@ -267,11 +295,22 @@ function MainAlbumApp() {
 
   const [lightboxId, setLightboxId] = useState<number | null>(null);
   const [lightboxItems, setLightboxItems] = useState<MediaItem[]>([]);
+  const [lightboxBoundaryEnabled, setLightboxBoundaryEnabled] = useState(true);
+  const [lightboxInitialCrop, setLightboxInitialCrop] = useState(false);
   const timelineBucketsRef = useRef<{
     buckets: TimelineBucket[];
     filter: MediaFilterParams;
     prefetching: Set<string>;
   }>({ buckets: [], filter: {}, prefetching: new Set() });
+  const semanticAbortRef = useRef<AbortController | null>(null);
+  const semanticSeqRef = useRef(0);
+  const viewExport = useRef<Pick<ExportTarget, 'scope' | 'mediaIds' | 'filter'> | null>(null);
+  const rememberExportIds = useCallback((ids: number[] | null) => {
+    viewExport.current = ids ? { scope: 'selection', mediaIds: [...new Set(ids)] } : null;
+  }, []);
+  const rememberMapFilter = useCallback((filter: MediaFilterParams | null) => {
+    viewExport.current = filter ? { scope: 'filter', filter } : null;
+  }, []);
 
   const [importOpen, setImportOpen] = useState(false);
   const [importDefaultTarget, setImportDefaultTarget] =
@@ -313,13 +352,89 @@ function MainAlbumApp() {
   } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
+      toastTimerRef.current = null;
     }, 3500);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      semanticAbortRef.current?.abort();
+    };
+  }, []);
+
+  const openLightbox = useCallback(
+    (
+      item: MediaItem,
+      list: MediaItem[],
+      opts?: { boundary?: boolean; crop?: boolean },
+    ) => {
+      setLightboxItems(list);
+      setLightboxBoundaryEnabled(opts?.boundary ?? true);
+      setLightboxInitialCrop(Boolean(opts?.crop));
+      setLightboxId(item.id);
+    },
+    [],
+  );
+
+  const clearSensitiveClientState = useCallback((fullReset = false) => {
+    setSelectedIds(new Set());
+    lastClickedIdRef.current = null;
+    viewExport.current = null;
+    loadedItemMapRef.current.clear();
+    setLightboxId(null);
+    setLightboxItems([]);
+    setLightboxInitialCrop(false);
+    setCompareItems(null);
+    setBatchDateState(null);
+    setExportOpen(false);
+    setExportTarget(null);
+    setShareOpen(false);
+    setShareTarget(null);
+    setFolderPickerState(null);
+    setContextMenu(null);
+    setPurgeTarget(null);
+    timelineBucketsRef.current = {
+      buckets: [],
+      filter: {},
+      prefetching: new Set(),
+    };
+    semanticAbortRef.current?.abort();
+    semanticSeqRef.current += 1;
+    setSemanticResult(null);
+    setSemanticQuery('');
+    setSemanticSourceItem(null);
+    setSemanticError(null);
+    setSemanticLoading(false);
+    if (fullReset) {
+      setActiveFolder(null);
+      setActiveAlbumId(null);
+      setActivePersonId(null);
+      setActiveSmartAlbumId(null);
+      setActiveTagPath(null);
+      setSearchInput('');
+      setDebouncedSearch('');
+      setSearchMode('keyword');
+      setSection('all');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authStatus && authStatus.authRequired && !authStatus.authenticated) {
+      clearSensitiveClientState(true);
+    }
+  }, [authStatus?.authRequired, authStatus?.authenticated, clearSensitiveClientState]);
 
   useNavHistory({
     section,
@@ -345,48 +460,82 @@ function MainAlbumApp() {
     return () => clearTimeout(t);
   }, [searchInput]);
 
-  const runSemanticSearch = useCallback(
-    async (rawQuery: string) => {
-      const q = rawQuery.trim();
-      setSection('semantic');
-      setSearchMode('semantic');
-      setSemanticSourceItem(null);
-      setSemanticQuery(q);
-      setSemanticError(null);
-      if (!q) {
-        setSemanticResult(null);
-        setTotalCount(0);
-        return;
-      }
-      setSemanticLoading(true);
-      try {
-        const res = await api.semanticSearch(q, 60);
-        setSemanticResult(res);
-        setTotalCount(res.items.length);
-      } catch (err) {
-        setSemanticError((err as Error).message || 'AI 语义搜索失败');
-      } finally {
+  const runSemanticSearch = useCallback(async (rawQuery: string) => {
+    const q = rawQuery.trim();
+    semanticAbortRef.current?.abort();
+    const seq = ++semanticSeqRef.current;
+    setSection('semantic');
+    setSearchMode('semantic');
+    setSemanticSourceItem(null);
+    setSemanticQuery(q);
+    setSemanticError(null);
+    setSemanticResult(null);
+    setTotalCount(0);
+    setSelectedIds(new Set());
+    loadedItemMapRef.current.clear();
+    if (!q) {
+      setSemanticLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    semanticAbortRef.current = ctrl;
+    setSemanticLoading(true);
+    try {
+      const res = await api.semanticSearch(q, 60, ctrl.signal);
+      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
+      setSemanticResult(res);
+      setTotalCount(res.items.length);
+      const map = new Map<number, MediaItem>();
+      for (const row of res.items) map.set(row.media.id, row.media);
+      loadedItemMapRef.current = map;
+    } catch (err) {
+      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
+      if ((err as Error).name === 'AbortError') return;
+      setSemanticError((err as Error).message || 'AI 语义搜索失败');
+    } finally {
+      if (seq === semanticSeqRef.current) {
         setSemanticLoading(false);
       }
-    },
-    [],
-  );
+    }
+  }, []);
+
+  const refreshAfterPrivacyChange = useCallback(() => {
+    clearSensitiveClientState(false);
+    if (section === 'semantic' && semanticQuery) void runSemanticSearch(semanticQuery);
+    else if (section === 'semantic') setTotalCount(0);
+  }, [section, semanticQuery, runSemanticSearch, clearSensitiveClientState]);
 
   const handleFindVisualSimilar = useCallback(async (item: MediaItem) => {
+    semanticAbortRef.current?.abort();
+    const seq = ++semanticSeqRef.current;
+    const ctrl = new AbortController();
+    semanticAbortRef.current = ctrl;
     setSection('semantic');
     setSearchMode('semantic');
     setSemanticSourceItem(item);
     setSemanticQuery('');
     setSemanticError(null);
+    setSemanticResult(null);
+    setTotalCount(0);
+    setSelectedIds(new Set());
+    loadedItemMapRef.current.clear();
     setSemanticLoading(true);
     try {
-      const res = await api.findSimilarVisual(item.id, 30);
+      const res = await api.findSimilarVisual(item.id, 30, ctrl.signal);
+      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
       setSemanticResult(res);
       setTotalCount(res.items.length);
+      const map = new Map<number, MediaItem>();
+      for (const row of res.items) map.set(row.media.id, row.media);
+      loadedItemMapRef.current = map;
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== semanticSeqRef.current) return;
+      if ((err as Error).name === 'AbortError') return;
       setSemanticError((err as Error).message || '以图搜图失败');
     } finally {
-      setSemanticLoading(false);
+      if (seq === semanticSeqRef.current) {
+        setSemanticLoading(false);
+      }
     }
   }, []);
 
@@ -406,10 +555,16 @@ function MainAlbumApp() {
     section,
     activeFolder?.libraryId,
     activeFolder?.folderPath,
+    includeSubfolders,
     activeAlbumId,
     activePersonId,
     activeSmartAlbumId,
     activeTagPath,
+    mediaTypeFilter,
+    minRating,
+    screenshotsOnly,
+    debouncedSearch,
+    searchMode,
   ]);
 
   const activeSmartAlbum = useMemo(
@@ -418,14 +573,11 @@ function MainAlbumApp() {
   );
 
   const baseFilter = useMemo<MediaFilterParams>(() => {
-    const f: MediaFilterParams =
-      section === 'smartAlbum' && activeSmartAlbum
-        ? { ...activeSmartAlbum.filter }
-        : {};
-    if (mediaTypeFilter) f.mediaType = mediaTypeFilter;
-    if (minRating > 0) f.minRating = minRating;
-    if (screenshotsOnly) f.screenshotsOnly = true;
-    if (debouncedSearch && searchMode === 'keyword') f.search = debouncedSearch;
+    const f = intersectToolbarFilter(
+      section === 'smartAlbum' ? activeSmartAlbum?.filter : undefined,
+      { mediaType: mediaTypeFilter || undefined, minRating, screenshotsOnly,
+        search: searchMode === 'keyword' ? debouncedSearch : '' },
+    );
 
     if (section === 'inbox') f.inboxOnly = true;
     else if (section === 'favorites') f.favoriteOnly = true;
@@ -616,10 +768,19 @@ function MainAlbumApp() {
   }, []);
 
   const openCompareForIds = useCallback(
-    (ids: number[]) => {
+    async (ids: number[]) => {
+      const targetSlice = ids.slice(0, 4);
       const list: MediaItem[] = [];
-      for (const id of ids.slice(0, 4)) {
-        const it = loadedItemMapRef.current.get(id);
+      for (const id of targetSlice) {
+        let it = loadedItemMapRef.current.get(id);
+        if (!it) {
+          try {
+            it = await api.getMediaDetail(id);
+            loadedItemMapRef.current.set(id, it);
+          } catch {
+            // ignore missing or locked item
+          }
+        }
         if (it && it.mediaType === 'photo') list.push(it);
       }
       if (list.length < 2) {
@@ -641,6 +802,16 @@ function MainAlbumApp() {
     [],
   );
 
+  const showTrashRestoreResult = useCallback((result: BatchActionResult) => {
+    if (result.restoreIssues?.length) {
+      const restored = new Set(result.restoredIds);
+      setSelectedIds(current => new Set([...current].filter(id => !restored.has(id))));
+    } else {
+      setSelectedIds(new Set());
+    }
+    showToast(formatTrashRestoreResult(result));
+  }, [showToast]);
+
   const runBatchOnIds = useCallback(
     async (
       ids: number[],
@@ -648,27 +819,32 @@ function MainAlbumApp() {
       extra?: { rating?: number; albumId?: number; tagPath?: string },
     ) => {
       if (ids.length === 0) return;
-      const res = await api.batchMedia({
-        mediaIds: ids,
-        action,
-        ...extra,
-      });
-      setStats(res.stats);
-      setSelectedIds(new Set());
-      setReloadToken((t) => t + 1);
-      void refreshMetadata();
+      try {
+        const res = await api.batchMedia({
+          mediaIds: ids,
+          action,
+          ...extra,
+        });
+        setStats(res.stats);
+        if (action === 'restore') showTrashRestoreResult(res);
+        else setSelectedIds(new Set());
+        setReloadToken((t) => t + 1);
+        void refreshMetadata();
 
-      if (action === 'trash') showToast(`已将 ${ids.length} 项移入回收站`);
-      else if (action === 'restore') showToast(`已恢复 ${ids.length} 项`);
-      else if (action === 'favorite') showToast(`已收藏 ${ids.length} 项`);
-      else if (action === 'unfavorite') showToast('已取消收藏');
-      else if (action === 'rate')
-        showToast(extra?.rating ? `已设为 ${extra.rating} 星` : '已清除评分');
-      else if (action === 'addTag') showToast('已批量添加标签');
-      else if (action === 'removeTag') showToast('已批量移除标签');
-      else if (action === 'addToAlbum') showToast('已加入虚拟精选集');
+        if (action === 'trash') showToast(`已将 ${res.affected} 项移入回收站`);
+        else if (action === 'favorite') showToast(`已收藏 ${ids.length} 项`);
+        else if (action === 'unfavorite') showToast('已取消收藏');
+        else if (action === 'rate')
+          showToast(extra?.rating ? `已设为 ${extra.rating} 星` : '已清除评分');
+        else if (action === 'addTag') showToast('已批量添加标签');
+        else if (action === 'removeTag') showToast('已批量移除标签');
+        else if (action === 'addToAlbum') showToast('已加入虚拟精选集');
+        else if (action === 'removeFromAlbum') showToast('已从虚拟精选集移除');
+      } catch (err) {
+        showToast((err as Error).message || '批量操作失败');
+      }
     },
-    [refreshMetadata, showToast],
+    [refreshMetadata, showToast, showTrashRestoreResult],
   );
 
   const handleBatchAction = async (
@@ -847,6 +1023,7 @@ function MainAlbumApp() {
           );
           setFolderTrees(res.libraries);
           setStats(res.stats);
+          setSelectedIds(new Set());
           setReloadToken((t) => t + 1);
           if (
             section === 'folderAlbum' &&
@@ -882,24 +1059,24 @@ function MainAlbumApp() {
   };
 
   const openExportForCurrentView = () => {
-    if (section === 'folderAlbum' && activeFolder) {
-      const label =
-        activeFolder.folderPath ||
-        currentFolderInfo?.libraryName ||
-        '相册目录';
-      setExportTarget({
-        label: `相册文件夹：${label}`,
-        scope: 'folder',
-        libraryId: activeFolder.libraryId,
-        folderPath: activeFolder.folderPath,
-        includeSubfolders,
-        defaultZipName: label.split('/').pop() || '自己用的一个相册',
-      });
+    if (section === 'semantic') {
+      const ids = semanticResult?.items.map(({ media }) => media.id) ?? [];
+      if (!ids.length || semanticLoading) return showToast('请先取得搜索结果');
+      setExportTarget({ scope: 'selection', mediaIds: ids, label: `搜索结果（${ids.length} 项）`, defaultZipName: '搜索结果' });
+    } else if (['duplicates', 'map', 'storage'].includes(section)) {
+      const target = viewExport.current;
+      if (!target) return showToast('请等待当前视图加载完成');
+      const count = target.mediaIds?.length ?? totalCount;
+      if (!count) return showToast('当前视图没有可导出的照片');
+      setExportTarget({ ...target, label: `${sectionTitle}（${count} 项）`, expectedCount: count, defaultZipName: sectionTitle });
+    } else if (section === 'people' && activePersonId === null) {
+      return showToast('请先打开需要导出的人物相册');
     } else {
       setExportTarget({
         label: `${sectionTitle}（当前筛选结果，共 ${totalCount} 项）`,
         scope: 'filter',
         filter: baseFilter,
+        expectedCount: totalCount,
         defaultZipName: sectionTitle || '自己用的一个相册导出',
       });
     }
@@ -998,6 +1175,7 @@ function MainAlbumApp() {
     async (libraryId: number, folderPath: string) => {
       try {
         const res = await api.lockFolder({ libraryId, folderPath });
+        refreshAfterPrivacyChange();
         setFolderTrees(res.libraries);
         setPrivacyRefreshNonce((n) => n + 1);
         setReloadToken((t) => t + 1);
@@ -1007,8 +1185,15 @@ function MainAlbumApp() {
         showToast((err as Error).message || '上锁失败');
       }
     },
-    [setFolderTrees, refreshMetadata, showToast],
+    [refreshAfterPrivacyChange, setFolderTrees, refreshMetadata, showToast],
   );
+
+  const isViewingLockedFolder = useMemo(() => {
+    if (section !== 'folderAlbum' || !activeFolder) return false;
+    const lib = folderTrees.find((t) => t.libraryId === activeFolder.libraryId);
+    if (!activeFolder.folderPath) return Boolean(lib?.isLocked);
+    return Boolean(lib?.isLocked || currentFolderInfo?.node?.effectiveLocked);
+  }, [section, activeFolder, folderTrees, currentFolderInfo]);
 
   const contextMenuView = useMemo(
     () =>
@@ -1017,6 +1202,7 @@ function MainAlbumApp() {
         section,
         canEdit,
         isAdmin,
+        isSelectionInLockedFolder: isViewingLockedFolder,
         onCloseMenu: () => setContextMenu(null),
         onOpenExport: (target) => {
           setExportTarget(target);
@@ -1054,12 +1240,32 @@ function MainAlbumApp() {
         onRunBatch: runBatchOnIds,
         onRequestPurge: setPurgeTarget,
         onOpenLightbox: (item, orderedItems) => {
-          setLightboxItems(orderedItems);
-          setLightboxId(item.id);
+          openLightbox(item, orderedItems, {
+            boundary: !['storage', 'semantic', 'duplicates'].includes(section),
+          });
         },
-        onOpenCompare: openCompareForIds,
+        onOpenLightboxCrop: (item, orderedItems) => {
+          openLightbox(item, orderedItems, {
+            boundary: !['storage', 'semantic', 'duplicates'].includes(section),
+            crop: true,
+          });
+        },
+        onOpenCompare: (ids) => void openCompareForIds(ids),
         onOpenBatchDate: openBatchDateForIds,
         onPatchRotated: (media) => {
+          loadedItemMapRef.current.set(media.id, media);
+          setSemanticResult((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((x) =>
+                    x.media.id === media.id
+                      ? { ...x, media: { ...x.media, ...media } }
+                      : x,
+                  ),
+                }
+              : null,
+          );
           mutationSeqRef.current += 1;
           setInlineMutation({
             seq: mutationSeqRef.current,
@@ -1069,8 +1275,11 @@ function MainAlbumApp() {
               width: media.width,
               height: media.height,
               mtimeMs: media.mtimeMs,
+              thumbhash: media.thumbhash,
+              fileSize: media.fileSize,
             },
           });
+          void refreshLightweightStatsAndTags();
         },
         onNotify: showToast,
       }),
@@ -1079,10 +1288,13 @@ function MainAlbumApp() {
       section,
       canEdit,
       isAdmin,
+      isViewingLockedFolder,
+      openLightbox,
       runBatchOnIds,
       openBatchDateForIds,
       openCompareForIds,
       openFolderPrivacy,
+      refreshLightweightStatsAndTags,
       showToast,
     ],
   );
@@ -1165,8 +1377,7 @@ function MainAlbumApp() {
       canShareAlbum={canShareAlbum}
       onSelectFolder={setActiveFolder}
       onOpenLightbox={(item, list) => {
-        setLightboxItems(list);
-        setLightboxId(item.id);
+        openLightbox(item, list, { boundary: false });
       }}
       onExportCurrent={openExportForCurrentView}
       onShareAlbum={(albumId, name) => {
@@ -1203,6 +1414,8 @@ function MainAlbumApp() {
       <AdminLoginGate
         authStatus={authStatus}
         onUnlocked={(st) => {
+          clearSensitiveClientState(true);
+          resetRealtimeState();
           setAuthStatus(st);
           void refreshMetadata();
         }}
@@ -1213,6 +1426,8 @@ function MainAlbumApp() {
   const handleLogout = async () => {
     try {
       const res = await api.logoutAdmin();
+      clearSensitiveClientState(true);
+      resetRealtimeState();
       setAuthStatus(res.status);
       setSettingsTab(null);
       showToast('已退出登录');
@@ -1479,18 +1694,22 @@ function MainAlbumApp() {
             newName,
             mode,
           ) => {
-            const created = await api.createFolderAlbum(
-              libId,
-              parentPath,
-              newName,
-            );
-            setFolderTrees(created.libraries);
-            await handleMoveMediaToFolder(
-              Array.from(selectedIds),
-              created.libraryId,
-              created.folderPath,
-              mode,
-            );
+            try {
+              const created = await api.createFolderAlbum(
+                libId,
+                parentPath,
+                newName,
+              );
+              setFolderTrees(created.libraries);
+              await handleMoveMediaToFolder(
+                Array.from(selectedIds),
+                created.libraryId,
+                created.folderPath,
+                mode,
+              );
+            } catch (err) {
+              showToast((err as Error).message || '新建并移动失败');
+            }
           }}
           onShareSelection={() => {
             setShareTarget({
@@ -1511,7 +1730,7 @@ function MainAlbumApp() {
             setExportOpen(true);
           }}
           onCompareSelection={() =>
-            openCompareForIds(Array.from(selectedIds))
+            void openCompareForIds(Array.from(selectedIds))
           }
           onBatchDateSelection={() =>
             openBatchDateForIds(Array.from(selectedIds))
@@ -1535,6 +1754,7 @@ function MainAlbumApp() {
           tags={tags}
           userRole={userRole}
           isAdmin={isAdmin}
+          isSelectionInLockedFolder={isViewingLockedFolder}
         />
 
         <ErrorBoundary
@@ -1585,11 +1805,14 @@ function MainAlbumApp() {
             }
           >
             <MapView
+              onExportFilter={rememberMapFilter}
               onBucketsLoaded={rememberTimeline}
               baseFilter={baseFilter}
               density={density}
               reloadToken={reloadToken}
+              inlineMutation={inlineMutation}
               selectedIds={selectedIds}
+              keyboardSelectionEnabled={!anyOverlayOpen}
               basemap={preferences.mapBasemap}
               customTileUrl={preferences.mapCustomTileUrl}
               onChangeBasemap={(mode) =>
@@ -1599,9 +1822,10 @@ function MainAlbumApp() {
               onToggleSelect={handleToggleSelect}
               onSelectMultiple={handleSelectMultiple}
               onReplaceSelection={setSelectedIds}
+              onClearSelection={() => setSelectedIds(new Set())}
+              onLoadedItemsChange={handleLoadedItemsChange}
               onOpenLightbox={(item, list) => {
-                setLightboxItems(list);
-                setLightboxId(item.id);
+                openLightbox(item, list, { boundary: true });
               }}
               onContextMenuTile={handleContextMenuTile}
               onTotalCountChange={setTotalCount}
@@ -1623,13 +1847,16 @@ function MainAlbumApp() {
               baseFilter={baseFilter}
               density={density}
               reloadToken={reloadToken}
+              inlineMutation={inlineMutation}
               selectedIds={selectedIds}
+              keyboardSelectionEnabled={!anyOverlayOpen}
               onToggleSelect={handleToggleSelect}
               onSelectMultiple={handleSelectMultiple}
               onReplaceSelection={setSelectedIds}
+              onClearSelection={() => setSelectedIds(new Set())}
+              onLoadedItemsChange={handleLoadedItemsChange}
               onOpenLightbox={(item, list) => {
-                setLightboxItems(list);
-                setLightboxId(item.id);
+                openLightbox(item, list, { boundary: true });
               }}
               onContextMenuTile={handleContextMenuTile}
               onTotalCountChange={setTotalCount}
@@ -1667,8 +1894,7 @@ function MainAlbumApp() {
                 void runSemanticSearch(q);
               }}
               onOpenLightbox={(item, list) => {
-                setLightboxItems(list);
-                setLightboxId(item.id);
+                openLightbox(item, list, { boundary: false });
               }}
               onContextMenuTile={handleContextMenuTile}
               onOpenAiModal={() => openSettings('ai')}
@@ -1687,16 +1913,21 @@ function MainAlbumApp() {
             }
           >
             <StorageView
+              onExportIds={rememberExportIds}
               reloadToken={reloadToken}
               onTrashIds={async (ids) => {
-                await api.batchMedia({ mediaIds: ids, action: 'trash' });
-                setReloadToken((t) => t + 1);
-                void refreshMetadata();
-                showToast(`已将 ${ids.length} 个大文件移入回收站`);
+                try {
+                  await api.batchMedia({ mediaIds: ids, action: 'trash' });
+                  setReloadToken((t) => t + 1);
+                  void refreshMetadata();
+                  showToast(`已将 ${ids.length} 个大文件移入回收站`);
+                } catch (err) {
+                  showToast((err as Error).message || '移入回收站失败');
+                  throw err;
+                }
               }}
               onOpenLightbox={(item, list) => {
-                setLightboxItems(list);
-                setLightboxId(item.id);
+                openLightbox(item, list, { boundary: false });
               }}
               onTotalCountChange={setTotalCount}
               readOnly={!canEdit}
@@ -1722,13 +1953,16 @@ function MainAlbumApp() {
               baseFilter={baseFilter}
               density={density}
               reloadToken={reloadToken}
+              inlineMutation={inlineMutation}
               selectedIds={selectedIds}
+              keyboardSelectionEnabled={!anyOverlayOpen}
               onToggleSelect={handleToggleSelect}
               onSelectMultiple={handleSelectMultiple}
               onReplaceSelection={setSelectedIds}
+              onClearSelection={() => setSelectedIds(new Set())}
+              onLoadedItemsChange={handleLoadedItemsChange}
               onOpenLightbox={(item, list) => {
-                setLightboxItems(list);
-                setLightboxId(item.id);
+                openLightbox(item, list, { boundary: true });
               }}
               onContextMenuTile={handleContextMenuTile}
               onTotalCountChange={setTotalCount}
@@ -1740,7 +1974,7 @@ function MainAlbumApp() {
                 setStats(res.stats);
                 setReloadToken((t) => t + 1);
                 void refreshMetadata();
-                showToast(`已恢复全部 ${res.affected} 个项目`);
+                showTrashRestoreResult(res);
               }}
               onPurgeConfirm={handlePurgeConfirm}
               purgeTarget={purgeTarget}
@@ -1758,16 +1992,21 @@ function MainAlbumApp() {
             }
           >
             <DuplicatesView
+              onExportIds={rememberExportIds}
               reloadToken={reloadToken}
               onTrashIds={async (ids) => {
-                await api.batchMedia({ mediaIds: ids, action: 'trash' });
-                setReloadToken((t) => t + 1);
-                void refreshMetadata();
-                showToast(`已将 ${ids.length} 个项目移入回收站`);
+                try {
+                  await api.batchMedia({ mediaIds: ids, action: 'trash' });
+                  setReloadToken((t) => t + 1);
+                  void refreshMetadata();
+                  showToast(`已将 ${ids.length} 个项目移入回收站`);
+                } catch (err) {
+                  showToast((err as Error).message || '移入回收站失败');
+                  throw err;
+                }
               }}
               onOpenLightbox={(item, list) => {
-                setLightboxItems(list);
-                setLightboxId(item.id);
+                openLightbox(item, list, { boundary: false });
               }}
               onCompareItems={(items) => setCompareItems(items)}
               onTotalCountChange={setTotalCount}
@@ -1812,8 +2051,7 @@ function MainAlbumApp() {
             onClearSelection={() => setSelectedIds(new Set())}
             onLoadedItemsChange={handleLoadedItemsChange}
             onOpenLightbox={(item, list) => {
-              setLightboxItems(list);
-              setLightboxId(item.id);
+              openLightbox(item, list, { boundary: true });
             }}
             onContextMenuTile={handleContextMenuTile}
             onBucketsLoaded={rememberTimeline}
@@ -1875,14 +2113,42 @@ function MainAlbumApp() {
           <Lightbox
             items={lightboxItems}
             currentId={lightboxId}
-            onClose={() => setLightboxId(null)}
+            onClose={() => {
+              setLightboxInitialCrop(false);
+              setLightboxId(null);
+            }}
             onChangeId={setLightboxId}
-            onNearBoundary={['storage', 'semantic', 'duplicates'].includes(section) ? undefined : handleLightboxNearBoundary}
+            initialCropOpen={lightboxInitialCrop}
+            onClearInitialCrop={() => setLightboxInitialCrop(false)}
+            onNearBoundary={
+              lightboxBoundaryEnabled ? handleLightboxNearBoundary : undefined
+            }
+            onItemCreated={(created, sourceId) => {
+              loadedItemMapRef.current.set(created.id, created);
+              setLightboxItems((prev) => [
+                created,
+                ...prev.filter((it) => it.id !== created.id),
+              ]);
+              setLightboxId(current => current === sourceId ? created.id : current);
+            }}
             onItemPatched={(updated) => {
+              loadedItemMapRef.current.set(updated.id, updated);
               setLightboxItems((prev) =>
                 prev.map((it) =>
                   it.id === updated.id ? { ...it, ...updated } : it,
                 ),
+              );
+              setSemanticResult((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      items: prev.items.map((x) =>
+                        x.media.id === updated.id
+                          ? { ...x, media: { ...x.media, ...updated } }
+                          : x,
+                      ),
+                    }
+                  : null,
               );
               mutationSeqRef.current += 1;
               setInlineMutation({
@@ -1893,6 +2159,7 @@ function MainAlbumApp() {
                   isFavorite: updated.isFavorite,
                   rating: updated.rating,
                   isOrganized: updated.isOrganized,
+                  estimatedDate: updated.estimatedDate,
                   takenAt: updated.takenAt,
                   takenAtTs: updated.takenAtTs,
                   monthBucket: updated.monthBucket,
@@ -1900,16 +2167,37 @@ function MainAlbumApp() {
                   width: updated.width,
                   height: updated.height,
                   mtimeMs: updated.mtimeMs,
+                  thumbhash: updated.thumbhash,
+                  fileSize: updated.fileSize,
                 },
               });
             }}
             onItemTrashed={(id) => {
+              const trashedItem =
+                lightboxItems.find((it) => it.id === id) ??
+                loadedItemMapRef.current.get(id);
+              loadedItemMapRef.current.delete(id);
+              setSelectedIds((prev) => {
+                if (!prev.has(id)) return prev;
+                const next = new Set(prev);
+                next.delete(id);
+                return next;
+              });
               setLightboxItems((prev) => prev.filter((it) => it.id !== id));
+              setSemanticResult((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      items: prev.items.filter((x) => x.media.id !== id),
+                    }
+                  : null,
+              );
               mutationSeqRef.current += 1;
               setInlineMutation({
                 seq: mutationSeqRef.current,
                 type: 'remove',
                 id,
+                monthBucket: trashedItem?.monthBucket,
               });
               setTotalCount((c) => Math.max(0, c - 1));
             }}
@@ -1929,12 +2217,18 @@ function MainAlbumApp() {
             onJumpToPerson={handleJumpToPerson}
             onFindVisualSimilar={(item) => void handleFindVisualSimilar(item)}
             onMutated={(opts) => {
-              // Only reload timeline buckets if item sort order/filter membership structurally changed
+              // Reload view if item sort order/filter membership may have changed
               const filterMayExclude =
                 section === 'favorites' ||
                 section === 'inbox' ||
                 section === 'smartAlbum' ||
+                section === 'album' ||
+                section === 'tag' ||
+                section === 'people' ||
+                section === 'storage' ||
+                section === 'duplicates' ||
                 minRating > 0 ||
+                Boolean(debouncedSearch) ||
                 Boolean(opts?.structural);
               if (filterMayExclude) {
                 setReloadToken((t) => t + 1);
@@ -1944,7 +2238,7 @@ function MainAlbumApp() {
             folderTrees={folderTrees}
             albums={albums}
             tags={tags}
-            readOnly={!canEdit}
+            readOnly={!canEdit || section === 'trash'}
             defaultSlideshowIntervalSec={preferences.slideshowIntervalSec}
             defaultShowFaceBoxes={preferences.showFaceBoxesDefault}
             onSlideshowIntervalChange={(sec) =>
@@ -1985,6 +2279,7 @@ function MainAlbumApp() {
               setActiveTagPath(null);
             }}
             onFolderTreesUpdated={(nextLibraries) => {
+              refreshAfterPrivacyChange();
               setFolderTrees(nextLibraries);
               setReloadToken((t) => t + 1);
               void refreshMetadata();
@@ -2156,7 +2451,7 @@ function MainAlbumApp() {
               setReloadToken((t) => t + 1);
               setSelectedIds(new Set());
               void refreshMetadata();
-              showToast(`已成功修正 ${affected} 项的拍摄时间/地点`);
+              showToast(`已更新 ${affected} 项的日期或地点`);
             }}
           />
         )}
@@ -2192,6 +2487,7 @@ function MainAlbumApp() {
           target={folderPrivacyTarget}
           onClose={() => setFolderPrivacyTarget(null)}
           onUpdated={({ libraries: nextLibraries }) => {
+            refreshAfterPrivacyChange();
             setFolderTrees(nextLibraries);
             setPrivacyRefreshNonce((n) => n + 1);
             setReloadToken((t) => t + 1);

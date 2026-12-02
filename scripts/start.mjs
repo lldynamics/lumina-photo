@@ -1,3 +1,4 @@
+import { assertPrivateWindowsDataDirectory } from '../server/src/services/windowsDataDirectory.mjs';
 import { fork, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -6,7 +7,9 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { isAutostartEnabled, setAutostartEnabled } from './autostart.mjs';
-import { buildDesktop, MACOS_APP_BUNDLE_NAME } from './build-desktop.mjs';
+import { buildDesktop } from './build-desktop.mjs';
+import { requireSupportedRuntime } from './check-runtime.mjs';
+import { resolveMacosTrayBundle } from './desktop-paths.mjs';
 import { prepareBundledRuntime } from './bundled-runtime.mjs';
 
 const PROJECT_DIR = path.resolve(
@@ -37,7 +40,7 @@ function parseArgs(argv) {
   let noOpen = false;
   let noTray = false;
   let daemonLog = false;
-  let appBundlePath = null;
+  let appBundlePath;
   let bundledRuntime = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -98,19 +101,25 @@ function isPidAlive(pid) {
 }
 
 function canConnectTcp(host, port, timeoutMs = 450) {
-  return new Promise((resolve) => {
-    const connectHost =
-      !host || host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
-    const sock = net.connect({ host: connectHost, port });
-    const done = (ok) => {
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(timeoutMs);
-    sock.once('connect', () => done(true));
-    sock.once('timeout', () => done(false));
-    sock.once('error', () => done(false));
-  });
+  const raw = (host || '').trim().replace(/^\[|\]$/g, '');
+  const trySingle = (connectHost) =>
+    new Promise((resolve) => {
+      const sock = net.connect({ host: connectHost, port });
+      const done = (ok) => {
+        sock.destroy();
+        resolve(ok);
+      };
+      sock.setTimeout(timeoutMs);
+      sock.once('connect', () => done(true));
+      sock.once('timeout', () => done(false));
+      sock.once('error', () => done(false));
+    });
+
+  if (raw === '::') {
+    return trySingle('127.0.0.1').then((ok) => (ok ? true : trySingle('::1')));
+  }
+  const primary = !raw || raw === '0.0.0.0' ? '127.0.0.1' : raw;
+  return trySingle(primary);
 }
 
 function rotateLogIfNeeded(logPath) {
@@ -186,40 +195,58 @@ function copyTextToClipboard(text) {
   }
 }
 
-function resolveMacosTrayBinary(explicitBundlePath) {
-  const candidates = [];
-  if (explicitBundlePath) {
-    candidates.push(explicitBundlePath);
+function checkRuntimeAlreadyRunning(runtimePath) {
+  let fd;
+  try {
+    fd = fs.openSync(runtimePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 16 * 1024 ||
+        (process.platform !== 'win32' && (st.uid !== process.getuid() || (st.mode & 0o022) !== 0))) return null;
+    const info = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    if (!info || !isPidAlive(info.supervisorPid) || !isPidAlive(info.serverPid)) return null;
+    return info;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-  candidates.push(
-    path.join(PROJECT_DIR, MACOS_APP_BUNDLE_NAME),
-    path.join(os.homedir(), 'Applications', MACOS_APP_BUNDLE_NAME),
-  );
-  for (const bundle of candidates) {
-    const bin = path.join(bundle, 'Contents', 'MacOS', 'LuminaTray');
-    if (fs.existsSync(bin)) {
-      return { bundlePath: bundle, binPath: bin };
-    }
+}
+
+function reusableRuntimeUrl(info) {
+  const publicOrigin = process.env.LUMINA_PUBLIC_ORIGIN;
+  for (const value of [info.openUrl, info.publicUrl, info.localUrl]) {
+    if (typeof value !== 'string') continue;
+    let url;
+    try { url = new URL(value); } catch { continue; }
+    if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) continue;
+    if (url.protocol === 'https:' && url.origin === publicOrigin) return url.href;
+    if (!['http:', 'https:'].includes(url.protocol) ||
+        !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) continue;
+    if (Number(url.port || (url.protocol === 'https:' ? 443 : 80)) === info.port) return url.href;
   }
   return null;
 }
 
-function checkRuntimeAlreadyRunning(runtimePath, requestedPort) {
-  if (!fs.existsSync(runtimePath)) return null;
-  try {
-    const info = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
-    if (!info || !isPidAlive(info.serverPid)) return null;
-    if (
-      requestedPort > 0 &&
-      Number.isInteger(info.port) &&
-      info.port !== requestedPort
-    ) {
-      return null;
-    }
-    return info;
-  } catch {
-    return null;
+function ensurePrivateDataDir(dataDir) {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const realDir = fs.realpathSync.native(dataDir);
+  if (process.platform === 'win32') {
+    assertPrivateWindowsDataDirectory(realDir);
+    return realDir;
   }
+  const fd = fs.openSync(realDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.uid === process.getuid() && (st.mode & 0o077) !== 0 &&
+        realDir === path.join(os.homedir(), '.lumina-photo')) {
+      fs.fchmodSync(fd, st.mode & 0o700);
+    } else if (st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+      throw new Error('数据目录必须归当前用户所有，且仅允许该用户访问。请检查 LUMINA_DATA_DIR 的所有者和权限（0700）。');
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return realDir;
 }
 
 async function waitForChildExit(child, timeoutMs = 6000) {
@@ -247,15 +274,18 @@ async function waitForChildExit(child, timeoutMs = 6000) {
 }
 
 async function main() {
+  await requireSupportedRuntime();
   const opts = parseArgs(process.argv.slice(2));
-  const dataDir = getConfiguredDataDir();
+  const dataDir = ensurePrivateDataDir(getConfiguredDataDir());
+  const autostartOptions = { dataDir, macosRelease: opts.bundledRuntime };
   const logsDir = path.join(dataDir, 'logs');
   const logFile = path.join(logsDir, 'server.log');
   const runtimeFile = path.join(dataDir, 'tray-runtime.json');
   const requestedPort = getConfiguredPort();
   const configuredHost = getConfiguredHost();
 
-  fs.mkdirSync(logsDir, { recursive: true });
+  // Restrict newly created private data before creating logs or starting the server.
+  fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
   rotateLogIfNeeded(logFile);
   const logStream = fs.createWriteStream(logFile, { flags: 'a' });
 
@@ -275,18 +305,14 @@ async function main() {
     }
   };
 
-  const existing = checkRuntimeAlreadyRunning(runtimeFile, requestedPort);
-  if (existing && Number.isInteger(existing.port)) {
+  const existing = checkRuntimeAlreadyRunning(runtimeFile);
+  if (existing && Number.isInteger(existing.port) && existing.port > 0 && existing.port <= 65535) {
     const reachable = await canConnectTcp(
-      existing.host || configuredHost,
+      configuredHost,
       existing.port,
     );
     if (reachable) {
-      const targetUrl =
-        existing.openUrl ??
-        existing.publicUrl ??
-        existing.localUrl ??
-        `http://localhost:${existing.port}`;
+      const targetUrl = reusableRuntimeUrl(existing);
       if (opts.openOnReady && targetUrl) {
         openExternalTarget(targetUrl);
       }
@@ -324,7 +350,7 @@ async function main() {
     lanAddresses: [],
     dataDir,
     logFile,
-    autostart: isAutostartEnabled({ dataDir }),
+    autostart: isAutostartEnabled(autostartOptions),
     error: null,
   };
 
@@ -368,7 +394,7 @@ async function main() {
           null,
           2,
         ) + '\n',
-        'utf8',
+        { encoding: 'utf8', flag: 'wx', mode: 0o600 },
       );
       fs.renameSync(tmp, runtimeFile);
     } catch {
@@ -403,20 +429,20 @@ async function main() {
     }
 
     if (action === 'toggleAutostart') {
-      const next = !isAutostartEnabled({ dataDir });
+      const next = !isAutostartEnabled(autostartOptions);
       try {
         setAutostartEnabled(next, {
           appBundlePath: opts.appBundlePath ?? undefined,
           projectDir: PROJECT_DIR,
           nodePath: process.execPath,
-          dataDir,
+          ...autostartOptions,
         });
       } catch (err) {
         logSupervisor(
           `切换开机自启失败: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      state.autostart = isAutostartEnabled({ dataDir });
+      state.autostart = isAutostartEnabled(autostartOptions);
       pushState();
       return;
     }
@@ -470,10 +496,10 @@ async function main() {
         }
       }
 
-      const resolved = resolveMacosTrayBinary(opts.appBundlePath);
-      if (!resolved) return;
+      const bundle = resolveMacosTrayBundle({ projectDir: PROJECT_DIR, appBundlePath: opts.appBundlePath });
+      if (!bundle) return;
 
-      trayChild = spawn(resolved.binPath, ['--ipc'], {
+      trayChild = spawn(path.join(bundle, 'Contents', 'MacOS', 'LuminaTray'), ['--ipc'], {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } else if (process.platform === 'linux') {
@@ -527,10 +553,12 @@ async function main() {
 
   const ensureBuiltIfNeeded = async () => {
     if (buildHasRun || process.env.LUMINA_SKIP_BUILD === '1') return;
-    buildHasRun = true;
 
     const shouldCheckBuild = opts.managedByTray || !fs.existsSync(SERVER_ENTRY);
-    if (!shouldCheckBuild) return;
+    if (!shouldCheckBuild) {
+      buildHasRun = true;
+      return;
+    }
 
     state.status = 'building';
     state.error = null;
@@ -555,6 +583,7 @@ async function main() {
       proc.on('error', reject);
       proc.on('exit', (code) => {
         if (code === 0) {
+          buildHasRun = true;
           resolve();
         } else {
           reject(
@@ -633,7 +662,7 @@ async function main() {
           ? msg.lanAddresses
           : [];
         state.error = null;
-        state.autostart = isAutostartEnabled({ dataDir });
+        state.autostart = isAutostartEnabled(autostartOptions);
         writeRuntimeFile();
         pushState();
 

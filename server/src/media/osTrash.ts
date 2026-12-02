@@ -66,8 +66,44 @@ export function resolveSafeMediaPath(
       `Refusing path outside library root: ${relPath}`,
     );
   }
+  // The scanner indexes regular files, not symlink entries. Reject a later
+  // replacement of an indexed file or directory with an in-library symlink:
+  // containment alone would still permit pointing at a locked photo.
+  let current = rootResolved;
+  for (const part of path.relative(rootResolved, targetResolved).split(path.sep)) {
+    current = path.join(current, part);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) throw new UnsafePathError('拒绝访问图库中的符号链接媒体路径');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+      throw error;
+    }
+  }
   assertRealPathInsideRoot(rootResolved, targetResolved, false);
   return targetResolved;
+}
+
+export async function openCheckedReadFile(file: string, libraryRoot?: string) {
+  const verifyPath = () => libraryRoot === undefined ? file :
+    resolveSafeMediaPath(libraryRoot, path.relative(libraryRoot, file));
+  const before = fs.lstatSync(verifyPath(), { bigint: true });
+  if (!before.isFile()) throw new UnsafePathError('文件不是可读取的常规文件');
+  const handle = await fsPromises.open(file,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = await handle.stat({ bigint: true });
+    const current = fs.lstatSync(verifyPath(), { bigint: true });
+    const sameFile = (other: typeof stat) =>
+      other.isFile() && other.dev === stat.dev && other.ino === stat.ino &&
+      (libraryRoot === undefined || other.ctimeNs === stat.ctimeNs);
+    if (!sameFile(before) || !sameFile(current) || !stat.isFile()) {
+      throw new UnsafePathError('文件在打开期间已变化，请重试');
+    }
+    return { handle, stat };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 }
 
 async function moveFileToDir(srcPath: string, destDir: string): Promise<void> {

@@ -1,3 +1,11 @@
+import { parsePeriodKey, validateHistoricalDate } from '../dateEstimate.js';
+import type { ScanManager } from '../media/scanner.js';
+import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../media/hash.js';
+import { classifyFile } from '../media/formats.js';
+import { insertNewMediaRow } from '../media/importer.js';
+import { extractMediaMetadata } from '../media/metadata.js';
+import { rootAvailable } from '../media/libraryRoots.js';
+import { resolveSafeMediaPath } from '../media/osTrash.js';
 import { matchBackupMedia, snapshotFingerprints } from '../db/restoreIdentity.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -6,18 +14,24 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
+import { Worker } from 'node:worker_threads';
 import { ZipArchive } from 'archiver';
 import type { FastifyInstance } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { openDatabase, toNumber, withTransaction } from '../db/connection.js';
 import {
+  getOnlineMediaFilePaths, updateIndexedLiveSplit,
   recomputeOrganizedFlag,
   reconcilePeopleIntegrity,
+  sanitizeMediaFilterParams,
   syncMediaFtsBatch,
 } from '../db/queries.js';
-import { invalidateFolderTreeCache } from '../media/folderAlbums.js';
+import {
+  invalidateFolderTreeCache,
+  normalizeFolderPath,
+} from '../media/folderAlbums.js';
 import type {
   BackupArchiveItem,
   BackupProgress,
@@ -362,6 +376,30 @@ async function getBackupSummary(
   };
 }
 
+async function prepareBackupSnapshot(db: DatabaseSync, snapshot: string, metadata: string, version: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const main = db.prepare('PRAGMA database_list').all().find(row => row.name === 'main');
+  const source = String(main?.file ?? '');
+  // An in-memory connection cannot be reopened by a worker.
+  if (!source) await backup(db, snapshot, { rate: 128, progress: () => signal?.throwIfAborted() });
+  signal?.throwIfAborted();
+  const worker = new Worker(new URL('../db/backupWorker.mjs', import.meta.url), {
+    workerData: { source, snapshot, metadata, version },
+  });
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => { void worker.terminate(); };
+    signal?.addEventListener('abort', abort, { once: true });
+    let failure: Error | undefined;
+    worker.once('error', error => { failure = error; });
+    worker.once('exit', code => {
+      signal?.removeEventListener('abort', abort);
+      if (signal?.aborted) reject(new Error('已取消备份'));
+      else if (failure || code !== 0) reject(failure ?? new Error('备份快照未完成'));
+      else resolve();
+    });
+  });
+}
+
 export async function createBackupArchive(
   cfg: AppConfig,
   db: DatabaseSync,
@@ -383,59 +421,26 @@ export async function createBackupArchive(
   const uniq = crypto.randomUUID().slice(0, 6);
   const zipFilename = `${prefix}-${stamp}-${uniq}.zip`;
   const zipOutPath = path.join(cfg.backupsDir, zipFilename);
-  const tmpSnapDb = path.join(cfg.tmpDir, `snap-${stamp}-${uniq}.db`);
+  const scratch = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'backup-'));
+  const tmpSnapDb = path.join(scratch, 'lumina.db');
+  const metadata = path.join(scratch, 'metadata-export.json');
 
   try {
-    const escaped = tmpSnapDb.replace(/'/g, "''");
-    db.exec(`VACUUM INTO '${escaped}';`);
-    options.signal?.throwIfAborted();
-
-    // Read both backup formats from the same SQLite snapshot.
-    let metaExport;
-    const snapConn = openDatabase(tmpSnapDb);
+    await prepareBackupSnapshot(db, tmpSnapDb, metadata, cfg.version, options.signal);
+    const snapConn = new DatabaseSync(tmpSnapDb);
+    let identityCoverage;
     try {
-      snapConn.exec(`
-        DELETE FROM media_embeddings;
-        DELETE FROM import_receipts;
-        DELETE FROM folder_move_journal;
-        DELETE FROM users;
-        DELETE FROM shares;
-        DELETE FROM revoked_sessions;
-        UPDATE folder_privacy SET lock_passcode_hash = NULL, lock_updated_at = NULL;
-        DELETE FROM folder_privacy WHERE is_excluded = 0;
-        DELETE FROM app_settings
-        WHERE key IN ('admin_passcode_hash', 'admin_require_on_loopback')
-           OR key LIKE '%passcode%'
-           OR key LIKE '%secret%'
-           OR key LIKE '%session%';
-        VACUUM;
-      `);
-      await snapshotFingerprints(snapConn, {
+      identityCoverage = await snapshotFingerprints(snapConn, {
         signal: options.signal,
         onProgress: (done, total) => progress('fingerprinting', done, total),
       });
-      metaExport = {
-        exportedAt: new Date().toISOString(),
-        version: cfg.version,
-        smartAlbums: snapConn.prepare('SELECT * FROM smart_albums').all(),
-        albums: snapConn.prepare('SELECT * FROM albums').all(),
-        tags: snapConn.prepare('SELECT * FROM tags').all(),
-        curatedMedia: snapConn
-          .prepare(
-            `
-            SELECT id, library_id, rel_path, filename, file_size, mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path, is_favorite, rating, notes, location_name, taken_at
-            FROM media
-            WHERE deleted_at IS NULL AND (is_favorite = 1 OR rating > 0 OR notes IS NOT NULL)
-            `,
-          )
-          .all(),
-      };
     } finally {
       snapConn.close();
     }
 
     const manifest = {
       app: 'Lumina Photo',
+      identityCoverage,
       version: cfg.version,
       createdAt: new Date().toISOString(),
       files: ['lumina.db', 'metadata-export.json'],
@@ -473,9 +478,7 @@ export async function createBackupArchive(
         archive.append(JSON.stringify(manifest, null, 2), {
           name: 'manifest.json',
         });
-        archive.append(JSON.stringify(metaExport, null, 2), {
-          name: 'metadata-export.json',
-        });
+        archive.file(metadata, { name: 'metadata-export.json' });
         if (options.signal?.aborted) onAbort();
         else void archive.finalize().catch(fail);
       });
@@ -489,12 +492,13 @@ export async function createBackupArchive(
     const st = await fsPromises.stat(zipOutPath);
     return {
       filename: zipFilename,
+      identityCoverage,
       sizeBytes: st.size,
       createdAt: st.mtime.toISOString(),
       downloadUrl: `/api/backup/download/${encodeURIComponent(zipFilename)}`,
     };
   } finally {
-    await fsPromises.rm(tmpSnapDb, { force: true }).catch(() => {});
+    await fsPromises.rm(scratch, { recursive: true, force: true });
   }
 }
 
@@ -503,6 +507,7 @@ export async function restoreFromBackupZipFile(
   db: DatabaseSync,
   zipPath: string,
   ai?: AiManager,
+  scanner?: ScanManager,
 ): Promise<BackupRestoreResult> {
   const tmpDbPath = path.join(
     cfg.tmpDir,
@@ -524,7 +529,8 @@ export async function restoreFromBackupZipFile(
       throw new Error('备份包中未找到有效的 lumina.db 数据库文件');
     }
 
-    backupDb = openDatabase(tmpDbPath);
+    backupDb = new DatabaseSync(tmpDbPath, { readOnly: true });
+    backupDb.exec('PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;');
     const checkRow = backupDb
       .prepare('PRAGMA integrity_check')
       .get() as Record<string, unknown>;
@@ -538,7 +544,7 @@ export async function restoreFromBackupZipFile(
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all() as Array<{ name: string }>
     ).map((r) => r.name);
-    for (const reqTable of ['media', 'albums', 'tags', 'smart_albums']) {
+    for (const reqTable of ['libraries', 'media', 'albums', 'album_media', 'tags', 'media_tags', 'smart_albums']) {
       if (!tables.includes(reqTable)) {
         throw new Error(`备份数据库缺少必要数据表: ${reqTable}`);
       }
@@ -548,13 +554,21 @@ export async function restoreFromBackupZipFile(
     const safetyBackup = await createBackupArchive(cfg, db, 'pre-restore');
 
     const hasFingerprints = tables.includes('backup_fingerprints');
+    const hasIndexedMotion = hasFingerprints && tables.includes('live_fingerprints');
+    const mediaColumns = new Set(backupDb.prepare('PRAGMA table_info(media)').all().map(column => column.name));
+    const hasManualLocation = mediaColumns.has('manual_location');
+    const hasHistoricalDates = ['estimated_period','estimate_basis','scan_date'].every(name => mediaColumns.has(name));
     const backupMedia = backupDb
       .prepare(
         `
-        SELECT id, library_id, rel_path, filename, file_size, mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path, is_favorite, rating, notes, location_name,
-               taken_at, taken_at_ts, month_bucket, day_bucket, time_source, is_organized
+        SELECT id, library_id, rel_path, filename, file_size, media.mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path, is_favorite, rating, notes, location_name,
+               taken_at, taken_at_ts, month_bucket, day_bucket, time_source, is_organized, ${mediaColumns.has('legacy_date_check') ? 'legacy_date_check' : "time_source IN ('mtime','filename') AS legacy_date_check"},
+               ${mediaColumns.has('live_split') ? 'live_split' : '0 AS live_split'}, ${hasManualLocation ? 'manual_location' : 'location_name IS NOT NULL AS manual_location'}
+               ${hasHistoricalDates ? ', estimated_period, estimate_basis, scan_date' : ''}
                ${hasFingerprints ? ', f.media_id AS fingerprint_id, f.primary_hash, f.motion_hash' : ''}
+               ${hasIndexedMotion ? ', lf.motion_hash AS indexed_motion_hash' : ''}
         FROM media ${hasFingerprints ? 'LEFT JOIN backup_fingerprints f ON f.media_id=media.id' : ''}
+        ${hasIndexedMotion ? 'LEFT JOIN live_fingerprints lf ON lf.media_id=media.id' : ''}
         WHERE deleted_at IS NULL
         `,
       )
@@ -604,24 +618,92 @@ export async function restoreFromBackupZipFile(
       : [];
 
     const backupLibraries = backupDb.prepare('SELECT * FROM libraries').all();
+    // Prepare split records and their metadata before starting the catalog transaction.
+    const { libraryMap: splitLibraryMap } = await matchBackupMedia(db, backupLibraries, []);
+    const splitPlans = new Map<number, {
+      oldId: number; info: NonNullable<ReturnType<typeof getOnlineMediaFilePaths>>;
+      motion: string; photoRevision: string; movieRevision: string;
+      quickHash: string; fullHash: string; size: number; mtimeMs: number;
+      motionRelPath: string; classified: NonNullable<ReturnType<typeof classifyFile>>;
+      meta: Awaited<ReturnType<typeof extractMediaMetadata>>;
+    }>();
+    const plannedMotions = new Map<number, Record<string, unknown>>();
+    const findByPath = db.prepare('SELECT id FROM media WHERE library_id=? AND rel_path=?');
+    for (const row of backupMedia) {
+      const hash = row.full_hash || row.primary_hash;
+      if (!row.live_split || !hash) continue;
+      const libraryId = splitLibraryMap.get(toNumber(row.library_id));
+      if (!libraryId) continue;
+      const record = findByPath.get(libraryId, String(row.rel_path));
+      const info = record && getOnlineMediaFilePaths(db, toNumber(record.id));
+      if (!info?.livePhotoRelPath || info.deletedAt || splitPlans.has(info.id) ||
+          findByPath.get(libraryId, info.livePhotoRelPath)) continue;
+      const motionRelPath = info.livePhotoRelPath;
+      const classified = classifyFile(path.posix.basename(motionRelPath));
+      if (classified?.mediaType !== 'video') continue;
+      const primary = resolveSafeMediaPath(info.rootPath, info.relPath);
+      const motion = resolveSafeMediaPath(info.rootPath, motionRelPath);
+      const still = await fileIdentity(primary).catch(() => null);
+      if (!still || still.hash !== hash) continue;
+      const movie = await fileIdentity(motion).catch(() => null);
+      if (!movie) continue;
+      const size = Number(movie.stat.size);
+      const mtimeMs = fileMtimeMs(movie.stat);
+      const [quickHash, meta] = await Promise.all([
+        computeQuickHash(motion, size),
+        extractMediaMetadata(motion, classified.ext, 'video', movie.stat),
+      ]);
+      splitPlans.set(info.id, { oldId: toNumber(row.id), info, motion,
+        photoRevision: fileRevision(still.stat), movieRevision: fileRevision(movie.stat),
+        quickHash, fullHash: movie.hash, size, mtimeMs, motionRelPath, classified, meta });
+      plannedMotions.set(info.id, { id: -info.id, library_id: libraryId, rel_path: motionRelPath,
+        file_size: size, mtime_ms: Math.round(mtimeMs), quick_hash: quickHash, full_hash: movie.hash,
+        live_photo_rel_path: null, root_path: info.rootPath, root_identity: info.rootIdentity });
+    }
     const { mediaMap: oldToLiveMediaId, libraryMap, missing, ambiguous } =
-      await matchBackupMedia(db, backupLibraries, backupMedia);
+      await matchBackupMedia(db, backupLibraries, backupMedia, plannedMotions);
     let restoredMediaMeta = 0;
     let restoredAlbums = 0;
+    let albumConflicts = 0;
     let restoredTags = 0;
     let restoredSmartAlbums = 0;
     let restoredPeople = 0;
+    let restoredFaces = 0;
     const touchedMediaIds = new Set<number>();
 
     withTransaction(db, () => {
+      const insertedMotions = new Map<number, number>();
+      for (const plan of splitPlans.values()) {
+        const { info, motion, photoRevision, movieRevision, motionRelPath } = plan;
+        if (oldToLiveMediaId.get(plan.oldId) !== info.id ||
+            !rootAvailable(info.rootPath, info.rootIdentity) ||
+            fileRevision(fs.lstatSync(resolveSafeMediaPath(info.rootPath, info.relPath), { bigint: true })) !== photoRevision ||
+            fileRevision(fs.lstatSync(resolveSafeMediaPath(info.rootPath, motionRelPath), { bigint: true })) !== movieRevision ||
+            findByPath.get(info.libraryId, motionRelPath) || !updateIndexedLiveSplit(db, info)) {
+          throw new Error('实况照片在恢复期间发生变化，请重新合并备份');
+        }
+        const filename = path.basename(motion);
+        const parent = path.posix.dirname(motionRelPath);
+        const newId = insertNewMediaRow(db, info.libraryId, parent === '.' ? '' : parent, motionRelPath,
+          filename, plan.classified, { size: plan.size, mtimeMs: plan.mtimeMs },
+          plan.quickHash, plan.fullHash, plan.meta, null, null);
+        insertedMotions.set(-info.id, newId);
+        touchedMediaIds.add(newId);
+      }
+      for (const [oldId, liveId] of oldToLiveMediaId) {
+        const insertedId = insertedMotions.get(liveId);
+        if (insertedId !== undefined) oldToLiveMediaId.set(oldId, insertedId);
+      }
       const nowIso = new Date().toISOString();
       const updMedia = db.prepare(`
         UPDATE media
-        SET is_favorite = ?, rating = ?, notes = ?, location_name = ?,
+        SET is_favorite = ?, rating = ?, notes = ?, location_name = ?, manual_location = ?, live_split = MAX(live_split, ?), legacy_date_check = ?,
             taken_at = ?, taken_at_ts = ?, month_bucket = ?, day_bucket = ?,
             time_source = ?, is_organized = ?, updated_at = ?
         WHERE id = ?
       `);
+
+      const restoreDates = db.prepare('UPDATE media SET estimated_period=?,estimate_basis=?,scan_date=? WHERE id=?');
 
       for (const bm of backupMedia) {
         const oldId = toNumber(bm.id);
@@ -632,6 +714,9 @@ export async function restoreFromBackupZipFile(
           toNumber(bm.rating),
           bm.notes === null ? null : String(bm.notes),
           bm.location_name === null ? null : String(bm.location_name),
+          toNumber(bm.manual_location),
+          toNumber(bm.live_split),
+          toNumber(bm.legacy_date_check),
           String(bm.taken_at),
           toNumber(bm.taken_at_ts),
           String(bm.month_bucket),
@@ -641,6 +726,15 @@ export async function restoreFromBackupZipFile(
           nowIso,
           liveId,
         );
+        if (hasHistoricalDates) {
+          const period = parsePeriodKey(bm.estimated_period);
+          const basis = bm.estimate_basis == null ? null : String(bm.estimate_basis);
+          const scanDate = bm.scan_date == null ? null : String(bm.scan_date);
+          if ((bm.estimated_period == null || period) &&
+              !validateHistoricalDate({ estimatedDate: period && { ...period, basis }, scanDate })) {
+            restoreDates.run(period ? String(bm.estimated_period) : null, period ? basis : null, scanDate, liveId);
+          }
+        }
         restoredMediaMeta++;
         touchedMediaIds.add(liveId);
       }
@@ -683,25 +777,30 @@ export async function restoreFromBackupZipFile(
       // Restore albums topologically (parents first)
       const oldToLiveAlbumId = new Map<number, number>();
       const remainingAlbums = [...backupAlbums];
-      const selRootAlbum = db.prepare(
-        'SELECT id, cover_media_id FROM albums WHERE parent_id IS NULL AND name = ?',
-      );
-      const selChildAlbum = db.prepare(
-        'SELECT id, cover_media_id FROM albums WHERE parent_id = ? AND name = ?',
-      );
+      // Old archives have no object IDs across databases. Only fall back to a unique name in both scopes.
+      const legacyNames = (rows: Array<Record<string, unknown>>) => {
+        const counts = new Map<string, number>();
+        for (const row of rows) {
+          const key = JSON.stringify([row.parent_id ?? null, row.name]);
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+        return counts;
+      };
+      const albumNames = legacyNames(backupAlbums);
+      const smartNames = legacyNames(backupSmartAlbums);
+      const albumById = db.prepare('SELECT id, cover_media_id FROM albums WHERE stable_id=?');
+      const albumByName = db.prepare('SELECT id, cover_media_id FROM albums WHERE parent_id IS ? AND name=? LIMIT 2');
       const insAlbum = db.prepare(
         `
-        INSERT INTO albums (name, description, parent_id, cover_media_id, sort_order, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO albums (name, description, parent_id, cover_media_id, sort_order, created_at, updated_at, stable_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
       const updAlbum = db.prepare(
         'UPDATE albums SET description = ?, cover_media_id = ?, sort_order = ?, updated_at = ? WHERE id = ?',
       );
 
-      let guard = 0;
-      while (remainingAlbums.length > 0 && guard < 20) {
-        guard++;
+      while (remainingAlbums.length > 0) {
         const nextPass: Array<Record<string, unknown>> = [];
         let progressed = false;
 
@@ -721,17 +820,19 @@ export async function restoreFromBackupZipFile(
               ? null
               : (oldToLiveMediaId.get(toNumber(a.cover_media_id)) ?? null);
 
-          const ex = (
-            liveParentId === null
-              ? selRootAlbum.get(name)
-              : selChildAlbum.get(liveParentId, name)
-          ) as { id: number | bigint; cover_media_id: number | null } | undefined;
+          const stableId = typeof a.stable_id === 'string' && a.stable_id ? a.stable_id : null;
+          const matches = stableId ? albumById.all(stableId) : albumByName.all(liveParentId, name);
+          if (!stableId && (matches.length > 1 || albumNames.get(JSON.stringify([oldParentId, name])) !== 1)) {
+            albumConflicts++;
+            continue;
+          }
+          const ex = matches[0];
 
           if (ex) {
             const lid = toNumber(ex.id);
             updAlbum.run(
               a.description === null ? null : String(a.description),
-              a.cover_media_id != null && mappedCover === null ? ex.cover_media_id : mappedCover,
+              a.cover_media_id != null && mappedCover === null ? ex.cover_media_id ?? null : mappedCover,
               toNumber(a.sort_order),
               nowIso,
               lid,
@@ -745,7 +846,7 @@ export async function restoreFromBackupZipFile(
               mappedCover,
               toNumber(a.sort_order),
               String(a.created_at || nowIso),
-              nowIso,
+              nowIso, stableId,
             );
             oldToLiveAlbumId.set(oldId, toNumber(ins.lastInsertRowid));
           }
@@ -754,8 +855,8 @@ export async function restoreFromBackupZipFile(
         }
 
         remainingAlbums.length = 0;
-        remainingAlbums.push(...nextPass);
-        if (!progressed) break;
+        for (const album of nextPass) remainingAlbums.push(album);
+        if (!progressed) { albumConflicts += nextPass.length; break; }
       }
 
       const insAm = db.prepare(
@@ -787,7 +888,13 @@ export async function restoreFromBackupZipFile(
             ? null
             : (oldToLiveMediaId.get(toNumber(fc.cover_media_id)) ?? null);
         if (libId && mappedCover) {
-          insFc.run(libId, String(fc.folder_path), mappedCover, nowIso);
+          let cleanFp = '';
+          try {
+            cleanFp = fc.folder_path ? normalizeFolderPath(String(fc.folder_path)) : '';
+          } catch {
+            continue;
+          }
+          insFc.run(libId, cleanFp, mappedCover, nowIso);
         }
       }
 
@@ -805,7 +912,13 @@ export async function restoreFromBackupZipFile(
         for (const fp of backupExcludedFolders) {
           const libId = libraryMap.get(toNumber(fp.library_id));
           if (libId) {
-            insFp.run(libId, String(fp.folder_path ?? ''), nowIso);
+            let cleanFp = '';
+            try {
+              cleanFp = fp.folder_path ? normalizeFolderPath(String(fp.folder_path)) : '';
+            } catch {
+              continue;
+            }
+            insFp.run(libId, cleanFp, nowIso);
           }
         }
       }
@@ -865,10 +978,10 @@ export async function restoreFromBackupZipFile(
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `,
         );
-
-
         const updatedLivePeople = new Set<number>();
-
+        const restoredFaceMedia = new Set<number>();
+        const incompleteFaceMedia = new Set<number>();
+        const matchedFaceIds = new Set<number>();
         for (const bf of backupFaces) {
           const oldMediaId = toNumber(bf.media_id);
           const liveMediaId = oldToLiveMediaId.get(oldMediaId);
@@ -877,7 +990,11 @@ export async function restoreFromBackupZipFile(
           const oldPid =
             bf.person_id === null ? null : toNumber(bf.person_id);
           const bpMeta = oldPid ? backupPersonById.get(oldPid) : undefined;
-          if (!oldPid || !bpMeta) continue;
+          if (!oldPid) continue;
+          if (!bpMeta) {
+            incompleteFaceMedia.add(liveMediaId);
+            continue;
+          }
 
           const bCx = Number(bf.box_x) + Number(bf.box_w) / 2;
           const bCy = Number(bf.box_y) + Number(bf.box_h) / 2;
@@ -894,6 +1011,7 @@ export async function restoreFromBackupZipFile(
           let matchedLiveFace: (typeof liveFaces)[number] | null = null;
           let bestDist = 0.12;
           for (const lf of liveFaces) {
+            if (matchedFaceIds.has(toNumber(lf.id))) continue;
             const lCx = Number(lf.box_x) + Number(lf.box_w) / 2;
             const lCy = Number(lf.box_y) + Number(lf.box_h) / 2;
             const dist = Math.hypot(bCx - lCx, bCy - lCy);
@@ -906,6 +1024,7 @@ export async function restoreFromBackupZipFile(
           let targetLivePid = oldPersonToLivePerson.get(oldPid) ?? null;
 
           if (matchedLiveFace) {
+            matchedFaceIds.add(toNumber(matchedLiveFace.id));
             if (!targetLivePid && matchedLiveFace.person_id !== null) {
               targetLivePid = toNumber(matchedLiveFace.person_id);
               oldPersonToLivePerson.set(oldPid, targetLivePid);
@@ -921,8 +1040,32 @@ export async function restoreFromBackupZipFile(
               oldPersonToLivePerson.set(oldPid, targetLivePid);
             }
             updFacePerson.run(targetLivePid, toNumber(matchedLiveFace.id));
-          } else if (liveFaces.length === 0 && bf.embedding) {
-            // Live photo hasn't been face-scanned yet -> restore face + person directly
+          } else if (
+            bf.embedding instanceof Uint8Array &&
+            bf.embedding.byteLength > 0 &&
+            bf.embedding.byteLength % 4 === 0 &&
+            bf.embedding.byteLength <= 8192
+          ) {
+            const bx = Number(bf.box_x);
+            const by = Number(bf.box_y);
+            const bw = Number(bf.box_w);
+            const bh = Number(bf.box_h);
+            if (
+              !Number.isFinite(bx) ||
+              !Number.isFinite(by) ||
+              !Number.isFinite(bw) ||
+              !Number.isFinite(bh) ||
+              bw <= 0 ||
+              bh <= 0 ||
+              bx < -0.5 ||
+              by < -0.5 ||
+              bx > 1.5 ||
+              by > 1.5
+            ) {
+              incompleteFaceMedia.add(liveMediaId);
+              continue;
+            }
+            // No existing face matched this backed-up position.
             if (!targetLivePid) {
               const ins = insPerson.run(
                 bpMeta.name,
@@ -936,25 +1079,24 @@ export async function restoreFromBackupZipFile(
             const faceIns = insFace.run(
               liveMediaId,
               targetLivePid,
-              Number(bf.box_x),
-              Number(bf.box_y),
-              Number(bf.box_w),
-              Number(bf.box_h),
-              Number(bf.confidence ?? 0.9),
-              bf.embedding as Uint8Array,
+              Math.max(0, Math.min(1, bx)),
+              Math.max(0, Math.min(1, by)),
+              Math.max(0.01, Math.min(1, bw)),
+              Math.max(0.01, Math.min(1, bh)),
+              Number.isFinite(Number(bf.confidence)) ? Number(bf.confidence) : 0.9,
+              bf.embedding,
               nowIso,
             );
+            matchedFaceIds.add(toNumber(faceIns.lastInsertRowid));
             db.prepare(
               'UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?) WHERE id = ?',
             ).run(toNumber(faceIns.lastInsertRowid), targetLivePid);
-            db.prepare(
-              `
-              INSERT INTO media_ai_state (media_id, clip_done, face_done, ocr_done, ocr_text, updated_at)
-              VALUES (?, 0, 1, 0, NULL, ?)
-              ON CONFLICT(media_id) DO UPDATE SET face_done = 1, updated_at = excluded.updated_at
-              `,
-            ).run(liveMediaId, nowIso);
+          } else {
+            incompleteFaceMedia.add(liveMediaId);
+            continue;
           }
+          restoredFaces++;
+          restoredFaceMedia.add(liveMediaId);
 
           if (targetLivePid && !updatedLivePeople.has(targetLivePid)) {
             updPerson.run(bpMeta.name, bpMeta.isHidden, nowIso, targetLivePid);
@@ -965,46 +1107,63 @@ export async function restoreFromBackupZipFile(
             touchedMediaIds.add(liveMediaId);
           }
         }
+        const markFacesDone = db.prepare(`
+          INSERT INTO media_ai_state (media_id, face_done, updated_at) VALUES (?, 1, ?)
+          ON CONFLICT(media_id) DO UPDATE SET face_done=1, updated_at=excluded.updated_at
+        `);
+        for (const mediaId of restoredFaceMedia) {
+          if (!incompleteFaceMedia.has(mediaId)) markFacesDone.run(mediaId, nowIso);
+        }
       }
 
       // Restore smart albums
       const selSaByName = db.prepare(
-        'SELECT id FROM smart_albums WHERE name = ?',
+        'SELECT id FROM smart_albums WHERE name = ? LIMIT 2',
       );
+      const smartById = db.prepare('SELECT id FROM smart_albums WHERE stable_id=?');
       const updSa = db.prepare(
         'UPDATE smart_albums SET icon = ?, filter_json = ?, sort_order = ?, updated_at = ? WHERE id = ?',
       );
       const insSa = db.prepare(
         `
-        INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at, stable_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         `,
       );
       for (const sa of backupSmartAlbums) {
-        const filter = JSON.parse(String(sa.filter_json));
-        if (filter.libraryId != null) {
-          const mapped = libraryMap.get(toNumber(filter.libraryId));
+        let rawFilter: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(String(sa.filter_json));
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+          rawFilter = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (rawFilter.libraryId != null) {
+          const mapped = libraryMap.get(toNumber(rawFilter.libraryId));
           if (!mapped) continue;
-          filter.libraryId = mapped;
+          rawFilter.libraryId = mapped;
         }
-        if (filter.albumId != null) {
-          const mapped = oldToLiveAlbumId.get(toNumber(filter.albumId));
+        if (rawFilter.albumId != null) {
+          const mapped = oldToLiveAlbumId.get(toNumber(rawFilter.albumId));
           if (!mapped) continue;
-          filter.albumId = mapped;
+          rawFilter.albumId = mapped;
         }
-        if (filter.personId != null) {
-          const mapped = oldPersonToLivePerson.get(toNumber(filter.personId));
+        if (rawFilter.personId != null) {
+          const mapped = oldPersonToLivePerson.get(toNumber(rawFilter.personId));
           if (!mapped) continue;
-          filter.personId = mapped;
+          rawFilter.personId = mapped;
         }
-        if (Array.isArray(filter.allowedLibraryIds)) {
-          filter.allowedLibraryIds = filter.allowedLibraryIds.flatMap((id: number) => libraryMap.get(id) ?? []);
-        }
+        const filter = sanitizeMediaFilterParams(rawFilter);
         const filterJson = JSON.stringify(filter);
         const name = String(sa.name);
-        const existingSa = selSaByName.get(name) as
-          | { id: number | bigint }
-          | undefined;
+        const stableId = typeof sa.stable_id === 'string' && sa.stable_id ? sa.stable_id : null;
+        const matches = stableId ? smartById.all(stableId) : selSaByName.all(name);
+        if (!stableId && (matches.length > 1 || smartNames.get(JSON.stringify([null, name])) !== 1)) {
+          albumConflicts++;
+          continue;
+        }
+        const existingSa = matches[0];
         if (existingSa) {
           updSa.run(
             String(sa.icon || 'sparkles'),
@@ -1020,7 +1179,7 @@ export async function restoreFromBackupZipFile(
             filterJson,
             toNumber(sa.sort_order),
             String(sa.created_at || nowIso),
-            nowIso,
+            nowIso, stableId,
           );
         }
         restoredSmartAlbums++;
@@ -1034,6 +1193,7 @@ export async function restoreFromBackupZipFile(
 
     invalidateFolderTreeCache();
     ai?.reloadVectorsFromDb();
+    if (splitPlans.size) void scanner?.processPendingThumbnails().catch(() => {});
 
     return {
       ok: true,
@@ -1041,9 +1201,12 @@ export async function restoreFromBackupZipFile(
       missingMedia: missing,
       ambiguousMedia: ambiguous,
       restoredAlbums,
+      albumConflicts,
       restoredTags,
       restoredSmartAlbums,
       restoredPeople,
+      restoredFaces,
+      skippedFaces: backupFaces.filter(face => face.person_id !== null).length - restoredFaces,
       safetyBackupFilename: safetyBackup.filename,
     };
   } finally {
@@ -1063,6 +1226,7 @@ export function registerBackupRoutes(
   cfg: AppConfig,
   db: DatabaseSync,
   ai?: AiManager,
+  scanner?: ScanManager,
 ): void {
   let currentBackup: { controller: AbortController; progress: BackupProgress } | null = null;
   let restoreInProgress = false;
@@ -1198,7 +1362,7 @@ export function registerBackupRoutes(
           .send({ error: '请提供有效的 .zip 备份文件或选择本地备份' });
       }
 
-      return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai);
+      return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai, scanner);
     } catch (err) {
       return reply
         .code(400)

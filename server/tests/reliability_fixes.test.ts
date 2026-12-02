@@ -186,6 +186,7 @@ test('backup progress can cancel safely and cached hashes are invalidated on fil
   const { createConfig, ensureDataDirs } = await import('../src/config.js');
   const { openDatabase } = await import('../src/db/connection.js');
   const { initSchema } = await import('../src/db/schema.js');
+  const { computeQuickHash } = await import('../src/media/hash.js');
   const { rootIdentity } = await import('../src/media/libraryRoots.js');
   const { createBackupArchive } = await import('../src/routes/backup.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-backup-progress-'));
@@ -207,10 +208,10 @@ test('backup progress can cancel safely and cached hashes are invalidated on fil
   db.prepare('INSERT INTO libraries(name,root_path,root_identity,created_at) VALUES(?,?,?,?)')
     .run('fixture', library, identity, '2026-01-01');
   const stat = await fs.stat(photo);
-  db.prepare(`INSERT INTO media(library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+  db.prepare(`INSERT INTO media(library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,quick_hash,
     taken_at,taken_at_ts,month_bucket,day_bucket,is_favorite,created_at,updated_at)
-    VALUES(1,'test.jpg','test.jpg','jpg','photo','image/jpeg',?,?,'2026-01-01',0,'2026-01','01-01',1,'now','now')`)
-    .run(before.length, Math.round(stat.mtimeMs));
+    VALUES(1,'test.jpg','test.jpg','jpg','photo','image/jpeg',?,?,?,'2026-01-01',0,'2026-01','01-01',1,'now','now')`)
+    .run(before.length, Math.round(stat.mtimeMs), await computeQuickHash(photo, before.length));
 
   const controller = new AbortController();
   const phases: string[] = [];
@@ -247,14 +248,19 @@ test('backup progress can cancel safely and cached hashes are invalidated on fil
   });
   const expectedBefore = createHash('sha256').update(before).digest('hex');
   assert.equal(await backupHash(), expectedBefore);
-  assert.ok(reads > 0);
+  // The cancelled packing operation may already have warmed this revision.
   reads = 0;
   assert.equal(await backupHash(), expectedBefore);
   assert.equal(reads, 0, 'an unchanged, verified revision should reuse its cached hash');
   await fs.writeFile(photo, after);
   await fs.utimes(photo, stat.atime, stat.mtime);
+  assert.equal(await backupHash(), null, 'a changed file must not be associated with the old indexed revision');
+  const refreshed = await fs.stat(photo);
+  db.prepare('UPDATE media SET quick_hash=?,mtime_ms=? WHERE id=1')
+    .run(await computeQuickHash(photo, refreshed.size), Math.round(refreshed.mtimeMs));
+  reads = 0;
   assert.equal(await backupHash(), createHash('sha256').update(after).digest('hex'));
-  assert.ok(reads > 0, 'a changed revision must be read and hashed again');
+  assert.ok(reads > 0, 'a newly indexed revision must be read and hashed again');
   observer.mock.restore();
 });
 
@@ -326,6 +332,7 @@ test('backup API exposes progress and cancels without publishing a partial archi
   const { createConfig, ensureDataDirs } = await import('../src/config.js');
   const { openDatabase } = await import('../src/db/connection.js');
   const { initSchema } = await import('../src/db/schema.js');
+  const { computeQuickHash } = await import('../src/media/hash.js');
   const { rootIdentity } = await import('../src/media/libraryRoots.js');
   const { ScanManager } = await import('../src/media/scanner.js');
   const { LanDiscoveryService } = await import('../src/services/lanDiscovery.js');
@@ -340,10 +347,10 @@ test('backup API exposes progress and cancels without publishing a partial archi
   const identity = rootIdentity(library); assert.ok(identity);
   db.prepare('INSERT INTO libraries(name,root_path,root_identity,created_at) VALUES(?,?,?,?)').run('fixture', library, identity, 'now');
   const stat = await fs.stat(file);
-  db.prepare(`INSERT INTO media(library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+  db.prepare(`INSERT INTO media(library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,quick_hash,
     taken_at,taken_at_ts,month_bucket,day_bucket,is_favorite,created_at,updated_at)
-    VALUES(1,'large.jpg','large.jpg','jpg','photo','image/jpeg',?,?,'2026-01-01',0,'2026-01','01-01',1,'now','now')`)
-    .run(stat.size, Math.round(stat.mtimeMs));
+    VALUES(1,'large.jpg','large.jpg','jpg','photo','image/jpeg',?,?,?,'2026-01-01',0,'2026-01','01-01',1,?,'now')`)
+    .run(stat.size, Math.round(stat.mtimeMs), await computeQuickHash(file, stat.size), new Date().toISOString());
   const scanner = new ScanManager(db, cfg);
   const app = await buildApp(cfg, db, scanner, new LanDiscoveryService());
   t.after(async () => { await app.close(); await scanner.stopAll(); await exiftool.end(); db.close(); await fs.rm(root, { recursive: true, force: true }); });

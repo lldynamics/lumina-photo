@@ -1,12 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { privacyCaseFold } from './privacyCaseFold.js';
+
+let sqliteSupportVerified = false;
+
+export function assertSqliteFts5(): void {
+  if (sqliteSupportVerified) return;
+  const probe = new DatabaseSync(':memory:');
+  try {
+    probe.exec('CREATE VIRTUAL TABLE runtime_fts_check USING fts5(content)');
+    sqliteSupportVerified = true;
+  } catch (error) {
+    throw new Error('当前 Node.js 缺少 SQLite FTS5。请使用 Node.js 22.16+（22.x）或 24+。', { cause: error });
+  } finally {
+    probe.close();
+  }
+}
 
 export function openDatabase(dbPath: string): DatabaseSync {
+  assertSqliteFts5();
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
+  db.function('lumina_privacy_fold', { deterministic: true }, (value) =>
+    typeof value === 'string' ? privacyCaseFold(value) : null,
+  );
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;

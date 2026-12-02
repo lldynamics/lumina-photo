@@ -70,7 +70,9 @@ export const FolderPrivacyModal: React.FC<FolderPrivacyModalProps> = ({
     setSuccess(null);
   }, [open, target]);
 
-  const modalRef = useModalFocus(open);
+  const modalRef = useModalFocus(open, () => {
+    if (!saving) onClose();
+  });
 
   if (!open || !target) return null;
 

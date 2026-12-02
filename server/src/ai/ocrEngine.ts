@@ -115,6 +115,7 @@ export class TesseractOcrEngine implements OcrEngine {
 
   async extractText(imagePath: string): Promise<string> {
     const task = this.queue.then(async () => {
+      const worker = await this.getWorker();
       const pngBuffer = await sharp(imagePath)
         .rotate()
         .resize(2000, 4096, { fit: 'inside', withoutEnlargement: true })
@@ -123,7 +124,6 @@ export class TesseractOcrEngine implements OcrEngine {
         .png()
         .toBuffer();
 
-      const worker = await this.getWorker();
       const res = await worker.recognize(pngBuffer);
       return normalizeOcrText(res?.data?.text ?? '');
     });

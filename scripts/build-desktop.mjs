@@ -6,11 +6,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { desktopExecEscape, xmlEscape } from './autostart.mjs';
+import { requireSupportedRuntime } from './check-runtime.mjs';
+import {
+  getMacosDevBundlePath,
+  isMacosDevBundle,
+  MACOS_APP_BUNDLE_NAME,
+  MACOS_DEV_BUNDLE_IDENTIFIER,
+  MACOS_RELEASE_APP_BUNDLE_NAME,
+  MACOS_RELEASE_BUNDLE_IDENTIFIER,
+} from './desktop-paths.mjs';
 
 export const APP_DISPLAY_NAME = '自己用的一个相册';
-export const MACOS_APP_BUNDLE_NAME = `${APP_DISPLAY_NAME}.app`;
+export { getMacosDevBundlePath, MACOS_APP_BUNDLE_NAME };
 export const LINUX_DESKTOP_NAME = `${APP_DISPLAY_NAME}.desktop`;
-export const BUNDLE_IDENTIFIER = 'com.lumina.photo';
+export const BUNDLE_IDENTIFIER = MACOS_DEV_BUNDLE_IDENTIFIER;
 
 const DEFAULT_PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -68,6 +77,7 @@ function computeDesktopFingerprint(projectDir, platform) {
     'desktop/macos/LuminaTray.swift',
     'desktop/linux/lumina-tray.py',
     'scripts/build-desktop.mjs',
+    'scripts/desktop-paths.mjs',
     'scripts/autostart.mjs',
   ];
 
@@ -88,10 +98,9 @@ function expectedOutputsExist(projectDir, platform, hasSwiftc) {
   if (!assetsOk) return false;
 
   if (platform === 'darwin' && hasSwiftc) {
-    const bundleDir = path.join(projectDir, MACOS_APP_BUNDLE_NAME);
+    const bundleDir = getMacosDevBundlePath(projectDir);
     return (
-      fs.existsSync(path.join(bundleDir, 'Contents', 'MacOS', 'LuminaTray')) &&
-      fs.existsSync(path.join(bundleDir, 'Contents', 'Info.plist')) &&
+      isMacosDevBundle(bundleDir) &&
       fs.existsSync(
         path.join(bundleDir, 'Contents', 'Resources', 'AppIcon.icns'),
       ) &&
@@ -106,7 +115,9 @@ function expectedOutputsExist(projectDir, platform, hasSwiftc) {
   return true;
 }
 
-export function buildInfoPlist(version, minimumMacOS = '12.0') {
+export function buildInfoPlist(version, minimumMacOS = '12.0', macosRelease = false) {
+  const displayName = path.basename(macosRelease ? MACOS_RELEASE_APP_BUNDLE_NAME : MACOS_APP_BUNDLE_NAME, '.app');
+  const bundleIdentifier = macosRelease ? MACOS_RELEASE_BUNDLE_IDENTIFIER : BUNDLE_IDENTIFIER;
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -115,17 +126,17 @@ export function buildInfoPlist(version, minimumMacOS = '12.0') {
     '  <key>CFBundleDevelopmentRegion</key>',
     '  <string>zh_CN</string>',
     '  <key>CFBundleDisplayName</key>',
-    `  <string>${xmlEscape(APP_DISPLAY_NAME)}</string>`,
+    `  <string>${xmlEscape(displayName)}</string>`,
     '  <key>CFBundleExecutable</key>',
     '  <string>LuminaTray</string>',
     '  <key>CFBundleIconFile</key>',
     '  <string>AppIcon</string>',
     '  <key>CFBundleIdentifier</key>',
-    `  <string>${xmlEscape(BUNDLE_IDENTIFIER)}</string>`,
+    `  <string>${xmlEscape(bundleIdentifier)}</string>`,
     '  <key>CFBundleInfoDictionaryVersion</key>',
     '  <string>6.0</string>',
     '  <key>CFBundleName</key>',
-    `  <string>${xmlEscape(APP_DISPLAY_NAME)}</string>`,
+    `  <string>${xmlEscape(displayName)}</string>`,
     '  <key>CFBundlePackageType</key>',
     '  <string>APPL</string>',
     '  <key>CFBundleShortVersionString</key>',
@@ -245,7 +256,9 @@ export async function buildDesktop({
   ifNeeded = false,
   force = false,
   macosDeploymentTarget,
+  macosRelease = false,
 } = {}) {
+  const DatabaseSync = await requireSupportedRuntime();
   const resolvedProjectDir = path.resolve(projectDir);
   const platform = process.platform;
   const swiftcBin =
@@ -257,7 +270,7 @@ export async function buildDesktop({
   const stampPath = path.join(stampDir, 'desktop-stamp.json');
   const fingerprint = computeDesktopFingerprint(resolvedProjectDir, platform);
 
-  if (ifNeeded && !force && expectedOutputsExist(resolvedProjectDir, platform, Boolean(swiftcBin))) {
+  if (!macosRelease && ifNeeded && !force && expectedOutputsExist(resolvedProjectDir, platform, Boolean(swiftcBin))) {
     try {
       const prev = JSON.parse(fs.readFileSync(stampPath, 'utf8'));
       if (prev.fingerprint === fingerprint) {
@@ -283,13 +296,17 @@ export async function buildDesktop({
         'LuminaTray.swift',
       );
       const version = readPackageVersion(resolvedProjectDir);
+      const finalBundle = macosRelease
+        ? path.join(resolvedProjectDir, MACOS_RELEASE_APP_BUNDLE_NAME)
+        : getMacosDevBundlePath(resolvedProjectDir);
+      const outputDir = path.dirname(finalBundle);
+      fs.mkdirSync(outputDir, { recursive: true });
       const stageRoot = fs.mkdtempSync(
-        path.join(resolvedProjectDir, '.lumina-build-app-'),
+        path.join(outputDir, '.lumina-build-app-'),
       );
-      const stageBundle = path.join(stageRoot, MACOS_APP_BUNDLE_NAME);
+      const stageBundle = path.join(stageRoot, path.basename(finalBundle));
       const macosDir = path.join(stageBundle, 'Contents', 'MacOS');
       const resDir = path.join(stageBundle, 'Contents', 'Resources');
-      const finalBundle = path.join(resolvedProjectDir, MACOS_APP_BUNDLE_NAME);
       const backupBundle = `${finalBundle}.previous`;
 
       try {
@@ -305,7 +322,7 @@ export async function buildDesktop({
 
         fs.writeFileSync(
           path.join(stageBundle, 'Contents', 'Info.plist'),
-          buildInfoPlist(version, macosDeploymentTarget),
+          buildInfoPlist(version, macosDeploymentTarget, macosRelease),
           'utf8',
         );
 
@@ -346,18 +363,24 @@ export async function buildDesktop({
           }
         }
 
-        fs.rmSync(backupBundle, { recursive: true, force: true });
-        if (fs.existsSync(finalBundle)) {
-          fs.renameSync(finalBundle, backupBundle);
-        }
+        // Manual builds and source launchers can publish to the same development directory.
+        const publishLock = new DatabaseSync(path.join(outputDir, '.publish.sqlite'));
         try {
-          fs.renameSync(stageBundle, finalBundle);
-          fs.rmSync(backupBundle, { recursive: true, force: true });
-        } catch (swapErr) {
-          if (!fs.existsSync(finalBundle) && fs.existsSync(backupBundle)) {
+          publishLock.exec('PRAGMA busy_timeout=30000; BEGIN IMMEDIATE');
+          if (fs.existsSync(backupBundle) && !fs.existsSync(finalBundle)) {
             fs.renameSync(backupBundle, finalBundle);
           }
-          throw swapErr;
+          fs.rmSync(backupBundle, { recursive: true, force: true });
+          if (fs.existsSync(finalBundle)) fs.renameSync(finalBundle, backupBundle);
+          try {
+            fs.renameSync(stageBundle, finalBundle);
+          } catch (swapErr) {
+            if (fs.existsSync(backupBundle)) fs.renameSync(backupBundle, finalBundle);
+            throw swapErr;
+          }
+          fs.rmSync(backupBundle, { recursive: true, force: true });
+        } finally {
+          publishLock.close();
         }
       } finally {
         fs.rmSync(stageRoot, { recursive: true, force: true });
@@ -402,5 +425,8 @@ if (
   const res = await buildDesktop({ ifNeeded, force });
   if (!res.skipped) {
     console.log(`[desktop] 桌面启动器与图标资源已构建完成 (${process.platform})。`);
+  }
+  if (process.platform === 'darwin' && fs.existsSync(getMacosDevBundlePath(DEFAULT_PROJECT_DIR))) {
+    console.log(`[desktop] 开发版应用：${getMacosDevBundlePath(DEFAULT_PROJECT_DIR)}`);
   }
 }

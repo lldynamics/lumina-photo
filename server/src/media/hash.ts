@@ -1,7 +1,17 @@
 import crypto from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import fs from 'node:fs/promises';
 
 const CHUNK_BYTES = 64 * 1024;
+export const COMPLETE_QUICK_HASH_MAX_BYTES = CHUNK_BYTES * 2;
+
+export function fileRevision(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/');
+}
+
+export function fileMtimeMs(stat: BigIntStats): number {
+  return Number(stat.mtimeNs / 1_000_000n) + Number(stat.mtimeNs % 1_000_000n) / 1e6;
+}
 
 export async function computeQuickHash(
   filePath: string,
@@ -13,7 +23,7 @@ export async function computeQuickHash(
     hash.update(String(fileSize));
     hash.update(':');
 
-    if (fileSize <= CHUNK_BYTES * 2) {
+    if (fileSize <= COMPLETE_QUICK_HASH_MAX_BYTES) {
       const buf = Buffer.allocUnsafe(Math.max(0, fileSize));
       if (fileSize > 0) {
         const { bytesRead } = await handle.read(buf, 0, fileSize, 0);

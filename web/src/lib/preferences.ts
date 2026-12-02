@@ -135,3 +135,20 @@ export function saveUserPreferences(prefs: UserPreferences): void {
     // ignore storage errors
   }
 }
+
+type MapPreferences = Pick<UserPreferences, 'mapBasemap' | 'mapCustomTileUrl'>;
+
+export function loadMapPreferences(owner: string | null): MapPreferences {
+  let saved: Partial<MapPreferences> | undefined;
+  try {
+    const raw = owner ? localStorage.getItem(STORAGE_KEY + '.map.' + owner) : null;
+    if (raw) saved = JSON.parse(raw);
+  } catch { /* Keep the offline default when browser storage is unavailable. */ }
+  const { mapBasemap, mapCustomTileUrl } = normalizeUserPreferences(saved);
+  return { mapBasemap, mapCustomTileUrl };
+}
+
+export function saveMapPreferences(owner: string, prefs: MapPreferences): void {
+  try { localStorage.setItem(STORAGE_KEY + '.map.' + owner, JSON.stringify(prefs)); }
+  catch { /* Browser storage is optional. */ }
+}

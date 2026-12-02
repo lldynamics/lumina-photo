@@ -3,14 +3,14 @@ import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { ServerResponse } from 'node:http';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import type { AppConfig } from '../config.js';
 import { getLibraryStats } from '../db/queries.js';
-import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { isPathWithinAllowedRoots } from '../media/osTrash.js';
-import type { ScanManager } from '../media/scanner.js';
+import { LEGACY_MOVE_RECOVERY_MESSAGE, type ScanManager } from '../media/scanner.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
 import type {
   DirBrowseEntry,
@@ -22,14 +22,31 @@ import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
 function sanitizeScanState(
   state: ScanProgressEvent,
   allowed: number[] | null,
+  currentFileLibId: number | null,
+  hasLockedFolders: boolean,
+  canInspectRecoveryPaths: boolean,
 ): ScanProgressEvent {
-  if (allowed === null) return state;
+  const hideCounts = (value: ScanProgressEvent): ScanProgressEvent => ({
+    ...value,
+    ...(!canInspectRecoveryPaths && value.message?.startsWith(LEGACY_MOVE_RECOVERY_MESSAGE)
+      ? { message: LEGACY_MOVE_RECOVERY_MESSAGE }
+      : {}),
+    ...(hasLockedFolders ? { scannedFiles: 0, newFiles: 0, updatedFiles: 0, removedFiles: 0, relocatedFiles: 0 } : {}),
+    ...(allowed !== null || hasLockedFolders ? { thumbnailsDone: 0, thumbnailsTotal: 0 } : {}),
+  });
+  if (allowed === null) return hideCounts(state);
   const watchWarnings = state.watchWarnings?.filter(warning => allowed.includes(warning.libraryId));
+  const safeCurrentFile =
+    state.currentFile &&
+    currentFileLibId !== null &&
+    allowed.includes(currentFileLibId)
+      ? state.currentFile
+      : null;
   if (state.libraryId === null) {
-    return { ...state, currentFile: null, watchWarnings };
+    return hideCounts({ ...state, currentFile: safeCurrentFile, watchWarnings });
   }
   if (!allowed.includes(state.libraryId)) {
-    return {
+    return hideCounts({
       status: 'idle',
       libraryId: null,
       libraryName: null,
@@ -42,9 +59,9 @@ function sanitizeScanState(
       thumbnailsTotal: 0,
       currentFile: null,
       watchWarnings,
-    };
+    });
   }
-  return { ...state, watchWarnings };
+  return hideCounts({ ...state, currentFile: safeCurrentFile, watchWarnings });
 }
 
 function isDirReadable(dirPath: string): boolean {
@@ -99,11 +116,12 @@ export function registerSystemRoutes(
   db: DatabaseSync,
   scanner: ScanManager,
   lan: LanDiscoveryService,
+  sessionStillCurrent: (req: FastifyRequest) => boolean,
 ): void {
   const iconCache = new Map<number, Buffer>();
-  const eventStreams = new Set<ServerResponse>();
+  const eventStreams = new Map<ServerResponse, number | null>();
   app.addHook('preClose', async () => {
-    for (const stream of eventStreams) stream.end();
+    for (const stream of eventStreams.keys()) stream.end();
   });
   const loadIconSvg = (): Buffer => {
     const candidates = [
@@ -179,6 +197,7 @@ export function registerSystemRoutes(
     const allowed = getAllowedLibraryIds(req);
     const isGlobalAdmin =
       auth?.currentUser?.role === 'admin' && allowed === null;
+    const privacy = listFolderPrivacyRules(db);
     return {
       version: cfg.version,
       platform: process.platform,
@@ -186,11 +205,20 @@ export function registerSystemRoutes(
       hostname: isGlobalAdmin ? os.hostname() : '',
       dataDir: isGlobalAdmin ? cfg.dataDir : '',
       stats: getLibraryStats(db, allowed, getUnlockedFolderKeys(req)),
-      scan: sanitizeScanState(scanner.getState(), allowed),
+      scan: sanitizeScanState(
+        scanner.getState(),
+        allowed,
+        scanner.getCurrentFileLibraryId(),
+        privacy.some(rule => rule.isLocked),
+        isGlobalAdmin && privacy.length === 0,
+      ),
     };
   });
 
-  app.get('/api/system/network', async () => {
+  app.get('/api/system/network', async (req, reply) => {
+    if (getRequestAuth(req)?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null) {
+      return reply.code(403).send({ error: '仅全局管理员可访问主机网络信息' });
+    }
     return lan.getNetworkInfo(cfg.port, cfg.host, { tlsEnabled: Boolean(cfg.tlsCertPath), publicOrigin: cfg.publicOrigin });
   });
 
@@ -238,45 +266,55 @@ export function registerSystemRoutes(
   );
 
   app.get('/api/system/events', (req, reply) => {
+    const owner = getRequestAuth(req)?.currentUser?.id ?? null;
+    if (eventStreams.size >= 32 || [...eventStreams.values()].filter(id => id === owner).length >= 4) {
+      return reply.code(429).send({ error: '扫描状态连接数已达上限' });
+    }
     const allowed = getAllowedLibraryIds(req);
+    const isGlobalAdmin = getRequestAuth(req)?.currentUser?.role === 'admin' && allowed === null;
+    const initial = scanner.getState();
     reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    eventStreams.add(reply.raw);
+    eventStreams.set(reply.raw, owner);
 
-    const sendEvent = (eventName: string, data: unknown) => {
+    const sendEvent = (record: string) => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
       try {
-        reply.raw.write(
-          `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`,
-        );
+        if (!sessionStillCurrent(req)) {
+          reply.raw.end('event: access-changed\ndata: {}\n\n');
+        } else if (!reply.raw.write(record)) {
+          reply.raw.destroy();
+        }
       } catch {
-        // ignore closed socket
+        reply.raw.destroy();
       }
     };
-
-    sendEvent('progress', sanitizeScanState(scanner.getState(), allowed));
 
     const onProgress = (ev: ScanProgressEvent) => {
-      sendEvent('progress', sanitizeScanState(ev, allowed));
-    };
-    scanner.on('progress', onProgress);
-
-    const keepAlive = setInterval(() => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
       try {
-        reply.raw.write(': ping\n\n');
+        const privacy = listFolderPrivacyRules(db);
+        const state = sanitizeScanState(ev, allowed, scanner.getCurrentFileLibraryId(),
+          privacy.some(rule => rule.isLocked), isGlobalAdmin && privacy.length === 0);
+        sendEvent(`event: progress\ndata: ${JSON.stringify(state)}\n\n`);
       } catch {
-        // ignore
+        reply.raw.destroy();
       }
-    }, 20000);
+    };
+    const keepAlive = setInterval(() => sendEvent(': ping\n\n'), 20000);
+    keepAlive.unref();
 
-    reply.raw.on('close', () => {
+    reply.raw.once('close', () => {
       clearInterval(keepAlive);
       scanner.off('progress', onProgress);
       eventStreams.delete(reply.raw);
     });
+    scanner.on('progress', onProgress);
+    onProgress(initial);
   });
 }
 

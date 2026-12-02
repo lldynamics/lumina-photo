@@ -141,6 +141,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   // Upload tab state
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadQueue = useRef<AbortController | null>(null);
+  useEffect(() => () => uploadQueue.current?.abort(), [open]);
   const [skippedDropEntries, setSkippedDropEntries] = useState<string[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -179,8 +181,21 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     setSelectedFiles([]);
     setSkippedDropEntries([]);
 
+    const firstUnlocked = flatOptions.find((o) => !o.isLockedSealed);
     if (defaultTarget) {
-      setTargetKey(`${defaultTarget.libraryId}::${defaultTarget.folderPath}`);
+      const defKey = `${defaultTarget.libraryId}::${defaultTarget.folderPath}`;
+      const defOpt = flatOptions.find(
+        (o) => `${o.libraryId}::${o.folderPath}` === defKey,
+      );
+      if (!defOpt?.isLockedSealed) {
+        setTargetKey(defKey);
+      } else if (firstUnlocked) {
+        setTargetKey(`${firstUnlocked.libraryId}::${firstUnlocked.folderPath}`);
+      } else {
+        setTargetKey('');
+      }
+    } else if (firstUnlocked) {
+      setTargetKey(`${firstUnlocked.libraryId}::${firstUnlocked.folderPath}`);
     } else if (folderTrees[0]) {
       setTargetKey(`${folderTrees[0].libraryId}::`);
     } else {
@@ -207,7 +222,25 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     }
   }, [open, targetKey, folderTrees]);
 
-  const modalRef = useModalFocus(open);
+  const safeClose = () => {
+    if (uploading || executingLocal) {
+      if (
+        !window.confirm(
+          executingLocal
+            ? '本地目录导入已交给服务器，关闭窗口后仍会继续。确认关闭吗？'
+            : '关闭窗口后，已发出的上传请求会继续，剩余上传队列将停止。确认关闭吗？',
+        )
+      ) {
+        return;
+      }
+    }
+    uploadQueue.current?.abort();
+    onClose();
+  };
+
+  const modalRef = useModalFocus(open, () => {
+    if (!uploading && !executingLocal) onClose();
+  });
 
   if (!open) return null;
 
@@ -260,7 +293,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   // Chunked batch upload with live progress bar (supports 1000+ files without hitting 500-file multipart limits!)
   const handleUploadSubmit = async () => {
     const target = parseTarget();
-    if (!target || selectedFiles.length === 0) return;
+    if (!target || selectedFiles.length === 0 || uploadQueue.current) return;
+    const controller = new AbortController();
+    uploadQueue.current = controller;
+    const { signal } = controller;
     setUploading(true);
     setError(null);
     setUploadResult(null);
@@ -324,6 +360,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       // 1. Small files via fast multipart batches
       for (let b = 0; b < regularBatches; b++) {
+        signal.throwIfAborted();
         stepIdx++;
         const slice = regularFiles.slice(
           b * UPLOAD_BATCH_FILES,
@@ -337,10 +374,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         fd.append('organizeByMonth', organizeByMonth ? '1' : '0');
         fd.append('skipDuplicates', skipDuplicates ? '1' : '0');
         for (const f of slice) {
+          fd.append('mtimeMs', String(f.lastModified));
           fd.append('files', f, f.name);
         }
 
         const res = await api.uploadImportWithProgress(fd, (loaded, total) => {
+          if (signal.aborted) return;
           const batchFrac = total > 0 ? loaded / total : 0;
           const overallBytes = completedBytesBefore + batchBytes * batchFrac;
           const pct = Math.min(
@@ -360,9 +399,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       // 2. Large files & videos via 4MB resumable chunked upload with automatic retry
       for (const group of chunkGroups) {
+        signal.throwIfAborted();
         stepIdx++;
         // A lost completion response can arrive after the server has committed and removed the chunks.
         const manifests = await Promise.all(group.map(file => fingerprintUpload(file, CHUNK_SIZE_BYTES)));
+        signal.throwIfAborted();
         const receiptKey = 'lumina.upload.v2.' + JSON.stringify([target.libraryId, target.folderPath, organizeByMonth,
           skipDuplicates, group.map((file, i) => [sourceKey(file), file.size, file.lastModified, manifests[i].fingerprint])]);
         let previous: { sessions: string[]; operationId: string } | null = null;
@@ -384,6 +425,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           byte => byte.toString(16).padStart(2, '0')).join('');
         const sessions: string[] = [];
         for (const [i, file] of group.entries()) {
+          signal.throwIfAborted();
           const init = await api.initChunkedUpload({
             filename: file.name,
             sourceKey: sourceKey(file),
@@ -399,12 +441,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           const uploadedSet = new Set(init.uploadedChunks);
 
           for (let ci = 0; ci < init.totalChunks; ci++) {
+            signal.throwIfAborted();
             const start = ci * init.chunkSize;
             const end = Math.min(file.size, start + init.chunkSize);
             if (!uploadedSet.has(ci)) {
               const chunkBlob = file.slice(start, end);
               let lastErr: unknown = null;
               for (let attempt = 0; attempt < 3; attempt++) {
+                signal.throwIfAborted();
                 try {
                   await api.uploadChunk(init.uploadId, ci, chunkBlob);
                   lastErr = null;
@@ -430,12 +474,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           sessions.push(init.uploadId);
           completedBytesBefore += file.size;
         }
+        signal.throwIfAborted();
         try { sessionStorage.setItem(receiptKey, JSON.stringify({ sessions, operationId })); } catch { /* Optional browser storage. */ }
         const res = await api.completeChunkedUpload(sessions[0], sessions[1], operationId);
         mergeResult(res);
         if (!res.errorCount) forget();
       }
 
+      signal.throwIfAborted();
       setUploadProgress({
         percent: 100,
         currentBatch: Math.max(1, totalSteps),
@@ -446,9 +492,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setSkippedDropEntries([]);
       onImported();
     } catch (err) {
-      setError((err as Error).message);
+      if (!signal.aborted) setError((err as Error).message);
+      else if (merged.importedCount > 0) onImported();
     } finally {
-      setUploading(false);
+      if (uploadQueue.current === controller) {
+        uploadQueue.current = null;
+        setUploading(false);
+      }
     }
   };
 
@@ -614,7 +664,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={safeClose}
             aria-label="关闭窗口"
             className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
@@ -785,8 +835,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
-                      onClick={onClose}
-                      className="px-4 py-2 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700"
+                      disabled={uploading}
+                      onClick={safeClose}
+                      className="px-4 py-2 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 disabled:opacity-50"
                     >
                       关闭
                     </button>

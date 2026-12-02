@@ -137,6 +137,7 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
     cookie: String(unlocked.headers['set-cookie']?.[0]).split(';')[0],
   } });
   assert.equal(JSON.parse(restored.body).unlocked, true);
+  cfg.trustProxy = true;
   const proxied = await app.inject({ method: 'POST', url: `/api/public/shares/${share.token}/unlock`,
     headers: { 'x-forwarded-proto': 'https' }, payload: { passcode: 'synthetic-share' } });
   assert.match(String(proxied.headers['set-cookie']), /(?:^|;)\s*Secure(?:;|$)/i);
@@ -146,6 +147,7 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   const ambiguousProto = await app.inject({ method: 'POST', url: `/api/public/shares/${share.token}/unlock`,
     headers: { 'x-forwarded-proto': 'http, https' }, payload: { passcode: 'synthetic-share' } });
   assert.equal(ambiguousProto.statusCode, 400);
+  cfg.trustProxy = false;
   await assert.rejects(request({ path: '/api/auth/status', servername: 'wrong.example' }), /hostname|altname|certificate/i);
   await assert.rejects(request({ path: '/api/auth/status', ca: undefined }), /certificate|self.signed/i);
   const plain = http.get({ host: '127.0.0.1', port, path: '/api/auth/status' });
@@ -153,7 +155,7 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
 
   // Exercise a real local HTTPS terminator forwarding to a loopback HTTP backend.
   await app.close();
-  const backendCfg = { ...cfg, port: 0, tlsCertPath: null, tlsKeyPath: null };
+  const backendCfg = { ...cfg, port: 0, tlsCertPath: null, tlsKeyPath: null, trustProxy: true };
   app = await buildApp(backendCfg, db, scanner, new LanDiscoveryService());
   await app.listen({ host: '127.0.0.1', port: 0 });
   const backendAddress = app.server.address();

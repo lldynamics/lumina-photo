@@ -177,6 +177,12 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     livePhotoId = items.find((i) => i.filename === 'LIVE_999.jpg')!.id;
     videoId = items.find((i) => i.filename === 'movie.mp4')!.id;
     assert.ok(libId > 0 && photoId1 && photoId2 && livePhotoId && videoId);
+    assert.ok(
+      items.every(
+        (i: { thumbhash?: string | null }) =>
+          typeof i.thumbhash === 'string' && i.thumbhash.length > 0,
+      ),
+    );
 
     const smRes = await app.inject({
       method: 'GET',
@@ -244,6 +250,18 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     });
     assert.equal(batch2.statusCode, 200);
     assert.equal(batch2.json().stats.inboxCount, 2);
+
+    const parentAlbumBuckets = await app.inject({
+      method: 'GET',
+      url: `/api/timeline/buckets?albumId=${parentId}&includeSubAlbums=1`,
+    });
+    assert.equal(parentAlbumBuckets.json().totalCount, 1);
+
+    const prefixTagBuckets = await app.inject({
+      method: 'GET',
+      url: `/api/timeline/buckets?tagPath=${encodeURIComponent('旅行')}`,
+    });
+    assert.equal(prefixTagBuckets.json().totalCount, 1);
   });
 
   it('enforces passcode protection, strict membership, and ZIP download on LAN shares', async () => {

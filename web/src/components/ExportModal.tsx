@@ -21,6 +21,7 @@ import type {
 
 export interface ExportTarget {
   label: string;
+  expectedCount?: number;
   scope: 'selection' | 'folder' | 'filter';
   mediaIds?: number[];
   libraryId?: number;
@@ -79,12 +80,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   }, [open, target, isAdmin]);
 
-  const modalRef = useModalFocus(open && Boolean(target));
+  const modalRef = useModalFocus(open && Boolean(target), () => {
+    if (!preparingZip && !exportingLocal) onClose();
+  });
 
   if (!open || !target) return null;
 
   const buildRequest = (extra: Partial<ExportRequest> = {}): ExportRequest => ({
     scope: target.scope,
+    expectedCount: target.mediaIds?.length ?? target.expectedCount,
     mediaIds: target.mediaIds,
     libraryId: target.libraryId,
     folderPath: target.folderPath,

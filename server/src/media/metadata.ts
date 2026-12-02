@@ -1,4 +1,4 @@
-import { exiftool } from './exifTool.js';
+import { exiftool, safeExifToolPath } from './exifTool.js';
 import path from 'node:path';
 import type { Stats } from 'node:fs';
 import { ExifDateTime } from 'exiftool-vendored';
@@ -51,7 +51,7 @@ export function formatBucketsFromDate(
   dayBucket: string;
 } {
   const ts = date.getTime();
-  const y = date.getFullYear();
+  const y = String(date.getFullYear()).padStart(4, '0');
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return {
@@ -68,10 +68,10 @@ function parseExifDate(val: unknown): ParsedWallDate | null {
   if (val instanceof ExifDateTime) {
     try {
       const d = val.toDate();
-      if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1970) {
+      if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
         if (
           Number.isInteger(val.year) &&
-          val.year >= 1970 &&
+          val.year >= 1 &&
           Number.isInteger(val.month) &&
           val.month >= 1 &&
           val.month <= 12 &&
@@ -79,7 +79,7 @@ function parseExifDate(val: unknown): ParsedWallDate | null {
           val.day >= 1 &&
           val.day <= 31
         ) {
-          const ym = `${val.year}-${String(val.month).padStart(2, '0')}`;
+          const ym = `${String(val.year).padStart(4, '0')}-${String(val.month).padStart(2, '0')}`;
           const ymd = `${ym}-${String(val.day).padStart(2, '0')}`;
           return { date: d, monthBucket: ym, dayBucket: ymd };
         }
@@ -103,10 +103,10 @@ function parseExifDate(val: unknown): ParsedWallDate | null {
         day?: number;
       };
       const d = obj.toDate();
-      if (d instanceof Date && !Number.isNaN(d.getTime()) && d.getFullYear() >= 1970) {
+      if (d instanceof Date && !Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
         if (
           typeof obj.year === 'number' &&
-          obj.year >= 1970 &&
+          obj.year >= 1 &&
           typeof obj.month === 'number' &&
           obj.month >= 1 &&
           obj.month <= 12 &&
@@ -114,7 +114,7 @@ function parseExifDate(val: unknown): ParsedWallDate | null {
           obj.day >= 1 &&
           obj.day <= 31
         ) {
-          const ym = `${obj.year}-${String(obj.month).padStart(2, '0')}`;
+          const ym = `${String(obj.year).padStart(4, '0')}-${String(obj.month).padStart(2, '0')}`;
           const ymd = `${ym}-${String(obj.day).padStart(2, '0')}`;
           return { date: d, monthBucket: ym, dayBucket: ymd };
         }
@@ -133,7 +133,7 @@ function parseExifDate(val: unknown): ParsedWallDate | null {
       .trim()
       .replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3');
     const d = new Date(cleaned);
-    if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1970) {
+    if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
       if (wallMatch) {
         const [, yy, mm, dd] = wallMatch;
         const mNum = Number(mm);
@@ -242,11 +242,33 @@ function strOrNull(val: unknown): string | null {
   return s.length > 0 ? s : null;
 }
 
+export async function isLikelyLivePhotoPair(photoPath: string, moviePath: string): Promise<boolean> {
+  const movie = await probeVideo(moviePath).catch(() => null);
+  if (!movie) return false;
+  if (movie.contentIdentifier) {
+    const tags = await exiftool.read(safeExifToolPath(photoPath)).catch(() => null);
+    const stillId = strOrNull(tags?.ContentIdentifier) ?? strOrNull(tags && 'MediaGroupUUID' in tags ? tags.MediaGroupUUID : null);
+    if (stillId) return stillId.toLowerCase() === movie.contentIdentifier.toLowerCase();
+    return true;
+  }
+  return movie.durationMs !== null && movie.durationMs <= 6500;
+}
+
+function photoCaptureDate(tags: { DateTimeOriginal?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) {
+  return parseExifDate(tags.DateTimeOriginal) ?? parseExifDate(tags.CreateDate) ?? parseExifDate(tags.MediaCreateDate);
+}
+
+export async function readPhotoDateForMigration(filePath: string) {
+  const tags = await exiftool.read(safeExifToolPath(filePath));
+  const date = photoCaptureDate(tags);
+  return date ? formatBucketsFromDate(date.date, date) : null;
+}
+
 export async function extractMediaMetadata(
   filePath: string,
   ext: string,
   mediaType: MediaType,
-  stat: Stats,
+  stat: Pick<Stats, 'mtime'>,
 ): Promise<ExtractedMetadata> {
   if (mediaType === 'video') {
     let probe = null;
@@ -258,7 +280,7 @@ export async function extractMediaMetadata(
 
     let tags: Record<string, unknown> = {};
     try {
-      tags = (await exiftool.read(filePath)) as unknown as Record<string, unknown>;
+      tags = (await exiftool.read(safeExifToolPath(filePath))) as unknown as Record<string, unknown>;
     } catch {
       tags = {};
     }
@@ -313,7 +335,7 @@ export async function extractMediaMetadata(
 
   let tags: Record<string, unknown> = {};
   try {
-    tags = (await exiftool.read(filePath)) as unknown as Record<string, unknown>;
+    tags = (await exiftool.read(safeExifToolPath(filePath))) as unknown as Record<string, unknown>;
   } catch {
     tags = {};
   }
@@ -338,10 +360,7 @@ export async function extractMediaMetadata(
     [width, height] = [height, width];
   }
 
-  const exifParsed =
-    parseExifDate(tags.DateTimeOriginal) ??
-    parseExifDate(tags.CreateDate) ??
-    parseExifDate(tags.MediaCreateDate);
+  const exifParsed = photoCaptureDate(tags);
   const filenameDate = !exifParsed
     ? parseDateFromFilename(path.basename(filePath))
     : null;

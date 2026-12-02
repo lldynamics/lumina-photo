@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
@@ -10,6 +11,8 @@ import { toNumber } from '../db/connection.js';
 import { getLibraryStats } from '../db/queries.js';
 import { FolderOperationError } from '../media/folderAlbums.js';
 import {
+  FolderPrivacyUnavailableError,
+  canonicalizeLibraryFolderPathById,
   getBlockingLockForFolder,
   getUnlockedFolderKeys,
 } from '../media/folderPrivacy.js';
@@ -20,6 +23,7 @@ import {
   previewLocalImport,
 } from '../media/importer.js';
 import type { ScanManager } from '../media/scanner.js';
+import type { ImportDuplicateInfo, ImportResult } from '../types.js';
 import {
   getAllowedLibraryIds,
   getRequestAuth,
@@ -39,12 +43,40 @@ export function registerImportRoutes(
   cfg: AppConfig,
   db: DatabaseSync,
   scanner: ScanManager,
+  sessionStillCurrent: (req: FastifyRequest) => boolean,
+  importTargetStillCurrent: (req: FastifyRequest, libraryId: number, folderPath: string) => boolean,
+  mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
+  readCurrentUnlocks: (req: FastifyRequest) => Set<string>,
 ): void {
+  const GIB = 1024 ** 3;
+  const freeSpace = () => {
+    const stats = fs.statfsSync(cfg.tmpDir);
+    return stats.bavail * stats.bsize;
+  };
+  let activeMultipart = 0;
+  let activeChunkRequests = 0;
+  let pendingChunkBytes = 0;
+  let pendingAssemblyBytes = 0;
+  const currentDuplicate = db.prepare(`
+    SELECT m.rel_path, l.name FROM media m JOIN libraries l ON l.id = m.library_id WHERE m.id = ?
+  `);
+  const visibleDuplicates = (req: FastifyRequest, duplicates: ImportDuplicateInfo[]) => duplicates.filter(item => {
+    if (item.existingMediaId === 0) return true;
+    if (!mediaAccessStillCurrent(req, item.existingMediaId)) return false;
+    const row = currentDuplicate.get(item.existingMediaId);
+    return row?.rel_path === item.existingPath && row.name === item.existingLibrary;
+  });
+  const resultWithStats = (req: FastifyRequest, result: ImportResult) => ({
+    ...result,
+    duplicates: visibleDuplicates(req, result.duplicates),
+    stats: getLibraryStats(db, getAllowedLibraryIds(req), readCurrentUnlocks(req)),
+  });
+
   const resolveAndAuthorizeTarget = (
     req: FastifyRequest,
     rawLibraryId: number | null,
     targetFolderPath: string,
-  ): { libraryId: number } => {
+  ): { libraryId: number; folderPath: string } => {
     const allowed = getAllowedLibraryIds(req);
     let resolvedLibId = rawLibraryId;
     if (!resolvedLibId || !Number.isInteger(resolvedLibId) || resolvedLibId <= 0) {
@@ -61,20 +93,25 @@ export function registerImportRoutes(
     } else if (!isLibraryAllowed(req, resolvedLibId)) {
       throw new FolderOperationError('无权上传照片到该图库目录', 403);
     }
+    const canonicalFolder = targetFolderPath
+      ? canonicalizeLibraryFolderPathById(db, resolvedLibId, targetFolderPath)
+      : '';
     if (
       getBlockingLockForFolder(
         db,
         resolvedLibId,
-        targetFolderPath,
+        canonicalFolder,
         getUnlockedFolderKeys(req),
       )
     ) {
       throw new FolderOperationError('目标文件夹已加密，请先解锁后再导入照片', 403);
     }
-    return { libraryId: resolvedLibId };
+    return { libraryId: resolvedLibId, folderPath: canonicalFolder };
   };
 
   app.post('/api/import/upload', async (req, reply) => {
+    if (activeMultipart >= 4) return reply.code(429).send({ error: '上传请求过多，请稍后重试' });
+    activeMultipart++;
     const stagingDir = path.join(cfg.tmpDir, `import-${crypto.randomUUID()}`);
     let stagingCreated = false;
 
@@ -83,13 +120,17 @@ export function registerImportRoutes(
     let organizeByMonth = false;
     let skipDuplicates = true;
     let fileCount = 0;
+    let sourceMtime = 0;
     let preCheckedBeforeFiles = false;
+    let stagedBytes = 0;
+    let nextSpaceCheck = 0;
 
     try {
       const parts = req.parts();
       for await (const part of parts) {
         if (part.type === 'field') {
           const val = String(part.value ?? '').trim();
+          if (part.fieldname === 'mtimeMs') sourceMtime = Number(val);
           if (part.fieldname === 'libraryId' && val) {
             libraryId = Number(val);
             preCheckedBeforeFiles = false;
@@ -111,6 +152,8 @@ export function registerImportRoutes(
                 targetFolderPath,
               );
               libraryId = authTarget.libraryId;
+              targetFolderPath = authTarget.folderPath;
+              if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) throw new FolderOperationError('导入权限已变化', 403);
               preCheckedBeforeFiles = true;
             } catch (authErr) {
               part.file.resume();
@@ -124,14 +167,41 @@ export function registerImportRoutes(
           const cleanName = sanitizeUploadFilename(part.filename || 'file');
           let targetPath = path.join(stagingDir, cleanName);
           if (fs.existsSync(targetPath)) {
-            const parsed = path.parse(cleanName);
-            targetPath = path.join(
-              stagingDir,
-              `${parsed.name}_${crypto.randomUUID().slice(0, 6)}${parsed.ext}`,
-            );
+            // Stage colliding filenames into numbered sibling buckets so same-named Live Photo
+            // pairs (e.g. second IMG_0001.HEIC + IMG_0001.MOV) keep identical stems!
+            let bucketIdx = 1;
+            while (true) {
+              const bucketDir = path.join(stagingDir, `dup_${bucketIdx}`);
+              const candidate = path.join(bucketDir, cleanName);
+              if (!fs.existsSync(candidate)) {
+                await fsPromises.mkdir(bucketDir, { recursive: true });
+                targetPath = candidate;
+                break;
+              }
+              bucketIdx++;
+            }
           }
-          await pipeline(part.file, fs.createWriteStream(targetPath, { flags: 'wx' }));
+          const budget = new Transform({
+            transform(chunk: Buffer, _encoding, callback) {
+              stagedBytes += chunk.length;
+              if (stagedBytes > 8 * GIB) return callback(new FolderOperationError('本次上传总大小超过 8 GiB', 413));
+              if (stagedBytes >= nextSpaceCheck) {
+                try {
+                  // Leave room for the batches that other active streams can
+                  // write between their free-space checks.
+                  if (freeSpace() < GIB + pendingAssemblyBytes + pendingChunkBytes + 32 * 1024 ** 2) {
+                    return callback(new FolderOperationError('可用空间不足，请先释放磁盘空间', 507));
+                  }
+                } catch (error) { return callback(error as Error); }
+                nextSpaceCheck = stagedBytes + 4 * 1024 ** 2;
+              }
+              callback(null, chunk);
+            },
+          });
+          await pipeline(part.file, budget, fs.createWriteStream(targetPath, { flags: 'wx' }));
           if (part.file.truncated) return reply.code(413).send({error:'上传文件不完整，请重新选择文件'});
+          await preserveUploadTime(targetPath, sourceMtime);
+          sourceMtime = 0;
           fileCount++;
         }
       }
@@ -144,6 +214,8 @@ export function registerImportRoutes(
       const unlocked = getUnlockedFolderKeys(req);
       const resolved = resolveAndAuthorizeTarget(req, libraryId, targetFolderPath);
       libraryId = resolved.libraryId;
+      targetFolderPath = resolved.folderPath;
+      if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
 
       const result = await importStagedUploads(db, cfg, scanner, {
         stagingDir,
@@ -153,14 +225,15 @@ export function registerImportRoutes(
         targetFolderPath,
         organizeByMonth,
         skipDuplicates,
+        assertTargetAllowed: folder => {
+          if (!importTargetStillCurrent(req, libraryId!, folder)) throw new FolderOperationError('导入权限已变化', 403);
+        },
       });
 
-      return {
-        ...result,
-        stats: getLibraryStats(db, allowed, unlocked),
-      };
+      if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
+      return resultWithStats(req, result);
     } catch (err) {
-      if (err instanceof FolderOperationError) {
+      if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
         return reply.code(err.statusCode).send({ error: err.message });
       }
       return reply
@@ -170,6 +243,7 @@ export function registerImportRoutes(
       if (stagingCreated) {
         await fsPromises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
       }
+      activeMultipart--;
     }
   });
 
@@ -181,14 +255,16 @@ export function registerImportRoutes(
         if (!sourcePath) {
           return reply.code(400).send({ error: '请提供待导入目录路径' });
         }
-        return await previewLocalImport(
+        const preview = await previewLocalImport(
           db,
           sourcePath,
           cfg.allowedRoots,
           getUnlockedFolderKeys(req),
         );
+        if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '导入权限已变化' });
+        return { ...preview, duplicates: visibleDuplicates(req, preview.duplicates) };
       } catch (err) {
-        if (err instanceof FolderOperationError) {
+        if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
           return reply.code(err.statusCode).send({ error: err.message });
         }
         return reply.code(500).send({ error: (err as Error).message });
@@ -219,11 +295,14 @@ export function registerImportRoutes(
         return reply.code(403).send({ error: '无权导入到该图库目录' });
       }
       const unlocked = getUnlockedFolderKeys(req);
+      const canonicalFolder = body.targetFolderPath
+        ? canonicalizeLibraryFolderPathById(db, targetLibraryId, body.targetFolderPath)
+        : '';
       if (
         getBlockingLockForFolder(
           db,
           targetLibraryId,
-          body.targetFolderPath ?? '',
+          canonicalFolder,
           unlocked,
         )
       ) {
@@ -236,32 +315,27 @@ export function registerImportRoutes(
       const result = await executeLocalImport(db, cfg, scanner, {
         sourcePath: body.sourcePath,
         targetLibraryId,
-        targetFolderPath: body.targetFolderPath ?? '',
+        targetFolderPath: canonicalFolder,
         structureMode: body.structureMode ?? 'flat',
         transferMode: body.transferMode === 'move' ? 'move' : 'copy',
         skipDuplicates: body.skipDuplicates !== false,
         unlockedFolderKeys: unlocked,
+        assertTargetAllowed: (folder) => {
+          if (!importTargetStillCurrent(req, targetLibraryId, folder)) {
+            throw new FolderOperationError('导入权限已变化', 403);
+          }
+        },
       });
 
-      return {
-        ...result,
-        stats: getLibraryStats(db, getAllowedLibraryIds(req), unlocked),
-      };
+      if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) return reply.code(403).send({ error: '导入权限已变化' });
+      return resultWithStats(req, result);
     } catch (err) {
-      if (err instanceof FolderOperationError) {
+      if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
         return reply.code(err.statusCode).send({ error: err.message });
       }
       return reply.code(500).send({ error: (err as Error).message });
     }
   });
-
-  if (!app.hasContentTypeParser('application/octet-stream')) {
-    app.addContentTypeParser(
-      'application/octet-stream',
-      { parseAs: 'buffer', bodyLimit: 16 * 1024 * 1024 },
-      (_req, body, done) => done(null, body),
-    );
-  }
 
   interface ChunkUploadMeta {
     uploadId: string;
@@ -283,7 +357,41 @@ export function registerImportRoutes(
   const digest = (data: Buffer | string) => crypto.createHash('sha256').update(data).digest('hex');
   const completing = new Set<string>();
   const writers = new Map<string, number>();
+  const pendingSessions = new Map<string, { owner: string; size: number }>();
   const CHUNK_SESSION_TTL_MS = 48 * 3600_000;
+
+  // Reserve declared size before yielding to disk IO. A resumed session is
+  // already accounted for and must not consume a second reservation.
+  function reserveSession(id: string, owner: string, size: number): () => void {
+    if (pendingSessions.has(id)) throw new FolderOperationError('上传会话正在创建，请稍后重试', 409);
+    const root = path.join(cfg.tmpDir, 'chunks');
+    const entries = fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true }) : [];
+    let total = 0, own = 0, ownCount = 0, count = 0, resumed = false;
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      let meta: ChunkUploadMeta;
+      try { meta = JSON.parse(fs.readFileSync(path.join(root, ent.name, 'meta.json'), 'utf8')); }
+      catch { throw new FolderOperationError('存在无法核验的上传会话，请稍后重试', 503); }
+      if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize <= 0) throw new FolderOperationError('上传会话信息异常', 503);
+      total += meta.fileSize; count++;
+      if (meta.owner === owner) { own += meta.fileSize; ownCount++; }
+      if (ent.name === id) {
+        if (meta.owner !== owner || meta.fileSize !== size) throw new FolderOperationError('上传会话冲突', 409);
+        resumed = true;
+      }
+    }
+    for (const pending of pendingSessions.values()) {
+      total += pending.size; count++;
+      if (pending.owner === owner) { own += pending.size; ownCount++; }
+    }
+    const added = resumed ? 0 : size;
+    if ((!resumed && (count >= 128 || ownCount >= 32)) || total + added > 64 * GIB || own + added > 16 * GIB) {
+      throw new FolderOperationError('未完成上传占用的额度已满，请先完成或等待过期', 429);
+    }
+    if (freeSpace() < total + added + GIB) throw new FolderOperationError('可用空间不足以安全继续上传', 507);
+    pendingSessions.set(id, { owner, size: added });
+    return () => pendingSessions.delete(id);
+  }
   let lastChunkSweepTs = 0;
 
   async function pruneStaleChunkUploads(force = false): Promise<void> {
@@ -340,6 +448,11 @@ export function registerImportRoutes(
     }
     return meta;
   }
+  async function preserveUploadTime(file: string, ms: number) {
+    const date = new Date(ms);
+    if (ms > 0 && Number.isFinite(date.getTime())) await fsPromises.utimes(file, date, date);
+  }
+
   async function assemble(meta: ChunkUploadMeta, stagingDir: string) {
     const dest = await fsPromises.open(path.join(stagingDir, meta.filename), 'wx');
     try {
@@ -354,6 +467,7 @@ export function registerImportRoutes(
         await dest.writeFile(buf);
       }
     } finally { await dest.close(); }
+    await preserveUploadTime(path.join(stagingDir, meta.filename), meta.mtimeMs);
   }
 
   app.post<{
@@ -434,7 +548,10 @@ export function registerImportRoutes(
       }
     }
 
-    const targetFolderPath = String(body.targetFolderPath ?? '').trim();
+    const rawFolder = String(body.targetFolderPath ?? '').trim();
+    const targetFolderPath = rawFolder
+      ? canonicalizeLibraryFolderPathById(db, libraryId, rawFolder)
+      : '';
     if (
       getBlockingLockForFolder(
         db,
@@ -459,7 +576,6 @@ export function registerImportRoutes(
       : crypto.randomBytes(12).toString('hex');
     if (completing.has(uploadId)) return reply.code(409).send({ error: '文件正在合并，请稍后重试' });
     const chunkDir = path.join(cfg.tmpDir, 'chunks', uploadId);
-    await fsPromises.mkdir(chunkDir, { recursive: true });
 
     const meta: ChunkUploadMeta = {
       version: 2, chunkHashes,
@@ -476,9 +592,13 @@ export function registerImportRoutes(
       chunkSize,
       totalChunks,
     };
-    const tempMeta = path.join(chunkDir, crypto.randomUUID() + '.json');
-    await fsPromises.writeFile(tempMeta, JSON.stringify(meta));
-    await fsPromises.rename(tempMeta, path.join(chunkDir, 'meta.json'));
+    const releaseReservation = reserveSession(uploadId, owner, fileSize);
+    try {
+      await fsPromises.mkdir(chunkDir, { recursive: true });
+      const tempMeta = path.join(chunkDir, crypto.randomUUID() + '.json');
+      await fsPromises.writeFile(tempMeta, JSON.stringify(meta));
+      await fsPromises.rename(tempMeta, path.join(chunkDir, 'meta.json'));
+    } finally { releaseReservation(); }
 
     const uploadedChunks: number[] = [];
     if (chunkHashes) {
@@ -518,53 +638,90 @@ export function registerImportRoutes(
     };
   });
 
-  app.put<{ Params: { uploadId: string; chunkIndex: string } }>(
-    '/api/import/chunked/:uploadId/:chunkIndex',
-    async (req, reply) => {
-      const { uploadId, chunkIndex: rawIdx } = req.params;
-      const meta = await readSession(req, uploadId);
-      const chunkDir = path.join(cfg.tmpDir, 'chunks', uploadId);
-      if (completing.has(uploadId)) return reply.code(409).send({ error: '文件正在合并' });
-      const chunkIndex = Number(rawIdx);
-      if (
-        !Number.isInteger(chunkIndex) ||
-        chunkIndex < 0 ||
-        chunkIndex >= meta.totalChunks
-      ) {
-        return reply.code(400).send({ error: '无效的分片序号' });
-      }
+  const chunkAdmission = new WeakMap<FastifyRequest, ChunkUploadMeta>();
+  void app.register(async (chunks) => {
+    chunks.addContentTypeParser(
+      'application/octet-stream',
+      { parseAs: 'buffer', bodyLimit: 12 * 1024 * 1024 },
+      (_req, body, done) => done(null, body),
+    );
+    chunks.put<{ Params: { uploadId: string; chunkIndex: string } }>(
+      '/api/import/chunked/:uploadId/:chunkIndex',
+      {
+        bodyLimit: 12 * 1024 * 1024,
+        onRequest: async (req, reply) => {
+          const contentType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+          if (contentType !== 'application/octet-stream') {
+            return reply.code(415).send({ error: '分片必须使用 application/octet-stream' });
+          }
+          if (activeChunkRequests >= 8) return reply.code(429).send({ error: '上传请求过多，请稍后重试' });
+          activeChunkRequests++;
+          const release = () => {
+            reply.raw.off('finish', release);
+            reply.raw.off('close', release);
+            activeChunkRequests--;
+          };
+          reply.raw.once('finish', release);
+          reply.raw.once('close', release);
+          const meta = await readSession(req, req.params.uploadId);
+          if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) {
+            return reply.code(403).send({ error: '导入权限已变化' });
+          }
+          chunkAdmission.set(req, meta);
+        },
+      },
+      async (req, reply) => {
+        const { uploadId, chunkIndex: rawIdx } = req.params;
+        const meta = chunkAdmission.get(req)!;
+        if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) {
+          return reply.code(403).send({ error: '导入权限已变化' });
+        }
+        const chunkDir = path.join(cfg.tmpDir, 'chunks', uploadId);
+        if (completing.has(uploadId)) return reply.code(409).send({ error: '文件正在合并' });
+        const chunkIndex = Number(rawIdx);
+        if (
+          !Number.isInteger(chunkIndex) ||
+          chunkIndex < 0 ||
+          chunkIndex >= meta.totalChunks
+        ) {
+          return reply.code(400).send({ error: '无效的分片序号' });
+        }
 
-      const buf = Buffer.isBuffer(req.body)
-        ? req.body
-        : Buffer.from((req.body as Uint8Array) ?? []);
-      if (buf.byteLength !== Math.min(meta.chunkSize, meta.fileSize - chunkIndex * meta.chunkSize)) {
-        return reply.code(400).send({ error: '分片大小不符' });
-      }
+        const buf = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from((req.body as Uint8Array) ?? []);
+        if (buf.byteLength !== Math.min(meta.chunkSize, meta.fileSize - chunkIndex * meta.chunkSize)) {
+          return reply.code(400).send({ error: '分片大小不符' });
+        }
 
-      if (meta.version !== 2) return reply.code(409).send({ error: '请重新选择原文件以验证旧上传会话' });
-      if (meta.chunkHashes && digest(buf) !== meta.chunkHashes[chunkIndex]) {
-        return reply.code(409).send({ error: '分片内容与所选原文件不一致' });
-      }
-      const partPath = path.join(chunkDir, `chunk_${chunkIndex}.part`);
-      const tmpPath = `${partPath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
-      writers.set(uploadId, (writers.get(uploadId) ?? 0) + 1);
-      try {
-        await fsPromises.writeFile(tmpPath, buf);
-        await fsPromises.rename(tmpPath, partPath);
-      } finally {
-        const remaining = writers.get(uploadId)! - 1;
-        if (remaining) writers.set(uploadId, remaining);
-        else writers.delete(uploadId);
-        await fsPromises.rm(tmpPath, { force: true });
-      }
+        if (meta.version !== 2) return reply.code(409).send({ error: '请重新选择原文件以验证旧上传会话' });
+        if (meta.chunkHashes && digest(buf) !== meta.chunkHashes[chunkIndex]) {
+          return reply.code(409).send({ error: '分片内容与所选原文件不一致' });
+        }
+        const partPath = path.join(chunkDir, `chunk_${chunkIndex}.part`);
+        const tmpPath = `${partPath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+        if (freeSpace() < GIB + pendingAssemblyBytes + pendingChunkBytes + buf.byteLength) return reply.code(507).send({ error: '可用空间不足，请先释放磁盘空间' });
+        pendingChunkBytes += buf.byteLength;
+        writers.set(uploadId, (writers.get(uploadId) ?? 0) + 1);
+        try {
+          await fsPromises.writeFile(tmpPath, buf);
+          await fsPromises.rename(tmpPath, partPath);
+        } finally {
+          pendingChunkBytes -= buf.byteLength;
+          const remaining = writers.get(uploadId)! - 1;
+          if (remaining) writers.set(uploadId, remaining);
+          else writers.delete(uploadId);
+          await fsPromises.rm(tmpPath, { force: true });
+        }
 
-      return {
-        ok: true,
-        chunkIndex,
-        receivedBytes: buf.byteLength,
-      };
-    },
-  );
+        return {
+          ok: true,
+          chunkIndex,
+          receivedBytes: buf.byteLength,
+        };
+      },
+    );
+  });
 
   app.post<{ Params: { uploadId: string }; Body: { companionId?: string; operationId?: string } }>(
     '/api/import/chunked/:uploadId/complete',
@@ -577,7 +734,8 @@ export function registerImportRoutes(
         ownerKey(req), allowed, uploadId, req.body?.companionId ?? null, nonce,
       ])).digest('hex') : null;
       const cutoff = Date.now() - 24 * 3600_000;
-      const readReceipt = (unit: string) => {
+      type CompletedReceipt = { target: { libraryId: number; folderPath: string }; result: ImportResult };
+      const readReceipt = <T>(unit: string): T | null => {
         const row = db.prepare('SELECT result FROM import_receipts WHERE operation=? AND unit=? AND created_at>=?')
           .get(operation, unit, cutoff);
         return row ? JSON.parse(String(row.result)) : null;
@@ -587,16 +745,28 @@ export function registerImportRoutes(
       };
       if (operation) {
         db.prepare('DELETE FROM import_receipts WHERE created_at < ?').run(cutoff);
-        const completed = readReceipt('');
-        if (completed) return { ...completed, stats: getLibraryStats(db, allowed) };
+        const completed = readReceipt<CompletedReceipt | ImportResult>('');
+        if (completed) {
+          if ('target' in completed) {
+            const { libraryId, folderPath } = completed.target;
+            if (!importTargetStillCurrent(req, libraryId, folderPath)) return reply.code(403).send({ error: '导入权限已变化' });
+            return resultWithStats(req, completed.result);
+          }
+          if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '导入权限已变化' });
+          // Older receipts did not store a target. Keep retry counts without returning path details.
+          return resultWithStats(req, { ...completed, duplicates: [], unsupportedFiles: [], errors: [] });
+        }
       }
       const meta = await readSession(req, uploadId);
       const unlocked = getUnlockedFolderKeys(req);
+      const canonicalTargetFolder = meta.targetFolderPath
+        ? canonicalizeLibraryFolderPathById(db, meta.libraryId, meta.targetFolderPath)
+        : '';
       if (
         getBlockingLockForFolder(
           db,
           meta.libraryId,
-          meta.targetFolderPath,
+          canonicalTargetFolder,
           unlocked,
         )
       ) {
@@ -621,6 +791,11 @@ export function registerImportRoutes(
       if (sessions.some(part => completing.has(part.uploadId) || writers.has(part.uploadId))) {
         return reply.code(409).send({ error: '该文件正在合并' });
       }
+      const assemblyBytes = sessions.reduce((total, part) => total + part.fileSize, 0);
+      if (freeSpace() < GIB + pendingAssemblyBytes + pendingChunkBytes + assemblyBytes) {
+        return reply.code(507).send({ error: '可用空间不足以合并上传文件' });
+      }
+      pendingAssemblyBytes += assemblyBytes;
       for (const part of sessions) completing.add(part.uploadId);
       const stagingDir = path.join(cfg.tmpDir, 'import-chunked-' + crypto.randomUUID());
       try {
@@ -631,33 +806,35 @@ export function registerImportRoutes(
           allowedLibraryIds: getAllowedLibraryIds(req),
           unlockedFolderKeys: unlocked,
           libraryId: meta.libraryId,
-          receipts: operation ? { read: readReceipt, save: saveReceipt } : undefined,
+          receipts: operation ? { read: unit => readReceipt(unit), save: saveReceipt } : undefined,
           targetFolderPath: meta.targetFolderPath,
           organizeByMonth: meta.organizeByMonth,
           skipDuplicates: meta.skipDuplicates,
+          assertTargetAllowed: folder => {
+            if (!importTargetStillCurrent(req, meta.libraryId, folder)) throw new FolderOperationError('导入权限已变化', 403);
+          },
         });
 
         if (!result.errorCount) {
-          if (operation) saveReceipt('', result);
+          if (operation) saveReceipt('', { target: { libraryId: meta.libraryId, folderPath: canonicalTargetFolder }, result } satisfies CompletedReceipt);
           for (const part of sessions) await fsPromises.rm(path.join(cfg.tmpDir, 'chunks', part.uploadId), { recursive: true, force: true });
         }
 
-        return {
-          ...result,
-          stats: getLibraryStats(db, getAllowedLibraryIds(req), unlocked),
-        };
+        if (!importTargetStillCurrent(req, meta.libraryId, canonicalTargetFolder)) return reply.code(403).send({ error: '导入权限已变化' });
+        return resultWithStats(req, result);
       } catch (err) {
-        if (err instanceof FolderOperationError) {
-          return reply.code(err.statusCode).send({ error: err.message });
+        if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
+          reply.code(err.statusCode);
+          return { error: err.message };
         }
-        return reply
-          .code(500)
-          .send({ error: (err as Error).message || '分片合并导入失败' });
+        reply.code(500);
+        return { error: (err as Error).message || '分片合并导入失败' };
       } finally {
-        for (const part of sessions) completing.delete(part.uploadId);
         await fsPromises
           .rm(stagingDir, { recursive: true, force: true })
           .catch(() => {});
+        for (const part of sessions) completing.delete(part.uploadId);
+        pendingAssemblyBytes -= assemblyBytes;
       }
     },
   );

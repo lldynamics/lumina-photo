@@ -1,8 +1,13 @@
+import { insertMediaFtsSql } from './mediaFts.js';
+import { parsePeriodKey } from '../dateEstimate.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { buildPrivacySqlCondition } from '../media/folderPrivacy.js';
+import { buildPrivacySqlCondition, getBlockingLockRule, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { RAW_EXTS } from '../media/formats.js';
-import { toNumber } from './connection.js';
+import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { resolveSafeMediaPath } from '../media/osTrash.js';
+import { toNumber, withTransaction } from './connection.js';
 import { isFtsTrigramEnabled } from './schema.js';
 import type {
   AlbumNode,
@@ -77,6 +82,7 @@ export function buildWhereClause(
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
 
+  if (filter.matchNone) clauses.push('0');
   if (filter.trashedOnly) {
     clauses.push('m.deleted_at IS NOT NULL');
   } else {
@@ -152,38 +158,26 @@ export function buildWhereClause(
     }
   }
 
+  // For estimated dates, a year range matches when it overlaps the requested interval.
+  // Seasons have no universal calendar bounds. Without a year they cannot satisfy a dated search.
+  const addDateBound = (lower: boolean, raw: string | number) => {
+    const calendarDay = typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw);
+    const date = new Date(raw);
+    if (!Number.isFinite(date.getTime())) return;
+    const year = calendarDay ? String(raw).slice(0, 4) : String(date.getFullYear()).padStart(4, '0');
+    const op = lower ? '>=' : '<=';
+    const exact = calendarDay ? 'm.day_bucket' : 'm.taken_at_ts';
+    clauses.push(`((m.estimated_period IS NULL AND ${exact} ${op} ?) OR
+      (substr(m.estimated_period,1,4) > '0000' AND substr(m.estimated_period,${lower ? 6 : 1},4) ${op} ?))`);
+    params.push(calendarDay ? raw : date.getTime(), year);
+  };
   if (filter.recentDays && filter.recentDays > 0) {
-    clauses.push('m.taken_at_ts >= ?');
-    params.push(Date.now() - filter.recentDays * 86400_000);
+    addDateBound(true, Date.now() - filter.recentDays * 86400_000);
+    clauses.push("(m.estimated_period IS NULL OR substr(m.estimated_period,1,4) <= ?)");
+    params.push(String(new Date().getFullYear()).padStart(4, '0'));
   }
-
-  if (filter.dateFrom && filter.dateFrom.trim()) {
-    const raw = filter.dateFrom.trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-      clauses.push('m.day_bucket >= ?');
-      params.push(raw);
-    } else {
-      const d = new Date(raw);
-      if (!Number.isNaN(d.getTime())) {
-        clauses.push('m.taken_at_ts >= ?');
-        params.push(d.getTime());
-      }
-    }
-  }
-
-  if (filter.dateTo && filter.dateTo.trim()) {
-    const raw = filter.dateTo.trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-      clauses.push('m.day_bucket <= ?');
-      params.push(raw);
-    } else {
-      const d = new Date(raw);
-      if (!Number.isNaN(d.getTime())) {
-        clauses.push('m.taken_at_ts <= ?');
-        params.push(d.getTime());
-      }
-    }
-  }
+  if (filter.dateFrom?.trim()) addDateBound(true, filter.dateFrom.trim());
+  if (filter.dateTo?.trim()) addDateBound(false, filter.dateTo.trim());
 
   if (filter.libraryId !== undefined) {
     clauses.push('m.library_id = ?');
@@ -200,6 +194,7 @@ export function buildWhereClause(
     }
   }
 
+  if (filter.namedLocationOnly) clauses.push("m.location_name IS NOT NULL AND m.location_name != ''");
   if (filter.folderPath !== undefined) {
     const cleanFolder = filter.folderPath.replace(/^\/+|\/+$/g, '');
     if (filter.includeSubfolders) {
@@ -322,7 +317,8 @@ export function mapMediaRow(row: Record<string, unknown>): MediaItem {
     durationMs: row.duration_ms === null ? null : toNumber(row.duration_ms),
     takenAt: String(row.taken_at),
     takenAtTs: toNumber(row.taken_at_ts),
-    monthBucket: String(row.month_bucket),
+    monthBucket: String(row.estimated_period ?? row.month_bucket),
+    estimatedDate: parsePeriodKey(row.estimated_period),
     dayBucket: String(row.day_bucket),
     thumbhash: row.thumbhash === null ? null : String(row.thumbhash),
     thumbReady: toNumber(row.thumb_ready) === 1,
@@ -355,6 +351,7 @@ export const MEDIA_ITEM_SELECT = `
   m.taken_at,
   m.taken_at_ts,
   m.month_bucket,
+  m.estimated_period,
   m.day_bucket,
   m.thumbhash,
   m.thumb_ready,
@@ -379,7 +376,7 @@ export function getTimelineBuckets(
     .prepare(
       `
       SELECT
-        m.month_bucket AS bucket,
+        COALESCE(m.estimated_period, m.month_bucket) AS bucket,
         COUNT(*) AS count,
         SUM(CASE WHEN m.media_type = 'photo' THEN 1 ELSE 0 END) AS photo_count,
         SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
@@ -387,8 +384,8 @@ export function getTimelineBuckets(
         MIN(m.taken_at_ts) AS earliest_ts
       FROM media m
       ${where.sql}
-      GROUP BY m.month_bucket
-      ORDER BY m.month_bucket DESC
+      GROUP BY bucket
+      ORDER BY bucket DESC
       `,
     )
     .all(...where.params) as Array<Record<string, unknown>>;
@@ -410,12 +407,32 @@ export function getTimelineBuckets(
   return { totalCount, buckets };
 }
 
+export function getTimelineSelection(
+  db: DatabaseSync, filter: MediaFilterParams, range?: [string, string],
+): { buckets: Array<{ bucket: string; ids: number[] }> } {
+  const period = 'COALESCE(m.estimated_period, m.month_bucket)';
+  const where = buildWhereClause(db, filter, range ? [`${period} BETWEEN ? AND ?`] : [], range);
+  const rows = db.prepare(`SELECT ${period} AS bucket, m.id FROM media m ${where.sql}
+    ORDER BY bucket DESC, m.taken_at_ts DESC, m.id DESC`).iterate(...where.params);
+  const buckets: Array<{ bucket: string; ids: number[] }> = [];
+  let current: typeof buckets[number] | undefined;
+  for (const row of rows) {
+    const bucket = String(row.bucket);
+    if (current?.bucket !== bucket) {
+      current = { bucket, ids: [] };
+      buckets.push(current);
+    }
+    current.ids.push(toNumber(row.id));
+  }
+  return { buckets };
+}
+
 export function getBucketMedia(
   db: DatabaseSync,
   bucket: string,
   filter: MediaFilterParams = {},
 ): MediaItem[] {
-  const where = buildWhereClause(db, filter, ['m.month_bucket = ?'], [bucket]);
+  const where = buildWhereClause(db, filter, ['COALESCE(m.estimated_period, m.month_bucket) = ?'], [bucket]);
   const rows = db
     .prepare(
       `
@@ -434,7 +451,7 @@ export function getBucketPage(
   db: DatabaseSync, bucket: string, filter: MediaFilterParams,
   options: { limit: number; offset: number; cursor?: [number, number]; previous: boolean; idsOnly: boolean },
 ) {
-  const clauses = ['m.month_bucket = ?'];
+  const clauses = ['COALESCE(m.estimated_period, m.month_bucket) = ?'];
   const params: SQLInputValue[] = [bucket];
   if (options.cursor) {
     clauses.push(`(m.taken_at_ts, m.id) ${options.previous ? '>' : '<'} (?, ?)`);
@@ -455,121 +472,48 @@ export function getBucketPage(
     : { bucket, items: rows.map(mapMediaRow), nextCursor };
 }
 
-export function getOnThisDayMemories(
-  db: DatabaseSync,
-  refDate = new Date(),
-  allowedLibraryIds?: number[] | null,
-): MemoryYearGroup[] {
-  const curYear = refDate.getFullYear();
-  const mm = String(refDate.getMonth() + 1).padStart(2, '0');
-  const dd = String(refDate.getDate()).padStart(2, '0');
-  const suffix = `-${mm}-${dd}`;
-  const libCond = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
-  const libSql = libCond.clause ? `AND ${libCond.clause}` : '';
-  const privCond = buildPrivacySqlCondition(db, 'm', { kind: 'global' });
-  const privSql = privCond.clause ? `AND ${privCond.clause}` : '';
-
-  const rows = db
-    .prepare(
-      `
-      SELECT ${MEDIA_ITEM_SELECT}
-      FROM media m
-      WHERE m.deleted_at IS NULL
-        AND m.day_bucket LIKE ?
-        ${libSql}
-        ${privSql}
-      ORDER BY m.taken_at_ts DESC, m.id DESC
-      LIMIT 240
-      `,
+function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], allowedLibraryIds?: number[] | null): MemoryYearGroup[] {
+  const scope = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
+  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'global' });
+  const conditions = ['m.deleted_at IS NULL', 'm.estimated_period IS NULL', 'm.day_bucket < ?',
+    '(' + patterns.map(() => 'm.day_bucket LIKE ?').join(' OR ') + ')', scope.clause, privacy.clause].filter(Boolean);
+  const rows = db.prepare(`
+    WITH ranked AS (
+      SELECT m.id, substr(m.day_bucket, 1, 4) AS year,
+        count(*) OVER (PARTITION BY substr(m.day_bucket, 1, 4)) AS total,
+        row_number() OVER (PARTITION BY substr(m.day_bucket, 1, 4) ORDER BY m.taken_at_ts DESC, m.id DESC) AS position
+      FROM media m WHERE ${conditions.join(' AND ')}
     )
-    .all(`____${suffix}`, ...libCond.params, ...privCond.params) as Array<Record<string, unknown>>;
-
-  const byYear = new Map<number, MediaItem[]>();
-  for (const r of rows) {
-    const item = mapMediaRow(r);
-    const yr = Number(item.dayBucket.slice(0, 4));
-    if (!Number.isInteger(yr) || yr >= curYear) continue;
-    const arr = byYear.get(yr) ?? [];
-    arr.push(item);
-    byYear.set(yr, arr);
+    SELECT ${MEDIA_ITEM_SELECT}, ranked.year, ranked.total FROM ranked JOIN media m ON m.id=ranked.id
+    WHERE ranked.position <= 18 ORDER BY ranked.year DESC, ranked.position
+  `).all(`${year}-01-01`, ...patterns, ...scope.params, ...privacy.params);
+  const years = new Map<number, MemoryYearGroup>();
+  for (const row of rows) {
+    const previous = Number(row.year);
+    const item = mapMediaRow(row);
+    const group = years.get(previous) ?? { year: previous, yearsAgo: year - previous,
+      dayBucket: item.dayBucket, count: toNumber(row.total), items: [] };
+    group.items.push(item);
+    years.set(previous, group);
   }
-
-  return Array.from(byYear.entries())
-    .sort((a, b) => b[0] - a[0])
-    .map(([year, items]) => ({
-      year,
-      yearsAgo: curYear - year,
-      dayBucket: `${year}${suffix}`,
-      count: items.length,
-      items: items.slice(0, 18),
-    }));
+  return [...years.values()];
 }
 
-export function getOnThisDayMemoriesWithFallback(
-  db: DatabaseSync,
-  refDate = new Date(),
-  allowedLibraryIds?: number[] | null,
-): MemoriesResponse {
+function monthDayPattern(date: Date): string {
+  return `____-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+export function getOnThisDayMemories(db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null): MemoryYearGroup[] {
+  return getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], allowedLibraryIds);
+}
+
+export function getOnThisDayMemoriesWithFallback(db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null): MemoriesResponse {
   const exact = getOnThisDayMemories(db, refDate, allowedLibraryIds);
-  if (exact.length > 0) {
-    return { memories: exact, isNearbyFallback: false };
-  }
-
-  const curYear = refDate.getFullYear();
-  const nearbyPatterns = new Set<string>();
-  for (const offset of [-3, -2, -1, 1, 2, 3]) {
-    const d = new Date(refDate.getTime() + offset * 86400_000);
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    nearbyPatterns.add(`____-${mm}-${dd}`);
-  }
-
-  const patterns = Array.from(nearbyPatterns);
-  const likeSql = patterns.map(() => 'm.day_bucket LIKE ?').join(' OR ');
-  const libCond = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
-  const libSql = libCond.clause ? `AND ${libCond.clause}` : '';
-  const privCond = buildPrivacySqlCondition(db, 'm', { kind: 'global' });
-  const privSql = privCond.clause ? `AND ${privCond.clause}` : '';
-
-  const rows = db
-    .prepare(
-      `
-      SELECT ${MEDIA_ITEM_SELECT}
-      FROM media m
-      WHERE m.deleted_at IS NULL
-        AND (${likeSql})
-        ${libSql}
-        ${privSql}
-      ORDER BY m.taken_at_ts DESC, m.id DESC
-      LIMIT 240
-      `,
-    )
-    .all(...patterns, ...libCond.params, ...privCond.params) as Array<Record<string, unknown>>;
-
-  const byYear = new Map<number, MediaItem[]>();
-  for (const r of rows) {
-    const item = mapMediaRow(r);
-    const yr = Number(item.dayBucket.slice(0, 4));
-    if (!Number.isInteger(yr) || yr >= curYear) continue;
-    const arr = byYear.get(yr) ?? [];
-    arr.push(item);
-    byYear.set(yr, arr);
-  }
-
-  const memories = Array.from(byYear.entries())
-    .sort((a, b) => b[0] - a[0])
-    .map(([year, items]) => ({
-      year,
-      yearsAgo: curYear - year,
-      dayBucket: items[0]?.dayBucket ?? `${year}`,
-      count: items.length,
-      items: items.slice(0, 18),
-    }));
-
-  return {
-    memories,
-    isNearbyFallback: memories.length > 0,
-  };
+  if (exact.length) return { memories: exact, isNearbyFallback: false };
+  const patterns = [-3, -2, -1, 1, 2, 3].map(offset =>
+    monthDayPattern(new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() + offset)));
+  const memories = getMemoryYears(db, refDate.getFullYear(), patterns, allowedLibraryIds);
+  return { memories, isNearbyFallback: memories.length > 0 };
 }
 
 function getCoverMtimeMap(
@@ -766,7 +710,7 @@ export function getStorageBreakdown(
       SELECT
         l.id AS library_id,
         l.name,
-        COUNT(CASE WHEN m.deleted_at IS NULL ${mPrivExpr} THEN 1 END) AS item_count,
+        COUNT(CASE WHEN m.deleted_at IS NULL ${mPrivExpr} THEN m.id END) AS item_count,
         COALESCE(SUM(CASE WHEN m.deleted_at IS NULL ${mPrivExpr} THEN m.file_size + COALESCE(m.live_photo_size, 0) ELSE 0 END), 0) AS total_bytes
       FROM libraries l
       LEFT JOIN media m ON m.library_id = l.id
@@ -843,6 +787,7 @@ export function sanitizeMediaFilterParams(raw: unknown): MediaFilterParams {
   if (obj.mediaType === 'photo' || obj.mediaType === 'video') {
     out.mediaType = obj.mediaType;
   }
+  if (obj.matchNone === true) out.matchNone = true;
   if (obj.favoriteOnly === true) out.favoriteOnly = true;
   if (obj.inboxOnly === true) out.inboxOnly = true;
   if (obj.screenshotsOnly === true) out.screenshotsOnly = true;
@@ -878,6 +823,31 @@ export function sanitizeMediaFilterParams(raw: unknown): MediaFilterParams {
   if (typeof obj.personId === 'number' && Number.isInteger(obj.personId) && obj.personId > 0) {
     out.personId = obj.personId;
   }
+  if (typeof obj.libraryId === 'number' && Number.isInteger(obj.libraryId) && obj.libraryId > 0) {
+    out.libraryId = obj.libraryId;
+  }
+  if (typeof obj.albumId === 'number' && Number.isInteger(obj.albumId) && obj.albumId > 0) {
+    out.albumId = obj.albumId;
+  }
+  if (typeof obj.includeSubAlbums === 'boolean') {
+    out.includeSubAlbums = obj.includeSubAlbums;
+  }
+  if (typeof obj.folderPath === 'string') {
+    const cleanFp = obj.folderPath
+      .replace(/\\/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .trim();
+    if (
+      obj.folderPath === '' || cleanFp &&
+      !cleanFp.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))
+    ) {
+      out.folderPath = cleanFp;
+    }
+  }
+  if (typeof obj.includeSubfolders === 'boolean') {
+    out.includeSubfolders = obj.includeSubfolders;
+  }
   return out;
 }
 
@@ -886,19 +856,36 @@ const smartAlbumsCacheMap = new WeakMap<
   Map<string, { revKey: string; items: SmartAlbum[] }>
 >();
 
+export function isSmartAlbumFilterVisible(
+  filter: MediaFilterParams, allowedLibraryIds: number[] | null | undefined,
+  unlockedKeys: ReadonlySet<string> | undefined, privacyRules: ReturnType<typeof listFolderPrivacyRules>,
+): boolean {
+  if (Array.isArray(allowedLibraryIds) && (filter.libraryId === undefined || !allowedLibraryIds.includes(filter.libraryId))) {
+    return false;
+  }
+  const folder = filter.folderPath;
+  return folder === undefined || !privacyRules.some(rule =>
+    rule.isLocked && (filter.libraryId === undefined || filter.libraryId === rule.libraryId) &&
+    getBlockingLockRule(privacyRules, rule.libraryId, folder, unlockedKeys));
+}
+
 export function getSmartAlbumsWithCounts(
   db: DatabaseSync,
   allowedLibraryIds?: number[] | null,
+  unlockedKeys?: ReadonlySet<string>,
 ): SmartAlbum[] {
-  const scopeKey = Array.isArray(allowedLibraryIds)
+  const scopeKey = (Array.isArray(allowedLibraryIds)
     ? `scoped:${JSON.stringify([...allowedLibraryIds].sort((a, b) => a - b))}`
-    : 'global';
+    : 'global') + `:${JSON.stringify([...(unlockedKeys ?? [])].sort())}`;
   let revKey = '';
   try {
     const ver = db
       .prepare('SELECT total_changes() AS writes, data_version AS rev FROM pragma_data_version')
       .get() as { writes: number | bigint; rev: number | bigint } | undefined;
-    if (ver) revKey = `${ver.writes}:${ver.rev}`;
+    if (ver) {
+      const timeBucket = Math.floor(Date.now() / 600_000);
+      revKey = `${ver.writes}:${ver.rev}:${timeBucket}`;
+    }
   } catch {
     revKey = '';
   }
@@ -911,6 +898,7 @@ export function getSmartAlbumsWithCounts(
   if (revKey) {
     const hit = dbCache.get(scopeKey);
     if (hit && hit.revKey === revKey) {
+      listFolderPrivacyRules(db);
       return hit.items.map((it) => ({ ...it, filter: { ...it.filter } }));
     }
   }
@@ -919,16 +907,18 @@ export function getSmartAlbumsWithCounts(
     .prepare('SELECT * FROM smart_albums ORDER BY sort_order ASC, id ASC')
     .all() as Array<Record<string, unknown>>;
 
-  const computed = rows.map((r) => {
+  const privacyRules = listFolderPrivacyRules(db);
+  const computed = rows.flatMap((r) => {
     let filter: MediaFilterParams = {};
     try {
       filter = sanitizeMediaFilterParams(JSON.parse(String(r.filter_json)));
     } catch {
       filter = {};
     }
-    const scopedFilter: MediaFilterParams = Array.isArray(allowedLibraryIds)
-      ? { ...filter, allowedLibraryIds }
-      : filter;
+    if (!isSmartAlbumFilterVisible(filter, allowedLibraryIds, unlockedKeys, privacyRules)) return [];
+    const scopedFilter: MediaFilterParams = { ...filter,
+      ...(Array.isArray(allowedLibraryIds) ? { allowedLibraryIds } : {}),
+      unlockedFolderKeys: [...(unlockedKeys ?? [])] };
     const where = buildWhereClause(db, scopedFilter);
     const cntRow = db
       .prepare(`SELECT COUNT(*) AS cnt FROM media m ${where.sql}`)
@@ -951,13 +941,45 @@ export function getSmartAlbumsWithCounts(
   return computed;
 }
 
+export function resolveEditOriginal(db: DatabaseSync, mediaId: number, root: string, rel: string) {
+  const entry = db.prepare(`SELECT e.*, l.root_path, l.root_identity FROM edit_originals e
+    LEFT JOIN libraries l ON l.id = e.backup_library_id WHERE e.media_id = ?`).get(mediaId);
+  if (!entry) return null;
+  const saved = String(entry.backup_rel_path);
+  // Whole-folder moves carry the private revision directory alongside the photo.
+  const near = path.join(path.dirname(rel), ...saved.split('/').slice(-3));
+  const parts = saved.split('/');
+  const sourceFolder = parts.length >= 3 && parts[parts.length - 3] === '.lumina-originals'
+    ? parts.slice(0, -3).join('/') : null;
+  const candidates = [{ location: root, name: near, stored: false }];
+  if (entry.root_path && rootAvailable(String(entry.root_path), entry.root_identity)) {
+    candidates.push({ location: String(entry.root_path), name: saved, stored: true });
+  }
+  for (const { location, name, stored } of candidates) {
+    try {
+      const backupFile = resolveSafeMediaPath(location, name);
+      if (existsSync(backupFile)) return { backupFile, originalHash: String(entry.original_sha256), editedHash: String(entry.edited_sha256),
+        sourceLibraryId: stored ? toNumber(entry.backup_library_id) : null,
+        sourceFolderPath: stored ? sourceFolder : null };
+    } catch { /* Detached or moved library. */ }
+  }
+  return null;
+}
+
 export function getMediaDetail(
   db: DatabaseSync,
   id: number,
   allowedLibraryIds?: number[] | null,
 ): MediaDetail | null {
   const row = db
-    .prepare('SELECT * FROM media WHERE id = ?')
+    .prepare(
+      `
+      SELECT m.*, l.root_path, l.root_identity
+      FROM media m
+      LEFT JOIN libraries l ON l.id = m.library_id
+      WHERE m.id = ?
+      `,
+    )
     .get(id) as Record<string, unknown> | undefined;
 
   if (!row) return null;
@@ -1025,6 +1047,9 @@ export function getMediaDetail(
     confidence: Number(f.confidence),
   }));
 
+  const hasOriginalBackup = rootAvailable(String(row.root_path), row.root_identity) && row.media_type === 'photo' && row.deleted_at === null &&
+    Boolean(resolveEditOriginal(db, id, String(row.root_path), String(row.rel_path)));
+
   return {
     ...mapMediaRow(row),
     relPath: String(row.rel_path),
@@ -1032,6 +1057,8 @@ export function getMediaDetail(
     ext: String(row.ext),
     mimeType: String(row.mime_type),
     timeSource: String(row.time_source),
+    estimateBasis: row.estimate_basis == null ? null : String(row.estimate_basis),
+    scanDate: row.scan_date == null ? null : String(row.scan_date),
     orientation: toNumber(row.orientation, 1),
     phash: row.phash === null ? null : String(row.phash),
     livePhotoRelPath:
@@ -1061,26 +1088,29 @@ export function getMediaDetail(
     })),
     ocrText: aiRow?.ocr_text ?? null,
     hasEmbedding: Boolean(embedRow),
+    hasOriginalBackup,
     faces,
   };
 }
 
-export function getLibraries(db: DatabaseSync): Library[] {
+export function getLibraries(db: DatabaseSync, unlockedKeys?: ReadonlySet<string>): Library[] {
+  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys });
+  const visible = privacy.clause ? `AND ${privacy.clause}` : '';
   const rows = db
     .prepare(
       `
       SELECT
         l.*,
-        COUNT(m.missing_since) AS missing_count,
-        COUNT(CASE WHEN m.deleted_at IS NULL THEN 1 END) AS item_count,
-        COALESCE(SUM(CASE WHEN m.deleted_at IS NULL THEN m.file_size ELSE 0 END), 0) AS total_bytes
+        COUNT(CASE WHEN m.deleted_at IS NULL ${visible} THEN m.missing_since END) AS missing_count,
+        COUNT(CASE WHEN m.deleted_at IS NULL ${visible} THEN m.id END) AS item_count,
+        COALESCE(SUM(CASE WHEN m.deleted_at IS NULL ${visible} THEN m.file_size + COALESCE(m.live_photo_size, 0) ELSE 0 END), 0) AS total_bytes
       FROM libraries l
       LEFT JOIN media m ON m.library_id = l.id
       GROUP BY l.id
       ORDER BY l.created_at ASC
       `,
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(...privacy.params, ...privacy.params, ...privacy.params) as Array<Record<string, unknown>>;
 
   return rows.map((r) => ({
     id: toNumber(r.id),
@@ -1099,6 +1129,7 @@ export function getLibraries(db: DatabaseSync): Library[] {
 export function getAlbumTree(
   db: DatabaseSync,
   allowedLibraryIds?: number[] | null,
+  unlockedKeys?: ReadonlySet<string>,
 ): AlbumNode[] {
   const libCond = buildAllowedLibraryCondition(
     'm.library_id',
@@ -1108,8 +1139,8 @@ export function getAlbumTree(
     'cm.library_id',
     allowedLibraryIds,
   );
-  const mPrivCond = buildPrivacySqlCondition(db, 'm', { kind: 'global' });
-  const cmPrivCond = buildPrivacySqlCondition(db, 'cm', { kind: 'global' });
+  const mPrivCond = buildPrivacySqlCondition(db, 'm', { kind: 'global', unlockedKeys });
+  const cmPrivCond = buildPrivacySqlCondition(db, 'cm', { kind: 'global', unlockedKeys });
   const mAllowExpr = [
     libCond.clause ? `AND ${libCond.clause}` : '',
     mPrivCond.clause ? `AND ${mPrivCond.clause}` : '',
@@ -1130,7 +1161,8 @@ export function getAlbumTree(
       `
       SELECT
         a.*,
-        COUNT(CASE WHEN m.deleted_at IS NULL ${mAllowExpr} THEN 1 END) AS item_count,
+        COUNT(m.id) AS total_count,
+        COUNT(CASE WHEN m.deleted_at IS NULL ${mAllowExpr} THEN m.id END) AS item_count,
         COALESCE(
           CASE
             WHEN a.cover_media_id IS NOT NULL
@@ -1154,6 +1186,7 @@ export function getAlbumTree(
     ) as Array<Record<string, unknown>>;
 
   const nodeMap = new Map<number, AlbumNode>();
+  const totals = new Map<number, number>();
   const roots: AlbumNode[] = [];
 
   for (const r of rows) {
@@ -1172,6 +1205,7 @@ export function getAlbumTree(
       children: [],
     };
     nodeMap.set(id, node);
+    totals.set(id, toNumber(r.total_count));
   }
 
   for (const node of nodeMap.values()) {
@@ -1195,18 +1229,33 @@ export function getAlbumTree(
   };
   for (const r of roots) aggregateCounts(r);
 
+  // Empty albums remain usable. Hide an album subtree whose only associated
+  // media is outside the caller's visible scope, including deleted media.
+  const prune = (nodes: AlbumNode[]): number => {
+    let total = 0;
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      const all = (totals.get(node.id) ?? 0) + prune(node.children);
+      total += all;
+      if (all > 0 && node.itemCount === 0) nodes.splice(i, 1);
+    }
+    return total;
+  };
+  if (Array.isArray(allowedLibraryIds) || mPrivCond.clause) prune(roots);
+
   return roots;
 }
 
 export function getTagsWithCounts(
   db: DatabaseSync,
   allowedLibraryIds?: number[] | null,
+  unlockedKeys?: ReadonlySet<string>,
 ): TagItem[] {
   const libCond = buildAllowedLibraryCondition(
     'm.library_id',
     allowedLibraryIds,
   );
-  const privCond = buildPrivacySqlCondition(db, 'm', { kind: 'global' });
+  const privCond = buildPrivacySqlCondition(db, 'm', { kind: 'global', unlockedKeys });
   const mAllowExpr = [
     libCond.clause ? `AND ${libCond.clause}` : '',
     privCond.clause ? `AND ${privCond.clause}` : '',
@@ -1219,7 +1268,8 @@ export function getTagsWithCounts(
       `
       SELECT
         t.*,
-        COUNT(CASE WHEN m.deleted_at IS NULL ${mAllowExpr} THEN 1 END) AS item_count
+        COUNT(m.id) AS total_count,
+        COUNT(CASE WHEN m.deleted_at IS NULL ${mAllowExpr} THEN m.id END) AS item_count
       FROM tags t
       LEFT JOIN media_tags mt ON mt.tag_id = t.id
       LEFT JOIN media m ON m.id = mt.media_id
@@ -1229,7 +1279,7 @@ export function getTagsWithCounts(
     )
     .all(...libCond.params, ...privCond.params) as Array<Record<string, unknown>>;
 
-  return rows.map((r) => ({
+  return rows.filter(r => !(Array.isArray(allowedLibraryIds) || privCond.clause) || toNumber(r.total_count) === 0 || toNumber(r.item_count) > 0).map((r) => ({
     id: toNumber(r.id),
     path: String(r.path),
     color: r.color === null ? null : String(r.color),
@@ -1339,8 +1389,8 @@ export function reconcilePeopleIntegrity(db: DatabaseSync): void {
       ORDER BY mf.confidence DESC, mf.id ASC
       LIMIT 1
     )
-    WHERE cover_face_id IS NOT NULL
-      AND NOT EXISTS (
+    WHERE cover_face_id IS NULL
+      OR NOT EXISTS (
         SELECT 1
         FROM media_faces mf
         JOIN media m ON m.id = mf.media_id
@@ -1368,51 +1418,7 @@ export function syncMediaFtsBatch(db: DatabaseSync, mediaIds: number[]): void {
     const slice = unique.slice(i, i + CHUNK);
     const ph = slice.map(() => '?').join(',');
     db.prepare(`DELETE FROM media_fts WHERE rowid IN (${ph})`).run(...slice);
-    db.prepare(
-      `
-      INSERT INTO media_fts (
-        rowid, media_id, filename, folder_path, camera_model, lens_model, location_name, notes, tags_text
-      )
-      SELECT
-        m.id, m.id,
-        COALESCE(m.filename, ''),
-        COALESCE(m.folder_path, ''),
-        COALESCE(m.camera_model, ''),
-        COALESCE(m.lens_model, ''),
-        COALESCE(m.location_name, ''),
-        COALESCE(m.notes, ''),
-        TRIM(
-          COALESCE(
-            (
-              SELECT GROUP_CONCAT(t.path, ' ')
-              FROM media_tags mt
-              JOIN tags t ON t.id = mt.tag_id
-              WHERE mt.media_id = m.id
-            ),
-            ''
-          ) || ' ' ||
-          COALESCE(
-            REPLACE(
-              (
-                SELECT GROUP_CONCAT(DISTINCT p.name)
-                FROM media_faces mf
-                JOIN people p ON p.id = mf.person_id
-                WHERE mf.media_id = m.id AND p.name IS NOT NULL AND TRIM(p.name) != ''
-              ),
-              ',',
-              ' '
-            ),
-            ''
-          ) || ' ' ||
-          COALESCE(
-            (SELECT ocr_text FROM media_ai_state ai WHERE ai.media_id = m.id),
-            ''
-          )
-        )
-      FROM media m
-      WHERE m.id IN (${ph})
-      `,
-    ).run(...slice);
+    db.prepare(`${insertMediaFtsSql} WHERE m.id IN (${ph})`).run(...slice);
   }
 }
 
@@ -1421,6 +1427,24 @@ export function syncMediaFts(db: DatabaseSync, mediaId: number): void {
 }
 
 /** Reading or editing file bytes also requires the registered volume to be mounted. */
+type IndexedLivePair = {
+  id: number; libraryId: number; relPath: string; livePhotoRelPath: string | null;
+};
+
+// The caller owns the transaction when this is part of a larger catalog change.
+export function updateIndexedLiveSplit(db: DatabaseSync, pair: IndexedLivePair): boolean {
+  const update = db.prepare(`UPDATE media SET live_split=1, live_photo_rel_path=NULL, live_photo_size=NULL, updated_at=?
+    WHERE id=? AND library_id=? AND rel_path=? AND live_photo_rel_path=? AND deleted_at IS NULL`)
+    .run(new Date().toISOString(), pair.id, pair.libraryId, pair.relPath, pair.livePhotoRelPath);
+  if (!update.changes) return false;
+  db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(pair.id);
+  return true;
+}
+
+export function splitIndexedLivePhoto(db: DatabaseSync, pair: IndexedLivePair): boolean {
+  return withTransaction(db, () => updateIndexedLiveSplit(db, pair));
+}
+
 export function getOnlineMediaFilePaths(db: DatabaseSync, id: number, allowed?: number[] | null) {
   const info = getMediaFilePaths(db, id, allowed);
   return info && rootAvailable(info.rootPath, info.rootIdentity) ? info : null;
@@ -1444,6 +1468,7 @@ export function getMediaFilePaths(
   durationMs: number | null;
   fileSize: number;
   mtimeMs: number;
+  thumbReady: boolean;
   livePhotoSize: number | null;
   deletedAt: string | null;
 } | null {
@@ -1453,7 +1478,7 @@ export function getMediaFilePaths(
       SELECT
         m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.live_photo_rel_path,
         m.filename, m.ext, m.media_type, m.mime_type, m.duration_ms,
-        m.file_size, m.mtime_ms, m.live_photo_size, m.deleted_at
+        m.file_size, m.mtime_ms, m.thumb_ready, m.live_photo_size, m.deleted_at
       FROM media m
       JOIN libraries l ON l.id = m.library_id
       WHERE m.id = ? AND NOT EXISTS (SELECT 1 FROM trash_fingerprints t WHERE t.media_id=m.id AND t.detached=1)
@@ -1484,6 +1509,7 @@ export function getMediaFilePaths(
     durationMs: row.duration_ms === null ? null : toNumber(row.duration_ms),
     fileSize: toNumber(row.file_size),
     mtimeMs: toNumber(row.mtime_ms),
+    thumbReady: toNumber(row.thumb_ready) === 1,
     livePhotoSize:
       row.live_photo_size === null ? null : toNumber(row.live_photo_size),
     deletedAt: row.deleted_at === null ? null : String(row.deleted_at),

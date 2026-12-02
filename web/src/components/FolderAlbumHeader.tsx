@@ -395,10 +395,15 @@ export const FolderAlbumHeader: React.FC<FolderAlbumHeaderProps> = ({
                     'application/x-lumina-media-ids',
                   );
                   if (!raw) return;
-                  const ids = JSON.parse(raw) as number[];
+                  let ids: unknown;
+                  try {
+                    ids = JSON.parse(raw);
+                  } catch {
+                    return;
+                  }
                   if (Array.isArray(ids) && ids.length > 0) {
                     await onMoveMediaToFolder(
-                      ids,
+                      ids as number[],
                       c.libraryId,
                       c.folderPath,
                       'move',

@@ -1,3 +1,4 @@
+import { assertPrivateWindowsDataDirectory } from './services/windowsDataDirectory.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +30,7 @@ export interface AppConfig {
   publicOrigin: string | null;
   allowInsecureLan: boolean;
   adminPasscodeEnv: string | null;
+  storeAdminPasscode: boolean;
   version: string;
 }
 
@@ -43,7 +45,7 @@ function parsePathList(raw: string | undefined): string[] {
 
 function parseOriginList(raw: string | undefined): string[] {
   if (!raw || !raw.trim()) {
-    return ['http://localhost:5173', 'http://127.0.0.1:5173'];
+    return [];
   }
   return raw
     .split(',')
@@ -119,12 +121,35 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       overrides.adminPasscodeEnv !== undefined
         ? overrides.adminPasscodeEnv
         : process.env.LUMINA_ADMIN_PASSCODE?.trim() || null,
+    storeAdminPasscode: overrides.storeAdminPasscode ?? process.env.LUMINA_STORE_ADMIN_PASSCODE === '1',
     version: '1.2.0',
   };
 }
 
+export function ensurePrivateDataRoot(dataDir: string): string {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const realDir = fs.realpathSync.native(dataDir);
+  if (process.platform === 'win32') {
+    assertPrivateWindowsDataDirectory(realDir);
+    return realDir;
+  }
+  const fd = fs.openSync(realDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.uid === process.getuid?.() && (st.mode & 0o077) !== 0 &&
+        realDir === path.join(os.homedir(), '.lumina-photo')) {
+      fs.fchmodSync(fd, st.mode & 0o700);
+    } else if (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
+      throw new Error('数据目录必须归当前用户所有，且仅允许该用户访问。请检查 LUMINA_DATA_DIR 的所有者和权限（0700）。');
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return realDir;
+}
+
 export function ensureDataDirs(cfg: AppConfig): void {
-  fs.mkdirSync(cfg.dataDir, { recursive: true });
+  ensurePrivateDataRoot(cfg.dataDir);
   fs.mkdirSync(cfg.thumbsSmDir, { recursive: true });
   fs.mkdirSync(cfg.thumbsLgDir, { recursive: true });
   fs.mkdirSync(cfg.facesCacheDir, { recursive: true });

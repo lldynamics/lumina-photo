@@ -41,6 +41,7 @@ final class ActionBox: NSObject {
 }
 
 final class LuminaTrayController: NSObject, NSApplicationDelegate {
+  private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "自己用的一个相册"
   private let isIpcMode: Bool
   private let openOnReady: Bool
 
@@ -106,6 +107,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
   private func installSignalHandlers() {
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
+    signal(SIGPIPE, SIG_IGN)
 
     let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
     sigint.setEventHandler { [weak self] in
@@ -219,7 +221,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     line.append(0x0A)
 
     if isIpcMode {
-      FileHandle.standardOutput.write(line)
+      try? FileHandle.standardOutput.write(contentsOf: line)
       return
     }
 
@@ -278,7 +280,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     case "building", "starting", "restarting":
       img = symbolImage(named: "arrow.triangle.2.circlepath", accessibility: "相册正在启动")
     default:
-      img = symbolImage(named: "photo.on.rectangle.angled", accessibility: "自己用的一个相册")
+      img = symbolImage(named: "photo.on.rectangle.angled", accessibility: displayName)
     }
     button.image = img
     button.imagePosition = .imageOnly
@@ -286,18 +288,18 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     switch currentStatus {
     case "running":
       if let port = currentPort {
-        button.toolTip = "自己用的一个相册 · 运行中 (端口 \(port))"
+        button.toolTip = "\(displayName) · 运行中 (端口 \(port))"
       } else {
-        button.toolTip = "自己用的一个相册 · 运行中"
+        button.toolTip = "\(displayName) · 运行中"
       }
     case "building":
-      button.toolTip = "自己用的一个相册 · 正在准备运行环境..."
+      button.toolTip = "\(displayName) · 正在准备运行环境..."
     case "restarting":
-      button.toolTip = "自己用的一个相册 · 正在重启..."
+      button.toolTip = "\(displayName) · 正在重启..."
     case "error":
-      button.toolTip = "自己用的一个相册 · 启动失败"
+      button.toolTip = "\(displayName) · 启动失败"
     default:
-      button.toolTip = "自己用的一个相册 · 正在启动..."
+      button.toolTip = "\(displayName) · 正在启动..."
     }
   }
 
@@ -346,14 +348,14 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
 
     let statusText: String
     if isQuitting {
-      statusText = "◐ 自己用的一个相册 · 正在安全关闭..."
+      statusText = "◐ \(displayName) · 正在安全关闭..."
     } else {
       switch currentStatus {
       case "running":
         if let port = currentPort {
-          statusText = "● 自己用的一个相册 · 运行中 (端口 \(port))"
+          statusText = "● \(displayName) · 运行中 (端口 \(port))"
         } else {
-          statusText = "● 自己用的一个相册 · 运行中"
+          statusText = "● \(displayName) · 运行中"
         }
       case "building":
         statusText = "◐ 正在检查并构建前端资源..."
@@ -462,8 +464,13 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     addActionItem("重启服务", enabled: !isQuitting) { [weak self] in
       guard let self else { return }
       self.currentStatus = "restarting"
+      self.currentError = nil
       self.updateStatusIcon()
       self.rebuildMenu()
+      if !self.isIpcMode && (self.supervisorProcess == nil || self.supervisorProcess?.isRunning != true) {
+        self.launchStandaloneSupervisor()
+        return
+      }
       self.sendAction(["action": "restart"])
     }
 
@@ -539,7 +546,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       }
   }
 
-  private func resolveNodePath(config: BundleConfig?) -> String? {
+  private func resolveNodePath(config: BundleConfig?, projectDir: String) -> String? {
     let fm = FileManager.default
     let home = NSHomeDirectory()
     var candidates: [String] = []
@@ -564,10 +571,21 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       }
     }
 
-    for candidate in candidates where !candidate.isEmpty {
-      if fm.isExecutableFile(atPath: candidate) {
-        return candidate
-      }
+    let checkScript = URL(fileURLWithPath: projectDir).appendingPathComponent("scripts/check-runtime.mjs").path
+    var checked = Set<String>()
+    for candidate in candidates where !candidate.isEmpty && checked.insert(candidate).inserted {
+      guard fm.isExecutableFile(atPath: candidate) else { continue }
+      let check = Process()
+      check.executableURL = URL(fileURLWithPath: candidate)
+      check.arguments = [checkScript]
+      check.standardInput = FileHandle.nullDevice
+      check.standardOutput = FileHandle.nullDevice
+      check.standardError = FileHandle.nullDevice
+      do {
+        try check.run()
+        check.waitUntilExit()
+        if check.terminationStatus == 0 { return candidate }
+      } catch { continue }
     }
     return nil
   }
@@ -595,11 +613,11 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       return
     }
     let bundledNode = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/node").path
-    let runtime = embeddedProject == nil ? resolveNodePath(config: config) : bundledNode
+    let runtime = embeddedProject == nil ? resolveNodePath(config: config, projectDir: projectDir) : bundledNode
     guard let nodePath = runtime, FileManager.default.isExecutableFile(atPath: nodePath) else {
       showFatalAlert(
-        title: "未找到 Node.js",
-        message: "找不到可用的 Node.js。请重新解压下载包，或为源码版安装 Node.js 22.16+ 或 24+。"
+        title: "未找到兼容的 Node.js",
+        message: "请重新解压下载包，或为源码版安装启用 SQLite FTS5 的 Node.js 22.16+（22.x）或 24+。"
       )
       return
     }

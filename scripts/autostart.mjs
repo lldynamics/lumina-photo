@@ -3,10 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MACOS_DEV_BUNDLE_IDENTIFIER, MACOS_RELEASE_BUNDLE_IDENTIFIER, resolveMacosTrayBundle } from './desktop-paths.mjs';
 
-export const MACOS_LAUNCH_LABEL = 'com.lumina.photo';
+export { MACOS_APP_BUNDLE_NAME } from './desktop-paths.mjs';
+export const MACOS_LAUNCH_LABEL = MACOS_DEV_BUNDLE_IDENTIFIER;
 export const LINUX_AUTOSTART_NAME = 'lumina-photo.desktop';
-export const MACOS_APP_BUNDLE_NAME = '自己用的一个相册.app';
+
+function macosLaunchLabel(macosRelease) {
+  return macosRelease ? MACOS_RELEASE_BUNDLE_IDENTIFIER : MACOS_LAUNCH_LABEL;
+}
 
 const DEFAULT_PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -49,7 +54,7 @@ export function getAutostartPath(options = {}) {
       homeDir,
       'Library',
       'LaunchAgents',
-      `${MACOS_LAUNCH_LABEL}.plist`,
+      `${macosLaunchLabel(options.macosRelease)}.plist`,
     );
   }
 
@@ -84,8 +89,24 @@ export function isAutostartEnabled(options = {}) {
   return true;
 }
 
+function serviceEnvironment() {
+  const keys = ['PORT', 'HOST', 'LUMINA_TLS_CERT', 'LUMINA_TLS_KEY', 'LUMINA_PUBLIC_ORIGIN',
+    'LUMINA_ALLOWED_ROOTS', 'LUMINA_TRUST_PROXY', 'LUMINA_ALLOW_INSECURE_LAN', 'LUMINA_CORS_ORIGINS'];
+  return keys.filter(key => process.env[key]).map(key => {
+    const value = process.env[key];
+    return [key, key === 'LUMINA_TLS_CERT' || key === 'LUMINA_TLS_KEY' ? path.resolve(value) : value];
+  });
+}
+
+function macosLauncherArguments(projectDir, nodePath, appBundlePath) {
+  return appBundlePath
+    ? [path.join(appBundlePath, 'Contents', 'MacOS', 'LuminaTray')]
+    : [nodePath, path.join(projectDir, 'scripts', 'start.mjs')];
+}
+
 export function buildMacosPlist({
   appBundlePath = null,
+  macosRelease = false,
   projectDir = DEFAULT_PROJECT_DIR,
   nodePath = process.execPath,
   dataDir,
@@ -98,16 +119,7 @@ export function buildMacosPlist({
       path.join(os.homedir(), '.lumina-photo'),
   );
 
-  const programArgs = appBundlePath
-    ? [
-        path.join(appBundlePath, 'Contents', 'MacOS', 'LuminaTray'),
-        '--no-open',
-      ]
-    : [
-        resolvedNodePath,
-        path.join(resolvedProjectDir, 'scripts', 'start.mjs'),
-        '--no-open',
-      ];
+  const programArgs = [...macosLauncherArguments(resolvedProjectDir, resolvedNodePath, appBundlePath), '--no-open'];
 
   const pathParts = Array.from(
     new Set(
@@ -131,7 +143,7 @@ export function buildMacosPlist({
     '<plist version="1.0">',
     '<dict>',
     '  <key>Label</key>',
-    `  <string>${xmlEscape(MACOS_LAUNCH_LABEL)}</string>`,
+    `  <string>${xmlEscape(macosLaunchLabel(macosRelease))}</string>`,
     '  <key>ProgramArguments</key>',
     '  <array>',
     ...programArgs.map((arg) => `    <string>${xmlEscape(arg)}</string>`),
@@ -142,6 +154,11 @@ export function buildMacosPlist({
     '  <dict>',
     '    <key>PATH</key>',
     `    <string>${xmlEscape(pathParts.join(':'))}</string>`,
+    '    <key>LUMINA_DATA_DIR</key>',
+    `    <string>${xmlEscape(resolvedDataDir)}</string>`,
+    ...serviceEnvironment().flatMap(([key, value]) => [
+      `    <key>${key}</key>`, `    <string>${xmlEscape(value)}</string>`,
+    ]),
     '  </dict>',
     '  <key>RunAtLoad</key>',
     '  <true/>',
@@ -163,6 +180,7 @@ export function buildLinuxAutostartDesktop({
   projectDir = DEFAULT_PROJECT_DIR,
   nodePath = process.execPath,
   iconPath,
+  dataDir,
 } = {}) {
   const resolvedProjectDir = path.resolve(projectDir || DEFAULT_PROJECT_DIR);
   const resolvedNodePath = nodePath || process.execPath;
@@ -170,8 +188,15 @@ export function buildLinuxAutostartDesktop({
     iconPath ??
     path.join(resolvedProjectDir, 'desktop', 'assets', 'app-icon.png');
   const startScript = path.join(resolvedProjectDir, 'scripts', 'start.mjs');
+  const resolvedDataDir = dataDir ? path.resolve(dataDir) : process.env.LUMINA_DATA_DIR ? path.resolve(process.env.LUMINA_DATA_DIR) : null;
+
+  const variables = serviceEnvironment();
+  if (resolvedDataDir) variables.unshift(['LUMINA_DATA_DIR', resolvedDataDir]);
+  const envPrefix = variables.length ? ['env', ...variables.map(([key, value]) =>
+    desktopExecEscape(`${key}=${value}`))] : [];
 
   const execLine = [
+    ...envPrefix,
     desktopExecEscape(resolvedNodePath),
     desktopExecEscape(startScript),
     '--no-open',
@@ -196,34 +221,76 @@ export function buildLinuxAutostartDesktop({
   ].join('\n');
 }
 
-function resolveAvailableMacosBundle(options, projectDir, homeDir) {
-  if (options.appBundlePath === null) return null;
-  if (typeof options.appBundlePath === 'string' && options.appBundlePath) {
-    const bin = path.join(
-      options.appBundlePath,
-      'Contents',
-      'MacOS',
-      'LuminaTray',
-    );
-    if (fs.existsSync(bin)) return path.resolve(options.appBundlePath);
-  }
-  const candidates = [
-    path.join(homeDir, 'Applications', MACOS_APP_BUNDLE_NAME),
-    path.join(projectDir, MACOS_APP_BUNDLE_NAME),
-  ];
-  for (const candidate of candidates) {
-    const bin = path.join(candidate, 'Contents', 'MacOS', 'LuminaTray');
-    if (fs.existsSync(bin)) return candidate;
-  }
-  return null;
-}
-
 function writeAtomic(filePath, content, mode = 0o644) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
   fs.renameSync(tmpPath, filePath);
+}
+
+function refreshMacosLauncher(content, projectDir, nodePath, appBundlePath) {
+  const launcherPattern = /(^[ \t]*<key>ProgramArguments<\/key>\s*<array>\s*)<string>([^<]+)<\/string>(?:\s*<string>([^<]+\/scripts\/start\.mjs)<\/string>)?/m;
+  const workingDirectoryPattern = /(^[ \t]*<key>WorkingDirectory<\/key>\s*)<string>[^<]*<\/string>/m;
+  const previous = content.match(launcherPattern);
+  if (!previous || (!previous[2].endsWith('/Contents/MacOS/LuminaTray') && !previous[3]) ||
+    !workingDirectoryPattern.test(content)) {
+    throw new Error('现有开机启动配置的启动路径无法识别，已保留原文件');
+  }
+  const launcher = macosLauncherArguments(projectDir, nodePath, appBundlePath)
+    .map(arg => `<string>${xmlEscape(arg)}</string>`).join('\n    ');
+  return content
+    .replace(launcherPattern, (_, prefix) => prefix + launcher)
+    .replace(workingDirectoryPattern, (_, prefix) => `${prefix}<string>${xmlEscape(projectDir)}</string>`);
+}
+
+function refreshLinuxLauncher(content, projectDir, nodePath, iconPath) {
+  const execPattern = /^Exec=([^\r\n]*)/m;
+  const oldExec = content.match(execPattern)?.[1] ?? '';
+  const args = [...oldExec.matchAll(/"(?:\\.|[^"\\])*"|[^"\s]+/g)];
+  let programIndex = 0;
+  if (args[0]?.[0] === 'env') {
+    programIndex = 1;
+    while (/^"?[A-Za-z_]\w*=/.test(args[programIndex]?.[0] ?? '')) programIndex++;
+  }
+  const executable = args[programIndex];
+  const startupScript = args[programIndex + 1];
+  const oldProject = content.match(/^Path=([^\r\n]*)/m)?.[1];
+  if (!executable || !startupScript || !/\/scripts\/start\.mjs"?$/.test(startupScript[0]) || !oldProject) {
+    throw new Error('现有开机启动配置的启动路径无法识别，已保留原文件');
+  }
+  const previousLauncherEnd = startupScript.index + startupScript[0].length;
+  const launcher = [
+    desktopExecEscape(nodePath),
+    desktopExecEscape(path.join(projectDir, 'scripts', 'start.mjs')),
+  ].join(' ');
+  const exec = oldExec.slice(0, executable.index) + launcher + oldExec.slice(previousLauncherEnd);
+  return content
+    .replace(execPattern, () => 'Exec=' + exec)
+    .replace(/^Path=[^\r\n]*/m, () => 'Path=' + sanitizeDesktopScalar(projectDir))
+    .replace(/^Icon=([^\r\n]*)/m, (line, oldIcon) => {
+      const generatedIcon = path.join(oldProject, 'desktop', 'assets', 'app-icon.png');
+      return oldIcon === generatedIcon
+        ? 'Icon=' + sanitizeDesktopScalar(iconPath ?? path.join(projectDir, 'desktop', 'assets', 'app-icon.png'))
+        : line;
+    });
+}
+
+export function refreshAutostartLauncher(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? os.homedir();
+  const targetPath = getAutostartPath(options);
+  if (!targetPath || !isAutostartEnabled(options)) return false;
+
+  const projectDir = path.resolve(options.projectDir || DEFAULT_PROJECT_DIR);
+  const nodePath = options.nodePath || process.execPath;
+  const content = fs.readFileSync(targetPath, 'utf8');
+  // Reinstall changes launcher paths. Keep the environment, log paths and any user settings.
+  const refreshed = platform === 'darwin'
+    ? refreshMacosLauncher(content, projectDir, nodePath, resolveMacosTrayBundle({ projectDir, homeDir, appBundlePath: options.appBundlePath }))
+    : refreshLinuxLauncher(content, projectDir, nodePath, options.iconPath);
+  if (refreshed !== content) writeAtomic(targetPath, refreshed, fs.statSync(targetPath).mode & 0o777);
+  return true;
 }
 
 export function setAutostartEnabled(enabled, options = {}) {
@@ -250,13 +317,10 @@ export function setAutostartEnabled(enabled, options = {}) {
 
   if (platform === 'darwin') {
     fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
-    const appBundlePath = resolveAvailableMacosBundle(
-      options,
-      projectDir,
-      homeDir,
-    );
+    const appBundlePath = resolveMacosTrayBundle({ projectDir, homeDir, appBundlePath: options.appBundlePath });
     const plist = buildMacosPlist({
       appBundlePath,
+      macosRelease: options.macosRelease,
       projectDir,
       nodePath,
       dataDir,
@@ -269,7 +333,7 @@ export function setAutostartEnabled(enabled, options = {}) {
     if (shouldRunLaunchctl && typeof process.getuid === 'function') {
       spawnSync(
         'launchctl',
-        ['enable', `gui/${process.getuid()}/${MACOS_LAUNCH_LABEL}`],
+        ['enable', `gui/${process.getuid()}/${macosLaunchLabel(options.macosRelease)}`],
         { stdio: 'ignore' },
       );
     }
@@ -282,6 +346,7 @@ export function setAutostartEnabled(enabled, options = {}) {
       projectDir,
       nodePath,
       iconPath: options.iconPath,
+      dataDir: options.dataDir,
     });
     writeAtomic(targetPath, content, 0o644);
     return { supported: true, enabled: true, path: targetPath };

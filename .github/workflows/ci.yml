@@ -25,6 +25,9 @@ jobs:
             server/package-lock.json
             web/package-lock.json
 
+      - name: Verify Node.js SQLite FTS5
+        run: node scripts/check-runtime.mjs
+
       - name: Install dependencies
         run: npm --prefix server ci && npm --prefix web ci
 
@@ -33,6 +36,29 @@ jobs:
 
       - name: Run server & web tests
         run: npm test
+
+      - name: Verify Linux filesystem moves on separate volumes
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y attr dosfstools
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/lumina-fs.XXXXXX")
+          mkdir "$fixture_dir/source" "$fixture_dir/target" "$fixture_dir/noattrs"
+          trap 'for disk in noattrs target source; do if mountpoint -q "$fixture_dir/$disk"; then sudo umount "$fixture_dir/$disk"; fi; done' EXIT
+          for disk in source target; do
+            truncate -s 64M "$fixture_dir/$disk.img"
+            mkfs.ext4 -q -F "$fixture_dir/$disk.img"
+            sudo mount -o loop "$fixture_dir/$disk.img" "$fixture_dir/$disk"
+            sudo chown "$(id -u):$(id -g)" "$fixture_dir/$disk"
+          done
+          truncate -s 64M "$fixture_dir/vfat.img"
+          mkfs.vfat "$fixture_dir/vfat.img"
+          sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$fixture_dir/vfat.img" "$fixture_dir/noattrs"
+          cd server
+          LUMINA_TEST_XATTR_SOURCE="$fixture_dir/source" \
+            LUMINA_TEST_XATTR_TARGET="$fixture_dir/target" \
+            LUMINA_TEST_NO_XATTR_TARGET="$fixture_dir/noattrs" \
+            node --import tsx --test tests/linux_mounts.test.ts
 
       - name: Build production bundle
         run: npm run build

@@ -1,3 +1,4 @@
+import { ResourceRefresh } from '../lib/resourceRefresh';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiHttpError } from '../lib/api';
 import type {
@@ -42,6 +43,11 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const [scan, setScan] = useState<ScanProgressEvent>(IDLE_SCAN);
   const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
 
+  const [requests] = useState(() => new ResourceRefresh());
+  const scanEvent = useRef(0);
+  const aiEvent = useRef(0);
+  useEffect(() => () => requests.cancelAll(), [requests]);
+
   const onDataReloadRef = useRef(onDataReload);
   onDataReloadRef.current = onDataReload;
 
@@ -58,73 +64,61 @@ export function useLibraryRealtime(onDataReload: () => void) {
       });
   }, []);
 
+  const resetRealtimeState = useCallback(() => {
+    requests.cancelAll();
+    setLibraries([]);
+    setLibrariesLoaded(false);
+    setFolderTrees([]);
+    setStats(null);
+    setAlbums([]);
+    setSmartAlbums([]);
+    setTags([]);
+    setMemories([]);
+    setMemoriesFallback(false);
+    setScan(IDLE_SCAN);
+    setAiStatus(null);
+  }, [requests]);
+
+  const onRefreshError = useCallback((error: unknown) => {
+    if (!(error instanceof ApiHttpError) || error.status !== 401) return;
+    resetRealtimeState();
+    setAuthStatus(prev => prev ? { ...prev, authenticated: false, authRequired: true } : {
+      authRequired: true, authenticated: false, hasPasscode: true, isLoopback: false,
+      requireOnLoopback: false, envManaged: false,
+    });
+  }, [resetRealtimeState]);
+
   const refreshLightweightStatsAndTags = useCallback(async () => {
-    const [sysRes, albRes, smartRes, tagRes] = await Promise.all([
-      api.getSystemInfo().catch(() => null),
-      api.getAlbums().catch(() => ({ albums: [] })),
-      api.getSmartAlbums().catch(() => ({ smartAlbums: [] })),
-      api.getTags().catch(() => ({ tags: [] })),
+    const scanAtStart = scanEvent.current;
+    await Promise.all([
+      requests.load('stats', api.getSystemInfo, value => {
+        setStats(value.stats);
+        if (scanEvent.current === scanAtStart) setScan(value.scan);
+      }, onRefreshError),
+      requests.load('albums', api.getAlbums, value => setAlbums(value.albums), onRefreshError),
+      requests.load('smartAlbums', api.getSmartAlbums, value => setSmartAlbums(value.smartAlbums), onRefreshError),
+      requests.load('tags', api.getTags, value => setTags(value.tags), onRefreshError),
+      requests.load('memories', api.getMemories, value => {
+        setMemories(value.memories);
+        setMemoriesFallback(Boolean(value.isNearbyFallback));
+      }, onRefreshError),
     ]);
-    if (sysRes) {
-      setStats(sysRes.stats);
-      setScan(sysRes.scan);
-    }
-    setAlbums(albRes.albums);
-    setSmartAlbums(smartRes.smartAlbums);
-    setTags(tagRes.tags);
-  }, []);
+  }, [requests, onRefreshError]);
 
   const refreshMetadata = useCallback(async () => {
-    try {
-      const [
-        sysRes,
-        libRes,
-        treeRes,
-        albRes,
-        smartRes,
-        tagRes,
-        memRes,
-        aiRes,
-      ] = await Promise.all([
-        api.getSystemInfo(),
-        api.getLibraries(),
-        api.getFolderAlbumTree(),
-        api.getAlbums(),
-        api.getSmartAlbums(),
-        api.getTags(),
-        api
-          .getMemories()
-          .catch(() => ({ memories: [], isNearbyFallback: false })),
-        api.getAiStatus().catch(() => null),
-      ]);
-      setStats(sysRes.stats);
-      setScan(sysRes.scan);
-      setLibraries(libRes.libraries);
-      setFolderTrees(treeRes.libraries);
-      setLibrariesLoaded(true);
-      setAlbums(albRes.albums);
-      setSmartAlbums(smartRes.smartAlbums);
-      setTags(tagRes.tags);
-      setMemories(memRes.memories);
-      setMemoriesFallback(Boolean(memRes.isNearbyFallback));
-      if (aiRes) setAiStatus(aiRes);
-    } catch (err) {
-      if (err instanceof ApiHttpError && err.status === 401) {
-        setAuthStatus((prev) =>
-          prev
-            ? { ...prev, authenticated: false, authRequired: true }
-            : {
-                authRequired: true,
-                authenticated: false,
-                hasPasscode: true,
-                isLoopback: false,
-                requireOnLoopback: false,
-                envManaged: false,
-              },
-        );
-      }
-    }
-  }, []);
+    const aiAtStart = aiEvent.current;
+    await Promise.all([
+      refreshLightweightStatsAndTags(),
+      requests.load('libraries', api.getLibraries, value => {
+        setLibraries(value.libraries);
+        setLibrariesLoaded(true);
+      }, onRefreshError),
+      requests.load('folders', api.getFolderAlbumTree, value => setFolderTrees(value.libraries), onRefreshError),
+      requests.load('ai', api.getAiStatus, value => {
+        if (aiEvent.current === aiAtStart) setAiStatus(value);
+      }, onRefreshError),
+    ]);
+  }, [requests, onRefreshError, refreshLightweightStatsAndTags]);
 
   useEffect(() => {
     if (!authChecked) return;
@@ -136,9 +130,11 @@ export function useLibraryRealtime(onDataReload: () => void) {
   useEffect(() => {
     if (!authChecked || (authStatus && !authStatus.authenticated)) return;
     const es = new EventSource('/api/system/events');
+    es.addEventListener('access-changed', () => window.location.reload());
     es.addEventListener('progress', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as ScanProgressEvent;
+        scanEvent.current++;
         setScan(data);
         const prev = prevStatusRef.current;
         prevStatusRef.current = data.status;
@@ -161,9 +157,11 @@ export function useLibraryRealtime(onDataReload: () => void) {
   useEffect(() => {
     if (!authChecked || (authStatus && !authStatus.authenticated)) return;
     const es = new EventSource('/api/ai/events');
+    es.addEventListener('access-changed', () => window.location.reload());
     es.addEventListener('status', (ev) => {
       try {
         const next = JSON.parse((ev as MessageEvent).data) as AiStatusResponse;
+        aiEvent.current++;
         setAiStatus(next);
         const nowRunning =
           next.tasks.clip.running ||
@@ -203,5 +201,6 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setAiStatus,
     refreshMetadata,
     refreshLightweightStatsAndTags,
+    resetRealtimeState,
   };
 }

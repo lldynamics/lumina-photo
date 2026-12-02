@@ -1,14 +1,36 @@
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { buildApp } from './app.js';
 import { AiManager } from './ai/aiManager.js';
-import { createConfig, ensureDataDirs } from './config.js';
-import { openDatabase } from './db/connection.js';
+import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from './config.js';
+import { assertSqliteFts5, openDatabase } from './db/connection.js';
 import { initSchema } from './db/schema.js';
 import { exiftool } from './media/metadata.js';
 import { ScanManager } from './media/scanner.js';
 import { LanDiscoveryService } from './services/lanDiscovery.js';
 
+function lockDataDirectory(dir: string): DatabaseSync {
+  // Keep one SQLite write transaction open on a separate database for the life of the server.
+  // OS file locks are released even when the process exits unexpectedly.
+  const lock = new DatabaseSync(path.join(dir, '.process-lock.sqlite'));
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    return lock;
+  } catch (error) {
+    lock.close();
+    if ((error as { errcode?: number }).errcode === 5) {
+      throw new Error('此数据目录已被另一个相册服务使用', { cause: error });
+    }
+    throw error;
+  }
+}
+
 async function main() {
-  const cfg = createConfig();
+  assertSqliteFts5();
+  const initial = createConfig();
+  const dataDir = ensurePrivateDataRoot(initial.dataDir);
+  const cfg = dataDir === initial.dataDir ? initial : createConfig({ dataDir });
+  const dataLock = lockDataDirectory(cfg.dataDir);
   ensureDataDirs(cfg);
 
   const db = openDatabase(cfg.dbPath);
@@ -82,6 +104,7 @@ async function main() {
       await app.close();
       await exiftool.end();
       db.close();
+      dataLock.close();
     } catch (err) {
       console.error('关闭时发生错误:', err);
     }

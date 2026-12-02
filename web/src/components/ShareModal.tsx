@@ -13,7 +13,12 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { svgToDataUrl } from '../lib/format';
-import { chooseShareBaseUrl, isUnencryptedRemoteUrl, shareQrMatchesLink } from '../lib/shareUrl';
+import {
+  chooseShareBaseUrl,
+  isLoopbackHost,
+  isUnencryptedRemoteUrl,
+  shareQrMatchesLink,
+} from '../lib/shareUrl';
 import type { AuthStatusResponse, ShareItem } from '../lib/types';
 
 interface ShareModalProps {
@@ -76,7 +81,9 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     void loadExisting();
   }, [open, target]);
 
-  const modalRef = useModalFocus(open);
+  const modalRef = useModalFocus(open, () => {
+    if (!creating) onClose();
+  });
 
   if (!open) return null;
 
@@ -171,7 +178,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               分享地址使用 HTTP，本身不加密口令和照片；请使用可信 HTTPS，或确认双方通过 Tailscale 等加密网络连接。
             </div>
           )}
-          {/^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(shareBaseUrl).hostname) &&
+          {isLoopbackHost(new URL(shareBaseUrl).hostname) &&
             <p className="text-xs text-zinc-500">此链接仅在本机可用。供其他设备访问时，请在「设置中心 → 局域网与远程」按向导配置 HTTPS（或内网显式启用 LUMINA_ALLOW_INSECURE_LAN=1）并以 HOST=0.0.0.0 启动。</p>}
           {createdShare ? (
             <div className="rounded-2xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-950/30 p-4 flex flex-col items-center gap-3 text-center">

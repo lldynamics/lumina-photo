@@ -1,5 +1,9 @@
-const CACHE_NAME = 'lumina-shell-v3';
+const CACHE_NAME = 'lumina-shell-v4';
 const MAX_ASSET_CACHE_ENTRIES = 80;
+
+function isHtml(response) {
+  return response.headers.get('content-type')?.toLowerCase().startsWith('text/html');
+}
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -40,19 +44,20 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
 
-  // Network-first for HTML navigation; only cache healthy 2xx responses and always return a Response
+  // Network-first for HTML navigation; never cache private /s/<token> share URLs as cache keys
   if (req.mode === 'navigate') {
+    const isPublicShareNav = url.pathname.startsWith('/s/');
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok && res.status === 200) {
+          if (res.ok && res.status === 200 && !isPublicShareNav) {
             const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+            caches.open(CACHE_NAME).then((c) => c.put('/', clone)).catch(() => {});
           }
           return res;
         })
         .catch(async () => {
-          const cached = (await caches.match(req)) || (await caches.match('/'));
+          const cached = isPublicShareNav ? null : await caches.match('/');
           if (cached) return cached;
           return new Response('当前处于离线状态，无法连接到「自己用的一个相册」服务端。', {
             status: 503,
@@ -67,9 +72,10 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(req).then(async (cached) => {
-        if (cached) return cached;
+        // Previous builds could accidentally cache the app HTML for a missing script.
+        if (cached && !isHtml(cached)) return cached;
         const res = await fetch(req);
-        if (res.ok) {
+        if (res.ok && !isHtml(res)) {
           const clone = res.clone();
           caches
             .open(CACHE_NAME)

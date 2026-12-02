@@ -16,7 +16,7 @@ import {
   MEDIA_ITEM_SELECT,
 } from '../db/queries.js';
 import { once } from 'node:events';
-import { appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
+import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
 import { normalizeFolderPath } from '../media/folderAlbums.js';
 import {
   buildPrivacySqlCondition,
@@ -30,7 +30,7 @@ import {
   getSmallThumbPath,
   renderPrivacyStrippedPhotoBuffer,
 } from '../media/imagePipeline.js';
-import { resolveSafeMediaPath } from '../media/osTrash.js';
+import { openCheckedReadFile, resolveSafeMediaPath } from '../media/osTrash.js';
 import {
   ensurePrivateVideo,
   streamTranscodedVideo,
@@ -58,8 +58,32 @@ async function isRegularFileAsync(filePath: string): Promise<boolean> {
   }
 }
 
-function signShareCookie(token: string, secret: string): string {
-  return signTokenHmac(`share:${token}`, secret);
+const SHARE_UNLOCK_TTL_SEC = 7 * 24 * 3600;
+const SHARE_UNLOCK_TTL_MS = SHARE_UNLOCK_TTL_SEC * 1000;
+
+function computeSharePasscodeFp(passcodeHash: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`share-pw:${passcodeHash}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function signShareCookie(
+  token: string,
+  passcodeHash: string,
+  secret: string,
+): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      t: token,
+      fp: computeSharePasscodeFp(passcodeHash),
+      exp: Date.now() + SHARE_UNLOCK_TTL_MS,
+    }),
+    'utf8',
+  ).toString('base64url');
+  const sig = signTokenHmac(`share-v2:${payload}`, secret);
+  return `${payload}.${sig}`;
 }
 
 function isShareUnlocked(
@@ -70,8 +94,28 @@ function isShareUnlocked(
   if (!share.passcode_hash) return true;
   const cookieVal = req.cookies?.[`lumina_share_${share.token}`];
   if (!cookieVal) return false;
-  const expected = signShareCookie(share.token, secret);
-  return safeCompareHex(cookieVal, expected);
+  const dot = cookieVal.indexOf('.');
+  if (dot <= 0) return false;
+  const payload = cookieVal.slice(0, dot);
+  const sig = cookieVal.slice(dot + 1);
+  const expectedSig = signTokenHmac(`share-v2:${payload}`, secret);
+  if (!safeCompareHex(sig, expectedSig)) return false;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf8'),
+    ) as { t?: string; fp?: string; exp?: number };
+    if (
+      parsed.t !== share.token ||
+      !parsed.fp ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return false;
+    }
+    return safeCompareHex(parsed.fp, computeSharePasscodeFp(share.passcode_hash));
+  } catch {
+    return false;
+  }
 }
 
 interface ShareScope {
@@ -114,7 +158,16 @@ function sharePredicate(db: DatabaseSync, share: ShareScope, singleItem = false)
   }
   const scope = buildAllowedLibraryCondition('m.library_id', share.allowedLibraries);
   if (scope.clause) { conditions.push(scope.clause); params.push(...scope.params); }
-  const priv = buildPrivacySqlCondition(db, 'm', { kind: 'all_locked' });
+  const priv =
+    share.share_type === 'folder' && share.library_id
+      ? buildPrivacySqlCondition(db, 'm', {
+          kind: 'folder',
+          targetLibraryId: share.library_id,
+          targetFolderPath: normalizeFolderPath(share.folder_path ?? ''),
+        })
+      : share.share_type === 'album'
+        ? buildPrivacySqlCondition(db, 'm', { kind: 'global' })
+        : buildPrivacySqlCondition(db, 'm', { kind: 'all_locked' });
   if (priv.clause) { conditions.push(priv.clause); params.push(...priv.params); }
   return { where: conditions.join(' AND '), params };
 }
@@ -124,14 +177,15 @@ function countShareItems(db: DatabaseSync, share: ShareScope): number {
   return toNumber(db.prepare(`SELECT COUNT(*) AS n FROM media m WHERE ${where}`).get(...params)?.n);
 }
 
-function getShareItems(db: DatabaseSync, share: ShareScope, sanitizeForVisitor = false): MediaItem[] {
+const SHARE_PAGE_SIZE = 120;
+
+function getShareItems(db: DatabaseSync, share: ShareScope, offset: number): MediaItem[] {
   const { where, params } = sharePredicate(db, share);
   const rows = db.prepare(`SELECT ${MEDIA_ITEM_SELECT} FROM media m WHERE ${where}
-    ORDER BY m.taken_at_ts DESC, m.id DESC`).all(...params);
+    ORDER BY m.taken_at_ts DESC, m.id DESC LIMIT ? OFFSET ?`).all(...params, SHARE_PAGE_SIZE, offset);
 
   return rows.map((row) => {
     const mapped = mapMediaRow(row);
-    if (!sanitizeForVisitor) return mapped;
     // Strip private owner-only curation fields when serving public share visitors
     return {
       ...mapped,
@@ -234,9 +288,11 @@ export function registerShareRoutes(
   cfg: AppConfig,
   db: DatabaseSync,
   lan: LanDiscoveryService,
+  sessionStillCurrent: (req: FastifyRequest) => boolean,
 ): void {
   const shareSecret = getOrCreateHmacSecret(cfg, '.share_secret');
   const unlockLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
+  const activeArchives = new Map<FastifyReply, number>();
 
   app.get('/api/shares', async (req) => {
     const allowed = getAllowedLibraryIds(req);
@@ -323,6 +379,11 @@ export function registerShareRoutes(
       return reply.code(400).send({ error: '无效的分享类型' });
     }
 
+    const passcode = body.passcode?.trim();
+    if (passcode && passcode.length > 256) return reply.code(400).send({ error: '分享口令太长' });
+    const passcodeHash = passcode ? await hashSecretAsync(passcode) : null;
+    if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '分享权限已变化，请重试' });
+
     let albumId: number | null = null;
     let libraryId: number | null = null;
     let folderPath: string | null = null;
@@ -400,10 +461,6 @@ export function registerShareRoutes(
 
     const token = crypto.randomBytes(12).toString('base64url');
     const title = body.title?.trim() || '我的共享相册';
-    const passcodeHash =
-      body.passcode && body.passcode.trim().length > 0
-        ? await hashSecretAsync(body.passcode.trim())
-        : null;
     const allowDownload = body.allowDownload === false ? 0 : 1;
     const stripExif = body.stripExif === false ? 0 : 1;
     const expiresAt =
@@ -520,23 +577,30 @@ export function registerShareRoutes(
     }
   }
 
-  async function videoOutput(share: ShareRow, reply: FastifyReply, source: string, mime: string) {
+  async function videoOutput(req: FastifyRequest, reply: FastifyReply, share: ShareRow,
+    info: NonNullable<ReturnType<typeof getOnlineMediaFilePaths>>, source: string, mime: string) {
     if (share.strip_exif === 1 || share.allow_download === 0) {
-      return { file: await ensurePrivateVideo(cfg, source, reply), mime: 'video/mp4', converted: true };
+      return { file: await ensurePrivateVideo(cfg, source, reply, {
+        libraryRoot: info.rootPath, checkAccess: () => checkCurrentAccess(req, share, info.id),
+      }), mime: 'video/mp4', converted: true };
     }
     return { file: source, mime, converted: false };
   }
 
   // Public share routes
-  app.get<{ Params: { token: string } }>(
+  app.get<{ Params: { token: string }; Querystring: { page?: string } }>(
     '/api/public/shares/:token',
     async (req, reply) => {
       const share = loadValidShare(db, req.params.token, reply);
       if (!share) return;
 
       const unlocked = isShareUnlocked(req, share, shareSecret);
-      const items = unlocked ? getShareItems(db, share, true) : [];
-      const itemCount = unlocked ? items.length : countShareItems(db, share);
+      const requested = Number(req.query.page ?? 1);
+      if (!Number.isSafeInteger(requested) || requested < 1) return reply.code(400).send({ error: '页码无效' });
+      const itemCount = countShareItems(db, share);
+      const pageCount = Math.max(1, Math.ceil(itemCount / SHARE_PAGE_SIZE));
+      const page = Math.min(requested, pageCount);
+      const items = unlocked ? getShareItems(db, share, (page - 1) * SHARE_PAGE_SIZE) : [];
 
       return {
         token: share.token,
@@ -547,7 +611,7 @@ export function registerShareRoutes(
         allowDownload: share.allow_download === 1,
         stripExif: share.strip_exif === 1,
         expiresAt: share.expires_at,
-        itemCount,
+        itemCount, page, pageCount,
         items,
       };
     },
@@ -555,35 +619,36 @@ export function registerShareRoutes(
 
   app.post<{ Params: { token: string }; Body: { passcode: string } }>(
     '/api/public/shares/:token/unlock',
+    { bodyLimit: 8 * 1024 },
     async (req, reply) => {
+      const share = loadValidShare(db, req.params.token, reply);
+      if (!share) return;
       const rateKey = `share:${extractClientIp(req, cfg)}:${req.params.token}`;
-      if (unlockLimiter.isRateLimited(rateKey)) {
+      const releaseAttempt = unlockLimiter.reserve(rateKey);
+      if (!releaseAttempt) {
         return reply
           .code(429)
           .send({ error: '访问口令尝试过于频繁，请 5 分钟后再试' });
       }
 
-      const share = loadValidShare(db, req.params.token, reply);
-      if (!share) return;
-
       if (!share.passcode_hash) {
+        releaseAttempt();
         return { unlocked: true };
       }
       const passcode = req.body?.passcode?.trim() ?? '';
       const valid = await verifySecretAsync(passcode, share.passcode_hash);
       if (!valid) {
-        unlockLimiter.recordFailure(rateKey);
         return reply.code(401).send({ error: '访问口令不正确' });
       }
 
-      unlockLimiter.reset(rateKey);
-      const sig = signShareCookie(share.token, shareSecret);
+      releaseAttempt();
+      const sig = signShareCookie(share.token, share.passcode_hash, shareSecret);
       reply.setCookie(`lumina_share_${share.token}`, sig, {
         path: '/',
         httpOnly: true,
         sameSite: 'lax',
         secure: isSecureRequest(req, cfg),
-        maxAge: 7 * 24 * 3600,
+        maxAge: SHARE_UNLOCK_TTL_SEC,
       });
 
       return { unlocked: true };
@@ -643,14 +708,15 @@ export function registerShareRoutes(
           info.ext,
           info.mediaType,
           info.durationMs,
+          { libraryRoot: info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) },
         );
         const stat = await fsPromises.stat(lgPath);
+        checkCurrentAccess(req, share, mediaId);
         reply
           .code(200)
           .header('Content-Type', 'image/webp')
           .header('Content-Length', stat.size)
           .header('Cache-Control', 'private, no-store');
-        checkCurrentAccess(req, share, mediaId);
         return reply.send(fs.createReadStream(lgPath));
       }
 
@@ -663,15 +729,16 @@ export function registerShareRoutes(
           info.ext,
           info.mediaType,
           info.durationMs,
+          { libraryRoot: info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) },
         );
       }
       const stat = await fsPromises.stat(smPath);
+      checkCurrentAccess(req, share, mediaId);
       reply
         .code(200)
         .header('Content-Type', 'image/webp')
         .header('Content-Length', stat.size)
         .header('Cache-Control', 'private, no-store');
-      checkCurrentAccess(req, share, mediaId);
       return reply.send(fs.createReadStream(smPath));
     },
   );
@@ -709,8 +776,11 @@ export function registerShareRoutes(
           cfg,
           absPath,
           info.ext,
+          info.rootPath,
+          () => checkCurrentAccess(req, share, mediaId),
         );
         const dlName = `${path.parse(info.filename).name}${stripped.downloadExt}`;
+        checkCurrentAccess(req, share, mediaId);
         reply
           .code(200)
           .header('Content-Type', stripped.mimeType)
@@ -721,18 +791,19 @@ export function registerShareRoutes(
             `attachment; filename*=UTF-8''${encodeURIComponent(dlName)}`,
           );
         }
-        checkCurrentAccess(req, share, mediaId);
         return reply.send(stripped.buffer);
       }
 
-      const output = info.mediaType === 'video' ? await videoOutput(share, reply, absPath, info.mimeType)
+      const output = info.mediaType === 'video' ? await videoOutput(req, reply, share, info, absPath, info.mimeType)
         : { file: absPath, mime: info.mimeType, converted: false };
       const filename = output.converted ? path.parse(info.filename).name + '.mp4' : info.filename;
-      const stat = await fsPromises.stat(output.file);
+      const { handle, stat } = await openCheckedReadFile(output.file, output.converted ? undefined : info.rootPath);
+      try { checkCurrentAccess(req, share, mediaId); }
+      catch (err) { await handle.close(); throw err; }
       reply
         .code(200)
         .header('Content-Type', output.mime)
-        .header('Content-Length', stat.size);
+        .header('Content-Length', Number(stat.size));
 
       if (req.query.download === '1' || req.query.download === 'true') {
         reply.header(
@@ -741,8 +812,7 @@ export function registerShareRoutes(
         );
       }
 
-      checkCurrentAccess(req, share, mediaId);
-      return reply.send(fs.createReadStream(output.file));
+      return reply.send(handle.createReadStream());
     },
   );
 
@@ -767,17 +837,22 @@ export function registerShareRoutes(
       return reply.code(404).send({ error: '视频文件不存在' });
     }
 
-    const output = await videoOutput(share, reply, absPath, info.mimeType);
+    const output = await videoOutput(req, reply, share, info, absPath, info.mimeType);
     checkCurrentAccess(req, share, mediaId);
     if (req.query.transcode === '1' || req.query.transcode === 'true') {
       const startSec = req.query.start ? Number(req.query.start) : undefined;
-      return await streamTranscodedVideo(req, reply, output.file, startSec);
+      return await streamTranscodedVideo(req, reply, output.file, startSec, { tmpDir: cfg.tmpDir,
+        libraryRoot: output.converted ? undefined : info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) });
     }
 
-    return streamVideoRange(req, reply, output.file, output.mime, 'private, no-store');
+    return streamVideoRange(req, reply, output.file, output.mime, 'private, no-store',
+      output.converted ? undefined : info.rootPath, () => checkCurrentAccess(req, share, mediaId));
   });
 
-  app.get<{ Params: { token: string; mediaId: string } }>(
+  app.get<{
+    Params: { token: string; mediaId: string };
+    Querystring: { download?: string; transcode?: string };
+  }>(
     '/api/public/shares/:token/media/:mediaId/live-video',
     async (req, reply) => {
       const mediaId = Number(req.params.mediaId);
@@ -788,6 +863,12 @@ export function registerShareRoutes(
         mediaId,
       );
       if (!share) return;
+
+      const isDownload =
+        req.query.download === '1' || req.query.download === 'true';
+      if (isDownload && share.allow_download !== 1) {
+        return reply.code(403).send({ error: '分享者未开放下载权限' });
+      }
 
       const info = getOnlineMediaFilePaths(db, mediaId);
       if (!info || !info.livePhotoRelPath) {
@@ -802,9 +883,140 @@ export function registerShareRoutes(
         return reply.code(404).send({ error: '实况视频文件不存在' });
       }
 
-      const output = await videoOutput(share, reply, absPath, 'video/quicktime');
+      const output = await videoOutput(req, reply, share, info, absPath, 'video/quicktime');
       checkCurrentAccess(req, share, mediaId);
-      return streamVideoRange(req, reply, output.file, output.mime, 'private, no-store');
+
+      if (req.query.transcode === '1' || req.query.transcode === 'true') {
+        return await streamTranscodedVideo(req, reply, output.file, undefined, { tmpDir: cfg.tmpDir,
+          libraryRoot: output.converted ? undefined : info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) });
+      }
+
+      if (isDownload) {
+        const { handle, stat } = await openCheckedReadFile(output.file, output.converted ? undefined : info.rootPath);
+        try { checkCurrentAccess(req, share, mediaId); }
+        catch (err) { await handle.close(); throw err; }
+        const dlName = output.converted
+          ? `${path.parse(info.filename).name}.mp4`
+          : path.basename(info.livePhotoRelPath);
+        reply
+          .code(200)
+          .header('Content-Type', output.mime)
+          .header('Content-Length', Number(stat.size))
+          .header('Cache-Control', 'private, no-store')
+          .header(
+            'Content-Disposition',
+            `attachment; filename*=UTF-8''${encodeURIComponent(dlName)}`,
+          );
+        return reply.send(handle.createReadStream());
+      }
+
+      return streamVideoRange(req, reply, output.file, output.mime, 'private, no-store',
+        output.converted ? undefined : info.rootPath, () => checkCurrentAccess(req, share, mediaId));
+    },
+  );
+
+  app.get<{ Params: { token: string; mediaId: string } }>(
+    '/api/public/shares/:token/media/:mediaId/live-bundle',
+    async (req, reply) => {
+      const mediaId = Number(req.params.mediaId);
+      const share = assertShareMediaAccess(
+        req,
+        reply,
+        req.params.token,
+        mediaId,
+      );
+      if (!share) return;
+
+      if (share.allow_download !== 1) {
+        return reply.code(403).send({ error: '分享者未开放下载权限' });
+      }
+
+      const info = getOnlineMediaFilePaths(db, mediaId);
+      if (!info || !info.livePhotoRelPath) {
+        return reply.code(404).send({ error: '该照片不是实况照片或缺少关联视频' });
+      }
+
+      const photoAbs = resolveSafeMediaPath(info.rootPath, info.relPath);
+      const liveAbs = resolveSafeMediaPath(info.rootPath, info.livePhotoRelPath);
+      const [photoStat, liveStat] = await Promise.all([
+        fsPromises.stat(photoAbs).catch(() => null),
+        fsPromises.stat(liveAbs).catch(() => null),
+      ]);
+      if (!photoStat?.isFile() || !liveStat?.isFile()) {
+        return reply.code(404).send({ error: '实况照片原图或动态视频文件不存在' });
+      }
+
+      const privateOutput = share.strip_exif === 1;
+      const parsedPhoto = path.parse(info.filename);
+      let photoSource: string | Buffer = photoAbs;
+      let photoExt = parsedPhoto.ext;
+      if (privateOutput) {
+        const stripped = await renderPrivacyStrippedPhotoBuffer(
+          cfg,
+          photoAbs,
+          info.ext,
+          info.rootPath,
+          () => checkCurrentAccess(req, share, mediaId),
+        );
+        photoSource = stripped.buffer;
+        photoExt = stripped.downloadExt;
+      }
+      const liveOut = await videoOutput(req, reply, share, info, liveAbs, 'video/quicktime');
+      const liveExt = liveOut.converted
+        ? '.mp4'
+        : path.extname(info.livePhotoRelPath) || '.MOV';
+      const entry = new ZipEntryNames().reserve('', `${parsedPhoto.name}${photoExt}`, liveExt);
+      checkCurrentAccess(req, share, mediaId);
+
+      const safeStem =
+        parsedPhoto.name.replace(/[^\w\u4e00-\u9fa5.-]+/g, '_') ||
+        `IMG_${mediaId}`;
+      const zipName = `${safeStem}_LivePhoto.zip`;
+
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Cache-Control': 'private, no-store',
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+      });
+
+      const archive = new ZipArchive({ store: true });
+      archive.on('error', (error) => reply.raw.destroy(error));
+      archive.pipe(reply.raw);
+      reply.raw.once('close', () => {
+        if (!reply.raw.writableFinished) archive.abort();
+      });
+
+      try {
+        const check = () => checkCurrentAccess(req, share, mediaId);
+        check();
+        if (Buffer.isBuffer(photoSource)) {
+          await appendZipBuffer(archive, reply.raw, photoSource, entry.primary);
+        } else {
+          await appendZipFile(
+            archive,
+            reply.raw,
+            photoSource,
+            entry.primary,
+            photoStat.size,
+            check,
+            info.rootPath,
+          );
+        }
+        await appendZipFile(
+          archive,
+          reply.raw,
+          liveOut.file,
+          entry.motion!,
+          liveOut.converted ? null : liveStat.size,
+          check,
+          liveOut.converted ? undefined : info.rootPath,
+        );
+        await archive.finalize();
+      } catch {
+        archive.abort();
+        reply.raw.destroy();
+      }
     },
   );
 
@@ -820,6 +1032,14 @@ export function registerShareRoutes(
       if (share.allow_download !== 1) {
         return reply.code(403).send({ error: '分享者未开放下载权限' });
       }
+
+      if (activeArchives.size >= 4 || [...activeArchives.values()].filter(id => id === share.id).length >= 2) {
+        return reply.code(429).send({ error: '分享打包任务已达上限，请稍后重试' });
+      }
+      activeArchives.set(reply, share.id);
+      const release = () => { activeArchives.delete(reply); };
+      reply.raw.once('close', release);
+      reply.raw.once('finish', release);
 
       const { where, params } = sharePredicate(db, share);
       const items = db.prepare(`SELECT m.id, m.library_id FROM media m WHERE ${where}
@@ -849,52 +1069,131 @@ export function registerShareRoutes(
       });
 
       const names = new ZipEntryNames();
+      const skippedWarnings: string[] = [];
       try {
         for (const item of items) {
+          if (cancellation.signal.aborted || reply.raw.destroyed) break;
           const check = () => {
             cancellation.signal.throwIfAborted();
             checkCurrentAccess(req, share, item.id);
           };
-          check();
-          const info = getOnlineMediaFilePaths(db, item.id);
-          if (!info) throw new Error('图库已离线');
-          const file = resolveSafeMediaPath(info.rootPath, info.relPath);
-          const privateOutput = share.strip_exif === 1;
-          const motionExt = info.livePhotoRelPath ? (privateOutput ? '.mp4' : path.extname(info.livePhotoRelPath)) : undefined;
-          let filename = info.filename;
-          let source: string | Buffer = file;
-          if (privateOutput) {
-            if ((await fsPromises.stat(file)).size !== info.fileSize) throw new Error('原片大小已变化');
-            if (info.mediaType === 'photo') {
-              const stripped = await renderPrivacyStrippedPhotoBuffer(cfg, file, info.ext);
-              source = stripped.buffer;
-              filename = path.parse(filename).name + stripped.downloadExt;
-            } else {
-              source = (await videoOutput(share, reply, file, info.mimeType)).file;
-              filename = path.parse(filename).name + '.mp4';
+          try {
+            check();
+          } catch {
+            // Share revoked/locked/expired mid-download: abort stream immediately
+            archive.abort();
+            reply.raw.destroy();
+            return;
+          }
+          try {
+            const info = getOnlineMediaFilePaths(db, item.id);
+            if (!info) throw new Error('图库已离线');
+            const file = resolveSafeMediaPath(info.rootPath, info.relPath);
+            if (!(await isRegularFileAsync(file))) throw new Error('原片不存在');
+            const privateOutput = share.strip_exif === 1;
+            const motionExt = info.livePhotoRelPath
+              ? privateOutput
+                ? '.mp4'
+                : path.extname(info.livePhotoRelPath)
+              : undefined;
+            let filename = info.filename;
+            let source: string | Buffer = file;
+            if (privateOutput) {
+              if ((await fsPromises.stat(file)).size !== info.fileSize)
+                throw new Error('原片大小已变化');
+              if (info.mediaType === 'photo') {
+                const stripped = await renderPrivacyStrippedPhotoBuffer(
+                  cfg,
+                  file,
+                  info.ext,
+                  info.rootPath,
+                  check,
+                );
+                source = stripped.buffer;
+                filename = path.parse(filename).name + stripped.downloadExt;
+              } else {
+                source = (await videoOutput(req, reply, share, info, file, info.mimeType))
+                  .file;
+                filename = path.parse(filename).name + '.mp4';
+              }
             }
+            const entry = names.reserve('', filename, motionExt);
+            check();
+            if (Buffer.isBuffer(source)) {
+              const written = once(archive, 'entry', {
+                signal: cancellation.signal,
+              });
+              archive.append(source, { name: entry.primary });
+              await written;
+            } else {
+              await appendZipFile(
+                archive,
+                reply.raw,
+                source,
+                entry.primary,
+                privateOutput ? null : info.fileSize,
+                check,
+                source === file ? info.rootPath : undefined,
+              );
+            }
+            if (info.livePhotoRelPath && entry.motion) {
+              try {
+                const live = resolveSafeMediaPath(
+                  info.rootPath,
+                  info.livePhotoRelPath,
+                );
+                const liveSt = await fsPromises.stat(live);
+                if (
+                  info.livePhotoSize !== null &&
+                  liveSt.size !== info.livePhotoSize
+                ) {
+                  throw new Error('实况视频大小已变化');
+                }
+                const out = await videoOutput(
+                  req,
+                  reply,
+                  share,
+                  info,
+                  live,
+                  'video/quicktime',
+                );
+                await appendZipFile(
+                  archive,
+                  reply.raw,
+                  out.file,
+                  entry.motion,
+                  out.converted ? null : info.livePhotoSize,
+                  check,
+                  out.converted ? undefined : info.rootPath,
+                );
+              } catch (liveErr) {
+                if (cancellation.signal.aborted) throw liveErr;
+                skippedWarnings.push(`#${item.id}: 实况视频缺失或跳过`);
+              }
+            }
+          } catch (itemErr) {
+            if (cancellation.signal.aborted) {
+              archive.abort();
+              reply.raw.destroy();
+              return;
+            }
+            skippedWarnings.push(`#${item.id}: 项目读取失败`);
           }
-          const entry = names.reserve('', filename, motionExt);
-          check();
-          if (Buffer.isBuffer(source)) {
-            const written = once(archive, 'entry', {signal: cancellation.signal});
-            archive.append(source, {name: entry.primary});
-            await written;
-          } else await appendZipFile(archive, reply.raw, source, entry.primary, privateOutput ? null : info.fileSize, check);
-          if (info.livePhotoRelPath && entry.motion) {
-            const live = resolveSafeMediaPath(info.rootPath, info.livePhotoRelPath);
-            if (info.livePhotoSize !== null && (await fsPromises.stat(live)).size !== info.livePhotoSize) throw new Error('实况视频大小已变化');
-            const out = await videoOutput(share, reply, live, 'video/quicktime');
-            await appendZipFile(archive, reply.raw, out.file, entry.motion, out.converted ? null : info.livePhotoSize, check);
+        }
+
+        if (!cancellation.signal.aborted && !reply.raw.destroyed) {
+          if (skippedWarnings.length > 0) {
+            archive.append(`${skippedWarnings.join('\n')}\n`, {
+              name: '_export_warnings.txt',
+            });
           }
+          await archive.finalize();
         }
       } catch {
         archive.abort();
         reply.raw.destroy();
         return;
       }
-
-      await archive.finalize();
     },
   );
 }

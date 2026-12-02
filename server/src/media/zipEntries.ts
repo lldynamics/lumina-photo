@@ -1,8 +1,10 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
+import { once } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import type { Archiver } from 'archiver';
 import { finished } from 'node:stream/promises';
+import { Readable } from 'node:stream';
+import { openCheckedReadFile } from './osTrash.js';
 
 function portableName(name: string) {
   const clean = name.normalize('NFC').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/, '');
@@ -31,7 +33,7 @@ export class ZipEntryNames {
     for (let i = 0; ; i++) {
       const stem = prefix + name + (i ? ' (' + i + ')' : '');
       const primary = stem + ext;
-      const motion = motionExtension ? stem + motionExtension : null;
+      const motion = motionExtension ? stem + portableName(motionExtension) : null;
       if (this.used.has(primary.toLowerCase()) || (motion && this.used.has(motion.toLowerCase()))) continue;
       this.used.add(primary.toLowerCase());
       if (motion) this.used.add(motion.toLowerCase());
@@ -41,22 +43,37 @@ export class ZipEntryNames {
 }
 
 export async function appendZipFile(archive: Archiver, response: ServerResponse, file: string,
-  name: string, expectedSize: number | null, checkAccess?: () => void) {
-  const handle = await fs.open(file, 'r');
+  name: string, expectedSize: number | null, checkAccess?: () => void, libraryRoot?: string) {
+  const { handle, stat: before } = await openCheckedReadFile(file, libraryRoot);
   try {
     checkAccess?.();
-    const before = await handle.stat({ bigint: true });
-    if (!before.isFile() || (expectedSize !== null && before.size !== BigInt(expectedSize))) {
+    if (expectedSize !== null && before.size !== BigInt(expectedSize)) {
       throw new Error('原件大小或类型已变化，请核对后重新扫描');
     }
     const stream = handle.createReadStream({ autoClose: false });
-    const cancel = () => stream.destroy();
+    const guardedStream = Readable.from((async function* () {
+      let untilNextCheck = 0;
+      let lastCheck = 0;
+      for await (const chunk of stream) {
+        const now = Date.now();
+        if (untilNextCheck <= 0 || now - lastCheck >= 250) {
+          checkAccess?.();
+          untilNextCheck = 1024 * 1024;
+          lastCheck = now;
+        }
+        untilNextCheck -= chunk.length;
+        yield chunk;
+      }
+      checkAccess?.();
+    })(), { objectMode: false });
+    const cancel = () => { stream.destroy(); guardedStream.destroy(); };
     response.once('close', cancel);
     try {
       if (response.destroyed) throw new Error('下载已断开');
       checkAccess?.();
-      archive.append(stream, {name});
-      await finished(stream);
+      const done = finished(guardedStream, { cleanup: true });
+      archive.append(guardedStream, {name});
+      await done;
       const after = await handle.stat({ bigint: true });
       if (BigInt(stream.bytesRead) !== before.size || before.ctimeNs !== after.ctimeNs || after.size !== before.size) {
         throw new Error('文件在导出期间发生变化，请重新导出');
@@ -68,7 +85,21 @@ export async function appendZipFile(archive: Archiver, response: ServerResponse,
       throw error;
     } finally {
       response.off('close', cancel);
-      stream.destroy();
+      cancel();
     }
   } finally { await handle.close(); }
+}
+
+export async function appendZipBuffer(archive: Archiver, response: ServerResponse, buffer: Buffer, name: string) {
+  const abort = new AbortController();
+  const close = () => abort.abort();
+  response.once('close', close);
+  try {
+    if (response.destroyed) throw new Error('下载已断开');
+    const written = once(archive, 'entry', { signal: abort.signal });
+    archive.append(buffer, { name });
+    await written;
+  } finally {
+    response.off('close', close);
+  }
 }

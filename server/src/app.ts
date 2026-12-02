@@ -2,8 +2,9 @@ import { recoverFolderMoves } from './media/folderMoveRecovery.js';
 import fs from 'node:fs';
 import { X509Certificate } from 'node:crypto';
 import { isIP } from 'node:net';
+import path from 'node:path';
 import { UnsafePathError } from './media/osTrash.js';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyCors from '@fastify/cors';
 import fastifyMultipart from '@fastify/multipart';
@@ -14,13 +15,14 @@ import { AiManager } from './ai/aiManager.js';
 import type { ScanManager } from './media/scanner.js';
 import {
   getOrCreateHmacSecret,
-  isLoopbackAddress,
 } from './services/cryptoAuth.js';
 import type { LanDiscoveryService } from './services/lanDiscovery.js';
 import { registerAiRoutes } from './routes/ai.js';
 import { registerAlbumRoutes } from './routes/albums.js';
 import {
+  configureAdminCredential,
   evaluateAdminAuth,
+  getRequestAuth,
   requestProtocol,
   registerAuthRoutes,
   setRequestAuth,
@@ -31,7 +33,10 @@ import { registerFolderAlbumRoutes } from './routes/folderAlbums.js';
 import { registerFolderPrivacyRoutes } from './routes/folderPrivacy.js';
 import { registerImportRoutes } from './routes/import.js';
 import {
+  FolderPrivacyUnavailableError,
   getUnlockSubjectKey,
+  getBlockingLockForFolder,
+  isMediaIdLockedForRequest,
   parseUnlockedFolderKeys,
   setRequestUnlockedFolders,
 } from './media/folderPrivacy.js';
@@ -104,6 +109,7 @@ export async function buildApp(
       if (!matches) throw new Error('LUMINA_PUBLIC_ORIGIN 的主机名与 HTTPS 证书不匹配');
     }
   }
+  cfg = await configureAdminCredential(cfg, db);
   for (const libraryId of await recoverFolderMoves(db)) await scanner.queueLibraryScan(libraryId);
   const aiManager = ai ?? new AiManager(db, cfg);
   const isSilentTest =
@@ -117,6 +123,17 @@ export async function buildApp(
     ...(https ? { https } : {}),
   };
   const app = Fastify(serverOptions);
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Content-Security-Policy', "frame-ancestors 'none'");
+    return payload;
+  });
+  app.setErrorHandler((error, _req, reply) => {
+    if (error instanceof FolderPrivacyUnavailableError) {
+      return reply.code(503).send({ error: error.message });
+    }
+    return reply.send(error);
+  });
   lan.setTlsCertificate(certificate);
 
   await app.register(fastifyCors, {
@@ -147,9 +164,15 @@ export async function buildApp(
     const urlPath = req.routeOptions.url ?? req.url.split('?')[0];
     if (!urlPath.startsWith('/api/')) return;
 
+    // Browser navigations and subresources can omit Origin entirely.
+    if (req.headers['sec-fetch-site'] === 'cross-site' && !req.headers.origin &&
+        !urlPath.startsWith('/api/public/shares/') &&
+        !urlPath.startsWith('/api/system/pwa-icon/')) {
+      return reply.code(403).send({ error: '跨站请求已被安全策略拦截' });
+    }
+
     // 1. Block cross-site / DNS-rebinding browser requests carrying an untrusted Origin header
-    const trustForwardedHost =
-      cfg.trustProxy || isLoopbackAddress(req.raw.socket.remoteAddress);
+    const trustForwardedHost = cfg.trustProxy;
     const originProto = requestProtocol(req, cfg);
     if (!originProto) return reply.code(400).send({ error: '代理转发的协议不一致' });
     if (
@@ -194,7 +217,7 @@ export async function buildApp(
         req,
         db,
         adminSecret,
-        getUnlockSubjectKey(auth.currentUser?.id),
+        getUnlockSubjectKey(auth.currentUser?.id, req),
       ),
     );
 
@@ -250,15 +273,41 @@ export async function buildApp(
   scanner.on('mediaRemoved', onScannerRemoved);
 
   registerAuthRoutes(app, cfg, db, adminSecret);
-  registerBackupRoutes(app, cfg, db, aiManager);
-  registerSystemRoutes(app, cfg, db, scanner, lan);
-  registerLibraryRoutes(app, cfg, db, scanner, aiManager);
-  registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret);
-  registerFolderPrivacyRoutes(app, cfg, db, adminSecret);
-  registerImportRoutes(app, cfg, db, scanner);
-  registerExportRoutes(app, cfg, db);
-  registerTimelineRoutes(app, db, scanner);
-  registerMediaRoutes(app, cfg, db, scanner, aiManager);
+  registerBackupRoutes(app, cfg, db, aiManager, scanner);
+  const sessionStillCurrent = (req: FastifyRequest) => {
+    const initial = getRequestAuth(req);
+    const current = evaluateAdminAuth(req, cfg, db, adminSecret);
+    return current.authenticated && JSON.stringify(current) === JSON.stringify(initial);
+  };
+  const readCurrentUnlocks = (req: FastifyRequest) =>
+    parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req));
+  const mediaAccessStillCurrent = (req: FastifyRequest, id: number, includeDeleted = false) => {
+    if (!sessionStillCurrent(req)) return false;
+    const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+    const row = db.prepare('SELECT library_id FROM media WHERE id = ? AND (? OR deleted_at IS NULL)').get(id, Number(includeDeleted));
+    if (!row) return false;
+    const allowed = auth.currentUser?.allowedLibraryIds;
+    if (Array.isArray(allowed) && !allowed.includes(Number(row.library_id))) return false;
+    const unlocked = parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req));
+    return !isMediaIdLockedForRequest(db, id, unlocked);
+  };
+  const importTargetStillCurrent = (req: FastifyRequest, libraryId: number, folderPath: string) => {
+    if (!sessionStillCurrent(req)) return false;
+    const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+    if (auth.currentUser?.role === 'viewer') return false;
+    const allowed = auth.currentUser?.allowedLibraryIds;
+    if (Array.isArray(allowed) && !allowed.includes(libraryId)) return false;
+    const unlocked = parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req));
+    return !getBlockingLockForFolder(db, libraryId, folderPath, unlocked);
+  };
+  registerSystemRoutes(app, cfg, db, scanner, lan, sessionStillCurrent);
+  registerLibraryRoutes(app, cfg, db, scanner, aiManager, sessionStillCurrent);
+  registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
+  registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
+  registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
+  registerExportRoutes(app, cfg, db, sessionStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
+  registerTimelineRoutes(app, db, scanner, sessionStillCurrent, importTargetStillCurrent);
+  registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent);
   registerAlbumRoutes(app, db);
   registerSmartAlbumRoutes(app, db);
   registerTagRoutes(app, db);
@@ -271,41 +320,42 @@ export async function buildApp(
       }
       return reply.send(err);
     });
-    registerShareRoutes(shares, cfg, db, lan);
+    registerShareRoutes(shares, cfg, db, lan, sessionStillCurrent);
   });
-  registerAiRoutes(app, aiManager);
+  registerAiRoutes(app, aiManager, sessionStillCurrent, mediaAccessStillCurrent);
 
   app.addHook('onClose', async () => {
     scanner.off('mediaRemoved', onScannerRemoved);
     await aiManager.stopAll();
   });
 
-  if (fs.existsSync(cfg.webDistDir)) {
-    await app.register(fastifyStatic, {
-      root: cfg.webDistDir,
-      prefix: '/',
-      wildcard: false,
-    });
+  await app.register(fastifyStatic, { serve: false, root: cfg.webDistDir, dotfiles: 'ignore', index: false });
 
-    app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api/')) {
-        return reply.code(404).send({ error: 'API 接口不存在' });
+  // A build can replace dist while the server is running. Look up its assets on request.
+  const assetsDir = path.join(cfg.webDistDir, 'assets');
+  app.get<{ Params: { '*': string } }>('/assets/*', (req, reply) => reply.sendFile(req.params['*'], assetsDir));
+  for (const file of ['icon.svg', 'manifest.webmanifest', 'sw.js']) {
+    app.get(`/${file}`, (_req, reply) => reply.sendFile(file));
+  }
+
+  for (const page of ['/', '/index.html', '/s/:token', '/s/:token/']) {
+    app.get(page, (_req, reply) => {
+      reply.header('Cache-Control', 'no-cache');
+      if (fs.existsSync(path.join(cfg.webDistDir, 'index.html'))) {
+        return reply.sendFile('index.html', { cacheControl: false });
       }
-      return reply.sendFile('index.html');
-    });
-  } else {
-    app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api/')) {
-        return reply.code(404).send({ error: 'API 接口不存在' });
-      }
-      return reply
-        .code(200)
-        .type('text/html; charset=utf-8')
-        .send(
-          '<h1>自己用的一个相册 服务端运行中</h1><p>前端尚未构建，请运行 npm run build。</p>',
-        );
+      return reply.type('text/html; charset=utf-8').send(
+        '<h1>自己用的一个相册 服务端运行中</h1><p>前端尚未构建，请运行 npm run build。</p>',
+      );
     });
   }
+
+  app.setNotFoundHandler((req, reply) => {
+    const pathname = req.url.split('?')[0];
+    return reply.code(404).send({ error: pathname === '/api' || pathname.startsWith('/api/')
+      ? 'API 接口不存在'
+      : '页面或资源不存在' });
+  });
 
   return app;
 }

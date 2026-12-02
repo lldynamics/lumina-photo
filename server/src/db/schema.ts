@@ -1,3 +1,4 @@
+import { insertMediaFtsSql } from './mediaFts.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber, withTransaction } from './connection.js';
 import { reverseGeocodeOffline } from '../media/geocoder.js';
@@ -14,6 +15,12 @@ export function initSchema(db: DatabaseSync): void {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS folder_unlock_generations (
+      subject TEXT PRIMARY KEY,
+      generation INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS libraries (
@@ -155,6 +162,14 @@ export function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_albums_parent ON albums(parent_id, sort_order, id);
 
+    CREATE TABLE IF NOT EXISTS edit_originals (
+      media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+      backup_library_id INTEGER NOT NULL,
+      backup_rel_path TEXT NOT NULL,
+      original_sha256 TEXT NOT NULL,
+      edited_sha256 TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS album_media (
       album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
       media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
@@ -221,6 +236,8 @@ export function initSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE INDEX IF NOT EXISTS idx_embeddings_model_id ON media_embeddings(model, media_id);
+
     CREATE TABLE IF NOT EXISTS people (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT,
@@ -268,6 +285,41 @@ export function initSchema(db: DatabaseSync): void {
     };
     addColumn('shares', 'creator_user_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
     addColumn('media', 'missing_since', 'TEXT');
+    addColumn('media', 'indexed_file_key', 'TEXT');
+    addColumn('media', 'indexed_file_revision', 'TEXT');
+    if (!db.prepare('PRAGMA table_info(media)').all().some(column => column.name === 'legacy_date_check')) {
+      db.exec(`ALTER TABLE media ADD COLUMN legacy_date_check INTEGER NOT NULL DEFAULT 0;
+        UPDATE media SET legacy_date_check=1 WHERE media_type='photo' AND time_source IN ('mtime','filename')`);
+    }
+    addColumn('media', 'estimated_period', 'TEXT');
+    addColumn('media', 'estimate_basis', 'TEXT');
+    addColumn('media', 'scan_date', 'TEXT');
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_media_period_cover ON media
+      (deleted_at, COALESCE(estimated_period, month_bucket) DESC, taken_at_ts DESC, id DESC,
+       media_type, estimated_period, month_bucket);
+      DROP INDEX IF EXISTS idx_media_period_timeline;
+      CREATE INDEX IF NOT EXISTS idx_media_library_file_key ON media(library_id, indexed_file_key)
+        WHERE indexed_file_key IS NOT NULL AND deleted_at IS NULL;`);
+    addColumn('media', 'live_split', 'INTEGER NOT NULL DEFAULT 0');
+    if (!db.prepare('PRAGMA table_info(media)').all().some(column => column.name === 'manual_location')) {
+      db.exec('ALTER TABLE media ADD COLUMN manual_location INTEGER NOT NULL DEFAULT 0');
+      // Historical rows did not record provenance. Keep all existing labels on the first upgrade.
+      db.exec('UPDATE media SET manual_location = 1 WHERE location_name IS NOT NULL');
+    }
+    for (const table of ['albums', 'smart_albums']) {
+      addColumn(table, 'stable_id', 'TEXT');
+      if (table === 'smart_albums') {
+        db.exec(`UPDATE smart_albums SET stable_id = 'lumina-default-' || id
+          WHERE stable_id IS NULL AND id BETWEEN 1 AND 3 AND created_at =
+            (SELECT updated_at FROM app_settings WHERE key='smart_albums_seeded')`);
+      }
+      db.exec(`
+        UPDATE ${table} SET stable_id = lower(hex(randomblob(16))) WHERE stable_id IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_${table}_stable ON ${table}(stable_id);
+        CREATE TRIGGER IF NOT EXISTS set_${table}_stable AFTER INSERT ON ${table} WHEN NEW.stable_id IS NULL
+        BEGIN UPDATE ${table} SET stable_id = lower(hex(randomblob(16))) WHERE id = NEW.id; END;
+      `);
+    }
     addColumn('libraries', 'stable_id', 'TEXT');
     addColumn('libraries', 'root_identity', 'TEXT');
     db.exec(`
@@ -396,7 +448,7 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
       `
       SELECT id, gps_lat, gps_lng
       FROM media
-      WHERE id > ? AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL
+      WHERE id > ? AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0
       ORDER BY id ASC
       LIMIT 5000
       `,
@@ -421,6 +473,7 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
 
   const upd = db.prepare('UPDATE media SET location_name = ? WHERE id = ?');
   let maxScannedId = startId;
+  const geocodedIds: number[] = [];
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const r of missingGps) {
@@ -429,6 +482,7 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
       const loc = reverseGeocodeOffline(Number(r.gps_lat), Number(r.gps_lng));
       if (loc) {
         upd.run(loc, id);
+        geocodedIds.push(id);
       }
     }
     upsertSetting.run('offline_geocode_version', OFFLINE_GEOCODE_VERSION, nowIso);
@@ -439,6 +493,24 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
       db.exec('ROLLBACK');
     } catch {
       // ignore
+    }
+    return;
+  }
+  const ftsVer = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'fts_version'")
+    .get() as { value: string } | undefined;
+  if (ftsVer?.value === '4' && geocodedIds.length > 0) {
+    try {
+      const updFts = db.prepare(
+        "UPDATE media_fts SET location_name = COALESCE((SELECT location_name FROM media WHERE id = ?), '') WHERE rowid = ?",
+      );
+      withTransaction(db, () => {
+        for (const gid of geocodedIds) {
+          updFts.run(gid, gid);
+        }
+      });
+    } catch {
+      // ignore if FTS table not yet created
     }
   }
 }
@@ -491,48 +563,7 @@ function migrateFtsTableIfNeeded(db: DatabaseSync): void {
   ftsTrigramEnabled = usedTrigram;
   const nowIso = new Date().toISOString();
 
-  db.exec(`
-    INSERT INTO media_fts (
-      rowid, media_id, filename, folder_path, camera_model, lens_model, location_name, notes, tags_text
-    )
-    SELECT
-      m.id, m.id,
-      COALESCE(m.filename, ''),
-      COALESCE(m.folder_path, ''),
-      COALESCE(m.camera_model, ''),
-      COALESCE(m.lens_model, ''),
-      COALESCE(m.location_name, ''),
-      COALESCE(m.notes, ''),
-      TRIM(
-        COALESCE(
-          (
-            SELECT GROUP_CONCAT(t.path, ' ')
-            FROM media_tags mt
-            JOIN tags t ON t.id = mt.tag_id
-            WHERE mt.media_id = m.id
-          ),
-          ''
-        ) || ' ' ||
-        COALESCE(
-          REPLACE(
-            (
-              SELECT GROUP_CONCAT(DISTINCT p.name)
-              FROM media_faces mf
-              JOIN people p ON p.id = mf.person_id
-              WHERE mf.media_id = m.id AND p.name IS NOT NULL AND TRIM(p.name) != ''
-            ),
-            ',',
-            ' '
-          ),
-          ''
-        ) || ' ' ||
-        COALESCE(
-          (SELECT ocr_text FROM media_ai_state ai WHERE ai.media_id = m.id),
-          ''
-        )
-      )
-    FROM media m;
-  `);
+  db.exec(insertMediaFtsSql);
 
   const upsertSetting = db.prepare(`
     INSERT INTO app_settings (key, value, updated_at)
@@ -557,11 +588,11 @@ function seedDefaultSmartAlbumsIfNeeded(db: DatabaseSync): void {
   if (toNumber(existing.cnt) === 0) {
     const ins = db.prepare(
       `
-      INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at, stable_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       `,
     );
-    ins.run('五星精选', 'star', JSON.stringify({ minRating: 5 }), 1, nowIso, nowIso);
+    ins.run('五星精选', 'star', JSON.stringify({ minRating: 5 }), 1, nowIso, nowIso, 'lumina-default-1');
     ins.run(
       '大视频 (>100MB)',
       'film',
@@ -569,6 +600,7 @@ function seedDefaultSmartAlbumsIfNeeded(db: DatabaseSync): void {
       2,
       nowIso,
       nowIso,
+      'lumina-default-2',
     );
     ins.run(
       '手机截屏',
@@ -577,6 +609,7 @@ function seedDefaultSmartAlbumsIfNeeded(db: DatabaseSync): void {
       3,
       nowIso,
       nowIso,
+      'lumina-default-3',
     );
   }
 

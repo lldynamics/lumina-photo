@@ -16,26 +16,43 @@ import {
   isAutostartEnabled,
   LINUX_AUTOSTART_NAME,
   MACOS_LAUNCH_LABEL,
+  refreshAutostartLauncher,
   setAutostartEnabled,
   xmlEscape,
 } from '../../scripts/autostart.mjs';
 import {
-  buildDesktop,
   buildInfoPlist,
   buildLinuxLauncherDesktop,
+  getMacosDevBundlePath,
   MACOS_APP_BUNDLE_NAME,
 } from '../../scripts/build-desktop.mjs';
 
 const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../../', import.meta.url)),
 );
-const START_SCRIPT = path.join(PROJECT_DIR, 'scripts', 'start.mjs');
-const LINUX_TRAY_SCRIPT = path.join(
-  PROJECT_DIR,
-  'desktop',
-  'linux',
-  'lumina-tray.py',
-);
+
+function copyFixtureProject(destination: string): void {
+  for (const relative of [
+    'package.json', 'scripts', 'desktop/macos', 'desktop/linux',
+    'server/package.json', 'server/package-lock.json', 'server/tsconfig.json', 'server/src',
+    'web/package.json', 'web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts',
+    'web/index.html', 'web/src', 'web/public',
+  ]) {
+    const target = path.join(destination, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.cpSync(path.join(PROJECT_DIR, relative), target, { recursive: true });
+  }
+  // Vite writes into node_modules/.vite-temp. Only dependency packages and binaries are shared.
+  for (const project of ['server', 'web']) {
+    const source = path.join(PROJECT_DIR, project, 'node_modules');
+    const target = path.join(destination, project, 'node_modules');
+    fs.mkdirSync(target);
+    for (const entry of fs.readdirSync(source)) {
+      if (entry.startsWith('.') && entry !== '.bin') continue;
+      fs.symlinkSync(path.join(source, entry), path.join(target, entry), 'junction');
+    }
+  }
+}
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -81,19 +98,52 @@ function terminateChildIfAlive(child: ChildProcess | null | undefined): void {
 describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
   let tmpRoot: string;
   let tempHome: string;
+  let fixtureDir: string;
+  let startScript: string;
+  let releaseAgent: string;
+  const releaseAgentContent = '<plist><dict><key>Label</key><string>com.lumina.photo</string></dict></plist>';
   const spawned: ChildProcess[] = [];
 
+  function fixtureEnv(dataDir: string, port?: number): NodeJS.ProcessEnv {
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.startsWith('LUMINA_')) delete env[key];
+    }
+    return {
+      ...env,
+      HOME: tempHome,
+      CFFIXED_USER_HOME: tempHome,
+      XDG_CONFIG_HOME: path.join(tempHome, '.config'),
+      XDG_CACHE_HOME: path.join(tempHome, '.cache'),
+      CLANG_MODULE_CACHE_PATH: path.join(tmpRoot, 'swift-module-cache'),
+      npm_config_cache: path.join(tmpRoot, 'npm-cache'),
+      LUMINA_DATA_DIR: dataDir,
+      HOST: '127.0.0.1',
+      PORT: String(port ?? 0),
+      NODE_ENV: 'test',
+    };
+  }
+
   before(async () => {
-    tmpRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-tray-test-'));
+    tmpRoot = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-tray-test-')));
     tempHome = path.join(tmpRoot, 'home');
-    await fsPromises.mkdir(tempHome, { recursive: true });
+    fixtureDir = path.join(tmpRoot, 'fixture');
+    copyFixtureProject(fixtureDir);
+    startScript = path.join(fixtureDir, 'scripts', 'start.mjs');
+    releaseAgent = path.join(tempHome, 'Library', 'LaunchAgents', 'com.lumina.photo.plist');
+    await fsPromises.mkdir(path.dirname(releaseAgent), { recursive: true });
+    await fsPromises.writeFile(releaseAgent, releaseAgentContent);
   });
 
   after(async () => {
     for (const c of spawned) {
       terminateChildIfAlive(c);
     }
-    await fsPromises.rm(tmpRoot, { recursive: true, force: true });
+    try {
+      assert.equal(fs.readFileSync(releaseAgent, 'utf8'), releaseAgentContent);
+    } finally {
+      await fsPromises.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   it('escapes XML and FreeDesktop Exec args properly', () => {
@@ -109,7 +159,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
   it('builds and toggles macOS LaunchAgent and Linux autostart desktop entries cleanly in isolated HOME', () => {
     const macPlist = buildMacosPlist({
       appBundlePath: '/Users/demo/Applications/自己用的一个相册.app',
-      projectDir: PROJECT_DIR,
+      projectDir: fixtureDir,
       nodePath: '/custom/node/bin/node',
       dataDir: '/tmp/custom-data',
     });
@@ -122,7 +172,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
 
     const macFallbackPlist = buildMacosPlist({
       appBundlePath: null,
-      projectDir: PROJECT_DIR,
+      projectDir: fixtureDir,
       nodePath: '/custom/node/bin/node',
       dataDir: '/tmp/custom-data',
     });
@@ -130,13 +180,16 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.match(macFallbackPlist, /scripts\/start\.mjs<\/string>/);
     assert.match(macFallbackPlist, /<string>--no-open<\/string>/);
 
+    const linuxData = path.join(tmpRoot, 'linux data');
     const linuxDesktop = buildLinuxAutostartDesktop({
+      dataDir: linuxData,
       projectDir: '/home/user/my photos',
       nodePath: '/usr/local/bin/node',
       iconPath: '/home/user/my photos/desktop/assets/app-icon.png',
     });
     assert.match(linuxDesktop, /X-GNOME-Autostart-enabled=true/);
-    assert.match(linuxDesktop, /Exec=\/usr\/local\/bin\/node "\/home\/user\/my photos\/scripts\/start\.mjs" --no-open --daemon-log/);
+    assert.ok(linuxDesktop.includes(desktopExecEscape(`LUMINA_DATA_DIR=${linuxData}`)));
+    assert.match(linuxDesktop, / \/usr\/local\/bin\/node "\/home\/user\/my photos\/scripts\/start\.mjs" --no-open --daemon-log/);
 
     // macOS isolated toggle cycle
     assert.equal(isAutostartEnabled({ platform: 'darwin', homeDir: tempHome }), false);
@@ -144,7 +197,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       platform: 'darwin',
       homeDir: tempHome,
       appBundlePath: null,
-      projectDir: PROJECT_DIR,
+      projectDir: fixtureDir,
       dataDir: path.join(tmpRoot, 'mac-data'),
       runLaunchctl: false,
     });
@@ -152,6 +205,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.equal(macOn.enabled, true);
     assert.equal(isAutostartEnabled({ platform: 'darwin', homeDir: tempHome }), true);
     const plistPath = getAutostartPath({ platform: 'darwin', homeDir: tempHome });
+    assert.equal(plistPath, path.join(path.dirname(releaseAgent), 'com.lumina.photo.dev.plist'));
     assert.ok(plistPath && fs.existsSync(plistPath));
     const macOff = setAutostartEnabled(false, {
       platform: 'darwin',
@@ -166,7 +220,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     const linOn = setAutostartEnabled(true, {
       platform: 'linux',
       homeDir: tempHome,
-      projectDir: PROJECT_DIR,
+      projectDir: fixtureDir,
     });
     assert.equal(linOn.enabled, true);
     assert.equal(isAutostartEnabled({ platform: 'linux', homeDir: tempHome }), true);
@@ -180,9 +234,117 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     // Info.plist & Linux .desktop generator sanity
     const infoPlist = buildInfoPlist('1.2.0');
     assert.match(infoPlist, /<key>LSUIElement<\/key>\s*<true\/>/);
-    assert.match(infoPlist, /<string>com\.lumina\.photo<\/string>/);
+    assert.match(infoPlist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo\.dev<\/string>/);
     const launcher = buildLinuxLauncherDesktop({ projectDir: '/opt/photo dir' });
     assert.match(launcher, /--open-on-ready --daemon-log/);
+  });
+
+  it('keeps the macOS download bundle and its login entry separate from the development launcher', () => {
+    const infoPlist = buildInfoPlist('1.2.0', '14.0', true);
+    assert.match(infoPlist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo<\/string>/);
+    assert.match(infoPlist, /<key>LSMinimumSystemVersion<\/key>\s*<string>14\.0<\/string>/);
+    const options = { platform: 'darwin', homeDir: tempHome, macosRelease: true };
+    assert.equal(getAutostartPath(options), releaseAgent);
+    assert.equal(isAutostartEnabled(options), true);
+    const releasePlist = buildMacosPlist({ macosRelease: true });
+    assert.match(releasePlist, /<key>Label<\/key>\s*<string>com\.lumina\.photo<\/string>/);
+    assert.equal(getAutostartPath({ platform: 'darwin', homeDir: tempHome }),
+      path.join(path.dirname(releaseAgent), 'com.lumina.photo.dev.plist'));
+  });
+
+  it('reads and writes the same Linux autostart entry with a custom XDG configuration directory', (t) => {
+    t.mock.method(os, 'homedir', () => tempHome);
+    const previousConfig = process.env.XDG_CONFIG_HOME;
+    const xdgConfig = path.join(tmpRoot, 'xdg');
+    process.env.XDG_CONFIG_HOME = xdgConfig;
+    try {
+      const options = { platform: 'linux', projectDir: fixtureDir, dataDir: path.join(tmpRoot, 'xdg-data') };
+      const expected = path.join(xdgConfig, 'autostart', 'lumina-photo.desktop');
+      assert.equal(getAutostartPath(options), expected);
+      assert.equal(setAutostartEnabled(true, options).path, expected);
+      assert.equal(isAutostartEnabled(options), true);
+      assert.equal(setAutostartEnabled(false, options).path, expected);
+      assert.equal(isAutostartEnabled(options), false);
+    } finally {
+      if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousConfig;
+    }
+  });
+
+  it('refreshes installed launcher paths while preserving both login service profiles', () => {
+    const projectDir = path.join(tmpRoot, 'new project & photos');
+    const oldProjectDir = path.join(tmpRoot, 'old project');
+    const nodePath = path.join(tmpRoot, 'new node', 'bin', 'node');
+    const oldNodePath = path.join(tmpRoot, 'old node', 'bin', 'node');
+    const dataDir = path.join(tmpRoot, 'external photo data');
+    const appBundlePath = path.join(tmpRoot, 'new Applications', MACOS_APP_BUNDLE_NAME);
+    const trayPath = path.join(appBundlePath, 'Contents', 'MacOS', 'LuminaTray');
+    fs.mkdirSync(path.dirname(trayPath), { recursive: true });
+    fs.writeFileSync(trayPath, 'fixture');
+    const settings = {
+      HOST: '0.0.0.0',
+      PORT: '9443',
+      LUMINA_TLS_CERT: path.join(tmpRoot, 'cert "name" & 100%.pem'),
+      LUMINA_TLS_KEY: path.join(tmpRoot, 'private key.pem'),
+      LUMINA_PUBLIC_ORIGIN: 'https://photos.example.test:9443',
+    };
+    const previous = Object.entries(settings).map(([key]) => [key, process.env[key]]);
+    const common = { homeDir: tempHome, runLaunchctl: false };
+    try {
+      Object.assign(process.env, settings);
+      const macOptions = { ...common, platform: 'darwin' };
+      const linuxOptions = { ...common, platform: 'linux' };
+      const oldPaths = { projectDir: oldProjectDir, nodePath: oldNodePath, dataDir };
+      const mac = setAutostartEnabled(true, { ...macOptions, ...oldPaths, appBundlePath: null }).path!;
+      const linux = setAutostartEnabled(true, { ...linuxOptions, ...oldPaths }).path!;
+      fs.chmodSync(mac, 0o600);
+      fs.chmodSync(linux, 0o600);
+      fs.appendFileSync(linux, 'X-User-Setting=Keep this\n');
+
+      for (const key of Object.keys(settings)) delete process.env[key];
+      process.env.PORT = '3840';
+      assert.equal(refreshAutostartLauncher({ ...macOptions, projectDir, nodePath, appBundlePath }), true);
+      assert.equal(refreshAutostartLauncher({ ...linuxOptions, projectDir, nodePath }), true);
+
+      const plist = fs.readFileSync(mac, 'utf8');
+      const desktop = fs.readFileSync(linux, 'utf8');
+      assert.ok(plist.includes(`<string>${xmlEscape(projectDir)}</string>`));
+      assert.ok(plist.includes(`<string>${xmlEscape(trayPath)}</string>`));
+      assert.ok(!plist.includes('/scripts/start.mjs'));
+      assert.ok(plist.includes(`<string>${xmlEscape(path.join(dataDir, 'logs', 'launchd.log'))}</string>`));
+      assert.ok(desktop.includes(`Path=${projectDir}`));
+      assert.ok(desktop.includes(`Icon=${path.join(projectDir, 'desktop', 'assets', 'app-icon.png')}`));
+      assert.ok(desktop.includes(desktopExecEscape(nodePath)));
+      assert.ok(desktop.includes(desktopExecEscape(path.join(projectDir, 'scripts', 'start.mjs'))));
+      assert.ok(desktop.includes('X-User-Setting=Keep this'));
+      assert.ok(!desktop.includes(oldProjectDir));
+      for (const [key, value] of Object.entries({ ...settings, LUMINA_DATA_DIR: dataDir })) {
+        assert.ok(plist.includes(`<key>${key}</key>\n    <string>${xmlEscape(value)}</string>`));
+        assert.ok(desktop.includes(desktopExecEscape(`${key}=${value}`)));
+      }
+      if (process.platform === 'darwin') {
+        execFileSync('/usr/bin/plutil', ['-lint', mac], { stdio: 'pipe' });
+      }
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(mac).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(linux).mode & 0o777, 0o600);
+      }
+      assert.equal(isAutostartEnabled(macOptions), true);
+      assert.equal(isAutostartEnabled(linuxOptions), true);
+      assert.equal(setAutostartEnabled(false, macOptions).enabled, false);
+      assert.equal(refreshAutostartLauncher({ ...macOptions, projectDir, nodePath, appBundlePath }), false);
+
+      const disabled = desktop + 'Hidden=true\n';
+      fs.writeFileSync(linux, disabled);
+      assert.equal(refreshAutostartLauncher({ ...linuxOptions, projectDir, nodePath }), false);
+      assert.equal(fs.readFileSync(linux, 'utf8'), disabled);
+      assert.equal(setAutostartEnabled(false, linuxOptions).enabled, false);
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   it('supervises server over --managed-by-tray JSON-Lines IPC (start, autostart toggle, restart, single-instance, quit)', {
@@ -198,19 +360,11 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
 
     const child = spawn(
       process.execPath,
-      [START_SCRIPT, '--managed-by-tray', '--no-open'],
+      [startScript, '--managed-by-tray', '--no-open'],
       {
-        cwd: PROJECT_DIR,
+        cwd: fixtureDir,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          HOME: tempHome,
-          XDG_CONFIG_HOME: configDir,
-          LUMINA_DATA_DIR: dataDir,
-          PORT: String(port),
-          HOST: '127.0.0.1',
-          NODE_ENV: 'test',
-        },
+        env: { ...fixtureEnv(dataDir, port), XDG_CONFIG_HOME: configDir },
       },
     );
     spawned.push(child);
@@ -232,7 +386,11 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.equal(running1.port, port);
     assert.equal(running1.localUrl, `http://localhost:${port}`);
     assert.equal(running1.autostart, false);
-    assert.equal(stderrChunks.join(''), '');
+    const stderr = stderrChunks.join('').replace(
+      /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n(?:\(Use \x60node --trace-warnings \.\.\.\x60 to show where the warning was created\)\r?\n)?/gm,
+      '',
+    );
+    assert.equal(stderr, '');
 
     const infoRes1 = await fetch(`http://127.0.0.1:${port}/api/system/info`);
     assert.equal(infoRes1.status, 200);
@@ -261,19 +419,11 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     const dupMessages: Array<Record<string, unknown>> = [];
     const dup = spawn(
       process.execPath,
-      [START_SCRIPT, '--managed-by-tray', '--no-open'],
+      [startScript, '--managed-by-tray', '--no-open'],
       {
-        cwd: PROJECT_DIR,
+        cwd: fixtureDir,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          HOME: tempHome,
-          LUMINA_DATA_DIR: dataDir,
-          PORT: String(port),
-          HOST: '127.0.0.1',
-          LUMINA_SKIP_BUILD: '1',
-          NODE_ENV: 'production',
-        },
+        env: { ...fixtureEnv(dataDir, port), LUMINA_SKIP_BUILD: '1' },
       },
     );
     spawned.push(dup);
@@ -310,24 +460,16 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     const dataDir = path.join(tmpRoot, 'headless-data');
     const port = await getFreePort();
 
-    const child = spawn(process.execPath, [START_SCRIPT, '--no-tray'], {
-      cwd: PROJECT_DIR,
+    const child = spawn(process.execPath, [startScript, '--no-tray', '--no-open'], {
+      cwd: fixtureDir,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        HOME: tempHome,
-        LUMINA_DATA_DIR: dataDir,
-        PORT: String(port),
-        HOST: '127.0.0.1',
-        LUMINA_SKIP_BUILD: '1',
-        NODE_ENV: 'production',
-      },
+      env: { ...fixtureEnv(dataDir, port), NODE_ENV: 'production' },
     });
     spawned.push(child);
 
     await waitFor(
       () => fs.existsSync(path.join(dataDir, 'tray-runtime.json')),
-      15000,
+      60000,
     );
 
     const res = await fetch(`http://127.0.0.1:${port}/api/system/info`);
@@ -364,6 +506,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     }
     if (!pythonBin) return;
 
+    const linuxTrayScript = path.join(fixtureDir, 'desktop', 'linux', 'lumina-tray.py');
     const pycOut = path.join(tmpRoot, 'lumina-tray.pyc');
     execFileSync(
       pythonBin,
@@ -371,16 +514,16 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
         '-B',
         '-c',
         'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)',
-        LINUX_TRAY_SCRIPT,
+        linuxTrayScript,
         pycOut,
       ],
       { stdio: 'pipe' },
     );
     assert.equal(fs.existsSync(pycOut), true);
 
-    const headlessProc = spawn(pythonBin, [LINUX_TRAY_SCRIPT, '--check'], {
+    const headlessProc = spawn(pythonBin, [linuxTrayScript, '--check'], {
       env: {
-        ...process.env,
+        ...fixtureEnv(path.join(tmpRoot, 'linux-tray-data')),
         DISPLAY: '',
         WAYLAND_DISPLAY: '',
       },
@@ -398,26 +541,63 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     });
   });
 
-  it('builds macOS menu bar .app bundle cleanly and shuts down cleanly on IPC shutdown', async () => {
-    await buildDesktop({ projectDir: PROJECT_DIR, ifNeeded: true });
-    assert.equal(
-      fs.existsSync(path.join(PROJECT_DIR, 'desktop', 'assets', 'app-icon.png')),
-      true,
-    );
-    assert.equal(
-      fs.existsSync(path.join(PROJECT_DIR, 'desktop', 'assets', 'tray-icon.png')),
-      true,
-    );
+  it('builds and reuses the development launcher without replacing the release app', async () => {
+    const releaseContents = path.join(fixtureDir, '自己用的一个相册.app', 'Contents');
+    const releaseBinary = path.join(releaseContents, 'MacOS', 'LuminaTray');
+    const releaseCommit = path.join(releaseContents, 'Resources', 'app', 'BUILD_COMMIT');
+    fs.mkdirSync(path.dirname(releaseBinary), { recursive: true });
+    fs.mkdirSync(path.dirname(releaseCommit), { recursive: true });
+    fs.writeFileSync(releaseBinary, 'original release launcher');
+    fs.writeFileSync(releaseCommit, 'original release commit');
 
-    if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/swiftc')) {
+    const env = fixtureEnv(path.join(tmpRoot, 'desktop-data'));
+    const buildIfNeeded = (): { skipped: boolean; built: boolean } => {
+      const output = execFileSync(process.execPath, ['--input-type=module', '--eval',
+        "import { buildDesktop } from './scripts/build-desktop.mjs'; console.log(JSON.stringify(await buildDesktop({ ifNeeded: true })));",
+      ], { cwd: fixtureDir, env, encoding: 'utf8' });
+      return JSON.parse(output);
+    };
+    const builtMacApp = process.platform === 'darwin' && fs.existsSync('/usr/bin/swiftc');
+    if (builtMacApp) {
+      const applicationsDir = path.join(tempHome, 'Applications');
+      const installedRelease = path.join(applicationsDir, '自己用的一个相册.app');
+      fs.cpSync(path.dirname(releaseContents), installedRelease, { recursive: true });
+      execFileSync(process.execPath, [path.join(fixtureDir, 'scripts', 'install-desktop.mjs')], {
+        cwd: fixtureDir, env, stdio: 'pipe',
+      });
+      const installedDev = path.join(applicationsDir, '自己用的一个相册（开发版）.app');
+      const installedPlist = fs.readFileSync(path.join(installedDev, 'Contents', 'Info.plist'), 'utf8');
+      assert.match(installedPlist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo\.dev<\/string>/);
+      assert.equal(fs.readFileSync(path.join(installedRelease, 'Contents', 'MacOS', 'LuminaTray'), 'utf8'),
+        'original release launcher');
+      assert.equal(fs.readFileSync(path.join(installedRelease, 'Contents', 'Resources', 'app', 'BUILD_COMMIT'), 'utf8'),
+        'original release commit');
+    } else {
+      assert.equal(buildIfNeeded().built, true);
+    }
+    const trayIcon = path.join(fixtureDir, 'desktop', 'assets', 'tray-icon.png');
+    assert.ok(fs.existsSync(trayIcon));
+    assert.ok(fs.existsSync(path.join(fixtureDir, 'desktop', 'assets', 'app-icon.png')));
+    assert.equal(buildIfNeeded().skipped, true);
+
+    const appDir = getMacosDevBundlePath(fixtureDir);
+    assert.equal(appDir, path.join(fixtureDir, 'dist', 'desktop-dev', '自己用的一个相册（开发版）.app'));
+    const cfgPath = path.join(appDir, 'Contents', 'Resources', 'config.json');
+    // Missing development output must trigger a rebuild even with a release app present.
+    const requiredOutput = builtMacApp ? cfgPath : trayIcon;
+    fs.unlinkSync(requiredOutput);
+    assert.equal(buildIfNeeded().built, true);
+    assert.ok(fs.existsSync(requiredOutput));
+    assert.equal(fs.readFileSync(releaseBinary, 'utf8'), 'original release launcher');
+    assert.equal(fs.readFileSync(releaseCommit, 'utf8'), 'original release commit');
+
+    if (!builtMacApp) {
       return;
     }
 
-    const appDir = path.join(PROJECT_DIR, MACOS_APP_BUNDLE_NAME);
     const binPath = path.join(appDir, 'Contents', 'MacOS', 'LuminaTray');
     const plistPath = path.join(appDir, 'Contents', 'Info.plist');
     const icnsPath = path.join(appDir, 'Contents', 'Resources', 'AppIcon.icns');
-    const cfgPath = path.join(appDir, 'Contents', 'Resources', 'config.json');
 
     assert.equal(fs.existsSync(binPath), true);
     assert.equal(fs.existsSync(icnsPath), true);
@@ -425,16 +605,21 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
 
     const plistContent = fs.readFileSync(plistPath, 'utf8');
     assert.match(plistContent, /<key>LSUIElement<\/key>\s*<true\/>/);
-    assert.match(plistContent, /<string>com\.lumina\.photo<\/string>/);
+    assert.match(plistContent, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo\.dev<\/string>/);
+    fs.writeFileSync(plistPath, plistContent.replace('com.lumina.photo.dev', 'com.lumina.photo'));
+    assert.equal(buildIfNeeded().built, true, 'a release bundle ID must invalidate the development cache');
+    assert.equal(fs.readFileSync(plistPath, 'utf8'), plistContent);
 
     const cfgJson = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
       projectDir: string;
       nodePath: string;
     };
-    assert.equal(cfgJson.projectDir, PROJECT_DIR);
+    assert.equal(cfgJson.projectDir, fixtureDir);
     assert.ok(fs.existsSync(cfgJson.nodePath));
 
-    const trayProc = spawn(binPath, ['--ipc'], {
+    const trayProc = spawn(binPath, ['--ipc', '--no-open'], {
+      cwd: fixtureDir,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     spawned.push(trayProc);

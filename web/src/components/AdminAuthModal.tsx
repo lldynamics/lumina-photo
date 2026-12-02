@@ -248,7 +248,9 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
     }
   }, [open, authStatus, isAdmin, loadUsers]);
 
-  const modalRef = useModalFocus(open && !embedded);
+  const modalRef = useModalFocus(open && !embedded, () => {
+    if (!saving && !savingEdit) onClose();
+  });
 
   if (!open) return null;
 
@@ -319,6 +321,10 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (restrictLibs && selectedLibIds.length === 0) {
+      setError('请至少勾选一个允许该成员访问的图库目录');
+      return;
+    }
     setSaving(true);
     setError(null);
     setSuccess(null);
@@ -742,6 +748,10 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
                             <form
                               onSubmit={async (e) => {
                                 e.preventDefault();
+                                if (editRestrictLibs && editSelectedLibIds.length === 0) {
+                                  setError('请至少勾选一个允许该成员访问的图库目录');
+                                  return;
+                                }
                                 setSavingEdit(true);
                                 setError(null);
                                 setSuccess(null);

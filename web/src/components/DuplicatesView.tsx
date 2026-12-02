@@ -9,18 +9,39 @@ import {
 import { api } from '../lib/api';
 import {
   formatBytes,
-  formatFullDateTime,
+  formatCaptureDate,
   mediaThumbSmUrl,
 } from '../lib/format';
-import type { DuplicateGroup, MediaItem, SimilarGroup } from '../lib/types';
+import type { DuplicateGroup, MediaItem, SimilarGroup, SimilarSearchCoverage } from '../lib/types';
 
 interface DuplicatesViewProps {
   reloadToken: number;
   onTrashIds: (ids: number[]) => Promise<void>;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onCompareItems?: (items: MediaItem[]) => void;
+  onExportIds: (ids: number[] | null) => void;
   onTotalCountChange?: (total: number) => void;
   readOnly?: boolean;
+}
+
+function keeperReason(group: DuplicateGroup): string {
+  const [keep, ...others] = group.items;
+  let peers = others;
+  const reasons: string[] = [];
+  if (peers.some(item => item.isFavorite !== keep.isFavorite)) {
+    reasons.push('优先保留收藏');
+    peers = peers.filter(item => item.isFavorite === keep.isFavorite);
+  }
+  if (peers.some(item => item.rating !== keep.rating)) {
+    reasons.push(`星级最高（${keep.rating} 星）`);
+    peers = peers.filter(item => item.rating === keep.rating);
+  }
+  if (peers.some(item => item.takenAtTs !== keep.takenAtTs)) {
+    reasons.push('拍摄时间最早');
+    peers = peers.filter(item => item.takenAtTs === keep.takenAtTs);
+  }
+  if (peers.length) reasons.push('条件相同，保留最小记录编号');
+  return reasons.join('，');
 }
 
 export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
@@ -28,6 +49,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   onTrashIds,
   onOpenLightbox,
   onCompareItems,
+  onExportIds,
   onTotalCountChange,
   readOnly = false,
 }) => {
@@ -35,32 +57,79 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const [exactGroups, setExactGroups] = useState<DuplicateGroup[]>([]);
   const [similarGroups, setSimilarGroups] = useState<SimilarGroup[]>([]);
   const [missingPhashCount, setMissingPhashCount] = useState(0);
+  const [coverage, setCoverage] = useState<SimilarSearchCoverage | null>(null);
+  const [preview, setPreview] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [retry, setRetry] = useState(0);
   const [maxDistance, setMaxDistance] = useState<number>(8);
   const [loading, setLoading] = useState(true);
+  const [trashing, setTrashing] = useState(false);
+
+  const runTrash = async (ids: number[]) => {
+    if (ids.length === 0 || trashing) return;
+    setTrashing(true);
+    try {
+      await onTrashIds(ids);
+    } catch {
+      // Error toast is shown by parent handler
+    } finally {
+      setTrashing(false);
+    }
+  };
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    onExportIds(null);
     setLoading(true);
+    setLoadError('');
+    setCoverage(null);
+    setMissingPhashCount(0);
+    setPreview(false);
+    setExactGroups([]);
+    setSimilarGroups([]);
     if (tab === 'exact') {
       api
-        .getDuplicates()
+        .getDuplicates(ctrl.signal)
         .then((res) => {
+          if (ctrl.signal.aborted) return;
           setExactGroups(res.groups);
           const totalDups = res.groups.reduce((acc, g) => acc + g.count, 0);
+          onExportIds(res.groups.flatMap(group => group.items.map(item => item.id)));
           onTotalCountChange?.(totalDups);
         })
-        .finally(() => setLoading(false));
+        .catch((error: Error) => {
+          if (!ctrl.signal.aborted) {
+            setLoadError(error.message || '读取查重结果失败');
+            onTotalCountChange?.(0);
+          }
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setLoading(false);
+        });
     } else {
       api
-        .getSimilar(maxDistance)
+        .getSimilar(maxDistance, ctrl.signal)
         .then((res) => {
+          if (ctrl.signal.aborted) return;
           setSimilarGroups(res.groups);
+          setCoverage(res.coverage);
           setMissingPhashCount(res.missingPhashCount ?? 0);
           const totalSim = res.groups.reduce((acc, g) => acc + g.count, 0);
+          onExportIds(res.groups.flatMap(group => group.items.map(item => item.id)));
           onTotalCountChange?.(totalSim);
         })
-        .finally(() => setLoading(false));
+        .catch((error: Error) => {
+          if (!ctrl.signal.aborted) {
+            setLoadError(error.message || '读取查重结果失败');
+            onTotalCountChange?.(0);
+          }
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setLoading(false);
+        });
     }
-  }, [tab, maxDistance, reloadToken]);
+    return () => { ctrl.abort(); onExportIds(null); };
+  }, [tab, maxDistance, reloadToken, retry]);
 
   const totalReclaimable = exactGroups.reduce(
     (acc, g) => acc + g.fileSize * (g.count - 1),
@@ -75,7 +144,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
       }
     }
     if (idsToTrash.length === 0) return;
-    await onTrashIds(idsToTrash);
+    await runTrash(idsToTrash);
   };
 
   return (
@@ -134,7 +203,11 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         )}
       </div>
 
-      {tab === 'exact' ? (
+      {loadError ? (
+        <div role="alert" className="p-4 text-sm">
+          {loadError} <button className="text-blue-600" onClick={() => setRetry(value => value + 1)}>重试</button>
+        </div>
+      ) : tab === 'exact' ? (
         <>
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -148,15 +221,33 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             {exactGroups.length > 0 && !readOnly && (
               <button
                 type="button"
-                onClick={() => void handleKeepFirstAllExact()}
-                className="px-3.5 py-2 rounded-xl text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 flex items-center gap-1.5"
+                disabled={trashing}
+                onClick={() => setPreview(value => !value)}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 flex items-center gap-1.5"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                每组保留最早一张，其余移入回收站
+                {preview ? '收起清理预览' : '预览批量清理'}
               </button>
             )}
           </div>
 
+          {preview && !loading && !readOnly && (
+            <section className="space-y-2 p-4 text-sm border rounded-xl">
+              <h3 className="font-semibold">批量清理预览</h3>
+              <div className="max-h-64 overflow-auto space-y-2">
+                {exactGroups.map(group => <div key={group.items[0].id}>
+                  <p className="break-all">保留　{group.items[0].libraryName} / {group.items[0].relPath}（{keeperReason(group)}）</p>
+                  {group.items.slice(1).map(item => <p key={item.id} className="break-all text-zinc-500">
+                    移入回收站　{item.libraryName} / {item.relPath}
+                  </p>)}
+                </div>)}
+              </div>
+              <button disabled={trashing} className="text-rose-600 disabled:opacity-50"
+                onClick={() => { setPreview(false); void handleKeepFirstAllExact(); }}>
+                确认将 {exactGroups.reduce((sum, group) => sum + group.items.length - 1, 0)} 项移入回收站
+              </button>
+            </section>
+          )}
           {loading ? (
             <div className="py-12 text-center text-xs text-zinc-400">
               正在比对文件指纹...
@@ -167,7 +258,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               <div className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
                 没有发现完全重复的文件
               </div>
-              <div className="text-xs mt-1">您的照片库非常干净</div>
+
             </div>
           ) : (
             <div className="space-y-4">
@@ -194,16 +285,18 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                       {!readOnly && (
                         <button
                           type="button"
+                          disabled={trashing}
                           onClick={() =>
-                            void onTrashIds(g.items.slice(1).map((i) => i.id))
+                            void runTrash(g.items.slice(1).map((i) => i.id))
                           }
-                          className="text-rose-600 hover:underline font-medium"
+                          className="text-rose-600 hover:underline font-medium disabled:opacity-50"
                         >
-                          保留第 1 张，其余移入回收站
+                          保留建议项，其余移入回收站
                         </button>
                       )}
                     </div>
                   </div>
+                  <p className="text-xs text-zinc-500 break-all">建议保留　{g.items[0].libraryName} / {g.items[0].relPath}（{keeperReason(g)}）</p>
                   <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
                     {g.items.map((item, idx) => (
                       <div
@@ -236,13 +329,14 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                             [{item.libraryName}] {item.relPath}
                           </div>
                           <div className="text-[10px] text-zinc-400 truncate">
-                            {formatFullDateTime(item.takenAt)}
+                            {formatCaptureDate(item)}
                           </div>
                           {!readOnly && (
                             <button
                               type="button"
-                              onClick={() => void onTrashIds([item.id])}
-                              className="w-full mt-1 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 flex items-center justify-center gap-1"
+                              disabled={trashing}
+                              onClick={() => void runTrash([item.id])}
+                              className="w-full mt-1 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 disabled:opacity-50 flex items-center justify-center gap-1"
                             >
                               <Trash2 className="w-3 h-3" />
                               移入回收站
@@ -265,9 +359,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 相似连拍与接近照片 · 发现 {similarGroups.length} 组视觉相似照片
               </div>
               <div className="text-xs text-zinc-500 mt-0.5">
-                基于感知指纹 (dHash) 自动聚类连拍、微调裁切或相似构图，可打开「并排放大对比」逐张挑选最好看的一张
+                {coverage && `有指纹的照片共 ${coverage.eligible} 张，候选 ${coverage.candidates} 张（按拍摄时间取最近 ${coverage.candidateLimit} 张）。每张最多与后续 ${coverage.neighbors} 张比较，最多显示 ${coverage.groupLimit} 组。`}
                 {missingPhashCount > 0 &&
-                  ` · 仍有 ${missingPhashCount} 张照片正在后台补算感知指纹`}
+                  ` · 仍有 ${missingPhashCount} 张照片尚无可用感知指纹`}
               </div>
             </div>
           </div>
@@ -280,7 +374,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             <div className="py-20 flex flex-col items-center text-center text-zinc-500">
               <CheckCircle2 className="w-10 h-10 text-emerald-500 mb-3" />
               <div className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
-                当前相似度阈值下没有发现连拍相似照片
+                本次候选范围和阈值内未发现相似组
               </div>
               <div className="text-xs mt-1">可以尝试切换到「宽松 (≤12)」查看更广范围的相似照片</div>
             </div>
@@ -309,10 +403,11 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                       {!readOnly && (
                         <button
                           type="button"
+                          disabled={trashing}
                           onClick={() =>
-                            void onTrashIds(g.items.slice(1).map((i) => i.id))
+                            void runTrash(g.items.slice(1).map((i) => i.id))
                           }
-                          className="px-2.5 py-1.5 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-medium"
+                          className="px-2.5 py-1.5 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-medium disabled:opacity-50"
                         >
                           保留首张，其余移入回收站
                         </button>
@@ -356,8 +451,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                           {!readOnly && (
                             <button
                               type="button"
-                              onClick={() => void onTrashIds([item.id])}
-                              className="w-full mt-1 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 flex items-center justify-center gap-1"
+                              disabled={trashing}
+                              onClick={() => void runTrash([item.id])}
+                              className="w-full mt-1 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 disabled:opacity-50 flex items-center justify-center gap-1"
                             >
                               <Trash2 className="w-3 h-3" />
                               移入回收站

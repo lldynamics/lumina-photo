@@ -9,17 +9,25 @@ import type {
   MediaItem,
   UserRole,
 } from '../lib/types';
-import { VirtualTimeline, type VirtualTimelineProps } from './VirtualTimeline';
+import {
+  VirtualTimeline,
+  type TimelineInlineMutation,
+  type VirtualTimelineProps,
+} from './VirtualTimeline';
 
 interface TrashViewProps {
   stats: LibraryStats | null;
   baseFilter: MediaFilterParams;
   density: GridDensity;
   reloadToken: number;
+  inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  keyboardSelectionEnabled?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection?: (ids: Set<number>) => void;
+  onClearSelection?: () => void;
+  onLoadedItemsChange?: (items: MediaItem[]) => void;
   onBucketsLoaded?: VirtualTimelineProps['onBucketsLoaded'];
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onContextMenuTile?: (
@@ -41,10 +49,14 @@ export const TrashView: React.FC<TrashViewProps> = ({
   baseFilter,
   density,
   reloadToken,
+  inlineMutation,
   selectedIds,
+  keyboardSelectionEnabled = true,
   onToggleSelect,
   onSelectMultiple,
   onReplaceSelection,
+  onClearSelection,
+  onLoadedItemsChange,
   onOpenLightbox,
   onBucketsLoaded,
   onContextMenuTile,
@@ -56,9 +68,14 @@ export const TrashView: React.FC<TrashViewProps> = ({
   userRole = 'admin',
   isAdmin: isAdminProp,
 }) => {
-  const modalRef = useModalFocus(purgeTarget !== null);
   const [purging, setPurging] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const modalRef = useModalFocus(purgeTarget !== null, () => {
+    if (!purging) {
+      setActionError(null);
+      onSetPurgeTarget(null);
+    }
+  });
   const trashCount = stats?.trashCount ?? 0;
   const trashBytes = stats?.trashBytes ?? 0;
   const canEdit = userRole !== 'viewer';
@@ -127,10 +144,14 @@ export const TrashView: React.FC<TrashViewProps> = ({
         filter={{ ...baseFilter, trashedOnly: true }}
         density={density}
         reloadToken={reloadToken}
+        inlineMutation={inlineMutation}
         selectedIds={selectedIds}
+        keyboardSelectionEnabled={keyboardSelectionEnabled && purgeTarget === null}
         onToggleSelect={onToggleSelect}
         onSelectMultiple={onSelectMultiple}
         onReplaceSelection={onReplaceSelection}
+        onClearSelection={onClearSelection}
+        onLoadedItemsChange={onLoadedItemsChange}
         onOpenLightbox={onOpenLightbox}
         onBucketsLoaded={onBucketsLoaded}
         onContextMenuTile={onContextMenuTile}

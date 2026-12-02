@@ -7,6 +7,7 @@ import {
   recomputeOrganizedFlag,
 } from '../db/queries.js';
 import {
+  buildPrivacySqlCondition,
   filterUnlockedMediaIds,
   getUnlockedFolderKeys,
   isMediaIdLockedForRequest,
@@ -24,41 +25,27 @@ function wouldCreateCycle(
   return descendants.includes(targetParentId);
 }
 
-function albumHasUnauthorizedMedia(
+export function albumHasUnauthorizedMedia(
   db: DatabaseSync,
   albumIds: number[],
   allowed: number[] | null,
+  unlockedKeys?: ReadonlySet<string>,
 ): boolean {
-  if (allowed === null || albumIds.length === 0) return false;
-  const ph = albumIds.map(() => '?').join(',');
-  if (allowed.length === 0) {
-    const row = db
-      .prepare(
-        `
-        SELECT 1
-        FROM album_media am
-        JOIN media m ON m.id = am.media_id
-        WHERE am.album_id IN (${ph}) AND m.deleted_at IS NULL
-        LIMIT 1
-        `,
-      )
-      .get(...albumIds);
-    return Boolean(row);
+  if (!albumIds.length) return false;
+  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys });
+  const violations: string[] = [];
+  const params: Array<string | number> = [JSON.stringify(albumIds)];
+  if (allowed !== null) {
+    violations.push('m.library_id NOT IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(allowed));
   }
-  const row = db
-    .prepare(
-      `
-      SELECT 1
-      FROM album_media am
-      JOIN media m ON m.id = am.media_id
-      WHERE am.album_id IN (${ph})
-        AND m.deleted_at IS NULL
-        AND m.library_id NOT IN (SELECT value FROM json_each(?))
-      LIMIT 1
-      `,
-    )
-    .get(...albumIds, JSON.stringify(allowed));
-  return Boolean(row);
+  if (privacy.clause) {
+    violations.push(`NOT (${privacy.clause})`);
+    params.push(...privacy.params);
+  }
+  if (!violations.length) return false;
+  return Boolean(db.prepare(`SELECT 1 FROM album_media am JOIN media m ON m.id = am.media_id
+    WHERE am.album_id IN (SELECT value FROM json_each(?)) AND (${violations.join(' OR ')}) LIMIT 1`).get(...params));
 }
 
 export function registerAlbumRoutes(
@@ -66,7 +53,7 @@ export function registerAlbumRoutes(
   db: DatabaseSync,
 ): void {
   app.get('/api/albums', async (req) => {
-    return { albums: getAlbumTree(db, getAllowedLibraryIds(req)) };
+    return { albums: getAlbumTree(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)) };
   });
 
   app.post<{
@@ -87,6 +74,9 @@ export function registerAlbumRoutes(
         .get(parentId);
       if (!parent) {
         return reply.code(404).send({ error: '父级相册不存在' });
+      }
+      if (albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, parentId), getAllowedLibraryIds(req), getUnlockedFolderKeys(req))) {
+        return reply.code(403).send({ error: '无权修改该父相册层级' });
       }
     }
 
@@ -109,7 +99,7 @@ export function registerAlbumRoutes(
     const allowed = getAllowedLibraryIds(req);
     return reply.code(201).send({
       id: toNumber(res.lastInsertRowid),
-      albums: getAlbumTree(db, allowed),
+      albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)),
     });
   });
 
@@ -126,13 +116,12 @@ export function registerAlbumRoutes(
     if (!Number.isInteger(id) || id <= 0) {
       return reply.code(400).send({ error: '无效的相册 ID' });
     }
-    const existing = db.prepare('SELECT id FROM albums WHERE id = ?').get(id);
+    const existing = db.prepare('SELECT id, parent_id FROM albums WHERE id = ?').get(id);
     if (!existing) return reply.code(404).send({ error: '相册不存在' });
 
     const allowed = getAllowedLibraryIds(req);
     if (
-      allowed !== null &&
-      albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, id), allowed)
+      albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, id), allowed, getUnlockedFolderKeys(req))
     ) {
       return reply
         .code(403)
@@ -157,6 +146,10 @@ export function registerAlbumRoutes(
 
     if (body.parentId !== undefined) {
       const pid = body.parentId === null ? null : Number(body.parentId);
+      const oldParent = existing.parent_id === null ? null : toNumber(existing.parent_id);
+      if (oldParent !== null && oldParent !== pid && albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, oldParent), allowed, getUnlockedFolderKeys(req))) {
+        return reply.code(403).send({ error: '无权修改原父相册层级' });
+      }
       if (pid !== null) {
         const parentExists = db
           .prepare('SELECT id FROM albums WHERE id = ?')
@@ -168,6 +161,9 @@ export function registerAlbumRoutes(
           return reply
             .code(400)
             .send({ error: '不能将相册移动到自己或子相册下' });
+        }
+        if (albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, pid), allowed, getUnlockedFolderKeys(req))) {
+          return reply.code(403).send({ error: '无权修改目标父相册层级' });
         }
       }
       sets.push('parent_id = ?');
@@ -212,7 +208,7 @@ export function registerAlbumRoutes(
       );
     }
 
-    return { albums: getAlbumTree(db, allowed) };
+    return { albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)) };
   });
 
   app.delete<{ Params: { id: string } }>(
@@ -227,7 +223,7 @@ export function registerAlbumRoutes(
 
       const allowed = getAllowedLibraryIds(req);
       const albumIds = getDescendantAlbumIds(db, id);
-      if (allowed !== null && albumHasUnauthorizedMedia(db, albumIds, allowed)) {
+      if (albumHasUnauthorizedMedia(db, albumIds, allowed, getUnlockedFolderKeys(req))) {
         return reply
           .code(403)
           .send({ error: '该相册包含无权访问图库的照片，仅管理员可删除' });
@@ -246,7 +242,7 @@ export function registerAlbumRoutes(
         recomputeOrganizedFlag(db, affectedMediaIds);
       });
 
-      return { ok: true, albums: getAlbumTree(db, allowed) };
+      return { ok: true, albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)) };
     },
   );
 
@@ -265,7 +261,7 @@ export function registerAlbumRoutes(
             .filter((x) => Number.isInteger(x) && x > 0)
         : [];
       const allowed = getAllowedLibraryIds(req);
-      if (allowed !== null && albumHasUnauthorizedMedia(db, [albumId], allowed)) {
+      if (albumHasUnauthorizedMedia(db, [albumId], allowed, getUnlockedFolderKeys(req))) {
         return reply
           .code(403)
           .send({ error: '该相册包含无权访问图库的照片，仅管理员可修改' });
@@ -309,7 +305,7 @@ export function registerAlbumRoutes(
         recomputeOrganizedFlag(db, mediaIds);
       });
 
-      return { ok: true, albums: getAlbumTree(db, allowed) };
+      return { ok: true, albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)) };
     },
   );
 
@@ -327,7 +323,7 @@ export function registerAlbumRoutes(
       }
 
       const allowed = getAllowedLibraryIds(req);
-      if (allowed !== null && albumHasUnauthorizedMedia(db, [albumId], allowed)) {
+      if (albumHasUnauthorizedMedia(db, [albumId], allowed, getUnlockedFolderKeys(req))) {
         return reply
           .code(403)
           .send({ error: '该相册包含无权访问图库的照片，仅管理员可修改' });
@@ -365,7 +361,7 @@ export function registerAlbumRoutes(
         recomputeOrganizedFlag(db, mediaIds);
       });
 
-      return { ok: true, albums: getAlbumTree(db, allowed) };
+      return { ok: true, albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)) };
     },
   );
 }

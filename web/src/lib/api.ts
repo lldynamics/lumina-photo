@@ -8,6 +8,7 @@ import type {
   BackupRestoreResult,
   BackupSummaryResponse,
   BatchActionRequest,
+  BatchActionResult,
   BatchDateRequest,
   ChunkedUploadInitResponse,
   DirBrowseResponse,
@@ -25,19 +26,22 @@ import type {
   LocationsSummaryResponse,
   MediaDetail,
   MediaFilterParams,
+  MediaMetadataPatch,
   MediaItem,
   MediaType,
   MemoriesResponse,
   MoveToFolderResult,
   NetworkInfo,
   PersonSummary,
+  PhotoTransformRequest,
+  PhotoTransformResult,
   PublicShareResponse,
   PurgeRequest,
   PurgeResult,
   RotateMediaResult,
   SemanticSearchResponse,
   ShareItem,
-  SimilarGroup,
+  SimilarGroup, SimilarSearchCoverage,
   SmartAlbum,
   StorageBreakdownResponse,
   SystemInfo,
@@ -124,6 +128,7 @@ export async function apiDelete<T>(url: string, body?: unknown): Promise<T> {
 
 export function buildFilterQuery(filter: MediaFilterParams): string {
   const qs = new URLSearchParams();
+  if (filter.matchNone) qs.set('matchNone', '1');
   if (filter.mediaType) qs.set('type', filter.mediaType);
   if (filter.favoriteOnly) qs.set('favorite', '1');
   if (filter.inboxOnly) qs.set('inbox', '1');
@@ -204,14 +209,14 @@ export const api = {
   ) => apiPatch<{ user: FamilyUser }>(`/api/users/${id}`, patch),
   deleteUser: (id: number) => apiDelete<{ ok: boolean }>(`/api/users/${id}`),
 
-  getSystemInfo: () => apiGet<SystemInfo>('/api/system/info'),
+  getSystemInfo: (signal?: AbortSignal) => apiGet<SystemInfo>('/api/system/info', signal),
   getNetworkInfo: () => apiGet<NetworkInfo>('/api/system/network'),
   browseDirs: (dirPath?: string) =>
     apiGet<DirBrowseResponse>(
       `/api/system/browse-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`,
     ),
 
-  getLibraries: () => apiGet<{ libraries: Library[] }>('/api/libraries'),
+  getLibraries: (signal?: AbortSignal) => apiGet<{ libraries: Library[] }>('/api/libraries', signal),
   addLibrary: (rootPath: string, name?: string) =>
     apiPost<{ library: Library }>('/api/libraries', { rootPath, name }),
   deleteLibrary: (id: number) =>
@@ -236,41 +241,39 @@ export const api = {
     return apiGet<{ bucket: string; items: MediaItem[]; nextCursor: string | null }>(
       `/api/timeline/bucket/${encodeURIComponent(bucket)}?${params}`, signal);
   },
-  getBucketIds: async (bucket: string, filter: MediaFilterParams, signal?: AbortSignal) => {
+  getTimelineSelection: (filter: MediaFilterParams, range?: [string, string], signal?: AbortSignal) => {
     const params = new URLSearchParams(buildFilterQuery(filter));
-    params.set('idsOnly', '1');
-    params.set('limit', '512');
-    const ids: number[] = [];
-    let cursor: string | null = null;
-    do {
-      if (cursor) params.set('cursor', cursor);
-      const page = await apiGet<{ ids: number[]; nextCursor: string | null }>(
-        `/api/timeline/bucket/${encodeURIComponent(bucket)}?${params}`, signal);
-      ids.push(...page.ids);
-      cursor = page.nextCursor;
-    } while (cursor);
-    return ids;
+    if (range) {
+      params.set('firstBucket', range[0]);
+      params.set('lastBucket', range[1]);
+    }
+    return apiGet<{ buckets: Array<{ bucket: string; ids: number[] }> }>(`/api/timeline/selection?${params}`, signal);
   },
-  getDuplicates: () =>
-    apiGet<{ groups: DuplicateGroup[] }>('/api/timeline/duplicates'),
-  getSimilar: (maxDistance = 8) =>
-    apiGet<{ groups: SimilarGroup[]; missingPhashCount: number }>(
+  getDuplicates: (signal?: AbortSignal) =>
+    apiGet<{ groups: DuplicateGroup[] }>('/api/timeline/duplicates', signal),
+  getSimilar: (maxDistance = 8, signal?: AbortSignal) =>
+    apiGet<{ groups: SimilarGroup[]; missingPhashCount: number; coverage: SimilarSearchCoverage }>(
       `/api/timeline/similar?maxDistance=${maxDistance}`,
+      signal,
     ),
-  getSimilarGroups: (maxDistance = 8) =>
-    apiGet<{ groups: SimilarGroup[]; missingPhashCount: number }>(
+  getSimilarGroups: (maxDistance = 8, signal?: AbortSignal) =>
+    apiGet<{ groups: SimilarGroup[]; missingPhashCount: number; coverage: SimilarSearchCoverage }>(
       `/api/timeline/similar?maxDistance=${maxDistance}`,
+      signal,
     ),
-  getMemories: () => apiGet<MemoriesResponse>('/api/timeline/memories'),
-  getLocations: () =>
-    apiGet<LocationsSummaryResponse>('/api/timeline/locations'),
-  getStorage: (params?: {
-    type?: MediaType;
-    minMb?: number;
-    screenshots?: boolean;
-    rawOnly?: boolean;
-    limit?: number;
-  }) => {
+  getMemories: (signal?: AbortSignal) => apiGet<MemoriesResponse>('/api/timeline/memories', signal),
+  getLocations: (signal?: AbortSignal) =>
+    apiGet<LocationsSummaryResponse>('/api/timeline/locations', signal),
+  getStorage: (
+    params?: {
+      type?: MediaType;
+      minMb?: number;
+      screenshots?: boolean;
+      rawOnly?: boolean;
+      limit?: number;
+    },
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams();
     if (params?.type) qs.set('type', params.type);
     if (params?.minMb) qs.set('minMb', String(params.minMb));
@@ -280,6 +283,7 @@ export const api = {
     const str = qs.toString();
     return apiGet<StorageBreakdownResponse>(
       `/api/timeline/storage${str ? `?${str}` : ''}`,
+      signal,
     );
   },
   cleanRetainedBackups: () =>
@@ -287,18 +291,16 @@ export const api = {
       '/api/timeline/storage/clean-retained',
     ),
 
-  getMediaDetail: (id: number) => apiGet<MediaDetail>(`/api/media/${id}`),
+  splitLivePhoto: (id: number) =>
+    apiPost<{ media: MediaDetail; videoIndexed: boolean }>(`/api/media/${id}/split-live`),
+  getMediaDetail: (id: number, signal?: AbortSignal) =>
+    apiGet<MediaDetail>(`/api/media/${id}`, signal),
   updateMedia: (
     id: number,
-    patch: {
-      isFavorite?: boolean;
-      rating?: number;
-      notes?: string | null;
-      takenAt?: string;
-    },
+    patch: MediaMetadataPatch,
   ) => apiPatch<MediaDetail>(`/api/media/${id}`, patch),
   batchMedia: (req: BatchActionRequest) =>
-    apiPost<{ ok: boolean; affected: number; stats: LibraryStats }>(
+    apiPost<BatchActionResult>(
       '/api/media/batch',
       req,
     ),
@@ -306,11 +308,18 @@ export const api = {
     apiPost<{ ok: boolean; affected: number }>('/api/media/batch-date', req),
   rotateMedia: (id: number, angle: 90 | 180 | 270) =>
     apiPost<RotateMediaResult>(`/api/media/${id}/rotate`, { angle }),
+  transformMedia: (id: number, payload: PhotoTransformRequest) =>
+    apiPost<PhotoTransformResult>(`/api/media/${id}/transform`, payload),
+  revertMediaOriginal: (id: number) =>
+    apiPost<{ ok: boolean; media: MediaDetail }>(
+      `/api/media/${id}/revert-original`,
+      {},
+    ),
   purgeMedia: (req: PurgeRequest) =>
     apiPost<PurgeResult>('/api/media/purge', req),
 
-  getSmartAlbums: () =>
-    apiGet<{ smartAlbums: SmartAlbum[] }>('/api/smart-albums'),
+  getSmartAlbums: (signal?: AbortSignal) =>
+    apiGet<{ smartAlbums: SmartAlbum[] }>('/api/smart-albums', signal),
   createSmartAlbum: (payload: {
     name: string;
     icon?: string;
@@ -330,7 +339,7 @@ export const api = {
       `/api/smart-albums/${id}`,
     ),
 
-  getAlbums: () => apiGet<{ albums: AlbumNode[] }>('/api/albums'),
+  getAlbums: (signal?: AbortSignal) => apiGet<{ albums: AlbumNode[] }>('/api/albums', signal),
   createAlbum: (name: string, parentId?: number | null, description?: string) =>
     apiPost<{ id: number; albums: AlbumNode[] }>('/api/albums', {
       name,
@@ -358,7 +367,7 @@ export const api = {
       { mediaIds },
     ),
 
-  getTags: () => apiGet<{ tags: TagItem[] }>('/api/tags'),
+  getTags: (signal?: AbortSignal) => apiGet<{ tags: TagItem[] }>('/api/tags', signal),
   createTag: (path: string, color?: string | null) =>
     apiPost<{ id: number; tags: TagItem[] }>('/api/tags', { path, color }),
   updateTag: (id: number, patch: { path?: string; color?: string | null }) =>
@@ -381,8 +390,8 @@ export const api = {
   }) => apiPost<{ share: ShareItem }>('/api/shares', payload),
   deleteShare: (id: number) => apiDelete<{ ok: boolean }>(`/api/shares/${id}`),
 
-  getFolderAlbumTree: () =>
-    apiGet<{ libraries: LibraryFolderTree[] }>('/api/folder-albums/tree'),
+  getFolderAlbumTree: (signal?: AbortSignal) =>
+    apiGet<{ libraries: LibraryFolderTree[] }>('/api/folder-albums/tree', signal),
   createFolderAlbum: (libraryId: number, parentPath: string, name: string) =>
     apiPost<{
       libraryId: number;
@@ -518,9 +527,9 @@ export const api = {
   executeLocalExport: (payload: ExportRequest) =>
     apiPost<LocalExportResult>('/api/export/local', payload),
 
-  getPublicShare: (token: string) =>
+  getPublicShare: (token: string, page = 1) =>
     apiGet<PublicShareResponse>(
-      `/api/public/shares/${encodeURIComponent(token)}`,
+      `/api/public/shares/${encodeURIComponent(token)}?page=${page}`,
     ),
   unlockPublicShare: (token: string, passcode: string) =>
     apiPost<{ unlocked: boolean }>(
@@ -528,7 +537,7 @@ export const api = {
       { passcode },
     ),
 
-  getAiStatus: () => apiGet<AiStatusResponse>('/api/ai/status'),
+  getAiStatus: (signal?: AbortSignal) => apiGet<AiStatusResponse>('/api/ai/status', signal),
   updateAiSettings: (patch: {
     hfMirror?: 'official' | 'mirror';
     ocrScope?: 'screenshots' | 'all';
@@ -541,13 +550,15 @@ export const api = {
     apiPost<AiStatusResponse>('/api/ai/start', { task, reindex }),
   stopAiTask: (task: AiTaskKey | 'all') =>
     apiPost<AiStatusResponse>('/api/ai/stop', { task }),
-  semanticSearch: (q: string, limit = 60) =>
+  semanticSearch: (q: string, limit = 60, signal?: AbortSignal) =>
     apiGet<SemanticSearchResponse>(
       `/api/ai/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+      signal,
     ),
-  findSimilarVisual: (mediaId: number, limit = 30) =>
+  findSimilarVisual: (mediaId: number, limit = 30, signal?: AbortSignal) =>
     apiGet<SemanticSearchResponse>(
       `/api/ai/similar-visual/${mediaId}?limit=${limit}`,
+      signal,
     ),
 
   getPeople: (includeHidden = false) =>

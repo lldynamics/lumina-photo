@@ -3,12 +3,17 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { exiftool } from './exifTool.js';
+import { exiftool, safeExifToolPath } from './exifTool.js';
 import ffprobeStatic from 'ffprobe-static';
 import type { AppConfig } from '../config.js';
+import { openCheckedReadFile } from './osTrash.js';
+import { fileRevision } from './hash.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -81,7 +86,7 @@ function parseIso6709(val: unknown): { lat: number; lng: number } | null {
 let probeExecutableAvailable = true;
 
 async function probeWithExifTool(filePath: string): Promise<VideoProbeInfo> {
-  const tags = await exiftool.readRaw(filePath, ['-n']) as Record<string, unknown>;
+  const tags = await exiftool.readRaw(safeExifToolPath(filePath), ['-n']) as Record<string, unknown>;
   const duration = Number(tags.Duration);
   const rotation = Number(tags.Rotation) || 0;
   const w = Number(tags.ImageWidth) || 0, h = Number(tags.ImageHeight) || 0;
@@ -201,41 +206,36 @@ export async function extractVideoPoster(
   filePath: string,
   outJpgPath: string,
   durationMs: number | null,
+  access?: VideoAccess,
 ): Promise<void> {
   await fsPromises.mkdir(path.dirname(outJpgPath), { recursive: true });
-  const seekSec =
-    durationMs && durationMs > 500
-      ? Math.min(1.5, Math.max(0.1, (durationMs / 1000) * 0.15)).toFixed(2)
-      : '0';
-
+  const seekSec = durationMs && durationMs > 500
+    ? Math.min(1.5, Math.max(0.1, durationMs / 1000 * 0.15)).toFixed(2)
+    : '0';
+  const opened = access ? await openCheckedReadFile(filePath, access.libraryRoot) : undefined;
+  let input: Awaited<ReturnType<typeof seekableVideoInput>> | undefined;
   try {
-    await execFileAsync(
-      FFMPEG_BIN,
-      [
-        '-y',
-        '-ss',
-        seekSec,
-        '-i',
-        filePath,
-        '-frames:v',
-        '1',
-        '-q:v',
-        '2',
-        outJpgPath,
-      ],
-      { timeout: 20000 },
-    );
-    const st = await fsPromises.stat(outJpgPath).catch(() => null);
-    if (st && st.size > 0) return;
-  } catch {
-    // Fallback to frame 0
+    if (opened) {
+      const signal = AbortSignal.timeout(30_000);
+      input = await seekableVideoInput(opened, access?.tmpDir ?? os.tmpdir(), signal, access?.checkAccess);
+    }
+    const run = async (seek: string[]) => {
+      access?.checkAccess?.();
+      const args = ['-y', ...seek, '-i', input?.file ?? filePath, '-frames:v', '1', '-q:v', '2', outJpgPath];
+      await runPreviewFfmpeg(args, 20_000, input?.fd);
+    };
+    try {
+      await run(['-ss', seekSec]);
+      const st = await fsPromises.stat(outJpgPath).catch(() => null);
+      if (st && st.size > 0) return;
+    } catch {
+      // Fallback to frame 0.
+    }
+    await run([]);
+  } finally {
+    try { await opened?.handle.close(); }
+    finally { await input?.remove(); }
   }
-
-  await execFileAsync(
-    FFMPEG_BIN,
-    ['-y', '-i', filePath, '-frames:v', '1', '-q:v', '2', outJpgPath],
-    { timeout: 20000 },
-  );
 }
 
 export async function streamVideoRange(
@@ -243,65 +243,91 @@ export async function streamVideoRange(
   reply: FastifyReply,
   filePath: string,
   mimeType: string,
-  cacheControl = 'private, max-age=3600',
+  cacheControl = 'private, no-cache',
+  libraryRoot?: string,
+  checkAccess?: () => void,
 ): Promise<FastifyReply> {
-  const stat = await fsPromises.stat(filePath);
-  const fileSize = stat.size;
-  const range = req.headers.range;
+  const { handle, stat } = await openCheckedReadFile(filePath, libraryRoot);
+  let streaming = false;
+  try {
+    checkAccess?.();
+    const fileSize = Number(stat.size);
+    const range = req.headers.range;
+    const sendStream = (options?: { start: number; end: number }) => {
+      const stream = handle.createReadStream(options);
+      const cancel = () => stream.destroy();
+      reply.raw.once('close', cancel);
+      stream.once('close', () => reply.raw.off('close', cancel));
+      streaming = true;
+      return reply.send(stream);
+    };
 
-  if (!range) {
+    if (!range) {
+      reply
+        .code(200)
+        .header('Content-Length', fileSize)
+        .header('Accept-Ranges', 'bytes')
+        .header('Content-Type', mimeType)
+        .header('Cache-Control', cacheControl);
+      return sendStream();
+    }
+
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!match || (!match[1] && !match[2]) || fileSize <= 0) {
+      return reply
+        .code(416)
+        .header('Content-Range', `bytes */${fileSize}`)
+        .send({ error: 'Invalid Range header' });
+    }
+
+    let start: number;
+    let end: number;
+
+    if (!match[1] && match[2]) {
+      const suffix = Number(match[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        return reply
+          .code(416)
+          .header('Content-Range', `bytes */${fileSize}`)
+          .send({ error: 'Range Not Satisfiable' });
+      }
+      start = Math.max(0, fileSize - suffix);
+      end = fileSize - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+    }
+
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      start >= fileSize ||
+      start > end
+    ) {
+      return reply
+        .code(416)
+        .header('Content-Range', `bytes */${fileSize}`)
+        .send({ error: 'Range Not Satisfiable' });
+    }
+
+    const chunkSize = end - start + 1;
     reply
-      .code(200)
-      .header('Content-Length', fileSize)
+      .code(206)
+      .header('Content-Range', `bytes ${start}-${end}/${fileSize}`)
       .header('Accept-Ranges', 'bytes')
+      .header('Content-Length', chunkSize)
       .header('Content-Type', mimeType)
       .header('Cache-Control', cacheControl);
-    return reply.send(fs.createReadStream(filePath));
+
+    return sendStream({ start, end });
+  } finally {
+    if (!streaming) await handle.close();
   }
-
-  const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-  if (!match) {
-    return reply
-      .code(416)
-      .header('Content-Range', `bytes */${fileSize}`)
-      .send({ error: 'Invalid Range header' });
-  }
-
-  let start = match[1] ? Number(match[1]) : 0;
-  let end = match[2] ? Number(match[2]) : fileSize - 1;
-
-  if (!match[1] && match[2]) {
-    const suffix = Number(match[2]);
-    start = Math.max(0, fileSize - suffix);
-    end = fileSize - 1;
-  }
-
-  if (
-    !Number.isFinite(start) ||
-    !Number.isFinite(end) ||
-    start < 0 ||
-    end >= fileSize ||
-    start > end
-  ) {
-    return reply
-      .code(416)
-      .header('Content-Range', `bytes */${fileSize}`)
-      .send({ error: 'Range Not Satisfiable' });
-  }
-
-  const chunkSize = end - start + 1;
-  reply
-    .code(206)
-    .header('Content-Range', `bytes ${start}-${end}/${fileSize}`)
-    .header('Accept-Ranges', 'bytes')
-    .header('Content-Length', chunkSize)
-    .header('Content-Type', mimeType)
-    .header('Cache-Control', cacheControl);
-
-  return reply.send(fs.createReadStream(filePath, { start, end }));
 }
 
 const privateVideoJobs = new Map<string, Promise<string>>();
+const privateVideoControllers = new Map<string, AbortController>();
 
 const privateVideoReaders = new Map<string, number>();
 const responseVideos = new WeakMap<FastifyReply, Set<string>>();
@@ -317,7 +343,10 @@ function retainVideoForResponse(reply: FastifyReply, file: string, directory: st
       for (const path of held) {
         const readers = (privateVideoReaders.get(path) ?? 1) - 1;
         if (readers) privateVideoReaders.set(path, readers);
-        else privateVideoReaders.delete(path);
+        else {
+          privateVideoReaders.delete(path);
+          privateVideoControllers.get(path)?.abort();
+        }
       }
       if (!pruningDirectories.has(directory)) {
         const job = prunePrivateVideos(directory, limit).catch(() => {}).finally(() => pruningDirectories.delete(directory));
@@ -347,8 +376,87 @@ async function prunePrivateVideos(directory: string, maxBytes: number) {
   }
 }
 
-export async function ensurePrivateVideo(cfg: AppConfig, source: string, reply: FastifyReply): Promise<string> {
-  const stat = await fsPromises.stat(source, { bigint: true });
+type VideoAccess = { libraryRoot?: string; checkAccess?: () => void; tmpDir?: string };
+
+async function runPreviewFfmpeg(args: string[], timeout: number, fd?: number): Promise<void> {
+  if (fd === undefined) {
+    await execFileAsync(FFMPEG_BIN, args, { timeout });
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'ignore', 'ignore', fd], timeout, killSignal: 'SIGKILL' });
+    let failure: Error | undefined;
+    child.once('error', error => { failure = error; });
+    child.once('close', code => {
+      if (failure || code !== 0) reject(failure ?? new Error('视频预览转换失败'));
+      else resolve();
+    });
+  });
+}
+
+async function seekableVideoInput(
+  opened: Awaited<ReturnType<typeof openCheckedReadFile>>,
+  tmpDir: string,
+  signal: AbortSignal,
+  checkAccess?: () => void,
+) {
+  signal.throwIfAborted();
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    return {
+      file: process.platform === 'darwin' ? '/dev/fd/3' : '/proc/self/fd/3',
+      fd: opened.handle.fd,
+      remove: async () => {},
+    };
+  }
+
+  const size = Number(opened.stat.size);
+  if (!Number.isSafeInteger(size) || size <= 0) throw new Error('视频尺寸无效');
+  const space = await fsPromises.statfs(tmpDir, { bigint: true });
+  if (space.bavail * space.bsize < opened.stat.size) {
+    throw Object.assign(new Error('可用空间不足，无法准备视频输入'), { statusCode: 507 });
+  }
+  const directory = await fsPromises.mkdtemp(path.join(tmpDir, 'video-source-'));
+  const file = path.join(directory, 'source');
+  const remove = () => fsPromises.rm(directory, { recursive: true, force: true });
+  try {
+    let nextCheck = 0;
+    const accessGuard = new Transform({
+      transform(chunk, _encoding, callback) {
+        try {
+          const now = Date.now();
+          if (now >= nextCheck) {
+            checkAccess?.();
+            nextCheck = now + 250;
+          }
+          callback(null, chunk);
+        } catch (error) { callback(error as Error); }
+      },
+    });
+    await pipeline(opened.handle.createReadStream({ start: 0, end: size - 1, autoClose: false }), accessGuard,
+      fs.createWriteStream(file, { flags: 'wx', mode: 0o600 }), { signal });
+    if (fileRevision(await opened.handle.stat({ bigint: true })) !== fileRevision(opened.stat)) {
+      throw new Error('视频源文件在准备期间已变化');
+    }
+    return { file, fd: undefined, remove };
+  } catch (error) {
+    await remove();
+    throw error;
+  }
+}
+
+export async function ensurePrivateVideo(cfg: AppConfig, source: string, reply: FastifyReply, access: VideoAccess = {}): Promise<string> {
+  const opened = await openCheckedReadFile(source, access.libraryRoot);
+  try {
+    access.checkAccess?.();
+    return await cachePrivateVideo(cfg, source, reply, opened, access);
+  } finally {
+    await opened.handle.close();
+  }
+}
+
+async function cachePrivateVideo(cfg: AppConfig, source: string, reply: FastifyReply,
+  opened: Awaited<ReturnType<typeof openCheckedReadFile>>, access: VideoAccess): Promise<string> {
+  const stat = opened.stat;
   const signature = [source, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('|');
   const digest = createHash('sha256').update(signature).digest('hex');
   const directory = path.join(cfg.videoPreviewsDir, 'private');
@@ -362,16 +470,36 @@ export async function ensurePrivateVideo(cfg: AppConfig, source: string, reply: 
   const pending = privateVideoJobs.get(dest);
   if (pending) return pending;
   if (privateVideoJobs.size >= 2) throw Object.assign(new Error('正在准备其他视频，请稍后重试'), { statusCode: 503 });
+  const controller = new AbortController();
+  privateVideoControllers.set(dest, controller);
   const task = (async () => {
     await fsPromises.mkdir(directory, { recursive: true });
     const temp = path.join(directory, randomUUID() + '.tmp.mp4');
     try {
-      await execFileAsync(FFMPEG_BIN, [
-        '-nostdin', '-v', 'error', '-i', source, '-map', '0:V:0', '-map', '0:a:0?',
-        '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
-        '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast',
-        '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', temp,
-      ], { timeout: 60 * 60_000 });
+      if (controller.signal.aborted || !privateVideoReaders.has(dest)) throw new Error('请求已关闭');
+      const input = await seekableVideoInput(opened, cfg.tmpDir, controller.signal, access.checkAccess);
+      try {
+        controller.signal.throwIfAborted();
+        access.checkAccess?.();
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(FFMPEG_BIN, [
+            '-nostdin', '-v', 'error', '-i', input.file, '-map', '0:V:0', '-map', '0:a:0?',
+            '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
+            '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast',
+            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', temp,
+          ], { stdio: ['ignore', 'ignore', 'ignore', ...(input.fd === undefined ? [] : [input.fd])],
+            timeout: 60 * 60_000, signal: controller.signal, killSignal: 'SIGKILL' });
+          let failure: Error | undefined;
+          child.once('error', error => { failure = error; });
+          child.once('close', code => {
+            if (failure || code !== 0) reject(failure ?? new Error('视频转换失败'));
+            else resolve();
+          });
+        });
+      } finally {
+        await input.remove();
+      }
+      if (controller.signal.aborted || !privateVideoReaders.has(dest)) throw new Error('请求已关闭');
       await fsPromises.rename(temp, dest);
       return dest;
     } finally {
@@ -380,7 +508,7 @@ export async function ensurePrivateVideo(cfg: AppConfig, source: string, reply: 
   })();
   privateVideoJobs.set(dest, task);
   try { return await task; }
-  finally { privateVideoJobs.delete(dest); }
+  finally { privateVideoJobs.delete(dest); privateVideoControllers.delete(dest); }
 }
 
 const previewInFlight = new Map<number, Promise<string>>();
@@ -421,6 +549,7 @@ export async function ensureVideoHoverPreview(
   mediaId: number,
   absPath: string,
   durationMs: number | null,
+  access?: VideoAccess,
 ): Promise<string> {
   const outPath = path.join(cfg.videoPreviewsDir, `${mediaId}.mp4`);
   const existing = await fsPromises.stat(outPath).catch(() => null);
@@ -432,6 +561,9 @@ export async function ensureVideoHoverPreview(
 
   const pending = previewInFlight.get(mediaId);
   if (pending) return pending;
+  if (previewInFlight.size >= 4) {
+    throw Object.assign(new Error('视频预览正在生成，请稍后重试'), { statusCode: 429 });
+  }
 
   const job = (async () => {
     await fsPromises.mkdir(cfg.videoPreviewsDir, { recursive: true });
@@ -444,14 +576,22 @@ export async function ensureVideoHoverPreview(
         ? Math.min(Math.floor((durationMs / 1000) * 0.15), 5)
         : 0;
 
+    let opened: Awaited<ReturnType<typeof openCheckedReadFile>> | undefined;
+    let input: Awaited<ReturnType<typeof seekableVideoInput>> | undefined;
     try {
+      access?.checkAccess?.();
+      if (access) {
+        opened = await openCheckedReadFile(absPath, access.libraryRoot);
+        input = await seekableVideoInput(opened, cfg.tmpDir, AbortSignal.timeout(30_000), access.checkAccess);
+        access.checkAccess?.();
+      }
       const args: string[] = ['-y'];
       if (startSec > 0) {
         args.push('-ss', String(startSec));
       }
       args.push(
         '-i',
-        absPath,
+        input?.file ?? absPath,
         '-map',
         '0:V:0',
         '-t',
@@ -472,7 +612,8 @@ export async function ensureVideoHoverPreview(
         tmpOut,
       );
 
-      await execFileAsync(FFMPEG_BIN, args, { timeout: 25000 });
+      await runPreviewFfmpeg(args, 25_000, input?.fd);
+      access?.checkAccess?.();
       await fsPromises.rename(tmpOut, outPath);
       if (Date.now() - lastHoverPreviewPruneAt > 60_000) {
         lastHoverPreviewPruneAt = Date.now();
@@ -482,6 +623,9 @@ export async function ensureVideoHoverPreview(
     } catch (err) {
       await fsPromises.rm(tmpOut, { force: true }).catch(() => {});
       throw err;
+    } finally {
+      try { await opened?.handle.close(); }
+      finally { await input?.remove(); }
     }
   })();
 
@@ -497,10 +641,14 @@ let hwEncoderPromise: Promise<boolean> | null = null;
 function supportsVideoToolbox(): Promise<boolean> {
   if (process.platform !== 'darwin') return Promise.resolve(false);
   if (!hwEncoderPromise) {
-    hwEncoderPromise = execFileAsync(FFMPEG_BIN, ['-hide_banner', '-encoders'], {
+    // An encoder can be listed even when the current session cannot open it.
+    hwEncoderPromise = execFileAsync(FFMPEG_BIN, [
+      '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=160x120:r=1',
+      '-frames:v', '1', '-c:v', 'h264_videotoolbox', '-f', 'null', '-',
+    ], {
       timeout: 5000,
     })
-      .then(({ stdout }) => stdout.includes('h264_videotoolbox'))
+      .then(() => true)
       .catch(() => false);
   }
   return hwEncoderPromise;
@@ -514,6 +662,7 @@ export async function streamTranscodedVideo(
   reply: FastifyReply,
   filePath: string,
   startSec?: number,
+  access: VideoAccess = {},
 ): Promise<FastifyReply> {
   if (activeTranscodes >= MAX_ACTIVE_TRANSCODES) {
     return reply
@@ -530,12 +679,30 @@ export async function streamTranscodedVideo(
     }
   };
 
-  let useVt = false;
+  let opened: Awaited<ReturnType<typeof openCheckedReadFile>> | undefined;
+  let input: Awaited<ReturnType<typeof seekableVideoInput>> | undefined;
+  const releaseInput = async () => {
+    try { await opened?.handle.close(); }
+    finally { await input?.remove(); }
+  };
+  const preparation = new AbortController();
+  const cancelPreparation = () => preparation.abort();
+  reply.raw.once('close', cancelPreparation);
+  let useVt: boolean;
   try {
+    access.checkAccess?.();
+    opened = await openCheckedReadFile(filePath, access.libraryRoot);
     useVt = await supportsVideoToolbox();
+    access.checkAccess?.();
+    input = await seekableVideoInput(opened, access.tmpDir ?? os.tmpdir(), preparation.signal, access.checkAccess);
+    access.checkAccess?.();
+    if (req.raw.aborted || reply.raw.destroyed) throw new Error('请求已关闭');
   } catch (err) {
     releaseSlot();
+    await releaseInput();
     throw err;
+  } finally {
+    reply.raw.off('close', cancelPreparation);
   }
 
   const args: string[] = ['-hide_banner', '-loglevel', 'error'];
@@ -546,7 +713,7 @@ export async function streamTranscodedVideo(
 
   args.push(
     '-i',
-    filePath,
+    input.file,
     '-map',
     '0:V:0',
     '-map',
@@ -593,10 +760,11 @@ export async function streamTranscodedVideo(
   let proc: ReturnType<typeof spawn>;
   try {
     proc = spawn(FFMPEG_BIN, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', ...(input.fd === undefined ? [] : [input.fd])],
     });
   } catch (err) {
     releaseSlot();
+    await releaseInput();
     throw err;
   }
 
@@ -605,25 +773,39 @@ export async function streamTranscodedVideo(
   });
 
   const cleanup = () => {
-    releaseSlot();
     if (!proc.killed) {
       proc.kill('SIGKILL');
     }
   };
 
-  req.raw.on('close', cleanup);
-  proc.on('exit', () => {
+  reply.raw.once('close', cleanup);
+  proc.once('close', () => {
     releaseSlot();
-    req.raw.off('close', cleanup);
+    reply.raw.off('close', cleanup);
+    void releaseInput().catch(() => {});
   });
-  proc.on('error', () => {
-    releaseSlot();
+  let lastAccessCheck = 0;
+  const guarded = new Transform({
+    transform(chunk, _encoding, callback) {
+      try {
+        if (Date.now() - lastAccessCheck >= 250) {
+          access.checkAccess?.();
+          lastAccessCheck = Date.now();
+        }
+        callback(null, chunk);
+      } catch (error) {
+        cleanup();
+        callback(error as Error);
+      }
+    },
   });
+  proc.once('error', error => guarded.destroy(error));
+  proc.stdout!.pipe(guarded);
 
   reply
     .code(200)
     .header('Content-Type', 'video/mp4')
     .header('Cache-Control', 'no-store');
 
-  return reply.send(proc.stdout);
+  return reply.send(guarded);
 }

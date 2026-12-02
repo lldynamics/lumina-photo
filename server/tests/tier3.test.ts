@@ -43,25 +43,9 @@ async function makeTestVideo(outPath: string, durationSec: number): Promise<void
   ]);
 }
 
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | undefined>,
-  cookieName: string,
-): string {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(`${cookieName}=`)) {
-      return first;
-    }
-  }
-  throw new Error(`Expected Set-Cookie ${cookieName} in ${JSON.stringify(list)}`);
-}
-
-describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Upload, Backup & Restore)', () => {
+describe('Tier 3 Features (Video Hover Preview, Chunked Upload Dedup, Backup & Restore)', () => {
   let rootDir: string;
   let lib1Dir: string;
-  let lib2Dir: string;
   let dataDir: string;
   let cfg: AppConfig;
   let db: DatabaseSync;
@@ -71,18 +55,14 @@ describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Up
   let app: FastifyInstance;
 
   let lib1Id = 0;
-  let lib2Id = 0;
   let photo1Id = 0;
-  let photo2Id = 0;
   let videoId = 0;
 
   before(async () => {
     rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-tier3-test-'));
     lib1Dir = path.join(rootDir, 'lib1');
-    lib2Dir = path.join(rootDir, 'lib2');
     dataDir = path.join(rootDir, 'data');
     await fsPromises.mkdir(lib1Dir, { recursive: true });
-    await fsPromises.mkdir(lib2Dir, { recursive: true });
 
     await sharp({
       create: { width: 640, height: 480, channels: 3, background: { r: 210, g: 80, b: 60 } },
@@ -91,12 +71,6 @@ describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Up
       .toFile(path.join(lib1Dir, 'family_photo1.jpg'));
 
     await makeTestVideo(path.join(lib1Dir, 'clip_4s.mp4'), 4);
-
-    await sharp({
-      create: { width: 640, height: 480, channels: 3, background: { r: 60, g: 120, b: 220 } },
-    })
-      .jpeg({ quality: 90 })
-      .toFile(path.join(lib2Dir, 'private_work.jpg'));
 
     cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2 });
     ensureDataDirs(cfg);
@@ -117,14 +91,6 @@ describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Up
     assert.equal(add1.statusCode, 201);
     lib1Id = add1.json().library.id;
 
-    const add2 = await app.inject({
-      method: 'POST',
-      url: '/api/libraries',
-      payload: { name: '工作私有库', rootPath: lib2Dir },
-    });
-    assert.equal(add2.statusCode, 201);
-    lib2Id = add2.json().library.id;
-
     for (let i = 0; i < 80; i++) {
       const info = (await app.inject({ method: 'GET', url: '/api/system/info' })).json();
       const thumbRow = db
@@ -134,8 +100,8 @@ describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Up
         .get() as { cnt: number | bigint };
       if (
         info.scan.status === 'idle' &&
-        info.stats.totalMedia === 3 &&
-        Number(thumbRow.cnt) >= 3
+        info.stats.totalMedia === 2 &&
+        Number(thumbRow.cnt) >= 2
       ) {
         break;
       }
@@ -148,10 +114,9 @@ describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Up
     for (const r of rows) {
       const id = Number(r.id);
       if (r.filename === 'family_photo1.jpg') photo1Id = id;
-      if (r.filename === 'private_work.jpg') photo2Id = id;
       if (r.filename === 'clip_4s.mp4') videoId = id;
     }
-    assert.ok(photo1Id > 0 && photo2Id > 0 && videoId > 0);
+    assert.ok(photo1Id > 0 && videoId > 0);
   });
 
   after(async () => {
@@ -191,234 +156,38 @@ describe('Tier 3 Features (Video Hover Preview, Family Roles, Resumable Chunk Up
     assert.equal(photoErrRes.statusCode, 400);
   });
 
-  it('enforces Family multi-account roles (viewer read-only & scoped libraries, member non-admin limits)', async () => {
-    const netRes = await app.inject({ method: 'GET', url: '/api/system/network' });
-    assert.equal(netRes.statusCode, 200);
-    assert.ok('tailscaleAddress' in netRes.json());
-
-    const createViewerRes = await app.inject({
-      method: 'POST',
-      url: '/api/users',
-      payload: {
-        username: 'mom',
-        displayName: '妈妈',
-        role: 'viewer',
-        passcode: '1234',
-        allowedLibraryIds: [lib1Id],
-      },
-    });
-    assert.equal(createViewerRes.statusCode, 201);
-    const viewerUserId = createViewerRes.json().user.id as number;
-
-    const createMemberRes = await app.inject({
-      method: 'POST',
-      url: '/api/users',
-      payload: {
-        username: 'dad',
-        displayName: '爸爸',
-        role: 'member',
-        passcode: '5678',
-        allowedLibraryIds: null,
-      },
-    });
-    assert.equal(createMemberRes.statusCode, 201);
-    const memberUserId = createMemberRes.json().user.id as number;
-
-    // 1. Login as viewer ("mom", restricted to lib1Id)
-    const viewerLogin = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { username: 'mom', passcode: '1234' },
-    });
-    assert.equal(viewerLogin.statusCode, 200);
-    const viewerCookie = extractCookieHeader(
-      viewerLogin.headers,
-      'lumina_user_session',
+  it('deduplicates completed chunked uploads matching existing library SHA-256', async () => {
+    const existingBytes = await fsPromises.readFile(
+      path.join(lib1Dir, 'family_photo1.jpg'),
     );
-
-    const viewerLibs = await app.inject({
-      method: 'GET',
-      url: '/api/libraries',
-      headers: { cookie: viewerCookie },
-    });
-    assert.equal(viewerLibs.statusCode, 200);
-    assert.equal(viewerLibs.json().libraries.length, 1);
-    assert.equal(viewerLibs.json().libraries[0].id, lib1Id);
-
-    const viewerBuckets = await app.inject({
-      method: 'GET',
-      url: '/api/timeline/buckets',
-      headers: { cookie: viewerCookie },
-    });
-    assert.equal(viewerBuckets.statusCode, 200);
-    // lib1 has 2 items (family_photo1.jpg & clip_4s.mp4), lib2 has private_work.jpg
-    assert.equal(viewerBuckets.json().totalCount, 2);
-
-    // Viewer blocked from writing or deleting, allowed on export/prepare
-    const viewerWriteRes = await app.inject({
-      method: 'POST',
-      url: '/api/media/batch',
-      headers: { cookie: viewerCookie },
-      payload: { mediaIds: [photo1Id], action: 'favorite' },
-    });
-    assert.equal(viewerWriteRes.statusCode, 403);
-
-    const viewerExportRes = await app.inject({
-      method: 'POST',
-      url: '/api/export/prepare',
-      headers: { cookie: viewerCookie },
-      payload: {
-        scope: 'selection',
-        mediaIds: [photo1Id],
-        quality: 'original',
-        preserveFolders: false,
-        includeLiveVideo: false,
-      },
-    });
-    assert.equal(viewerExportRes.statusCode, 200);
-
-    // 2. Login as member ("dad")
-    const memberLogin = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { username: 'dad', passcode: '5678' },
-    });
-    assert.equal(memberLogin.statusCode, 200);
-    const memberCookie = extractCookieHeader(
-      memberLogin.headers,
-      'lumina_user_session',
-    );
-
-    // Member can favorite photos
-    const memberFavRes = await app.inject({
-      method: 'POST',
-      url: '/api/media/batch',
-      headers: { cookie: memberCookie },
-      payload: { mediaIds: [photo1Id], action: 'favorite' },
-    });
-    assert.equal(memberFavRes.statusCode, 200);
-
-    // Member blocked from purge, user admin, and backup admin
-    for (const reqSpec of [
-      { method: 'POST' as const, url: '/api/media/purge', payload: { mediaIds: [photo1Id], confirm: true } },
-      { method: 'GET' as const, url: '/api/users' },
-      { method: 'POST' as const, url: '/api/backup/create', payload: {} },
-    ]) {
-      const blockedRes = await app.inject({
-        ...reqSpec,
-        headers: { cookie: memberCookie },
-      });
-      assert.equal(blockedRes.statusCode, 403, `Expected 403 on ${reqSpec.url}`);
-    }
-
-    // Admin cleanup of test users
-    await app.inject({ method: 'DELETE', url: `/api/users/${viewerUserId}` });
-    await app.inject({ method: 'DELETE', url: `/api/users/${memberUserId}` });
-  });
-
-  it('supports resumable chunked upload with resume checkpoint & SHA-256 deduplication', async () => {
-    const bigJpg = await sharp({
-      create: { width: 900, height: 700, channels: 3, background: { r: 20, g: 190, b: 120 } },
-    })
-      .jpeg({ quality: 95 })
-      .toBuffer();
-
-    const chunkSize = 1024;
-    const totalChunks = Math.ceil(bigJpg.byteLength / chunkSize);
-    assert.ok(totalChunks >= 3, `Expected >=3 chunks for ${bigJpg.byteLength} bytes`);
-
-    const chunkHashes = Array.from({ length: totalChunks }, (_, i) =>
-      createHash('sha256').update(bigJpg.subarray(i * chunkSize, (i + 1) * chunkSize)).digest('hex'));
-    const init1Res = await app.inject({
-      method: 'POST',
-      url: '/api/import/chunked/init',
-      payload: {
-        filename: 'chunked_sample.jpg',
-        fileSize: bigJpg.byteLength,
-        mtimeMs: 1700000000000,
-        libraryId: lib1Id,
-        targetFolderPath: '',
-        chunkSize, chunkHashes,
-      },
-    });
-    assert.equal(init1Res.statusCode, 200);
-    const init1 = init1Res.json() as ChunkedUploadInitResponse;
-    assert.equal(init1.totalChunks, totalChunks);
-    assert.deepEqual(init1.uploadedChunks, []);
-
-    // Upload first two chunks only
-    for (let i = 0; i < totalChunks - 1; i++) {
-      const slice = bigJpg.subarray(i * chunkSize, (i + 1) * chunkSize);
-      const putRes = await app.inject({
-        method: 'PUT',
-        url: `/api/import/chunked/${init1.uploadId}/${i}`,
-        headers: { 'content-type': 'application/octet-stream' },
-        payload: slice,
-      });
-      assert.equal(putRes.statusCode, 200);
-    }
-
-    // Resume init reports uploaded chunks cleanly
-    const resumeInit = (
-      await app.inject({
-        method: 'POST',
-        url: '/api/import/chunked/init',
-        payload: {
-          filename: 'chunked_sample.jpg',
-          fileSize: bigJpg.byteLength,
-          mtimeMs: 1700000000000,
-          libraryId: lib1Id,
-          targetFolderPath: '',
-          chunkSize, chunkHashes,
-        },
-      })
-    ).json() as ChunkedUploadInitResponse;
-    assert.equal(resumeInit.uploadId, init1.uploadId);
-    assert.equal(resumeInit.uploadedChunks.length, totalChunks - 1);
-
-    // Upload final chunk & complete
-    const lastIdx = totalChunks - 1;
-    const putLastRes = await app.inject({
-      method: 'PUT',
-      url: `/api/import/chunked/${init1.uploadId}/${lastIdx}`,
-      headers: { 'content-type': 'application/octet-stream' },
-      payload: bigJpg.subarray(lastIdx * chunkSize),
-    });
-    assert.equal(putLastRes.statusCode, 200);
-
-    const compRes = await app.inject({
-      method: 'POST',
-      url: `/api/import/chunked/${init1.uploadId}/complete`,
-      payload: {},
-    });
-    assert.equal(compRes.statusCode, 200);
-    assert.equal(compRes.json().importedCount, 1);
-    assert.equal(compRes.json().duplicateCount, 0);
-
-    // Upload exact same bytes again -> detected as duplicate!
+    const chunkSize = existingBytes.byteLength + 1024;
+    const chunkHashes = [
+      createHash('sha256').update(existingBytes).digest('hex'),
+    ];
     const dupInit = (
       await app.inject({
         method: 'POST',
         url: '/api/import/chunked/init',
         payload: {
           filename: 'chunked_sample_copy.jpg',
-          fileSize: bigJpg.byteLength,
+          fileSize: existingBytes.byteLength,
           mtimeMs: 1700000001000,
           libraryId: lib1Id,
           targetFolderPath: '',
-          chunkSize, chunkHashes,
+          chunkSize,
+          chunkHashes,
         },
       })
     ).json() as ChunkedUploadInitResponse;
 
-    for (let i = 0; i < dupInit.totalChunks; i++) {
-      await app.inject({
-        method: 'PUT',
-        url: `/api/import/chunked/${dupInit.uploadId}/${i}`,
-        headers: { 'content-type': 'application/octet-stream' },
-        payload: bigJpg.subarray(i * chunkSize, (i + 1) * chunkSize),
-      });
-    }
+    const putRes = await app.inject({
+      method: 'PUT',
+      url: `/api/import/chunked/${dupInit.uploadId}/0`,
+      headers: { 'content-type': 'application/octet-stream' },
+      payload: existingBytes,
+    });
+    assert.equal(putRes.statusCode, 200);
+
     const dupComp = await app.inject({
       method: 'POST',
       url: `/api/import/chunked/${dupInit.uploadId}/complete`,

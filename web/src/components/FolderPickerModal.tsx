@@ -65,7 +65,9 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const modalRef = useModalFocus(open);
+  const modalRef = useModalFocus(open, () => {
+    if (!submitting && !creating) onClose();
+  });
 
   if (!open) return null;
 
@@ -109,19 +111,23 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     }
   };
 
-  const handleConfirm = async () => {
-    const sel = parseSelected();
-    if (!sel) return;
-    if (isExcluded(sel.libraryId, sel.folderPath)) return;
+  const confirmTarget = async (libId: number, fp: string) => {
+    if (submitting || isExcluded(libId, fp)) return;
     setSubmitting(true);
     try {
-      await onConfirm(sel.libraryId, sel.folderPath);
+      await onConfirm(libId, fp);
       onClose();
     } catch {
       // Error toast is displayed by parent; keep modal open so user can pick another target
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleConfirm = async () => {
+    const sel = parseSelected();
+    if (!sel) return;
+    await confirmTarget(sel.libraryId, sel.folderPath);
   };
 
   return (
@@ -170,14 +176,12 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
                 <button
                   key={key}
                   type="button"
-                  disabled={disabled}
+                  disabled={disabled || submitting}
                   onClick={() => setSelectedKey(key)}
                   onDoubleClick={() => {
-                    if (!disabled) {
+                    if (!disabled && !submitting) {
                       setSelectedKey(key);
-                      void onConfirm(opt.libraryId, opt.folderPath)
-                        .then(onClose)
-                        .catch(() => {});
+                      void confirmTarget(opt.libraryId, opt.folderPath);
                     }
                   }}
                   className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors disabled:opacity-35 ${

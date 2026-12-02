@@ -29,6 +29,7 @@ export interface TimelineInlineMutation {
   seq: number;
   type: 'patch' | 'remove';
   id: number;
+  monthBucket?: string;
   patch?: Partial<MediaItem>;
 }
 
@@ -352,13 +353,20 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
   // Remembers exact measured pixel height of buckets even after `items` are evicted past MAX_CACHED_BUCKETS
   const [pageError, setPageError] = useState(false);
+  const [indexError, setIndexError] = useState(false);
+  const [retryIndex, setRetryIndex] = useState(0);
   const [retryPage, setRetryPage] = useState(0);
   const monthSelections = useRef(new Map<string, number[]>());
   const [selectionError, setSelectionError] = useState('');
-  const selectionRun = useRef(0);
+  const selectionRequest = useRef<AbortController | null>(null);
   const lastAnchorMonthRef = useRef<string | null>(null);
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
   const inFlightRef = useRef<Set<string>>(new Set());
+  const fetchGenRef = useRef(0);
+  const bucketItemsMapRef = useRef(bucketItemsMap);
+  bucketItemsMapRef.current = bucketItemsMap;
+  const onLoadedItemsChangeRef = useRef(onLoadedItemsChange);
+  onLoadedItemsChangeRef.current = onLoadedItemsChange;
   const filterAbortRef = useRef<AbortController | null>(null);
   const prevFilterKeyRef = useRef<string | null>(null);
   const filterRef = useRef(filter);
@@ -376,15 +384,34 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   // Apply lightweight inline mutations (star rating, favorite, notes, single trash) without wiping cached buckets!
   useEffect(() => {
     if (!inlineMutation) return;
+    const prevMapSnapshot = bucketItemsMapRef.current;
+    const resolvedMonth =
+      inlineMutation.monthBucket ??
+      [...prevMapSnapshot.values()]
+        .find((rows) => rows.some((row) => row.id === inlineMutation.id))
+        ?.find((row) => row.id === inlineMutation.id)?.monthBucket;
+
+    if (inlineMutation.type === 'remove') {
+      fetchGenRef.current += 1;
+      inFlightRef.current.clear();
+    }
+
     setBucketItemsMap((prev) => {
       if (prev.size === 0) return prev;
       let changed = false;
       const next = new Map<string, MediaItem[]>();
-      const affectedMonth = [...prev.values()].find(rows => rows.some(row => row.id === inlineMutation.id))
-            ?.find(row => row.id === inlineMutation.id)?.monthBucket;
+      const affectedMonth =
+        resolvedMonth ??
+        [...prev.values()]
+          .find((rows) => rows.some((row) => row.id === inlineMutation.id))
+          ?.find((row) => row.id === inlineMutation.id)?.monthBucket;
       for (const [bKey, list] of prev.entries()) {
         if (inlineMutation.type === 'remove') {
-          if (!staticItems && affectedMonth && bKey.startsWith(affectedMonth + '/')) {
+          if (
+            !staticItems &&
+            affectedMonth &&
+            bKey.startsWith(affectedMonth + '/')
+          ) {
             monthSelections.current.delete(affectedMonth);
             measuredHeightsRef.current.delete(bKey);
             changed = true;
@@ -418,8 +445,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       setBuckets((prev) =>
         prev
           .map((b) => {
-            const found = [...bucketItemsMap.values()].some(list => list.some(it => it.monthBucket === b.bucket && it.id === inlineMutation.id));
-            if (found) {
+            if (resolvedMonth ? b.bucket === resolvedMonth : false) {
               return { ...b, count: Math.max(0, b.count - 1) };
             }
             return b;
@@ -458,7 +484,8 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
   useEffect(() => {
     monthSelections.current.clear();
-    selectionRun.current++;
+    selectionRequest.current?.abort();
+    fetchGenRef.current += 1;
     lastAnchorMonthRef.current = null;
     filterAbortRef.current?.abort();
     filterAbortRef.current = new AbortController();
@@ -489,6 +516,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       return;
     }
 
+    setIndexError(false);
     const isFilterChanged = prevFilterKeyRef.current !== filterKey;
     prevFilterKeyRef.current = filterKey;
 
@@ -524,14 +552,18 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       })
       .catch((err) => {
         if ((err as Error).name === 'AbortError') return;
+        if (signal.aborted) return;
+        setIndexError(true);
         console.error('Failed loading timeline buckets:', err);
         setLoadingBuckets(false);
       });
-  }, [filterKey, reloadToken, staticItems]);
+  }, [filterKey, reloadToken, staticItems, retryIndex]);
 
   useEffect(() => {
     return () => {
       filterAbortRef.current?.abort();
+      selectionRequest.current?.abort();
+      onLoadedItemsChangeRef.current?.([]);
     };
   }, []);
 
@@ -591,6 +623,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     const keys = visibleBucketKeys.split(',').filter(Boolean);
     const signal = filterAbortRef.current?.signal;
     const activeFilter = filterRef.current;
+    const gen = fetchGenRef.current;
 
     for (const bKey of keys) {
       if (bucketItemsMap.has(bKey) || inFlightRef.current.has(bKey)) continue;
@@ -600,7 +633,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       api
         .getBucketMedia(month, activeFilter, signal, { offset: Number(offset) })
         .then((res) => {
-          if (signal?.aborted) return;
+          if (signal?.aborted || gen !== fetchGenRef.current) return;
           inFlightRef.current.delete(bKey);
           setBucketItemsMap((prev) => {
             const next = new Map(prev);
@@ -617,7 +650,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           });
         })
         .catch((err) => {
-          if (signal?.aborted) return;
+          if (signal?.aborted || gen !== fetchGenRef.current) return;
           inFlightRef.current.delete(bKey);
           if ((err as Error).name !== 'AbortError') {
             setPageError(true);
@@ -644,30 +677,32 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     onLoadedItemsChange?.(orderedLoadedItems);
   }, [orderedLoadedItems, onLoadedItemsChange]);
 
-  const collectSelection = useCallback(async (months: string[], apply: (ids: number[]) => void) => {
-    const current = ++selectionRun.current;
-    const signal = filterAbortRef.current?.signal;
+  const collectSelection = useCallback(async (months: string[] | null, apply: (ids: number[]) => void) => {
+    selectionRequest.current?.abort();
+    const controller = new AbortController();
+    selectionRequest.current = controller;
+    const { signal } = controller;
     const currentFilter = filterRef.current;
     const ids: number[] = [];
     try {
-      for (const month of months) {
-        let page = monthSelections.current.get(month);
-        if (!page) {
-          page = staticItems ? bucketItemsMap.get(month)?.map(item => item.id) ?? []
-            : await api.getBucketIds(month, currentFilter, signal);
-          if (signal?.aborted || current !== selectionRun.current) return;
-          monthSelections.current.set(month, page);
-        }
-        for (const id of page) ids.push(id);
+      const pages = staticItems
+        ? (months ?? buckets.map(item => item.bucket)).map(bucket => ({
+            bucket, ids: (bucketItemsMap.get(bucket) ?? []).map(item => item.id),
+          }))
+        : (await api.getTimelineSelection(currentFilter, months ? [months[0], months[months.length - 1]] : undefined, signal)).buckets;
+      if (signal.aborted) return;
+      for (const page of pages) {
+        monthSelections.current.set(page.bucket, page.ids);
+        for (const id of page.ids) ids.push(id);
       }
-      if (!signal?.aborted && current === selectionRun.current) {
-        setSelectionError('');
-        apply(ids);
-      }
+      setSelectionError('');
+      apply(ids);
     } catch (error) {
-      if (!signal?.aborted && current === selectionRun.current) setSelectionError((error as Error).message);
+      if (!signal.aborted) setSelectionError((error as Error).message);
+    } finally {
+      if (selectionRequest.current === controller) selectionRequest.current = null;
     }
-  }, [staticItems, bucketItemsMap]);
+  }, [staticItems, bucketItemsMap, buckets]);
 
   useEffect(() => {
     if (!keyboardSelectionEnabled || shareToken) return;
@@ -676,9 +711,9 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && buckets.length) {
         e.preventDefault();
-        if (!e.repeat) void collectSelection(buckets.map(b => b.bucket), ids => onSelectMultiple(ids, true));
+        if (!e.repeat) void collectSelection(null, ids => onSelectMultiple(ids, true));
       } else if (e.key === 'Escape') {
-        selectionRun.current++;
+        selectionRequest.current?.abort();
         if (selectedIds.size) {
           e.preventDefault();
           onClearSelection?.();
@@ -723,20 +758,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           if (aIdx !== -1 && bIdx !== -1) {
             const [lo, hi] = aIdx < bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
             const rangeBuckets = buckets.slice(lo, hi + 1);
-            // Fast path: single small month already loaded in memory -> zero HTTP requests
-            if (
-              rangeBuckets.length === 1 &&
-              rangeBuckets[0].count <= PAGE_SIZE &&
-              bucketItemsMap.has(`${rangeBuckets[0].bucket}/0`)
-            ) {
-              selectionRun.current++;
-              const localIds = bucketItemsMap
-                .get(`${rangeBuckets[0].bucket}/0`)!
-                .map((it) => it.id);
-              lastAnchorMonthRef.current = targetMonth;
-              onToggleSelect(id, true, localIds);
-              return;
-            }
             lastAnchorMonthRef.current = targetMonth;
             void collectSelection(
               rangeBuckets.map((b) => b.bucket),
@@ -756,7 +777,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       }
 
       if (targetMonth) lastAnchorMonthRef.current = targetMonth;
-      selectionRun.current++;
+      selectionRequest.current?.abort();
       onToggleSelect(id, shiftKey, orderedLoadedIds);
     },
     [
@@ -765,7 +786,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       orderedLoadedItems,
       staticItems,
       buckets,
-      bucketItemsMap,
       collectSelection,
     ],
   );
@@ -789,7 +809,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     const all: Array<{ year: string; fraction: number }> = [];
     if (bucketPositions.length === 0 || totalCanvasHeight <= 0) return all;
     for (const bp of bucketPositions) {
-      const y = bp.bucket.bucket.slice(0, 4);
+      const y = bp.bucket.bucket.startsWith('0000~') ? '不详' : bp.bucket.bucket.slice(0, 4);
       if (!seen.has(y)) {
         seen.add(y);
         all.push({ year: y, fraction: bp.top / totalCanvasHeight });
@@ -952,12 +972,32 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         className="flex-1 overflow-y-auto px-4 sm:px-6 pb-20 md:pb-8 select-none"
       >
         {headerSlot}
-        {pageError && <button type="button" onClick={() => { setPageError(false); setRetryPage(n => n + 1); }}>
-          加载时间线失败，点击重试
-        </button>}
-        {selectionError && <div role="alert">{selectionError}</div>}
+        {pageError && (
+          <button
+            type="button"
+            onClick={() => {
+              setPageError(false);
+              setRetryPage((n) => n + 1);
+            }}
+            className="mt-3 mb-2 px-3.5 py-2 rounded-xl text-xs font-medium bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200 hover:bg-amber-100"
+          >
+            加载时间线失败，点击重试
+          </button>
+        )}
+        {selectionError && (
+          <div
+            role="alert"
+            className="mt-3 mb-2 px-3.5 py-2 rounded-xl text-xs bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-300"
+          >
+            {selectionError}
+          </div>
+        )}
 
-        {loadingBuckets ? (
+        {indexError ? (
+          <button className="my-6 p-3 text-sm underline" onClick={() => { setLoadingBuckets(true); setRetryIndex(n => n + 1); }}>
+            时间线加载失败，点击重试
+          </button>
+        ) : loadingBuckets ? (
           <div className="py-10 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2 animate-pulse">
             {Array.from({ length: 15 }).map((_, idx) => (
               <div
@@ -1041,7 +1081,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
                             : 'opacity-0 group-hover:opacity-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
                         }`}
                       >
-                        {allBucketSelected ? '取消本月全选' : '全选本月'}
+                        {bp.bucket.bucket.includes('~') ? (allBucketSelected ? '取消全选' : '全选本组') : (allBucketSelected ? '取消本月全选' : '全选本月')}
                       </button>
                     )}
                   </div>}

@@ -99,22 +99,26 @@ export async function renameNoReplace(source: string, destination: string): Prom
   }
 }
 
-/** Atomically exchange two names; neither existing entry is discarded. */
-export async function exchangeFiles(first: string, second: string): Promise<void> {
+export async function assertAtomicExchangeSupported(filePath: string): Promise<void> {
   if (process.platform === 'darwin') {
     // FSKit/network filesystems need not implement swap correctly. Restrict the
     // destructive pathname exchange to the local APFS implementation.
-    if ((await fs.statfs(first)).type !== 26) {
+    if ((await fs.statfs(filePath)).type !== 26) {
       throw new Error('该文件系统不支持已验证的安全旋转，原片已保留');
     }
   } else if (process.platform === 'linux') {
     // Remote and userspace filesystems may acknowledge rename failures after
     // committing them, or implement EXCHANGE without the kernel's guarantees.
-    const type = Number((await fs.statfs(first)).type) >>> 0;
+    const type = Number((await fs.statfs(filePath)).type) >>> 0;
     const local = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994,
       0x794c7630, 0x4d44, 0x2011bab0, 0xf2f52010]);
     if (!local.has(type)) throw new Error('该文件系统不支持已验证的安全旋转，原片已保留');
   }
+}
+
+/** Atomically exchange two names; neither existing entry is discarded. */
+export async function exchangeFiles(first: string, second: string): Promise<void> {
+  await assertAtomicExchangeSupported(first);
   const env = { ...process.env, LUMINA_ATOMIC_SOURCE: first, LUMINA_ATOMIC_DEST: second, LUMINA_ATOMIC_FLAGS: '2' };
   if (process.platform === 'darwin') await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', darwinRename], env);
   else if (process.platform === 'linux') await run('python3', ['-c', linuxRename], env);

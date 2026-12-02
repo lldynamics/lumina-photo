@@ -41,13 +41,20 @@ import type {
   MediaFilterParams,
   MediaItem,
 } from '../lib/types';
-import { VirtualTimeline, type VirtualTimelineProps } from './VirtualTimeline';
+import {
+  VirtualTimeline,
+  type TimelineInlineMutation,
+  type VirtualTimelineProps,
+} from './VirtualTimeline';
 
 interface MapViewProps {
+  onExportFilter: (filter: MediaFilterParams | null) => void;
   baseFilter: MediaFilterParams;
   density: GridDensity;
   reloadToken: number;
+  inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  keyboardSelectionEnabled?: boolean;
   basemap?: MapBasemapMode;
   customTileUrl?: string;
   onChangeBasemap?: (mode: MapBasemapMode) => void;
@@ -55,6 +62,8 @@ interface MapViewProps {
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection?: (ids: Set<number>) => void;
+  onClearSelection?: () => void;
+  onLoadedItemsChange?: (items: MediaItem[]) => void;
   onBucketsLoaded?: VirtualTimelineProps['onBucketsLoaded'];
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onContextMenuTile?: (
@@ -78,10 +87,13 @@ type ActiveMapFilter =
   | { kind: 'bounds'; bounds: GeoBounds; estimatedCount: number };
 
 export const MapView: React.FC<MapViewProps> = ({
+  onExportFilter,
   baseFilter,
   density,
   reloadToken,
+  inlineMutation,
   selectedIds,
+  keyboardSelectionEnabled = true,
   basemap = 'offline',
   customTileUrl = '',
   onChangeBasemap,
@@ -89,6 +101,8 @@ export const MapView: React.FC<MapViewProps> = ({
   onToggleSelect,
   onSelectMultiple,
   onReplaceSelection,
+  onClearSelection,
+  onLoadedItemsChange,
   onOpenLightbox,
   onBucketsLoaded,
   onContextMenuTile,
@@ -152,10 +166,12 @@ export const MapView: React.FC<MapViewProps> = ({
   }, [basemap, customTileUrl]);
 
   useEffect(() => {
+    const ctrl = new AbortController();
     setLoading(true);
     api
-      .getLocations()
+      .getLocations(ctrl.signal)
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         setData(res);
         if (!activeFilter) {
           onTotalCountChange?.(res.totalWithLocation);
@@ -171,8 +187,17 @@ export const MapView: React.FC<MapViewProps> = ({
           setZoom(fitted.zoom);
         }
       })
-      .finally(() => setLoading(false));
+      .catch(() => {})
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoading(false);
+      });
+    return () => ctrl.abort();
   }, [reloadToken]);
+
+  useEffect(() => {
+    onClearSelection?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeFilter]);
 
   const maxPointCount = useMemo(
     () =>
@@ -319,9 +344,9 @@ export const MapView: React.FC<MapViewProps> = ({
   const hasValidCustomTile = Boolean(validateTileUrlTemplate(customTileUrl));
 
   // Sub-view: filtered timeline for a city or current map viewport bounding box
-  if (activeFilter) {
-    const timelineFilter: MediaFilterParams =
-      activeFilter.kind === 'city'
+  const timelineFilter: MediaFilterParams = useMemo(() => {
+    if (!activeFilter) return { namedLocationOnly: true };
+    return activeFilter.kind === 'city'
         ? { ...baseFilter, location: activeFilter.locationName }
         : {
             ...baseFilter,
@@ -331,6 +356,13 @@ export const MapView: React.FC<MapViewProps> = ({
             maxLng: activeFilter.bounds.maxLng,
           };
 
+  }, [activeFilter, baseFilter]);
+  useEffect(() => {
+    onExportFilter(timelineFilter);
+    return () => onExportFilter(null);
+  }, [timelineFilter, onExportFilter]);
+
+  if (activeFilter) {
     const headerLabel =
       activeFilter.kind === 'city'
         ? activeFilter.locationName
@@ -361,11 +393,14 @@ export const MapView: React.FC<MapViewProps> = ({
           filter={timelineFilter}
           density={density}
           reloadToken={reloadToken}
+          inlineMutation={inlineMutation}
           selectedIds={selectedIds}
-          keyboardSelectionEnabled
+          keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect}
           onSelectMultiple={onSelectMultiple}
           onReplaceSelection={onReplaceSelection}
+          onClearSelection={onClearSelection}
+          onLoadedItemsChange={onLoadedItemsChange}
           onOpenLightbox={onOpenLightbox}
           onBucketsLoaded={onBucketsLoaded}
           onContextMenuTile={onContextMenuTile}

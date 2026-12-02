@@ -157,7 +157,9 @@ export const SemanticSearchView: React.FC<SemanticSearchViewProps> = ({
       {loading ? (
         <div className="py-16 text-center space-y-2 text-sm text-zinc-500">
           <Sparkles className="w-6 h-6 text-purple-500 mx-auto animate-pulse" />
-          <div>正在使用本地 SigLIP2 模型检索匹配照片...</div>
+          <div>{aiStatus?.vectorLoadProgress != null
+            ? `正在准备语义索引 · ${aiStatus.vectorLoadProgress}%`
+            : '正在使用本地 SigLIP2 模型检索匹配照片…'}</div>
           {clipTask?.downloadMessage && (
             <div className="text-xs text-purple-500">
               {clipTask.downloadMessage}
@@ -180,13 +182,13 @@ export const SemanticSearchView: React.FC<SemanticSearchViewProps> = ({
               <div
                 key={media.id}
                 onContextMenu={(e) => onContextMenuTile?.(e, media, flatMedia)}
-                onClick={() => onOpenLightbox(media, flatMedia)}
                 className={`group relative aspect-square rounded-xl overflow-hidden bg-zinc-200 dark:bg-zinc-800 cursor-pointer transition-all ${
                   isSelected
                     ? 'ring-2 ring-blue-500 ring-offset-2 dark:ring-offset-zinc-950'
                     : ''
                 }`}
               >
+                <button type="button" aria-label={`打开 ${media.filename}`} className="absolute inset-0" onClick={() => onOpenLightbox(media, flatMedia)}>
                 <img
                   src={mediaThumbSmUrl(media.id, undefined, media.mtimeMs)}
                   alt={media.filename}
@@ -194,8 +196,11 @@ export const SemanticSearchView: React.FC<SemanticSearchViewProps> = ({
                   className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
                 />
 
+                </button>
                 <button
                   type="button"
+                  aria-label={`选择 ${media.filename}`}
+                  aria-pressed={isSelected}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleSelect(media.id, e.shiftKey, orderedIds);
@@ -209,12 +214,12 @@ export const SemanticSearchView: React.FC<SemanticSearchViewProps> = ({
                   <Check className="w-3.5 h-3.5" />
                 </button>
 
-                <div className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-black/65 text-white text-[10px] font-medium tabular-nums backdrop-blur-xs">
+                <div className="pointer-events-none absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-black/65 text-white text-[10px] font-medium tabular-nums backdrop-blur-xs">
                   匹配 {pct}%
                 </div>
 
                 {media.mediaType === 'video' && media.durationMs !== null && (
-                  <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] flex items-center gap-0.5">
+                  <div className="pointer-events-none absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] flex items-center gap-0.5">
                     <VideoIcon className="w-2.5 h-2.5" />
                     {formatDuration(media.durationMs)}
                   </div>

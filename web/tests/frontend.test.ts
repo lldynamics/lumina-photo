@@ -1,3 +1,4 @@
+import { intersectToolbarFilter } from '../src/lib/timelineFilter.ts';
 import { createHash } from 'node:crypto';
 import { fingerprintUpload } from '../src/lib/uploadFingerprint.ts';
 import assert from 'node:assert/strict';
@@ -7,9 +8,18 @@ import {
   formatBytes,
   formatDuration,
   formatMonthLabel,
+  mediaLiveBundleUrl,
+  mediaLiveVideoUrl,
+  mediaOriginalUrl,
   mediaVideoUrl,
   svgToDataUrl,
 } from '../src/lib/format.ts';
+import {
+  chooseShareBaseUrl,
+  isLoopbackHost,
+  isUnencryptedRemoteUrl,
+  shareQrMatchesLink,
+} from '../src/lib/shareUrl.ts';
 import { computeJustifiedLayout } from '../src/lib/justifiedLayout.ts';
 import {
   computeFitView,
@@ -137,21 +147,68 @@ describe('Frontend Core Utilities', () => {
     assert.equal(viewer.canShareAlbum, false);
   });
 
-  it('formats sizes, durations, video transcode URLs with seek offsets, and safe SVG data URLs', () => {
+  it('formats sizes, durations, public/private media URLs, and safe SVG data URLs', () => {
     assert.equal(formatBytes(0), '0 B');
     assert.equal(formatBytes(1536), '1.5 KB');
     assert.equal(formatDuration(65_000), '1:05');
     assert.equal(formatDuration(3_661_000), '1:01:01');
     assert.equal(formatMonthLabel('2025-05'), '2025年5月');
+    assert.equal(formatMonthLabel('1986~1986~'), '约 1986 年');
+    assert.equal(formatMonthLabel('1984~1988~'), '1984–1988 年');
+    assert.equal(formatMonthLabel('0000~0000~winter'), '年份不详 · 冬季');
 
-    assert.equal(mediaVideoUrl(42, false), '/api/media/42/video');
     assert.equal(
       mediaVideoUrl(42, true, undefined, 12.5),
       '/api/media/42/video?transcode=1&start=12.5',
     );
+    assert.equal(
+      mediaOriginalUrl(42, true, 'tok_abc', 1700000123456),
+      '/api/public/shares/tok_abc/media/42/original?download=1',
+    );
+    assert.equal(
+      mediaLiveBundleUrl(42, 'tok_abc'),
+      '/api/public/shares/tok_abc/media/42/live-bundle',
+    );
+    assert.equal(
+      mediaLiveVideoUrl(42, 'tok_abc', { transcode: true }),
+      '/api/public/shares/tok_abc/media/42/live-video?transcode=1',
+    );
     const dataUrl = svgToDataUrl('<svg><rect/></svg>');
     assert.ok(dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'));
     assert.ok(dataUrl.includes('%3Csvg%3E'));
+  });
+
+  it('preserves remote HTTPS or VPN share origins and matches QR codes safely', () => {
+    const lan = 'http://192.168.1.9:3840';
+    assert.equal(isLoopbackHost('127.0.0.1'), true);
+    assert.equal(isLoopbackHost('127.0.1.1'), true);
+    assert.equal(isLoopbackHost('[::1]'), true);
+    assert.equal(isLoopbackHost('192.168.1.50'), false);
+
+    assert.equal(chooseShareBaseUrl('https://photos.example', lan), 'https://photos.example');
+    assert.equal(chooseShareBaseUrl('https://localhost:3840', lan), 'https://localhost:3840');
+    assert.equal(
+      chooseShareBaseUrl('https://localhost:3840', lan, 'https://photos.example'),
+      'https://photos.example',
+    );
+    assert.equal(
+      chooseShareBaseUrl('http://localhost:3840', lan, 'https://photos.example'),
+      'https://photos.example',
+    );
+    assert.equal(
+      chooseShareBaseUrl('https://remote.example', lan, 'https://photos.example'),
+      'https://remote.example',
+    );
+    assert.equal(chooseShareBaseUrl('http://100.70.1.2:3840', lan), 'http://100.70.1.2:3840');
+    assert.equal(chooseShareBaseUrl('http://localhost:3840', lan), lan);
+    assert.equal(chooseShareBaseUrl('http://[::1]:3840', null), 'http://[::1]:3840');
+    assert.equal(shareQrMatchesLink('https://photos.example', lan), false);
+    assert.equal(shareQrMatchesLink(lan, lan), true);
+    assert.equal(shareQrMatchesLink(lan, null), false);
+    assert.equal(shareQrMatchesLink(lan, 'invalid'), false);
+    assert.equal(isUnencryptedRemoteUrl(lan), true);
+    assert.equal(isUnencryptedRemoteUrl('http://localhost:3840'), false);
+    assert.equal(isUnencryptedRemoteUrl('https://photos.example'), false);
   });
 
   it('traverses and flattens folder album trees cleanly', () => {
@@ -279,12 +336,56 @@ describe('Frontend Core Utilities', () => {
     assert.ok(fit.centerLng > 118 && fit.centerLng < 120);
     assert.ok(fit.zoom >= 3 && fit.zoom <= 10);
   });
+
+  it('fingerprints each upload part and separates equal-sized files with different middle bytes', async () => {
+    const a = new Blob(['aabbcc']),
+      b = new Blob(['aaxxcc']);
+    const first = await fingerprintUpload(a, 2),
+      second = await fingerprintUpload(b, 2);
+    assert.deepEqual(
+      first.chunkHashes,
+      ['aa', 'bb', 'cc'].map((part) => createHash('sha256').update(part).digest('hex')),
+    );
+    assert.notEqual(first.fingerprint, second.fingerprint);
+    assert.deepEqual(first, await fingerprintUpload(a, 2));
+  });
 });
 
-it('fingerprints each upload part and separates equal-sized files with different middle bytes', async () => {
-  const a = new Blob(['aabbcc']), b = new Blob(['aaxxcc']);
-  const first = await fingerprintUpload(a, 2), second = await fingerprintUpload(b, 2);
-  assert.deepEqual(first.chunkHashes, ['aa','bb','cc'].map(part => createHash('sha256').update(part).digest('hex')));
-  assert.notEqual(first.fingerprint, second.fingerprint);
-  assert.deepEqual(first, await fingerprintUpload(a, 2));
+it('intersects toolbar conditions without widening the saved album or mutating it', () => {
+  const saved = { mediaType: 'photo', minRating: 5, search: '京都', personId: 3 } as const;
+  assert.deepEqual(intersectToolbarFilter(saved, { mediaType: 'video', minRating: 2, search: '秋' }), {
+    ...saved, matchNone: true, search: '京都 秋',
+  });
+  assert.deepEqual(intersectToolbarFilter(saved, { mediaType: 'photo', minRating: 1 }), saved);
+  assert.equal(saved.search, '京都');
+});
+
+it('refreshes metadata independently, discards superseded responses and clears outstanding requests on reset', async () => {
+  const { ResourceRefresh } = await import('../src/lib/resourceRefresh.ts');
+  const requests = new ResourceRefresh();
+  const values: string[] = [], errors: unknown[] = [];
+  const apply = (value: string) => values.push(value);
+  const fail = (error: unknown) => errors.push(error);
+  let resolveOld!: (value: string) => void;
+  let oldSignal!: AbortSignal;
+  const old = requests.load('albums', signal => {
+    oldSignal = signal;
+    return new Promise<string>(resolve => { resolveOld = resolve; });
+  }, apply, fail);
+  await Promise.all([
+    requests.load('albums', async () => 'new albums', apply, fail),
+    requests.load('folders', async () => { throw new Error('temporarily offline'); }, apply, fail),
+    requests.load('tags', async () => 'tags', apply, fail),
+  ]);
+  assert.ok(oldSignal.aborted);
+  resolveOld('stale albums');
+  await old;
+  assert.deepEqual(values, ['new albums', 'tags']);
+  assert.equal(errors.length, 1);
+  let rejectOld!: (error: Error) => void;
+  const pending = requests.load('tags', () => new Promise<string>((_, reject) => { rejectOld = reject; }), apply, fail);
+  requests.cancelAll();
+  rejectOld(new Error('response from previous account'));
+  await pending;
+  assert.equal(errors.length, 1);
 });

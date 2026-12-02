@@ -10,21 +10,24 @@ import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import { reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
 import type { ScanProgressEvent } from '../types.js';
-import { invalidateFolderTreeCache } from './folderAlbums.js';
-import { isPathCoveredByRule, listFolderPrivacyRules } from './folderPrivacy.js';
+import {
+  clearDeletedFoldersForActiveWrite,
+  invalidateFolderTreeCache,
+} from './folderAlbums.js';
+import { FolderPrivacyUnavailableError, isPathCoveredByRule, listFolderPrivacyRules } from './folderPrivacy.js';
 import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFile } from './formats.js';
 import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { resolveSafeMediaPath } from './osTrash.js';
-import { computeFullHash } from './dedup.js';
-import { computeQuickHash } from './hash.js';
+import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
 import {
   deleteCachedThumbs,
   generateSmallThumbAndHash,
   getSmallThumbPath,
 } from './imagePipeline.js';
-import { extractMediaMetadata } from './metadata.js';
-import { probeVideo } from './videoPipeline.js';
+import { extractMediaMetadata, isLikelyLivePhotoPair, readPhotoDateForMigration } from './metadata.js';
 import sharp from 'sharp';
+
+export const LEGACY_MOVE_RECOVERY_MESSAGE = '发现旧版暂存的原相册，请在图库目录中显示隐藏文件并核对';
 
 interface DiscoveredFile {
   absPath: string;
@@ -33,7 +36,7 @@ interface DiscoveredFile {
   filename: string;
   stemLower: string;
   classified: ClassifiedFile;
-  stat: fs.Stats;
+  stat: fs.BigIntStats;
 }
 
 interface PairedDiscoveredFile extends DiscoveredFile {
@@ -43,7 +46,19 @@ interface PairedDiscoveredFile extends DiscoveredFile {
   livePhotoSize: number | null;
 }
 
+type PendingLivePair = {
+  photo: DiscoveredFile;
+  movie: DiscoveredFile;
+  movieId: number;
+  motionHash: string;
+};
+
 interface ExistingMediaSummary {
+  fileKey: string | null;
+  fileRevision: string | null;
+  createdAt: string;
+  liveSplit: boolean;
+  legacyDateCheck: boolean;
   motionHash: string | null;
   motionMtime: number | null;
   id: number;
@@ -57,10 +72,35 @@ interface ExistingMediaSummary {
   livePhotoRelPath: string | null;
   livePhotoSize: number | null;
   deletedAt: string | null;
+  missingSince: string | null;
+  updatedAt: string;
+}
+
+interface ScanOptions {
+  forcePrune?: boolean;
+  beforeScan?: () => boolean | Promise<boolean>;
+  changedPaths?: string[];
+}
+
+interface WatchScope {
+  folder: string;
+  stems: Set<string>;
+}
+
+function mediaStem(filename: string): string {
+  return path.parse(filename).name.toLowerCase();
 }
 
 function toPosixRel(rel: string): string {
   return rel.split(path.sep).join('/');
+}
+
+function isConfirmedAbsent(file: string): boolean {
+  try {
+    return fs.lstatSync(file, { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
 }
 
 function isSubdirIgnored(name: string): boolean {
@@ -106,6 +146,7 @@ export class ScanManager extends EventEmitter {
   private lastEmitTs = 0;
   private phashBackfillCursor = 0;
   private currentFileContext: { libraryId: number; folderPath: string } | null = null;
+  private activePrivateWorkerCount = 0;
 
   private state: ScanProgressEvent = {
     status: 'idle',
@@ -127,23 +168,32 @@ export class ScanManager extends EventEmitter {
     this.cfg = cfg;
   }
 
+  private isContextPrivate(
+    libraryId: number,
+    folderPath: string,
+    rules = listFolderPrivacyRules(this.db),
+  ): boolean {
+    return rules.some(
+      (r) =>
+        (r.isLocked || r.isExcluded) &&
+        isPathCoveredByRule(libraryId, folderPath, r),
+    );
+  }
+
   getState(): ScanProgressEvent {
     const watchWarnings = Array.from(
       this.watchWarnings,
       ([libraryId, message]) => ({ libraryId, message }),
     );
     let currentFile = this.state.currentFile;
-    if (currentFile && this.currentFileContext) {
-      const ctx = this.currentFileContext;
-      const rules = listFolderPrivacyRules(this.db);
-      if (
-        rules.some(
-          (r) =>
-            (r.isLocked || r.isExcluded) &&
-            isPathCoveredByRule(ctx.libraryId, ctx.folderPath, r),
-        )
-      ) {
+    if (currentFile) {
+      if (this.activePrivateWorkerCount > 0) {
         currentFile = null;
+      } else if (this.currentFileContext) {
+        const ctx = this.currentFileContext;
+        if (this.isContextPrivate(ctx.libraryId, ctx.folderPath)) {
+          currentFile = null;
+        }
       }
     }
     return { ...this.state, currentFile, watchWarnings };
@@ -205,17 +255,25 @@ export class ScanManager extends EventEmitter {
     const now = Date.now();
     if (!force && now - this.lastEmitTs < 250) return;
     this.lastEmitTs = now;
-    this.emit('progress', this.getState());
+    try {
+      this.emit('progress', this.getState());
+    } catch (error) {
+      if (!(error instanceof FolderPrivacyUnavailableError)) throw error;
+    }
   }
 
   queueLibraryScan(
     libraryId: number,
-    opts?: { forcePrune?: boolean },
+    opts?: ScanOptions,
   ): Promise<void> {
-    const task = this.scanQueue.then(() =>
-      this.runLibraryScan(libraryId, opts),
-    );
+    const task = this.scanQueue.then(async () => {
+      if (opts?.beforeScan && !await opts.beforeScan()) return;
+      return this.runLibraryScan(libraryId, opts);
+    });
     this.scanQueue = task.catch((err) => {
+      this.state = { ...this.state, status: 'idle', currentFile: null, message: '扫描未完成，请稍后重试' };
+      this.currentFileContext = null;
+      this.emitProgress(true);
       console.error(`[scanner] Library ${libraryId} scan failed:`, err);
     });
     return task;
@@ -293,15 +351,23 @@ export class ScanManager extends EventEmitter {
       this.emitProgress(true);
     };
     try {
-      const scheduleRescan = () => {
+      let paths = new Set<string>();
+      let fullScan = false;
+      const scheduleRescan = (file?: string) => {
         if (this.isWatchSuppressed(libraryId)) return;
         const existing = this.rescanTimers.get(libraryId);
         if (existing) clearTimeout(existing);
+        else { paths = new Set(); fullScan = false; }
+        if (!file || paths.size >= 256) fullScan = true;
+        else paths.add(path.resolve(rootPath, file));
         const timer = setTimeout(() => {
           this.rescanTimers.delete(libraryId);
           if (this.isWatchSuppressed(libraryId)) return;
           invalidateFolderTreeCache(rootPath);
-          this.queueLibraryScan(libraryId).catch(() => {});
+          const changedPaths = fullScan ? undefined : Array.from(paths);
+          void this.queueLibraryScan(libraryId, { changedPaths, beforeScan: () =>
+            this.watchedRoots.get(libraryId)?.path === rootPath && !this.isWatchSuppressed(libraryId),
+          }).catch(() => {});
         }, process.platform === 'darwin' ? 2700 : 1500);
         this.rescanTimers.set(libraryId, timer);
       };
@@ -313,10 +379,9 @@ export class ScanManager extends EventEmitter {
 
       if (process.platform === 'darwin') {
         // One recursive FSEvents subscription leaves individual originals free to eject.
-        const watcher = fs.watch(rootPath, { recursive: true }, (event, relative) => {
+        const watcher = fs.watch(rootPath, { recursive: true }, (_event, relative) => {
           if (relative?.split(path.sep).some(isIgnoredEntryName)) return;
-          if (event === 'rename') onDirChange();
-          else scheduleRescan();
+          scheduleRescan(relative ?? undefined);
         });
         this.watchers.set(libraryId, watcher);
         watcher.on('error', err => {
@@ -335,7 +400,7 @@ export class ScanManager extends EventEmitter {
       });
       watcher.on('add', scheduleRescan);
       watcher.on('change', scheduleRescan);
-      watcher.on('unlink', scheduleRescan);
+      watcher.on('unlink', onDirChange);
       watcher.on('addDir', onDirChange);
       watcher.on('unlinkDir', onDirChange);
       this.watchers.set(libraryId, watcher);
@@ -393,7 +458,42 @@ export class ScanManager extends EventEmitter {
     await this.thumbnailJob;
   }
 
-  private async walkLibrary(rootPath: string): Promise<{
+  private async watchScope(libraryId: number, rootPath: string, paths: string[]): Promise<WatchScope | undefined> {
+    const realRoot = await fsPromises.realpath(rootPath);
+    const elsewhere = this.db.prepare(`SELECT 1 FROM media WHERE library_id=? AND indexed_file_key=?
+      AND rel_path<>? AND deleted_at IS NULL LIMIT 1`);
+    const sameContent = this.db.prepare(`SELECT rel_path FROM media WHERE quick_hash=? AND file_size=?
+      AND library_id=? AND rel_path<>? AND deleted_at IS NULL LIMIT 33`);
+    const existing = this.db.prepare('SELECT indexed_file_key FROM media WHERE library_id=? AND rel_path=?');
+    let scope: WatchScope | undefined;
+    for (const file of paths) {
+      const rel = toPosixRel(path.relative(rootPath, file));
+      const parts = rel.split('/');
+      if (!rel || parts.some(isSubdirIgnored) || path.isAbsolute(rel)) return;
+      const realFile = await fsPromises.realpath(file).catch(() => null);
+      // Missing entries, directories, symlinks and moves need a complete reconciliation.
+      if (!realFile || toPosixRel(path.relative(realRoot, realFile)) !== rel) return;
+      const stat = await fsPromises.lstat(file).catch(() => null);
+      if (!stat?.isFile()) return;
+      const name = parts.pop()!;
+      const folder = parts.join('/');
+      if (scope && scope.folder !== folder) return;
+      scope ??= { folder, stems: new Set() };
+      if (!classifyFile(name)) continue;
+      scope.stems.add(mediaStem(name));
+      const fileKey = `${stat.dev}:${stat.ino}`;
+      if (existing.get(libraryId, rel)?.indexed_file_key === fileKey) continue;
+      if (stat.ino && elsewhere.get(libraryId, fileKey, rel)) return;
+      // A cross-volume move can change the inode and deliver the destination event first.
+      const quick = await computeQuickHash(file, stat.size).catch(() => null);
+      if (!quick) return;
+      const matches = sameContent.all(quick, stat.size, libraryId, rel);
+      if (matches.length > 32 || matches.some(row => isConfirmedAbsent(path.join(rootPath, String(row.rel_path))))) return;
+    }
+    return scope;
+  }
+
+  private async walkLibrary(rootPath: string, scope?: WatchScope): Promise<{
     byDir: Map<string, DiscoveredFile[]>;
     failedDirs: string[];
     legacyMoves: string[];
@@ -423,6 +523,7 @@ export class ScanManager extends EventEmitter {
       for (const d of dirents) {
         if (d.isSymbolicLink()) continue;
         if (d.isDirectory()) {
+          if (scope) continue;
           const nextAbs = path.join(absDir, d.name);
           const nextRel = relDir ? `${relDir}/${d.name}` : d.name;
           if (isSubdirIgnored(d.name)) {
@@ -435,10 +536,11 @@ export class ScanManager extends EventEmitter {
           }
           await walk(nextAbs, nextRel);
         } else if (d.isFile()) {
+          if (scope && !scope.stems.has(mediaStem(d.name))) continue;
           const classified = classifyFile(d.name);
           if (!classified) continue;
           const absFile = path.join(absDir, d.name);
-          const stat = await fsPromises.stat(absFile).catch(() => null);
+          const stat = await fsPromises.lstat(absFile, { bigint: true }).catch(() => null);
           if (!stat || !stat.isFile()) continue;
 
           const relFile = toPosixRel(path.relative(rootResolved, absFile));
@@ -461,13 +563,16 @@ export class ScanManager extends EventEmitter {
       }
     };
 
-    await walk(rootResolved, '');
+    if (scope) await walk(path.join(rootResolved, scope.folder), scope.folder);
+    else await walk(rootResolved, '');
     return { byDir, failedDirs, rootFailed, legacyMoves };
   }
 
   private async pairLivePhotos(
     filesInDir: DiscoveredFile[],
     existingMap: Map<string, ExistingMediaSummary>,
+    pendingPairs: PendingLivePair[],
+    canAbsorbMovie: (id: number) => boolean,
   ): Promise<PairedDiscoveredFile[]> {
     const byStem = new Map<string, DiscoveredFile[]>();
     for (const f of filesInDir) {
@@ -485,21 +590,27 @@ export class ScanManager extends EventEmitter {
       if (!pair) continue;
       const { photo, mov } = pair;
 
-      // A previously indexed independent movie may carry its own albums, dates and face labels.
-      if (existingMap.has(mov.relPath) && existingMap.get(photo.relPath)?.livePhotoRelPath !== mov.relPath) continue;
-
       const prev = existingMap.get(photo.relPath);
-      const known = prev?.livePhotoRelPath === mov.relPath && prev.livePhotoSize === mov.stat.size &&
-        prev.motionMtime === mov.stat.mtimeMs ? prev.motionHash : null;
-      if (!known) {
-        const probe = await probeVideo(mov.absPath).catch(() => null);
-        if (!probe || (probe.contentIdentifier == null && (probe.durationMs == null || probe.durationMs > 6500))) continue;
+      if (prev?.liveSplit) continue;
+      const independentMovie = prev?.livePhotoRelPath !== mov.relPath ? existingMap.get(mov.relPath) : undefined;
+      if (independentMovie && !canAbsorbMovie(independentMovie.id)) continue;
+      const known = prev?.livePhotoRelPath === mov.relPath && prev.livePhotoSize === Number(mov.stat.size) &&
+        prev.mtimeMs === Math.round(fileMtimeMs(photo.stat)) && prev.fileKey === `${photo.stat.dev}:${photo.stat.ino}` &&
+        prev.motionMtime === fileMtimeMs(mov.stat) ? prev.motionHash : null;
+      if (!known && !await isLikelyLivePhotoPair(photo.absPath, mov.absPath)) continue;
+      let motionHash = known;
+      if (!motionHash) {
+        const identity = await fileIdentity(mov.absPath).catch(() => null);
+        if (!identity || fileRevision(identity.stat) !== fileRevision(mov.stat)) continue;
+        motionHash = identity.hash;
       }
-      const motionHash = known ?? await computeFullHash(mov.absPath).catch(() => null);
-      if (!motionHash) continue;
+      if (independentMovie) {
+        pendingPairs.push({ photo, movie: mov, movieId: independentMovie.id, motionHash });
+        continue;
+      }
       consumedVideos.add(mov.relPath);
-      result.push({ ...photo, livePhotoRelPath: mov.relPath, livePhotoSize: mov.stat.size,
-        motionHash, motionMtime: mov.stat.mtimeMs });
+      result.push({ ...photo, livePhotoRelPath: mov.relPath, livePhotoSize: Number(mov.stat.size),
+        motionHash, motionMtime: fileMtimeMs(mov.stat) });
     }
 
     const pairedRelPaths = new Set(result.map((r) => r.relPath));
@@ -519,7 +630,7 @@ export class ScanManager extends EventEmitter {
 
   private async runLibraryScan(
     libraryId: number,
-    opts?: { forcePrune?: boolean },
+    opts?: ScanOptions,
   ): Promise<void> {
     await recoverFolderMoves(this.db, libraryId);
     const lib = this.db
@@ -580,6 +691,24 @@ export class ScanManager extends EventEmitter {
 
     invalidateFolderTreeCache(rootPath);
 
+    const privacyRulesSnapshot = listFolderPrivacyRules(this.db);
+    const missingProtectedRules = privacyRulesSnapshot.filter(rule => {
+      if (rule.libraryId !== libraryId || (!rule.isLocked && !rule.isExcluded) || !rule.folderPath) return false;
+      try { return !fs.lstatSync(path.join(rootPath, rule.folderPath)).isDirectory(); }
+      catch { return true; }
+    });
+    if (missingProtectedRules.length) {
+      const folders = this.db.prepare('SELECT DISTINCT folder_path FROM media WHERE library_id = ?').all(libraryId);
+      if (folders.some(row => missingProtectedRules.some(rule => isPathCoveredByRule(libraryId, String(row.folder_path ?? ''), rule)))) {
+        this.state = { ...this.state, status: 'idle', libraryId, libraryName: lib.name, currentFile: null,
+          message: '受保护文件夹不在原位置，已暂停索引以保留隐私规则；请先核对并恢复文件夹位置' };
+        this.emitProgress(true);
+        return;
+      }
+    }
+    const scope = !reconnect && !opts?.forcePrune && opts?.changedPaths?.length
+      ? await this.watchScope(libraryId, rootPath, opts.changedPaths) : undefined;
+    if (scope && !scope.stems.size) return;
     this.state = {
       status: 'scanning',
       libraryId,
@@ -595,17 +724,21 @@ export class ScanManager extends EventEmitter {
     };
     this.emitProgress(true);
 
+    // Only an observed addition/change can take the scoped path. The disk walk includes
+    // all siblings with the same stem so Live Photo pairing can reuse its catalog history.
+    const scopedWalk = scope ? await this.walkLibrary(rootPath, scope) : undefined;
+    const scopedFiles = scope && scopedWalk ? (scopedWalk.byDir.get(scope.folder) ?? []).map(file => file.relPath) : undefined;
     const existingRows = this.db
       .prepare(
         `
-        SELECT id, rel_path, folder_path, filename, file_size, media.mtime_ms,
-               quick_hash, full_hash, live_photo_rel_path, live_photo_size, deleted_at, missing_since,
+        SELECT id, rel_path, folder_path, filename, file_size, media.mtime_ms, indexed_file_key, indexed_file_revision, created_at, live_split, legacy_date_check,
+               quick_hash, full_hash, live_photo_rel_path, live_photo_size, deleted_at, missing_since, updated_at,
                lf.motion_hash, lf.mtime_ms AS motion_mtime
         FROM media LEFT JOIN live_fingerprints lf ON lf.media_id=media.id
-        WHERE library_id = ?
+        WHERE library_id = ? ${scopedFiles ? 'AND rel_path IN (SELECT value FROM json_each(?))' : ''}
         `,
       )
-      .all(libraryId) as Array<{
+      .iterate(...(scopedFiles ? [libraryId, JSON.stringify(scopedFiles)] : [libraryId])) as Iterable<{
       id: number | bigint;
       rel_path: string;
       folder_path: string;
@@ -618,16 +751,21 @@ export class ScanManager extends EventEmitter {
       live_photo_size: number | bigint | null;
       deleted_at: string | null;
       missing_since: string | null;
+      updated_at: string;
       motion_hash: string | null;
       motion_mtime: number | null;
+      indexed_file_key: string | null;
+      indexed_file_revision: string | null;
+      created_at: string;
+      live_split: number;
+      legacy_date_check: number;
     }>;
 
     const existingMap = new Map<string, ExistingMediaSummary>();
-    const previouslyMissing = new Map<string, number>();
+    const previouslyMissing: ExistingMediaSummary[] = [];
 
     for (const r of existingRows) {
-      if (r.missing_since) previouslyMissing.set(r.rel_path, toNumber(r.id));
-      existingMap.set(r.rel_path, {
+      const row: ExistingMediaSummary = {
         id: toNumber(r.id),
         relPath: r.rel_path,
         folderPath: r.folder_path,
@@ -636,16 +774,25 @@ export class ScanManager extends EventEmitter {
         mtimeMs: toNumber(r.mtime_ms),
         quickHash: r.quick_hash,
         fullHash: r.full_hash,
+        fileKey: r.indexed_file_key,
+        fileRevision: r.indexed_file_revision,
+        createdAt: r.created_at,
+        liveSplit: Boolean(r.live_split),
+        legacyDateCheck: Boolean(r.legacy_date_check),
         motionHash: r.motion_hash,
         motionMtime: r.motion_mtime,
         livePhotoRelPath: r.live_photo_rel_path,
         livePhotoSize:
           r.live_photo_size === null ? null : toNumber(r.live_photo_size),
         deletedAt: r.deleted_at,
-      });
+        missingSince: r.missing_since,
+        updatedAt: r.updated_at,
+      };
+      if (row.missingSince !== null) previouslyMissing.push(row);
+      existingMap.set(row.relPath, row);
     }
 
-    const { byDir, failedDirs, rootFailed, legacyMoves } = await this.walkLibrary(rootPath);
+    const { byDir, failedDirs, rootFailed, legacyMoves } = scopedWalk ?? await this.walkLibrary(rootPath);
     if (rootFailed) {
       console.warn(
         `[scanner] Root directory read failed (offline/permission), aborting scan safely: ${rootPath}`,
@@ -667,6 +814,7 @@ export class ScanManager extends EventEmitter {
       );
     };
 
+    const legacyDates: Array<{ id: number; file: DiscoveredFile }> = [];
     const seenRelPaths = new Set<string>();
     const changedMotions: PairedDiscoveredFile[] = [];
     const pendingUpserts: Array<{
@@ -675,15 +823,29 @@ export class ScanManager extends EventEmitter {
     }> = [];
 
     const trashProof = this.db.prepare('SELECT primary_hash,motion_hash,primary_stamp,motion_stamp FROM trash_fingerprints WHERE media_id=?');
+    const pendingPairs: PendingLivePair[] = [];
+    const standaloneMovie = this.db.prepare(`SELECT 1 FROM media m WHERE m.id=? AND m.media_type='video'
+      AND m.deleted_at IS NULL AND m.notes IS NULL AND NOT m.is_favorite AND NOT m.rating AND NOT m.is_organized
+      AND NOT m.manual_location AND m.time_source!='manual' AND m.estimated_period IS NULL AND m.scan_date IS NULL
+      AND NOT EXISTS (SELECT 1 FROM album_media WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM media_tags WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM albums WHERE cover_media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM folder_covers WHERE cover_media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM share_media WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM media_faces WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM media_ai_state WHERE media_id=m.id AND ocr_text IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM media p WHERE p.library_id=m.library_id AND p.live_photo_rel_path=m.rel_path)`);
+    const canAbsorbMovie = (id: number) => Boolean(standaloneMovie.get(id));
     for (const filesInDir of byDir.values()) {
-      const paired = await this.pairLivePhotos(filesInDir, existingMap);
+      const paired = await this.pairLivePhotos(filesInDir, existingMap, pendingPairs, canAbsorbMovie);
+      const independentMovies = new Set(paired.filter(file => file.classified.mediaType === 'video').map(file => file.relPath));
       for (const f of paired) {
         seenRelPaths.add(f.relPath);
         this.state.scannedFiles++;
         this.state.currentFile = f.filename;
         this.currentFileContext = { libraryId, folderPath: f.folderPath };
 
-        const mtimeMs = Math.round(f.stat.mtimeMs);
+        const mtimeMs = Math.round(fileMtimeMs(f.stat));
         const prev = existingMap.get(f.relPath);
         if (prev?.deletedAt) {
           const saved = trashProof.get(prev.id);
@@ -693,7 +855,7 @@ export class ScanManager extends EventEmitter {
           try {
             const expected = saved?.primary_hash ?? prev.fullHash;
             replaced = expected ? !await matchesTrashHash(this.db, prev.id, 'primary', f.absPath, String(expected), saved?.primary_stamp, opts?.forcePrune)
-              : prev.fileSize !== f.stat.size || Boolean(prev.quickHash && await computeQuickHash(f.absPath, f.stat.size) !== prev.quickHash);
+              : prev.fileSize !== Number(f.stat.size) || Boolean(prev.quickHash && await computeQuickHash(f.absPath, Number(f.stat.size)) !== prev.quickHash);
             if (!replaced && f.livePhotoRelPath) {
               const motion = saved?.motion_hash ?? prev.motionHash;
               replaced = !prev.livePhotoRelPath || Boolean(motion &&
@@ -709,22 +871,38 @@ export class ScanManager extends EventEmitter {
         }
         if (f.motionHash && (f.motionHash !== prev?.motionHash || f.motionMtime !== prev?.motionMtime)) changedMotions.push(f);
         if (prev) {
-          // Keep the relationship during a partial scan. Only confirmed cleanup can drop an absent motion file.
-          if (prev.livePhotoRelPath && !f.livePhotoRelPath && (!opts?.forcePrune || reconnect || failedDirs.length)) {
-            f.livePhotoRelPath = prev.livePhotoRelPath;
-            f.livePhotoSize = prev.livePhotoSize;
-          }
-          if (prev.fileSize === f.stat.size) {
-            let samePrimary = prev.mtimeMs === mtimeMs;
-            if (!samePrimary && (prev.fullHash || prev.quickHash)) {
-              samePrimary = prev.fullHash
-                ? await computeFullHash(f.absPath).catch(() => null) === prev.fullHash
-                : await computeQuickHash(f.absPath, f.stat.size).catch(() => null) === prev.quickHash;
+          if (prev.fileSize === Number(f.stat.size)) {
+            const fileKey = `${f.stat.dev}:${f.stat.ino}`;
+            const revision = fileRevision(f.stat);
+            const originalIndexTime = Date.parse(prev.createdAt);
+            let samePrimary = prev.fileRevision !== null
+              ? prev.fileRevision === revision
+              : prev.mtimeMs === mtimeMs && prev.fileKey === fileKey &&
+                Number(f.stat.ctimeMs) <= originalIndexTime;
+            if (!samePrimary && prev.fullHash) {
+              const identity = await fileIdentity(f.absPath).catch(() => null);
+              samePrimary = identity !== null && fileRevision(identity.stat) === revision &&
+                identity.hash === prev.fullHash;
+            } else if (!samePrimary && prev.quickHash && Number(f.stat.size) <= COMPLETE_QUICK_HASH_MAX_BYTES) {
+              samePrimary = await computeQuickHash(f.absPath, Number(f.stat.size)).catch(() => null) === prev.quickHash;
+            }
+            if (samePrimary && prev.fileRevision !== revision) {
+              const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
+              if (!current?.isFile() || fileRevision(current) !== revision) continue;
             }
             if (samePrimary) {
-              if (prev.livePhotoRelPath !== f.livePhotoRelPath || prev.livePhotoSize !== f.livePhotoSize || prev.mtimeMs !== mtimeMs) {
-                this.db.prepare('UPDATE media SET mtime_ms=?, live_photo_rel_path=?, live_photo_size=?, updated_at=? WHERE id=?')
-                  .run(mtimeMs, f.livePhotoRelPath, f.livePhotoSize, new Date().toISOString(), prev.id);
+              // Keep the relationship during a partial scan. Only confirmed cleanup can drop an absent motion file.
+              if (!prev.liveSplit && prev.livePhotoRelPath && !f.livePhotoRelPath && !independentMovies.has(prev.livePhotoRelPath) && (!opts?.forcePrune || reconnect || failedDirs.length)) {
+                f.livePhotoRelPath = prev.livePhotoRelPath;
+                f.livePhotoSize = prev.livePhotoSize;
+              }
+              if (prev.legacyDateCheck) legacyDates.push({ id: prev.id, file: f });
+              if (prev.fileRevision !== revision || prev.fileKey !== fileKey || prev.livePhotoRelPath !== f.livePhotoRelPath || prev.livePhotoSize !== f.livePhotoSize || prev.mtimeMs !== mtimeMs) {
+                this.db.prepare('UPDATE media SET indexed_file_key=?, indexed_file_revision=?, mtime_ms=?, live_photo_rel_path=?, live_photo_size=?, updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL')
+                  .run(fileKey, revision, mtimeMs, f.livePhotoRelPath, f.livePhotoSize, new Date().toISOString(), prev.id, libraryId, f.relPath, prev.updatedAt);
+                if (!f.livePhotoRelPath) {
+                  this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(prev.id);
+                }
                 this.state.updatedFiles++;
               }
               continue;
@@ -741,23 +919,49 @@ export class ScanManager extends EventEmitter {
     }
 
     if (!stillMounted()) return;
+    if (legacyDates.length) {
+      const fixDate = this.db.prepare(`UPDATE media SET taken_at=?, taken_at_ts=?, month_bucket=?, day_bucket=?,
+        time_source='exif', legacy_date_check=0, updated_at=? WHERE id=? AND rel_path=? AND deleted_at IS NULL
+        AND time_source IN ('mtime','filename') AND legacy_date_check=1`);
+      const checked = this.db.prepare('UPDATE media SET legacy_date_check=0 WHERE id=? AND rel_path=?');
+      await mapWithConcurrency(legacyDates, Math.min(4, this.cfg.scanConcurrency), async ({ id, file }) => {
+        try {
+          const date = await readPhotoDateForMigration(file.absPath);
+          const current = await fsPromises.lstat(file.absPath, { bigint: true });
+          if (!current.isFile() || fileRevision(current) !== fileRevision(file.stat) || !stillMounted()) return;
+          if (date) {
+            if (fixDate.run(date.takenAt, date.takenAtTs, date.monthBucket, date.dayBucket,
+              new Date().toISOString(), id, file.relPath).changes) this.state.updatedFiles++;
+          } else checked.run(id, file.relPath);
+        } catch {
+          // Keep the migration pending until the file and its metadata can be read.
+        }
+      });
+    }
     if (known?.root_identity !== identity && (seenRelPaths.size || existingMap.size === 0)) {
       this.db.prepare('UPDATE libraries SET root_identity = ? WHERE id = ?').run(identity, libraryId);
     }
-    withTransaction(this.db, () => {
-      const clear = this.db.prepare('UPDATE media SET missing_since = NULL WHERE id = ?');
-      for (const [rel, id] of previouslyMissing) if (seenRelPaths.has(rel)) clear.run(id);
-    });
+    if (previouslyMissing.length > 0) {
+      const clear = this.db.prepare(`UPDATE media SET missing_since = NULL
+        WHERE id = ? AND library_id = ? AND rel_path = ? AND missing_since = ?`);
+      withTransaction(this.db, () => {
+        for (const row of previouslyMissing) {
+          if (seenRelPaths.has(row.relPath)) clear.run(row.id, libraryId, row.relPath, row.missingSince);
+        }
+      });
+    }
 
     // Identify missing rows on disk (excluding unreadable subdirectories)
     const missingById = new Map<number, ExistingMediaSummary>();
     const missingBySignature = new Map<string, ExistingMediaSummary[]>();
 
+    const existingRowsById = new Map([...existingMap.values()].map(row => [row.id, row]));
+    const changedIds = new Set(pendingUpserts.map(item => item.existingId));
     if (fs.existsSync(rootPath)) {
       for (const [relPath, row] of existingMap.entries()) {
-        if (seenRelPaths.has(relPath)) continue;
-        if (isInsideFailedDir(row.folderPath)) continue;
-        missingById.set(row.id, row);
+        const present = seenRelPaths.has(relPath);
+        if ((present && !changedIds.has(row.id)) || isInsideFailedDir(row.folderPath)) continue;
+        if (!present) missingById.set(row.id, row);
         if (row.quickHash && !row.deletedAt) {
           const sig = `${row.fileSize}:${row.quickHash}`;
           const list = missingBySignature.get(sig) ?? [];
@@ -777,86 +981,100 @@ export class ScanManager extends EventEmitter {
     const relocateStmt = this.db.prepare(`
       UPDATE media
       SET missing_since = NULL, rel_path = ?, folder_path = ?, filename = ?, mtime_ms = ?,
-          live_photo_rel_path = ?, live_photo_size = ?, is_screenshot = ?, updated_at = ?
+          live_photo_rel_path = ?, live_photo_size = ?, is_screenshot = ?, updated_at = ?, full_hash = ?, indexed_file_key = ?, indexed_file_revision = ?
       WHERE id = ?
     `);
 
-    if (missingBySignature.size > 0 && pendingUpserts.some((u) => u.existingId === null)) {
-      const brandNew = pendingUpserts.filter((u) => u.existingId === null);
-      const hashedNew = await mapWithConcurrency(
-        brandNew,
-        Math.min(8, this.cfg.scanConcurrency * 2),
-        async (u) => ({
-          u,
-          quickHash: await computeQuickHash(
-            u.file.absPath,
-            u.file.stat.size,
-          ).catch(() => null),
-        }),
-      );
-
-      const relocatedPairs: Array<{
-        id: number;
-        file: PairedDiscoveredFile;
-      }> = [];
-
+    if (missingBySignature.size > 0) {
+      const incoming = await mapWithConcurrency(pendingUpserts, Math.min(8, this.cfg.scanConcurrency * 2),
+        async item => ({ ...item, precomputedQuickHash: await computeQuickHash(item.file.absPath, Number(item.file.stat.size)).catch(() => null) }));
       const incomingCounts = new Map<string, number>();
-      for (const { quickHash } of hashedNew) {
-        if (quickHash) incomingCounts.set(quickHash, (incomingCounts.get(quickHash) ?? 0) + 1);
+      for (const { precomputedQuickHash: hash } of incoming) {
+        if (hash) incomingCounts.set(hash, (incomingCounts.get(hash) ?? 0) + 1);
       }
-      for (const { u, quickHash } of hashedNew) {
-        if (quickHash && incomingCounts.get(quickHash) === 1) {
-          const sig = `${u.file.stat.size}:${quickHash}`;
-          const candidates = missingBySignature.get(sig);
-          const matched = candidates?.length === 1 ? candidates[0] : null;
-          if (matched && matched.livePhotoSize === u.file.livePhotoSize &&
-              (!matched.livePhotoRelPath || (matched.motionHash && matched.motionHash === u.file.motionHash)) &&
-              (!matched.fullHash || matched.fullHash === await computeFullHash(u.file.absPath).catch(() => null))) {
-            missingBySignature.delete(sig);
-            missingById.delete(matched.id);
-            relocatedPairs.push({ id: matched.id, file: u.file });
-            continue;
+      const incomingFileKeys = new Map<string, number>();
+      for (const { file } of incoming) {
+        const key = `${file.stat.dev}:${file.stat.ino}`;
+        incomingFileKeys.set(key, (incomingFileKeys.get(key) ?? 0) + 1);
+      }
+      const moves = new Map<number, { file: PairedDiscoveredFile; occupant: number | null; hash: string }>();
+      for (const { existingId, file, precomputedQuickHash: quick } of incoming) {
+        if (!quick) continue;
+        const candidates = missingBySignature.get(`${Number(file.stat.size)}:${quick}`);
+        if (!candidates?.length) continue;
+        const key = `${file.stat.dev}:${file.stat.ino}`;
+        const byInode = file.stat.ino && incomingFileKeys.get(key) === 1
+          ? candidates.filter(candidate => candidate.fileKey === key) : [];
+        const previous = byInode.length === 1 ? byInode[0]
+          : candidates.length === 1 && incomingCounts.get(quick) === 1 ? candidates[0] : null;
+        if (!previous) continue;
+        if (previous.id === existingId || previous.livePhotoSize !== file.livePhotoSize ||
+            (previous.livePhotoRelPath && previous.motionHash !== file.motionHash)) continue;
+        const sameFile = file.stat.ino !== 0n && previous.fileKey === `${file.stat.dev}:${file.stat.ino}`;
+        // When a path was reused, require stronger evidence than two sampled blocks.
+        if (!sameFile && !previous.fullHash && Number(file.stat.size) > COMPLETE_QUICK_HASH_MAX_BYTES) continue;
+        const identity = await fileIdentity(file.absPath).catch(() => null);
+        if (!identity || (previous.fullHash && previous.fullHash !== identity.hash) ||
+            fileRevision(identity.stat) !== fileRevision(file.stat)) continue;
+        moves.set(previous.id, { file, occupant: existingId, hash: identity.hash });
+      }
+      // Only release an occupied path when its owner has a verified destination too.
+      let removed;
+      do {
+        removed = false;
+        for (const [id, move] of moves) {
+          if (move.occupant !== null && !moves.has(move.occupant)) {
+            moves.delete(id);
+            removed = true;
           }
         }
-        needFullExtract.push({
-          existingId: null,
-          file: u.file,
-          precomputedQuickHash: quickHash,
-        });
-      }
-
-      for (const u of pendingUpserts) {
-        if (u.existingId !== null) {
-          needFullExtract.push({ existingId: u.existingId, file: u.file });
-        }
-      }
-
-      if (relocatedPairs.length > 0) {
+      } while (removed);
+      if (moves.size) {
         if (!stillMounted()) return;
+        const currentRules = listFolderPrivacyRules(this.db);
+        const wouldLosePrivacy = [...moves].some(([id, move]) => {
+          const previous = existingRowsById.get(id)!;
+          return currentRules.some(rule => (rule.isLocked || rule.isExcluded) &&
+            isPathCoveredByRule(libraryId, previous.folderPath, rule) &&
+            !isPathCoveredByRule(libraryId, move.file.folderPath, rule));
+        });
+        if (wouldLosePrivacy) {
+          this.state = { ...this.state, status: 'idle', currentFile: null,
+            message: '检测到受保护照片被移至隐私规则之外，已暂停索引；请先核对并恢复原位置' };
+          this.emitProgress(true);
+          return;
+        }
         const nowIso = new Date().toISOString();
         withTransaction(this.db, () => {
-          for (const { id, file: f } of relocatedPairs) {
-            relocateStmt.run(
-              f.relPath,
-              f.folderPath,
-              f.filename,
-              Math.round(f.stat.mtimeMs),
-              f.livePhotoRelPath,
-              f.livePhotoSize,
-              f.classified.isScreenshot ? 1 : 0,
-              nowIso,
-              id,
-            );
-
-            this.state.relocatedFiles = (this.state.relocatedFiles ?? 0) + 1;
+          const stage = this.db.prepare('UPDATE media SET rel_path=? WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL');
+          for (const [id, { file }] of moves) {
+            const previous = existingRowsById.get(id)!;
+            const st = fs.lstatSync(file.absPath, { bigint: true });
+            if (!st.isFile() || fileRevision(st) !== fileRevision(file.stat) ||
+                stage.run(`.lumina-detached/scan-${id}`, id, libraryId, previous.relPath).changes !== 1) {
+              throw new Error('扫描期间文件发生变化，请重新扫描');
+            }
           }
-          syncMediaFtsBatch(this.db, relocatedPairs.map(pair => pair.id));
+          for (const [id, { file: f, hash }] of moves) {
+            relocateStmt.run(f.relPath, f.folderPath, f.filename, Math.round(fileMtimeMs(f.stat)),
+              f.livePhotoRelPath, f.livePhotoSize, f.classified.isScreenshot ? 1 : 0, nowIso,
+              hash, `${f.stat.dev}:${f.stat.ino}`, fileRevision(f.stat), id);
+            missingById.delete(id);
+            if (!f.livePhotoRelPath) this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(id);
+            if (f.folderPath) clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
+          }
+          syncMediaFtsBatch(this.db, [...moves.keys()]);
         });
+        this.state.relocatedFiles = (this.state.relocatedFiles ?? 0) + moves.size;
+      }
+      const destinations = new Set([...moves.values()].map(move => move.file.relPath));
+      for (const item of incoming) {
+        if (!destinations.has(item.file.relPath)) {
+          needFullExtract.push({ ...item, existingId: item.existingId !== null && moves.has(item.existingId) ? null : item.existingId });
+        }
       }
     } else {
-      for (const u of pendingUpserts) {
-        needFullExtract.push(u);
-      }
+      for (const item of pendingUpserts) needFullExtract.push(item);
     }
 
     const insertStmt = this.db.prepare(`
@@ -866,14 +1084,14 @@ export class ScanManager extends EventEmitter {
         time_source, width, height, orientation, duration_ms, thumb_ready,
         live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
         focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
-        gps_lat, gps_lng, location_name, is_screenshot, created_at, updated_at
+        gps_lat, gps_lng, location_name, is_screenshot, created_at, updated_at, indexed_file_key, indexed_file_revision
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, 0,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?
       )
     `);
 
@@ -888,12 +1106,12 @@ export class ScanManager extends EventEmitter {
         day_bucket = CASE WHEN time_source = 'manual' THEN day_bucket ELSE ? END,
         time_source = CASE WHEN time_source = 'manual' THEN 'manual' ELSE ? END,
         width = ?, height = ?,
-        orientation = ?, duration_ms = ?, thumb_ready = 0,
+        orientation = ?, duration_ms = ?, thumb_ready = 0, thumbhash = NULL, phash = NULL,
         live_photo_rel_path = ?, live_photo_size = ?, camera_make = ?, camera_model = ?,
         lens_model = ?, focal_length = ?, aperture = ?, shutter_speed = ?, iso = ?,
         video_codec = ?, audio_codec = ?, gps_lat = ?, gps_lng = ?,
-        location_name = COALESCE(?, location_name),
-        is_screenshot = ?, updated_at = ?
+        location_name = CASE WHEN manual_location THEN location_name ELSE COALESCE(?, location_name) END,
+        is_screenshot = ?, updated_at = ?, indexed_file_key = ?, indexed_file_revision = ?, legacy_date_check = 0
       WHERE id = ?
     `);
 
@@ -907,20 +1125,39 @@ export class ScanManager extends EventEmitter {
         workerPoolSize,
         async (item) => {
           const { file } = item;
-          this.state.currentFile = file.filename;
+          const isPriv = this.isContextPrivate(
+            libraryId,
+            file.folderPath,
+            privacyRulesSnapshot,
+          );
+          if (isPriv) {
+            this.activePrivateWorkerCount++;
+          } else {
+            this.currentFileContext = { libraryId, folderPath: file.folderPath };
+            this.state.currentFile = file.filename;
+          }
           this.emitProgress(false);
-          const [quickHash, meta] = await Promise.all([
-            item.precomputedQuickHash !== undefined
-              ? Promise.resolve(item.precomputedQuickHash)
-              : computeQuickHash(file.absPath, file.stat.size).catch(() => null),
-            extractMediaMetadata(
-              file.absPath,
-              file.classified.ext,
-              file.classified.mediaType,
-              file.stat,
-            ),
-          ]);
-          return { item, quickHash, meta };
+          try {
+            const [quickHash, meta] = await Promise.all([
+              item.precomputedQuickHash !== undefined
+                ? Promise.resolve(item.precomputedQuickHash)
+                : computeQuickHash(file.absPath, Number(file.stat.size)).catch(() => null),
+              extractMediaMetadata(
+                file.absPath,
+                file.classified.ext,
+                file.classified.mediaType,
+                file.stat,
+              ),
+            ]);
+            return { item, quickHash, meta };
+          } finally {
+            if (isPriv) {
+              this.activePrivateWorkerCount = Math.max(
+                0,
+                this.activePrivateWorkerCount - 1,
+              );
+            }
+          }
         },
       );
 
@@ -950,7 +1187,10 @@ export class ScanManager extends EventEmitter {
 
         for (const { item, quickHash, meta } of extracted) {
           const f = item.file;
-          const mtimeMs = Math.round(f.stat.mtimeMs);
+          const current = fs.lstatSync(f.absPath, { bigint: true, throwIfNoEntry: false });
+          const revision = fileRevision(f.stat);
+          if (!current?.isFile() || fileRevision(current) !== revision) continue;
+          const mtimeMs = Math.round(fileMtimeMs(f.stat));
           if (item.existingId === null) {
             const res = insertStmt.run(
               libraryId,
@@ -960,7 +1200,7 @@ export class ScanManager extends EventEmitter {
               f.classified.ext,
               f.classified.mediaType,
               f.classified.mimeType,
-              f.stat.size,
+              Number(f.stat.size),
               mtimeMs,
               quickHash,
               meta.takenAt,
@@ -989,8 +1229,13 @@ export class ScanManager extends EventEmitter {
               f.classified.isScreenshot ? 1 : 0,
               nowIso,
               nowIso,
+              `${f.stat.dev}:${f.stat.ino}`,
+              revision,
             );
             insertedIds.push(toNumber(res.lastInsertRowid));
+            if (f.folderPath) {
+              clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
+            }
             this.state.newFiles++;
           } else {
             const fids = (
@@ -1009,7 +1254,7 @@ export class ScanManager extends EventEmitter {
               f.classified.ext,
               f.classified.mediaType,
               f.classified.mimeType,
-              f.stat.size,
+              Number(f.stat.size),
               mtimeMs,
               quickHash,
               meta.takenAt,
@@ -1037,8 +1282,16 @@ export class ScanManager extends EventEmitter {
               meta.locationName,
               f.classified.isScreenshot ? 1 : 0,
               nowIso,
+              `${f.stat.dev}:${f.stat.ino}`,
+              revision,
               item.existingId,
             );
+            if (!f.livePhotoRelPath) {
+              this.db.prepare('DELETE FROM live_fingerprints WHERE media_id = ?').run(item.existingId);
+            }
+            if (f.folderPath) {
+              clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
+            }
             updatedExistingIds.push(item.existingId);
             this.state.updatedFiles++;
           }
@@ -1067,49 +1320,88 @@ export class ScanManager extends EventEmitter {
         for (const f of changedMotions) remember.run(f.motionHash!, f.motionMtime!, libraryId, f.relPath, f.livePhotoRelPath);
       });
     }
-    const missingIds = Array.from(missingById.keys());
-    const canPrune = opts?.forcePrune && !reconnect && !failedDirs.length && !legacyMoves.length;
-    const pruneIds = canPrune ? missingIds.filter(id => {
-      const row = missingById.get(id)!;
-      return previouslyMissing.has(row.relPath) && !fs.existsSync(path.join(rootPath, row.relPath));
-    }) : [];
-    if (missingIds.length) {
-      const mark = this.db.prepare('UPDATE media SET missing_since = ? WHERE id = ? AND missing_since IS NULL');
-      const now = new Date().toISOString();
-      withTransaction(this.db, () => { for (const id of missingIds) mark.run(now, id); });
-      this.state.message = `有 ${missingIds.length - pruneIds.length} 个原文件暂不可用，已保留整理记录`;
-    }
-    if (pruneIds.length) {
-      const prunedFaceIdsByMedia = new Map<number, number[]>();
+    if (pendingPairs.length) {
+      const absorbed: number[] = [];
+      const find = this.db.prepare(`SELECT id FROM media WHERE library_id=? AND rel_path=?
+        AND indexed_file_revision=? AND deleted_at IS NULL`);
+      const link = this.db.prepare(`UPDATE media SET live_photo_rel_path=?, live_photo_size=?, updated_at=?
+        WHERE id=? AND media_type='photo' AND live_photo_rel_path IS NULL AND live_split=0`);
+      const remember = this.db.prepare(`INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES(?,?,?)`);
+      const remove = this.db.prepare('DELETE FROM media WHERE id=?');
+      const removeFts = this.db.prepare('DELETE FROM media_fts WHERE rowid=?');
       withTransaction(this.db, () => {
-        const selFaceIdsStmt = this.db.prepare(
-          'SELECT id FROM media_faces WHERE media_id = ?',
-        );
-        const delStmt = this.db.prepare('DELETE FROM media WHERE id = ?');
-        const delFtsStmt = this.db.prepare(
-          'DELETE FROM media_fts WHERE rowid = ?',
-        );
-        for (const id of pruneIds) {
-          const fids = (
-            selFaceIdsStmt.all(id) as Array<{ id: number | bigint }>
-          ).map((r) => toNumber(r.id));
-          if (fids.length > 0) prunedFaceIdsByMedia.set(id, fids);
-          delFtsStmt.run(id);
-          delStmt.run(id);
-          this.state.removedFiles++;
+        for (const { photo, movie, movieId, motionHash } of pendingPairs) {
+          if (!canAbsorbMovie(movieId)) continue;
+          const intact = (file: DiscoveredFile) => {
+            const current = fs.lstatSync(file.absPath, { bigint: true, throwIfNoEntry: false });
+            return current?.isFile() && fileRevision(current) === fileRevision(file.stat);
+          };
+          if (!intact(photo) || !intact(movie)) continue;
+          const primary = find.get(libraryId, photo.relPath, fileRevision(photo.stat));
+          const companion = find.get(libraryId, movie.relPath, fileRevision(movie.stat));
+          if (!primary || toNumber(companion?.id) !== movieId) continue;
+          const linked = link.run(movie.relPath, Number(movie.stat.size), new Date().toISOString(), primary.id);
+          if (!linked.changes) continue;
+          remember.run(primary.id, motionHash, fileMtimeMs(movie.stat));
+          remove.run(movieId);
+          removeFts.run(movieId);
+          absorbed.push(movieId);
+          this.state.updatedFiles++;
         }
-        reconcilePeopleIntegrity(this.db);
       });
+      if (absorbed.length) {
+        await Promise.all(absorbed.map(id => deleteCachedThumbs(this.cfg, id)));
+        this.emit('mediaRemoved', absorbed);
+      }
+    }
+    const canPrune = opts?.forcePrune && !reconnect && !failedDirs.length && !legacyMoves.length;
+    const prunedFaceIdsByMedia = new Map<number, number[]>();
+    let missingCount = 0;
+    // Folder transfers may temporarily hide the source while its catalog path is still current.
+    if (missingById.size > 0 && !this.activeSuppressions.has(libraryId)) {
+      const unchanged = this.db.prepare(`SELECT 1 FROM media
+        WHERE id = ? AND library_id = ? AND rel_path = ? AND file_size = ? AND mtime_ms = ?
+          AND updated_at = ? AND deleted_at IS ? AND missing_since IS ?`);
+      const mark = this.db.prepare('UPDATE media SET missing_since = ? WHERE id = ? AND missing_since IS NULL');
+      const selFaceIdsStmt = this.db.prepare('SELECT id FROM media_faces WHERE media_id = ?');
+      const delStmt = this.db.prepare('DELETE FROM media WHERE id = ?');
+      const delFtsStmt = this.db.prepare('DELETE FROM media_fts WHERE rowid = ?');
+      const now = new Date().toISOString();
+      withTransaction(this.db, () => {
+        for (const row of missingById.values()) {
+          // The disk walk yielded to file and curation operations. Check the exact
+          // catalog revision inside the same transaction as the mark or deletion.
+          if (!unchanged.get(row.id, libraryId, row.relPath, row.fileSize, row.mtimeMs,
+            row.updatedAt, row.deletedAt, row.missingSince)) continue;
+          if (!isConfirmedAbsent(path.join(rootPath, row.relPath))) continue;
+
+          if (!canPrune || row.missingSince === null) {
+            if (row.missingSince === null) mark.run(now, row.id);
+            missingCount++;
+            continue;
+          }
+
+          const faceIds = selFaceIdsStmt.all(row.id).map((face) => toNumber(face.id));
+          if (!delStmt.run(row.id).changes) continue;
+          delFtsStmt.run(row.id);
+          prunedFaceIdsByMedia.set(row.id, faceIds);
+        }
+        if (prunedFaceIdsByMedia.size > 0) reconcilePeopleIntegrity(this.db);
+      });
+    }
+    if (missingCount > 0) {
+      this.state.message = `有 ${missingCount} 个原文件暂不可用，已保留整理记录`;
+    }
+    if (prunedFaceIdsByMedia.size > 0) {
+      this.state.removedFiles += prunedFaceIdsByMedia.size;
       await Promise.all(
-        pruneIds.map((id) =>
-          deleteCachedThumbs(this.cfg, id, prunedFaceIdsByMedia.get(id) ?? []),
-        ),
+        Array.from(prunedFaceIdsByMedia, ([id, faceIds]) => deleteCachedThumbs(this.cfg, id, faceIds)),
       );
-      this.emit('mediaRemoved', pruneIds);
+      this.emit('mediaRemoved', Array.from(prunedFaceIdsByMedia.keys()));
     }
 
     if (legacyMoves.length) {
-      this.state.message = '发现旧版暂存的原相册，请在图库目录中显示隐藏文件并核对 ' + legacyMoves.join('、');
+      this.state.message = LEGACY_MOVE_RECOVERY_MESSAGE + ' ' + legacyMoves.join('、');
     }
 
     this.db
@@ -1153,6 +1445,8 @@ export class ScanManager extends EventEmitter {
         this.state = {
           ...this.state,
           status: 'thumbnails',
+          libraryId: null,
+          libraryName: null,
           thumbnailsDone: 0,
           thumbnailsTotal: initialTotal,
           currentFile: null,
@@ -1242,11 +1536,18 @@ export class ScanManager extends EventEmitter {
                 this.emitProgress(false);
                 continue;
               }
-              this.state.currentFile = row.filename;
-              this.currentFileContext = {
-                libraryId: toNumber(row.library_id),
-                folderPath: String(row.folder_path ?? ''),
-              };
+              const rowLibId = toNumber(row.library_id);
+              const rowFolder = String(row.folder_path ?? '');
+              const isPriv = this.isContextPrivate(rowLibId, rowFolder);
+              if (isPriv) {
+                this.activePrivateWorkerCount++;
+              } else {
+                this.currentFileContext = {
+                  libraryId: rowLibId,
+                  folderPath: rowFolder,
+                };
+                this.state.currentFile = row.filename;
+              }
               try {
                 const absPath = resolveSafeMediaPath(row.root_path, row.rel_path);
                 const res = await generateSmallThumbAndHash(
@@ -1270,6 +1571,13 @@ export class ScanManager extends EventEmitter {
                   (err as Error).message,
                 );
                 markAttemptedStmt.run(mediaId);
+              } finally {
+                if (isPriv) {
+                  this.activePrivateWorkerCount = Math.max(
+                    0,
+                    this.activePrivateWorkerCount - 1,
+                  );
+                }
               }
               this.state.thumbnailsDone++;
               this.emitProgress(false);
@@ -1285,8 +1593,11 @@ export class ScanManager extends EventEmitter {
       this.state = {
         ...this.state,
         status: 'idle',
+        libraryId: null,
+        libraryName: null,
         currentFile: null,
       };
+      this.currentFileContext = null;
       this.emitProgress(true);
     }
   }

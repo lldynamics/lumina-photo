@@ -20,7 +20,7 @@ export interface ClipModelDiskInfo {
 
 export interface SemanticEmbeddingEngine {
   readonly modelId: string;
-  isLoaded(): boolean;
+  isLoaded(kind?: 'vision' | 'text'): boolean;
   setHfMirror?(mirror: 'official' | 'mirror'): void;
   getCacheInfo?(): ClipModelDiskInfo;
   prefetch?(onProgress?: DownloadProgressCallback): Promise<void>;
@@ -32,6 +32,7 @@ export interface SemanticEmbeddingEngine {
   embedText(
     query: string,
     onProgress?: DownloadProgressCallback,
+    options?: { allowLoad?: boolean },
   ): Promise<Float32Array>;
   dispose(): Promise<void>;
 }
@@ -71,7 +72,9 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     this.cacheDir = path.join(cfg.aiModelsDir, 'transformers');
   }
 
-  isLoaded(): boolean {
+  isLoaded(kind?: 'vision' | 'text'): boolean {
+    if (kind === 'vision') return this.visionModel !== null;
+    if (kind === 'text') return this.textModel !== null;
     return this.visionModel !== null || this.textModel !== null;
   }
 
@@ -142,6 +145,17 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
       );
     });
     onProgress?.(null, null);
+  }
+
+  private opChain: Promise<unknown> = Promise.resolve();
+
+  private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opChain.then(fn, fn);
+    this.opChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   async clearCache(): Promise<void> {
@@ -252,44 +266,60 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     imagePath: string,
     onProgress?: DownloadProgressCallback,
   ): Promise<Float32Array> {
-    await this.ensureVisionLoaded(onProgress);
-    const { data, info } = await sharp(imagePath)
-      .rotate()
-      .resize(224, 224, { fit: 'cover' })
-      .toColourspace('srgb')
-      .removeAlpha()
-      .raw()
-      .toBuffer({ resolveWithObject: true });
+    return this.runExclusive(async () => {
+      await this.ensureVisionLoaded(onProgress);
+      const { data, info } = await sharp(imagePath)
+        .rotate()
+        .resize(224, 224, { fit: 'cover' })
+        .toColourspace('srgb')
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
 
-    const RawImage = this.RawImageCtor!;
-    const rawImg = new RawImage(
-      new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength),
-      info.width,
-      info.height,
-      3,
-    );
-    const inputs = await this.processor!(rawImg);
-    const output = await this.visionModel!(inputs);
-    return this.extractNormalizedVector(output);
+      const RawImage = this.RawImageCtor!;
+      const rawImg = new RawImage(
+        new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength),
+        info.width,
+        info.height,
+        3,
+      );
+      const inputs = await this.processor!(rawImg);
+      const output = await this.visionModel!(inputs);
+      return this.extractNormalizedVector(output);
+    });
   }
 
   async embedText(
     query: string,
     onProgress?: DownloadProgressCallback,
+    options?: { allowLoad?: boolean },
   ): Promise<Float32Array> {
-    await this.ensureTextLoaded(onProgress);
-    const inputs = await this.tokenizer!([query.trim()], {
-      padding: 'max_length',
-      truncation: true,
+    return this.runExclusive(async () => {
+      if (options?.allowLoad === false && (!this.tokenizer || !this.textModel)) {
+        throw new Error('请管理员先加载语义搜索模型');
+      }
+      await this.ensureTextLoaded(onProgress);
+      const inputs = await this.tokenizer!([query.trim()], {
+        padding: 'max_length',
+        truncation: true,
+      });
+      const output = await this.textModel!(inputs);
+      return this.extractNormalizedVector(output);
     });
-    const output = await this.textModel!(inputs);
-    return this.extractNormalizedVector(output);
   }
 
   async dispose(): Promise<void> {
-    this.processor = null;
-    this.tokenizer = null;
-    this.visionModel = null;
-    this.textModel = null;
+    await this.runExclusive(async () => {
+      const vm = this.visionModel as { dispose?: () => Promise<void> } | null;
+      const tm = this.textModel as { dispose?: () => Promise<void> } | null;
+      this.processor = null;
+      this.tokenizer = null;
+      this.visionModel = null;
+      this.textModel = null;
+      await Promise.allSettled([
+        Promise.resolve(vm?.dispose?.()),
+        Promise.resolve(tm?.dispose?.()),
+      ]);
+    });
   }
 }

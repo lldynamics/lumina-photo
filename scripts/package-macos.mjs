@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDesktop, MACOS_APP_BUNDLE_NAME } from './build-desktop.mjs';
+import { buildDesktop } from './build-desktop.mjs';
+import { MACOS_RELEASE_APP_BUNDLE_NAME } from './desktop-paths.mjs';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
 const [nodeDistribution, destination = path.join(project, 'dist')] = process.argv.slice(2);
@@ -46,12 +47,12 @@ try {
   const builder = path.join(stage, 'builder');
   copyFiles(['package.json', 'server/package.json', 'web/public/icon.svg', 'desktop/macos/LuminaTray.swift'], project, builder);
   fs.symlinkSync(path.join(project, 'server', 'node_modules'), path.join(builder, 'server', 'node_modules'), 'dir');
-  await buildDesktop({ projectDir: builder, force: true, macosDeploymentTarget: minimumMacOS });
+  await buildDesktop({ projectDir: builder, force: true, macosDeploymentTarget: minimumMacOS, macosRelease: true });
 
   const archiveRoot = path.join(stage, archiveBase);
   fs.mkdirSync(archiveRoot);
-  const bundle = path.join(archiveRoot, MACOS_APP_BUNDLE_NAME);
-  fs.renameSync(path.join(builder, MACOS_APP_BUNDLE_NAME), bundle);
+  const bundle = path.join(archiveRoot, MACOS_RELEASE_APP_BUNDLE_NAME);
+  fs.renameSync(path.join(builder, MACOS_RELEASE_APP_BUNDLE_NAME), bundle);
   const contents = path.join(bundle, 'Contents');
   const resources = path.join(contents, 'Resources');
   fs.unlinkSync(path.join(resources, 'config.json'));
@@ -72,6 +73,7 @@ try {
   copyFiles([
     'server/package.json', 'server/package-lock.json', 'scripts/start.mjs',
     'scripts/autostart.mjs', 'scripts/build-desktop.mjs', 'scripts/bundled-runtime.mjs',
+    'scripts/check-runtime.mjs', 'scripts/desktop-paths.mjs', 'server/src/services/windowsDataDirectory.mjs',
   ], project, app);
   fs.writeFileSync(path.join(app, 'BUILD_COMMIT'), `${commit}\n`);
   fs.cpSync(path.join(project, 'server', 'dist'), path.join(app, 'server', 'dist'), {

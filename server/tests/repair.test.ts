@@ -1,3 +1,4 @@
+import { AiManager } from '../src/ai/aiManager.js';
 import { extractZipEntryToFile } from '../src/routes/backup.js';
 import { folderMoveJournal } from '../src/media/folderMoveRecovery.js';
 import assert from 'node:assert/strict';
@@ -17,10 +18,12 @@ import { buildApp } from '../src/app.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { syncMediaFtsBatch } from '../src/db/queries.js';
+import { getOnThisDayMemoriesWithFallback, syncMediaFtsBatch } from '../src/db/queries.js';
+import { computeQuickHash } from '../src/media/hash.js';
 import { matchBackupMedia } from '../src/db/restoreIdentity.js';
-import { exiftool } from '../src/media/metadata.js';
+import { exiftool, isLikelyLivePhotoPair } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
+import { getLargeThumbPath, getSmallThumbPath } from '../src/media/imagePipeline.js';
 import { moveFilesToOsTrash } from '../src/media/osTrash.js';
 import { transferMediaFiles } from '../src/media/fileTransfer.js';
 import { atomicFileOps } from '../src/media/atomicFile.js';
@@ -86,6 +89,327 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal(res.statusCode, 200);
     return { id: user.id, cookie: res.cookies.map(c => c.name + '=' + c.value).join('; ') };
   }
+
+  it('keeps an estimated capture period, scan day and original file timestamp independent', async () => {
+    const dir = path.join(root,'history'), file = path.join(dir,'print.jpg');
+    await photo(file);
+    const originalBytes = await fs.readFile(file);
+    const timestamp = new Date('2020-06-03T12:00:00');
+    await fs.utimes(file, timestamp, timestamp);
+    const lib = await register(dir), id = media(lib,'print.jpg');
+    const detail = async () => (await app.inject('/api/media/'+id)).json();
+    const original = await detail();
+    const period = { startYear:1984, endYear:1988, season:'winter' };
+    const basis = '祖母说搬家之前';
+    const annotate = await app.inject({method:'PATCH',url:'/api/media/'+id,
+      payload:{ estimatedDate:{...period,basis},scanDate:'2020-06-04' }});
+    assert.equal(annotate.statusCode,200,annotate.body);
+    const result = annotate.json();
+    assert.deepEqual(result.estimatedDate, period);
+    assert.equal(result.takenAt,original.takenAt);
+    assert.equal(result.timeSource,original.timeSource);
+    assert.equal(result.scanDate,'2020-06-04');
+    const bucket = result.monthBucket;
+    const buckets = async (query='') => (await app.inject('/api/timeline/buckets'+query)).json();
+    assert.deepEqual((await buckets()).buckets.map(b=>b.bucket),[bucket]);
+    assert.equal((await buckets('?dateFrom=1986-06-01&dateTo=1986-06-30')).totalCount,1);
+    assert.equal((await buckets('?dateFrom=1989-01-01')).totalCount,0);
+    assert.equal((await buckets('?dateTo=1983-12-31')).totalCount,0);
+    assert.deepEqual((await app.inject('/api/timeline/bucket/'+bucket+'?idsOnly=1')).json().ids,[id]);
+    assert.deepEqual(getOnThisDayMemoriesWithFallback(db,new Date(2022,5,3)).memories,[]);
+    const share=(await post('/api/shares',{shareType:'selection',mediaIds:[id]})).share;
+    const publicPage=await app.inject('/api/public/shares/'+share.token);
+    assert.deepEqual(publicPage.json().items[0].estimatedDate,period);
+    assert.ok(!publicPage.body.includes(basis));
+    assert.ok(!publicPage.body.includes('2020-06-04'));
+    await scanner.queueLibraryScan(lib);
+    assert.equal((await detail()).estimateBasis,basis);
+    const archive=(await post('/api/backup/create',{})).backup;
+    assert.equal(archive.identityCoverage.identified,1);
+    await post('/api/media/batch-date',{mediaIds:[id],mode:'keep',estimatedDate:null,scanDate:null});
+    assert.equal((await detail()).monthBucket,original.monthBucket);
+    await post('/api/backup/restore',{filename:archive.filename,confirm:true});
+    assert.deepEqual((await detail()).estimatedDate,period);
+    assert.equal((await detail()).estimateBasis,basis);
+    assert.equal((await detail()).scanDate,'2020-06-04');
+    await post('/api/media/move-to-folder',{mediaIds:[id],mode:'copy',targetLibraryId:lib,targetFolderPath:'copies'});
+    const copy=(await app.inject('/api/media/'+media(lib,'copies/print.jpg'))).json();
+    assert.deepEqual([copy.estimatedDate,copy.estimateBasis,copy.scanDate],[period,basis,'2020-06-04']);
+    const edited=(await post('/api/media/'+id+'/transform',{flipH:true,saveMode:'copy'})).media;
+    assert.deepEqual([edited.estimatedDate,edited.estimateBasis,edited.scanDate],[period,basis,'2020-06-04']);
+    assert.deepEqual(await fs.readFile(file),originalBytes);
+  });
+
+  it('validates date estimates atomically and paginates season-only batches without assigning a year', async () => {
+    const dir=path.join(root,'history');
+    await photo(path.join(dir,'one.jpg')); await photo(path.join(dir,'two.jpg'),'green');
+    const lib=await register(dir), ids=[media(lib,'one.jpg'),media(lib,'two.jpg')];
+    const batch=(patch: Record<string,unknown>)=>app.inject({method:'POST',url:'/api/media/batch-date',
+      payload:{mediaIds:ids,mode:'keep',...patch}});
+    const season={startYear:null,endYear:null,season:'winter'};
+    const saved=await batch({estimatedDate:season,scanDate:'2024-02-29'});
+    assert.equal(saved.json().affected,2,saved.body);
+    for (const invalid of [{estimatedDate:{...season,season:null}}, {estimatedDate:{...season,startYear:1989,endYear:1980}},
+        {scanDate:'2023-02-29',estimatedDate:null}, {estimatedDate:{...season,basis:'x'.repeat(1001)}}]) {
+      assert.equal((await batch(invalid)).statusCode,400);
+    }
+    const timeline=(await app.inject('/api/timeline/buckets')).json();
+    assert.equal(timeline.buckets.length,1);
+    const url='/api/timeline/bucket/'+timeline.buckets[0].bucket+'?limit=1';
+    const first=(await app.inject(url)).json();
+    const next=(await app.inject(url+'&cursor='+first.nextCursor)).json();
+    assert.deepEqual(first.items[0].estimatedDate,season);
+    assert.deepEqual(next.items[0].estimatedDate,season);
+    assert.notEqual(first.items[0].id,next.items[0].id);
+    const dated=(await app.inject('/api/timeline/buckets?dateTo=2026-12-01')).json();
+    assert.equal(dated.totalCount,0);
+    await post('/api/media/batch-date',{mediaIds:ids,mode:'set',takenAt:'1991-03-04T12:00:00Z'});
+    for (const id of ids) {
+      const row=(await app.inject('/api/media/'+id)).json();
+      assert.equal(row.estimatedDate,null);
+      assert.equal(row.scanDate,'2024-02-29');
+      assert.equal(row.monthBucket,'1991-03');
+    }
+  });
+
+  it('keeps curation on a renamed original when equal-sized files reuse its path and sampled bytes', async () => {
+    const dir = path.join(root, 'photos'), original = path.join(dir, 'A.jpg');
+    await photo(original);
+    await fs.appendFile(original, Buffer.alloc(200000));
+    const lib = await register(dir), id = media(lib, 'A.jpg');
+    db.prepare("UPDATE media SET rating=5,notes='original' WHERE id=?").run(id);
+    const moved = path.join(dir, 'B.jpg');
+    await fs.rename(original, moved);
+    const replacement = await fs.readFile(moved);
+    replacement[100000] = 42;
+    await fs.writeFile(original, replacement);
+    const indexedTime = (await fs.stat(moved)).mtime;
+    await fs.utimes(original, indexedTime, indexedTime);
+    await scanner.queueLibraryScan(lib);
+    assert.equal(media(lib, 'B.jpg'), id);
+    const newId = media(lib, 'A.jpg');
+    assert.notEqual(newId, id);
+    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(id)?.notes, 'original');
+    assert.equal(db.prepare('SELECT rating FROM media WHERE id=?').get(newId)?.rating, 0);
+    const archive = (await post('/api/backup/create', {})).backup;
+    assert.equal(archive.identityCoverage.unverified, 0);
+  });
+
+  it('restores the identity of a moved large original and a deliberately cleared location', async () => {
+    const dir = path.join(root, 'photos'), file = path.join(dir, 'big.jpg');
+    await photo(file);
+    await fs.appendFile(file, Buffer.alloc(200000));
+    const lib = await register(dir), id = media(lib, 'big.jpg');
+    db.prepare("UPDATE media SET notes='curated' WHERE id=?").run(id);
+    await post('/api/media/batch-date', { mediaIds: [id], mode: 'keep', locationName: null });
+    const moved = await post('/api/media/move-to-folder', { mediaIds: [id], mode: 'move', targetLibraryId: lib, targetFolderPath: 'archive' });
+    assert.equal(moved.movedCount, 1, JSON.stringify(moved));
+    assert.equal(media(lib, 'archive/big.jpg'), id);
+    const archive = (await post('/api/backup/create', {})).backup;
+    assert.deepEqual(archive.identityCoverage, { identified: 1, unverified: 0 });
+    db.prepare("UPDATE media SET location_name='other',manual_location=0,notes=NULL WHERE id=?").run(id);
+    const result = await post('/api/backup/restore', { filename: archive.filename, confirm: true });
+    assert.equal(result.restoredMediaMeta, 1);
+    const row = db.prepare('SELECT notes,location_name,manual_location FROM media WHERE id=?').get(id)!;
+    assert.deepEqual([row.notes,row.location_name,row.manual_location], ['curated',null,1]);
+  });
+
+  it('keeps same-named regular and smart albums independent across repeated restores', async () => {
+    const add = db.prepare("INSERT INTO albums(name,description,created_at,updated_at) VALUES('旅程',?,'now','now')");
+    add.run('甲'); add.run('乙');
+    const smart = db.prepare("INSERT INTO smart_albums(name,icon,filter_json,created_at,updated_at) VALUES('旅程','star',?,'now','now')");
+    smart.run('{"minRating":3}'); smart.run('{"minRating":5}');
+    const archive = (await post('/api/backup/create', {})).backup.filename;
+    db.exec("DELETE FROM albums; DELETE FROM smart_albums WHERE name='旅程'");
+    for (let i = 0; i < 2; i++) {
+      const result = await post('/api/backup/restore', { filename: archive, confirm: true });
+      assert.equal(result.albumConflicts, 0);
+      assert.deepEqual(db.prepare("SELECT description FROM albums WHERE name='旅程' ORDER BY description").all().map(r => r.description), ['乙','甲']);
+      assert.deepEqual(db.prepare("SELECT filter_json FROM smart_albums WHERE name='旅程' ORDER BY filter_json").all().map(r => r.filter_json), ['{"minRating":3}','{"minRating":5}']);
+      assert.equal(db.prepare('SELECT count(*) n FROM smart_albums').get()?.n, 5);
+    }
+  });
+
+  it('rejects a same-stem motion track when both files identify different Live Photos', async t => {
+    const dir = path.join(root,'photos'), photoPath = path.join(dir,'pair.jpg'), movie = path.join(dir,'pair.mov');
+    await photo(photoPath);
+    execFileSync(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=c=blue:s=48x32:d=0.3',
+      '-c:v','libx264','-movflags','use_metadata_tags','-metadata','com.apple.quicktime.content.identifier=example-movie',movie]);
+    assert.equal((await probeVideo(movie)).contentIdentifier,'example-movie');
+    let photoIdentifier = 'other-photo';
+    const read = exiftool.read.bind(exiftool);
+    t.mock.method(exiftool,'read',async (file: string) => {
+      const tags = await read(file);
+      return path.basename(file) === 'pair.jpg' ? { ...tags, ContentIdentifier:photoIdentifier } : tags;
+    });
+    assert.equal(await isLikelyLivePhotoPair(photoPath,movie),false);
+    const lib = await register(dir);
+    assert.notEqual(media(lib,'pair.jpg'),media(lib,'pair.mov'));
+    photoIdentifier = 'EXAMPLE-MOVIE';
+    assert.equal(await isLikelyLivePhotoPair(photoPath,movie),true);
+  });
+
+  it('keeps split live components independent after a rescan and a file move', async () => {
+    const dir = path.join(root, 'photos');
+    await photo(path.join(dir, 'pair.jpg'));
+    video(path.join(dir, 'pair.mov'), 'blue');
+    const lib = await register(dir), id = media(lib, 'pair.jpg');
+    const bytes = await fs.readFile(path.join(dir, 'pair.mov'));
+    const split = await post(`/api/media/${id}/split-live`, {});
+    assert.equal(split.videoIndexed, true);
+    assert.equal(split.media.hasLivePhoto, false);
+    const motionId = media(lib, 'pair.mov');
+    await scanner.queueLibraryScan(lib);
+    await post('/api/media/move-to-folder', { mediaIds: [id], mode: 'move', targetLibraryId: lib, targetFolderPath: 'archive' });
+    assert.equal(media(lib, 'archive/pair.jpg'), id);
+    assert.equal(media(lib, 'pair.mov'), motionId);
+    assert.deepEqual(await fs.readFile(path.join(dir, 'pair.mov')), bytes);
+  });
+
+  it('refreshes a same-size TIFF edit and restores its notes after reindexing', async () => {
+    const dir = path.join(root, 'large');
+    await fs.mkdir(dir);
+    const file = path.join(dir, 'original.tiff');
+    const pixels = Buffer.alloc(320 * 320 * 3, 90);
+    const encode = () => sharp(pixels, { raw: { width: 320, height: 320, channels: 3 } })
+      .tiff({ compression: 'none', predictor: 'none' }).toBuffer();
+    const original = await encode();
+    await fs.writeFile(file, original);
+    const library = await register(dir);
+    const id = media(library, 'original.tiff');
+    const thumb = '/api/media/' + id + '/thumb/sm';
+    const preview = (await app.inject(thumb)).rawPayload;
+    const sampled = await computeQuickHash(file, original.length);
+    pixels.fill(230, 101000, 175000);
+    const edited = await encode();
+    assert.equal(edited.length, original.length);
+    await fs.writeFile(file, edited);
+    assert.equal(await computeQuickHash(file, edited.length), sampled);
+    await scanner.queueLibraryScan(library);
+    assert.equal(media(library, 'original.tiff'), id);
+    assert.notDeepEqual((await app.inject(thumb)).rawPayload, preview);
+
+    db.prepare('UPDATE media SET notes=? WHERE id=?').run('saved edit', id);
+    const { backup } = await post('/api/backup/create', {});
+    assert.equal(backup.identityCoverage.identified, 1);
+    db.prepare('UPDATE media SET notes=NULL WHERE id=?').run(id);
+    const result = await post('/api/backup/restore', { filename: backup.filename, confirm: true });
+    assert.equal(result.restoredMediaMeta, 1);
+    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(id)?.notes, 'saved edit');
+    assert.deepEqual(await fs.readFile(file), edited);
+  });
+
+  it('pairs an uncurated motion track when its still arrives later', async () => {
+    const dir = path.join(root, 'later-still');
+    await fs.mkdir(dir);
+    video(path.join(dir, 'event.mov'), 'blue');
+    const library = await register(dir);
+    const previousMovie = media(library, 'event.mov');
+    await photo(path.join(dir, 'event.jpg'));
+    await scanner.queueLibraryScan(library);
+    const still = db.prepare('SELECT live_photo_rel_path FROM media WHERE id=?').get(media(library, 'event.jpg'));
+    assert.equal(still?.live_photo_rel_path, 'event.mov');
+    assert.equal(db.prepare('SELECT 1 FROM media WHERE id=?').get(previousMovie), undefined);
+    assert.ok((await fs.stat(path.join(dir, 'event.mov'))).isFile());
+  });
+
+  it('restores a verified split and the separate movie notes after rebuilding the catalog', async () => {
+    const dir = path.join(root, 'photos');
+    await photo(path.join(dir,'event.jpg'));
+    video(path.join(dir,'event.mov'),'red');
+    const lib = await register(dir);
+    await post(`/api/media/${media(lib,'event.jpg')}/split-live`,{});
+    db.prepare("UPDATE media SET notes='separate movie' WHERE id=?").run(media(lib,'event.mov'));
+    const backup = (await post('/api/backup/create',{})).backup;
+    assert.equal(backup.identityCoverage.identified,2);
+    db.prepare('DELETE FROM media WHERE library_id=?').run(lib);
+    await scanner.queueLibraryScan(lib);
+    assert.equal(db.prepare('SELECT count(*) n FROM media WHERE live_photo_rel_path IS NOT NULL').get()?.n,1);
+    db.exec(`CREATE TEMP TRIGGER fail_metadata_merge BEFORE UPDATE OF notes ON media
+      BEGIN SELECT RAISE(ABORT, 'fixture metadata failure'); END`);
+    const failed = await app.inject({ method: 'POST', url: '/api/backup/restore',
+      payload: { filename: backup.filename, confirm: true } });
+    assert.equal(failed.statusCode, 400);
+    assert.equal(db.prepare('SELECT count(*) n FROM media WHERE live_photo_rel_path IS NOT NULL').get()?.n, 1);
+    assert.equal(db.prepare('SELECT 1 FROM media WHERE rel_path=?').get('event.mov'), undefined);
+    db.exec('DROP TRIGGER fail_metadata_merge');
+    const restored = await post('/api/backup/restore',{filename:backup.filename,confirm:true});
+    assert.equal(restored.restoredMediaMeta,2);
+    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(media(lib,'event.mov'))?.notes,'separate movie');
+    assert.equal(db.prepare('SELECT live_split FROM media WHERE id=?').get(media(lib,'event.jpg'))?.live_split,1);
+  });
+
+  it('indexes a 1965 EXIF date, repairs a legacy date and leaves a manual date intact', async () => {
+    const dir = path.join(root, 'photos'), file = path.join(dir, 'portrait.jpg');
+    await photo(file);
+    await exiftool.write(file, { DateTimeOriginal: '1965:03:07 14:00:00' }, ['-overwrite_original']);
+    const lib = await register(dir), id = media(lib, 'portrait.jpg');
+    const read = () => db.prepare('SELECT day_bucket,time_source FROM media WHERE id=?').get(id)!;
+    assert.equal(read().day_bucket, '1965-03-07');
+    db.prepare("UPDATE media SET time_source='mtime', day_bucket='2026-01-01', legacy_date_check=1 WHERE id=?").run(id);
+    await scanner.queueLibraryScan(lib);
+    assert.deepEqual([read().day_bucket,read().time_source], ['1965-03-07','exif']);
+    await post('/api/media/batch-date', { mediaIds:[id], mode:'set', takenAt:'1984-04-05T12:00:00', locationName:'家' });
+    await fs.appendFile(file, Buffer.from([1]));
+    await scanner.queueLibraryScan(lib);
+    assert.deepEqual([read().day_bucket,read().time_source], ['1984-04-05','manual']);
+    assert.equal(db.prepare('SELECT location_name FROM media WHERE id=?').get(id)?.location_name,'家');
+  });
+
+  it('counts every prior-year memory before limiting previews and reports similar search coverage', async () => {
+    const dir = path.join(root, 'photos');
+    await photo(path.join(dir,'template.jpg'));
+    const lib = await register(dir);
+    const insert = db.prepare(`INSERT INTO media(library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+      taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at,phash)
+      VALUES(?,?,'memory.jpg','jpg','photo','image/jpeg',100,0,?,0,?,?, 'now','now','0000000000000000')`);
+    for (const [year, count] of [[2025,240],[2024,37],[1965,2]]) {
+      const month = year + '-03', day = month + '-07';
+      for (let n = 0; n < count; n++) insert.run(lib,year + '-' + n + '.jpg',day,month,day);
+    }
+    const result = getOnThisDayMemoriesWithFallback(db,new Date(2025,2,7));
+    assert.deepEqual(result.memories.map(g => [g.year,g.count,g.items.length]), [[2024,37,18],[1965,2,2]]);
+    assert.equal(result.isNearbyFallback,false);
+    const nearby = getOnThisDayMemoriesWithFallback(db,new Date(2025,2,8));
+    assert.equal(nearby.isNearbyFallback,true);
+    assert.deepEqual(nearby.memories.map(g => g.count),[37,2]);
+    const similar = (await app.inject('/api/timeline/similar?limit=2')).json();
+    assert.ok(similar.coverage.eligible >= 279);
+    assert.equal(similar.coverage.neighbors,249);
+    assert.equal(similar.coverage.groupLimit,2);
+    const empty = (await app.inject('/api/timeline/buckets?matchNone=1')).json();
+    assert.deepEqual(empty.buckets,[]);
+  });
+
+  it('retains each named face when detector order changes and when a later scan misses a face', async () => {
+    const dir = path.join(root, 'photos');
+    await photo(path.join(dir, 'family.jpg'));
+    const id = media(await register(dir), 'family.jpg');
+    const vector = (x: number, y: number) => new Float32Array([x,y]);
+    const face = (boxX: number, embedding: Float32Array) => ({ boxX, boxY:0.1, boxW:0.1, boxH:0.1, confidence:1, embedding });
+    let detections = [face(0.2,vector(0,1)), face(0.6,vector(1,0))];
+    const names = db.prepare("INSERT INTO people(name,created_at,updated_at) VALUES(?,'now','now')");
+    const boxes = db.prepare("INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,embedding,created_at) VALUES(?,?,?,0.1,0.1,0.1,?,'now')");
+    for (const [name,x,embedding] of [['甲',0.2,vector(1,0)],['乙',0.6,vector(0,1)]] as const) {
+      boxes.run(id,names.run(name).lastInsertRowid,x,Buffer.from(embedding.buffer));
+    }
+    const cfg = createConfig({dataDir:path.join(root,'data')});
+    const ai = new AiManager(db,cfg,{faceEngine:{
+      isLoaded: () => true, dispose: async () => {}, detectFaces: async () => detections,
+    }});
+    const read = () => db.prepare('SELECT name,box_x FROM media_faces JOIN people ON people.id=media_faces.person_id WHERE media_id=? ORDER BY box_x').all(id).map(r => [r.name,r.box_x]);
+    try {
+      for (let pass=0; pass<2; pass++) {
+        await ai.startTask('face',{reindex:true});
+        const deadline = Date.now()+5000;
+        while (ai.getStatus().tasks.face.running && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+        assert.equal(ai.getStatus().tasks.face.running,false);
+        assert.equal(ai.getStatus().tasks.face.lastError,null);
+        assert.deepEqual(read(),[['乙',0.2],['甲',0.6]]);
+        detections = detections.slice(0,1);
+      }
+    } finally { await ai.stopAll(); }
+  });
 
   it('rediscovers a library that was offline when watchers started', async () => {
     const dir = path.join(root, 'originals'), parked = path.join(root, 'unmounted');
@@ -279,6 +603,15 @@ describe('Originals, curation, shares and paging', () => {
     legacy.exec(`DROP TRIGGER set_library_stable; DROP INDEX idx_library_stable;
       ALTER TABLE libraries DROP COLUMN stable_id; ALTER TABLE libraries DROP COLUMN root_identity;
       ALTER TABLE media DROP COLUMN missing_since; ALTER TABLE shares DROP COLUMN creator_user_id`);
+    for (const table of ['albums','smart_albums']) {
+      legacy.exec(`DROP TRIGGER set_${table}_stable; DROP INDEX idx_${table}_stable; ALTER TABLE ${table} DROP COLUMN stable_id`);
+    }
+    legacy.exec(`DROP INDEX idx_media_period_cover;
+      ALTER TABLE media DROP COLUMN estimated_period; ALTER TABLE media DROP COLUMN estimate_basis;
+      ALTER TABLE media DROP COLUMN scan_date; ALTER TABLE media DROP COLUMN manual_location;
+      ALTER TABLE media DROP COLUMN legacy_date_check; ALTER TABLE media DROP COLUMN live_split;
+      INSERT INTO albums(name,description,created_at,updated_at) VALUES('旧同名','甲','now','now'),('旧同名','乙','now','now');
+      INSERT INTO smart_albums(name,icon,filter_json,created_at,updated_at) VALUES('旧智能','star','{}','now','now'),('旧智能','star','{}','now','now')`);
     legacy.close();
     const out = createWriteStream(path.join(root, 'data', 'backups', 'legacy.zip'));
     const done = finished(out);
@@ -290,9 +623,15 @@ describe('Originals, curation, shares and paging', () => {
     await app.inject({ method: 'DELETE', url: '/api/libraries/' + first });
     const current = await register(dir);
     assert.notEqual(current, first);
+    await post('/api/media/batch-date', { mediaIds:[media(current,'old.jpg')], mode:'keep',
+      estimatedDate:{startYear:1986,endYear:1986,season:null,basis:'旧相册题字'} });
     const result = await post('/api/backup/restore', { filename: 'legacy.zip', confirm: true });
     assert.equal(result.restoredMediaMeta, 1);
     assert.equal(db.prepare('SELECT notes FROM media WHERE library_id=?').get(current)?.notes, 'legacy note');
+    assert.equal(db.prepare('SELECT estimate_basis FROM media WHERE library_id=?').get(current)?.estimate_basis,'旧相册题字');
+    assert.equal(result.albumConflicts,4);
+    assert.equal(db.prepare("SELECT count(*) n FROM albums WHERE name='旧同名'").get()?.n,0);
+    assert.equal(db.prepare("SELECT count(*) n FROM smart_albums WHERE name='旧智能'").get()?.n,0);
   });
 
   it('resumes an old upload and indexes the completed still and movie as one asset', async () => {
@@ -516,27 +855,6 @@ describe('Originals, curation, shares and paging', () => {
     assert.ok(media(emptyId,'first.jpg'));
   });
 
-  it('compares both parts of Live Photos in restored backups even when the replacement movie has the same byte count', async () => {
-    const dir = path.join(root,'library');
-    await photo(path.join(dir,'pair.jpg'));
-    const motion = path.join(dir,'pair.mov');
-    video(motion,'red');
-    const lib = await register(dir), id = media(lib,'pair.jpg');
-    db.prepare("UPDATE media SET notes='archived' WHERE id=?").run(id);
-    const backup = (await post('/api/backup/create',{})).backup.filename;
-    db.prepare("UPDATE media SET notes='current' WHERE id=?").run(id);
-    const bytes = await fs.readFile(motion);
-    bytes[bytes.length - 1] ^= 1;
-    await fs.writeFile(motion, bytes);
-    const result = await post('/api/backup/restore',{ filename:backup, confirm:true });
-    assert.equal(result.restoredMediaMeta,0);
-    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(id)!.notes,'current');
-    bytes[bytes.length - 1] ^= 1;
-    await fs.writeFile(motion,bytes);
-    assert.equal((await post('/api/backup/restore',{ filename:backup, confirm:true })).restoredMediaMeta,1);
-    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(id)!.notes,'archived');
-  });
-
   it('serializes simultaneous duplicate-skipping imports and keeps two intentional copies', async () => {
     const to = path.join(root,'to'), a = path.join(root,'a'), b = path.join(root,'b');
     await fs.mkdir(to);
@@ -585,6 +903,139 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal((await app.inject('/api/users')).statusCode,200);
   });
 
+  it('keeps edit history attached to a moved photo when its former filename is reused', async () => {
+    const dir = path.join(root, 'originals');
+    const first = path.join(dir, 'family.jpg');
+    await photo(first);
+    const original = await fs.readFile(first);
+    await fs.mkdir(path.join(dir, 'archive'));
+    const lib = await register(dir);
+    const id = media(lib, 'family.jpg');
+    await post(`/api/media/${id}/transform`, { rotate: 90, saveMode: 'replace' });
+    await post('/api/media/move-to-folder', { mediaIds: [id], mode: 'move', targetLibraryId: lib, targetFolderPath: 'archive' });
+    await photo(first, 'blue');
+    await scanner.queueLibraryScan(lib);
+    const other = media(lib, 'family.jpg');
+    assert.notEqual(other, id);
+    assert.equal((await app.inject(`/api/media/${other}`)).json().hasOriginalBackup, false);
+    assert.equal((await app.inject({method: 'POST', url: `/api/media/${other}/revert-original`})).statusCode, 404);
+    const moved = path.join(dir, 'archive', 'family.jpg');
+    const edited = await fs.readFile(moved);
+    const blue = await fs.readFile(first);
+    await fs.writeFile(moved, blue);
+    assert.equal((await app.inject({method: 'POST', url: `/api/media/${id}/revert-original`})).statusCode, 409);
+    assert.deepEqual(await fs.readFile(moved), blue);
+    await fs.writeFile(moved, edited);
+    await post(`/api/media/${id}/revert-original`, {});
+    assert.deepEqual(await fs.readFile(moved), original);
+    assert.deepEqual(await fs.readFile(first), blue);
+  });
+
+  it('publishes an edited copy while its thumbnail cache is unavailable', async () => {
+    const dir = path.join(root, 'originals');
+    await photo(path.join(dir, 'family.jpg'));
+    const lib = await register(dir);
+    const id = media(lib, 'family.jpg');
+    const cache = path.join(root, 'data', 'thumbs', 'sm');
+    await fs.rename(cache, cache + '-saved');
+    await fs.writeFile(cache, 'test fixture');
+    const { media: copy } = await post(`/api/media/${id}/transform`, { flipH: true, saveMode: 'copy' });
+    assert.ok((await fs.stat(path.join(dir, copy.filename))).isFile());
+    const original = await fs.readFile(path.join(dir, 'family.jpg'));
+    await post(`/api/media/${id}/rotate`, { angle: 90 });
+    await post(`/api/media/${id}/transform`, { flipH: true, saveMode: 'replace' });
+    await post(`/api/media/${id}/revert-original`, {});
+    assert.deepEqual(await fs.readFile(path.join(dir, 'family.jpg')), original);
+    assert.equal(db.prepare('SELECT thumb_ready FROM media WHERE id=?').get(id)?.thumb_ready, 0);
+    await fs.unlink(cache);
+    await fs.rename(cache + '-saved', cache);
+    assert.equal((await app.inject(`/api/media/${copy.id}/thumb/sm`)).statusCode, 200);
+    assert.equal((await app.inject(`/api/media/${id}/thumb/sm`)).statusCode, 200);
+    assert.equal(db.prepare('SELECT thumb_ready FROM media WHERE id=?').get(id)?.thumb_ready, 1);
+  });
+
+  it('restores both people in a group photo and keeps repeated restores idempotent', async () => {
+    const dir = path.join(root, 'originals');
+    await photo(path.join(dir, 'family.jpg'));
+    const id = media(await register(dir), 'family.jpg');
+    for (const [name, x] of [['Alice', 0.1], ['Bob', 0.7]] as const) {
+      const person = db.prepare("INSERT INTO people(name,created_at,updated_at) VALUES(?,'now','now')").run(name).lastInsertRowid;
+      db.prepare("INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,embedding,created_at) VALUES(?,?,?,0.2,0.1,0.1,?,'now')")
+        .run(id, person, x, Buffer.from(new Float32Array([1, 0]).buffer));
+    }
+    const { backup } = await post('/api/backup/create', {});
+    assert.equal(backup.identityCoverage.identified, 1, 'the group photo must have a verified archive identity');
+    const archive = backup.filename;
+    db.exec('DELETE FROM media_faces; DELETE FROM people');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await post('/api/backup/restore', { filename: archive, confirm: true });
+      assert.equal(result.restoredFaces, 2);
+      assert.equal(result.skippedFaces, 0);
+      assert.deepEqual(db.prepare('SELECT p.name FROM people p JOIN media_faces f ON p.id=f.person_id WHERE f.media_id=? ORDER BY p.name')
+        .all(id).map(row => row.name), ['Alice', 'Bob']);
+    }
+  });
+
+  it('keeps prior AI curation pending when a reindex cannot read the photo', async () => {
+    const dir = path.join(root, 'originals');
+    const filename = 'Screenshot-family.jpg';
+    await photo(path.join(dir, filename));
+    const id = media(await register(dir), filename);
+    const config = createConfig({ dataDir: path.join(root, 'data') });
+    db.prepare('UPDATE media SET is_screenshot=1 WHERE id=?').run(id);
+    db.prepare("INSERT INTO media_ai_state(media_id,ocr_done,face_done,ocr_text,updated_at) VALUES (?,1,1,'旧文字','now')").run(id);
+    const person = db.prepare("INSERT INTO people(name,created_at,updated_at) VALUES('Alice','now','now')").run().lastInsertRowid;
+    db.prepare("INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,embedding,created_at) VALUES(?,?,0,0,1,1,?,'now')")
+      .run(id, person, Buffer.from(new Float32Array([1, 0]).buffer));
+    await fs.rename(path.join(dir, filename), path.join(root, filename));
+    for (const cachePath of [getSmallThumbPath(config, id), getLargeThumbPath(config, id)]) {
+      await fs.rm(cachePath, { force: true });
+    }
+    for (const task of ['face', 'ocr']) {
+      await post('/api/ai/start', {task, reindex: true});
+      let status = (await app.inject('/api/ai/status')).json().tasks[task];
+      const deadline = Date.now() + 5000;
+      while (status.running && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        status = (await app.inject('/api/ai/status')).json().tasks[task];
+      }
+      assert.equal(status.running, false);
+      assert.equal(status.pending, 1);
+      assert.ok(status.lastError);
+    }
+    const ai = db.prepare('SELECT ocr_done,face_done,ocr_text FROM media_ai_state WHERE media_id=?').get(id)!;
+    assert.deepEqual([ai.face_done, ai.ocr_done, ai.ocr_text], [0, 0, '旧文字']);
+    assert.equal(db.prepare('SELECT person_id FROM media_faces WHERE media_id=?').get(id)?.person_id, person);
+  });
+
+  it('uses the source modification date for both browser upload modes', async () => {
+    const dir = path.join(root, 'collection');
+    await fs.mkdir(dir);
+    const libraryId = await register(dir);
+    const mtimeMs = Date.UTC(2010, 7, 8, 12);
+    const pixels = await sharp({ create: {width: 32, height: 48, channels: 3, background: 'red'} }).png().toBuffer();
+    const form = new FormData();
+    form.append('libraryId', String(libraryId));
+    form.append('organizeByMonth', '1');
+    form.append('mtimeMs', String(mtimeMs));
+    form.append('files', new Blob([pixels]), 'multipart.png');
+    const request = new Response(form);
+    const uploaded = await app.inject({ method: 'POST', url: '/api/import/upload',
+      headers: {'content-type': request.headers.get('content-type')!}, payload: Buffer.from(await request.arrayBuffer()) });
+    assert.equal(uploaded.statusCode, 200, uploaded.body);
+    const { uploadId } = await post('/api/import/chunked/init', {filename: 'chunk.png', fileSize: pixels.length,
+      libraryId, mtimeMs, organizeByMonth: true, skipDuplicates: false, chunkSize: 1024,
+      chunkHashes: [createHash('sha256').update(pixels).digest('hex')]});
+    const part = await app.inject({method: 'PUT', url: `/api/import/chunked/${uploadId}/0`,
+      headers: {'content-type':'application/octet-stream'}, payload: pixels});
+    assert.equal(part.statusCode, 200);
+    await post(`/api/import/chunked/${uploadId}/complete`, {});
+    assert.deepEqual(db.prepare('SELECT rel_path, month_bucket FROM media ORDER BY filename').all()
+      .map(r => [r.rel_path, r.month_bucket]), [
+      ['2010/2010-08/chunk.png', '2010-08'], ['2010/2010-08/multipart.png', '2010-08'],
+    ]);
+  });
+
   it('accepts 40,000 selected IDs through export, scoped shares and folder operations', async () => {
     const dir=path.join(root,'library');
     await fs.mkdir(dir);
@@ -598,6 +1049,11 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal(job.count,ids.length);
     const share=(await post('/api/shares',{shareType:'selection',mediaIds:ids},member.cookie)).share;
     assert.equal(db.prepare('SELECT count(*) AS n FROM share_media WHERE share_id=?').get(share.id)!.n,ids.length);
+    const firstPage = (await app.inject('/api/public/shares/' + share.token)).json();
+    const secondPage = (await app.inject('/api/public/shares/' + share.token + '?page=2')).json();
+    assert.equal(firstPage.itemCount, 40000);
+    assert.equal(firstPage.items.length, 120);
+    assert.ok(secondPage.items[0].id < firstPage.items.at(-1).id);
     const moved=await post('/api/media/move-to-folder', { mediaIds:ids,targetFolderPath:'',targetLibraryId:lib,mode:'move' },member.cookie);
     assert.equal(moved.skippedCount,ids.length);
   });
@@ -605,21 +1061,19 @@ describe('Originals, curation, shares and paging', () => {
   it('rolls back a cross-volume copy and keeps side files when a later cross-volume move succeeds', async (t) => {
     const a = path.join(root, 'a'), b = path.join(root, 'b'), src = path.join(a, '原相册');
     await photo(path.join(src, 'image.jpg'));
+    await fs.appendFile(path.join(src,'image.jpg'),Buffer.alloc(200000));
     await fs.writeFile(path.join(src, '调色.xmp'), 'original edits');
     await fs.mkdir(b);
     const source = await register(a), target = await register(b);
+    const id = media(source,'原相册/image.jpg');
+    db.prepare("UPDATE media SET notes='跨盘保留' WHERE id=?").run(id);
     const rename = atomicFileOps.renameNoReplace;
     const canonicalSrc = await fs.realpath(src), canonicalDest = path.join(await fs.realpath(b), '原相册');
     let crossVolumeAttempts = 0;
-    let injectCollision = false;
     t.mock.method(atomicFileOps, 'renameNoReplace', async (from: string, to: string) => {
       if (from === canonicalSrc && to === canonicalDest) {
         crossVolumeAttempts++;
         throw Object.assign(new Error('cross-device fixture'), { code:'EXDEV' });
-      }
-      if (injectCollision && to === canonicalDest && path.basename(from) === 'copy') {
-        await fs.mkdir(canonicalDest);
-        await fs.writeFile(path.join(b,'原相册','concurrent.txt'), 'new arrival');
       }
       return rename(from,to);
     });
@@ -629,14 +1083,14 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal(await fs.readFile(path.join(src,'调色.xmp'),'utf8'),'original edits');
     assert.ok((await fs.readdir(b)).every(name => name.startsWith('.lumina-transfer-recovery-folder-')));
     db.exec('DROP TRIGGER rollback_cross');
-    injectCollision = true;
-    assert.ok((await app.inject({method:'POST',url:'/api/folder-albums/move-folder',payload})).statusCode >= 400);
-    assert.equal(await fs.readFile(path.join(b,'原相册','concurrent.txt'),'utf8'),'new arrival');
-    assert.equal(await fs.readFile(path.join(src,'调色.xmp'),'utf8'),'original edits');
-    injectCollision = false;
-    await fs.rename(path.join(b,'原相册'),path.join(b,'concurrent'));
     assert.equal((await post('/api/folder-albums/move-folder',payload)).libraryId,target);
-    assert.equal(crossVolumeAttempts,3);
+    assert.equal(crossVolumeAttempts,2);
+    assert.equal(media(target,'原相册/image.jpg'),id);
+    const archive = (await post('/api/backup/create',{})).backup;
+    assert.deepEqual(archive.identityCoverage,{identified:1,unverified:0});
+    db.prepare('UPDATE media SET notes=NULL WHERE id=?').run(id);
+    await post('/api/backup/restore',{filename:archive.filename,confirm:true});
+    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(id)?.notes,'跨盘保留');
     const retained = (await fs.readdir(a)).find(name => name.startsWith('.lumina-retained-folder-'));
     assert.ok(retained);
     assert.equal(await fs.readFile(path.join(a,retained!,'original','调色.xmp'),'utf8'),'original edits');
@@ -791,6 +1245,73 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal((await restore([id])).statusCode,200);
     assert.equal(db.prepare('SELECT deleted_at FROM media WHERE id=?').get(id)!.deleted_at,null);
     assert.equal(db.prepare('SELECT 1 FROM purge_receipts WHERE media_id=?').get(id),undefined);
+  });
+
+  it('restores only available items, preserving the trash records for missing originals and offline disks', async () => {
+    const online = path.join(root, 'online');
+    const offline = path.join(root, 'offline');
+    const missing = path.join(online, 'missing.jpg');
+    await photo(path.join(online, 'ready.jpg'), 'blue');
+    await photo(missing, 'red');
+    await photo(path.join(offline, 'offline.jpg'), 'green');
+    const onlineId = await register(online);
+    const offlineId = await register(offline);
+    const readyId = media(onlineId, 'ready.jpg');
+    const missingId = media(onlineId, 'missing.jpg');
+    const parkedId = media(offlineId, 'offline.jpg');
+    await app.inject({ method: 'PATCH', url: '/api/media/' + missingId, payload: { notes: '保留整理记录' } });
+    await post('/api/media/batch', { action: 'trash', mediaIds: [readyId, missingId, parkedId] });
+    // Legacy trash entries may have no trash_fingerprints row.
+    db.prepare('DELETE FROM trash_fingerprints WHERE media_id=?').run(missingId);
+    const parkedFile = path.join(root, 'parked.jpg');
+    const parkedRoot = path.join(root, 'parked-root');
+    await fs.rename(missing, parkedFile);
+    await fs.rename(offline, parkedRoot);
+
+    const blocked = await app.inject({ method: 'POST', url: '/api/media/batch',
+      payload: { action: 'restore', mediaIds: [missingId] } });
+    assert.equal(blocked.statusCode, 409);
+    assert.deepEqual(blocked.json().restoreIssues, [{ mediaId: missingId, reason: 'missing' }]);
+
+    const partial = await post('/api/media/batch', { action: 'restore', mediaIds: 'all_trashed' });
+    assert.equal(partial.affected, 1);
+    assert.deepEqual(partial.restoredIds, [readyId]);
+    assert.deepEqual(partial.restoreIssues.sort((a, b) => a.mediaId - b.mediaId), [
+      { mediaId: missingId, reason: 'missing' },
+      { mediaId: parkedId, reason: 'offline' },
+    ].sort((a, b) => a.mediaId - b.mediaId));
+    assert.equal((await app.inject('/api/media/' + readyId + '/original')).statusCode, 200);
+    for (const pendingId of [missingId, parkedId]) {
+      assert.ok(db.prepare('SELECT deleted_at FROM media WHERE id=?').get(pendingId)!.deleted_at);
+    }
+
+    await fs.rename(parkedFile, missing);
+    await fs.rename(parkedRoot, offline);
+    const retry = await post('/api/media/batch', { action: 'restore', mediaIds: 'all_trashed' });
+    assert.equal(retry.affected, 2);
+    assert.deepEqual(retry.restoreIssues, []);
+    assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(missingId)!.notes, '保留整理记录');
+    assert.equal((await app.inject('/api/media/' + missingId + '/original')).statusCode, 200);
+  });
+
+  it('keeps a Live Photo in trash until its original motion track is available again', async () => {
+    const dir = path.join(root, 'library');
+    await photo(path.join(dir, 'pair.jpg'));
+    const motion = path.join(dir, 'pair.mov');
+    const parkedMotion = path.join(root, 'parked.mov');
+    video(motion, 'red');
+    const libraryId = await register(dir);
+    const id = media(libraryId, 'pair.jpg');
+    assert.equal(db.prepare('SELECT live_photo_rel_path FROM media WHERE id=?').get(id)!.live_photo_rel_path, 'pair.mov');
+    await post('/api/media/batch', { action: 'trash', mediaIds: [id] });
+    await fs.rename(motion, parkedMotion);
+    const blocked = await app.inject({ method: 'POST', url: '/api/media/batch',
+      payload: { action: 'restore', mediaIds: [id] } });
+    assert.equal(blocked.statusCode, 409);
+    assert.deepEqual(blocked.json().restoreIssues, [{ mediaId: id, reason: 'missing' }]);
+    assert.ok(db.prepare('SELECT deleted_at FROM media WHERE id=?').get(id)!.deleted_at);
+    await fs.rename(parkedMotion, motion);
+    assert.equal((await post('/api/media/batch', { action: 'restore', mediaIds: [id] })).affected, 1);
   });
 
   it('keeps every original frame or page and saves a byte-exact copy before single-image rotation', async () => {

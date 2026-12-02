@@ -1,3 +1,4 @@
+import { HistoricalDateSection } from './HistoricalDateFields';
 import { useModalFocus } from '../hooks/useModalFocus';
 import React, {
   useCallback,
@@ -8,12 +9,18 @@ import React, {
 } from 'react';
 import {
   Camera,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crop,
   Download,
+  Film,
+  FolderArchive,
   FolderOpen,
   Heart,
+  History,
+  Image as ImageIcon,
   ImagePlus,
   Info,
   Keyboard,
@@ -43,7 +50,8 @@ import {
   faceThumbUrl,
   formatBytes,
   formatDuration,
-  formatFullDateTime,
+  formatCaptureDate,
+  mediaLiveBundleUrl,
   mediaLiveVideoUrl,
   mediaOriginalUrl,
   mediaThumbLgUrl,
@@ -56,10 +64,13 @@ import type {
   BatchActionType,
   LibraryFolderTree,
   MediaDetail,
+  MediaMetadataPatch,
   MediaItem,
   PersonSummary,
+  PhotoTransformRequest,
   TagItem,
 } from '../lib/types';
+import { LightboxCropOverlay } from './LightboxCropOverlay';
 
 interface LightboxProps {
   items: MediaItem[];
@@ -69,8 +80,11 @@ interface LightboxProps {
   onNearBoundary?: (direction: 'prev' | 'next') => void;
   onMutated: (opts?: { structural?: boolean }) => void;
   onItemPatched?: (updated: MediaDetail) => void;
+  onItemCreated?: (created: MediaDetail, sourceId: number) => void;
   onItemTrashed?: (id: number) => void;
   onNotify?: (msg: string) => void;
+  initialCropOpen?: boolean;
+  onClearInitialCrop?: () => void;
   onMoveToFolder?: (
     mediaId: number,
     targetLibraryId: number,
@@ -122,8 +136,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
   onNearBoundary,
   onMutated,
   onItemPatched,
+  onItemCreated,
   onItemTrashed,
   onNotify,
+  initialCropOpen = false,
+  onClearInitialCrop,
   onMoveToFolder,
   onSetFolderCover,
   onJumpToPerson,
@@ -142,9 +159,17 @@ export const Lightbox: React.FC<LightboxProps> = ({
     () => items.findIndex((it) => it.id === currentId),
     [items, currentId],
   );
-  const currentItem = currentIndex >= 0 ? items[currentIndex] : items[0];
+  const currentItem = items[currentIndex];
 
-  const [detail, setDetail] = useState<MediaDetail | null>(null);
+  const [loadedDetail, setLoadedDetail] = useState<MediaDetail | null>(null);
+  const [detailFailed, setDetailFailed] = useState(false);
+  const [detailRetry, setDetailRetry] = useState(0);
+  const activeDetailId = useRef(currentId);
+  activeDetailId.current = currentId;
+  const detail = loadedDetail?.id === currentId ? loadedDetail : null;
+  const setDetail = (value: MediaDetail | null) => {
+    if (!value || value.id === activeDetailId.current) setLoadedDetail(value);
+  };
   const [infoOpen, setInfoOpen] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
   const [mainImgLoaded, setMainImgLoaded] = useState(false);
@@ -152,20 +177,46 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [imgRetryKey, setImgRetryKey] = useState(0);
   const [transcodeVideo, setTranscodeVideo] = useState(false);
   const [transcodeStartSec, setTranscodeStartSec] = useState(0);
+  const [playheadOffsetSec, setPlayheadOffsetSec] = useState(0);
   const [transcodeDraftSec, setTranscodeDraftSec] = useState<number | null>(null);
   const [videoError, setVideoError] = useState(false);
   const [videoRetryKey, setVideoRetryKey] = useState(0);
+  const [splittingLive, setSplittingLive] = useState(false);
   const [playingLive, setPlayingLive] = useState(false);
+  const [liveTranscode, setLiveTranscode] = useState(false);
+  const [liveDownloadOpen, setLiveDownloadOpen] = useState(false);
+  const liveDownloadRef = useRef<HTMLDivElement | null>(null);
+
+  const [cropModeOpen, setCropModeOpen] = useState(false);
+  const [imageEdits, setImageEdits] = useState(new Map<number, 'rotate' | 'transform'>());
+  const rotating = imageEdits.get(currentId) === 'rotate';
+  const transformBusy = imageEdits.get(currentId) === 'transform';
+  const setImageEdit = useCallback((id: number, operation: 'rotate' | 'transform' | null) => {
+    setImageEdits(previous => {
+      const next = new Map(previous);
+      if (operation) next.set(id, operation);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
 
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{
     dragging: boolean;
+    pointerId: number | null;
     startX: number;
     startY: number;
     origX: number;
     origY: number;
-  }>({ dragging: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+  }>({
+    dragging: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+  });
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const pinchRef = useRef<{ startDist: number; startScale: number } | null>(
     null,
@@ -175,7 +226,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [dateDraft, setDateDraft] = useState('');
   const [tagInput, setTagInput] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
-  const [rotating, setRotating] = useState(false);
 
   const [editingFaceId, setEditingFaceId] = useState<number | null>(null);
   const [hoveredFaceId, setHoveredFaceId] = useState<number | null>(null);
@@ -242,15 +292,53 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setImgRetryKey(0);
     setTranscodeVideo(false);
     setTranscodeStartSec(0);
+    setPlayheadOffsetSec(0);
     setTranscodeDraftSec(null);
     setVideoError(false);
     setVideoRetryKey(0);
     setPlayingLive(false);
-    setRotating(false);
+    setLiveTranscode(false);
+    setLiveDownloadOpen(false);
+    setCropModeOpen(false);
     setEditingFaceId(null);
     setHoveredFaceId(null);
     setReassignNewName('');
   }, [currentId]);
+
+  useEffect(() => {
+    if (
+      initialCropOpen &&
+      !shareToken &&
+      !readOnly &&
+      currentItem?.mediaType === 'photo'
+    ) {
+      setSlideshowPlaying(false);
+      setPlayingLive(false);
+      setCropModeOpen(true);
+      onClearInitialCrop?.();
+    }
+  }, [
+    initialCropOpen,
+    shareToken,
+    readOnly,
+    currentItem?.id,
+    currentItem?.mediaType,
+    onClearInitialCrop,
+  ]);
+
+  useEffect(() => {
+    if (!liveDownloadOpen) return;
+    const onPointerDownOutside = (ev: MouseEvent) => {
+      if (
+        liveDownloadRef.current &&
+        !liveDownloadRef.current.contains(ev.target as Node)
+      ) {
+        setLiveDownloadOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDownOutside);
+    return () => document.removeEventListener('mousedown', onPointerDownOutside);
+  }, [liveDownloadOpen]);
 
   useEffect(() => {
     setMainImgLoaded(false);
@@ -265,6 +353,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [currentIndex, items.length, onNearBoundary]);
 
   useEffect(() => {
+    setDetailFailed(false);
     if (!currentItem || shareToken) {
       setDetail(null);
       return;
@@ -278,11 +367,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
         setNotesDraft(d.notes ?? '');
         setDateDraft(toDatetimeLocalValue(d.takenAt));
       })
-      .catch(() => {});
+      .catch(() => { if (!cancelled) setDetailFailed(true); });
     return () => {
       cancelled = true;
     };
-  }, [currentItem?.id, shareToken]);
+  }, [currentItem?.id, shareToken, detailRetry]);
 
   useEffect(() => {
     if (currentIndex < 0) return;
@@ -348,20 +437,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
   ]);
 
   const applySingleUpdate = useCallback(
-    async (patch: {
-      isFavorite?: boolean;
-      rating?: number;
-      notes?: string | null;
-      takenAt?: string;
-    }) => {
+    async (patch: MediaMetadataPatch) => {
       if (!currentItem || shareToken) return;
       setSavingMeta(true);
       try {
         const updated = await api.updateMedia(currentItem.id, patch);
         setDetail(updated);
         onItemPatched?.(updated);
-        // Only takenAt changes sort order/month bucket; rating/favorite/notes update in-place!
-        onMutated({ structural: patch.takenAt !== undefined });
+        onMutated({ structural: patch.takenAt !== undefined || patch.estimatedDate !== undefined });
       } finally {
         setSavingMeta(false);
       }
@@ -415,30 +498,150 @@ export const Lightbox: React.FC<LightboxProps> = ({
       if (
         !currentItem ||
         shareToken ||
+        readOnly ||
         currentItem.mediaType !== 'photo' ||
-        rotating
+        rotating ||
+        transformBusy
       ) {
         return;
       }
-      setRotating(true);
+      if (currentItem.hasLivePhoto) {
+        setSlideshowPlaying(false);
+        setPlayingLive(false);
+        setCropModeOpen(true);
+        onNotify?.('实况照片已打开裁剪与翻转面板，可「另存为新照片」保留原实况动态效果');
+        return;
+      }
+      setImageEdit(currentItem.id, 'rotate');
       try {
         const res = await api.rotateMedia(currentItem.id, angle);
-        setDetail(res.media);
-        setMainImgLoaded(false);
+        if (activeDetailId.current === currentItem.id) {
+          setDetail(res.media);
+          setImgRetryKey(key => key + 1);
+        }
         onItemPatched?.(res.media);
         onMutated({ structural: false });
         onNotify?.(`已旋转 ${angle}°，原片已保存至同目录 ${res.originalBackup}`);
       } catch (err) {
         onNotify?.((err as Error).message);
       } finally {
-        setRotating(false);
+        setImageEdit(currentItem.id, null);
       }
     },
-    [currentItem, shareToken, rotating, onItemPatched, onMutated, onNotify],
+    [
+      currentItem,
+      shareToken,
+      readOnly,
+      rotating,
+      transformBusy,
+      setImageEdit,
+      onItemPatched,
+      onMutated,
+      onNotify,
+    ],
   );
+
+  const handleApplyTransform = useCallback(
+    async (req: PhotoTransformRequest) => {
+      if (!currentItem || shareToken || readOnly || transformBusy || rotating) return;
+      setImageEdit(currentItem.id, 'transform');
+      try {
+        const res = await api.transformMedia(currentItem.id, req);
+        const isCurrent = activeDetailId.current === currentItem.id;
+        if (isCurrent) {
+          setCropModeOpen(false);
+          setScale(1);
+          setPan({ x: 0, y: 0 });
+        }
+        if (res.saveMode === 'copy') {
+          onItemCreated?.(res.media, currentItem.id);
+          onMutated({ structural: true });
+          onNotify?.(`已另存为新照片「${res.media.filename}」`);
+        } else {
+          if (isCurrent) {
+            setDetail(res.media);
+            setImgRetryKey(key => key + 1);
+          }
+          onItemPatched?.(res.media);
+          onMutated({ structural: false });
+          onNotify?.(
+            res.originalBackup
+              ? `已保存修改，最初原片已安全留底于 ${res.originalBackup}`
+              : '已保存裁剪与翻转修改',
+          );
+        }
+      } catch (err) {
+        onNotify?.((err as Error).message);
+      } finally {
+        setImageEdit(currentItem.id, null);
+      }
+    },
+    [
+      currentItem,
+      shareToken,
+      readOnly,
+      transformBusy,
+      rotating,
+      setImageEdit,
+      onItemCreated,
+      onItemPatched,
+      onMutated,
+      onNotify,
+    ],
+  );
+
+  const handleRevertOriginal = useCallback(async () => {
+    if (
+      !currentItem ||
+      shareToken ||
+      readOnly ||
+      rotating ||
+      transformBusy ||
+      !detail?.hasOriginalBackup
+    ) {
+      return;
+    }
+    if (
+      !window.confirm(
+        '确认将该照片无损还原为首次旋转/裁剪前的最初原图吗？',
+      )
+    ) {
+      return;
+    }
+    setImageEdit(currentItem.id, 'transform');
+    try {
+      const res = await api.revertMediaOriginal(currentItem.id);
+      if (activeDetailId.current === currentItem.id) {
+        setDetail(res.media);
+        setImgRetryKey(key => key + 1);
+        setScale(1);
+        setPan({ x: 0, y: 0 });
+      }
+      onItemPatched?.(res.media);
+      onMutated({ structural: false });
+      onNotify?.('已无损恢复至最初原图');
+    } catch (err) {
+      onNotify?.((err as Error).message);
+    } finally {
+      setImageEdit(currentItem.id, null);
+    }
+  }, [
+    currentItem,
+    shareToken,
+    readOnly,
+    rotating,
+    transformBusy,
+    setImageEdit,
+    detail?.hasOriginalBackup,
+    onItemPatched,
+    onMutated,
+    onNotify,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -450,25 +653,52 @@ export const Lightbox: React.FC<LightboxProps> = ({
         return;
       }
 
+      if (cropModeOpen) {
+        if (e.key === 'Escape' && !transformBusy) {
+          e.preventDefault();
+          setCropModeOpen(false);
+        }
+        return;
+      }
+
+      if (liveDownloadOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setLiveDownloadOpen(false);
+          return;
+        }
+      }
+
+      if (shortcutsOpen) {
+        if (
+          e.key === 'Escape' ||
+          e.key === '?' ||
+          (e.key === '/' && e.shiftKey)
+        ) {
+          e.preventDefault();
+          setShortcutsOpen(false);
+        }
+        return;
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (shortcutsOpen) {
-          setShortcutsOpen(false);
-        } else {
-          onClose();
-        }
+        onClose();
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
       } else if (e.key === ' ' && currentItem?.mediaType !== 'video') {
+        if (target?.closest('button, a, video, [role="button"]')) return;
         e.preventDefault();
         if (items.length > 1) {
           setSlideshowPlaying((v) => !v);
         }
       } else if (e.key === 'ArrowLeft') {
+        if (target?.tagName === 'VIDEO') return;
         e.preventDefault();
         goPrev();
       } else if (e.key === 'ArrowRight') {
+        if (target?.tagName === 'VIDEO') return;
         e.preventDefault();
         goNext();
       } else if (
@@ -532,12 +762,25 @@ export const Lightbox: React.FC<LightboxProps> = ({
       } else if (!shareToken && !readOnly && (e.key === 'r' || e.key === 'R')) {
         e.preventDefault();
         void handleRotate(e.shiftKey ? 270 : 90);
+      } else if (
+        !shareToken &&
+        !readOnly &&
+        currentItem?.mediaType === 'photo' &&
+        (e.key === 'c' || e.key === 'C')
+      ) {
+        e.preventDefault();
+        setSlideshowPlaying(false);
+        setPlayingLive(false);
+        setCropModeOpen(true);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    cropModeOpen,
+    transformBusy,
+    liveDownloadOpen,
     shortcutsOpen,
     onClose,
     goPrev,
@@ -566,16 +809,22 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   const isFav = detail?.isFavorite ?? currentItem.isFavorite;
   const rating = detail?.rating ?? currentItem.rating;
+  const effectiveMtime = detail?.mtimeMs ?? currentItem.mtimeMs;
   const canViewOriginal = !shareToken || allowDownload;
   const smFallbackSrc = mediaThumbSmUrl(
     currentItem.id,
     shareToken,
-    currentItem.mtimeMs,
+    effectiveMtime,
   );
   const imgSrc =
     showOriginal && canViewOriginal
-      ? mediaOriginalUrl(currentItem.id, false, shareToken, currentItem.mtimeMs)
-      : mediaThumbLgUrl(currentItem.id, shareToken, currentItem.mtimeMs);
+      ? mediaOriginalUrl(currentItem.id, false, shareToken, effectiveMtime)
+      : mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime);
+  const cropPreviewSrc = mediaThumbLgUrl(
+    currentItem.id,
+    shareToken,
+    effectiveMtime,
+  );
 
   return (
     <div ref={modalRef} role="dialog" aria-modal="true" aria-label="照片详情" tabIndex={-1} className="fixed inset-0 z-50 bg-black/95 text-white flex select-none">
@@ -597,7 +846,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 {currentItem.filename}
               </div>
               <div className="text-[11px] text-zinc-400 truncate">
-                {formatFullDateTime(detail?.takenAt ?? currentItem.takenAt)}
+                {formatCaptureDate(detail ?? currentItem)}
                 {(detail?.locationName ?? currentItem.locationName) && (
                   <span>
                     {' '}
@@ -615,7 +864,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 {currentItem.hasLivePhoto && (
                   <button
                     type="button"
-                    onClick={() => setPlayingLive((v) => !v)}
+                    onClick={() => {
+                      setPlayingLive((v) => {
+                        if (!v) setLiveTranscode(false);
+                        return !v;
+                      });
+                    }}
                     className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors ${
                       playingLive
                         ? 'bg-amber-400 text-black'
@@ -627,6 +881,26 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   </button>
                 )}
 
+                {currentItem.hasLivePhoto && !shareToken && !readOnly && (
+                  <button type="button" disabled={splittingLive}
+                    className="px-2.5 py-1.5 rounded-full text-xs bg-white/10 hover:bg-white/20 disabled:opacity-50"
+                    onClick={async () => {
+                      if (!window.confirm('将照片和视频分开显示？两个原文件都会保留，重新扫描后也会保持独立。')) return;
+                      setSplittingLive(true);
+                      try {
+                        const res = await api.splitLivePhoto(currentItem.id);
+                        setDetail(res.media);
+                        if (activeDetailId.current === currentItem.id) setPlayingLive(false);
+                        onItemPatched?.(res.media);
+                        onMutated({ structural: true });
+                        onNotify?.(res.videoIndexed ? '照片和视频已分开显示' : '已解除配对。视频可访问后请重新扫描图库');
+                      } catch (error) {
+                        onNotify?.((error as Error).message);
+                      } finally {
+                        setSplittingLive(false);
+                      }
+                    }}>{splittingLive ? '正在拆分…' : '拆分实况'}</button>
+                )}
                 {canViewOriginal && (
                   <button
                     type="button"
@@ -665,24 +939,58 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 </button>
                 {!shareToken && !readOnly && (
                   <>
+                    {!currentItem.hasLivePhoto && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={rotating || transformBusy}
+                          onClick={() => void handleRotate(270)}
+                          className="p-2 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40"
+                          title="逆时针旋转 90° (Shift+R)"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={rotating || transformBusy}
+                          onClick={() => void handleRotate(90)}
+                          className="p-2 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40"
+                          title="顺时针旋转 90° (R)"
+                        >
+                          <RotateCw className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
-                      disabled={rotating}
-                      onClick={() => void handleRotate(270)}
-                      className="p-2 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40"
-                      title="逆时针旋转 90° (Shift+R)"
+                      disabled={rotating || transformBusy}
+                      onClick={() => {
+                        setSlideshowPlaying(false);
+                        setPlayingLive(false);
+                        setCropModeOpen((v) => !v);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors disabled:opacity-40 ${
+                        cropModeOpen
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-white/10 hover:bg-white/20 text-white'
+                      }`}
+                      title="裁剪、翻转与画幅比例 (C)"
                     >
-                      <RotateCcw className="w-4 h-4" />
+                      <Crop className="w-3.5 h-3.5" />
+                      <span className="hidden md:inline">裁剪翻转</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={rotating}
-                      onClick={() => void handleRotate(90)}
-                      className="p-2 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40"
-                      title="顺时针旋转 90° (R)"
-                    >
-                      <RotateCw className="w-4 h-4" />
-                    </button>
+                    {detail?.hasOriginalBackup && (
+                      <button
+                        type="button"
+                        disabled={rotating || transformBusy}
+                        onClick={() => void handleRevertOriginal()}
+                        className="px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/35 text-amber-200 transition-colors disabled:opacity-40"
+                        title="无损恢复至首次旋转/裁剪前的最初原图"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span className="hidden lg:inline">还原原图</span>
+                      </button>
+                    )}
                   </>
                 )}
                 {scale > 1 && (
@@ -803,16 +1111,83 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 </button>
               )}
 
-            {allowDownload && (
-              <a
-                href={mediaOriginalUrl(currentItem.id, true, shareToken)}
-                download={currentItem.filename}
-                className="p-2 rounded-full bg-white/10 hover:bg-white/20"
-                title="下载原文件"
-              >
-                <Download className="w-4 h-4" />
-              </a>
-            )}
+            {allowDownload &&
+              (currentItem.hasLivePhoto ? (
+                <div ref={liveDownloadRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setLiveDownloadOpen((v) => !v)}
+                    className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors ${
+                      liveDownloadOpen
+                        ? 'bg-white/25 text-white'
+                        : 'bg-white/10 hover:bg-white/20 text-white'
+                    }`}
+                    title="下载实况照片（支持打包原图+视频套装）"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">下载实况</span>
+                    <ChevronDown className="w-3 h-3 opacity-80" />
+                  </button>
+                  {liveDownloadOpen && (
+                    <div className="absolute right-0 mt-2 w-64 rounded-xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl p-1.5 z-40 text-xs text-zinc-200">
+                      <a
+                        href={mediaLiveBundleUrl(currentItem.id, shareToken)}
+                        onClick={() => setLiveDownloadOpen(false)}
+                        className="flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-white/10 transition-colors"
+                      >
+                        <FolderArchive className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                        <div>
+                          <div className="font-medium text-white">
+                            打包下载实况套装 (.zip)
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            含同名原图 + 视频，导入相册自动识别实况
+                          </div>
+                        </div>
+                      </a>
+                      <a
+                        href={mediaOriginalUrl(
+                          currentItem.id,
+                          true,
+                          shareToken,
+                          effectiveMtime,
+                        )}
+                        {...(shareToken ? {} : { download: currentItem.filename })}
+                        onClick={() => setLiveDownloadOpen(false)}
+                        className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-white/10 transition-colors"
+                      >
+                        <ImageIcon className="w-4 h-4 text-sky-400 shrink-0" />
+                        <span>仅下载静态原图</span>
+                      </a>
+                      <a
+                        href={mediaLiveVideoUrl(currentItem.id, shareToken, {
+                          download: true,
+                          versionMs: effectiveMtime,
+                        })}
+                        onClick={() => setLiveDownloadOpen(false)}
+                        className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-white/10 transition-colors"
+                      >
+                        <Film className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>仅下载实况视频 (.mov)</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <a
+                  href={mediaOriginalUrl(
+                    currentItem.id,
+                    true,
+                    shareToken,
+                    effectiveMtime,
+                  )}
+                  {...(shareToken ? {} : { download: currentItem.filename })}
+                  className="p-2 rounded-full bg-white/10 hover:bg-white/20"
+                  title="下载原文件"
+                >
+                  <Download className="w-4 h-4" />
+                </a>
+              ))}
 
             <button
               type="button"
@@ -863,8 +1238,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
         <div
           className="flex-1 relative flex items-center justify-center overflow-hidden touch-none"
           onTouchStart={(e) => {
+            if (cropModeOpen) return;
             if (e.touches.length === 2 && currentItem.mediaType === 'photo') {
               swipeStartRef.current = null;
+              dragRef.current.dragging = false;
               pinchRef.current = {
                 startDist: Math.max(10, touchDistance(e.touches[0], e.touches[1])),
                 startScale: scale,
@@ -877,6 +1254,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             }
           }}
           onTouchMove={(e) => {
+            if (cropModeOpen) return;
             if (
               e.touches.length === 2 &&
               pinchRef.current &&
@@ -899,7 +1277,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             if (e.touches.length < 2) {
               pinchRef.current = null;
             }
-            if (!swipeStartRef.current || scale > 1) return;
+            if (cropModeOpen || !swipeStartRef.current || scale > 1) return;
             const dx = e.changedTouches[0].clientX - swipeStartRef.current.x;
             const dy = e.changedTouches[0].clientY - swipeStartRef.current.y;
             swipeStartRef.current = null;
@@ -909,7 +1287,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             }
           }}
           onWheel={(e) => {
-            if (currentItem.mediaType !== 'photo') return;
+            if (cropModeOpen || currentItem.mediaType !== 'photo') return;
             if (e.ctrlKey || e.metaKey || scale > 1 || e.altKey) {
               e.preventDefault();
               setScale((prev) => {
@@ -921,9 +1299,20 @@ export const Lightbox: React.FC<LightboxProps> = ({
             }
           }}
           onPointerDown={(e) => {
-            if (scale <= 1) return;
+            if (
+              cropModeOpen ||
+              scale <= 1 ||
+              e.button !== 0 ||
+              pinchRef.current
+            ) {
+              return;
+            }
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('button, a, input, select, video')) return;
+            e.currentTarget.setPointerCapture?.(e.pointerId);
             dragRef.current = {
               dragging: true,
+              pointerId: e.pointerId,
               startX: e.clientX,
               startY: e.clientY,
               origX: pan.x,
@@ -931,17 +1320,43 @@ export const Lightbox: React.FC<LightboxProps> = ({
             };
           }}
           onPointerMove={(e) => {
-            if (!dragRef.current.dragging) return;
+            if (!dragRef.current.dragging || pinchRef.current) return;
             setPan({
               x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
               y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
             });
           }}
-          onPointerUp={() => {
+          onPointerUp={(e) => {
+            if (dragRef.current.pointerId !== null) {
+              e.currentTarget.releasePointerCapture?.(dragRef.current.pointerId);
+            }
             dragRef.current.dragging = false;
+            dragRef.current.pointerId = null;
+          }}
+          onPointerCancel={(e) => {
+            if (dragRef.current.pointerId !== null) {
+              e.currentTarget.releasePointerCapture?.(dragRef.current.pointerId);
+            }
+            dragRef.current.dragging = false;
+            dragRef.current.pointerId = null;
           }}
         >
-          {currentIndex > 0 && (
+          {cropModeOpen && currentItem.mediaType === 'photo' && (
+            <LightboxCropOverlay
+              imgSrc={cropPreviewSrc}
+              filename={currentItem.filename}
+              naturalWidth={detail?.width ?? currentItem.width}
+              naturalHeight={detail?.height ?? currentItem.height}
+              ext={detail?.ext ?? currentItem.filename.split('.').pop() ?? ''}
+              hasLivePhoto={currentItem.hasLivePhoto}
+              onCancel={() => {
+                if (!transformBusy) setCropModeOpen(false);
+              }}
+              onApply={handleApplyTransform}
+            />
+          )}
+
+          {!cropModeOpen && currentIndex > 0 && (
             <button
               type="button"
               onClick={goPrev}
@@ -967,6 +1382,8 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       type="button"
                       onClick={() => {
                         setVideoError(false);
+                        setTranscodeStartSec(0);
+                        setPlayheadOffsetSec(0);
                         setVideoRetryKey((k) => k + 1);
                       }}
                       className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs text-white font-medium"
@@ -975,7 +1392,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
                     </button>
                     {allowDownload && (
                       <a
-                        href={mediaOriginalUrl(currentItem.id, true, shareToken)}
+                        href={mediaOriginalUrl(
+                          currentItem.id,
+                          true,
+                          shareToken,
+                          effectiveMtime,
+                        )}
                         className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-zinc-200"
                       >
                         下载原视频
@@ -995,6 +1417,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   controls
                   autoPlay
                   playsInline
+                  onTimeUpdate={(e) => {
+                    if (transcodeVideo) {
+                      setPlayheadOffsetSec(e.currentTarget.currentTime || 0);
+                    }
+                  }}
                   onEnded={() => {
                     if (slideshowPlaying) {
                       advanceSlideshow();
@@ -1003,6 +1430,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   onError={() => {
                     if (!transcodeVideo) {
                       setTranscodeStartSec(0);
+                      setPlayheadOffsetSec(0);
                       setTranscodeVideo(true);
                     } else {
                       setVideoError(true);
@@ -1015,52 +1443,56 @@ export const Lightbox: React.FC<LightboxProps> = ({
               {transcodeVideo &&
                 !videoError &&
                 currentItem.durationMs &&
-                currentItem.durationMs > 1000 && (
-                  <div className="w-full max-w-md flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-white/10 text-[11px] text-zinc-200">
-                    <span className="tabular-nums shrink-0">
-                      {formatDuration(
-                        (transcodeDraftSec ?? transcodeStartSec) * 1000,
-                      )}
-                    </span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(1, Math.floor(currentItem.durationMs / 1000))}
-                      step={1}
-                      value={transcodeDraftSec ?? transcodeStartSec}
-                      onChange={(e) => setTranscodeDraftSec(Number(e.target.value))}
-                      onMouseUp={() => {
-                        if (transcodeDraftSec !== null) {
-                          setTranscodeStartSec(transcodeDraftSec);
-                          setTranscodeDraftSec(null);
+                currentItem.durationMs > 1000 && (() => {
+                  const maxSeekSec = Math.max(
+                    0,
+                    Math.floor((currentItem.durationMs - 1000) / 1000),
+                  );
+                  const currentDisplaySec =
+                    transcodeDraftSec ??
+                    Math.min(
+                      maxSeekSec,
+                      Math.floor(transcodeStartSec + playheadOffsetSec),
+                    );
+                  const commitTranscodeSeek = () => {
+                    if (transcodeDraftSec !== null) {
+                      setTranscodeStartSec(transcodeDraftSec);
+                      setPlayheadOffsetSec(0);
+                      setTranscodeDraftSec(null);
+                    }
+                  };
+                  return (
+                    <div className="w-full max-w-md flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-white/10 text-[11px] text-zinc-200">
+                      <span className="tabular-nums shrink-0">
+                        {formatDuration(currentDisplaySec * 1000)}
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={maxSeekSec}
+                        step={1}
+                        value={currentDisplaySec}
+                        onChange={(e) =>
+                          setTranscodeDraftSec(Number(e.target.value))
                         }
-                      }}
-                      onTouchEnd={() => {
-                        if (transcodeDraftSec !== null) {
-                          setTranscodeStartSec(transcodeDraftSec);
-                          setTranscodeDraftSec(null);
-                        }
-                      }}
-                      onKeyUp={() => {
-                        if (transcodeDraftSec !== null) {
-                          setTranscodeStartSec(transcodeDraftSec);
-                          setTranscodeDraftSec(null);
-                        }
-                      }}
-                      aria-label="转码流定位进度"
-                      className="flex-1 accent-blue-500 cursor-pointer"
-                    />
-                    <span className="tabular-nums shrink-0 text-zinc-400">
-                      {formatDuration(currentItem.durationMs)}
-                    </span>
-                  </div>
-                )}
+                        onPointerUp={commitTranscodeSeek}
+                        onKeyUp={commitTranscodeSeek}
+                        aria-label="转码流定位进度"
+                        className="flex-1 accent-blue-500 cursor-pointer"
+                      />
+                      <span className="tabular-nums shrink-0 text-zinc-400">
+                        {formatDuration(currentItem.durationMs)}
+                      </span>
+                    </div>
+                  );
+                })()}
 
               <button
                 type="button"
                 onClick={() => {
                   setVideoError(false);
                   setTranscodeStartSec(0);
+                  setPlayheadOffsetSec(0);
                   setTranscodeDraftSec(null);
                   setTranscodeVideo((v) => !v);
                 }}
@@ -1071,22 +1503,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   : '无法播放？切换兼容转码模式'}
               </button>
             </div>
-          ) : playingLive && currentItem.hasLivePhoto ? (
-            <video
-              src={mediaLiveVideoUrl(currentItem.id, shareToken)}
-              autoPlay
-              playsInline
-              onEnded={() => setPlayingLive(false)}
-              onError={() => {
-                setPlayingLive(false);
-                onNotify?.('实况视频加载失败，可能原文件未连接');
-              }}
-              className="max-w-full max-h-full object-contain"
-            />
           ) : (
             <div
               className="relative w-full h-full flex items-center justify-center"
               onDoubleClick={() => {
+                if (cropModeOpen) return;
                 if (scale > 1) {
                   setScale(1);
                   setPan({ x: 0, y: 0 });
@@ -1142,7 +1563,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 <>
                   <img
                     ref={mainImgRef}
-                    key={`${currentItem.id}-${showOriginal}-${currentItem.mtimeMs ?? 0}-${imgRetryKey}`}
+                    key={`${currentItem.id}-${showOriginal}-${effectiveMtime ?? 0}-${imgRetryKey}`}
                     src={imgSrc}
                     alt={currentItem.filename}
                     draggable={false}
@@ -1163,6 +1584,30 @@ export const Lightbox: React.FC<LightboxProps> = ({
                         : 'cursor-zoom-in'
                     }`}
                   />
+
+                  {/* Live Photo Overlay Video (keeps still backdrop mounted & auto-retries fMP4 transcode on Chrome/Firefox/Edge) */}
+                  {playingLive && currentItem.hasLivePhoto && (
+                    <video
+                      key={`live-${currentItem.id}-${liveTranscode}`}
+                      src={mediaLiveVideoUrl(currentItem.id, shareToken, {
+                        transcode: liveTranscode,
+                        versionMs: effectiveMtime,
+                      })}
+                      autoPlay
+                      playsInline
+                      onEnded={() => setPlayingLive(false)}
+                      onError={() => {
+                        if (!liveTranscode) {
+                          setLiveTranscode(true);
+                        } else {
+                          setPlayingLive(false);
+                          setLiveTranscode(false);
+                          onNotify?.('实况视频加载失败，可能原文件未连接');
+                        }
+                      }}
+                      className="absolute inset-0 w-full h-full object-contain z-15"
+                    />
+                  )}
 
                   {/* Pixel-accurate On-Photo Face Bounding Boxes */}
                   {!shareToken &&
@@ -1266,7 +1711,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             </div>
           )}
 
-          {currentIndex < items.length - 1 && (
+          {!cropModeOpen && currentIndex < items.length - 1 && (
             <button
               type="button"
               onClick={goNext}
@@ -1329,7 +1774,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 <>
                   <span>1-5 打星</span>
                   <span>F 收藏</span>
-                  <span>R 旋转</span>
+                  {currentItem.mediaType === 'photo' && (
+                    <>
+                      {!currentItem.hasLivePhoto && <span>R 旋转</span>}
+                      <span>C 裁剪翻转</span>
+                    </>
+                  )}
                   <span>X 移入回收站</span>
                 </>
               )}
@@ -1562,6 +2012,8 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 </div>
               )}
 
+              {(!readOnly || detail.estimatedDate || detail.scanDate) && <HistoricalDateSection key={detail.id}
+                item={detail} readOnly={readOnly} saving={savingMeta} onSave={applySingleUpdate} />}
               {/* Fix Date */}
               {!readOnly && (
                 <div className="space-y-1.5">
@@ -1589,7 +2041,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       }}
                       className="px-2.5 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600"
                     >
-                      修正
+                      {detail.estimatedDate ? '改用精确时间' : '修正'}
                     </button>
                   </div>
                 </div>
@@ -1882,7 +2334,9 @@ export const Lightbox: React.FC<LightboxProps> = ({
               ) : null}
             </>
           ) : (
-            <div className="text-zinc-500 py-8 text-center">加载详情中...</div>
+            <div className="text-zinc-400 py-8 text-center">
+              {detailFailed ? <button type="button" onClick={() => setDetailRetry(n => n + 1)}>详情加载失败，点击重试</button> : '加载详情中...'}
+            </div>
           )}
         </aside>
       )}
@@ -1948,6 +2402,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                             ['1 – 5 / 0', '打星 / 清除星级'],
                             ['F', '收藏 / 取消收藏'],
                             ['R / Shift+R', '顺 / 逆时针旋转 90°'],
+                            ['C', '裁剪、翻转与比例调整'],
                             ['X / Del', '移入软件回收站'],
                           ]
                         : []),

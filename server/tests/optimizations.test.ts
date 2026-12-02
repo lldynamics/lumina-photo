@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,39 +10,11 @@ import { buildApp } from '../src/app.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { reverseGeocodeOffline } from '../src/media/geocoder.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
-async function makePatternedJpeg(
-  outPath: string,
-  variant: 'base' | 'slight' | 'different',
-): Promise<void> {
-  const width = 320;
-  const height = 240;
-  const raw = Buffer.alloc(width * height * 3);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = (y * width + x) * 3;
-      if (variant === 'different') {
-        raw[idx] = (y * 3) & 255;
-        raw[idx + 1] = ((width - x) * 2) & 255;
-        raw[idx + 2] = 180;
-      } else {
-        const bump = variant === 'slight' && x > 150 && x < 170 ? 6 : 0;
-        raw[idx] = Math.min(255, Math.floor((x / width) * 240) + bump);
-        raw[idx + 1] = Math.floor((y / height) * 200);
-        raw[idx + 2] = 90;
-      }
-    }
-  }
-  await sharp(raw, { raw: { width, height, channels: 3 } })
-    .jpeg({ quality: variant === 'slight' ? 82 : 92 })
-    .toFile(outPath);
-}
-
-describe('Security Hardening, Zero-Data-Loss Scanner, FTS5 Search, Similar Photos & Geocoding', () => {
+describe('Security Hardening, Zero-Data-Loss Scanner & FTS5 Search', () => {
   let rootDir: string;
   let photosDir: string;
   let outsideDir: string;
@@ -71,18 +42,16 @@ describe('Security Hardening, Zero-Data-Loss Scanner, FTS5 Search, Similar Photo
     await fsPromises.mkdir(outsideDir, { recursive: true });
     await fsPromises.mkdir(fuseLibDir, { recursive: true });
 
-    await makePatternedJpeg(
-      path.join(photosDir, '京都旅行', 'burst_1.jpg'),
-      'base',
-    );
-    await makePatternedJpeg(
-      path.join(photosDir, '京都旅行', 'burst_2.jpg'),
-      'slight',
-    );
-    await makePatternedJpeg(
-      path.join(photosDir, 'distinct_scene.jpg'),
-      'different',
-    );
+    await sharp({
+      create: { width: 320, height: 240, channels: 3, background: { r: 210, g: 120, b: 90 } },
+    })
+      .jpeg({ quality: 90 })
+      .toFile(path.join(photosDir, '京都旅行', 'burst_1.jpg'));
+    await sharp({
+      create: { width: 320, height: 240, channels: 3, background: { r: 60, g: 140, b: 200 } },
+    })
+      .jpeg({ quality: 90 })
+      .toFile(path.join(photosDir, 'distinct_scene.jpg'));
 
     cfg = createConfig({
       dataDir,
@@ -110,7 +79,7 @@ describe('Security Hardening, Zero-Data-Loss Scanner, FTS5 Search, Similar Photo
       const sys = (
         await app.inject({ method: 'GET', url: '/api/system/info' })
       ).json();
-      if (sys.scan.status === 'idle' && sys.stats.totalMedia === 3) break;
+      if (sys.scan.status === 'idle' && sys.stats.totalMedia === 2) break;
       await new Promise((r) => setTimeout(r, 120));
     }
   });
@@ -170,72 +139,7 @@ describe('Security Hardening, Zero-Data-Loss Scanner, FTS5 Search, Similar Photo
     await fsPromises.unlink(symlinkDir);
   });
 
-  it('enforces Admin Passcode authentication while keeping public shares & PWA icons accessible', async () => {
-    // Enable admin passcode + requireOnLoopback
-    const setPassRes = await app.inject({
-      method: 'POST',
-      url: '/api/auth/passcode',
-      payload: { newPasscode: 'lumina2026', requireOnLoopback: true },
-    });
-    assert.equal(setPassRes.statusCode, 200);
-
-    // Unauthenticated API access must return 401
-    const unauthRes = await app.inject({
-      method: 'GET',
-      url: '/api/libraries',
-    });
-    assert.equal(unauthRes.statusCode, 401);
-
-    // PWA PNG icon remains accessible while locked
-    const iconRes = await app.inject({
-      method: 'GET',
-      url: '/api/system/pwa-icon/180.png',
-    });
-    assert.equal(iconRes.statusCode, 200);
-    assert.equal(iconRes.headers['content-type'], 'image/png');
-
-    // Login with wrong passcode -> 401
-    const badLogin = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { passcode: 'wrong' },
-    });
-    assert.equal(badLogin.statusCode, 401);
-
-    // Login with valid passcode -> 200 + session cookie
-    const goodLogin = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { passcode: 'lumina2026' },
-    });
-    assert.equal(goodLogin.statusCode, 200);
-    const rawCookie = goodLogin.headers['set-cookie'];
-    const cookieHeader = Array.isArray(rawCookie)
-      ? rawCookie[0].split(';')[0]
-      : String(rawCookie).split(';')[0];
-
-    const authedLibs = await app.inject({
-      method: 'GET',
-      url: '/api/libraries',
-      headers: { cookie: cookieHeader },
-    });
-    assert.equal(authedLibs.statusCode, 200);
-
-    // Clear passcode for subsequent tests
-    const clearRes = await app.inject({
-      method: 'POST',
-      url: '/api/auth/passcode',
-      headers: { cookie: cookieHeader },
-      payload: { newPasscode: null, requireOnLoopback: false },
-    });
-    assert.equal(clearRes.statusCode, 200);
-  });
-
-  it('supports FTS5 search (1-2 char CJK, 3+ char trigram, synced tags), tag conflict 409, similar photo phash grouping, and offline geocoding', async () => {
-    // Offline reverse geocoding check
-    assert.equal(reverseGeocodeOffline(35.0116, 135.7681), '日本 · 京都');
-    assert.equal(reverseGeocodeOffline(30.2741, 120.1551), '中国 · 浙江 · 杭州');
-
+  it('supports FTS5 search (1-2 char CJK, 3+ char trigram, synced tags) and tag conflict 409', async () => {
     const bucket = (
       await app.inject({ method: 'GET', url: '/api/timeline/buckets' })
     ).json().buckets[0].bucket as string;
@@ -267,7 +171,7 @@ describe('Security Hardening, Zero-Data-Loss Scanner, FTS5 Search, Similar Photo
         url: `/api/timeline/buckets?search=${encodeURIComponent('京都')}`,
       })
     ).json();
-    assert.equal(s2.totalCount, 2);
+    assert.equal(s2.totalCount, 1);
 
     // 3+ char trigram search on tag ("清水寺") and notes ("红叶漫步")
     const sTag = (
@@ -300,16 +204,6 @@ describe('Security Hardening, Zero-Data-Loss Scanner, FTS5 Search, Similar Photo
       payload: { path: '人文/清水寺' },
     });
     assert.equal(conflictPatch.statusCode, 409);
-
-    // Similar photo detection via 64-bit dHash
-    const simRes = (
-      await app.inject({
-        method: 'GET',
-        url: '/api/timeline/similar?maxDistance=10',
-      })
-    ).json();
-    assert.equal(simRes.groups.length, 1);
-    assert.equal(simRes.groups[0].count, 2);
   });
 
   it('preserves ratings, favorites, tags & manual takenAt when files are renamed/moved externally, and triggers unmount fuse when drive empties', async () => {

@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test, type TestContext } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import sharp from 'sharp';
+import { AiManager } from '../src/ai/aiManager.js';
+import { buildApp } from '../src/app.js';
+import { createConfig, ensureDataDirs } from '../src/config.js';
+import { openDatabase } from '../src/db/connection.js';
+import { getAlbumTree, getLibraries, getSmartAlbumsWithCounts, getStorageBreakdown, getTagsWithCounts, getTimelineSelection, syncMediaFts } from '../src/db/queries.js';
+import { initSchema } from '../src/db/schema.js';
+import { findSimilarGroupsInLibrary } from '../src/media/dedup.js';
+import { FolderPrivacyUnavailableError, getFolderPrivacyRule, listFolderPrivacyRules } from '../src/media/folderPrivacy.js';
+import { exiftool } from '../src/media/metadata.js';
+import { ScanManager } from '../src/media/scanner.js';
+import { createBackupArchive, extractZipEntryToFile } from '../src/routes/backup.js';
+import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
+
+after(() => exiftool.end());
+
+async function fixture(t: TestContext, options: { memory?: boolean } = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-catalog-'));
+  const library = path.join(root, 'photos');
+  await fs.mkdir(library);
+  const cfg = createConfig({ dataDir: path.join(root, 'data'), adminPasscodeEnv: null });
+  ensureDataDirs(cfg);
+  const db = openDatabase(options.memory ? ':memory:' : cfg.dbPath);
+  initSchema(db);
+  db.prepare("INSERT INTO libraries(id,name,root_path,created_at) VALUES(1,'test',?,'today')").run(library);
+  const scanner = new ScanManager(db, cfg);
+  const app = await buildApp(cfg, db, scanner, new LanDiscoveryService());
+  await app.ready();
+  t.after(async () => {
+    await scanner.stopAll();
+    await app.close();
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const insert = db.prepare(`INSERT INTO media(id,library_id,rel_path,folder_path,filename,ext,media_type,mime_type,
+    file_size,mtime_ms,taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at)
+    VALUES(?,1,?,?,?,'.jpg','photo','image/jpeg',1,0,'2020-01-01',0,?,'2020-01-01','now','now')`);
+  const add = (id: number, month = '2020-01', folder = '') => {
+    const filename = id + '.jpg';
+    insert.run(id, folder ? folder + '/' + filename : filename, folder, filename, month);
+  };
+  return { db, cfg, app, scanner, root, library, add };
+}
+
+test('empty and trashed-only albums, tags and libraries report zero', async t => {
+  const { db, add } = await fixture(t);
+  db.exec(`INSERT INTO albums(id,name,created_at,updated_at) VALUES(1,'parent','now','now');
+    INSERT INTO albums(id,name,parent_id,created_at,updated_at) VALUES(2,'child',1,'now','now');
+    INSERT INTO tags(id,path,created_at) VALUES(1,'旅行','now')`);
+  assert.equal(getLibraries(db)[0].itemCount, 0);
+  assert.equal(getStorageBreakdown(db, {}).byLibrary[0].itemCount, 0);
+  assert.equal(getAlbumTree(db)[0].itemCount, 0);
+  assert.equal(getTagsWithCounts(db)[0].itemCount, 0);
+  add(1);
+  db.exec("INSERT INTO album_media VALUES(2,1,'now'); INSERT INTO media_tags(tag_id,media_id) VALUES(1,1)");
+  assert.equal(getAlbumTree(db)[0].itemCount, 1);
+  assert.equal(getTagsWithCounts(db)[0].itemCount, 1);
+  db.exec("UPDATE media SET deleted_at='now'");
+  assert.equal(getAlbumTree(db)[0].children[0].itemCount, 0);
+  assert.equal(getTagsWithCounts(db)[0].itemCount, 0);
+});
+
+test('privacy reads distinguish absence from an unavailable policy and recover without restarting', async t => {
+  const { db, app } = await fixture(t);
+  assert.deepEqual(listFolderPrivacyRules(db), []);
+  assert.equal(getFolderPrivacyRule(db, 1, 'new'), null);
+  getSmartAlbumsWithCounts(db);
+  const prepare = db.prepare.bind(db);
+  const fault = t.mock.method(db, 'prepare', (sql: string) => {
+    if (/FROM folder_privacy/i.test(sql)) throw new Error('temporarily unavailable test store');
+    return prepare(sql);
+  });
+  try {
+    assert.throws(() => listFolderPrivacyRules(db), FolderPrivacyUnavailableError);
+    assert.throws(() => getFolderPrivacyRule(db, 1, 'new'), FolderPrivacyUnavailableError);
+    for (const url of ['/api/timeline/selection', '/api/timeline/buckets', '/api/smart-albums', '/api/ai/events']) {
+      const response = await app.inject({ url });
+      assert.equal(response.statusCode, 503, url);
+      assert.match(response.json().error, /稍后重试/);
+    }
+  } finally {
+    fault.mock.restore();
+  }
+  assert.equal((await app.inject({ url: '/api/timeline/buckets' })).statusCode, 200);
+});
+
+test('one selection captures visible IDs with inclusive period bounds, filters and stable ties', async t => {
+  const { db, app, add } = await fixture(t);
+  add(1, '2020-01'); add(2, '2020-01'); add(3, '2020-02'); add(4, '2020-03', 'private'); add(5);
+  db.exec(`UPDATE media SET estimated_period='1980~1989~' WHERE id=5;
+    UPDATE media SET is_favorite=1 WHERE id=2;
+    INSERT INTO folder_privacy(library_id,folder_path,is_excluded,updated_at) VALUES(1,'private',1,'now')`);
+  const selected = (await app.inject({ url: '/api/timeline/selection' })).json();
+  assert.deepEqual(selected.buckets, [
+    { bucket: '2020-02', ids: [3] }, { bucket: '2020-01', ids: [2, 1] }, { bucket: '1980~1989~', ids: [5] },
+  ]);
+  add(6, '2020-02');
+  assert.deepEqual(selected.buckets[0].ids, [3]);
+  const range = (await app.inject({ url: '/api/timeline/selection?firstBucket=2020-01&lastBucket=1980~1989~' })).json();
+  assert.deepEqual(range.buckets, selected.buckets.slice(1));
+  assert.deepEqual((await app.inject({ url: '/api/timeline/selection?favorite=1' })).json().buckets, [{ bucket: '2020-01', ids: [2] }]);
+  assert.deepEqual(getTimelineSelection(db, { allowedLibraryIds: [] }).buckets, []);
+  assert.equal((await app.inject({ url: '/api/timeline/selection?lastBucket=2020-01' })).statusCode, 400);
+  // Access can change after the UI has captured its IDs.
+  db.exec(`UPDATE media SET folder_path='newly-locked' WHERE id=1;
+    INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at) VALUES(1,'newly-locked','test','now')`);
+  const edited = await app.inject({ method: 'POST', url: '/api/media/batch',
+    payload: { mediaIds: selected.buckets.flatMap((bucket: { ids: number[] }) => bucket.ids), action: 'favorite' } });
+  assert.equal(edited.statusCode, 200);
+  assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=1').get()?.is_favorite, 0);
+  assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=3').get()?.is_favorite, 1);
+  assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=6').get()?.is_favorite, 0);
+});
+
+test('metadata patches write the full-text index only when searchable text changes and rebuilds preserve every field', async t => {
+  const { db, app, add } = await fixture(t);
+  add(1);
+  db.exec(`INSERT INTO tags(id,path,created_at) VALUES(1,'京都','now');
+    INSERT INTO media_tags(tag_id,media_id) VALUES(1,1);
+    INSERT INTO people(id,name,created_at,updated_at) VALUES(1,'小李','now','now');
+    INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,embedding,created_at) VALUES(1,1,0,0,1,1,x'00','now');
+    INSERT INTO media_ai_state(media_id,ocr_text,updated_at) VALUES(1,'登机牌','now')`);
+  syncMediaFts(db, 1);
+  const prepare = db.prepare.bind(db);
+  let writes = 0;
+  const observer = t.mock.method(db, 'prepare', (sql: string) => {
+    if (/^\s*(INSERT INTO|DELETE FROM) media_fts/i.test(sql)) writes++;
+    return prepare(sql);
+  });
+  const patch = async (payload: Record<string, unknown>) => {
+    assert.equal((await app.inject({ method: 'PATCH', url: '/api/media/1', payload })).statusCode, 200);
+  };
+  try {
+    await patch({ isFavorite: true, rating: 4, takenAt: '2020-02-01' });
+    assert.equal(writes, 0);
+    await patch({ notes: '旅行合照' });
+    assert.equal(writes, 2);
+    await patch({ notes: '旅行合照' });
+    assert.equal(writes, 2);
+    const tag = await app.inject({ method: 'POST', url: '/api/media/batch',
+      payload: { mediaIds: [1], action: 'addTag', tagPath: '京都' } });
+    assert.equal(tag.statusCode, 200);
+    assert.equal(writes, 2);
+    for (let i = 0; i < 2; i++) {
+      const located = await app.inject({ method: 'POST', url: '/api/media/batch-date',
+        payload: { mode: 'keep', mediaIds: [1], locationName: '京都站' } });
+      assert.equal(located.statusCode, 200);
+      assert.equal(writes, 4);
+    }
+  } finally { observer.mock.restore(); }
+  const read = () => db.prepare('SELECT * FROM media_fts WHERE rowid=1').get()!;
+  const before = read();
+  for (const term of ['京都','小李','登机牌']) assert.ok(String(before.tags_text).includes(term));
+  assert.equal(before.notes, '旅行合照');
+  db.exec("DELETE FROM app_settings WHERE key='fts_version'");
+  initSchema(db);
+  assert.deepEqual(read(), before);
+});
+
+test('64-bit perceptual distance respects thresholds in both halves of the hash', async t => {
+  const { db, add } = await fixture(t);
+  add(1); add(2);
+  const update = db.prepare('UPDATE media SET phash=? WHERE id=?');
+  update.run('8000000080000000', 2);
+  for (const distance of [1,8,16]) {
+    const low = (1n << BigInt(Math.floor(distance / 2))) - 1n;
+    const high = (1n << BigInt(Math.ceil(distance / 2))) - 1n;
+    update.run((0x8000000080000000n ^ (high << 32n) ^ low).toString(16).padStart(16,'0'), 1);
+    assert.equal(findSimilarGroupsInLibrary(db, distance - 1).length, 0);
+    assert.equal(findSimilarGroupsInLibrary(db, distance)[0].maxDistance, distance);
+  }
+});
+
+test('vector loads are lazy, shared across searches, refreshed after restore and skipped for empty queries', async t => {
+  const { db, cfg, add } = await fixture(t);
+  const vector = new Float32Array([1,0]);
+  const put = db.prepare("INSERT INTO media_embeddings VALUES(?,'fixture',2,?,'now')");
+  for (let id = 1; id <= 520; id++) { add(id); put.run(id, Buffer.from(vector.buffer)); }
+  const prepare = db.prepare.bind(db);
+  let pageQueries = 0;
+  const observer = t.mock.method(db, 'prepare', (sql: string) => {
+    if (/SELECT me.media_id, me.dim, me.vector/.test(sql)) pageQueries++;
+    return prepare(sql);
+  });
+  const ai = new AiManager(db, cfg, { clipEngine: {
+    modelId: 'fixture', isLoaded: () => true, embedText: async () => vector, embedImage: async () => vector, dispose: async () => {},
+  } });
+  try {
+    assert.equal((await ai.semanticSearch('')).indexedCount, 520);
+    assert.equal(pageQueries, 0);
+    const pending = Promise.all([ai.semanticSearch('sample', 2), ai.findSimilarByMediaId(1, 2)]);
+    assert.notEqual(ai.getStatus().vectorLoadProgress, null);
+    const [search, similar] = await pending;
+    assert.equal(search.indexedCount, 520);
+    assert.equal(similar?.items.length, 2);
+    assert.ok(similar?.items.every(item => item.media.id !== 1));
+    assert.equal(pageQueries, 1);
+    ai.reloadVectorsFromDb();
+    const retry = ai.semanticSearch('sample');
+    db.exec('DELETE FROM media_embeddings WHERE media_id > 5');
+    ai.reloadVectorsFromDb();
+    assert.equal((await retry).indexedCount, 5);
+    assert.equal((await ai.semanticSearch('sample')).items.length, 5);
+    assert.equal(ai.getStatus().vectorLoadProgress, null);
+  } finally { observer.mock.restore(); await ai.stopAll(); }
+});
+
+test('watch additions visit only matching stems and a cross-folder rename retains its ID and notes', async t => {
+  const { db, scanner, library } = await fixture(t);
+  const a = path.join(library, 'A'), b = path.join(library, 'B');
+  await fs.mkdir(a); await fs.mkdir(b);
+  const photo = async (file: string, background: string) => sharp({ create: { width: 24, height: 24, channels: 3, background } }).jpeg().toFile(file);
+  const original = path.join(a, 'old.jpg');
+  await photo(original, 'red');
+  await photo(path.join(b, 'existing.jpg'), 'green');
+  await scanner.queueLibraryScan(1);
+  const id = db.prepare("SELECT id FROM media WHERE filename='old.jpg'").get()!.id;
+  db.prepare("UPDATE media SET notes='saved' WHERE id=?").run(id);
+  const added = path.join(b, 'new.jpg');
+  await photo(added, 'blue');
+  const lstat = fs.lstat.bind(fs);
+  const touched = new Set<string>();
+  const observer = t.mock.method(fs, 'lstat', (async (...args: Parameters<typeof fs.lstat>) => {
+    touched.add(String(args[0]));
+    return lstat(...args);
+  }) as typeof fs.lstat);
+  try {
+    await scanner.queueLibraryScan(1, { changedPaths: [added, added] });
+    assert.ok(touched.has(added));
+    assert.ok(!touched.has(original));
+    assert.ok(!touched.has(path.join(b, 'existing.jpg')));
+  } finally { observer.mock.restore(); }
+  const moved = path.join(b, 'renamed.jpg');
+  await fs.rename(original, moved);
+  await scanner.queueLibraryScan(1, { changedPaths: [moved] });
+  const row = db.prepare('SELECT rel_path,notes FROM media WHERE id=?').get(id);
+  assert.equal(row?.rel_path, 'B/renamed.jpg');
+  assert.equal(row?.notes, 'saved');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media').get()?.n, 3);
+});
+
+test('both backup formats keep the same snapshot when live metadata changes during backup', async t => {
+  const { db, cfg, root, add } = await fixture(t, { memory: true });
+  add(1);
+  db.exec("UPDATE media SET notes='before'");
+  const saved = await createBackupArchive(cfg, db, 'fixture', { onProgress({ phase, done }) {
+    if (phase === 'fingerprinting' && done === 0) db.exec("UPDATE media SET notes='after'");
+  } });
+  const zip = path.join(cfg.backupsDir, saved.filename);
+  const copy = path.join(root, 'saved.db'), json = path.join(root, 'saved.json');
+  assert.ok(await extractZipEntryToFile(zip, 'lumina.db', copy));
+  assert.ok(await extractZipEntryToFile(zip, 'metadata-export.json', json));
+  const snapshot = new DatabaseSync(copy, { readOnly: true });
+  try {
+    assert.equal(snapshot.prepare('SELECT notes FROM media').get()?.notes, 'before');
+    assert.equal(JSON.parse(await fs.readFile(json, 'utf8')).curatedMedia[0].notes, 'before');
+    assert.equal(db.prepare('SELECT notes FROM media').get()?.notes, 'after');
+  } finally { snapshot.close(); }
+});

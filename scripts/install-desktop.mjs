@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isAutostartEnabled, setAutostartEnabled } from './autostart.mjs';
+import { refreshAutostartLauncher } from './autostart.mjs';
+import { isMacosDevBundle } from './desktop-paths.mjs';
 import {
   buildDesktop,
   buildLinuxLauncherDesktop,
+  getMacosDevBundlePath,
   MACOS_APP_BUNDLE_NAME,
 } from './build-desktop.mjs';
 
@@ -19,11 +21,11 @@ export async function installDesktop({
   force = false,
 } = {}) {
   const resolvedProjectDir = path.resolve(projectDir);
-  await buildDesktop({ projectDir: resolvedProjectDir, force });
+  await buildDesktop({ projectDir: resolvedProjectDir, ifNeeded: true, force });
 
   if (process.platform === 'darwin') {
-    const srcApp = path.join(resolvedProjectDir, MACOS_APP_BUNDLE_NAME);
-    if (!fs.existsSync(srcApp)) {
+    const srcApp = getMacosDevBundlePath(resolvedProjectDir);
+    if (!isMacosDevBundle(srcApp)) {
       throw new Error(`未找到编译后的应用包: ${srcApp}`);
     }
 
@@ -74,12 +76,7 @@ export async function installDesktop({
       fs.rmSync(stageApp, { recursive: true, force: true });
     }
 
-    if (isAutostartEnabled()) {
-      setAutostartEnabled(true, {
-        appBundlePath: destApp,
-        projectDir: resolvedProjectDir,
-      });
-    }
+    refreshAutostartLauncher({ appBundlePath: destApp, projectDir: resolvedProjectDir });
 
     return { platform: 'darwin', installedPath: destApp };
   }
@@ -92,6 +89,7 @@ export async function installDesktop({
     fs.writeFileSync(destDesktop, content, { encoding: 'utf8', mode: 0o644 });
 
     spawnSync('update-desktop-database', [appsDir], { stdio: 'ignore' });
+    refreshAutostartLauncher({ projectDir: resolvedProjectDir });
     return { platform: 'linux', installedPath: destDesktop };
   }
 

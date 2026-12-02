@@ -107,40 +107,34 @@ export class VectorIndex {
     this.capacity = nextCap;
   }
 
-  loadFromDb(db: DatabaseSync, model: string): void {
-    this.clear();
-    const rows = db
-      .prepare(
-        `
-        SELECT me.media_id, me.dim, me.vector
-        FROM media_embeddings me
-        JOIN media m ON m.id = me.media_id
-        WHERE me.model = ? AND m.deleted_at IS NULL
-        ORDER BY me.media_id ASC
-        `,
-      )
-      .all(model) as Array<{
-      media_id: number | bigint;
-      dim: number | bigint;
-      vector: Uint8Array;
-    }>;
-
-    if (rows.length === 0) return;
-    const dim = toNumber(rows[0].dim);
-    if (dim <= 0) return;
-    this.ensureCapacity(rows.length, dim);
-
-    for (const row of rows) {
-      const id = toNumber(row.media_id);
-      const rowDim = toNumber(row.dim);
-      if (rowDim !== dim) continue;
-      const vec = bufferToFloat32(row.vector);
-      if (vec.length !== dim) continue;
-      const normalized = l2Normalize(vec);
-      const idx = this.mediaIds.length;
-      this.mediaIds.push(id);
-      this.vectors.set(normalized, idx * dim);
-      this.idToIdx.set(id, idx);
+  async loadFromDb(db: DatabaseSync, model: string, signal: AbortSignal,
+    progress: (done: number, total: number) => void): Promise<void> {
+    // Start the keyset scan at the last embedding and avoid sorting all active photos per page.
+    const from = `FROM media_embeddings me CROSS JOIN media m ON m.id = me.media_id
+      WHERE me.model = ? AND m.deleted_at IS NULL`;
+    const bounds = db.prepare(`SELECT COUNT(*) AS total, MAX(me.media_id) AS last ${from}`).get(model)!;
+    const total = toNumber(bounds.total);
+    const last = toNumber(bounds.last);
+    const page = db.prepare(`SELECT me.media_id, me.dim, me.vector ${from}
+      AND me.media_id > ? AND me.media_id <= ? ORDER BY me.media_id LIMIT 256`);
+    let after = 0;
+    let done = 0;
+    progress(0, total);
+    while (after < last) {
+      // Serve other requests and observe restore/shutdown between bounded reads.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (signal.aborted) return;
+      const rows = page.all(model, after, last);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        after = toNumber(row.media_id);
+        const dim = toNumber(row.dim);
+        if (!(row.vector instanceof Uint8Array) || dim <= 0 || row.vector.byteLength !== dim * 4) continue;
+        if (this.dim === 0) this.ensureCapacity(total, dim);
+        if (this.dim === dim) this.upsert(after, bufferToFloat32(row.vector));
+      }
+      done += rows.length;
+      progress(done, total);
     }
   }
 
@@ -214,7 +208,7 @@ export class VectorIndex {
       }
     }
 
-    hits.sort((a, b) => b.score - a.score);
+    hits.sort((a, b) => b.score - a.score || a.mediaId - b.mediaId);
     return hits.slice(0, Math.max(1, topK));
   }
 }

@@ -19,7 +19,9 @@ import {
 import { rootAvailable } from '../media/libraryRoots.js';
 import {
   buildPrivacySqlCondition,
+  FolderPrivacyUnavailableError,
   isMediaIdLockedForRequest,
+  isPathCoveredByRule,
   listFolderPrivacyRules,
 } from '../media/folderPrivacy.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
@@ -87,7 +89,11 @@ export class AiManager {
   private readonly clipEngine: SemanticEmbeddingEngine;
   private readonly faceEngine: FaceDetectionEngine;
   private readonly ocrEngine: OcrEngine;
-  private readonly vectorIndex = new VectorIndex();
+  private vectorIndex = new VectorIndex();
+  private vectorsReady = false;
+  private vectorLoad: Promise<void> | null = null;
+  private vectorAbort = new AbortController();
+  private vectorLoadProgress: number | null = null;
 
   private hfMirror: 'official' | 'mirror' = 'official';
   private ocrScope: 'screenshots' | 'all' = 'screenshots';
@@ -159,7 +165,6 @@ export class AiManager {
 
     this.loadSettings();
     this.clipEngine.setHfMirror?.(this.hfMirror);
-    this.vectorIndex.loadFromDb(this.db, this.clipEngine.modelId);
   }
 
   private loadSettings(): void {
@@ -223,7 +228,13 @@ export class AiManager {
       this.pendingEmitTimer = null;
     }
     this.lastStatusEmitTs = now;
-    const status = this.getStatus();
+    let status: AiStatusResponse;
+    try {
+      status = this.getStatus();
+    } catch (error) {
+      if (error instanceof FolderPrivacyUnavailableError) return;
+      throw error;
+    }
     for (const cb of this.subscribers) {
       try {
         cb(status);
@@ -258,7 +269,37 @@ export class AiManager {
   }
 
   reloadVectorsFromDb(): void {
-    this.vectorIndex.loadFromDb(this.db, this.clipEngine.modelId);
+    this.vectorAbort.abort();
+    this.vectorIndex = new VectorIndex();
+    this.vectorAbort = new AbortController();
+    this.vectorsReady = false;
+    this.vectorLoad = null;
+    this.vectorLoadProgress = null;
+  }
+
+  private async ensureVectorIndex(): Promise<void> {
+    while (!this.vectorsReady) {
+      if (this.stoppedAll) throw new Error('语义索引服务已停止');
+      if (!this.vectorLoad) {
+        const index = this.vectorIndex;
+        this.vectorLoad = index.loadFromDb(this.db, this.clipEngine.modelId, this.vectorAbort.signal, (done, total) => {
+          this.vectorLoadProgress = total ? Math.min(100, Math.round(100 * done / total)) : 100;
+          this.emitStatus(false);
+        }).then(() => {
+          if (this.vectorIndex === index) this.vectorsReady = true;
+        }).catch(error => {
+          if (this.vectorIndex === index) this.vectorIndex.clear();
+          throw error;
+        }).finally(() => {
+          if (this.vectorIndex === index) {
+            this.vectorLoad = null;
+            this.vectorLoadProgress = null;
+            this.emitStatus(false);
+          }
+        });
+      }
+      await this.vectorLoad;
+    }
   }
 
   getStatus(allowedLibraryIds?: number[] | null): AiStatusResponse {
@@ -378,10 +419,7 @@ export class AiManager {
         privacyRules.some(
           (r) =>
             (r.isLocked || r.isExcluded) &&
-            r.libraryId === st.currentFileLibraryId &&
-            (r.folderPath === '' ||
-              st.currentFileFolderPath === r.folderPath ||
-              Boolean(st.currentFileFolderPath?.startsWith(`${r.folderPath}/`))),
+            isPathCoveredByRule(st.currentFileLibraryId!, st.currentFileFolderPath ?? '', r),
         );
       const visibleCurrentFile = isPrivateFile
         ? null
@@ -400,7 +438,8 @@ export class AiManager {
         total,
         pending,
         currentFile: visibleCurrentFile,
-        lastError: st.lastError,
+        // Task errors can contain paths from another user's or locked media.
+        lastError: st.lastError ? '处理失败，请查看服务器日志' : null,
         downloadProgress: st.downloadProgress,
         downloadMessage: st.downloadMessage,
       };
@@ -417,12 +456,14 @@ export class AiManager {
 
     return {
       enabled: true,
+      vectorLoadProgress: this.vectorLoadProgress,
       hfMirror: this.hfMirror,
       ocrScope: this.ocrScope,
       modelId,
       clipModel: {
         modelId,
-        cacheDir: Array.isArray(allowedLibraryIds) ? '' : diskInfo.cacheDir,
+        cacheDir:
+          Array.isArray(allowedLibraryIds) ? '' : diskInfo.cacheDir,
         visionCached: diskInfo.visionCached,
         textCached: diskInfo.textCached,
         cached: diskInfo.cached,
@@ -587,13 +628,28 @@ export class AiManager {
       this.tasks[k].running = true;
 
       // Serialize heavy WASM/ONNX/Tesseract loops through executionChain so 'all' never thrashes RAM/CPU
+      let startedExecuting = false;
+      let cancelQueued!: () => void;
+      const queuedCancelPromise = new Promise<void>((resolve) => {
+        cancelQueued = resolve;
+      });
+      (this.tasks[k] as { cancelIfQueued?: () => void }).cancelIfQueued = () => {
+        if (!startedExecuting) {
+          this.tasks[k].running = false;
+          this.tasks[k].promise = null;
+          cancelQueued();
+        }
+      };
+
       const scheduled = this.executionChain
         .then(async () => {
           if (this.tasks[k].stopRequested || this.stoppedAll) return;
+          startedExecuting = true;
           await this.runLoop(k);
         })
         .catch((err) => {
           this.tasks[k].lastError = (err as Error).message || String(err);
+          console.warn(`[ai:${k}] task failed:`, this.tasks[k].lastError);
         })
         .finally(() => {
           this.tasks[k].running = false;
@@ -603,10 +659,12 @@ export class AiManager {
           this.tasks[k].downloadProgress = null;
           this.tasks[k].downloadMessage = null;
           this.tasks[k].promise = null;
+          delete (this.tasks[k] as { cancelIfQueued?: () => void }).cancelIfQueued;
+          cancelQueued();
           this.emitStatus();
         });
 
-      this.tasks[k].promise = scheduled;
+      this.tasks[k].promise = Promise.race([scheduled, queuedCancelPromise]);
       this.executionChain = scheduled.catch(() => undefined);
     }
     this.emitStatus();
@@ -622,6 +680,7 @@ export class AiManager {
     const waits: Promise<void>[] = [];
     for (const k of keys) {
       this.tasks[k].stopRequested = true;
+      (this.tasks[k] as { cancelIfQueued?: () => void }).cancelIfQueued?.();
       if (this.tasks[k].promise) {
         waits.push(this.tasks[k].promise!);
       }
@@ -638,8 +697,6 @@ export class AiManager {
         this.db
           .prepare('UPDATE media_ai_state SET clip_done = 0, updated_at = ?')
           .run(nowIso);
-        this.db.exec('DELETE FROM media_embeddings;');
-        this.vectorIndex.clear();
       } else if (key === 'face') {
         this.db
           .prepare('UPDATE media_ai_state SET face_done = 0, updated_at = ?')
@@ -665,6 +722,8 @@ export class AiManager {
     rootIdentity: string | null;
     relPath: string;
     ext: string;
+    mtimeMs: number;
+    fileSize: number;
   }> {
     let extraWhere = '';
     if (key === 'clip') {
@@ -689,7 +748,8 @@ export class AiManager {
     const rows = this.db
       .prepare(
         `
-        SELECT m.id, m.library_id, m.folder_path, m.filename, l.root_path, l.root_identity, m.rel_path, m.ext
+        SELECT m.id, m.library_id, m.folder_path, m.filename, l.root_path, l.root_identity, m.rel_path, m.ext,
+               m.mtime_ms, m.file_size
         FROM media m
         JOIN libraries l ON l.id = m.library_id
         LEFT JOIN media_ai_state ai ON ai.media_id = m.id
@@ -713,12 +773,39 @@ export class AiManager {
       rootIdentity: r.root_identity == null ? null : String(r.root_identity),
       relPath: String(r.rel_path),
       ext: String(r.ext),
+      mtimeMs: toNumber(r.mtime_ms),
+      fileSize: toNumber(r.file_size),
     }));
   }
 
-  private markClipDone(mediaId: number, vec: Float32Array | null): void {
+  private isMediaRevisionStillCurrent(
+    mediaId: number,
+    expected?: { mtimeMs: number; fileSize: number },
+  ): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT mtime_ms, file_size, deleted_at FROM media WHERE id = ?',
+      )
+      .get(mediaId) as
+      | { mtime_ms: number | bigint; file_size: number | bigint; deleted_at: string | null }
+      | undefined;
+    if (!row || row.deleted_at !== null) return false;
+    if (!expected) return true;
+    return (
+      toNumber(row.mtime_ms) === expected.mtimeMs &&
+      toNumber(row.file_size) === expected.fileSize
+    );
+  }
+
+  private markClipDone(
+    mediaId: number,
+    vec: Float32Array | null,
+    expected?: { mtimeMs: number; fileSize: number },
+  ): void {
     const nowIso = new Date().toISOString();
+    let committed = false;
     withTransaction(this.db, () => {
+      if (!this.isMediaRevisionStillCurrent(mediaId, expected)) return;
       if (vec && vec.length > 0) {
         this.db
           .prepare(
@@ -749,8 +836,9 @@ export class AiManager {
           `,
         )
         .run(mediaId, nowIso);
+      committed = true;
     });
-    if (vec && vec.length > 0) {
+    if (committed && vec && vec.length > 0 && (this.vectorsReady || this.vectorLoad)) {
       this.vectorIndex.upsert(mediaId, vec);
     }
   }
@@ -765,11 +853,13 @@ export class AiManager {
       confidence: number;
       embedding: Float32Array;
     }>,
+    expected?: { mtimeMs: number; fileSize: number },
   ): void {
     const nowIso = new Date().toISOString();
     const staleFaceIds: number[] = [];
 
     withTransaction(this.db, () => {
+      if (!this.isMediaRevisionStillCurrent(mediaId, expected)) return;
       // Capture existing faces before replacement so named person assignments survive reindexing
       const prevFaces = this.db
         .prepare(
@@ -791,41 +881,50 @@ export class AiManager {
         person_name: string | null;
       }>;
 
-      for (const pf of prevFaces) {
-        staleFaceIds.push(toNumber(pf.id));
+      const hadNamedPrev = prevFaces.some((pf) => Boolean(pf.person_name?.trim()));
+      const remove = this.db.prepare('DELETE FROM media_faces WHERE id=? AND media_id=?');
+      for (const previous of prevFaces) {
+        if (previous.person_name?.trim()) continue;
+        remove.run(previous.id, mediaId);
+        staleFaceIds.push(toNumber(previous.id));
       }
-
-      this.db.prepare('DELETE FROM media_faces WHERE media_id = ?').run(mediaId);
+      const updateNamed = this.db.prepare(`UPDATE media_faces SET box_x=?, box_y=?, box_w=?, box_h=?,
+        confidence=?, embedding=? WHERE id=? AND media_id=?`);
       const ins = this.db.prepare(
         `
         INSERT INTO media_faces (media_id, person_id, box_x, box_y, box_w, box_h, confidence, embedding, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
-      for (const f of faces) {
-        let carriedPersonId: number | null = null;
-        const cx = f.boxX + f.boxW / 2;
-        const cy = f.boxY + f.boxH / 2;
-
-        for (const pf of prevFaces) {
-          if (pf.person_id === null || !pf.person_name?.trim()) continue;
-          const pcx = Number(pf.box_x) + Number(pf.box_w) / 2;
-          const pcy = Number(pf.box_y) + Number(pf.box_h) / 2;
-          const dist = Math.hypot(cx - pcx, cy - pcy);
-          const prevVec = bufferToFloat32(pf.embedding);
-          const sim =
-            prevVec.length === f.embedding.length
-              ? cosineSimilarity(prevVec, f.embedding)
-              : 0;
-          if (dist < 0.14 || sim >= 0.62) {
-            carriedPersonId = toNumber(pf.person_id);
-            break;
-          }
+      // Rank all candidates before assigning, so detector ordering cannot claim another face's best match.
+      const candidates = prevFaces.filter(p => p.person_id !== null && p.person_name?.trim()).flatMap(p => {
+        const vector = bufferToFloat32(p.embedding);
+        return faces.flatMap((face, index) => {
+          const distance = Math.hypot(face.boxX + face.boxW / 2 - Number(p.box_x) - Number(p.box_w) / 2,
+            face.boxY + face.boxH / 2 - Number(p.box_y) - Number(p.box_h) / 2);
+          const similarity = vector.length === face.embedding.length ? cosineSimilarity(vector, face.embedding) : 0;
+          if (similarity < 0.62 && distance >= 0.14) return [];
+          return [{ index, oldId: toNumber(p.id),
+            score: similarity >= 0.62 ? 2 + similarity - distance * 0.1 : 1 - distance }];
+        });
+      }).sort((a, b) => b.score - a.score || a.oldId - b.oldId || a.index - b.index);
+      const assignments = new Map<number, number>();
+      const usedFaces = new Set<number>();
+      for (const candidate of candidates) {
+        if (assignments.has(candidate.index) || usedFaces.has(candidate.oldId)) continue;
+        assignments.set(candidate.index, candidate.oldId);
+        usedFaces.add(candidate.oldId);
+      }
+      for (const [index, f] of faces.entries()) {
+        const oldId = assignments.get(index);
+        if (oldId !== undefined) {
+          updateNamed.run(f.boxX, f.boxY, f.boxW, f.boxH, f.confidence, serializeFaceEmbedding(f.embedding), oldId, mediaId);
+          staleFaceIds.push(oldId);
+          continue;
         }
-
         ins.run(
           mediaId,
-          carriedPersonId,
+          null,
           f.boxX,
           f.boxY,
           f.boxW,
@@ -844,6 +943,9 @@ export class AiManager {
           `,
         )
         .run(mediaId, nowIso);
+      if (hadNamedPrev) {
+        syncMediaFts(this.db, mediaId);
+      }
     });
 
     for (const fid of staleFaceIds) {
@@ -853,10 +955,15 @@ export class AiManager {
     }
   }
 
-  private markOcrDone(mediaId: number, text: string | null): void {
+  private markOcrDone(
+    mediaId: number,
+    text: string | null,
+    expected?: { mtimeMs: number; fileSize: number },
+  ): void {
     const nowIso = new Date().toISOString();
     const cleaned = text && text.trim() ? text.trim() : null;
     withTransaction(this.db, () => {
+      if (!this.isMediaRevisionStillCurrent(mediaId, expected)) return;
       this.db
         .prepare(
           `
@@ -876,11 +983,11 @@ export class AiManager {
   private async runLoop(key: AiTaskKey): Promise<void> {
     const st = this.tasks[key];
     let unprocessedFacesSinceCluster = 0;
-    const skippedOfflineIds = new Set<number>();
+    const deferredIds = new Set<number>();
     const faceCentroidCache = key === 'face' ? createFaceCentroidCache() : undefined;
 
     while (!st.stopRequested && !this.stoppedAll) {
-      const batch = this.fetchPendingBatch(key, 20, skippedOfflineIds);
+      const batch = this.fetchPendingBatch(key, 20, deferredIds);
       if (batch.length === 0) break;
 
       for (const item of batch) {
@@ -898,19 +1005,20 @@ export class AiManager {
           source = await this.resolveAnalysisImageSource(item, key === 'clip');
         } catch (err) {
           st.lastError = (err as Error).message || String(err);
+          console.warn(`[ai:${key}] source failed:`, st.lastError);
           source = null;
         }
 
         if (source && source.offline) {
           // Drive temporarily detached: defer instead of permanently marking done
-          skippedOfflineIds.add(item.id);
+          deferredIds.add(item.id);
           continue;
         }
 
+        const expectedRev = { mtimeMs: item.mtimeMs, fileSize: item.fileSize };
         if (!source) {
-          if (key === 'clip') this.markClipDone(item.id, null);
-          else if (key === 'face') this.markFaceDone(item.id, []);
-          else this.markOcrDone(item.id, null);
+          st.lastError ??= '部分照片的原片和预览暂时不可读取，可在恢复后重新运行。';
+          deferredIds.add(item.id);
           continue;
         }
 
@@ -927,10 +1035,10 @@ export class AiManager {
             );
             st.downloadProgress = null;
             st.downloadMessage = null;
-            this.markClipDone(item.id, vec);
+            this.markClipDone(item.id, vec, expectedRev);
           } else if (key === 'face') {
             const faces = await this.faceEngine.detectFaces(imgPath);
-            this.markFaceDone(item.id, faces);
+            this.markFaceDone(item.id, faces, expectedRev);
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
               if (unprocessedFacesSinceCluster >= 40) {
@@ -940,14 +1048,15 @@ export class AiManager {
             }
           } else {
             const text = await this.ocrEngine.extractText(imgPath);
-            this.markOcrDone(item.id, text);
+            this.markOcrDone(item.id, text, expectedRev);
           }
         } catch (err) {
           const msg = (err as Error).message || String(err);
           st.lastError = msg;
+          console.warn(`[ai:${key}] processing failed:`, msg);
           // If model initialization/download itself failed, stop loop gracefully rather than skipping all photos
           const isModelFailure =
-            (key === 'clip' && !this.clipEngine.isLoaded()) ||
+            (key === 'clip' && !this.clipEngine.isLoaded('vision')) ||
             (key === 'face' && !this.faceEngine.isLoaded()) ||
             (key === 'ocr' && !this.ocrEngine.isLoaded());
           if (isModelFailure) {
@@ -955,10 +1064,8 @@ export class AiManager {
             this.emitStatus(true);
             break;
           }
-          // Per-file decode error -> mark item done so queue doesn't stall forever
-          if (key === 'clip') this.markClipDone(item.id, null);
-          else if (key === 'face') this.markFaceDone(item.id, []);
-          else this.markOcrDone(item.id, null);
+          // Retry on the next run while retaining the last successful analysis.
+          deferredIds.add(item.id);
         } finally {
           await source.cleanup().catch(() => {});
         }
@@ -1013,6 +1120,7 @@ export class AiManager {
     query: string,
     limit = 60,
     allowedLibraryIds?: number[] | null,
+    allowModelLoad = true,
   ): Promise<SemanticSearchResponse> {
     const clean = query.trim();
     const libCond = buildAllowedLibraryCondition(
@@ -1034,12 +1142,10 @@ export class AiManager {
       .get(...libCond.params, ...privCond.params) as { cnt: number | bigint };
     const totalPhotos = toNumber(totalRow.cnt);
 
-    const allowedMediaIds = this.getAllowedIndexedMediaIds(allowedLibraryIds);
-    const indexedCount = allowedMediaIds
-      ? allowedMediaIds.size
-      : this.vectorIndex.size();
-
     if (!clean) {
+      const count = this.db.prepare(`SELECT COUNT(*) AS cnt FROM media_embeddings me JOIN media m ON m.id=me.media_id
+        WHERE me.model=? AND m.deleted_at IS NULL ${libSql}`).get(this.clipEngine.modelId, ...libCond.params, ...privCond.params);
+      const indexedCount = toNumber(count?.cnt);
       return {
         query: '',
         model: this.clipEngine.modelId,
@@ -1050,19 +1156,18 @@ export class AiManager {
       };
     }
 
-    if (this.vectorIndex.size() === 0) {
-      this.vectorIndex.loadFromDb(this.db, this.clipEngine.modelId);
-    }
-
     const t0 = performance.now();
+    await this.ensureVectorIndex();
     const queryVec = await this.clipEngine.embedText(clean, (pct, msg) => {
       this.tasks.clip.downloadProgress = pct;
       this.tasks.clip.downloadMessage = msg;
       this.emitStatus();
-    });
+    }, { allowLoad: allowModelLoad });
     this.tasks.clip.downloadProgress = null;
     this.tasks.clip.downloadMessage = null;
 
+    await this.ensureVectorIndex();
+    const allowedMediaIds = this.getAllowedIndexedMediaIds(allowedLibraryIds);
     const clampedLimit = Math.min(200, Math.max(1, limit));
     const hits = this.vectorIndex.search(
       queryVec,
@@ -1085,11 +1190,16 @@ export class AiManager {
     };
   }
 
+  isClipLoaded(kind: 'vision' | 'text'): boolean {
+    return this.clipEngine.isLoaded(kind);
+  }
+
   async findSimilarByMediaId(
     mediaId: number,
     limit = 40,
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
+    allowEmbedding = true,
   ): Promise<SemanticSearchResponse | null> {
     if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) {
       return null;
@@ -1121,11 +1231,8 @@ export class AiManager {
       .get(...libCond.params, ...privCond.params) as { cnt: number | bigint };
     const totalPhotos = toNumber(totalRow.cnt);
 
-    if (this.vectorIndex.size() === 0) {
-      this.vectorIndex.loadFromDb(this.db, this.clipEngine.modelId);
-    }
-
     const t0 = performance.now();
+    await this.ensureVectorIndex();
     let vec = this.vectorIndex.getVector(mediaId);
     if (!vec) {
       const row = this.db
@@ -1139,7 +1246,7 @@ export class AiManager {
       }
     }
 
-    if (!vec) {
+    if (!vec && allowEmbedding) {
       const source = await this.resolveAnalysisImageSource(
         {
           id: toNumber(sourceCheck.id),
@@ -1160,6 +1267,8 @@ export class AiManager {
       }
     }
 
+    await this.ensureVectorIndex();
+    if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
     const allowedMediaIds = this.getAllowedIndexedMediaIds(allowedLibraryIds);
     const indexedCount = allowedMediaIds
       ? allowedMediaIds.size
@@ -1254,13 +1363,14 @@ export class AiManager {
   getPeople(
     includeHidden = false,
     allowedLibraryIds?: number[] | null,
+    unlockedKeys?: ReadonlySet<string>,
   ): PersonSummary[] {
     const hiddenClause = includeHidden ? '' : 'AND p.is_hidden = 0';
     const libCond = buildAllowedLibraryCondition(
       'm.library_id',
       allowedLibraryIds,
     );
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
+    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global', unlockedKeys });
     const libSql = [
       libCond.clause ? `AND ${libCond.clause}` : '',
       privCond.clause ? `AND ${privCond.clause}` : '',
@@ -1348,6 +1458,7 @@ export class AiManager {
   private assertPersonMutable(
     personId: number,
     allowedLibraryIds?: number[] | null,
+    unlockedKeys?: ReadonlySet<string>,
   ): void {
     const existing = this.db
       .prepare('SELECT id FROM people WHERE id = ?')
@@ -1355,13 +1466,8 @@ export class AiManager {
     if (!existing) {
       throw new AiPermissionError('人物不存在', 404);
     }
-    if (!Array.isArray(allowedLibraryIds)) return;
-
-    if (allowedLibraryIds.length === 0) {
-      throw new AiPermissionError('人物不存在', 404);
-    }
-    const allowedJson = JSON.stringify(allowedLibraryIds);
-    const visibleRow = this.db
+    const allowedJson = JSON.stringify(allowedLibraryIds ?? []);
+    const visibleRow = !Array.isArray(allowedLibraryIds) || this.db
       .prepare(
         `
         SELECT 1
@@ -1378,19 +1484,19 @@ export class AiManager {
       throw new AiPermissionError('人物不存在', 404);
     }
 
-    const forbiddenRow = this.db
-      .prepare(
-        `
-        SELECT 1
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        WHERE mf.person_id = ?
-          AND m.deleted_at IS NULL
-          AND m.library_id NOT IN (SELECT value FROM json_each(?))
-        LIMIT 1
-        `,
-      )
-      .get(personId, allowedJson);
+    const privacy = buildPrivacySqlCondition(this.db, 'm', { kind: 'locked_only', unlockedKeys });
+    const violations: string[] = [];
+    const params: Array<string | number> = [personId];
+    if (Array.isArray(allowedLibraryIds)) {
+      violations.push('m.library_id NOT IN (SELECT value FROM json_each(?))');
+      params.push(allowedJson);
+    }
+    if (privacy.clause) {
+      violations.push(`NOT (${privacy.clause})`);
+      params.push(...privacy.params);
+    }
+    const forbiddenRow = violations.length && this.db.prepare(`SELECT 1 FROM media_faces mf
+      JOIN media m ON m.id = mf.media_id WHERE mf.person_id = ? AND (${violations.join(' OR ')}) LIMIT 1`).get(...params);
     if (forbiddenRow) {
       throw new AiPermissionError(
         '该人物关联了无权访问图库的照片，仅管理员可修改或合并',
@@ -1403,8 +1509,9 @@ export class AiManager {
     personId: number,
     patch: { name?: string | null; coverFaceId?: number; isHidden?: boolean },
     allowedLibraryIds?: number[] | null,
+    unlockedKeys?: ReadonlySet<string>,
   ): PersonSummary | null {
-    this.assertPersonMutable(personId, allowedLibraryIds);
+    this.assertPersonMutable(personId, allowedLibraryIds, unlockedKeys);
 
     const sets: string[] = [];
     const params: Array<string | number | null> = [];
@@ -1467,7 +1574,7 @@ export class AiManager {
 
     this.emitStatus();
     return (
-      this.getPeople(true, allowedLibraryIds).find((p) => p.id === personId) ??
+      this.getPeople(true, allowedLibraryIds, unlockedKeys).find((p) => p.id === personId) ??
       null
     );
   }
@@ -1476,15 +1583,16 @@ export class AiManager {
     sourcePersonIds: number[],
     targetPersonId: number,
     allowedLibraryIds?: number[] | null,
+    unlockedKeys?: ReadonlySet<string>,
   ): boolean {
-    this.assertPersonMutable(targetPersonId, allowedLibraryIds);
+    this.assertPersonMutable(targetPersonId, allowedLibraryIds, unlockedKeys);
 
     const sources = Array.from(
       new Set(sourcePersonIds.filter((id) => id > 0 && id !== targetPersonId)),
     );
     if (sources.length === 0) return true;
     for (const sid of sources) {
-      this.assertPersonMutable(sid, allowedLibraryIds);
+      this.assertPersonMutable(sid, allowedLibraryIds, unlockedKeys);
     }
 
     const affectedMedia = new Set<number>();
@@ -1526,6 +1634,7 @@ export class AiManager {
     targetPersonId?: number | null,
     newPersonName?: string,
     allowedLibraryIds?: number[] | null,
+    unlockedKeys?: ReadonlySet<string>,
   ): { personId: number; mediaId: number } | null {
     const face = this.db
       .prepare(
@@ -1553,12 +1662,16 @@ export class AiManager {
       throw new AiPermissionError('未找到人脸记录', 404);
     }
 
-    if (targetPersonId && targetPersonId > 0) {
-      this.assertPersonMutable(targetPersonId, allowedLibraryIds);
+    const mediaId = toNumber(face.media_id);
+    if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) {
+      throw new AiPermissionError('该照片位于已加密文件夹中，请先解锁', 403);
     }
 
-    const mediaId = toNumber(face.media_id);
+    if (targetPersonId && targetPersonId > 0) {
+      this.assertPersonMutable(targetPersonId, allowedLibraryIds, unlockedKeys);
+    }
     const oldPersonId = face.person_id === null ? null : toNumber(face.person_id);
+    if (oldPersonId && oldPersonId !== targetPersonId) this.assertPersonMutable(oldPersonId, allowedLibraryIds, unlockedKeys);
     let finalPersonId = 0;
 
     withTransaction(this.db, () => {
@@ -1615,6 +1728,11 @@ export class AiManager {
     });
     this.emitStatus();
     return res;
+  }
+
+  getFaceMediaId(faceId: number): number | null {
+    const row = this.db.prepare('SELECT media_id FROM media_faces WHERE id = ?').get(faceId);
+    return row ? toNumber(row.media_id) : null;
   }
 
   async ensureFaceThumb(
@@ -1682,6 +1800,7 @@ export class AiManager {
 
   async stopAll(): Promise<void> {
     this.stoppedAll = true;
+    this.reloadVectorsFromDb();
     if (this.pendingEmitTimer) {
       clearTimeout(this.pendingEmitTimer);
       this.pendingEmitTimer = null;

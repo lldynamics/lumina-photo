@@ -10,7 +10,7 @@ import { api } from '../lib/api';
 import {
   formatBytes,
   formatDuration,
-  formatFullDateTime,
+  formatCaptureDate,
   mediaThumbSmUrl,
 } from '../lib/format';
 import type {
@@ -23,6 +23,7 @@ interface StorageViewProps {
   reloadToken: number;
   onTrashIds: (ids: number[]) => Promise<void>;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
+  onExportIds: (ids: number[] | null) => void;
   onTotalCountChange?: (total: number) => void;
   readOnly?: boolean;
   isAdmin?: boolean;
@@ -36,6 +37,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
   reloadToken,
   onTrashIds,
   onOpenLightbox,
+  onExportIds,
   onTotalCountChange,
   readOnly = false,
   isAdmin = false,
@@ -47,8 +49,24 @@ export const StorageView: React.FC<StorageViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [cleaningRetained, setCleaningRetained] = useState(false);
+  const [trashing, setTrashing] = useState(false);
+
+  const runTrashIds = async (ids: number[]) => {
+    if (ids.length === 0 || trashing) return;
+    setTrashing(true);
+    try {
+      await onTrashIds(ids);
+      setSelectedIds(new Set());
+    } catch (err) {
+      onNotify?.((err as Error).message || '移入回收站失败');
+    } finally {
+      setTrashing(false);
+    }
+  };
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    onExportIds(null);
     setLoading(true);
     setSelectedIds(new Set());
     const params: {
@@ -65,12 +83,18 @@ export const StorageView: React.FC<StorageViewProps> = ({
     else if (tab === 'raw') params.rawOnly = true;
 
     api
-      .getStorage(params)
+      .getStorage(params, ctrl.signal)
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         setData(res);
+        onExportIds(res.largestItems.map(item => item.id));
         onTotalCountChange?.(res.largestItems.length);
       })
-      .finally(() => setLoading(false));
+      .catch(() => {})
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoading(false);
+      });
+    return () => { ctrl.abort(); onExportIds(null); };
   }, [tab, reloadToken]);
 
   const toggleId = (id: number) => {
@@ -186,10 +210,10 @@ export const StorageView: React.FC<StorageViewProps> = ({
           <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-amber-900 dark:text-amber-200">
               <span className="font-medium">
-                移动与旋转安全留底备份：{formatBytes(data?.retainedBytes ?? 0)}
+                可清理的移动与编辑留底 {formatBytes(data?.retainedBytes ?? 0)}
               </span>
               <span className="text-amber-700 dark:text-amber-300/80 ml-1.5">
-                （共 {data?.retainedDirCount ?? 0} 个隐藏目录，确认照片整理无误后可移入系统废纸篓释放空间）
+                （共 {data?.retainedDirCount ?? 0} 个目录，用于「还原原图」的母版受保护）
               </span>
             </div>
             <button
@@ -198,7 +222,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
               onClick={async () => {
                 if (
                   !confirm(
-                    '确认将历史移动/旋转产生的隐藏原件留底目录移入系统废纸篓吗？',
+                    '将可清理的历史留底移入系统废纸篓吗？',
                   )
                 ) {
                   return;
@@ -206,9 +230,8 @@ export const StorageView: React.FC<StorageViewProps> = ({
                 setCleaningRetained(true);
                 try {
                   const res = await api.cleanRetainedBackups();
-                  onNotify?.(
-                    `已将 ${res.cleanedCount} 个留底目录移入系统废纸篓，释放 ${formatBytes(res.freedBytes)}`,
-                  );
+                  const summary = `已将 ${res.cleanedCount} 个留底目录移入系统废纸篓（${formatBytes(res.freedBytes)}）`;
+                  onNotify?.(res.errors.length ? `${summary}，有 ${res.errors.length} 项清理失败` : summary);
                   onReloadRequest?.();
                 } catch (err) {
                   onNotify?.((err as Error).message || '清理留底失败');
@@ -219,7 +242,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
               className="px-3 py-1.5 rounded-xl text-xs font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              {cleaningRetained ? '正在移入系统废纸篓...' : '移入系统废纸篓释放空间'}
+              {cleaningRetained ? '正在移入系统废纸篓...' : '移入系统废纸篓'}
             </button>
           </div>
         )}
@@ -255,8 +278,9 @@ export const StorageView: React.FC<StorageViewProps> = ({
         {!readOnly && selectedIds.size > 0 && (
           <button
             type="button"
-            onClick={() => void onTrashIds(Array.from(selectedIds))}
-            className="px-3.5 py-1.5 rounded-xl text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 flex items-center gap-1.5"
+            disabled={trashing}
+            onClick={() => void runTrashIds(Array.from(selectedIds))}
+            className="px-3.5 py-1.5 rounded-xl text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 flex items-center gap-1.5"
           >
             <Trash2 className="w-3.5 h-3.5" />
             将选中的 {selectedIds.size} 项移入回收站
@@ -334,7 +358,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
                   </div>
                   <div className="text-[10px] text-zinc-400 tabular-nums">
                     {item.width}×{item.height} · {item.ext.toUpperCase()} ·{' '}
-                    {formatFullDateTime(item.takenAt)}
+                    {formatCaptureDate(item)}
                   </div>
                 </div>
 
@@ -345,8 +369,9 @@ export const StorageView: React.FC<StorageViewProps> = ({
                   {!readOnly && (
                     <button
                       type="button"
-                      onClick={() => void onTrashIds([item.id])}
-                      className="px-2.5 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 flex items-center gap-1 ml-auto"
+                      disabled={trashing}
+                      onClick={() => void runTrashIds([item.id])}
+                      className="px-2.5 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 disabled:opacity-50 flex items-center gap-1 ml-auto"
                     >
                       <Trash2 className="w-3 h-3" />
                       移入回收站

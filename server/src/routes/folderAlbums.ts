@@ -16,14 +16,20 @@ import {
 } from '../media/folderAlbums.js';
 import type { ScanManager } from '../media/scanner.js';
 import {
+  FolderPrivacyUnavailableError,
   buildUnlockCookieValue,
+  canonicalizeLibraryFolderPathById,
   filterUnlockedMediaIds,
   FOLDER_UNLOCK_COOKIE_NAME,
+  folderUnlockCookieIsCurrent,
+  revokeFolderUnlocks,
   FOLDER_UNLOCK_TTL_SEC,
   getBlockingLockForFolder,
   getUnlockedFolderKeys,
   getUnlockSubjectKey,
   isFolderTreeLockedForMutation,
+  isLibraryCaseInsensitive,
+  isMediaIdLockedForRequest,
   remapUnlockedKeysOnRelocate,
   setRequestUnlockedFolders,
 } from '../media/folderPrivacy.js';
@@ -38,7 +44,7 @@ function handleError(
   err: unknown,
   reply: { code: (c: number) => { send: (b: unknown) => unknown } },
 ) {
-  if (err instanceof FolderOperationError) {
+  if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
     return reply.code(err.statusCode).send({ error: err.message });
   }
   const msg = err instanceof Error ? err.message : '操作失败';
@@ -47,8 +53,7 @@ function handleError(
 
 async function getScopedTrees(db: DatabaseSync, req: FastifyRequest) {
   const allowed = getAllowedLibraryIds(req);
-  const all = await buildFolderAlbumTrees(db, getUnlockedFolderKeys(req));
-  return allowed ? all.filter((lib) => allowed.includes(lib.libraryId)) : all;
+  return buildFolderAlbumTrees(db, getUnlockedFolderKeys(req), allowed);
 }
 
 function syncRelocatedUnlockCookie(
@@ -69,20 +74,29 @@ function syncRelocatedUnlockCookie(
     sourcePath,
     targetLibraryId,
     targetPath,
+    isLibraryCaseInsensitive(db, sourceLibraryId),
   );
   if (!changed) return;
+  if (!adminSecret) { setRequestUnlockedFolders(req, keys); return; }
+  const subjectKey = getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req);
+  if (!folderUnlockCookieIsCurrent(req, db, adminSecret, subjectKey)) keys.clear();
   setRequestUnlockedFolders(req, keys);
-  if (!adminSecret) return;
-  const subjectKey = getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id);
+  revokeFolderUnlocks(db, subjectKey);
   const cookieVal = buildUnlockCookieValue(keys, db, adminSecret, subjectKey);
+  const secure = isSecureRequest(req, cfg);
   if (!cookieVal) {
-    reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, { path: '/' });
+    reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure,
+    });
   } else {
     reply.setCookie(FOLDER_UNLOCK_COOKIE_NAME, cookieVal, {
       path: '/',
       httpOnly: true,
       sameSite: 'lax',
-      secure: isSecureRequest(req, cfg),
+      secure,
       maxAge: FOLDER_UNLOCK_TTL_SEC,
     });
   }
@@ -94,7 +108,19 @@ export function registerFolderAlbumRoutes(
   db: DatabaseSync,
   scanner: ScanManager,
   adminSecret?: string,
+  importTargetStillCurrent?: (req: FastifyRequest, libraryId: number, folderPath: string) => boolean,
+  mediaAccessStillCurrent?: (req: FastifyRequest, id: number) => boolean,
+  readCurrentUnlocks = getUnlockedFolderKeys,
 ): void {
+  const assertFolderAccess = (req: FastifyRequest, libraryId: number, folderPath: string, wholeTree = false) => {
+    const unlocked = readCurrentUnlocks(req);
+    const locked = wholeTree
+      ? isFolderTreeLockedForMutation(db, libraryId, folderPath, unlocked)
+      : getBlockingLockForFolder(db, libraryId, folderPath, unlocked);
+    if (locked || (importTargetStillCurrent && !importTargetStillCurrent(req, libraryId, folderPath))) {
+      throw new FolderOperationError('目标文件夹已加密或访问权限已变化', 403);
+    }
+  };
   app.get('/api/folder-albums/tree', async (req) => {
     const libraries = await getScopedTrees(db, req);
     return { libraries };
@@ -108,32 +134,19 @@ export function registerFolderAlbumRoutes(
       if (!isLibraryAllowed(req, libraryId)) {
         return reply.code(403).send({ error: '无权操作该图库目录' });
       }
-      const unlocked = getUnlockedFolderKeys(req);
       const parentClean = req.body?.parentPath
-        ? normalizeFolderPath(req.body.parentPath)
+        ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.parentPath)
         : '';
-      const nameClean = req.body?.name ? normalizeFolderPath(req.body.name) : '';
-      const fullCandidate = parentClean
-        ? nameClean
-          ? `${parentClean}/${nameClean}`
-          : parentClean
-        : nameClean;
-      if (
-        getBlockingLockForFolder(db, libraryId, parentClean, unlocked) ||
-        (fullCandidate &&
-          getBlockingLockForFolder(db, libraryId, fullCandidate, unlocked))
-      ) {
-        return reply.code(403).send({
-          error: '目标文件夹已加密，请先解锁后再新建子文件夹',
-          folderLocked: true,
-        });
-      }
       const res = await createFolderAlbum(
         db,
         scanner,
         libraryId,
-        req.body?.parentPath ?? '',
+        parentClean,
         req.body?.name ?? '',
+        (folderPath) => {
+          assertFolderAccess(req, libraryId, parentClean);
+          assertFolderAccess(req, libraryId, folderPath);
+        },
       );
       const libraries = await getScopedTrees(db, req);
       return reply.code(201).send({ ...res, libraries });
@@ -151,7 +164,9 @@ export function registerFolderAlbumRoutes(
         return reply.code(403).send({ error: '无权操作该图库目录' });
       }
       const unlocked = getUnlockedFolderKeys(req);
-      const sourceFolderPath = req.body?.folderPath ?? '';
+      const sourceFolderPath = req.body?.folderPath
+        ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath)
+        : '';
       if (
         isFolderTreeLockedForMutation(
           db,
@@ -171,6 +186,10 @@ export function registerFolderAlbumRoutes(
         libraryId,
         sourceFolderPath,
         req.body?.newName ?? '',
+        (source, target) => {
+          assertFolderAccess(req, libraryId, source, true);
+          assertFolderAccess(req, libraryId, target, true);
+        },
       );
       syncRelocatedUnlockCookie(
         reply,
@@ -208,7 +227,16 @@ export function registerFolderAlbumRoutes(
         return reply.code(403).send({ error: '无权操作该图库目录' });
       }
       const unlocked = getUnlockedFolderKeys(req);
-      const sourceFolderPath = req.body?.folderPath ?? '';
+      const sourceFolderPath = req.body?.folderPath
+        ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath)
+        : '';
+      const targetParentPath = req.body?.targetParentPath
+        ? canonicalizeLibraryFolderPathById(
+            db,
+            targetLibraryId,
+            req.body.targetParentPath,
+          )
+        : '';
       if (
         isFolderTreeLockedForMutation(
           db,
@@ -219,7 +247,7 @@ export function registerFolderAlbumRoutes(
         getBlockingLockForFolder(
           db,
           targetLibraryId,
-          req.body?.targetParentPath ?? '',
+          targetParentPath,
           unlocked,
         )
       ) {
@@ -234,7 +262,11 @@ export function registerFolderAlbumRoutes(
         libraryId,
         sourceFolderPath,
         targetLibraryId,
-        req.body?.targetParentPath ?? '',
+        targetParentPath,
+        (source, target) => {
+          assertFolderAccess(req, libraryId, source, true);
+          assertFolderAccess(req, targetLibraryId, target, true);
+        },
       );
       syncRelocatedUnlockCookie(
         reply,
@@ -266,12 +298,16 @@ export function registerFolderAlbumRoutes(
       if (!isLibraryAllowed(req, libraryId)) {
         return reply.code(403).send({ error: '无权操作该图库目录' });
       }
+      const unlocked = getUnlockedFolderKeys(req);
+      const folderPath = req.body?.folderPath
+        ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath)
+        : '';
       if (
         getBlockingLockForFolder(
           db,
           libraryId,
-          req.body?.folderPath ?? '',
-          getUnlockedFolderKeys(req),
+          folderPath,
+          unlocked,
         )
       ) {
         return reply.code(403).send({
@@ -283,10 +319,19 @@ export function registerFolderAlbumRoutes(
         req.body?.coverMediaId === null || req.body?.coverMediaId === undefined
           ? null
           : Number(req.body.coverMediaId);
+      if (
+        coverMediaId !== null &&
+        isMediaIdLockedForRequest(db, coverMediaId, unlocked)
+      ) {
+        return reply.code(403).send({
+          error: '不能使用未解锁加密文件夹中的照片作为封面',
+          folderLocked: true,
+        });
+      }
       setFolderAlbumCover(
         db,
         libraryId,
-        req.body?.folderPath ?? '',
+        folderPath,
         coverMediaId,
         getAllowedLibraryIds(req),
       );
@@ -310,11 +355,14 @@ export function registerFolderAlbumRoutes(
         return reply.code(403).send({ error: '无权操作该图库目录' });
       }
       const unlocked = getUnlockedFolderKeys(req);
+      const folderPath = req.body?.folderPath
+        ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath)
+        : '';
       if (
         isFolderTreeLockedForMutation(
           db,
           libraryId,
-          req.body?.folderPath ?? '',
+          folderPath,
           unlocked,
         )
       ) {
@@ -329,8 +377,12 @@ export function registerFolderAlbumRoutes(
         db,
         scanner,
         libraryId,
-        req.body?.folderPath ?? '',
+        folderPath,
         mode,
+        {
+          protectRetained: getRequestAuth(req)?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null,
+          assertAccess: () => assertFolderAccess(req, libraryId, folderPath, true),
+        },
       );
       const libraries = await getScopedTrees(db, req);
       return {
@@ -357,11 +409,18 @@ export function registerFolderAlbumRoutes(
         return reply.code(403).send({ error: '无权移动到目标图库目录' });
       }
       const unlocked = getUnlockedFolderKeys(req);
+      const targetFolderPath = req.body?.targetFolderPath
+        ? canonicalizeLibraryFolderPathById(
+            db,
+            targetLibraryId,
+            req.body.targetFolderPath,
+          )
+        : '';
       if (
         getBlockingLockForFolder(
           db,
           targetLibraryId,
-          req.body?.targetFolderPath ?? '',
+          targetFolderPath,
           unlocked,
         )
       ) {
@@ -405,8 +464,14 @@ export function registerFolderAlbumRoutes(
         scanner,
         mediaIds,
         targetLibraryId,
-        req.body?.targetFolderPath ?? '',
+        targetFolderPath,
         mode,
+        folder => assertFolderAccess(req, targetLibraryId, folder),
+        id => {
+          if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id)) {
+            throw new FolderOperationError('来源照片访问权限已变化', 403);
+          }
+        },
       );
       const libraries = await getScopedTrees(db, req);
       return {

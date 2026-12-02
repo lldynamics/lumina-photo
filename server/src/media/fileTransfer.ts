@@ -1,4 +1,4 @@
-import { constants, existsSync } from 'node:fs';
+import { constants, existsSync, realpathSync } from 'node:fs';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
@@ -8,6 +8,68 @@ import type { folderMoveJournal } from './folderMoveRecovery.js';
 import { rootAttachment } from './libraryRoots.js';
 import { copyDirectoryWithMetadata, copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
 import { atomicFileOps } from './atomicFile.js';
+
+const activeStagingCounts = new Map<string, number>();
+
+function canonicalStagingPath(rawPath: string): string {
+  const abs = path.resolve(rawPath);
+  const tail: string[] = [];
+  let cur = abs;
+  while (true) {
+    if (existsSync(cur)) {
+      try {
+        const realBase = realpathSync(cur);
+        return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
+      } catch {
+        return abs;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+}
+
+export function acquireActiveStagingPath(absPath: string): () => void {
+  const resolved = canonicalStagingPath(absPath);
+  activeStagingCounts.set(resolved, (activeStagingCounts.get(resolved) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (activeStagingCounts.get(resolved) ?? 1) - 1;
+    if (next <= 0) activeStagingCounts.delete(resolved);
+    else activeStagingCounts.set(resolved, next);
+  };
+}
+
+export async function withActiveStagingPath<T>(
+  absPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const release = acquireActiveStagingPath(absPath);
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+export function isPathActiveInTransfer(candidatePath: string): boolean {
+  if (activeStagingCounts.size === 0) return false;
+  const cand = canonicalStagingPath(candidatePath);
+  for (const active of activeStagingCounts.keys()) {
+    if (
+      cand === active ||
+      cand.startsWith(active + path.sep) ||
+      active.startsWith(cand + path.sep)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function sameRevision(a: BigIntStats, b: BigIntStats) {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
@@ -95,7 +157,10 @@ export async function transferMediaFiles<T>(
   record: (primaryFilename: string, liveFilename: string | null, verifiedHashes: string[]) => Promise<T>,
   reserved: (destination: string) => boolean = () => false,
   skipExisting = false,
+  checkAccess: () => void = () => {},
+  checkSourceCleanup: () => void = () => {},
 ): Promise<T> {
+  checkAccess();
   const { name, ext } = path.parse(filename);
   const sources = liveSource ? [source, liveSource] : [source];
   const sourceAttachments = sources.map(file => rootAttachment(path.dirname(file)));
@@ -143,6 +208,7 @@ export async function transferMediaFiles<T>(
     };
     try {
       for (const [i, src] of sources.entries()) {
+        checkAccess();
         const dest = path.join(directory, names[i]);
         const original = originals[i];
         let destinationStat: BigIntStats;
@@ -181,6 +247,7 @@ export async function transferMediaFiles<T>(
     try {
       if (!targetIsAttached()) throw new Error('目标磁盘已断开，已保留来源文件');
       if (mode === 'move') await syncDirectory(directory);
+      checkAccess();
       result = await record(names[0], names[1] ?? null, created.map(entry => entry.hash));
     } catch (error) {
       await rollback();
@@ -212,17 +279,27 @@ export async function transferMediaFiles<T>(
           throw new Error('目标文件已变化，已保留来源文件');
         }
         if (!targetIsAttached()) throw new Error('目标磁盘已断开，已停止清理来源文件');
-        const retained = await retainEntry(src, 'retained-original');
+        checkSourceCleanup();
+        const releaseDir = acquireActiveStagingPath(path.dirname(src));
         try {
-          const captured = await fileIdentity(retained);
-          if (!sameAfterRename(captured.stat, before[i]) || captured.hash !== created[i].hash) {
-            throw new Error('来源文件在移动提交时发生变化');
+          const retained = await retainEntry(src, 'retained-original');
+          const releaseRetained = acquireActiveStagingPath(path.dirname(retained));
+          try {
+            const captured = await fileIdentity(retained);
+            if (!sameAfterRename(captured.stat, before[i]) || captured.hash !== created[i].hash) {
+              throw new Error('来源文件在移动提交时发生变化');
+            }
+            checkSourceCleanup();
+            await syncDirectory(path.dirname(retained));
+            await syncDirectory(path.dirname(src));
+          } catch (error) {
+            const restored = await restoreIfUnoccupied(retained, src);
+            throw new Error(restored ? '来源发生变化，已保留原路径' : `来源发生变化，文件保存在 ${retained}`, { cause: error });
+          } finally {
+            releaseRetained();
           }
-          await syncDirectory(path.dirname(retained));
-          await syncDirectory(path.dirname(src));
-        } catch (error) {
-          const restored = await restoreIfUnoccupied(retained, src);
-          throw new Error(restored ? '来源发生变化，已保留原路径' : `来源发生变化，文件保存在 ${retained}`, { cause: error });
+        } finally {
+          releaseDir();
         }
       }
     }
@@ -230,7 +307,12 @@ export async function transferMediaFiles<T>(
   }
 }
 
-export async function moveDirectoryAndRecord(src: string, dest: string, record: () => void, journal?: ReturnType<typeof folderMoveJournal>) {
+export async function moveDirectoryAndRecord(
+  src: string, dest: string, record: () => void, journal?: ReturnType<typeof folderMoveJournal>,
+  beforeCrossVolumeCopy?: () => Promise<void>,
+  checkAccess: () => void = () => {},
+) {
+  checkAccess();
   await fs.mkdir(path.dirname(dest), { recursive: true });
   const sourceBefore = await fs.lstat(src, { bigint: true });
   if (!sourceBefore.isDirectory()) throw new Error('源相册不是普通目录');
@@ -238,10 +320,55 @@ export async function moveDirectoryAndRecord(src: string, dest: string, record: 
     try { await atomicFileOps.renameNoReplace(from, src); }
     catch { throw new Error(`原路径已被占用或无法恢复，文件保存在 ${from}`); }
   };
+
+  // Same-inode case-only rename on case-insensitive filesystems (e.g. APFS / NTFS)
+  const destBefore = await fs.lstat(dest, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (
+    destBefore &&
+    destBefore.dev === sourceBefore.dev &&
+    destBefore.ino === sourceBefore.ino &&
+    src !== dest &&
+    path.dirname(src) === path.dirname(dest)
+  ) {
+    const hop = path.join(path.dirname(src), `.lumina-case-rename-${crypto.randomUUID()}`);
+    const releaseHop = acquireActiveStagingPath(hop);
+    try {
+      checkAccess();
+      await atomicFileOps.renameNoReplace(src, hop);
+      try {
+        await atomicFileOps.renameNoReplace(hop, dest);
+      } catch (err) {
+        await atomicFileOps.renameNoReplace(hop, src).catch(() => {});
+        throw err;
+      }
+      const movedCase = await fs.lstat(dest, { bigint: true });
+      if (!movedCase.isDirectory() || movedCase.dev !== sourceBefore.dev || movedCase.ino !== sourceBefore.ino) {
+        await atomicFileOps.renameNoReplace(dest, hop).catch(() => {});
+        await atomicFileOps.renameNoReplace(hop, src).catch(() => {});
+        throw new Error('来源目录在重命名提交时发生变化');
+      }
+      try {
+        record();
+      } catch (error) {
+        await atomicFileOps.renameNoReplace(dest, hop).catch(() => {});
+        await atomicFileOps.renameNoReplace(hop, src).catch(() => {});
+        throw error;
+      }
+      return;
+    } finally {
+      releaseHop();
+    }
+  }
+
   try {
+    checkAccess();
     await atomicFileOps.renameNoReplace(src, dest);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+    await beforeCrossVolumeCopy?.();
     const sourceParent = path.dirname(src), targetParent = path.dirname(dest);
     const sourceMount = rootAttachment(sourceParent), targetMount = rootAttachment(targetParent);
     if (!sourceMount || !targetMount) throw new Error('目录所在磁盘暂不可用');
@@ -249,6 +376,8 @@ export async function moveDirectoryAndRecord(src: string, dest: string, record: 
     const targetMounted = () => rootAttachment(targetParent) === targetMount;
     // Keep both copies in private sibling directories until exclusive publication.
     const staging = await fs.mkdtemp(path.join(path.dirname(src), '.lumina-move-'));
+    const releaseSrcParent = acquireActiveStagingPath(sourceParent);
+    const releaseDstParent = acquireActiveStagingPath(targetParent);
     const original = path.join(staging, 'original');
     let destinationStage: string | undefined;
     let committed = false, handledByJournal = false;
@@ -256,6 +385,7 @@ export async function moveDirectoryAndRecord(src: string, dest: string, record: 
       destinationStage = await fs.mkdtemp(path.join(path.dirname(dest), '.lumina-copy-'));
       journal?.start(staging, destinationStage, false);
       const copy = path.join(destinationStage, 'copy');
+      checkAccess();
       await atomicFileOps.renameNoReplace(src, original);
       const captured = await fs.lstat(original, { bigint: true });
       if (captured.dev !== sourceBefore.dev || captured.ino !== sourceBefore.ino || !captured.isDirectory()) {
@@ -265,6 +395,7 @@ export async function moveDirectoryAndRecord(src: string, dest: string, record: 
       if (!originalMounted() || !targetMounted()) throw new Error('复制期间磁盘已断开');
       await journal?.copied(original, copy);
       if (!originalMounted() || !targetMounted()) throw new Error('校验期间磁盘已断开');
+      checkAccess();
       await atomicFileOps.renameNoReplace(copy, dest);
       await syncDirectory(targetParent);
       if (!targetMounted()) throw new Error('目标磁盘已断开，已保留来源目录');
@@ -301,6 +432,8 @@ export async function moveDirectoryAndRecord(src: string, dest: string, record: 
             (!destinationStage || !existsSync(destinationStage)));
         }
       }
+      releaseDstParent();
+      releaseSrcParent();
     }
     return;
   }

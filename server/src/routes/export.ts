@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
-import type { FastifyInstance } from 'fastify';
+import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { ZipArchive } from 'archiver';
 import type { AppConfig } from '../config.js';
@@ -15,7 +15,12 @@ import {
 import { getRequestAuth, getAllowedLibraryIds } from './auth.js';
 import { rootAttachment, rootAvailable } from '../media/libraryRoots.js';
 import { transferMediaFiles } from '../media/fileTransfer.js';
-import { normalizeFolderPath, resolveSafeFolderDir } from '../media/folderAlbums.js';
+import {
+  FolderOperationError,
+  normalizeFolderPath,
+  resolveSafeFolderDir,
+} from '../media/folderAlbums.js';
+import { assertNotOverlappingRegisteredLibraries } from '../media/importer.js';
 import {
   buildPrivacySqlCondition,
   getUnlockedFolderKeyList,
@@ -176,6 +181,9 @@ function resolveExportMediaList(
       .all(...where.params) as Array<Record<string, unknown>>;
   }
 
+  if (req.expectedCount !== undefined && req.expectedCount !== rows.length) {
+    throw Object.assign(new Error(`导出范围已变化（实际 ${rows.length} 项），请刷新后重新选择`), { statusCode: 409 });
+  }
   return rows.map((r) => ({
     id: toNumber(r.id),
     rootPath: String(r.root_path),
@@ -263,11 +271,18 @@ export function registerExportRoutes(
   app: FastifyInstance,
   cfg: AppConfig,
   db: DatabaseSync,
+  sessionStillCurrent: (req: FastifyRequest) => boolean,
+  mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
+  readCurrentUnlocks: (req: FastifyRequest) => ReadonlySet<string>,
 ): void {
+  class ExportAccessChanged extends Error {}
+  const activeDownloads = new Set<string>();
   const jobs = new Map<
     string,
     { req: ExportRequest; snapshot: string; owner: number | null; allowedLibraryIds: number[] | null; expiresAt: number }
   >();
+  let preparing = 0;
+  const preparingOwners = new Set<number | null>();
 
   const pruneExpiredJobs = () => {
     const now = Date.now();
@@ -284,6 +299,16 @@ export function registerExportRoutes(
       if (!body || !['selection', 'folder', 'filter'].includes(body.scope)) {
         return reply.code(400).send({ error: '无效的导出范围' });
       }
+      if ((body.mediaIds && (!Array.isArray(body.mediaIds) || body.mediaIds.length > 100_000)) || Buffer.byteLength(JSON.stringify(body)) > 2_000_000) {
+        return reply.code(413).send({ error: '导出请求过大，请缩小选择范围' });
+      }
+      const owner = getRequestAuth(req)?.currentUser?.id ?? null;
+      if (preparing >= 4 || preparingOwners.has(owner) || jobs.size >= 32 || [...jobs.values()].filter(job => job.owner === owner).length >= 5) {
+        return reply.code(429).send({ error: '导出任务过多，请稍后重试' });
+      }
+      preparing++;
+      preparingOwners.add(owner);
+      try {
 
       const allowed = getAllowedLibraryIds(req);
       const items = resolveExportMediaList(
@@ -309,11 +334,17 @@ export function registerExportRoutes(
           catch { warnings.push(`${item.livePhotoRelPath} — 实况视频缺失、不可读或大小已变化`); }
         }
       }
+      const snapshot = exportSnapshot(items, body.includeLiveVideo);
+      if (!sessionStillCurrent(req) || snapshot !== exportSnapshot(
+        resolveExportMediaList(db, body, allowed, Array.from(readCurrentUnlocks(req))), body.includeLiveVideo,
+      )) {
+        return reply.code(403).send({ error: '访问权限已变化，请重新操作' });
+      }
       const jobId = crypto.randomBytes(12).toString('base64url');
       jobs.set(jobId, {
         req: body,
-        snapshot: exportSnapshot(items, body.includeLiveVideo),
-        owner: getRequestAuth(req)?.currentUser?.id ?? null,
+        snapshot,
+        owner,
         allowedLibraryIds: allowed,
         expiresAt: Date.now() + 10 * 60_000,
       });
@@ -324,6 +355,10 @@ export function registerExportRoutes(
         count: items.length,
         warnings,
       };
+      } finally {
+        preparing--;
+        preparingOwners.delete(owner);
+      }
     },
   );
 
@@ -352,6 +387,10 @@ export function registerExportRoutes(
       const rawName = job.req.zipName?.trim() || '自己用的一个相册导出';
       const safeZip = `${rawName.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'export'}.zip`;
 
+      if (activeDownloads.size >= 4 || activeDownloads.has(req.params.jobId)) {
+        return reply.code(429).send({ error: '导出下载正在进行，请稍后重试' });
+      }
+      activeDownloads.add(req.params.jobId);
       reply.hijack();
       reply.raw.writeHead(200, {
         'Content-Type': 'application/zip',
@@ -382,7 +421,11 @@ export function registerExportRoutes(
       try {
         for (const item of items) {
           if (clientAborted || reply.raw.destroyed) break;
+          const check = () => {
+            if (!mediaAccessStillCurrent(req, item.id)) throw new ExportAccessChanged('访问权限已变化');
+          };
           try {
+            check();
             if (!rootAvailable(item.rootPath, item.rootIdentity)) {
               throw new Error('图库原磁盘未连接');
             }
@@ -396,13 +439,14 @@ export function registerExportRoutes(
               job.req.quality ?? 'original',
             );
             if (clientAborted || reply.raw.destroyed) break;
+            check();
             const motionExt = job.req.includeLiveVideo && item.livePhotoRelPath ? path.extname(item.livePhotoRelPath) : undefined;
             const entry = names.reserve(relDir, rendered.exportFilename, motionExt);
 
             if (rendered.buffer) {
-              archive.append(rendered.buffer, { name: entry.primary });
+              await appendZipBuffer(archive, reply.raw, rendered.buffer, entry.primary);
             } else {
-              await appendZipFile(archive, reply.raw, absPath, entry.primary, item.fileSize);
+              await appendZipFile(archive, reply.raw, absPath, entry.primary, item.fileSize, check, item.rootPath);
             }
 
             written++;
@@ -412,13 +456,20 @@ export function registerExportRoutes(
                 item.livePhotoRelPath,
               );
               try {
-                await appendZipFile(archive, reply.raw, liveAbs, entry.motion!, item.liveSize);
+                check();
+                await appendZipFile(archive, reply.raw, liveAbs, entry.motion!, item.liveSize, check, item.rootPath);
                 written++;
-              } catch {
+              } catch (err) {
+                if (err instanceof ExportAccessChanged) throw err;
                 skippedReasons.push(`${item.livePhotoRelPath} — 实况视频缺失或不可读`);
               }
             }
           } catch (err) {
+            if (err instanceof ExportAccessChanged) {
+              archive.abort();
+              reply.raw.destroy();
+              return;
+            }
             skippedReasons.push(
               `${item.relPath}: ${(err as Error).message || '读取或转码失败'}`,
             );
@@ -436,6 +487,7 @@ export function registerExportRoutes(
         }
       } finally {
         reply.raw.off('close', onDisconnect);
+        activeDownloads.delete(req.params.jobId);
       }
     },
   );
@@ -457,12 +509,16 @@ export function registerExportRoutes(
           .code(403)
           .send({ error: '该导出目标目录不在允许访问的根目录白名单内' }) as unknown as LocalExportResult;
       }
-      await fsPromises.mkdir(destRoot, { recursive: true });
-
-      const destMount = rootAttachment(destRoot);
-      const verifyDestination = () => {
-        if (!destMount || rootAttachment(destRoot) !== destMount) throw new Error('导出目标磁盘已断开或已更换');
-      };
+      try {
+        assertNotOverlappingRegisteredLibraries(db, destRoot, '本地导出目标目录');
+      } catch (err) {
+        if (err instanceof FolderOperationError) {
+          return reply
+            .code(err.statusCode)
+            .send({ error: err.message }) as unknown as LocalExportResult;
+        }
+        throw err;
+      }
       const items = resolveExportMediaList(
         db,
         body,
@@ -475,13 +531,22 @@ export function registerExportRoutes(
           .send({ error: '没有可导出的照片或视频' }) as unknown as LocalExportResult;
       }
 
+      await fsPromises.mkdir(destRoot, { recursive: true });
+      const destMount = rootAttachment(destRoot);
+      const verifyDestination = () => {
+        if (!destMount || rootAttachment(destRoot) !== destMount) throw new Error('导出目标磁盘已断开或已更换');
+      };
       let exportedCount = 0;
       let skippedExistingCount = 0;
       let totalBytes = 0;
       const errors = selectionWarnings(body, items.length);
 
       for (const item of items) {
+        const checkAccess = () => {
+          if (!mediaAccessStillCurrent(req, item.id)) throw new ExportAccessChanged('访问权限已变化，已停止导出');
+        };
         try {
+          checkAccess();
           verifyDestination();
           if (!rootAvailable(item.rootPath, item.rootIdentity)) throw new Error('图库原磁盘未连接');
           const absPath = await verifyExportFile(item.rootPath, item.relPath, item.fileSize);
@@ -497,8 +562,14 @@ export function registerExportRoutes(
             body.quality ?? 'original',
           );
 
-          const live = body.includeLiveVideo && item.livePhotoRelPath
-            ? await verifyExportFile(item.rootPath, item.livePhotoRelPath, item.liveSize) : null;
+          let live: string | null = null;
+          if (body.includeLiveVideo && item.livePhotoRelPath) {
+            try {
+              live = await verifyExportFile(item.rootPath, item.livePhotoRelPath, item.liveSize);
+            } catch {
+              errors.push(`${item.livePhotoRelPath}: 实况视频缺失、不可读或大小已变化`);
+            }
+          }
           // Converted images and originals use the same exclusive two-name reservation.
           let temporary: string | undefined;
           try {
@@ -511,7 +582,8 @@ export function registerExportRoutes(
             const size = (await fsPromises.stat(source)).size + (live ? (await fsPromises.stat(live)).size : 0);
             await transferMediaFiles(source, live, outDir, rendered.exportFilename, 'copy', async () => {
               verifyDestination();
-            }, undefined, body.skipExisting);
+              checkAccess();
+            }, undefined, body.skipExisting, checkAccess);
             totalBytes += size;
           } catch (error) {
             if (body.skipExisting && (error as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -524,6 +596,10 @@ export function registerExportRoutes(
           }
           exportedCount++;
         } catch (err) {
+          if (err instanceof ExportAccessChanged) {
+            errors.push(err.message);
+            break;
+          }
           errors.push(`${item.filename}: ${(err as Error).message}`);
         }
       }

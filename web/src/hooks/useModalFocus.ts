@@ -6,9 +6,12 @@ const focusableSelector = [
   'select:not([disabled])', 'textarea:not([disabled])', '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
-/** Keep keyboard focus in the topmost open dialog and restore it when that dialog closes. */
-export function useModalFocus(open: boolean) {
+/** Keep keyboard focus in the topmost open dialog, support stack-aware Escape, and restore focus on close. */
+export function useModalFocus(open: boolean, onEscape?: () => void) {
   const ref = useRef<HTMLDivElement>(null);
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     const dialog = ref.current;
     if (!open || !dialog) return;
@@ -20,7 +23,16 @@ export function useModalFocus(open: boolean) {
     const focusFirst = () => (controls().find(element => element.hasAttribute('autofocus')) ?? controls()[0] ?? dialog).focus();
     if (!dialog.contains(document.activeElement)) focusFirst();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!isTop() || event.key !== 'Tab') return;
+      if (!isTop()) return;
+      if (event.key === 'Escape' && onEscapeRef.current) {
+        const target = event.target as HTMLElement | null;
+        if (target?.isContentEditable) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onEscapeRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
       const items = controls();
       if (!items.length) { event.preventDefault(); dialog.focus(); return; }
       const active = document.activeElement;

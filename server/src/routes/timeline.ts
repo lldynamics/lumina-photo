@@ -1,4 +1,5 @@
-import type { FastifyInstance } from 'fastify';
+import { parsePeriodKey } from '../dateEstimate.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   buildAllowedLibraryCondition,
@@ -7,10 +8,11 @@ import {
   getOnThisDayMemoriesWithFallback,
   getStorageBreakdown,
   getTimelineBuckets,
+  getTimelineSelection,
 } from '../db/queries.js';
 import { toNumber } from '../db/connection.js';
 import {
-  findSimilarGroupsInLibrary,
+  findSimilarGroupsInLibrary, SIMILAR_CANDIDATE_LIMIT, SIMILAR_NEIGHBORS,
   verifyDuplicateGroupsInLibrary,
 } from '../media/dedup.js';
 import {
@@ -19,6 +21,7 @@ import {
 } from '../media/folderAlbums.js';
 import {
   buildPrivacySqlCondition,
+  filterUnlockedMediaIds,
   getBlockingLockForFolder,
   getUnlockedFolderKeyList,
   getUnlockedFolderKeys,
@@ -28,6 +31,7 @@ import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
 import type { MediaFilterParams, MediaType } from '../types.js';
 
 export interface TimelineQuery {
+  matchNone?: string;
   limit?: string;
   offset?: string;
   cursor?: string;
@@ -63,6 +67,7 @@ export interface TimelineQuery {
 
 export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
   const filter: MediaFilterParams = {};
+  if (q.matchNone === '1') filter.matchNone = true;
   if (q.type === 'photo' || q.type === 'video') {
     filter.mediaType = q.type as MediaType;
   }
@@ -167,34 +172,52 @@ export function registerTimelineRoutes(
   app: FastifyInstance,
   db: DatabaseSync,
   scanner?: ScanManager,
+  sessionStillCurrent?: (req: FastifyRequest) => boolean,
+  folderAccessStillCurrent?: (req: FastifyRequest, libraryId: number, folderPath: string) => boolean,
 ): void {
+  let duplicateScanRunning = false;
+  let duplicateScanCompletedAt = 0;
+  function scopedFilter(req: FastifyRequest<{ Querystring: TimelineQuery }>) {
+    const filter = parseTimelineFilter(req.query);
+    const allowed = getAllowedLibraryIds(req);
+    if (allowed !== null) filter.allowedLibraryIds = allowed;
+    filter.unlockedFolderKeys = getUnlockedFolderKeyList(req);
+    const lock = filter.libraryId !== undefined && filter.folderPath !== undefined &&
+      (allowed === null || allowed.includes(filter.libraryId))
+      ? getBlockingLockForFolder(db, filter.libraryId, filter.folderPath, getUnlockedFolderKeys(req))
+      : null;
+    return { filter, lock };
+  }
+
+  app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string } }>(
+    '/api/timeline/selection', async (req, reply) => {
+      const { filter, lock } = scopedFilter(req);
+      if (lock) return reply.code(403).send({ error: '该文件夹已加密，请先输入密码解锁', folderLocked: true });
+      const { firstBucket, lastBucket } = req.query;
+      const valid = (value?: string): value is string => typeof value === 'string' &&
+        (/^\d{4}-(0[1-9]|1[0-2])$/.test(value) || Boolean(parsePeriodKey(value)));
+      if (firstBucket === undefined && lastBucket === undefined) return getTimelineSelection(db, filter);
+      if (!valid(firstBucket) || !valid(lastBucket)) return reply.code(400).send({ error: '无效的时间线选择范围' });
+      const range: [string, string] = [firstBucket, lastBucket];
+      range.sort();
+      return getTimelineSelection(db, filter, range);
+    },
+  );
+
   app.get<{ Querystring: TimelineQuery }>(
     '/api/timeline/buckets',
     async (req) => {
-      const filter = parseTimelineFilter(req.query);
-      const allowed = getAllowedLibraryIds(req);
-      if (allowed !== null) filter.allowedLibraryIds = allowed;
-      const unlocked = getUnlockedFolderKeys(req);
-      filter.unlockedFolderKeys = getUnlockedFolderKeyList(req);
-
-      if (filter.libraryId !== undefined && filter.folderPath !== undefined) {
-        const lock = getBlockingLockForFolder(
-          db,
-          filter.libraryId,
-          filter.folderPath,
-          unlocked,
-        );
-        if (lock) {
-          return {
-            totalCount: 0,
-            buckets: [],
-            locked: true,
-            lockedBy: {
-              libraryId: lock.libraryId,
-              folderPath: lock.folderPath,
-            },
-          };
-        }
+      const { filter, lock } = scopedFilter(req);
+      if (lock) {
+        return {
+          totalCount: 0,
+          buckets: [],
+          locked: true,
+          lockedBy: {
+            libraryId: lock.libraryId,
+            folderPath: lock.folderPath,
+          },
+        };
       }
 
       return getTimelineBuckets(db, filter);
@@ -204,29 +227,16 @@ export function registerTimelineRoutes(
   app.get<{ Params: { bucket: string }; Querystring: TimelineQuery }>(
     '/api/timeline/bucket/:bucket',
     async (req, reply) => {
-      const filter = parseTimelineFilter(req.query);
-      const allowed = getAllowedLibraryIds(req);
-      if (allowed !== null) filter.allowedLibraryIds = allowed;
-      const unlocked = getUnlockedFolderKeys(req);
-      filter.unlockedFolderKeys = getUnlockedFolderKeyList(req);
-
-      if (filter.libraryId !== undefined && filter.folderPath !== undefined) {
-        const lock = getBlockingLockForFolder(
-          db,
-          filter.libraryId,
-          filter.folderPath,
-          unlocked,
-        );
-        if (lock) {
-          return reply.code(403).send({
-            error: '该文件夹已加密，请先输入密码解锁',
-            folderLocked: true,
-            lockedBy: {
-              libraryId: lock.libraryId,
-              folderPath: lock.folderPath,
-            },
-          });
-        }
+      const { filter, lock } = scopedFilter(req);
+      if (lock) {
+        return reply.code(403).send({
+          error: '该文件夹已加密，请先输入密码解锁',
+          folderLocked: true,
+          lockedBy: {
+            libraryId: lock.libraryId,
+            folderPath: lock.folderPath,
+          },
+        });
       }
 
       const limit = Number(req.query.limit ?? 128);
@@ -245,14 +255,33 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: { limit?: string } }>(
     '/api/timeline/duplicates',
-    async (req) => {
+    async (req, reply) => {
+      const auth = getRequestAuth(req);
+      const limited = auth?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null;
+      if (duplicateScanRunning || (limited && Date.now() - duplicateScanCompletedAt < 5000)) {
+        return reply.code(429).send({ error: '重复照片检查正在运行或刚刚完成，请稍后重试' });
+      }
+      duplicateScanRunning = true;
+      try {
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const groups = await verifyDuplicateGroupsInLibrary(
         db,
         limit,
         getAllowedLibraryIds(req),
       );
-      return { groups };
+      if (sessionStillCurrent && !sessionStillCurrent(req)) {
+        return reply.code(403).send({ error: '访问权限已变化' });
+      }
+      const visible = filterUnlockedMediaIds(db, groups.flatMap(group => group.items.map(item => item.id)), new Set());
+      const visibleIds = new Set(visible);
+      return { groups: groups.flatMap(group => {
+        const items = group.items.filter(item => visibleIds.has(item.id));
+        return items.length > 1 ? [{ ...group, items, count: items.length }] : [];
+      }) };
+      } finally {
+        duplicateScanRunning = false;
+        duplicateScanCompletedAt = Date.now();
+      }
     },
   );
 
@@ -279,12 +308,14 @@ export function registerTimelineRoutes(
       ]
         .filter(Boolean)
         .join(' ');
-      const missingRow = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM media WHERE deleted_at IS NULL AND media_type = 'photo' AND phash IS NULL ${libSql}`,
-        )
-        .get(...libCond.params, ...privCond.params) as { cnt: number | bigint };
-      return { groups, missingPhashCount: toNumber(missingRow.cnt) };
+      const counts = db.prepare(`SELECT COUNT(*) AS total,
+        COUNT(CASE WHEN LENGTH(phash)=16 AND phash NOT GLOB '*[^0-9A-Fa-f]*' THEN 1 END) AS eligible
+        FROM media WHERE deleted_at IS NULL AND media_type='photo' ${libSql}`)
+        .get(...libCond.params, ...privCond.params)!;
+      const eligible = toNumber(counts.eligible);
+      return { groups, missingPhashCount: toNumber(counts.total) - eligible,
+        coverage: { eligible, candidates: Math.min(eligible, SIMILAR_CANDIDATE_LIMIT),
+          candidateLimit: SIMILAR_CANDIDATE_LIMIT, neighbors: SIMILAR_NEIGHBORS, groupLimit: limit } };
     },
   );
 
@@ -324,7 +355,12 @@ export function registerTimelineRoutes(
       allowedLibraryIds: allowed,
     });
     if (role === 'admin' && allowed === null) {
-      const retained = await scanRetainedBackupsInLibraries(db, null, 0);
+      const retained = await scanRetainedBackupsInLibraries(
+        db,
+        null,
+        0,
+        getUnlockedFolderKeys(req),
+      );
       return {
         ...base,
         retainedBytes: retained.retainedBytes,
@@ -343,6 +379,16 @@ export function registerTimelineRoutes(
     if (!scanner) {
       return reply.code(503).send({ error: '扫描服务未就绪' });
     }
-    return await cleanRetainedBackupsInLibraries(db, scanner, 0);
+    return await cleanRetainedBackupsInLibraries(
+      db,
+      scanner,
+      0,
+      getUnlockedFolderKeys(req),
+      (id, folder) => {
+        if (folderAccessStillCurrent && !folderAccessStillCurrent(req, id, folder)) {
+          throw new Error('管理员权限或文件夹权限已变化');
+        }
+      },
+    );
   });
 }

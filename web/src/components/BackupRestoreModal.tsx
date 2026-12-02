@@ -31,6 +31,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
   embedded = false,
 }) => {
   const [summary, setSummary] = useState<BackupSummaryResponse | null>(null);
+  const [coverage, setCoverage] = useState<{ identified: number; unverified: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
@@ -59,6 +60,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setRestoreResult(null);
+    setCoverage(null);
     setConfirmTarget(null);
     void loadSummary();
   }, [open, loadSummary]);
@@ -78,16 +80,20 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     return () => { alive = false; window.clearInterval(timer); };
   }, [open, loadSummary]);
 
-  const modalRef = useModalFocus(open && !embedded);
+  const modalRef = useModalFocus(open && !embedded, () => {
+    if (!creating && !restoringTarget) onClose();
+  });
 
   if (!open) return null;
 
   const handleCreate = async () => {
     setCreating(true);
+    setCoverage(null);
     setError(null);
     try {
       const res = await api.createBackup();
       setSummary(res.summary);
+      setCoverage(res.backup.identityCoverage ?? null);
       onNotify(`已创建备份 ${res.backup.filename}`);
     } catch (err) {
       if ((err as Error).message === '已取消备份') onNotify('已取消整理数据备份');
@@ -108,7 +114,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
       setConfirmTarget(null);
       onRestored();
       await loadSummary();
-      onNotify('已完成元数据恢复，并自动保存了恢复前快照');
+      onNotify('已合并元数据并保存合并前快照');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -117,6 +123,13 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
   };
 
   const handleRestoreUpload = async (file: File) => {
+    if (
+      !window.confirm(
+        `确认合并备份「${file.name}」中的整理数据吗？匹配照片的评分、备注等会按备份更新，标签和精选集成员关系会追加。`,
+      )
+    ) {
+      return;
+    }
     setRestoringTarget('upload');
     setError(null);
     try {
@@ -124,7 +137,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
       setRestoreResult(res);
       onRestored();
       await loadSummary();
-      onNotify('已从上传的备份包恢复元数据');
+      onNotify('已合并上传备份中的元数据');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -207,7 +220,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
                 className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5 font-medium"
               >
                 <Upload className="w-3.5 h-3.5 text-blue-500" />
-                上传 .zip 恢复
+                上传 .zip 合并
               </button>
               <button
                 type="button"
@@ -235,20 +248,27 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
             </div>}
           </div>
 
+          <p className="text-zinc-600 dark:text-zinc-300">
+            合并会按备份更新匹配照片的评分、备注等字段，并追加标签和精选集成员关系。系统会先保存当前整理数据的快照，再次导入快照时也按同样规则合并。
+          </p>
+
+          {coverage && <p role="status">本次备份中，{coverage.identified} 条媒体记录已有可用于恢复的内容指纹，{coverage.unverified} 条无法确认身份。恢复时还会核对目标原片。</p>}
+
           {restoreResult && (
             <div className="rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-500/30 p-3 space-y-1 text-blue-900 dark:text-blue-200">
               <div className="font-semibold flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-blue-500" />
-                元数据恢复成功
+                元数据已合并
               </div>
               <div>
-                已恢复 {restoreResult.restoredMediaMeta} 条照片整理记录、
+                已合并 {restoreResult.restoredMediaMeta} 条照片整理记录、
                 {restoreResult.restoredAlbums} 个精选集、{restoreResult.restoredTags} 个标签、
-                {restoreResult.restoredSmartAlbums} 条智能相册。
+                {restoreResult.restoredSmartAlbums} 条智能相册。已恢复 {restoreResult.restoredFaces} 项人脸归属，跳过 {restoreResult.skippedFaces} 项。
+                {restoreResult.albumConflicts > 0 && `有 ${restoreResult.albumConflicts} 个旧相册因名称冲突或父相册无法确定而跳过。`}
                 跳过 {restoreResult.missingMedia} 条未匹配记录、{restoreResult.ambiguousMedia} 条有多个匹配的记录。
               </div>
               <div className="text-[11px] opacity-80">
-                已自动保存恢复前安全快照：{restoreResult.safetyBackupFilename}
+                已保存合并前快照 {restoreResult.safetyBackupFilename}
               </div>
             </div>
           )}
@@ -305,7 +325,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
                             onClick={() => void handleRestoreServerArchive(b.filename)}
                             className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-medium"
                           >
-                            {restoringTarget === b.filename ? '恢复中...' : '确认恢复'}
+                            {restoringTarget === b.filename ? '合并中...' : '确认合并'}
                           </button>
                           <button
                             type="button"
@@ -322,7 +342,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
                           className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-amber-50 dark:hover:bg-amber-950/30 flex items-center gap-1 text-amber-700 dark:text-amber-300"
                         >
                           <ArchiveRestore className="w-3 h-3" />
-                          恢复
+                          合并
                         </button>
                       )}
 
@@ -354,7 +374,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
   if (embedded) return body;
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="相册元数据备份与恢复" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="相册元数据备份与合并" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
       <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-2.5">
@@ -362,7 +382,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
               <DatabaseBackup className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold">相册元数据备份与一键恢复</h2>
+              <h2 className="text-base font-semibold">相册元数据备份与合并</h2>
               <p className="text-xs text-zinc-500">
                 备份数据库内的收藏、评分、标签、精选集、智能相册、人物命名与 OCR 索引
               </p>

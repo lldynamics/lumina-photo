@@ -9,42 +9,23 @@ import {
 } from '../db/queries.js';
 import { normalizeTagPath } from './media.js';
 import { getAllowedLibraryIds } from './auth.js';
+import { buildPrivacySqlCondition, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 
 function tagsHaveUnauthorizedMedia(
   db: DatabaseSync,
   tagIds: number[],
   allowed: number[] | null,
+  unlockedKeys?: ReadonlySet<string>,
 ): boolean {
-  if (allowed === null || tagIds.length === 0) return false;
-  const ph = tagIds.map(() => '?').join(',');
-  if (allowed.length === 0) {
-    const row = db
-      .prepare(
-        `
-        SELECT 1
-        FROM media_tags mt
-        JOIN media m ON m.id = mt.media_id
-        WHERE mt.tag_id IN (${ph}) AND m.deleted_at IS NULL
-        LIMIT 1
-        `,
-      )
-      .get(...tagIds);
-    return Boolean(row);
-  }
-  const row = db
-    .prepare(
-      `
-      SELECT 1
-      FROM media_tags mt
-      JOIN media m ON m.id = mt.media_id
-      WHERE mt.tag_id IN (${ph})
-        AND m.deleted_at IS NULL
-        AND m.library_id NOT IN (SELECT value FROM json_each(?))
-      LIMIT 1
-      `,
-    )
-    .get(...tagIds, JSON.stringify(allowed));
-  return Boolean(row);
+  if (!tagIds.length) return false;
+  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys });
+  const violations: string[] = [];
+  const params: Array<string | number> = [JSON.stringify(tagIds)];
+  if (allowed !== null) { violations.push('m.library_id NOT IN (SELECT value FROM json_each(?))'); params.push(JSON.stringify(allowed)); }
+  if (privacy.clause) { violations.push(`NOT (${privacy.clause})`); params.push(...privacy.params); }
+  if (!violations.length) return false;
+  return Boolean(db.prepare(`SELECT 1 FROM media_tags mt JOIN media m ON m.id = mt.media_id
+    WHERE mt.tag_id IN (SELECT value FROM json_each(?)) AND (${violations.join(' OR ')}) LIMIT 1`).get(...params));
 }
 
 export function registerTagRoutes(
@@ -52,7 +33,7 @@ export function registerTagRoutes(
   db: DatabaseSync,
 ): void {
   app.get('/api/tags', async (req) => {
-    return { tags: getTagsWithCounts(db, getAllowedLibraryIds(req)) };
+    return { tags: getTagsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)) };
   });
 
   app.post<{ Body: { path: string; color?: string | null } }>(
@@ -80,7 +61,7 @@ export function registerTagRoutes(
 
       return reply.code(201).send({
         id: toNumber(res.lastInsertRowid),
-        tags: getTagsWithCounts(db, getAllowedLibraryIds(req)),
+        tags: getTagsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
       });
     },
   );
@@ -99,7 +80,7 @@ export function registerTagRoutes(
     if (!existing) return reply.code(404).send({ error: '标签不存在' });
 
     const allowed = getAllowedLibraryIds(req);
-    if (allowed !== null) {
+    {
       const scopeTagRows = db
         .prepare(`SELECT id FROM tags WHERE id = ? OR path LIKE ? ESCAPE '\\'`)
         .all(id, `${escapeLike(existing.path)}/%`) as Array<{
@@ -110,6 +91,7 @@ export function registerTagRoutes(
           db,
           scopeTagRows.map((r) => toNumber(r.id)),
           allowed,
+          getUnlockedFolderKeys(req),
         )
       ) {
         return reply
@@ -193,7 +175,7 @@ export function registerTagRoutes(
       return reply.code(code).send({ error: (err as Error).message });
     }
 
-    return { tags: getTagsWithCounts(db, allowed) };
+    return { tags: getTagsWithCounts(db, allowed, getUnlockedFolderKeys(req)) };
   });
 
   app.delete<{ Params: { id: string } }>(
@@ -217,7 +199,7 @@ export function registerTagRoutes(
         id: number | bigint;
       }>;
       const tagIds = tagRows.map((r) => toNumber(r.id));
-      if (allowed !== null && tagsHaveUnauthorizedMedia(db, tagIds, allowed)) {
+      if (tagsHaveUnauthorizedMedia(db, tagIds, allowed, getUnlockedFolderKeys(req))) {
         return reply
           .code(403)
           .send({ error: '该标签关联了无权访问图库的照片，仅管理员可删除' });
@@ -238,7 +220,7 @@ export function registerTagRoutes(
         syncMediaFtsBatch(db, mediaIds);
       });
 
-      return { ok: true, tags: getTagsWithCounts(db, allowed) };
+      return { ok: true, tags: getTagsWithCounts(db, allowed, getUnlockedFolderKeys(req)) };
     },
   );
 }

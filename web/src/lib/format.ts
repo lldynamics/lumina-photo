@@ -1,3 +1,21 @@
+import { describePeriod, parsePeriodKey } from '../../../server/src/dateEstimate';
+import type { BatchActionResult, MediaItem, TrashRestoreIssue } from './types';
+
+export function formatTrashRestoreResult({ affected, restoreIssues }: BatchActionResult): string {
+  if (!restoreIssues?.length) return affected ? `已恢复 ${affected} 项` : '没有待恢复的项目';
+  const reasons: Record<TrashRestoreIssue['reason'], string> = {
+    offline: '磁盘离线',
+    missing: '原文件缺失',
+    'system-trash': '需从系统废纸篓放回',
+    changed: '原位置文件或记录已变化',
+    unreadable: '文件无法读取',
+  };
+  const counts = new Map<TrashRestoreIssue['reason'], number>();
+  for (const { reason } of restoreIssues) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  const details = Array.from(counts, ([reason, count]) => `${count} 项${reasons[reason]}`);
+  return `已恢复 ${affected} 项，${details.join('、')}，待处理项仍在回收站`;
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -23,9 +41,15 @@ export function formatDuration(ms: number | null | undefined): string {
 }
 
 export function formatMonthLabel(bucket: string): string {
+  const period = parsePeriodKey(bucket);
+  if (period) return describePeriod(period);
   const [y, m] = bucket.split('-');
   if (!y || !m) return bucket;
   return `${y}年${Number(m)}月`;
+}
+
+export function formatCaptureDate(item: Pick<MediaItem, 'takenAt' | 'estimatedDate'>): string {
+  return item.estimatedDate ? describePeriod(item.estimatedDate) : formatFullDateTime(item.takenAt);
 }
 
 export function formatFullDateTime(iso: string): string {
@@ -56,6 +80,7 @@ export function mediaThumbSmUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/thumb/sm`
     : `/api/media/${id}/thumb/sm`;
+  if (!shareToken) return `${base}?access=2${versionMs ? '&v=' + versionMs : ''}`;
   return versionMs ? `${base}?v=${versionMs}` : base;
 }
 
@@ -67,6 +92,7 @@ export function mediaThumbLgUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/thumb/lg`
     : `/api/media/${id}/thumb/lg`;
+  if (!shareToken) return `${base}?access=2${versionMs ? '&v=' + versionMs : ''}`;
   return versionMs ? `${base}?v=${versionMs}` : base;
 }
 
@@ -82,6 +108,7 @@ export function mediaOriginalUrl(
   const params = new URLSearchParams();
   if (download) params.set('download', '1');
   if (versionMs && !shareToken) params.set('v', String(versionMs));
+  if (!shareToken) params.set('access', '2');
   const qs = params.toString();
   return qs ? `${base}?${qs}` : base;
 }
@@ -95,7 +122,7 @@ export function mediaVideoUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/video`
     : `/api/media/${id}/video`;
-  if (!transcode) return base;
+  if (!transcode) return shareToken ? base : `${base}?access=2`;
   const qs = new URLSearchParams({ transcode: '1' });
   if (typeof startSec === 'number' && startSec > 0) {
     qs.set('start', startSec.toFixed(1));
@@ -103,19 +130,37 @@ export function mediaVideoUrl(
   return `${base}?${qs.toString()}`;
 }
 
-export function mediaLiveVideoUrl(id: number, shareToken?: string): string {
-  return shareToken
+export function mediaLiveVideoUrl(
+  id: number,
+  shareToken?: string,
+  opts?: { download?: boolean; transcode?: boolean; versionMs?: number },
+): string {
+  const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/live-video`
     : `/api/media/${id}/live-video`;
+  if (!opts) return shareToken ? base : `${base}?access=2`;
+  const params = new URLSearchParams();
+  if (opts.download) params.set('download', '1');
+  if (opts.transcode) params.set('transcode', '1');
+  if (opts.versionMs && !shareToken) params.set('v', String(opts.versionMs));
+  if (!shareToken) params.set('access', '2');
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+export function mediaLiveBundleUrl(id: number, shareToken?: string): string {
+  return shareToken
+    ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/live-bundle`
+    : `/api/media/${id}/live-bundle`;
 }
 
 export function faceThumbUrl(faceId: number): string {
-  return `/api/faces/${faceId}/thumb`;
+  return `/api/faces/${faceId}/thumb?access=2`;
 }
 
 export function mediaVideoPreviewUrl(id: number, versionMs?: number): string {
   const base = `/api/media/${id}/video-preview`;
-  return versionMs ? `${base}?v=${versionMs}` : base;
+  return `${base}?access=2${versionMs ? '&v=' + versionMs : ''}`;
 }
 
 export function svgToDataUrl(svg: string): string {

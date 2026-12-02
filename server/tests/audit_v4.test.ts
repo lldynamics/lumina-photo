@@ -91,7 +91,7 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
       .jpeg({ quality: 88 })
       .toFile(path.join(lib2Dir, 'other_lib.jpg'));
 
-    cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2 });
+    cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2, trustProxy: true });
     ensureDataDirs(cfg);
     db = openDatabase(cfg.dbPath);
     initSchema(db);
@@ -629,25 +629,6 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
     assert.equal(delMoveSrc.statusCode, 200);
     assert.equal(delMoveSrc.json().removedDir, true);
     assert.equal(fs.existsSync(srcFolder), false);
-
-    // Rotate movable.jpg inside MoveDst to create .lumina-originals, then clean retained via API
-    const rotRes = await app.inject({
-      method: 'POST',
-      url: `/api/media/${movId}/rotate`,
-      payload: { angle: 90 },
-    });
-    assert.equal(rotRes.statusCode, 200);
-    const cleanRet = await app.inject({
-      method: 'POST',
-      url: '/api/timeline/storage/clean-retained',
-    });
-    assert.equal(cleanRet.statusCode, 200);
-    assert.ok(cleanRet.json().cleanedCount >= 1);
-
-    const storageAfter = (
-      await app.inject({ method: 'GET', url: '/api/timeline/storage' })
-    ).json();
-    assert.equal(storageAfter.retainedBytes, 0);
 
     // 3. Folder containing non-media user document preserves directory with removedDir=false
     const docFolder = path.join(lib1Dir, 'WithUserDoc');

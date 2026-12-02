@@ -74,8 +74,9 @@ export function extractClientIp(
   },
   cfg: { trustProxy: boolean },
 ): string {
-  const remote = req.raw.socket.remoteAddress || req.ip || 'unknown';
-  if (cfg.trustProxy || isLoopbackAddress(remote)) {
+  const clampIp = (val: string) => val.trim().slice(0, 64) || 'unknown';
+  const remote = clampIp(req.raw.socket.remoteAddress || req.ip || 'unknown');
+  if (cfg.trustProxy) {
     const xff = req.headers['x-forwarded-for'];
     const rawXff = Array.isArray(xff) ? xff.join(',') : xff;
     if (rawXff) {
@@ -85,66 +86,101 @@ export function extractClientIp(
         .filter(Boolean);
       for (let i = hops.length - 1; i >= 0; i--) {
         if (!isLoopbackAddress(hops[i])) {
-          return hops[i];
+          return clampIp(hops[i]);
         }
       }
       if (hops.length > 0) {
-        return hops[hops.length - 1];
+        return clampIp(hops[hops.length - 1]);
       }
     }
     const cfIp = req.headers['cf-connecting-ip'];
     const rawCf = Array.isArray(cfIp) ? cfIp[0] : cfIp;
-    if (rawCf?.trim()) return rawCf.trim();
+    if (rawCf?.trim()) return clampIp(rawCf);
     const realIp = req.headers['x-real-ip'];
     const rawReal = Array.isArray(realIp) ? realIp[0] : realIp;
-    if (rawReal?.trim()) return rawReal.trim();
+    if (rawReal?.trim()) return clampIp(rawReal);
   }
   return remote;
 }
 
 export class SlidingWindowRateLimiter {
-  private buckets = new Map<string, number[]>();
+  private buckets = new Map<string, Array<{ at: number }>>();
   private maxAttempts: number;
   private windowMs: number;
+  private maxKeys: number;
   private lastCleanup = Date.now();
 
-  constructor(maxAttempts = 8, windowMs = 5 * 60_000) {
+  constructor(maxAttempts = 8, windowMs = 5 * 60_000, maxKeys = 10_000) {
     this.maxAttempts = maxAttempts;
     this.windowMs = windowMs;
+    this.maxKeys = Math.max(64, maxKeys);
   }
 
   isRateLimited(key: string): boolean {
+    const safeKey = key.slice(0, 256);
     const now = Date.now();
     this.maybeCleanup(now);
-    const hits = this.buckets.get(key);
+    const hits = this.buckets.get(safeKey);
     if (!hits) return false;
-    const valid = hits.filter((ts) => now - ts < this.windowMs);
+    const valid = hits.filter((hit) => now - hit.at < this.windowMs);
     if (valid.length === 0) {
-      this.buckets.delete(key);
+      this.buckets.delete(safeKey);
       return false;
     }
-    this.buckets.set(key, valid);
+    this.buckets.set(safeKey, valid);
     return valid.length >= this.maxAttempts;
   }
 
+  /** Reserve an attempt synchronously, before any asynchronous password check.
+   *  Only the reservation belonging to a successful attempt is released. */
+  reserve(key: string): (() => void) | null {
+    if (this.isRateLimited(key)) return null;
+    const safeKey = key.slice(0, 256);
+    // Do not evict a live protected bucket to admit an attacker-selected key.
+    if (!this.buckets.has(safeKey) && this.buckets.size >= this.maxKeys) return null;
+    const hit = this.addHit(safeKey);
+    return () => {
+      const hits = this.buckets.get(safeKey);
+      if (!hits) return;
+      const remaining = hits.filter((entry) => entry !== hit);
+      if (remaining.length) this.buckets.set(safeKey, remaining);
+      else this.buckets.delete(safeKey);
+    };
+  }
+
   recordFailure(key: string): void {
+    this.addHit(key.slice(0, 256));
+  }
+
+  private addHit(safeKey: string): { at: number } {
     const now = Date.now();
-    const hits = (this.buckets.get(key) ?? []).filter(
-      (ts) => now - ts < this.windowMs,
+    this.maybeCleanup(now);
+    const hits = (this.buckets.get(safeKey) ?? []).filter(
+      (hit) => now - hit.at < this.windowMs,
     );
-    hits.push(now);
-    this.buckets.set(key, hits);
+    const hit = { at: now };
+    hits.push(hit);
+    this.buckets.delete(safeKey);
+    this.buckets.set(safeKey, hits);
+    while (this.buckets.size > this.maxKeys) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+    return hit;
   }
 
   reset(key: string): void {
-    this.buckets.delete(key);
+    this.buckets.delete(key.slice(0, 256));
   }
 
   private maybeCleanup(now: number): void {
-    if (now - this.lastCleanup < 60_000) return;
+    if (now - this.lastCleanup < 60_000 && this.buckets.size < this.maxKeys) {
+      return;
+    }
     this.lastCleanup = now;
     for (const [k, hits] of this.buckets.entries()) {
-      const valid = hits.filter((ts) => now - ts < this.windowMs);
+      const valid = hits.filter((hit) => now - hit.at < this.windowMs);
       if (valid.length === 0) this.buckets.delete(k);
       else this.buckets.set(k, valid);
     }

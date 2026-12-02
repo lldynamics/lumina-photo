@@ -128,27 +128,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setCustomTileError(null);
   }, [open, initialTab, isAdmin, preferences.mapCustomTileUrl]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
-      ) {
-        return;
-      }
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
-  const modalRef = useModalFocus(open);
+  const modalRef = useModalFocus(open, onClose);
 
   if (!open) return null;
 
@@ -218,7 +198,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     {
       id: 'backup',
-      label: '备份与恢复',
+      label: '备份与合并',
       subtitle: '整理数据快照与回滚',
       icon: <DatabaseBackup className="w-4 h-4 text-teal-500" />,
       adminOnly: true,
@@ -511,7 +491,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         足迹地图底图模式
                       </div>
                       <p className="text-[11px] text-zinc-500 mt-0.5">
-                        默认「纯离线简图」不发送任何外网请求；开启在线底图后仅向地图瓦片服务请求底图，照片与 GPS 坐标绝不上传
+                        默认「纯离线简图」不发送任何外网请求；开启在线底图后会向地图服务请求对应区域的瓦片，服务商可能据此推断所查看的地理区域。照片文件不会随瓦片请求上传。
                       </p>
                     </div>
                   </div>

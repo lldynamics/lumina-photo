@@ -21,7 +21,11 @@ import type {
   MediaItem,
   PersonSummary,
 } from '../lib/types';
-import { VirtualTimeline, type VirtualTimelineProps } from './VirtualTimeline';
+import {
+  VirtualTimeline,
+  type TimelineInlineMutation,
+  type VirtualTimelineProps,
+} from './VirtualTimeline';
 
 interface PeopleViewProps {
   aiStatus: AiStatusResponse | null;
@@ -30,10 +34,14 @@ interface PeopleViewProps {
   baseFilter: MediaFilterParams;
   density: GridDensity;
   reloadToken: number;
+  inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  keyboardSelectionEnabled?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection: (ids: Set<number>) => void;
+  onClearSelection?: () => void;
+  onLoadedItemsChange?: (items: MediaItem[]) => void;
   onBucketsLoaded?: VirtualTimelineProps['onBucketsLoaded'];
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onContextMenuTile?: (
@@ -56,10 +64,14 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   baseFilter,
   density,
   reloadToken,
+  inlineMutation,
   selectedIds,
+  keyboardSelectionEnabled = true,
   onToggleSelect,
   onSelectMultiple,
   onReplaceSelection,
+  onClearSelection,
+  onLoadedItemsChange,
   onOpenLightbox,
   onBucketsLoaded,
   onContextMenuTile,
@@ -266,12 +278,16 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
           filter={personFilter}
           density={density}
           reloadToken={reloadToken}
+          inlineMutation={inlineMutation}
           selectedIds={selectedIds}
+          keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect}
           onSelectMultiple={onSelectMultiple}
           onReplaceSelection={onReplaceSelection}
+          onClearSelection={onClearSelection}
+          onLoadedItemsChange={onLoadedItemsChange}
           onOpenLightbox={onOpenLightbox}
-        onBucketsLoaded={onBucketsLoaded}
+          onBucketsLoaded={onBucketsLoaded}
           onContextMenuTile={onContextMenuTile}
           onTotalCountChange={onTotalCountChange}
         />

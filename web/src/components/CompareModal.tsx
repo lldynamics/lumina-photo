@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import {
   formatBytes,
-  formatFullDateTime,
+  formatCaptureDate,
   mediaThumbLgUrl,
 } from '../lib/format';
 import type { MediaItem } from '../lib/types';
@@ -52,6 +52,7 @@ export const CompareModal: React.FC<CompareModalProps> = ({
 
   const dragRef = useRef<{
     dragging: boolean;
+    pointerId: number | null;
     itemId: number | null;
     startX: number;
     startY: number;
@@ -59,6 +60,7 @@ export const CompareModal: React.FC<CompareModalProps> = ({
     origY: number;
   }>({
     dragging: false,
+    pointerId: null,
     itemId: null,
     startX: 0,
     startY: 0,
@@ -72,21 +74,11 @@ export const CompareModal: React.FC<CompareModalProps> = ({
     setPan({ x: 0, y: 0 });
     setPaneTransforms({});
     setSyncPanZoom(true);
-  }, [open, items.length]);
+  }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
-  const modalRef = useModalFocus(open && items.length > 0);
+  const modalRef = useModalFocus(open && items.length > 0, () => {
+    if (!busy) onClose();
+  });
 
   if (!open || items.length === 0) return null;
 
@@ -299,9 +291,13 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                   }
                 }}
                 onPointerDown={(e) => {
-                  if (paneState.scale <= 1) return;
+                  if (paneState.scale <= 1 || e.button !== 0) return;
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('button, a')) return;
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
                   dragRef.current = {
                     dragging: true,
+                    pointerId: e.pointerId,
                     itemId: item.id,
                     startX: e.clientX,
                     startY: e.clientY,
@@ -330,12 +326,20 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                     });
                   }
                 }}
-                onPointerUp={() => {
+                onPointerUp={(e) => {
+                  if (dragRef.current.pointerId !== null) {
+                    e.currentTarget.releasePointerCapture?.(dragRef.current.pointerId);
+                  }
                   dragRef.current.dragging = false;
+                  dragRef.current.pointerId = null;
                   dragRef.current.itemId = null;
                 }}
-                onPointerLeave={() => {
+                onPointerCancel={(e) => {
+                  if (dragRef.current.pointerId !== null) {
+                    e.currentTarget.releasePointerCapture?.(dragRef.current.pointerId);
+                  }
                   dragRef.current.dragging = false;
+                  dragRef.current.pointerId = null;
                   dragRef.current.itemId = null;
                 }}
               >
@@ -391,7 +395,7 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                   <div className="font-medium truncate">{item.filename}</div>
                   <div className="text-[11px] text-zinc-400 tabular-nums">
                     {item.width}×{item.height} · {formatBytes(item.fileSize)} ·{' '}
-                    {formatFullDateTime(item.takenAt)}
+                    {formatCaptureDate(item)}
                   </div>
                 </div>
 

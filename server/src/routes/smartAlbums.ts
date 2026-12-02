@@ -1,19 +1,29 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
 import {
   getSmartAlbumsWithCounts,
+  isSmartAlbumFilterVisible,
   sanitizeMediaFilterParams,
 } from '../db/queries.js';
+import { albumHasUnauthorizedMedia } from './albums.js';
 import { getAllowedLibraryIds } from './auth.js';
+import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 
 export function registerSmartAlbumRoutes(
   app: FastifyInstance,
   db: DatabaseSync,
 ): void {
+  const filterVisible = (req: FastifyRequest, filter: ReturnType<typeof sanitizeMediaFilterParams>) =>
+    isSmartAlbumFilterVisible(filter, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), listFolderPrivacyRules(db));
+  const parseStoredFilter = (raw: string) => {
+    try { return sanitizeMediaFilterParams(JSON.parse(raw)); }
+    catch { return {}; }
+  };
+
   app.get('/api/smart-albums', async (req) => {
     return {
-      smartAlbums: getSmartAlbumsWithCounts(db, getAllowedLibraryIds(req)),
+      smartAlbums: getSmartAlbumsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
     };
   });
 
@@ -29,14 +39,29 @@ export function registerSmartAlbumRoutes(
       const allowed = getAllowedLibraryIds(req);
       const icon = String(req.body?.icon ?? 'sparkles').trim() || 'sparkles';
       const filter = sanitizeMediaFilterParams(req.body?.filter);
-      if (
-        allowed !== null &&
-        filter.libraryId !== undefined &&
-        !allowed.includes(filter.libraryId)
-      ) {
-        return reply.code(403).send({ error: '无权针对未授权图库创建智能相册' });
+      if (allowed !== null) {
+        if (filter.libraryId === undefined && allowed.length === 1) {
+          filter.libraryId = allowed[0];
+        }
+        if (
+          filter.libraryId === undefined ||
+          !allowed.includes(filter.libraryId)
+        ) {
+          return reply
+            .code(403)
+            .send({ error: '受限成员创建智能相册必须指定已授权图库范围' });
+        }
+        if (
+          filter.albumId !== undefined &&
+          albumHasUnauthorizedMedia(db, [filter.albumId], allowed, getUnlockedFolderKeys(req))
+        ) {
+          return reply.code(403).send({ error: '无权引用包含未授权图库媒体的相册' });
+        }
       }
-      const nowIso = new Date().toISOString();
+      if (!filterVisible(req, filter)) {
+      return reply.code(403).send({ error: '无权引用未解锁的文件夹' });
+    }
+    const nowIso = new Date().toISOString();
 
       const maxRow = db
         .prepare('SELECT COALESCE(MAX(sort_order), 0) AS mx FROM smart_albums')
@@ -54,7 +79,7 @@ export function registerSmartAlbumRoutes(
 
       return {
         id: toNumber(res.lastInsertRowid),
-        smartAlbums: getSmartAlbumsWithCounts(db, allowed),
+        smartAlbums: getSmartAlbumsWithCounts(db, allowed, getUnlockedFolderKeys(req)),
       };
     },
   );
@@ -75,21 +100,8 @@ export function registerSmartAlbumRoutes(
     }
 
     const allowed = getAllowedLibraryIds(req);
-    if (allowed !== null) {
-      let existingFilter: { libraryId?: number } = {};
-      try {
-        existingFilter = sanitizeMediaFilterParams(JSON.parse(existing.filter_json));
-      } catch {
-        existingFilter = {};
-      }
-      if (
-        existingFilter.libraryId === undefined ||
-        !allowed.includes(existingFilter.libraryId)
-      ) {
-        return reply
-          .code(403)
-          .send({ error: '全局或其他图库的智能相册仅管理员可修改' });
-      }
+    if (!filterVisible(req, parseStoredFilter(existing.filter_json))) {
+      return reply.code(403).send({ error: '无权修改该智能相册' });
     }
 
     const body = req.body ?? {};
@@ -121,6 +133,16 @@ export function registerSmartAlbumRoutes(
           .code(403)
           .send({ error: '无权将智能相册范围设为未授权图库或全局' });
       }
+      if (
+        allowed !== null &&
+        sanitized.albumId !== undefined &&
+        albumHasUnauthorizedMedia(db, [sanitized.albumId], allowed, getUnlockedFolderKeys(req))
+      ) {
+        return reply.code(403).send({ error: '无权引用包含未授权图库媒体的相册' });
+      }
+      if (!filterVisible(req, sanitized)) {
+        return reply.code(403).send({ error: '无权引用未解锁的文件夹' });
+      }
       sets.push('filter_json = ?');
       params.push(JSON.stringify(sanitized));
     }
@@ -134,7 +156,7 @@ export function registerSmartAlbumRoutes(
       );
     }
 
-    return { smartAlbums: getSmartAlbumsWithCounts(db, allowed) };
+    return { smartAlbums: getSmartAlbumsWithCounts(db, allowed, getUnlockedFolderKeys(req)) };
   });
 
   app.delete<{ Params: { id: string } }>(
@@ -145,30 +167,14 @@ export function registerSmartAlbumRoutes(
         return reply.code(400).send({ error: '无效的智能相册 ID' });
       }
       const allowed = getAllowedLibraryIds(req);
-      if (allowed !== null) {
-        const existing = db
-          .prepare('SELECT filter_json FROM smart_albums WHERE id = ?')
-          .get(id) as { filter_json: string } | undefined;
-        if (!existing) {
-          return reply.code(404).send({ error: '智能相册不存在' });
-        }
-        let existingFilter: { libraryId?: number } = {};
-        try {
-          existingFilter = sanitizeMediaFilterParams(JSON.parse(existing.filter_json));
-        } catch {
-          existingFilter = {};
-        }
-        if (
-          existingFilter.libraryId === undefined ||
-          !allowed.includes(existingFilter.libraryId)
-        ) {
-          return reply
-            .code(403)
-            .send({ error: '全局或其他图库的智能相册仅管理员可删除' });
-        }
+      const existing = db.prepare('SELECT filter_json FROM smart_albums WHERE id = ?')
+        .get(id) as { filter_json: string } | undefined;
+      if (!existing) return reply.code(404).send({ error: '智能相册不存在' });
+      if (!filterVisible(req, parseStoredFilter(existing.filter_json))) {
+        return reply.code(403).send({ error: '无权删除该智能相册' });
       }
       db.prepare('DELETE FROM smart_albums WHERE id = ?').run(id);
-      return { ok: true, smartAlbums: getSmartAlbumsWithCounts(db, allowed) };
+      return { ok: true, smartAlbums: getSmartAlbumsWithCounts(db, allowed, getUnlockedFolderKeys(req)) };
     },
   );
 }

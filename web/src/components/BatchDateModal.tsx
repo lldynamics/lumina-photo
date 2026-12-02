@@ -1,3 +1,5 @@
+import { HistoricalDateFields } from './HistoricalDateFields';
+import { historicalDateDraft, historicalDatePatch } from '../lib/historicalDates';
 import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useMemo, useState } from 'react';
 import { CalendarClock, Clock, MapPin, X } from 'lucide-react';
@@ -33,7 +35,8 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
   onClose,
   onSaved,
 }) => {
-  const [mode, setMode] = useState<'offset' | 'set' | 'keep'>('offset');
+  const [mode, setMode] = useState<'offset' | 'set' | 'keep' | 'estimate'>('offset');
+  const [historicalDraft, setHistoricalDraft] = useState(historicalDateDraft());
   const [days, setDays] = useState(0);
   const [hours, setHours] = useState(8);
   const [minutes, setMinutes] = useState(0);
@@ -50,6 +53,7 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setMode('offset');
+    setHistoricalDraft(historicalDateDraft());
     setDays(0);
     setHours(8);
     setMinutes(0);
@@ -76,7 +80,9 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
     return sampleItem.takenAt;
   }, [sampleItem, mode, totalOffsetMinutes, explicitDate]);
 
-  const modalRef = useModalFocus(open && mediaIds.length > 0);
+  const modalRef = useModalFocus(open && mediaIds.length > 0, () => {
+    if (!saving) onClose();
+  });
 
   if (!open || mediaIds.length === 0) return null;
 
@@ -107,7 +113,8 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
     try {
       const res = await api.batchDate({
         mediaIds,
-        mode,
+        mode: mode === 'estimate' ? 'keep' : mode,
+        ...(mode === 'estimate' ? historicalDatePatch(historicalDraft) : {}),
         offsetMinutes: mode === 'offset' ? totalOffsetMinutes : undefined,
         takenAt: mode === 'set' ? new Date(explicitDate).toISOString() : undefined,
         incrementSeconds: mode === 'set' && incrementSec ? 1 : 0,
@@ -124,7 +131,7 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
 
   return (
     <div ref={modalRef} role="dialog" aria-modal="true" aria-label="批量修正拍摄时间与地点" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
+      <div className="flex max-h-[92dvh] w-full max-w-lg flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-2.5">
             <CalendarClock className="w-5 h-5 text-blue-500" />
@@ -133,7 +140,7 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
                 批量修正拍摄时间与地点（已选 {mediaIds.length} 项）
               </h2>
               <p className="text-xs text-zinc-500">
-                支持一键时区偏移（如出国旅游时差）、重设日期或批量补充城市地点
+                可调整记录时间、标注老照片年代或批量补充地点
               </p>
             </div>
           </div>
@@ -147,13 +154,14 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+        <form onSubmit={handleSubmit} className="min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
           {/* Mode tabs */}
-          <div className="grid grid-cols-3 gap-1 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-xl">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-xl">
             {(
               [
                 { id: 'offset', label: '偏移时区/时间' },
                 { id: 'set', label: '统一重设时间' },
+                { id: 'estimate', label: '标注老照片年代' },
                 { id: 'keep', label: '保持时间不变' },
               ] as const
             ).map((t) => (
@@ -172,6 +180,10 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
             ))}
           </div>
 
+          {mode === 'estimate' && <>
+            <p className="text-zinc-500">将同一年代标注应用到所选 {mediaIds.length} 项，保留各自原记录时间。</p>
+            <HistoricalDateFields draft={historicalDraft} onChange={setHistoricalDraft} batch />
+          </>}
           {mode === 'offset' && (
             <div className="space-y-3">
               <div className="text-zinc-500">常用时区与差值快捷选择：</div>
@@ -237,6 +249,7 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
                   className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500"
                 />
               </div>
+              <p className="text-zinc-500">已标注年代的照片将改用此精确时间。</p>
               <label className="flex items-center gap-2 cursor-pointer text-zinc-600 dark:text-zinc-300">
                 <input
                   type="checkbox"
@@ -248,7 +261,7 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
             </div>
           )}
 
-          {sampleItem && previewDate && mode !== 'keep' && (
+          {sampleItem && previewDate && (mode === 'offset' || mode === 'set') && (
             <div className="rounded-xl bg-zinc-50 dark:bg-zinc-800/70 p-3 flex items-center gap-2.5">
               <Clock className="w-4 h-4 text-blue-500 shrink-0" />
               <div className="space-y-0.5 min-w-0">

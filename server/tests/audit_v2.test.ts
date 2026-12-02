@@ -89,7 +89,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
       .jpeg({ quality: 90 })
       .toFile(path.join(lib2Dir, 'secret_doc.jpg'));
 
-    cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2 });
+    cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2, trustProxy: true });
     ensureDataDirs(cfg);
 
     db = openDatabase(cfg.dbPath);
@@ -262,7 +262,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
     assert.equal(viewerStorage.photoCount, 1);
     assert.equal(viewerStorage.byLibrary.length, 1);
 
-    // Viewer export of unauthorized photo2Id fails (0 authorized files -> 400)
+    // Viewer export of unauthorized photo2Id fails (0 authorized files -> 400), allowed photo1Id succeeds (200), and writes fail (403)
     const badExport = await app.inject({
       method: 'POST',
       url: '/api/export/prepare',
@@ -277,8 +277,55 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
     });
     assert.equal(badExport.statusCode, 400);
 
-    // 2. Member blocked from host filesystem endpoints & global AI settings/reindex
+    const okViewerExport = await app.inject({
+      method: 'POST',
+      url: '/api/export/prepare',
+      headers: { cookie: viewerCookie },
+      payload: {
+        scope: 'selection',
+        mediaIds: [photo1Id],
+        quality: 'original',
+        preserveFolders: false,
+        includeLiveVideo: false,
+      },
+    });
+    assert.equal(okViewerExport.statusCode, 200);
+
+    const viewerLibs = (
+      await app.inject({
+        method: 'GET',
+        url: '/api/libraries',
+        headers: { cookie: viewerCookie },
+      })
+    ).json();
+    assert.equal(viewerLibs.libraries.length, 1);
+    assert.equal(viewerLibs.libraries[0].id, lib1Id);
+
+    const viewerWriteRes = await app.inject({
+      method: 'POST',
+      url: '/api/media/batch',
+      headers: { cookie: viewerCookie },
+      payload: { mediaIds: [photo1Id], action: 'favorite' },
+    });
+    assert.equal(viewerWriteRes.statusCode, 403);
+
+    // 2. Member can curate allowed media, but is blocked from admin, purge, host filesystem & global AI settings/reindex
+    const memberFavRes = await app.inject({
+      method: 'POST',
+      url: '/api/media/batch',
+      headers: { cookie: memberCookie },
+      payload: { mediaIds: [photo1Id], action: 'favorite' },
+    });
+    assert.equal(memberFavRes.statusCode, 200);
+
     for (const spec of [
+      { method: 'GET' as const, url: '/api/users' },
+      { method: 'POST' as const, url: '/api/backup/create', payload: {} },
+      {
+        method: 'POST' as const,
+        url: '/api/media/purge',
+        payload: { mediaIds: [photo1Id], confirm: true },
+      },
       { method: 'GET' as const, url: '/api/system/browse-dirs' },
       {
         method: 'POST' as const,

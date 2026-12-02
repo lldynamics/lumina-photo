@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test, type TestContext } from 'node:test';
+import sharp from 'sharp';
+import { buildApp } from '../src/app.js';
+import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from '../src/config.js';
+import { openDatabase } from '../src/db/connection.js';
+import { initSchema } from '../src/db/schema.js';
+import { exiftool } from '../src/media/exifTool.js';
+import { canonicalizeLibraryFolderPath, getBlockingLockForFolder } from '../src/media/folderPrivacy.js';
+import { rootIdentity } from '../src/media/libraryRoots.js';
+import { openCheckedReadFile } from '../src/media/osTrash.js';
+import { ScanManager } from '../src/media/scanner.js';
+import { ZipEntryNames } from '../src/media/zipEntries.js';
+import { configureAdminCredential } from '../src/routes/auth.js';
+import { verifySecretAsync } from '../src/services/cryptoAuth.js';
+import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
+
+const remoteAddress = '192.0.2.12';
+after(() => exiftool.end());
+
+async function setup(t: TestContext, adminPasscodeEnv: string | null = null) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-security-followup-'));
+  const library = path.join(root, 'library');
+  fs.mkdirSync(library);
+  const cfg = createConfig({ dataDir: path.join(root, 'data'), port: 0, adminPasscodeEnv });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db, cfg);
+  const lan = new LanDiscoveryService();
+  const app = await buildApp(cfg, db, scanner, lan);
+  t.after(async () => {
+    await scanner.stopAll();
+    lan.stop();
+    await app.close();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const libraryId = Number(db.prepare('INSERT INTO libraries (name, root_path, root_identity, created_at) VALUES (?, ?, ?, ?)')
+    .run('fixture', library, rootIdentity(library), new Date().toISOString()).lastInsertRowid);
+  return { app, cfg, db, root, library, libraryId };
+}
+
+function sessionCookie(header: string | string[] | undefined) {
+  assert.equal(typeof header, 'string');
+  return String(header).split(';')[0];
+}
+
+function delayHash(t: TestContext, passcode: string) {
+  const original = crypto.scrypt;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(crypto, 'scrypt', (...args: Parameters<typeof original>) => {
+    if (args[0] !== passcode) return original(...args);
+    entered.resolve();
+    void release.promise.then(() => original(...args));
+  });
+  return { entered: entered.promise, release: release.resolve };
+}
+
+test('account and share writes require a valid session immediately before commit', { timeout: 10000 }, async (t) => {
+  const { app, db, libraryId } = await setup(t);
+  const createUser = async (username: string, role: string) => {
+    const res = await app.inject({ method: 'POST', url: '/api/users', payload: { username, role, passcode: 'fixture-user' } });
+    assert.equal(res.statusCode, 201, res.body);
+    const login = await app.inject({
+      method: 'POST', url: '/api/auth/login', remoteAddress, payload: { username, passcode: 'fixture-user' },
+    });
+    assert.equal(login.statusCode, 200, login.body);
+    return { id: res.json().user.id, cookie: sessionCookie(login.headers['set-cookie']) };
+  };
+  const admin = await createUser('named-admin', 'admin');
+  await createUser('second-admin', 'admin');
+  const member = await createUser('named-member', 'member');
+  const adminGate = delayHash(t, 'fixture-new-password');
+  const pendingUpdate = app.inject({
+    method: 'PATCH', url: '/api/users/' + admin.id, remoteAddress, headers: { cookie: admin.cookie },
+    payload: { role: 'admin', passcode: 'fixture-new-password' },
+  });
+  await adminGate.entered;
+  try {
+    const demoted = await app.inject({ method: 'PATCH', url: '/api/users/' + admin.id, payload: { role: 'member' } });
+    assert.equal(demoted.statusCode, 200, demoted.body);
+  } finally {
+    adminGate.release();
+  }
+  assert.equal((await pendingUpdate).statusCode, 403);
+  assert.equal(db.prepare('SELECT role FROM users WHERE id = ?').get(admin.id)?.role, 'member');
+
+  const allowed = await app.inject({
+    method: 'POST', url: '/api/shares', remoteAddress, headers: { cookie: member.cookie },
+    payload: { shareType: 'folder', libraryId, passcode: 'fixture-share' },
+  });
+  assert.equal(allowed.statusCode, 201, allowed.body);
+  const shareGate = delayHash(t, 'fixture-pending-share');
+  const pendingShare = app.inject({
+    method: 'POST', url: '/api/shares', remoteAddress, headers: { cookie: member.cookie },
+    payload: { shareType: 'folder', libraryId, passcode: 'fixture-pending-share' },
+  });
+  await shareGate.entered;
+  try {
+    const logout = await app.inject({ method: 'POST', url: '/api/auth/logout', remoteAddress, headers: { cookie: member.cookie } });
+    assert.equal(logout.statusCode, 200);
+  } finally {
+    shareGate.release();
+  }
+  assert.equal((await pendingShare).statusCode, 403);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM shares').get()?.n, 1);
+});
+
+test('environment credential mode persists across startup and can store a new local credential explicitly', async (t) => {
+  const { cfg, db } = await setup(t, 'fixture-admin');
+  const setting = db.prepare('SELECT value FROM app_settings WHERE key = ?');
+  assert.equal(setting.get('admin_passcode_mode')?.value, 'environment');
+  await assert.rejects(configureAdminCredential({ ...cfg, adminPasscodeEnv: null }, db), /LUMINA_ADMIN_PASSCODE/);
+  const local = await configureAdminCredential({ ...cfg, adminPasscodeEnv: 'fixture-new', storeAdminPasscode: true }, db);
+  assert.equal(local.adminPasscodeEnv, null);
+  assert.equal(setting.get('admin_passcode_mode'), undefined);
+  assert.equal(setting.get('admin_require_on_loopback')?.value, '1');
+  assert.equal(await verifySecretAsync('fixture-new', String(setting.get('admin_passcode_hash')?.value)), true);
+});
+
+test('anonymous logout creates no revocation records and environment cookies have keyed fingerprints', async (t) => {
+  const { app, db, cfg } = await setup(t, 'fixture-admin');
+  assert.equal((await app.inject('/api/auth/status')).json().requireOnLoopback, true);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', remoteAddress, payload: { passcode: cfg.adminPasscodeEnv } });
+  assert.equal(login.statusCode, 200, login.body);
+  const cookie = sessionCookie(login.headers['set-cookie']);
+  const { fp } = JSON.parse(Buffer.from(cookie.slice(cookie.indexOf('=') + 1).split('.')[0], 'base64url').toString());
+  assert.notEqual(fp, crypto.createHash('sha256').update('env:' + cfg.adminPasscodeEnv).digest('hex'));
+  const status = () => app.inject({ method: 'GET', url: '/api/auth/status', remoteAddress, headers: { cookie } });
+  assert.equal((await status()).json().authenticated, true);
+  const guestLogout = await app.inject({
+    method: 'POST', url: '/api/auth/logout', remoteAddress, headers: { cookie: 'lumina_admin_session=invalid' },
+  });
+  assert.equal(guestLogout.statusCode, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM revoked_sessions').get()?.n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM folder_unlock_generations').get()?.n, 0);
+  await app.inject({ method: 'POST', url: '/api/auth/logout', remoteAddress, headers: { cookie } });
+  assert.equal((await status()).json().authenticated, false);
+  const browser = await app.inject({ method: 'GET', url: '/api/auth/status', headers: { 'sec-fetch-site': 'cross-site' } });
+  assert.equal(browser.statusCode, 403);
+});
+
+test('folder creation uses the same path for privacy checks and disk operations', async (t) => {
+  const { app, db, library, libraryId } = await setup(t);
+  const now = new Date().toISOString();
+  fs.mkdirSync(path.join(library, 'vault'));
+  db.prepare('INSERT INTO folder_privacy VALUES (?, ?, 0, ?, ?, ?)').run(libraryId, 'vault', 'fixture-lock', now, now);
+  const create = (name: string) => app.inject({ method: 'POST', url: '/api/folder-albums/create', payload: { libraryId, name } });
+  assert.equal((await create(' vault / child ')).statusCode, 403);
+  assert.equal(fs.existsSync(path.join(library, 'vault', 'child')), false);
+  assert.equal((await create('public / child')).statusCode, 201);
+  assert.equal(fs.existsSync(path.join(library, 'public', 'child')), true);
+  if (process.platform !== 'win32') {
+    const literal = 'literal\\folder';
+    fs.mkdirSync(path.join(library, literal));
+    assert.equal(canonicalizeLibraryFolderPath(library, literal), literal);
+    db.prepare('INSERT INTO folder_privacy VALUES (?, ?, 0, ?, ?, ?)').run(libraryId, literal, 'fixture-lock', now, now);
+    assert.equal(getBlockingLockForFolder(db, libraryId, literal)?.folderPath, literal);
+    assert.equal(getBlockingLockForFolder(db, libraryId, 'literal/folder'), null);
+  }
+});
+
+test('chunk assembly reserves space for the second copy and can retry when space returns', async (t) => {
+  const { app, library, libraryId } = await setup(t);
+  const image = await sharp({ create: { width: 4, height: 4, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  const init = await app.inject({ method: 'POST', url: '/api/import/chunked/init', payload: { libraryId, filename: 'image.jpg', fileSize: image.length } });
+  assert.equal(init.statusCode, 200, init.body);
+  const url = '/api/import/chunked/' + init.json().uploadId;
+  const part = await app.inject({ method: 'PUT', url: url + '/0', headers: { 'content-type': 'application/octet-stream' }, payload: image });
+  assert.equal(part.statusCode, 200, part.body);
+  const constrained = t.mock.method(fs, 'statfsSync', () => ({ bavail: 1024 ** 3, bsize: 1 }));
+  try {
+    const denied = await app.inject({ method: 'POST', url: url + '/complete' });
+    assert.equal(denied.statusCode, 507, denied.body);
+    assert.equal(fs.existsSync(path.join(library, 'image.jpg')), false);
+  } finally {
+    constrained.mock.restore();
+  }
+  const complete = await app.inject({ method: 'POST', url: url + '/complete' });
+  assert.equal(complete.statusCode, 200, complete.body);
+  assert.deepEqual(fs.readFileSync(path.join(library, 'image.jpg')), image);
+});
+
+test('original handle stays attached to the opened file and ZIP entry names are portable', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-read-guard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const original = path.join(root, 'original.jpg');
+  fs.writeFileSync(original, 'original');
+  const { handle } = await openCheckedReadFile(original, root);
+  try {
+    fs.renameSync(original, path.join(root, 'archived.jpg'));
+    fs.writeFileSync(original, 'replacement');
+    assert.equal(await handle.readFile('utf8'), 'original');
+  } finally {
+    await handle.close();
+  }
+  if (process.platform !== 'win32') {
+    const shared = path.join(root, 'shared-data');
+    fs.mkdirSync(shared, { mode: 0o755 });
+    fs.chmodSync(shared, 0o755);
+    assert.throws(() => ensurePrivateDataRoot(shared), /0700/);
+  }
+  const entry = new ZipEntryNames().reserve('', 'family\\photo.jpg', '.mov');
+  assert.equal(entry.primary, 'family_photo.jpg');
+  assert.equal(entry.motion, 'family_photo.mov');
+});

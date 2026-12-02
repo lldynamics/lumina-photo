@@ -43,7 +43,26 @@ export interface Library {
   totalBytes: number;
 }
 
+export interface CapturePeriod {
+  startYear: number | null;
+  endYear: number | null;
+  season: 'spring' | 'summer' | 'autumn' | 'winter' | null;
+}
+
+export interface HistoricalDatePatch {
+  estimatedDate?: (CapturePeriod & { basis?: string | null }) | null;
+  scanDate?: string | null;
+}
+
+export interface MediaMetadataPatch extends HistoricalDatePatch {
+  isFavorite?: boolean;
+  rating?: number;
+  notes?: string | null;
+  takenAt?: string;
+}
+
 export interface MediaItem {
+  estimatedDate?: CapturePeriod | null;
   id: number;
   libraryId: number;
   filename: string;
@@ -81,6 +100,8 @@ export interface MediaTagRef {
 }
 
 export interface MediaDetail extends MediaItem {
+  estimateBasis: string | null;
+  scanDate: string | null;
   relPath: string;
   folderPath: string;
   ext: string;
@@ -109,7 +130,31 @@ export interface MediaDetail extends MediaItem {
   tags: MediaTagRef[];
   ocrText?: string | null;
   hasEmbedding?: boolean;
+  hasOriginalBackup?: boolean;
   faces?: MediaFaceItem[];
+}
+
+export interface PhotoCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PhotoTransformRequest {
+  rotate?: 0 | 90 | 180 | 270;
+  flipH?: boolean;
+  flipV?: boolean;
+  crop?: PhotoCropRect | null;
+  saveMode?: 'replace' | 'copy';
+}
+
+export interface PhotoTransformResult {
+  ok: boolean;
+  saveMode: 'replace' | 'copy';
+  media: MediaDetail;
+  originalBackup?: string | null;
+  createdMediaId?: number;
 }
 
 export interface TimelineBucket {
@@ -132,6 +177,8 @@ export interface TimelineBucketsResponse {
 }
 
 export interface MediaFilterParams {
+  matchNone?: boolean;
+  namedLocationOnly?: boolean;
   mediaType?: MediaType;
   favoriteOnly?: boolean;
   inboxOnly?: boolean;
@@ -218,6 +265,8 @@ export interface ShareItem {
 }
 
 export interface PublicShareResponse {
+  page: number;
+  pageCount: number;
   token: string;
   title: string;
   shareType: 'album' | 'selection' | 'folder';
@@ -311,6 +360,14 @@ export interface DuplicateGroup {
   fileSize: number;
   count: number;
   items: DuplicateMediaItem[];
+}
+
+export interface SimilarSearchCoverage {
+  eligible: number;
+  candidates: number;
+  candidateLimit: number;
+  neighbors: number;
+  groupLimit: number;
 }
 
 export interface SimilarGroup {
@@ -423,6 +480,7 @@ export interface MoveToFolderResult {
 export type ExportQuality = 'original' | 'high' | 'medium';
 
 export interface ExportRequest {
+  expectedCount?: number;
   scope: 'selection' | 'folder' | 'filter';
   mediaIds?: number[];
   libraryId?: number;
@@ -462,6 +520,19 @@ export interface BatchActionRequest {
   rating?: number;
   albumId?: number;
   tagPath?: string;
+}
+
+export interface TrashRestoreIssue {
+  mediaId: number;
+  reason: 'offline' | 'missing' | 'system-trash' | 'changed' | 'unreadable';
+}
+
+export interface BatchActionResult {
+  ok: boolean;
+  affected: number;
+  stats: LibraryStats;
+  restoredIds?: number[];
+  restoreIssues?: TrashRestoreIssue[];
 }
 
 export interface PurgeRequest {
@@ -518,7 +589,7 @@ export interface SmartAlbum {
   updatedAt: string;
 }
 
-export interface BatchDateRequest {
+export interface BatchDateRequest extends HistoricalDatePatch {
   mediaIds: number[];
   mode: 'offset' | 'set' | 'keep';
   offsetMinutes?: number;
@@ -620,6 +691,7 @@ export interface ClipModelCacheStatus {
 }
 
 export interface AiStatusResponse {
+  vectorLoadProgress?: number | null;
   enabled: boolean;
   hfMirror: 'official' | 'mirror';
   ocrScope: 'screenshots' | 'all';
@@ -658,6 +730,7 @@ export interface ChunkedUploadInitResponse {
 }
 
 export interface BackupArchiveItem {
+  identityCoverage?: { identified: number; unverified: number };
   filename: string;
   sizeBytes: number;
   createdAt: string;
@@ -701,8 +774,11 @@ export interface BackupRestoreResult {
   missingMedia: number;
   ambiguousMedia: number;
   restoredAlbums: number;
+  albumConflicts: number;
   restoredTags: number;
   restoredSmartAlbums: number;
   restoredPeople: number;
+  restoredFaces: number;
+  skippedFaces: number;
   safetyBackupFilename: string;
 }

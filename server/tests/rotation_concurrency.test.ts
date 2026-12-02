@@ -19,18 +19,6 @@ async function fixture(t: import('node:test').TestContext) {
   return { dir, original, bytes: await fs.readFile(original) };
 }
 
-test('rotation publishes new pixels and retains the original in its revision directory', { skip: !supported }, async t => {
-  const f = await fixture(t);
-  const result = await rotatePhotoFile(f.original, 'jpg', 90);
-  const metadata = await sharp(f.original).metadata();
-  assert.equal(metadata.width, 31);
-  assert.equal(metadata.height, 23);
-  assert.deepEqual(await fs.readFile(path.join(f.dir, result.originalBackup)), f.bytes);
-  const revision = path.dirname(path.join(f.dir, result.originalBackup));
-  assert.deepEqual(await fs.readFile(path.join(revision, '.displaced-original')), f.bytes);
-  assert.deepEqual(await fs.readFile(path.join(revision, '.live-original')), f.bytes);
-});
-
 test('rotation retains a file replaced immediately before the atomic exchange', { skip: !supported }, async t => {
   const f = await fixture(t);
   const older = path.join(f.dir, 'other-program-saved.jpg');

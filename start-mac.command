@@ -13,13 +13,12 @@ for node_dir in "$HOME"/.local/opt/node*/bin "$HOME"/.nvm/versions/node/*/bin; d
 done
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "未找到 Node.js，请先安装 Node.js 22.16+ 或 24+。"
+  echo "未找到 Node.js，请先安装 Node.js 22.16+（22.x）或 24+。"
   read -r -p "按回车键退出..."
   exit 1
 fi
 
-if ! node scripts/build.mjs --check-runtime >/dev/null 2>&1; then
-  echo "当前 Node.js ($(node -v)) 未提供 SQLite FTS5，请安装 Node.js 22.16+ 或 24+。"
+if ! node scripts/check-runtime.mjs; then
   read -r -p "按回车键退出..."
   exit 1
 fi
