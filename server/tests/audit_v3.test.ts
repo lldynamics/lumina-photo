@@ -30,11 +30,11 @@ import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 const execFileAsync = promisify(execFile);
 
 function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | undefined>,
+  resHeaders: Record<string, string | string[] | number | undefined>,
   cookieName: string,
 ): string {
   const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
   for (const c of list) {
     const first = c.split(';')[0];
     if (first.startsWith(`${cookieName}=`)) {

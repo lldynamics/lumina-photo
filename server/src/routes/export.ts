@@ -250,6 +250,7 @@ async function renderItemForExport(
   item: ExportMediaRow,
   absPath: string,
   quality: ExportQuality,
+  checkAccess: () => void,
 ): Promise<{ buffer: Buffer | null; exportFilename: string }> {
   if (quality === 'original' || item.mediaType === 'video') {
     return { buffer: null, exportFilename: item.filename };
@@ -262,6 +263,8 @@ async function renderItemForExport(
     item.ext,
     maxDim,
     jpegQuality,
+    item.rootPath,
+    checkAccess,
   );
   const parsed = path.parse(item.filename);
   return { buffer, exportFilename: `${parsed.name}.jpg` };
@@ -277,6 +280,7 @@ export function registerExportRoutes(
 ): void {
   class ExportAccessChanged extends Error {}
   const activeDownloads = new Set<string>();
+  let activeLocalExports = 0;
   const jobs = new Map<
     string,
     { req: ExportRequest; snapshot: string; owner: number | null; allowedLibraryIds: number[] | null; expiresAt: number }
@@ -394,6 +398,7 @@ export function registerExportRoutes(
       reply.hijack();
       reply.raw.writeHead(200, {
         'Content-Type': 'application/zip',
+        'Cache-Control': 'private, no-store',
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeZip)}`,
       });
 
@@ -437,6 +442,7 @@ export function registerExportRoutes(
               item,
               absPath,
               job.req.quality ?? 'original',
+              check,
             );
             if (clientAborted || reply.raw.destroyed) break;
             check();
@@ -496,12 +502,32 @@ export function registerExportRoutes(
     '/api/export/local',
     async (req, reply): Promise<LocalExportResult> => {
       const body = req.body;
-      const rawDest = body?.destPath?.trim();
+      if (!body || !['selection', 'folder', 'filter'].includes(body.scope)) {
+        return reply
+          .code(400)
+          .send({ error: '无效的导出范围' }) as unknown as LocalExportResult;
+      }
+      if (
+        (body.mediaIds && (!Array.isArray(body.mediaIds) || body.mediaIds.length > 100_000)) ||
+        Buffer.byteLength(JSON.stringify(body)) > 2_000_000
+      ) {
+        return reply
+          .code(413)
+          .send({ error: '导出请求过大，请缩小选择范围' }) as unknown as LocalExportResult;
+      }
+      const rawDest = body.destPath?.trim();
       if (!rawDest) {
         return reply
           .code(400)
           .send({ error: '请指定本地导出目标文件夹路径' }) as unknown as LocalExportResult;
       }
+      if (activeLocalExports >= 2) {
+        return reply
+          .code(429)
+          .send({ error: '已有本地导出任务正在运行，请稍后重试' }) as unknown as LocalExportResult;
+      }
+      activeLocalExports++;
+      try {
 
       const destRoot = path.resolve(rawDest);
       if (!isPathWithinAllowedRoots(destRoot, cfg.allowedRoots)) {
@@ -560,6 +586,7 @@ export function registerExportRoutes(
             item,
             absPath,
             body.quality ?? 'original',
+            checkAccess,
           );
 
           let live: string | null = null;
@@ -611,6 +638,9 @@ export function registerExportRoutes(
         destPath: destRoot,
         errors,
       };
+      } finally {
+        activeLocalExports--;
+      }
     },
   );
 }

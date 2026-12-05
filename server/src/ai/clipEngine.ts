@@ -86,8 +86,33 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     return path.join(this.cacheDir, ...this.modelId.split('/'));
   }
 
+  private cachedDiskInfo: { stamp: string; info: ClipModelDiskInfo } | null = null;
+
+  private invalidateCacheInfo(): void {
+    this.cachedDiskInfo = null;
+  }
+
+  private getModelDirStamp(modelDir: string): string {
+    const rootStat = fs.statSync(modelDir, { bigint: true, throwIfNoEntry: false });
+    if (!rootStat) return 'missing';
+    const onnxStat = fs.statSync(path.join(modelDir, 'onnx'), { bigint: true, throwIfNoEntry: false });
+    return `${rootStat.mtimeNs}:${rootStat.size}:${onnxStat ? `${onnxStat.mtimeNs}:${onnxStat.size}` : 'none'}`;
+  }
+
   getCacheInfo(): ClipModelDiskInfo {
     const modelDir = this.getModelCachePath();
+    const stamp = this.getModelDirStamp(modelDir);
+    if (this.cachedDiskInfo && this.cachedDiskInfo.stamp === stamp) {
+      const base = this.cachedDiskInfo.info;
+      const visionCached = base.visionCached || this.visionModel !== null;
+      const textCached = base.textCached || this.textModel !== null;
+      return {
+        ...base,
+        visionCached,
+        textCached,
+        cached: visionCached && textCached,
+      };
+    }
     let sizeBytes = 0;
     let visionCached = this.visionModel !== null;
     let textCached = this.textModel !== null;
@@ -120,48 +145,86 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     };
 
     walk(modelDir);
-    return {
+    const info: ClipModelDiskInfo = {
       cacheDir: modelDir,
       visionCached,
       textCached,
       cached: visionCached && textCached,
       sizeBytes,
     };
+    this.cachedDiskInfo = { stamp, info };
+    return info;
   }
 
   async prefetch(onProgress?: DownloadProgressCallback): Promise<void> {
-    await this.ensureVisionLoaded((pct, msg) => {
-      if (pct === null) return;
-      onProgress?.(
-        Math.min(50, Math.round(pct * 0.5)),
-        msg ? `[1/2 视觉权重] ${msg}` : '正在下载视觉权重...',
-      );
+    await this.runExclusiveAll(async () => {
+      await this.ensureVisionLoaded((pct, msg) => {
+        if (pct === null) return;
+        onProgress?.(
+          Math.min(50, Math.round(pct * 0.5)),
+          msg ? `[1/2 视觉权重] ${msg}` : '正在下载视觉权重...',
+        );
+      });
+      await this.ensureTextLoaded((pct, msg) => {
+        if (pct === null) return;
+        onProgress?.(
+          Math.min(100, 50 + Math.round(pct * 0.5)),
+          msg ? `[2/2 文本权重] ${msg}` : '正在下载文本权重...',
+        );
+      });
+      this.invalidateCacheInfo();
+      onProgress?.(null, null);
     });
-    await this.ensureTextLoaded((pct, msg) => {
-      if (pct === null) return;
-      onProgress?.(
-        Math.min(100, 50 + Math.round(pct * 0.5)),
-        msg ? `[2/2 文本权重] ${msg}` : '正在下载文本权重...',
-      );
-    });
-    onProgress?.(null, null);
   }
 
-  private opChain: Promise<unknown> = Promise.resolve();
+  private visionChain: Promise<unknown> = Promise.resolve();
+  private textChain: Promise<unknown> = Promise.resolve();
 
-  private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.opChain.then(fn, fn);
-    this.opChain = next.then(
+  private runVisionExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.visionChain.then(fn, fn);
+    this.visionChain = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
   }
 
+  private runTextExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.textChain.then(fn, fn);
+    this.textChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private runExclusiveAll<T>(fn: () => Promise<T>): Promise<T> {
+    const barrier = Promise.all([this.visionChain, this.textChain]).then(fn, fn);
+    const settled = barrier.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.visionChain = settled;
+    this.textChain = settled;
+    return barrier;
+  }
+
   async clearCache(): Promise<void> {
-    await this.dispose();
-    const modelDir = this.getModelCachePath();
-    await fsPromises.rm(modelDir, { recursive: true, force: true });
+    await this.runExclusiveAll(async () => {
+      const vm = this.visionModel as { dispose?: () => Promise<void> } | null;
+      const tm = this.textModel as { dispose?: () => Promise<void> } | null;
+      this.processor = null;
+      this.tokenizer = null;
+      this.visionModel = null;
+      this.textModel = null;
+      await Promise.allSettled([
+        Promise.resolve(vm?.dispose?.()),
+        Promise.resolve(tm?.dispose?.()),
+      ]);
+      const modelDir = this.getModelCachePath();
+      await fsPromises.rm(modelDir, { recursive: true, force: true });
+      this.invalidateCacheInfo();
+    });
   }
 
   private async getTransformersModule(onProgress?: DownloadProgressCallback) {
@@ -214,6 +277,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
       ]);
       this.processor = processor;
       this.visionModel = visionModel;
+      this.invalidateCacheInfo();
       onProgress?.(null, null);
     })();
 
@@ -243,6 +307,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
       ]);
       this.tokenizer = tokenizer;
       this.textModel = textModel;
+      this.invalidateCacheInfo();
       onProgress?.(null, null);
     })();
 
@@ -266,7 +331,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     imagePath: string,
     onProgress?: DownloadProgressCallback,
   ): Promise<Float32Array> {
-    return this.runExclusive(async () => {
+    return this.runVisionExclusive(async () => {
       await this.ensureVisionLoaded(onProgress);
       const { data, info } = await sharp(imagePath)
         .rotate()
@@ -294,7 +359,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     onProgress?: DownloadProgressCallback,
     options?: { allowLoad?: boolean },
   ): Promise<Float32Array> {
-    return this.runExclusive(async () => {
+    return this.runTextExclusive(async () => {
       if (options?.allowLoad === false && (!this.tokenizer || !this.textModel)) {
         throw new Error('请管理员先加载语义搜索模型');
       }
@@ -309,13 +374,14 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
   }
 
   async dispose(): Promise<void> {
-    await this.runExclusive(async () => {
+    await this.runExclusiveAll(async () => {
       const vm = this.visionModel as { dispose?: () => Promise<void> } | null;
       const tm = this.textModel as { dispose?: () => Promise<void> } | null;
       this.processor = null;
       this.tokenizer = null;
       this.visionModel = null;
       this.textModel = null;
+      this.invalidateCacheInfo();
       await Promise.allSettled([
         Promise.resolve(vm?.dispose?.()),
         Promise.resolve(tm?.dispose?.()),

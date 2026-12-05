@@ -32,6 +32,10 @@ import {
   invalidateFolderTreeCache,
   normalizeFolderPath,
 } from '../media/folderAlbums.js';
+import {
+  canonicalizeLibraryFolderPathById,
+  isLibraryCaseInsensitive,
+} from '../media/folderPrivacy.js';
 import type {
   BackupArchiveItem,
   BackupProgress,
@@ -43,15 +47,9 @@ const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]+\.zip$/;
 const MAX_ZIP_CD_BYTES = 64 * 1024 * 1024; // 64 MiB central directory cap
 const MAX_RESTORE_ENTRY_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB decompressed DB cap
 
-const CRC32_TABLE = Array.from({ length: 256 }, (_, n) => {
-  let value = n;
-  for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-  return value >>> 0;
-});
-
 function createZipValidationTransform(maxBytes: number, expectedSize: number, expectedCrc: number): Transform {
   let written = 0;
-  let crc = 0xffffffff;
+  let crc = 0;
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       written += chunk.length;
@@ -61,11 +59,11 @@ function createZipValidationTransform(maxBytes: number, expectedSize: number, ex
         );
         return;
       }
-      for (const byte of chunk) crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+      crc = zlib.crc32(chunk, crc);
       callback(null, chunk);
     },
     flush(callback) {
-      if (written !== expectedSize || ((crc ^ 0xffffffff) >>> 0) !== expectedCrc) {
+      if (written !== expectedSize || (crc >>> 0) !== expectedCrc) {
         callback(new Error('ZIP 条目大小或 CRC 校验失败'));
       } else callback();
     },
@@ -550,6 +548,11 @@ export async function restoreFromBackupZipFile(
       }
     }
 
+    // Stop background AI tasks before mutating catalog/people/faces during restore
+    if (ai) {
+      await ai.stopAll();
+    }
+
     // Create automatic safety snapshot of current state before restoring
     const safetyBackup = await createBackupArchive(cfg, db, 'pre-restore');
 
@@ -557,12 +560,15 @@ export async function restoreFromBackupZipFile(
     const hasIndexedMotion = hasFingerprints && tables.includes('live_fingerprints');
     const mediaColumns = new Set(backupDb.prepare('PRAGMA table_info(media)').all().map(column => column.name));
     const hasManualLocation = mediaColumns.has('manual_location');
+    const hasManualOrganized = mediaColumns.has('manual_organized');
     const hasHistoricalDates = ['estimated_period','estimate_basis','scan_date'].every(name => mediaColumns.has(name));
     const backupMedia = backupDb
       .prepare(
         `
         SELECT id, library_id, rel_path, filename, file_size, media.mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path, is_favorite, rating, notes, location_name,
-               taken_at, taken_at_ts, month_bucket, day_bucket, time_source, is_organized, ${mediaColumns.has('legacy_date_check') ? 'legacy_date_check' : "time_source IN ('mtime','filename') AS legacy_date_check"},
+               taken_at, taken_at_ts, month_bucket, day_bucket, time_source, is_organized,
+               ${hasManualOrganized ? 'manual_organized' : '0 AS manual_organized'},
+               ${mediaColumns.has('legacy_date_check') ? 'legacy_date_check' : "time_source IN ('mtime','filename') AS legacy_date_check"},
                ${mediaColumns.has('live_split') ? 'live_split' : '0 AS live_split'}, ${hasManualLocation ? 'manual_location' : 'location_name IS NOT NULL AS manual_location'}
                ${hasHistoricalDates ? ', estimated_period, estimate_basis, scan_date' : ''}
                ${hasFingerprints ? ', f.media_id AS fingerprint_id, f.primary_hash, f.motion_hash' : ''}
@@ -699,7 +705,7 @@ export async function restoreFromBackupZipFile(
         UPDATE media
         SET is_favorite = ?, rating = ?, notes = ?, location_name = ?, manual_location = ?, live_split = MAX(live_split, ?), legacy_date_check = ?,
             taken_at = ?, taken_at_ts = ?, month_bucket = ?, day_bucket = ?,
-            time_source = ?, is_organized = ?, updated_at = ?
+            time_source = ?, manual_organized = ?, is_organized = ?, updated_at = ?
         WHERE id = ?
       `);
 
@@ -709,20 +715,24 @@ export async function restoreFromBackupZipFile(
         const oldId = toNumber(bm.id);
         const liveId = oldToLiveMediaId.get(oldId);
         if (!liveId) continue;
+        const safeFavorite = toNumber(bm.is_favorite) ? 1 : 0;
+        const rawRating = Math.trunc(toNumber(bm.rating));
+        const safeRating = Math.max(0, Math.min(5, rawRating));
         updMedia.run(
-          toNumber(bm.is_favorite),
-          toNumber(bm.rating),
+          safeFavorite,
+          safeRating,
           bm.notes === null ? null : String(bm.notes),
           bm.location_name === null ? null : String(bm.location_name),
-          toNumber(bm.manual_location),
-          toNumber(bm.live_split),
-          toNumber(bm.legacy_date_check),
+          toNumber(bm.manual_location) ? 1 : 0,
+          toNumber(bm.live_split) ? 1 : 0,
+          toNumber(bm.legacy_date_check) ? 1 : 0,
           String(bm.taken_at),
           toNumber(bm.taken_at_ts),
           String(bm.month_bucket),
           String(bm.day_bucket),
           String(bm.time_source ?? 'mtime'),
-          toNumber(bm.is_organized),
+          toNumber(bm.manual_organized) ? 1 : 0,
+          toNumber(bm.is_organized) ? 1 : 0,
           nowIso,
           liveId,
         );
@@ -898,8 +908,23 @@ export async function restoreFromBackupZipFile(
         }
       }
 
-      // Restore folder exclusion preferences without touching any active lock passcodes
+      // Restore folder exclusion preferences without touching active lock passcodes or creating case collisions
       if (backupExcludedFolders.length > 0) {
+        const findFoldedFp = db.prepare(
+          `
+          SELECT folder_path FROM folder_privacy
+          WHERE library_id = ? AND lumina_privacy_fold(folder_path) = lumina_privacy_fold(?)
+          ORDER BY (lock_passcode_hash IS NOT NULL) DESC, folder_path ASC
+          LIMIT 1
+          `,
+        );
+        const updFpExcluded = db.prepare(
+          `
+          UPDATE folder_privacy
+          SET is_excluded = 1, updated_at = ?
+          WHERE library_id = ? AND folder_path = ?
+          `,
+        );
         const insFp = db.prepare(
           `
           INSERT INTO folder_privacy (library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at)
@@ -914,9 +939,20 @@ export async function restoreFromBackupZipFile(
           if (libId) {
             let cleanFp = '';
             try {
-              cleanFp = fp.folder_path ? normalizeFolderPath(String(fp.folder_path)) : '';
+              cleanFp = fp.folder_path
+                ? canonicalizeLibraryFolderPathById(db, libId, String(fp.folder_path))
+                : '';
             } catch {
               continue;
+            }
+            if (isLibraryCaseInsensitive(db, libId)) {
+              const existingFolded = findFoldedFp.get(libId, cleanFp) as
+                | { folder_path: string }
+                | undefined;
+              if (existingFolded) {
+                updFpExcluded.run(nowIso, libId, existingFolded.folder_path);
+                continue;
+              }
             }
             insFp.run(libId, cleanFp, nowIso);
           }
@@ -978,6 +1014,19 @@ export async function restoreFromBackupZipFile(
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `,
         );
+        const updPersonCover = db.prepare(
+          'UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?) WHERE id = ?',
+        );
+        const isFiniteEmbedding = (raw: unknown): raw is Uint8Array => {
+          if (!(raw instanceof Uint8Array) || raw.byteLength < 4 || raw.byteLength % 4 !== 0) {
+            return false;
+          }
+          const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+          for (let off = 0; off < raw.byteLength; off += 4) {
+            if (!Number.isFinite(view.getFloat32(off, true))) return false;
+          }
+          return true;
+        };
         const updatedLivePeople = new Set<number>();
         const restoredFaceMedia = new Set<number>();
         const incompleteFaceMedia = new Set<number>();
@@ -1065,6 +1114,10 @@ export async function restoreFromBackupZipFile(
               incompleteFaceMedia.add(liveMediaId);
               continue;
             }
+            if (!isFiniteEmbedding(bf.embedding)) {
+              incompleteFaceMedia.add(liveMediaId);
+              continue;
+            }
             // No existing face matched this backed-up position.
             if (!targetLivePid) {
               const ins = insPerson.run(
@@ -1088,9 +1141,7 @@ export async function restoreFromBackupZipFile(
               nowIso,
             );
             matchedFaceIds.add(toNumber(faceIns.lastInsertRowid));
-            db.prepare(
-              'UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?) WHERE id = ?',
-            ).run(toNumber(faceIns.lastInsertRowid), targetLivePid);
+            updPersonCover.run(toNumber(faceIns.lastInsertRowid), targetLivePid);
           } else {
             incompleteFaceMedia.add(liveMediaId);
             continue;
@@ -1271,6 +1322,7 @@ export function registerBackupRoutes(
       reply
         .code(200)
         .header('Content-Type', 'application/zip')
+        .header('Cache-Control', 'private, no-store')
         .header('Content-Length', st.size)
         .header(
           'Content-Disposition',
@@ -1306,7 +1358,17 @@ export function registerBackupRoutes(
 
       if (req.isMultipart()) {
         await fsPromises.mkdir(cfg.tmpDir, { recursive: true });
+        try {
+          const fsStat = await fsPromises.statfs(cfg.tmpDir);
+          const availBytes = Number(fsStat.bavail) * Number(fsStat.bsize);
+          if (Number.isFinite(availBytes) && availBytes < 128 * 1024 * 1024) {
+            return reply.code(507).send({ error: '临时目录可用磁盘空间不足，无法上传备份文件' });
+          }
+        } catch {
+          // ignore if statfs unsupported on volume
+        }
         const parts = req.parts();
+        let fileCount = 0;
         for await (const part of parts) {
           if (part.type === 'field') {
             if (part.fieldname === 'confirm') {
@@ -1314,8 +1376,10 @@ export function registerBackupRoutes(
               confirmed = v === '1' || v === 'true';
             }
           } else {
-            if (uploadedTmpZip) {
-              await fsPromises.rm(uploadedTmpZip, { force: true }).catch(() => {});
+            fileCount++;
+            if (fileCount > 1) {
+              part.file.resume();
+              return reply.code(400).send({ error: '单次恢复仅支持上传一个 .zip 备份文件' });
             }
             uploadedTmpZip = path.join(
               cfg.tmpDir,

@@ -1,9 +1,10 @@
+import fsPromises from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import { reconcilePeopleIntegrity, syncMediaFts } from '../db/queries.js';
-import { computeQuickHash } from './hash.js';
+import { computeQuickHash, fileRevision } from './hash.js';
 import {
   deleteCachedThumbs,
   generateSmallThumbAndHash,
@@ -45,10 +46,13 @@ export async function refreshEditedPhotoIndex(
   })), faceTransform);
 
   await deleteCachedThumbs(cfg, id, faceIds);
-  const [quickHash, thumb] = await Promise.all([
+  const [quickHash, thumb, bigStat] = await Promise.all([
     computeQuickHash(absPath, edit.fileSize),
     generateSmallThumbAndHash(cfg, id, absPath, ext, 'photo', durationMs).catch(() => null),
+    fsPromises.lstat(absPath, { bigint: true }).catch(() => null),
   ]);
+  const indexedFileKey = bigStat?.isFile() ? `${bigStat.dev}:${bigStat.ino}` : null;
+  const indexedFileRevision = bigStat?.isFile() ? fileRevision(bigStat) : null;
 
   const now = new Date().toISOString();
   withTransaction(db, () => {
@@ -75,7 +79,9 @@ export async function refreshEditedPhotoIndex(
     db.prepare(`
       UPDATE media
       SET width = ?, height = ?, orientation = ?, file_size = ?, mtime_ms = ?,
-          quick_hash = ?, full_hash = ?, thumbhash = ?, phash = ?, thumb_ready = ?, updated_at = ?
+          quick_hash = ?, full_hash = ?, indexed_file_key = COALESCE(?, indexed_file_key),
+          indexed_file_revision = COALESCE(?, indexed_file_revision),
+          thumbhash = ?, phash = ?, thumb_ready = ?, updated_at = ?
       WHERE id = ?
     `).run(
       edit.width || thumb?.width || 0,
@@ -85,6 +91,8 @@ export async function refreshEditedPhotoIndex(
       edit.mtimeMs,
       quickHash,
       edit.fullHash,
+      indexedFileKey,
+      indexedFileRevision,
       thumb?.thumbhash ?? null,
       thumb?.phash ?? null,
       thumb ? 1 : 0,

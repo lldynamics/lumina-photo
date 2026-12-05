@@ -366,12 +366,32 @@ export function registerImportRoutes(
     if (pendingSessions.has(id)) throw new FolderOperationError('上传会话正在创建，请稍后重试', 409);
     const root = path.join(cfg.tmpDir, 'chunks');
     const entries = fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true }) : [];
+    const now = Date.now();
     let total = 0, own = 0, ownCount = 0, count = 0, resumed = false;
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
+      if (pendingSessions.has(ent.name) || completing.has(ent.name)) continue;
+      const sessionDir = path.join(root, ent.name);
+      const metaPath = path.join(sessionDir, 'meta.json');
       let meta: ChunkUploadMeta;
-      try { meta = JSON.parse(fs.readFileSync(path.join(root, ent.name, 'meta.json'), 'utf8')); }
-      catch { throw new FolderOperationError('存在无法核验的上传会话，请稍后重试', 503); }
+      try {
+        meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          // Concurrent /init mkdir before meta.json rename, or crashed orphan directory
+          const dirStat = fs.statSync(sessionDir, { throwIfNoEntry: false });
+          if (dirStat && now - dirStat.mtimeMs > 60_000) {
+            try {
+              fs.rmSync(sessionDir, { recursive: true, force: true });
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+          continue;
+        }
+        throw new FolderOperationError('存在无法核验的上传会话，请稍后重试', 503);
+      }
       if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize <= 0) throw new FolderOperationError('上传会话信息异常', 503);
       total += meta.fileSize; count++;
       if (meta.owner === owner) { own += meta.fileSize; ownCount++; }
@@ -593,11 +613,17 @@ export function registerImportRoutes(
       totalChunks,
     };
     const releaseReservation = reserveSession(uploadId, owner, fileSize);
+    const hadMeta = fs.existsSync(path.join(chunkDir, 'meta.json'));
     try {
       await fsPromises.mkdir(chunkDir, { recursive: true });
       const tempMeta = path.join(chunkDir, crypto.randomUUID() + '.json');
       await fsPromises.writeFile(tempMeta, JSON.stringify(meta));
       await fsPromises.rename(tempMeta, path.join(chunkDir, 'meta.json'));
+    } catch (err) {
+      if (!hadMeta) {
+        await fsPromises.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+      }
+      throw err;
     } finally { releaseReservation(); }
 
     const uploadedChunks: number[] = [];
@@ -618,6 +644,7 @@ export function registerImportRoutes(
           const part = await fsPromises.readFile(path.join(dir, entry)).catch(() => null);
           if (!part || part.length !== Math.min(chunkSize, fileSize - i * chunkSize) || digest(part) !== chunkHashes[i]) continue;
           if (candidate !== uploadId) {
+            if (freeSpace() < part.length + GIB) continue;
             const tmp = path.join(chunkDir, crypto.randomUUID() + '.tmp');
             try {
               await fsPromises.writeFile(tmp, part);

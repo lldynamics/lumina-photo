@@ -111,7 +111,7 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal(result.scanDate,'2020-06-04');
     const bucket = result.monthBucket;
     const buckets = async (query='') => (await app.inject('/api/timeline/buckets'+query)).json();
-    assert.deepEqual((await buckets()).buckets.map(b=>b.bucket),[bucket]);
+    assert.deepEqual((await buckets()).buckets.map((b: { bucket: string }) => b.bucket), [bucket]);
     assert.equal((await buckets('?dateFrom=1986-06-01&dateTo=1986-06-30')).totalCount,1);
     assert.equal((await buckets('?dateFrom=1989-01-01')).totalCount,0);
     assert.equal((await buckets('?dateTo=1983-12-31')).totalCount,0);
@@ -1276,7 +1276,9 @@ describe('Originals, curation, shares and paging', () => {
     const partial = await post('/api/media/batch', { action: 'restore', mediaIds: 'all_trashed' });
     assert.equal(partial.affected, 1);
     assert.deepEqual(partial.restoredIds, [readyId]);
-    assert.deepEqual(partial.restoreIssues.sort((a, b) => a.mediaId - b.mediaId), [
+    assert.deepEqual(
+      partial.restoreIssues.sort((a: { mediaId: number }, b: { mediaId: number }) => a.mediaId - b.mediaId),
+      [
       { mediaId: missingId, reason: 'missing' },
       { mediaId: parkedId, reason: 'offline' },
     ].sort((a, b) => a.mediaId - b.mediaId));

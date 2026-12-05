@@ -70,7 +70,18 @@ export class TesseractOcrEngine implements OcrEngine {
       if (!fs.existsSync(src)) {
         throw new Error(`未找到离线 OCR 语言包文件: ${src}`);
       }
-      fs.copyFileSync(src, dest);
+      const tmpDest = `${dest}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        fs.copyFileSync(src, tmpDest);
+        fs.renameSync(tmpDest, dest);
+      } catch (err) {
+        try {
+          fs.unlinkSync(tmpDest);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
     }
     return this.tessDir;
   }
@@ -121,11 +132,29 @@ export class TesseractOcrEngine implements OcrEngine {
         .resize(2000, 4096, { fit: 'inside', withoutEnlargement: true })
         .grayscale()
         .sharpen()
-        .png()
+        .png({ compressionLevel: 1 })
         .toBuffer();
 
-      const res = await worker.recognize(pngBuffer);
-      return normalizeOcrText(res?.data?.text ?? '');
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const res = await Promise.race([
+          worker.recognize(pngBuffer),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('OCR 识别超时')), 45_000);
+            timer.unref();
+          }),
+        ]);
+        return normalizeOcrText(res?.data?.text ?? '');
+      } catch (err) {
+        // Reset worker on timeout or WASM failure so subsequent photos recover cleanly
+        if (this.worker === worker) {
+          this.worker = null;
+          void worker.terminate().catch(() => undefined);
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     });
 
     this.queue = task.catch(() => undefined);

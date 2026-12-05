@@ -25,6 +25,11 @@ try {
     DELETE FROM users;
     DELETE FROM shares;
     DELETE FROM revoked_sessions;
+    DELETE FROM folder_unlock_generations;
+    DELETE FROM trash_fingerprints;
+    DELETE FROM purge_receipts;
+    DELETE FROM ingest_runs;
+    DELETE FROM ingest_watchers;
     UPDATE folder_privacy SET lock_passcode_hash = NULL, lock_updated_at = NULL;
     DELETE FROM folder_privacy WHERE is_excluded = 0;
     DELETE FROM app_settings

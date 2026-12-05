@@ -3,22 +3,52 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
 
+export const MAX_SECRET_LENGTH = 256;
+
 export function getOrCreateHmacSecret(cfg: AppConfig, filename: string): string {
   const secretPath = path.join(cfg.dataDir, filename);
   try {
     if (fs.existsSync(secretPath)) {
       const content = fs.readFileSync(secretPath, 'utf8').trim();
-      if (content.length >= 32) return content;
+      if (content.length >= 32) {
+        if (process.platform !== 'win32') {
+          try {
+            fs.chmodSync(secretPath, 0o600);
+          } catch {
+            // ignore chmod failure on read-only or special filesystems
+          }
+        }
+        return content;
+      }
     }
     const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    const tmpPath = `${secretPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const fd = fs.openSync(tmpPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, generated, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, secretPath);
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(secretPath, 0o600);
+      } catch {
+        // ignore chmod failure
+      }
+    }
     return generated;
-  } catch {
+  } catch (err) {
+    console.error(`[auth] Failed to persist HMAC secret (${filename}), falling back to ephemeral secret:`, err);
     return crypto.randomBytes(32).toString('hex');
   }
 }
 
 export function hashSecretAsync(secret: string): Promise<string> {
+  if (secret.length > MAX_SECRET_LENGTH) {
+    return Promise.reject(new Error(`口令长度不能超过 ${MAX_SECRET_LENGTH} 位字符`));
+  }
   const salt = crypto.randomBytes(16).toString('hex');
   return new Promise((resolve, reject) => {
     crypto.scrypt(secret, salt, 32, (err, derivedKey) => {
@@ -32,6 +62,7 @@ export function verifySecretAsync(
   secret: string,
   stored: string,
 ): Promise<boolean> {
+  if (secret.length > MAX_SECRET_LENGTH) return Promise.resolve(false);
   const [salt, expectedHex] = stored.split(':');
   if (!salt || !expectedHex) return Promise.resolve(false);
   const expected = Buffer.from(expectedHex, 'hex');

@@ -144,12 +144,16 @@ test('storage cleanup rechecks master registrations after enumerating candidate 
   db.prepare('DELETE FROM edit_originals WHERE media_id=?').run(id);
 
   const withoutWatch = scanner.withWatchSuppressed.bind(scanner);
-  const interposed = t.mock.method(scanner, 'withWatchSuppressed', (ids, operation, cooldown) => {
-    db.prepare('INSERT INTO edit_originals VALUES (?, ?, ?, ?, ?)').run(
-      record.media_id, record.backup_library_id, record.backup_rel_path, record.original_sha256, record.edited_sha256,
-    );
-    return withoutWatch(ids, operation, cooldown);
-  });
+  const interposed = t.mock.method(
+    scanner,
+    'withWatchSuppressed',
+    (...args: Parameters<typeof scanner.withWatchSuppressed>) => {
+      db.prepare('INSERT INTO edit_originals VALUES (?, ?, ?, ?, ?)').run(
+        record.media_id, record.backup_library_id, record.backup_rel_path, record.original_sha256, record.edited_sha256,
+      );
+      return withoutWatch(...args);
+    },
+  );
   const result = await post('/api/timeline/storage/clean-retained');
   interposed.mock.restore();
   assert.equal(result.cleanedCount, 0);

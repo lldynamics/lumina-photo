@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import {
   Camera,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -45,6 +46,8 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { flattenFolderTrees } from '../lib/folderTree';
+import { isDoubleTap } from '../lib/mobileOrganize';
+import { sharedSmallThumbCache } from '../lib/thumbCache';
 import type { SlideshowIntervalSec } from '../lib/preferences';
 import {
   faceThumbUrl,
@@ -221,6 +224,17 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const pinchRef = useRef<{ startDist: number; startScale: number } | null>(
     null,
   );
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const liveLongPressRef = useRef<number | null>(null);
+  const [dismissDragY, setDismissDragY] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      if (liveLongPressRef.current !== null) {
+        window.clearTimeout(liveLongPressRef.current);
+      }
+    };
+  }, []);
 
   const [notesDraft, setNotesDraft] = useState('');
   const [dateDraft, setDateDraft] = useState('');
@@ -238,6 +252,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const mainImgRef = useRef<HTMLImageElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const zoomTouchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const cropModeOpenRef = useRef(cropModeOpen);
+  cropModeOpenRef.current = cropModeOpen;
+  const isCurrentPhotoRef = useRef(currentItem?.mediaType === 'photo');
+  isCurrentPhotoRef.current = currentItem?.mediaType === 'photo';
   const [imgBox, setImgBox] = useState<{
     left: number;
     top: number;
@@ -353,23 +375,44 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [currentIndex, items.length, onNearBoundary]);
 
   useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (cropModeOpenRef.current || !isCurrentPhotoRef.current) return;
+      if (e.ctrlKey || e.metaKey || scaleRef.current > 1 || e.altKey) {
+        e.preventDefault();
+        setScale((prev) => {
+          const delta = e.deltaY < 0 ? 0.25 : -0.25;
+          const next = Math.min(5, Math.max(1, prev + delta));
+          if (next === 1) setPan({ x: 0, y: 0 });
+          return next;
+        });
+      }
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, [currentId]);
+
+  useEffect(() => {
     setDetailFailed(false);
     if (!currentItem || shareToken) {
       setDetail(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     api
-      .getMediaDetail(currentItem.id)
+      .getMediaDetail(currentItem.id, controller.signal)
       .then((d) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setDetail(d);
         setNotesDraft(d.notes ?? '');
         setDateDraft(toDatetimeLocalValue(d.takenAt));
       })
-      .catch(() => { if (!cancelled) setDetailFailed(true); });
+      .catch(() => {
+        if (!controller.signal.aborted) setDetailFailed(true);
+      });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [currentItem?.id, shareToken, detailRetry]);
 
@@ -445,11 +488,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
         setDetail(updated);
         onItemPatched?.(updated);
         onMutated({ structural: patch.takenAt !== undefined || patch.estimatedDate !== undefined });
+      } catch (err) {
+        onNotify?.((err as Error).message || '保存更改失败');
       } finally {
         setSavingMeta(false);
       }
     },
-    [currentItem, shareToken, onMutated, onItemPatched],
+    [currentItem, shareToken, onMutated, onItemPatched, onNotify],
   );
 
   const applyBatch = useCallback(
@@ -458,27 +503,34 @@ export const Lightbox: React.FC<LightboxProps> = ({
       extra?: { albumId?: number; tagPath?: string; rating?: number },
     ) => {
       if (!currentItem || shareToken) return;
-      await api.batchMedia({
-        mediaIds: [currentItem.id],
-        action,
-        ...extra,
-      });
-      if (action === 'trash') {
-        const nextItem =
-          items[currentIndex + 1] ?? items[currentIndex - 1] ?? null;
-        onItemTrashed?.(currentItem.id);
-        onMutated({ structural: false });
-        if (nextItem && nextItem.id !== currentItem.id) {
-          onChangeId(nextItem.id);
-        } else {
-          onClose();
+      const targetId = currentItem.id;
+      const nextItem =
+        action === 'trash'
+          ? items[currentIndex + 1] ?? items[currentIndex - 1] ?? null
+          : null;
+      try {
+        await api.batchMedia({
+          mediaIds: [targetId],
+          action,
+          ...extra,
+        });
+        if (action === 'trash') {
+          onItemTrashed?.(targetId);
+          onMutated({ structural: false });
+          if (nextItem && nextItem.id !== targetId) {
+            onChangeId(nextItem.id);
+          } else {
+            onClose();
+          }
+          return;
         }
-        return;
+        const refreshed = await api.getMediaDetail(targetId);
+        setDetail(refreshed);
+        onItemPatched?.(refreshed);
+        onMutated({ structural: false });
+      } catch (err) {
+        onNotify?.((err as Error).message || '操作失败，请重试');
       }
-      const refreshed = await api.getMediaDetail(currentItem.id);
-      setDetail(refreshed);
-      onItemPatched?.(refreshed);
-      onMutated({ structural: false });
     },
     [
       currentItem,
@@ -490,6 +542,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
       onItemTrashed,
       onChangeId,
       onClose,
+      onNotify,
     ],
   );
 
@@ -683,6 +736,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (infoOpen && window.innerWidth < 768) {
+          setInfoOpen(false);
+          return;
+        }
         onClose();
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
@@ -808,14 +865,15 @@ export const Lightbox: React.FC<LightboxProps> = ({
   if (!currentItem) return null;
 
   const isFav = detail?.isFavorite ?? currentItem.isFavorite;
+  const isOrg = detail?.isOrganized ?? currentItem.isOrganized;
   const rating = detail?.rating ?? currentItem.rating;
   const effectiveMtime = detail?.mtimeMs ?? currentItem.mtimeMs;
   const canViewOriginal = !shareToken || allowDownload;
-  const smFallbackSrc = mediaThumbSmUrl(
-    currentItem.id,
-    shareToken,
-    effectiveMtime,
-  );
+  const smFallbackSrc =
+    (!shareToken
+      ? sharedSmallThumbCache.getObjectUrl(currentItem.id, effectiveMtime)
+      : null) ??
+    mediaThumbSmUrl(currentItem.id, shareToken, effectiveMtime);
   const imgSrc =
     showOriginal && canViewOriginal
       ? mediaOriginalUrl(currentItem.id, false, shareToken, effectiveMtime)
@@ -826,8 +884,18 @@ export const Lightbox: React.FC<LightboxProps> = ({
     effectiveMtime,
   );
 
+  const backdropOpacity = Math.max(0.35, 0.95 - (Math.max(0, dismissDragY) / 360) * 0.6);
+
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="照片详情" tabIndex={-1} className="fixed inset-0 z-50 bg-black/95 text-white flex select-none">
+    <div
+      ref={modalRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label="照片详情"
+      tabIndex={-1}
+      style={{ backgroundColor: `rgba(0, 0, 0, ${backdropOpacity})` }}
+      className="fixed inset-0 z-50 text-white flex select-none"
+    >
       {/* Main Theater */}
       <div className="relative flex-1 flex flex-col min-w-0">
         {/* Top Overlay Bar */}
@@ -1236,21 +1304,42 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
         {/* Media Viewport */}
         <div
+          ref={stageRef}
           className="flex-1 relative flex items-center justify-center overflow-hidden touch-none"
           onTouchStart={(e) => {
             if (cropModeOpen) return;
+            if (liveLongPressRef.current !== null) {
+              window.clearTimeout(liveLongPressRef.current);
+              liveLongPressRef.current = null;
+            }
             if (e.touches.length === 2 && currentItem.mediaType === 'photo') {
               swipeStartRef.current = null;
+              zoomTouchStartRef.current = null;
+              setDismissDragY(0);
               dragRef.current.dragging = false;
               pinchRef.current = {
                 startDist: Math.max(10, touchDistance(e.touches[0], e.touches[1])),
                 startScale: scale,
               };
-            } else if (e.touches.length === 1 && scale === 1) {
-              swipeStartRef.current = {
-                x: e.touches[0].clientX,
-                y: e.touches[0].clientY,
-              };
+            } else if (e.touches.length === 1) {
+              const t = e.touches[0];
+              if (scale === 1) {
+                zoomTouchStartRef.current = null;
+                swipeStartRef.current = { x: t.clientX, y: t.clientY };
+                if (
+                  currentItem.mediaType === 'photo' &&
+                  currentItem.hasLivePhoto &&
+                  !playingLive
+                ) {
+                  liveLongPressRef.current = window.setTimeout(() => {
+                    liveLongPressRef.current = null;
+                    setLiveTranscode(false);
+                    setPlayingLive(true);
+                  }, 380);
+                }
+              } else {
+                zoomTouchStartRef.current = { x: t.clientX, y: t.clientY };
+              }
             }
           }}
           onTouchMove={(e) => {
@@ -1271,32 +1360,102 @@ export const Lightbox: React.FC<LightboxProps> = ({
               );
               setScale(nextScale);
               if (nextScale === 1) setPan({ x: 0, y: 0 });
+              return;
+            }
+            if (e.touches.length === 1 && swipeStartRef.current && scale === 1) {
+              const dx = e.touches[0].clientX - swipeStartRef.current.x;
+              const dy = e.touches[0].clientY - swipeStartRef.current.y;
+              if (Math.hypot(dx, dy) > 10 && liveLongPressRef.current !== null) {
+                window.clearTimeout(liveLongPressRef.current);
+                liveLongPressRef.current = null;
+              }
+              if (!infoOpen && dy > 14 && dy > Math.abs(dx) * 1.25) {
+                setDismissDragY(Math.min(240, dy));
+              } else if (dismissDragY !== 0) {
+                setDismissDragY(0);
+              }
             }
           }}
           onTouchEnd={(e) => {
+            if (liveLongPressRef.current !== null) {
+              window.clearTimeout(liveLongPressRef.current);
+              liveLongPressRef.current = null;
+            }
             if (e.touches.length < 2) {
               pinchRef.current = null;
             }
-            if (cropModeOpen || !swipeStartRef.current || scale > 1) return;
-            const dx = e.changedTouches[0].clientX - swipeStartRef.current.x;
-            const dy = e.changedTouches[0].clientY - swipeStartRef.current.y;
-            swipeStartRef.current = null;
-            if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-              if (dx > 0) goPrev();
-              else goNext();
+            if (cropModeOpen) {
+              setDismissDragY(0);
+              return;
+            }
+            const touch = e.changedTouches[0];
+            if (!touch) {
+              setDismissDragY(0);
+              return;
+            }
+            if (swipeStartRef.current && scale === 1) {
+              const dx = touch.clientX - swipeStartRef.current.x;
+              const dy = touch.clientY - swipeStartRef.current.y;
+              swipeStartRef.current = null;
+              if (!infoOpen && dy > 95 && dy > Math.abs(dx) * 1.35) {
+                setDismissDragY(0);
+                onClose();
+                return;
+              }
+              setDismissDragY(0);
+              if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                if (dx > 0) goPrev();
+                else goNext();
+                lastTapRef.current = null;
+                return;
+              }
+              if (
+                Math.hypot(dx, dy) < 12 &&
+                currentItem.mediaType === 'photo' &&
+                !(e.target as HTMLElement | null)?.closest('button, a, video, input, select')
+              ) {
+                const nowTap = { time: Date.now(), x: touch.clientX, y: touch.clientY };
+                if (isDoubleTap(lastTapRef.current, nowTap)) {
+                  lastTapRef.current = null;
+                  setScale(2.2);
+                } else {
+                  lastTapRef.current = nowTap;
+                }
+              }
+            } else if (
+              scale > 1 &&
+              e.touches.length === 0 &&
+              currentItem.mediaType === 'photo' &&
+              !(e.target as HTMLElement | null)?.closest('button, a, video, input, select')
+            ) {
+              const startPos = zoomTouchStartRef.current;
+              zoomTouchStartRef.current = null;
+              const moved = startPos
+                ? Math.hypot(touch.clientX - startPos.x, touch.clientY - startPos.y)
+                : 0;
+              if (moved < 12) {
+                const nowTap = { time: Date.now(), x: touch.clientX, y: touch.clientY };
+                if (isDoubleTap(lastTapRef.current, nowTap)) {
+                  lastTapRef.current = null;
+                  setScale(1);
+                  setPan({ x: 0, y: 0 });
+                } else {
+                  lastTapRef.current = nowTap;
+                }
+              } else {
+                lastTapRef.current = null;
+              }
             }
           }}
-          onWheel={(e) => {
-            if (cropModeOpen || currentItem.mediaType !== 'photo') return;
-            if (e.ctrlKey || e.metaKey || scale > 1 || e.altKey) {
-              e.preventDefault();
-              setScale((prev) => {
-                const delta = e.deltaY < 0 ? 0.25 : -0.25;
-                const next = Math.min(5, Math.max(1, prev + delta));
-                if (next === 1) setPan({ x: 0, y: 0 });
-                return next;
-              });
+          onTouchCancel={() => {
+            if (liveLongPressRef.current !== null) {
+              window.clearTimeout(liveLongPressRef.current);
+              liveLongPressRef.current = null;
             }
+            swipeStartRef.current = null;
+            zoomTouchStartRef.current = null;
+            pinchRef.current = null;
+            setDismissDragY(0);
           }}
           onPointerDown={(e) => {
             if (
@@ -1321,9 +1480,15 @@ export const Lightbox: React.FC<LightboxProps> = ({
           }}
           onPointerMove={(e) => {
             if (!dragRef.current.dragging || pinchRef.current) return;
+            const stageW = stageRef.current?.clientWidth ?? window.innerWidth;
+            const stageH = stageRef.current?.clientHeight ?? window.innerHeight;
+            const maxX = Math.max(0, ((scale - 1) * stageW) / 2);
+            const maxY = Math.max(0, ((scale - 1) * stageH) / 2);
+            const rawX = dragRef.current.origX + (e.clientX - dragRef.current.startX);
+            const rawY = dragRef.current.origY + (e.clientY - dragRef.current.startY);
             setPan({
-              x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
-              y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+              x: Math.max(-maxX, Math.min(maxX, rawX)),
+              y: Math.max(-maxY, Math.min(maxY, rawY)),
             });
           }}
           onPointerUp={(e) => {
@@ -1516,7 +1681,15 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 }
               }}
               style={{
-                transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
+                transform: `translate(${pan.x}px, ${pan.y + dismissDragY}px) scale(${
+                  dismissDragY > 0
+                    ? Math.max(0.84, 1 - dismissDragY / 700)
+                    : scale
+                })`,
+                transition:
+                  dismissDragY === 0 && !dragRef.current.dragging && !pinchRef.current
+                    ? 'transform 160ms ease-out'
+                    : 'none',
               }}
             >
               {/* Progressive cached small thumbnail backdrop prevents black flicker while 1800px RAW/HEIC preview loads */}
@@ -1723,9 +1896,9 @@ export const Lightbox: React.FC<LightboxProps> = ({
           )}
         </div>
 
-        {/* Bottom Keyboard Culling Bar */}
+        {/* Bottom Keyboard / Mobile Quick Culling Bar */}
         {!shareToken && (
-          <div className="px-4 py-2.5 bg-gradient-to-t from-black/80 to-transparent flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
+          <div className="px-4 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
             <div className="flex items-center gap-1">
               {!readOnly ? (
                 [1, 2, 3, 4, 5].map((star) => (
@@ -1737,7 +1910,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                         rating: rating === star ? 0 : star,
                       })
                     }
-                    className="p-1 hover:scale-110 transition-transform"
+                    className="p-1.5 sm:p-1 hover:scale-110 transition-transform"
                     title={`设为 ${star} 星 (快捷键 ${star})`}
                   >
                     <Star
@@ -1766,6 +1939,67 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 <span className="text-[11px] text-zinc-500">只读浏览模式</span>
               )}
             </div>
+
+            {!readOnly && (
+              <div className="flex md:hidden items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void applySingleUpdate({ isFavorite: !isFav })}
+                  aria-label={isFav ? '取消收藏' : '收藏'}
+                  className={`p-2 rounded-full transition-colors ${
+                    isFav
+                      ? 'bg-rose-500/25 text-rose-400'
+                      : 'bg-white/10 text-zinc-200'
+                  }`}
+                >
+                  <Heart className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void applySingleUpdate({ isOrganized: !isOrg })
+                  }
+                  aria-label={isOrg ? '移回待整理' : '标记已整理'}
+                  className={`p-2 rounded-full transition-colors ${
+                    isOrg
+                      ? 'bg-emerald-500/25 text-emerald-400'
+                      : 'bg-white/10 text-zinc-200'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                </button>
+                {currentItem.mediaType === 'photo' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSlideshowPlaying(false);
+                      setPlayingLive(false);
+                      setCropModeOpen(true);
+                    }}
+                    aria-label="裁剪与翻转"
+                    className="p-2 rounded-full bg-white/10 text-zinc-200"
+                  >
+                    <Crop className="w-4 h-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setInfoOpen(true)}
+                  aria-label="整理与相册目录"
+                  className="p-2 rounded-full bg-white/10 text-zinc-200"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void applyBatch('trash')}
+                  aria-label="移入回收站"
+                  className="p-2 rounded-full bg-rose-600/25 text-rose-400"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            )}
 
             <div className="hidden md:flex items-center gap-4 text-[11px] text-zinc-400">
               <span>←/→ 切换</span>
@@ -1797,9 +2031,9 @@ export const Lightbox: React.FC<LightboxProps> = ({
         )}
       </div>
 
-      {/* Right EXIF & Organization Drawer */}
+      {/* Right EXIF & Organization Drawer (full overlay on narrow mobile screens) */}
       {infoOpen && !shareToken && (
-        <aside className="w-80 sm:w-96 bg-zinc-900 border-l border-zinc-800 h-full overflow-y-auto p-4 space-y-5 text-xs">
+        <aside className="fixed inset-0 z-40 w-full sm:static sm:z-auto sm:w-96 bg-zinc-900 sm:border-l border-zinc-800 h-full overflow-y-auto p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] space-y-5 text-xs">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold">整理与拍摄参数</h3>
             <button
@@ -2035,8 +2269,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       disabled={savingMeta}
                       onClick={() => {
                         if (!dateDraft) return;
+                        const parsedDate = new Date(dateDraft);
+                        if (!Number.isFinite(parsedDate.getTime())) {
+                          onNotify?.('请输入有效的日期与时间');
+                          return;
+                        }
                         void applySingleUpdate({
-                          takenAt: new Date(dateDraft).toISOString(),
+                          takenAt: parsedDate.toISOString(),
                         });
                       }}
                       className="px-2.5 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600"

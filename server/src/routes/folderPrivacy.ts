@@ -1,12 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
-import { toNumber } from '../db/connection.js';
+import { toNumber, withTransaction } from '../db/connection.js';
 import {
   buildFolderAlbumTrees,
   FolderOperationError,
   invalidateFolderTreeCache,
-  normalizeFolderPath,
 } from '../media/folderAlbums.js';
 import {
   buildUnlockCookieValue,
@@ -22,6 +21,7 @@ import {
   getUnlockSubjectKey,
   isCaseInsensitiveDirectory,
   isLibraryCaseInsensitive,
+  isUnlockedKeyUnderFolder,
   listFolderPrivacyRules,
   revokeFolderUnlocks,
   setRequestUnlockedFolders,
@@ -29,6 +29,7 @@ import {
 import {
   extractClientIp,
   hashSecretAsync,
+  MAX_SECRET_LENGTH,
   SlidingWindowRateLimiter,
   verifySecretAsync,
 } from '../services/cryptoAuth.js';
@@ -41,6 +42,7 @@ import {
 } from './auth.js';
 
 const unlockLimiter = new SlidingWindowRateLimiter(10, 5 * 60_000);
+const unlockIpLimiter = new SlidingWindowRateLimiter(30, 5 * 60_000);
 
 function getClientIp(req: FastifyRequest, cfg: AppConfig): string {
   return extractClientIp(req, cfg);
@@ -58,13 +60,16 @@ function setUnlockCookie(
   unlocked: Set<string>,
   adminSecret: string,
   newlyVerifiedKey?: string,
+  revokePrevious = true,
 ): void {
   const subject = getRequestSubjectKey(req);
   if (!folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
     unlocked.clear();
     if (newlyVerifiedKey) unlocked.add(newlyVerifiedKey);
   }
-  revokeFolderUnlocks(db, subject);
+  if (revokePrevious) {
+    revokeFolderUnlocks(db, subject);
+  }
   const cookieVal = buildUnlockCookieValue(unlocked, db, adminSecret, subject);
   setRequestUnlockedFolders(req, unlocked);
   const secure = isSecureRequest(req, cfg);
@@ -158,7 +163,7 @@ export function registerFolderPrivacyRoutes(
       newPasscode?: string;
       forceAdminReset?: boolean;
     };
-  }>('/api/folder-privacy/rule', async (req, reply) => {
+  }>('/api/folder-privacy/rule', { bodyLimit: 8 * 1024 }, async (req, reply) => {
     const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
     const allowed = getAllowedLibraryIds(req);
     if (role !== 'admin' || allowed !== null) {
@@ -263,47 +268,53 @@ export function registerFolderPrivacyRoutes(
       return reply.code(409).send({ error: '文件夹隐私规则已更改，请重试' });
     }
     const caseInsensitive = isCaseInsensitiveDirectory(libRow.root_path);
-    if (!nextExcluded && !nextLockHash) {
-      if (caseInsensitive) {
-        if (existing) db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
+    withTransaction(db, () => {
+      if (!nextExcluded && !nextLockHash) {
+        if (caseInsensitive) {
+          if (existing) db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
+        } else {
+          db.prepare(
+            'DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?',
+          ).run(libraryId, folderPath);
+        }
       } else {
+        if (caseInsensitive && existing && existing.folderPath !== folderPath) {
+          db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
+        }
         db.prepare(
-          'DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?',
-        ).run(libraryId, folderPath);
+          `
+          INSERT INTO folder_privacy (library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(library_id, folder_path) DO UPDATE SET
+            is_excluded = excluded.is_excluded,
+            lock_passcode_hash = excluded.lock_passcode_hash,
+            lock_updated_at = excluded.lock_updated_at,
+            updated_at = excluded.updated_at
+          `,
+        ).run(
+          libraryId,
+          folderPath,
+          nextExcluded ? 1 : 0,
+          nextLockHash,
+          nextLockUpdatedAt,
+          nowIso,
+        );
       }
-    } else {
-      if (caseInsensitive && existing && existing.folderPath !== folderPath) {
-        db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
-      }
-      db.prepare(
-        `
-        INSERT INTO folder_privacy (library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(library_id, folder_path) DO UPDATE SET
-          is_excluded = excluded.is_excluded,
-          lock_passcode_hash = excluded.lock_passcode_hash,
-          lock_updated_at = excluded.lock_updated_at,
-          updated_at = excluded.updated_at
-        `,
-      ).run(
-        libraryId,
-        folderPath,
-        nextExcluded ? 1 : 0,
-        nextLockHash,
-        nextLockUpdatedAt,
-        nowIso,
-      );
-    }
+    });
 
     invalidateFolderTreeCache(libRow.root_path);
-    setUnlockCookie(
-      reply,
-      req,
-      db,
-      cfg,
-      unlocked,
-      adminSecret,
-    );
+    if (lockAction !== undefined || (existing && existing.folderPath !== folderPath)) {
+      setUnlockCookie(
+        reply,
+        req,
+        db,
+        cfg,
+        unlocked,
+        adminSecret,
+        undefined,
+        true,
+      );
+    }
 
     const rules = buildRuleItems(db, unlocked, allowed);
     const libraries = await getScopedTrees(db, req, unlocked);
@@ -318,7 +329,7 @@ export function registerFolderPrivacyRoutes(
   // Unlock a locked folder for current browser session
   app.post<{
     Body: { libraryId: number; folderPath?: string; passcode: string };
-  }>('/api/folder-privacy/unlock', async (req, reply) => {
+  }>('/api/folder-privacy/unlock', { bodyLimit: 8 * 1024 }, async (req, reply) => {
     const libraryId = Number(req.body?.libraryId);
     if (!Number.isInteger(libraryId) || libraryId <= 0) {
       return reply.code(400).send({ error: '无效的图库 ID' });
@@ -344,15 +355,26 @@ export function registerFolderPrivacyRoutes(
       return { ok: true, unlocked: true, libraries };
     }
 
-    const rateKey = `${getClientIp(req, cfg)}::${folderPrivacyKey(blocking.libraryId, blocking.folderPath)}`;
+    const clientIp = getClientIp(req, cfg);
+    const releaseIpAttempt = unlockIpLimiter.reserve(clientIp);
+    if (!releaseIpAttempt) {
+      return reply.code(429).send({
+        error: '密码错误次数过多，请 5 分钟后再试',
+      });
+    }
+    const rateKey = `${clientIp}::${folderPrivacyKey(blocking.libraryId, blocking.folderPath)}`;
     const releaseAttempt = unlockLimiter.reserve(rateKey);
     if (!releaseAttempt) {
+      releaseIpAttempt();
       return reply.code(429).send({
         error: '密码错误次数过多，请 5 分钟后再试',
       });
     }
 
     const passcode = String(req.body?.passcode ?? '');
+    if (passcode.length > MAX_SECRET_LENGTH) {
+      return reply.code(401).send({ error: '文件夹密码不正确' });
+    }
     const valid = await verifySecretAsync(passcode, blocking.lockPasscodeHash);
     if (!valid) {
       return reply.code(401).send({ error: '文件夹密码不正确' });
@@ -368,6 +390,7 @@ export function registerFolderPrivacyRoutes(
       return reply.code(409).send({ error: '文件夹密码已更改，请重试' });
     }
     releaseAttempt();
+    releaseIpAttempt();
     const verifiedKey = folderPrivacyKey(blocking.libraryId, blocking.folderPath);
     unlocked.add(verifiedKey);
     setUnlockCookie(
@@ -378,6 +401,7 @@ export function registerFolderPrivacyRoutes(
       unlocked,
       adminSecret,
       verifiedKey,
+      false,
     );
 
     const libraries = await getScopedTrees(db, req, unlocked);
@@ -418,16 +442,9 @@ export function registerFolderPrivacyRoutes(
         return reply.code(400).send({ error: '文件夹路径不合法' });
       }
       const ci = isLibraryCaseInsensitive(db, libraryId);
-      // Lock the exact folder and any unlocked nested descendants inside it
-      const exactKey = folderPrivacyKey(libraryId, folderPath);
-      const prefix = folderPath ? `${libraryId}::${folderPath}/` : `${libraryId}::`;
+      // Lock the exact folder and any unlocked nested descendants inside it (using Unicode privacyCaseFold)
       for (const k of Array.from(unlocked)) {
-        if (
-          ci
-            ? k.toLowerCase() === exactKey.toLowerCase() ||
-              k.toLowerCase().startsWith(prefix.toLowerCase())
-            : k === exactKey || k.startsWith(prefix)
-        ) {
+        if (isUnlockedKeyUnderFolder(k, libraryId, folderPath, ci)) {
           unlocked.delete(k);
         }
       }

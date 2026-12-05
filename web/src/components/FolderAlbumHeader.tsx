@@ -5,6 +5,7 @@ import {
   EyeOff,
   Folder,
   FolderPlus,
+  Layers,
   Lock,
   Share2,
   ShieldCheck,
@@ -37,6 +38,8 @@ interface FolderAlbumHeaderProps {
   canShareAlbum: boolean;
   onSelectFolder: (folder: ActiveFolderSelection) => void;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
+  onOpenInboxTriage?: () => void;
+  inboxCount?: number;
   onExportCurrent: () => void;
   onShareAlbum: (albumId: number, name: string) => void;
   onShareFolder: (libraryId: number, folderPath: string, title: string) => void;
@@ -79,6 +82,8 @@ export const FolderAlbumHeader: React.FC<FolderAlbumHeaderProps> = ({
   canShareAlbum,
   onSelectFolder,
   onOpenLightbox,
+  onOpenInboxTriage,
+  inboxCount = 0,
   onExportCurrent,
   onShareAlbum,
   onShareFolder,
@@ -99,6 +104,31 @@ export const FolderAlbumHeader: React.FC<FolderAlbumHeaderProps> = ({
         isNearbyFallback={memoriesFallback}
         onOpenLightbox={onOpenLightbox}
       />
+    );
+  }
+
+  if (section === 'inbox' && canEdit && inboxCount > 0 && onOpenInboxTriage) {
+    return (
+      <div className="pt-4 pb-2">
+        <div className="rounded-2xl border border-blue-200/80 dark:border-blue-500/30 bg-gradient-to-r from-blue-50/90 to-indigo-50/70 dark:from-blue-950/35 dark:to-indigo-950/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+              <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <span>还有 {inboxCount.toLocaleString()} 项新照片待整理</span>
+            </div>
+            <div className="text-[11px] text-zinc-600 dark:text-zinc-300">
+              开启单手卡片模式：右滑保留、上滑回收站、一键收藏或移入常用相册，支持随时撤销
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenInboxTriage}
+            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-95 transition-all text-white text-xs font-semibold shadow-sm shrink-0"
+          >
+            开始快速挑片
+          </button>
+        </div>
+      </div>
     );
   }
 

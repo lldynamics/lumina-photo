@@ -4,6 +4,7 @@ import path from 'node:path';
 import trash from 'trash';
 import { moveDirectoryAndRecord, transferMediaFiles } from './fileTransfer.js';
 import { atomicFileOps } from './atomicFile.js';
+import { privacyCaseFold } from '../db/privacyCaseFold.js';
 
 export class UnsafePathError extends Error {
   statusCode = 403;
@@ -28,12 +29,20 @@ function canonicalTarget(target: string): string {
       }
       throw err;
     }
-    return path.resolve(fs.realpathSync(probe), path.relative(probe, absolute));
+    return path.resolve(fs.realpathSync.native(probe), path.relative(probe, absolute));
   }
 }
 
 function isInside(root: string, target: string, exact: boolean) {
-  const rel = path.relative(root, target);
+  const normRoot =
+    process.platform === 'darwin' || process.platform === 'win32'
+      ? privacyCaseFold(root)
+      : root;
+  const normTarget =
+    process.platform === 'darwin' || process.platform === 'win32'
+      ? privacyCaseFold(target)
+      : target;
+  const rel = path.relative(normRoot, normTarget);
   return rel === '' ? exact : rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 

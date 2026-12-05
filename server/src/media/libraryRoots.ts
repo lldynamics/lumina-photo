@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import fsPromises from 'node:fs/promises';
+import { execFile, execFileSync } from 'node:child_process';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
@@ -7,14 +8,68 @@ import { toNumber } from '../db/connection.js';
 // BSD device numbers are recycled on eject. A newly attached disk gets a new
 // devfs node even when both its BSD name and the filesystem's root inode are reused.
 const macDevices = new Map<bigint, { path: string; inode: bigint; volume: string }>();
+const NONBLOCK_SOFT_TTL_MS = 1500;
+const NONBLOCK_HARD_TTL_MS = 10_000;
+const macNonBlockDevices = new Map<
+  bigint,
+  { volume: string; softExpiresAt: number; hardExpiresAt: number }
+>();
+const macRefreshInFlight = new Set<bigint>();
+
+function refreshMacNonBlockAsync(root: string, device: bigint): void {
+  if (macRefreshInFlight.has(device)) return;
+  macRefreshInFlight.add(device);
+  execFile(
+    '/usr/bin/stat',
+    ['-f', '%Sd', root],
+    { encoding: 'utf8', timeout: 2000 },
+    (err, stdout) => {
+      macRefreshInFlight.delete(device);
+      if (err) {
+        macNonBlockDevices.delete(device);
+        return;
+      }
+      const name = String(stdout ?? '').trim();
+      if (/^disk\d+(?:s\d+)*$/.test(name)) {
+        // Now backed by a real block device -> drop non-block entry so next call probes devfs
+        macNonBlockDevices.delete(device);
+        return;
+      }
+      const now = Date.now();
+      macNonBlockDevices.set(device, {
+        volume: String(device),
+        softExpiresAt: now + NONBLOCK_SOFT_TTL_MS,
+        hardExpiresAt: now + NONBLOCK_HARD_TTL_MS,
+      });
+    },
+  );
+}
 
 function macVolume(root: string, device: bigint): string {
   const cached = macDevices.get(device);
   if (cached && fs.statSync(cached.path, { bigint: true, throwIfNoEntry: false })?.ino === cached.inode) {
     return cached.volume;
   }
-  const name = execFileSync('/usr/bin/stat', ['-f', '%Sd', root], { encoding: 'utf8' }).trim();
-  if (!/^disk\d+(?:s\d+)*$/.test(name)) return String(device);
+  const now = Date.now();
+  const nonBlock = macNonBlockDevices.get(device);
+  if (nonBlock) {
+    if (now < nonBlock.softExpiresAt) return nonBlock.volume;
+    if (now < nonBlock.hardExpiresAt) {
+      refreshMacNonBlockAsync(root, device);
+      return nonBlock.volume;
+    }
+  }
+  const name = execFileSync('/usr/bin/stat', ['-f', '%Sd', root], { encoding: 'utf8', timeout: 2000 }).trim();
+  if (!/^disk\d+(?:s\d+)*$/.test(name)) {
+    const volume = String(device);
+    macNonBlockDevices.set(device, {
+      volume,
+      softExpiresAt: now + NONBLOCK_SOFT_TTL_MS,
+      hardExpiresAt: now + NONBLOCK_HARD_TTL_MS,
+    });
+    return volume;
+  }
+  macNonBlockDevices.delete(device);
   const node = path.join('/dev', name);
   const entry = fs.statSync(node, { bigint: true });
   if (entry.rdev !== device) throw new Error('挂载设备已改变');
@@ -30,12 +85,67 @@ function macVolume(root: string, device: bigint): string {
   return volume;
 }
 
-const LINUX_NONBLOCK_CACHE_TTL_MS = 1500;
 const linuxDevices = new Map<
   bigint,
-  { mount: string; volume: string; expiresAt: number }
+  { mount: string; volume: string; softExpiresAt: number; hardExpiresAt: number }
 >();
+const linuxRefreshInFlight = new Set<bigint>();
 let linuxBootId: string;
+
+function refreshLinuxNonBlockAsync(root: string, device: bigint, expectedMount: string): void {
+  if (linuxRefreshInFlight.has(device)) return;
+  linuxRefreshInFlight.add(device);
+  void (async () => {
+    let handle: fsPromises.FileHandle | null = null;
+    try {
+      handle = await fsPromises.open(
+        root,
+        fs.constants.O_RDONLY | fs.constants.O_DIRECTORY,
+      );
+      if ((await handle.stat({ bigint: true })).dev !== device) {
+        linuxDevices.delete(device);
+        return;
+      }
+      const info = await fsPromises.readFile(`/proc/self/fdinfo/${handle.fd}`, 'utf8');
+      const mountId = /^mnt_id:\s*(\d+)$/m.exec(info)?.[1];
+      if (`${mountId}/` !== expectedMount) {
+        linuxDevices.delete(device);
+        return;
+      }
+      const out = await new Promise<string>((resolve, reject) => {
+        execFile(
+          '/usr/bin/stat',
+          ['-f', '-c', '%t %i', '/proc/self/fd/3'],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore', handle!.fd], timeout: 2000 } as Parameters<typeof execFile>[2],
+          (err, stdout) => {
+            if (err) reject(err);
+            else resolve(String(stdout ?? ''));
+          },
+        );
+      });
+      const [type, id] = out.trim().split(/\s+/);
+      if (!/^[0-9a-f]+$/i.test(type) || !/^[0-9a-f]+$/i.test(id)) {
+        linuxDevices.delete(device);
+        return;
+      }
+      linuxBootId ??= fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      const volume = ['ef53', '58465342', '9123683e'].includes(type.toLowerCase()) && !/^0+$/.test(id)
+        ? `fsid-${type}-${id}` : `mount-${linuxBootId}-${mountId}-${id}`;
+      const now = Date.now();
+      linuxDevices.set(device, {
+        mount: expectedMount,
+        volume,
+        softExpiresAt: now + NONBLOCK_SOFT_TTL_MS,
+        hardExpiresAt: now + NONBLOCK_HARD_TTL_MS,
+      });
+    } catch {
+      linuxDevices.delete(device);
+    } finally {
+      await handle?.close().catch(() => {});
+      linuxRefreshInFlight.delete(device);
+    }
+  })();
+}
 
 function linuxVolume(root: string, device: bigint) {
   // Linux can recycle both mnt_id and dev_t immediately. diskseq changes when a
@@ -58,7 +168,13 @@ function linuxVolume(root: string, device: bigint) {
     const mount = `${mountId}/${sequence ?? ''}`;
     const now = Date.now();
     const cached = linuxDevices.get(device);
-    if (cached && cached.mount === mount && now < cached.expiresAt) return cached;
+    if (cached && cached.mount === mount) {
+      if (now < cached.softExpiresAt) return cached;
+      if (!sequence && now < cached.hardExpiresAt) {
+        refreshLinuxNonBlockAsync(root, device, mount);
+        return cached;
+      }
+    }
     // Query the mounted superblock itself. udev's by-uuid symlinks may still describe
     // the ejected disk immediately after a swap. Pass the open directory to stat.
     const [type, id] = execFileSync('/usr/bin/stat', ['-f', '-c', '%t %i', '/proc/self/fd/3'],
@@ -71,7 +187,8 @@ function linuxVolume(root: string, device: bigint) {
     const entry = {
       mount,
       volume,
-      expiresAt: sequence ? Number.POSITIVE_INFINITY : now + LINUX_NONBLOCK_CACHE_TTL_MS,
+      softExpiresAt: sequence ? Number.POSITIVE_INFINITY : now + NONBLOCK_SOFT_TTL_MS,
+      hardExpiresAt: sequence ? Number.POSITIVE_INFINITY : now + NONBLOCK_HARD_TTL_MS,
     };
     linuxDevices.set(device, entry);
     return entry;
@@ -108,7 +225,7 @@ export function rootAttachment(root: string): string | null {
 export function retainedFileLookup(db: DatabaseSync, excluded: Set<number>) {
   const roots = db.prepare('SELECT id, root_path FROM libraries').all().map(row => {
     const root = String(row.root_path);
-    return { id: toNumber(row.id), path: fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root) };
+    return { id: toNumber(row.id), path: fs.existsSync(root) ? fs.realpathSync.native(root) : path.resolve(root) };
   });
   const query = db.prepare(`SELECT id FROM media WHERE library_id = ? AND rel_path = ?
     UNION SELECT id FROM media WHERE library_id = ? AND live_photo_rel_path = ?`);

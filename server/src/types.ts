@@ -56,6 +56,7 @@ export interface HistoricalDatePatch {
 
 export interface MediaMetadataPatch extends HistoricalDatePatch {
   isFavorite?: boolean;
+  isOrganized?: boolean;
   rating?: number;
   notes?: string | null;
   takenAt?: string;
@@ -164,6 +165,7 @@ export interface TimelineBucket {
   videoCount: number;
   latestTakenAtTs: number;
   earliestTakenAtTs: number;
+  sumAspectRatio?: number;
 }
 
 export interface TimelineBucketsResponse {
@@ -174,6 +176,45 @@ export interface TimelineBucketsResponse {
     libraryId: number;
     folderPath: string;
   } | null;
+}
+
+export type TimelineGroupBy = 'month' | 'day';
+
+export interface TimelineSkeletonHeader {
+  version: 1;
+  mode: 'full' | 'fallback';
+  groupBy?: TimelineGroupBy;
+  totalCount: number;
+  buckets: TimelineBucket[];
+  locked?: boolean;
+  lockedBy?: {
+    libraryId: number;
+    folderPath: string;
+  } | null;
+}
+
+export interface TimelineSkeletonData {
+  header: TimelineSkeletonHeader;
+  ids: Uint32Array;
+  ratios: Uint16Array;
+}
+
+export interface TimelineItemsResponse {
+  items: MediaItem[];
+}
+
+export type ThumbBatchItemStatus = 'ok' | 'pending' | 'denied' | 'missing';
+
+export interface ThumbBatchEntryMeta {
+  id: number;
+  mtimeMs: number;
+  byteLength: number;
+  status: ThumbBatchItemStatus;
+}
+
+export interface ThumbBatchHeader {
+  version: 1;
+  items: ThumbBatchEntryMeta[];
 }
 
 export interface MediaFilterParams {
@@ -462,6 +503,7 @@ export interface ImportResult {
   totalScanned: number;
   importedCount: number;
   duplicateCount: number;
+  trashedDuplicateCount?: number;
   skippedUnsupported: number;
   unsupportedFiles: string[];
   errorCount: number;
@@ -511,6 +553,8 @@ export type BatchActionType =
   | 'removeFromAlbum'
   | 'addTag'
   | 'removeTag'
+  | 'markOrganized'
+  | 'unmarkOrganized'
   | 'trash'
   | 'restore';
 
@@ -781,4 +825,79 @@ export interface BackupRestoreResult {
   restoredFaces: number;
   skippedFaces: number;
   safetyBackupFilename: string;
+}
+
+export type IngestStructureMode = 'flat' | 'preserve' | 'by_month';
+export type IngestDuplicateAction = 'keep' | 'trash';
+
+export interface IngestRunLogItem {
+  id: number;
+  watcherId: number;
+  ranAt: string;
+  status: string;
+  importedCount: number;
+  duplicateCount: number;
+  trashedDuplicateCount: number;
+  errorCount: number;
+  importedBytes: number;
+  errorMessage: string | null;
+}
+
+export interface IngestWatcher {
+  id: number;
+  name: string;
+  sourcePath: string;
+  targetLibraryId: number;
+  targetLibraryName: string;
+  targetFolderPath: string;
+  structureMode: IngestStructureMode;
+  duplicateAction: IngestDuplicateAction;
+  autoIndexAi: boolean;
+  enabled: boolean;
+  isSourceOnline: boolean;
+  isTargetOnline: boolean;
+  isRunning: boolean;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  lastError: string | null;
+  totalImported: number;
+  totalDuplicates: number;
+  recentRuns?: IngestRunLogItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IngestWatcherCreateRequest {
+  name?: string;
+  sourcePath: string;
+  targetLibraryId: number;
+  targetFolderPath?: string;
+  structureMode?: IngestStructureMode;
+  duplicateAction?: IngestDuplicateAction;
+  autoIndexAi?: boolean;
+  enabled?: boolean;
+}
+
+export interface IngestWatcherUpdateRequest {
+  name?: string;
+  targetLibraryId?: number;
+  targetFolderPath?: string;
+  structureMode?: IngestStructureMode;
+  duplicateAction?: IngestDuplicateAction;
+  autoIndexAi?: boolean;
+  enabled?: boolean;
+}
+
+export interface IngestRunResult {
+  watcher: IngestWatcher;
+  deferred?: boolean;
+  deferredReason?: string;
+  totalScanned: number;
+  importedCount: number;
+  duplicateCount: number;
+  trashedDuplicateCount: number;
+  skippedUnsupported: number;
+  errorCount: number;
+  importedBytes: number;
+  errors: string[];
 }

@@ -1,0 +1,456 @@
+import type { DecodedThumbBatchItem } from '../../../server/src/timelineBinary';
+import { api } from './api';
+import { getAdaptiveClientBudgets } from './timelineScheduler';
+
+export interface ThumbBatchRequestItem {
+  id: number;
+  mtimeMs?: number;
+  timelineIndex: number;
+}
+
+export interface ThumbCacheEntry {
+  key: string;
+  id: number;
+  mtimeMs: number;
+  objectUrl: string;
+  byteLength: number;
+  timelineIndex: number;
+  lastAccessSeq: number;
+}
+
+export interface ThumbCacheOptions {
+  maxBytes?: number;
+  maxEntries?: number;
+  batchSize?: number;
+  createObjectUrl?: (bytes: Uint8Array) => string;
+  revokeObjectUrl?: (url: string) => void;
+  fetchBatch?: (ids: number[], signal?: AbortSignal) => Promise<DecodedThumbBatchItem[]>;
+}
+
+const DEFAULT_BATCH_SIZE = 32;
+const VIEWPORT_PROTECT_RADIUS = 320;
+const MAX_SEEN_DIRECT_URLS = 4000;
+
+export function makeThumbKey(id: number, mtimeMs?: number): string {
+  return `${id}:${mtimeMs ?? 0}`;
+}
+
+interface ActiveBatchFlight {
+  controller: AbortController;
+  ids: number[];
+  minIndex: number;
+  maxIndex: number;
+}
+
+export class SmallThumbCache {
+  private maxBytes: number;
+  private maxEntries: number;
+  private batchSize: number;
+  private readonly createObjectUrl: (bytes: Uint8Array) => string;
+  private readonly revokeObjectUrl: (url: string) => void;
+  private readonly fetchBatch: (
+    ids: number[],
+    signal?: AbortSignal,
+  ) => Promise<DecodedThumbBatchItem[]>;
+
+  private entries = new Map<string, ThumbCacheEntry>();
+  private idToKey = new Map<number, string>();
+  private totalBytes = 0;
+  private accessSeq = 0;
+  private viewportCenterIndex = 0;
+  private epoch = 0;
+
+  private inFlightIds = new Set<number>();
+  private activeFlights = new Set<ActiveBatchFlight>();
+  private pendingById = new Map<number, { mtimeMs: number | null; expiresAt: number }>();
+  private deniedById = new Map<number, number | null>();
+  private seenDirectUrls = new Set<string>();
+  private listenersById = new Map<number, Set<() => void>>();
+  private static readonly MAX_TRACKED_STATUS_ENTRIES = 8000;
+  private static readonly TRANSIENT_PENDING_TTL_MS = 15_000;
+
+  constructor(opts: ThumbCacheOptions = {}) {
+    const budgets = getAdaptiveClientBudgets();
+    this.maxBytes = opts.maxBytes ?? budgets.thumbMaxBytes;
+    this.maxEntries = opts.maxEntries ?? budgets.thumbMaxEntries;
+    this.batchSize = Math.min(48, Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE));
+    this.createObjectUrl =
+      opts.createObjectUrl ??
+      ((bytes) => {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return URL.createObjectURL(new Blob([copy], { type: 'image/webp' }));
+      });
+    this.revokeObjectUrl =
+      opts.revokeObjectUrl ?? ((url) => URL.revokeObjectURL(url));
+    this.fetchBatch =
+      opts.fetchBatch ?? ((ids, signal) => api.getSmallThumbBatch(ids, signal));
+  }
+
+  refreshAdaptiveBudget(): void {
+    const budgets = getAdaptiveClientBudgets();
+    this.maxBytes = budgets.thumbMaxBytes;
+    this.maxEntries = budgets.thumbMaxEntries;
+    this.evictIfNeeded();
+  }
+
+  setViewportCenter(index: number): void {
+    this.viewportCenterIndex = Math.max(0, index);
+  }
+
+  getStats(): { entryCount: number; totalBytes: number; inFlightCount: number } {
+    return {
+      entryCount: this.entries.size,
+      totalBytes: this.totalBytes,
+      inFlightCount: this.inFlightIds.size,
+    };
+  }
+
+  getObjectUrl(id: number, mtimeMs?: number): string | null {
+    const key =
+      mtimeMs !== undefined ? makeThumbKey(id, mtimeMs) : this.idToKey.get(id);
+    if (!key) return null;
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    if (mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) return null;
+    entry.lastAccessSeq = ++this.accessSeq;
+    return entry.objectUrl;
+  }
+
+  isPendingFallback(id: number, mtimeMs?: number): boolean {
+    const rec = this.pendingById.get(id);
+    if (!rec) return false;
+    if (rec.expiresAt > 0 && Date.now() >= rec.expiresAt) {
+      this.pendingById.delete(id);
+      return false;
+    }
+    return mtimeMs === undefined || rec.mtimeMs === null || rec.mtimeMs === mtimeMs;
+  }
+
+  isDenied(id: number, mtimeMs?: number): boolean {
+    if (!this.deniedById.has(id)) return false;
+    const recMtime = this.deniedById.get(id) ?? null;
+    return mtimeMs === undefined || recMtime === null || recMtime === mtimeMs;
+  }
+
+  private markPending(id: number, mtimeMs: number | undefined, expiresAt = 0): void {
+    if (this.pendingById.size >= SmallThumbCache.MAX_TRACKED_STATUS_ENTRIES && !this.pendingById.has(id)) {
+      const oldest = this.pendingById.keys().next().value;
+      if (oldest !== undefined) this.pendingById.delete(oldest);
+    }
+    this.pendingById.set(id, { mtimeMs: mtimeMs ?? null, expiresAt });
+  }
+
+  private markDenied(id: number, mtimeMs: number | undefined): void {
+    if (this.deniedById.size >= SmallThumbCache.MAX_TRACKED_STATUS_ENTRIES && !this.deniedById.has(id)) {
+      const oldest = this.deniedById.keys().next().value;
+      if (oldest !== undefined) this.deniedById.delete(oldest);
+    }
+    this.deniedById.set(id, mtimeMs ?? null);
+  }
+
+  markDirectUrlLoaded(url: string): void {
+    if (this.seenDirectUrls.has(url)) return;
+    if (this.seenDirectUrls.size >= MAX_SEEN_DIRECT_URLS) {
+      const oldest = this.seenDirectUrls.values().next().value;
+      if (oldest !== undefined) this.seenDirectUrls.delete(oldest);
+    }
+    this.seenDirectUrls.add(url);
+  }
+
+  isDirectUrlLoaded(url: string): boolean {
+    return this.seenDirectUrls.has(url);
+  }
+
+  subscribe(id: number, listener: () => void): () => void {
+    let set = this.listenersById.get(id);
+    if (!set) {
+      set = new Set();
+      this.listenersById.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.listenersById.get(id);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.listenersById.delete(id);
+    };
+  }
+
+  private notifyIds(ids: Iterable<number>): void {
+    for (const id of ids) {
+      const set = this.listenersById.get(id);
+      if (!set) continue;
+      for (const fn of set) fn();
+    }
+  }
+
+  put(
+    id: number,
+    mtimeMs: number,
+    bytes: Uint8Array,
+    timelineIndex: number,
+    opts?: { deferEvict?: boolean },
+  ): string {
+    const key = makeThumbKey(id, mtimeMs);
+    const existing = this.entries.get(key);
+    if (existing) {
+      existing.timelineIndex = timelineIndex;
+      existing.lastAccessSeq = ++this.accessSeq;
+      return existing.objectUrl;
+    }
+
+    // Revoke stale version of the same media ID if mtime changed (e.g. rotated/cropped)
+    const prevKey = this.idToKey.get(id);
+    if (prevKey && prevKey !== key) {
+      this.deleteKey(prevKey);
+    }
+
+    const objectUrl = this.createObjectUrl(bytes);
+    const entry: ThumbCacheEntry = {
+      key,
+      id,
+      mtimeMs,
+      objectUrl,
+      byteLength: bytes.byteLength,
+      timelineIndex,
+      lastAccessSeq: ++this.accessSeq,
+    };
+    this.entries.set(key, entry);
+    this.idToKey.set(id, key);
+    this.totalBytes += bytes.byteLength;
+    this.pendingById.delete(id);
+    this.deniedById.delete(id);
+    if (!opts?.deferEvict) {
+      this.evictIfNeeded();
+    }
+    return objectUrl;
+  }
+
+  invalidateMedia(id: number): void {
+    const prevKey = this.idToKey.get(id);
+    if (prevKey) {
+      this.deleteKey(prevKey);
+    }
+    this.pendingById.delete(id);
+    this.deniedById.delete(id);
+    this.notifyIds([id]);
+  }
+
+  private deleteKey(key: string): number | null {
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    this.entries.delete(key);
+    if (this.idToKey.get(entry.id) === key) {
+      this.idToKey.delete(entry.id);
+    }
+    this.totalBytes = Math.max(0, this.totalBytes - entry.byteLength);
+    try {
+      this.revokeObjectUrl(entry.objectUrl);
+    } catch {
+      // ignore revoke errors
+    }
+    return entry.id;
+  }
+
+  private evictIfNeeded(): void {
+    if (this.totalBytes <= this.maxBytes && this.entries.size <= this.maxEntries) {
+      return;
+    }
+
+    const targetBytes = this.maxEntries >= 64 ? Math.round(this.maxBytes * 0.85) : this.maxBytes;
+    const targetEntries = this.maxEntries >= 64 ? Math.round(this.maxEntries * 0.85) : this.maxEntries;
+
+    const farCandidates: Array<{ key: string; distance: number; seq: number }> = [];
+    const nearUnmounted: Array<{ key: string; distance: number; seq: number }> = [];
+    const nearMounted: Array<{ key: string; distance: number; seq: number }> = [];
+
+    for (const entry of this.entries.values()) {
+      const distance = Math.abs(entry.timelineIndex - this.viewportCenterIndex);
+      const isMounted = this.listenersById.has(entry.id);
+      if (distance > VIEWPORT_PROTECT_RADIUS && !isMounted) {
+        farCandidates.push({ key: entry.key, distance, seq: entry.lastAccessSeq });
+      } else if (!isMounted) {
+        nearUnmounted.push({ key: entry.key, distance, seq: entry.lastAccessSeq });
+      } else {
+        nearMounted.push({ key: entry.key, distance, seq: entry.lastAccessSeq });
+      }
+    }
+
+    const evictedSubscribedIds: number[] = [];
+
+    farCandidates.sort((a, b) => b.distance - a.distance || a.seq - b.seq);
+    for (const cand of farCandidates) {
+      if (this.totalBytes <= targetBytes && this.entries.size <= targetEntries) {
+        return;
+      }
+      this.deleteKey(cand.key);
+    }
+
+    // Hard safety cap: if still over 1.25x byte budget or maxEntries, evict oldest unmounted near entries first,
+    // and only evict mounted entries as a last resort (notifying them so they never hold revoked blob: URLs)
+    const hardByteCap = Math.round(this.maxBytes * 1.25);
+    if (this.totalBytes > hardByteCap || this.entries.size > this.maxEntries) {
+      nearUnmounted.sort((a, b) => a.seq - b.seq);
+      for (const cand of nearUnmounted) {
+        if (this.totalBytes <= targetBytes && this.entries.size <= targetEntries) {
+          break;
+        }
+        this.deleteKey(cand.key);
+      }
+    }
+
+    if (this.totalBytes > hardByteCap || this.entries.size > this.maxEntries) {
+      nearMounted.sort((a, b) => a.seq - b.seq);
+      for (const cand of nearMounted) {
+        if (this.totalBytes <= this.maxBytes && this.entries.size <= this.maxEntries) {
+          break;
+        }
+        const evictedId = this.deleteKey(cand.key);
+        if (evictedId !== null && this.listenersById.has(evictedId)) {
+          evictedSubscribedIds.push(evictedId);
+        }
+      }
+    }
+
+    if (evictedSubscribedIds.length > 0) {
+      this.notifyIds(evictedSubscribedIds);
+    }
+  }
+
+  abortOutsideRange(minIndex: number, maxIndex: number): void {
+    for (const flight of Array.from(this.activeFlights)) {
+      if (flight.maxIndex < minIndex || flight.minIndex > maxIndex) {
+        flight.controller.abort();
+        this.activeFlights.delete(flight);
+        for (const id of flight.ids) this.inFlightIds.delete(id);
+      }
+    }
+  }
+
+  abortAllInFlight(): void {
+    for (const flight of Array.from(this.activeFlights)) {
+      flight.controller.abort();
+      for (const id of flight.ids) this.inFlightIds.delete(id);
+    }
+    this.activeFlights.clear();
+  }
+
+  requestBatch(items: ThumbBatchRequestItem[]): void {
+    if (items.length === 0) return;
+    const needed: ThumbBatchRequestItem[] = [];
+    const seen = new Set<number>();
+
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (this.inFlightIds.has(item.id)) continue;
+      if (this.getObjectUrl(item.id, item.mtimeMs)) continue;
+      if (this.isPendingFallback(item.id, item.mtimeMs)) continue;
+      if (this.isDenied(item.id, item.mtimeMs)) continue;
+      needed.push(item);
+    }
+
+    if (needed.length === 0) return;
+
+    const myEpoch = this.epoch;
+    for (let i = 0; i < needed.length; i += this.batchSize) {
+      const slice = needed.slice(i, i + this.batchSize);
+      const ids = slice.map((s) => s.id);
+      const indexById = new Map<number, number>();
+      const reqMtimeById = new Map<number, number | undefined>();
+      let minIndex = Number.MAX_SAFE_INTEGER;
+      let maxIndex = 0;
+
+      for (const s of slice) {
+        this.inFlightIds.add(s.id);
+        indexById.set(s.id, s.timelineIndex);
+        reqMtimeById.set(s.id, s.mtimeMs);
+        if (s.timelineIndex < minIndex) minIndex = s.timelineIndex;
+        if (s.timelineIndex > maxIndex) maxIndex = s.timelineIndex;
+      }
+
+      const controller = new AbortController();
+      const flight: ActiveBatchFlight = {
+        controller,
+        ids,
+        minIndex,
+        maxIndex,
+      };
+      this.activeFlights.add(flight);
+
+      void this.fetchBatch(ids, controller.signal)
+        .then((decoded) => {
+          if (myEpoch !== this.epoch || controller.signal.aborted) return;
+          const changedIds: number[] = [];
+          let addedAny = false;
+          for (const res of decoded) {
+            const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
+            const requestedMtime = reqMtimeById.get(res.id);
+            if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
+              this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true });
+              addedAny = true;
+              changedIds.push(res.id);
+            } else if (res.status === 'pending') {
+              this.markPending(res.id, requestedMtime ?? res.mtimeMs);
+              changedIds.push(res.id);
+            } else {
+              this.markDenied(res.id, requestedMtime);
+              changedIds.push(res.id);
+            }
+          }
+          if (addedAny) {
+            this.evictIfNeeded();
+          }
+          if (changedIds.length > 0) {
+            this.notifyIds(changedIds);
+          }
+        })
+        .catch(() => {
+          // On transient network error (non-abort), fall back temporarily to direct single-image loading
+          if (myEpoch !== this.epoch || controller.signal.aborted) return;
+          const changedIds: number[] = [];
+          const expiresAt = Date.now() + SmallThumbCache.TRANSIENT_PENDING_TTL_MS;
+          for (const s of slice) {
+            this.markPending(s.id, s.mtimeMs, expiresAt);
+            changedIds.push(s.id);
+          }
+          this.notifyIds(changedIds);
+        })
+        .finally(() => {
+          // Only clear inFlightIds if this flight wasn't already retired by abortOutsideRange / abortAllInFlight
+          if (this.activeFlights.delete(flight)) {
+            for (const id of ids) this.inFlightIds.delete(id);
+          }
+        });
+    }
+  }
+
+  /**
+   * Immediately wipes all cached thumbnail bytes, revokes every Blob URL,
+   * and aborts in-flight requests (used on logout, folder lock, or SSE access-changed).
+   */
+  clearAll(): void {
+    this.epoch += 1;
+    this.abortAllInFlight();
+    const touchedIds = Array.from(this.listenersById.keys());
+    for (const entry of this.entries.values()) {
+      try {
+        this.revokeObjectUrl(entry.objectUrl);
+      } catch {
+        // ignore
+      }
+    }
+    this.entries.clear();
+    this.idToKey.clear();
+    this.pendingById.clear();
+    this.deniedById.clear();
+    this.seenDirectUrls.clear();
+    this.totalBytes = 0;
+    if (touchedIds.length > 0) {
+      this.notifyIds(touchedIds);
+    }
+  }
+}
+
+export const sharedSmallThumbCache = new SmallThumbCache();

@@ -416,7 +416,8 @@ test('watch warnings respect library scope and share responses identify the QR o
 
 test('server shutdown closes open scan-progress streams', async (t) => {
   const http = await import('node:http');
-  const { once } = await import('node:events');
+  const { EventEmitter } = await import('node:events');
+  const once = EventEmitter.once.bind(EventEmitter);
   const { createConfig, ensureDataDirs } = await import('../src/config.js');
   const { openDatabase } = await import('../src/db/connection.js');
   const { initSchema } = await import('../src/db/schema.js');

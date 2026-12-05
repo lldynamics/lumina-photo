@@ -24,7 +24,7 @@ test('rotation retains a file replaced immediately before the atomic exchange', 
   const older = path.join(f.dir, 'other-program-saved.jpg');
   const changed = Buffer.from('concurrent replacement');
   const exchange = atomicFileOps.exchangeFiles;
-  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate, current) => {
+  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate: string, current: string) => {
     await fs.rename(current, older);
     await fs.writeFile(current, changed, { flag: 'wx' });
     await exchange(candidate, current);
@@ -56,7 +56,7 @@ test('rotation retains edits to the original inode made during the final exchang
   const f = await fixture(t);
   const changed = Buffer.from('concurrent in-place edit');
   const exchange = atomicFileOps.exchangeFiles;
-  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate, current) => {
+  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate: string, current: string) => {
     await fs.writeFile(current, changed);
     await exchange(candidate, current);
   });
@@ -75,7 +75,7 @@ test('rotation preserves both entries if its temporary path is swapped', { skip:
   const replacement = Buffer.from('unrelated concurrent file');
   const exchange = atomicFileOps.exchangeFiles;
   let savedCandidate = '';
-  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate, current) => {
+  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate: string, current: string) => {
     savedCandidate = candidate + '.saved';
     await fs.rename(candidate, savedCandidate);
     await fs.writeFile(candidate, replacement, { flag: 'wx' });
@@ -92,7 +92,7 @@ test('rotation preserves both entries if its temporary path is swapped', { skip:
 test('rotation preserves the original if interrupted just after the exchange', { skip: !supported }, async t => {
   const f = await fixture(t);
   const exchange = atomicFileOps.exchangeFiles;
-  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate, current) => {
+  const mock = t.mock.method(atomicFileOps, 'exchangeFiles', async (candidate: string, current: string) => {
     await exchange(candidate, current);
     throw new Error('synthetic interruption after exchange');
   });

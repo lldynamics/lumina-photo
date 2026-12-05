@@ -112,8 +112,11 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
       '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath,
     ], { maxBuffer: 4 * 1024 * 1024, timeout: 15000 }));
   } catch (error) {
-    if (!(error as NodeJS.ErrnoException).syscall?.startsWith('spawn')) throw error;
-    probeExecutableAvailable = false;
+    const err = error as NodeJS.ErrnoException;
+    if (!err.syscall?.startsWith('spawn')) throw error;
+    if (err.code === 'ENOENT' || err.code === 'EACCES') {
+      probeExecutableAvailable = false;
+    }
     return probeWithExifTool(filePath);
   }
 
@@ -544,6 +547,10 @@ async function pruneHoverPreviewCache(cfg: AppConfig): Promise<void> {
   }
 }
 
+export function getVideoHoverPreviewPath(cfg: AppConfig, mediaId: number): string {
+  return path.join(cfg.videoPreviewsDir, `${mediaId}.mp4`);
+}
+
 export async function ensureVideoHoverPreview(
   cfg: AppConfig,
   mediaId: number,
@@ -551,16 +558,22 @@ export async function ensureVideoHoverPreview(
   durationMs: number | null,
   access?: VideoAccess,
 ): Promise<string> {
-  const outPath = path.join(cfg.videoPreviewsDir, `${mediaId}.mp4`);
+  const outPath = getVideoHoverPreviewPath(cfg, mediaId);
   const existing = await fsPromises.stat(outPath).catch(() => null);
   if (existing && existing.size > 0) {
+    access?.checkAccess?.();
     const now = new Date();
     fsPromises.utimes(outPath, now, now).catch(() => {});
     return outPath;
   }
 
+  access?.checkAccess?.();
   const pending = previewInFlight.get(mediaId);
-  if (pending) return pending;
+  if (pending) {
+    const result = await pending;
+    access?.checkAccess?.();
+    return result;
+  }
   if (previewInFlight.size >= 4) {
     throw Object.assign(new Error('视频预览正在生成，请稍后重试'), { statusCode: 429 });
   }
@@ -579,11 +592,9 @@ export async function ensureVideoHoverPreview(
     let opened: Awaited<ReturnType<typeof openCheckedReadFile>> | undefined;
     let input: Awaited<ReturnType<typeof seekableVideoInput>> | undefined;
     try {
-      access?.checkAccess?.();
       if (access) {
         opened = await openCheckedReadFile(absPath, access.libraryRoot);
-        input = await seekableVideoInput(opened, cfg.tmpDir, AbortSignal.timeout(30_000), access.checkAccess);
-        access.checkAccess?.();
+        input = await seekableVideoInput(opened, cfg.tmpDir, AbortSignal.timeout(30_000));
       }
       const args: string[] = ['-y'];
       if (startSec > 0) {
@@ -613,7 +624,6 @@ export async function ensureVideoHoverPreview(
       );
 
       await runPreviewFfmpeg(args, 25_000, input?.fd);
-      access?.checkAccess?.();
       await fsPromises.rename(tmpOut, outPath);
       if (Date.now() - lastHoverPreviewPruneAt > 60_000) {
         lastHoverPreviewPruneAt = Date.now();
@@ -631,7 +641,9 @@ export async function ensureVideoHoverPreview(
 
   previewInFlight.set(mediaId, job);
   try {
-    return await job;
+    const result = await job;
+    access?.checkAccess?.();
+    return result;
   } finally {
     previewInFlight.delete(mediaId);
   }
@@ -649,7 +661,12 @@ function supportsVideoToolbox(): Promise<boolean> {
       timeout: 5000,
     })
       .then(() => true)
-      .catch(() => false);
+      .catch((err: { killed?: boolean; signal?: string | null }) => {
+        if (err?.killed || err?.signal) {
+          hwEncoderPromise = null;
+        }
+        return false;
+      });
   }
   return hwEncoderPromise;
 }

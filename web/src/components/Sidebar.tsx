@@ -14,6 +14,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderSync,
   HardDrive,
   Heart,
   Image as ImageIcon,
@@ -40,6 +41,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import type { SettingsTab } from './SettingsModal';
 import type {
   ActiveFolderSelection,
   AiStatusResponse,
@@ -163,7 +165,7 @@ interface SidebarProps {
   onDeleteTag: (tagId: number) => Promise<void>;
   onOpenImport: () => void;
   onOpenExport: () => void;
-  onOpenSettings: (tab?: 'ai' | 'libraries' | 'privacy' | 'security' | 'lan' | 'backup' | 'appearance') => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
   onOpenFolderPrivacy?: (libraryId: number, folderPath: string) => void;
   onLogout?: () => void;
 }
@@ -646,7 +648,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
             )}
 
-            <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+            <div className="flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100">
               {isAdmin && onOpenFolderPrivacy && (
                 <button
                   type="button"
@@ -862,7 +864,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
 
             {canEdit && (
-              <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+              <div className="flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100">
                 <button
                   type="button"
                   title="新建子精选集"
@@ -1021,7 +1023,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
           )}
           {node.tag && canEdit && (
-            <div className="hidden group-hover:flex items-center gap-0.5">
+            <div className="flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100">
               <button
                 type="button"
                 title="编辑标签路径"
@@ -1352,7 +1354,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {sa.itemCount}
                     </span>
                     {canEdit && (
-                      <div className="hidden group-hover:flex items-center gap-0.5">
+                      <div className="flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100">
                         <button
                           type="button"
                           title="编辑规则"
@@ -1485,7 +1487,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           {lib.totalCount}
                         </span>
                       )}
-                      <div className="hidden group-hover:flex items-center gap-0.5">
+                      <div className="flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100">
                         {isAdmin && onOpenFolderPrivacy && (
                           <button
                             type="button"
@@ -1772,6 +1774,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 >
                   <Cpu className="w-3.5 h-3.5" />
                 </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('mobileBackup')}
+                    title="手机备份与自动收件箱入库"
+                    className="p-1.5 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-cyan-600 dark:text-cyan-400 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition-colors shrink-0"
+                  >
+                    <FolderSync className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onOpenSettings('lan')}
@@ -1838,11 +1850,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
     </div>
   );
 
+  useEffect(() => {
+    if (!openMobile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseMobile();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openMobile, onCloseMobile]);
+
   return (
     <>
-      <aside className="hidden md:block shrink-0 h-full">{content}</aside>
+      {!openMobile && <aside className="hidden md:block shrink-0 h-full">{content}</aside>}
       {openMobile && (
-        <div className="fixed inset-0 z-40 md:hidden flex">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="导航菜单"
+          className="fixed inset-0 z-40 md:hidden flex"
+        >
           <div
             className="fixed inset-0 bg-black/50 backdrop-blur-xs"
             onClick={onCloseMobile}

@@ -40,9 +40,20 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+const CN_WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
 export function formatMonthLabel(bucket: string): string {
   const period = parsePeriodKey(bucket);
   if (period) return describePeriod(period);
+  const dayMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(bucket);
+  if (dayMatch) {
+    const y = Number(dayMatch[1]);
+    const m = Number(dayMatch[2]);
+    const d = Number(dayMatch[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    const wd = Number.isNaN(dt.getTime()) ? '' : ` ${CN_WEEKDAYS[dt.getUTCDay()]}`;
+    return `${dayMatch[1]}年${m}月${d}日${wd}`;
+  }
   const [y, m] = bucket.split('-');
   if (!y || !m) return bucket;
   return `${y}年${Number(m)}月`;
@@ -127,6 +138,7 @@ export function mediaVideoUrl(
   if (typeof startSec === 'number' && startSec > 0) {
     qs.set('start', startSec.toFixed(1));
   }
+  if (!shareToken) qs.set('access', '2');
   return `${base}?${qs.toString()}`;
 }
 

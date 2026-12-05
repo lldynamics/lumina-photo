@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,39 @@ import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { buildApp } from '../src/app.js';
 import { exiftool } from '../src/media/metadata.js';
 
+async function createPrivateWindowsTestDirectory(directory: string) {
+  await fs.mkdir(directory);
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows',
+    'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $directory = $env:LUMINA_HTTPS_TEST_DATA_DIRECTORY
+    $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath $directory
+    $acl.SetAccessRuleProtection($true, $false)
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    foreach ($existingRule in $acl.GetAccessRules($true, $false, $sidType)) {
+      $acl.RemoveAccessRuleSpecific($existingRule)
+    }
+    $inheritance = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $propagation = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+      $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
+      $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+        $identity, $rights, $inheritance, $propagation, $allow)
+      $acl.SetAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $directory -AclObject $acl
+  `;
+  execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    env: { ...process.env, LUMINA_HTTPS_TEST_DATA_DIRECTORY: directory },
+    windowsHide: true,
+    timeout: 10_000,
+  });
+}
+
 test('HTTPS configuration rejects incomplete pairs and invalid public origins', () => {
   assert.throws(() => createConfig({ tlsCertPath: '/test/cert', tlsKeyPath: null, publicOrigin: null }), /同时配置/);
   for (const origin of ['http://example.test', 'https://user:pass@example.test', 'https://example.test/path']) {
@@ -26,6 +60,11 @@ test('HTTPS configuration rejects incomplete pairs and invalid public origins', 
 
 test('native HTTPS validates the certificate, protects cookies and does not accept plaintext', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-tls-'));
+  let closeServer: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try { await closeServer?.(); }
+    finally { await fs.rm(root, { recursive: true, force: true }); }
+  });
   const cert = path.join(root, 'test-cert.pem'), key = path.join(root, 'test-key.pem');
   const conf = path.join(root, 'test-openssl.cnf');
   await fs.writeFile(conf, [
@@ -37,7 +76,6 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   const generated = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
     '-out', cert, '-days', '1', '-config', conf], { stdio: 'ignore' });
   if (generated.error && (generated.error as NodeJS.ErrnoException).code === 'ENOENT') {
-    await fs.rm(root, { recursive: true, force: true });
     t.skip('OpenSSL is unavailable for a temporary test certificate');
     return;
   }
@@ -45,15 +83,15 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   const ca = await fs.readFile(cert);
   const cfg = createConfig({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1',
     tlsCertPath: cert, tlsKeyPath: key, publicOrigin: 'https://localhost:3840', adminPasscodeEnv: 'synthetic-pass' });
+  if (process.platform === 'win32') await createPrivateWindowsTestDirectory(cfg.dataDir);
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath); initSchema(db);
   const scanner = new ScanManager(db, cfg);
   const lan = new LanDiscoveryService();
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
-  t.after(async () => {
+  closeServer = async () => {
     await app?.close(); await scanner.stopAll(); await exiftool.end(); db.close();
-    await fs.rm(root, { recursive: true, force: true });
-  });
+  };
   await assert.rejects(buildApp({ ...cfg, tlsKeyPath: null }, db, scanner, lan), /同时配置/);
   await assert.rejects(buildApp({ ...cfg, publicOrigin: 'https://wrong.example' }, db, scanner, lan), /证书不匹配/);
   app = await buildApp(cfg, db, scanner, lan);
@@ -85,6 +123,26 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
     req.end(body);
   });
   assert.equal((await request({ path: '/api/auth/status' })).status, 200);
+
+  // Verify native HTTP/2 (h2 ALPN) works alongside HTTP/1.1 fallback
+  const h2Client = http2.connect(`https://localhost:${port}`, { ca });
+  try {
+    const h2Status = await new Promise<number>((resolve, reject) => {
+      h2Client.once('error', reject);
+      const stream = h2Client.request({ ':path': '/api/auth/status', ':method': 'GET' });
+      stream.once('error', reject);
+      stream.once('response', (headers) => {
+        const status = Number(headers[':status'] ?? 0);
+        stream.resume();
+        stream.once('end', () => resolve(status));
+      });
+      stream.end();
+    });
+    assert.equal(h2Status, 200);
+    assert.equal((h2Client.socket as import('node:tls').TLSSocket).alpnProtocol, 'h2');
+  } finally {
+    h2Client.close();
+  }
   const body = JSON.stringify({ passcode: 'synthetic-pass' });
   const login = await request({ path: '/api/auth/login', method: 'POST', headers: {
     'content-type': 'application/json', 'content-length': Buffer.byteLength(body),

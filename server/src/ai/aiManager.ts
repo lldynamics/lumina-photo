@@ -199,6 +199,79 @@ export class AiManager {
       .run(key, value, nowIso);
   }
 
+  private faceCentroidCache = createFaceCentroidCache();
+  private hiddenIndexedCache: { rev: string; ids: Set<number> } | null = null;
+  private idleDisposeTimer: NodeJS.Timeout | null = null;
+  private static readonly IDLE_MODEL_TTL_MS = 10 * 60_000;
+
+  private invalidateFaceCentroidCache(): void {
+    this.faceCentroidCache.loaded = false;
+    this.faceCentroidCache.centroids.clear();
+  }
+
+  private touchModelActivity(): void {
+    if (this.idleDisposeTimer) {
+      clearTimeout(this.idleDisposeTimer);
+      this.idleDisposeTimer = null;
+    }
+    if (this.stoppedAll) return;
+    this.idleDisposeTimer = setTimeout(() => {
+      this.idleDisposeTimer = null;
+      if (this.stoppedAll) return;
+      if (
+        this.tasks.clip.running ||
+        this.tasks.face.running ||
+        this.tasks.ocr.running ||
+        this.clipDownloadState.downloading
+      ) {
+        this.touchModelActivity();
+        return;
+      }
+      void Promise.allSettled([
+        this.clipEngine.dispose(),
+        this.faceEngine.dispose(),
+        this.ocrEngine.dispose(),
+      ]);
+    }, AiManager.IDLE_MODEL_TTL_MS);
+    this.idleDisposeTimer.unref();
+  }
+
+  private getDbRevision(): string {
+    const row = this.db
+      .prepare('SELECT total_changes() AS w, data_version AS r FROM pragma_data_version')
+      .get() as { w: number | bigint; r: number | bigint };
+    return `${row.w}/${row.r}`;
+  }
+
+  private getHiddenIndexedMediaIds(): Set<number> | null {
+    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
+    if (!privCond.clause) {
+      this.hiddenIndexedCache = null;
+      return null;
+    }
+    const rev = this.getDbRevision();
+    if (this.hiddenIndexedCache && this.hiddenIndexedCache.rev === rev) {
+      return this.hiddenIndexedCache.ids;
+    }
+    // Only materialize the compact set of hidden/locked media IDs (NOT the entire 100k+ index)
+    const rows = this.db
+      .prepare(
+        `
+        SELECT me.media_id
+        FROM media_embeddings me
+        JOIN media m ON m.id = me.media_id
+        WHERE m.deleted_at IS NULL AND me.model = ? AND NOT (${privCond.clause})
+        `,
+      )
+      .all(this.clipEngine.modelId, ...privCond.params) as Array<{
+      media_id: number | bigint;
+    }>;
+    const ids = new Set<number>();
+    for (const r of rows) ids.add(toNumber(r.media_id));
+    this.hiddenIndexedCache = { rev, ids };
+    return ids;
+  }
+
   onStatusChange(cb: (status: AiStatusResponse) => void): () => void {
     this.subscribers.add(cb);
     return () => {
@@ -266,6 +339,8 @@ export class AiManager {
     for (const id of mediaIds) {
       this.vectorIndex.remove(id);
     }
+    this.invalidateFaceCentroidCache();
+    this.hiddenIndexedCache = null;
   }
 
   reloadVectorsFromDb(): void {
@@ -275,6 +350,8 @@ export class AiManager {
     this.vectorsReady = false;
     this.vectorLoad = null;
     this.vectorLoadProgress = null;
+    this.invalidateFaceCentroidCache();
+    this.hiddenIndexedCache = null;
   }
 
   private async ensureVectorIndex(): Promise<void> {
@@ -610,6 +687,24 @@ export class AiManager {
     return null;
   }
 
+  async queueAutoIndexForNewMedia(): Promise<AiTaskKey[]> {
+    if (this.stoppedAll) return [];
+    const triggered: AiTaskKey[] = [];
+    const status = this.getStatus();
+    const candidates: AiTaskKey[] = ['ocr', 'face'];
+    if (status.clipModel.cached) {
+      candidates.push('clip');
+    }
+    for (const key of candidates) {
+      const task = status.tasks[key];
+      if (!task.running && !task.paused && task.pending > 0) {
+        await this.startTask(key);
+        triggered.push(key);
+      }
+    }
+    return triggered;
+  }
+
   async startTask(
     task: AiTaskKey | 'all',
     opts: { reindex?: boolean; allowedLibraryIds?: number[] | null } = {},
@@ -713,6 +808,7 @@ export class AiManager {
     key: AiTaskKey,
     limit = 20,
     excludeIds?: ReadonlySet<number>,
+    offlineLibraryIds?: ReadonlySet<number>,
   ): Array<{
     id: number;
     libraryId: number;
@@ -740,8 +836,13 @@ export class AiManager {
     const params: Array<string | number> = [];
     let excludeSql = '';
     if (excludeIds && excludeIds.size > 0) {
-      excludeSql = 'AND m.id NOT IN (SELECT value FROM json_each(?))';
+      excludeSql += ' AND m.id NOT IN (SELECT value FROM json_each(?))';
       params.push(JSON.stringify(Array.from(excludeIds)));
+    }
+    if (offlineLibraryIds && offlineLibraryIds.size > 0) {
+      const libs = Array.from(offlineLibraryIds);
+      excludeSql += ` AND m.library_id NOT IN (${libs.map(() => '?').join(',')})`;
+      params.push(...libs);
     }
     params.push(limit);
 
@@ -801,6 +902,7 @@ export class AiManager {
     mediaId: number,
     vec: Float32Array | null,
     expected?: { mtimeMs: number; fileSize: number },
+    libraryId = 0,
   ): void {
     const nowIso = new Date().toISOString();
     let committed = false;
@@ -839,7 +941,14 @@ export class AiManager {
       committed = true;
     });
     if (committed && vec && vec.length > 0 && (this.vectorsReady || this.vectorLoad)) {
-      this.vectorIndex.upsert(mediaId, vec);
+      let resolvedLibId = libraryId;
+      if (resolvedLibId <= 0) {
+        const libRow = this.db
+          .prepare('SELECT library_id FROM media WHERE id = ?')
+          .get(mediaId) as { library_id: number | bigint } | undefined;
+        resolvedLibId = libRow ? toNumber(libRow.library_id) : 0;
+      }
+      this.vectorIndex.upsert(mediaId, vec, resolvedLibId);
     }
   }
 
@@ -984,14 +1093,15 @@ export class AiManager {
     const st = this.tasks[key];
     let unprocessedFacesSinceCluster = 0;
     const deferredIds = new Set<number>();
-    const faceCentroidCache = key === 'face' ? createFaceCentroidCache() : undefined;
+    const offlineLibraryIds = new Set<number>();
 
     while (!st.stopRequested && !this.stoppedAll) {
-      const batch = this.fetchPendingBatch(key, 20, deferredIds);
+      const batch = this.fetchPendingBatch(key, 20, deferredIds, offlineLibraryIds);
       if (batch.length === 0) break;
 
       for (const item of batch) {
         if (st.stopRequested || this.stoppedAll) break;
+        if (offlineLibraryIds.has(item.libraryId)) continue;
         st.currentFile = item.filename;
         st.currentFileLibraryId = item.libraryId;
         st.currentFileFolderPath = item.folderPath;
@@ -1010,8 +1120,8 @@ export class AiManager {
         }
 
         if (source && source.offline) {
-          // Drive temporarily detached: defer instead of permanently marking done
-          deferredIds.add(item.id);
+          // Drive temporarily detached: skip entire offline library in this pass rather than O(N^2) deferredIds
+          offlineLibraryIds.add(item.libraryId);
           continue;
         }
 
@@ -1035,14 +1145,14 @@ export class AiManager {
             );
             st.downloadProgress = null;
             st.downloadMessage = null;
-            this.markClipDone(item.id, vec, expectedRev);
+            this.markClipDone(item.id, vec, expectedRev, item.libraryId);
           } else if (key === 'face') {
             const faces = await this.faceEngine.detectFaces(imgPath);
             this.markFaceDone(item.id, faces, expectedRev);
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
               if (unprocessedFacesSinceCluster >= 40) {
-                clusterFaces(this.db, { centroidCache: faceCentroidCache });
+                clusterFaces(this.db, { centroidCache: this.faceCentroidCache });
                 unprocessedFacesSinceCluster = 0;
               }
             }
@@ -1075,45 +1185,10 @@ export class AiManager {
       }
     }
 
-    if (key === 'face') {
-      clusterFaces(this.db, { centroidCache: faceCentroidCache });
+    if (key === 'face' && unprocessedFacesSinceCluster > 0) {
+      clusterFaces(this.db, { centroidCache: this.faceCentroidCache });
     }
-  }
-
-  private getAllowedIndexedMediaIds(
-    allowedLibraryIds?: number[] | null,
-  ): Set<number> | null {
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
-    if (!Array.isArray(allowedLibraryIds) && !privCond.clause) return null;
-    if (Array.isArray(allowedLibraryIds) && allowedLibraryIds.length === 0) {
-      return new Set<number>();
-    }
-    const libCond = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
-    const scopeSql = [
-      libCond.clause ? `AND ${libCond.clause}` : '',
-      privCond.clause ? `AND ${privCond.clause}` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const rows = this.db
-      .prepare(
-        `
-        SELECT me.media_id
-        FROM media_embeddings me
-        JOIN media m ON m.id = me.media_id
-        WHERE m.deleted_at IS NULL AND me.model = ? ${scopeSql}
-        `,
-      )
-      .all(
-        this.clipEngine.modelId,
-        ...libCond.params,
-        ...privCond.params,
-      ) as Array<{
-      media_id: number | bigint;
-    }>;
-    const set = new Set<number>();
-    for (const r of rows) set.add(toNumber(r.media_id));
-    return set;
+    this.touchModelActivity();
   }
 
   async semanticSearch(
@@ -1167,23 +1242,26 @@ export class AiManager {
     this.tasks.clip.downloadMessage = null;
 
     await this.ensureVectorIndex();
-    const allowedMediaIds = this.getAllowedIndexedMediaIds(allowedLibraryIds);
+    this.touchModelActivity();
+    const allowedLibsSet = Array.isArray(allowedLibraryIds)
+      ? new Set(allowedLibraryIds)
+      : null;
+    const deniedMediaIds = this.getHiddenIndexedMediaIds();
     const clampedLimit = Math.min(200, Math.max(1, limit));
     const hits = this.vectorIndex.search(
       queryVec,
       clampedLimit * 2,
       0.05,
       undefined,
-      allowedMediaIds,
+      null,
+      { allowedLibraryIds: allowedLibsSet, deniedMediaIds },
     );
     const items = this.hydrateHits(hits, clampedLimit, allowedLibraryIds);
 
     return {
       query: clean,
       model: this.clipEngine.modelId,
-      indexedCount: allowedMediaIds
-        ? allowedMediaIds.size
-        : this.vectorIndex.size(),
+      indexedCount: this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds),
       totalPhotos,
       elapsedMs: Number((performance.now() - t0).toFixed(2)),
       items,
@@ -1242,7 +1320,7 @@ export class AiManager {
         .get(mediaId) as { model: string; vector: Uint8Array } | undefined;
       if (row && row.model === this.clipEngine.modelId) {
         vec = bufferToFloat32(row.vector);
-        this.vectorIndex.upsert(mediaId, vec);
+        this.vectorIndex.upsert(mediaId, vec, toNumber(sourceCheck.library_id));
       }
     }
 
@@ -1260,7 +1338,7 @@ export class AiManager {
       if (source && !source.offline) {
         try {
           vec = await this.clipEngine.embedImage(source.filePath);
-          this.markClipDone(mediaId, vec);
+          this.markClipDone(mediaId, vec, undefined, toNumber(sourceCheck.library_id));
         } finally {
           await source.cleanup().catch(() => {});
         }
@@ -1268,11 +1346,13 @@ export class AiManager {
     }
 
     await this.ensureVectorIndex();
+    this.touchModelActivity();
     if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
-    const allowedMediaIds = this.getAllowedIndexedMediaIds(allowedLibraryIds);
-    const indexedCount = allowedMediaIds
-      ? allowedMediaIds.size
-      : this.vectorIndex.size();
+    const allowedLibsSet = Array.isArray(allowedLibraryIds)
+      ? new Set(allowedLibraryIds)
+      : null;
+    const deniedMediaIds = this.getHiddenIndexedMediaIds();
+    const indexedCount = this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds);
 
     if (!vec || vec.length === 0) {
       return {
@@ -1291,7 +1371,8 @@ export class AiManager {
       clampedLimit * 2,
       0.1,
       mediaId,
-      allowedMediaIds,
+      null,
+      { allowedLibraryIds: allowedLibsSet, deniedMediaIds },
     );
     const items = this.hydrateHits(hits, clampedLimit, allowedLibraryIds);
 
@@ -1572,6 +1653,7 @@ export class AiManager {
       );
     }
 
+    this.invalidateFaceCentroidCache();
     this.emitStatus();
     return (
       this.getPeople(true, allowedLibraryIds, unlockedKeys).find((p) => p.id === personId) ??
@@ -1625,6 +1707,7 @@ export class AiManager {
     if (affectedMedia.size > 0) {
       syncMediaFtsBatch(this.db, Array.from(affectedMedia));
     }
+    this.invalidateFaceCentroidCache();
     this.emitStatus();
     return true;
   }
@@ -1714,6 +1797,7 @@ export class AiManager {
     });
 
     syncMediaFts(this.db, mediaId);
+    this.invalidateFaceCentroidCache();
     this.emitStatus();
     return { personId: finalPersonId, mediaId };
   }
@@ -1722,9 +1806,11 @@ export class AiManager {
     assignedFaces: number;
     newPeople: number;
   } {
+    this.invalidateFaceCentroidCache();
     const res = clusterFaces(this.db, {
       threshold,
       reclusterUnnamed: true,
+      centroidCache: this.faceCentroidCache,
     });
     this.emitStatus();
     return res;
@@ -1800,6 +1886,12 @@ export class AiManager {
 
   async stopAll(): Promise<void> {
     this.stoppedAll = true;
+    this.invalidateFaceCentroidCache();
+    this.hiddenIndexedCache = null;
+    if (this.idleDisposeTimer) {
+      clearTimeout(this.idleDisposeTimer);
+      this.idleDisposeTimer = null;
+    }
     this.reloadVectorsFromDb();
     if (this.pendingEmitTimer) {
       clearTimeout(this.pendingEmitTimer);

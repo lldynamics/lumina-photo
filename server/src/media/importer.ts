@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { privacyCaseFold } from '../db/privacyCaseFold.js';
 import { syncMediaFts } from '../db/queries.js';
 import type {
   ImportDuplicateInfo,
@@ -25,11 +26,12 @@ import {
   FolderPrivacyUnavailableError,
   canonicalizeLibraryFolderPath,
   getBlockingLockForFolder,
+  isCaseInsensitiveDirectory,
 } from './folderPrivacy.js';
 import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFile } from './formats.js';
-import { computeQuickHash } from './hash.js';
+import { computeQuickHash, fileIdentity, fileRevision } from './hash.js';
 import { extractMediaMetadata, isLikelyLivePhotoPair } from './metadata.js';
-import { isPathWithinAllowedRoots } from './osTrash.js';
+import { isPathWithinAllowedRoots, moveFilesToOsTrash } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
 
 interface StagedMediaUnit {
@@ -181,21 +183,26 @@ export function insertNewMediaRow(
   meta: Awaited<ReturnType<typeof extractMediaMetadata>>,
   liveRelPath: string | null,
   liveSize: number | null,
+  bigStat?: fs.BigIntStats | null,
 ): number {
   const nowIso = new Date().toISOString();
+  const indexedFileKey = bigStat ? `${bigStat.dev}:${bigStat.ino}` : null;
+  const indexedFileRevision = bigStat ? fileRevision(bigStat) : null;
   const res = db
     .prepare(
       `
       INSERT INTO media (
         library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
-        file_size, mtime_ms, quick_hash, full_hash, taken_at, taken_at_ts, month_bucket, day_bucket,
+        file_size, mtime_ms, quick_hash, full_hash, indexed_file_key, indexed_file_revision,
+        taken_at, taken_at_ts, month_bucket, day_bucket,
         time_source, width, height, orientation, duration_ms, thumb_ready,
         live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
         focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
         gps_lat, gps_lng, location_name, is_screenshot, created_at, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?, ?, 0,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -215,6 +222,8 @@ export function insertNewMediaRow(
       Math.round(destStat.mtimeMs),
       quickHash,
       fullHash,
+      indexedFileKey,
+      indexedFileRevision,
       meta.takenAt,
       meta.takenAtTs,
       meta.monthBucket,
@@ -295,10 +304,13 @@ export function assertNotOverlappingRegisteredLibraries(
 
   for (const lib of libs) {
     const libReal = resolveExistingPrefixRealPath(String(lib.root_path));
+    const fold = isCaseInsensitiveDirectory(libReal) || isCaseInsensitiveDirectory(candReal);
+    const lhs = fold ? privacyCaseFold(candReal) : candReal;
+    const rhs = fold ? privacyCaseFold(libReal) : libReal;
     if (
-      candReal === libReal ||
-      candReal.startsWith(libReal + path.sep) ||
-      libReal.startsWith(candReal + path.sep)
+      lhs === rhs ||
+      lhs.startsWith(rhs + path.sep) ||
+      rhs.startsWith(lhs + path.sep)
     ) {
       throw new FolderOperationError(
         `${actionLabel}与已登记图库「${lib.name}」存在重叠或包含关系，请改用图库内移动/复制或选择图库外的独立目录`,
@@ -319,14 +331,20 @@ async function storeImportedUnit(
   verifyVolumes();
   return transferMediaFiles(unit.absPath, unit.liveAbsPath, dir, unit.filename, mode, async (name, liveName, verifiedHashes) => {
     verifyVolumes();
-    if (verifiedHashes.join(':') !== contentKey) throw new Error('来源文件在导入期间发生变化');
-    const stat = await fsPromises.stat(path.join(dir, name));
+    const destPath = path.join(dir, name);
+    const stat = await fsPromises.stat(destPath);
+    if (contentKey) {
+      if (verifiedHashes.join(':') !== contentKey) throw new Error('来源文件在导入期间发生变化');
+    } else if ((await computeQuickHash(destPath, stat.size)) !== quickHash) {
+      throw new Error('来源文件在导入期间发生变化');
+    }
+    const bigStat = await fsPromises.lstat(destPath, { bigint: true }).catch(() => null);
     const liveStat = liveName ? await fsPromises.stat(path.join(dir, liveName)).catch(() => null) : null;
     verifyVolumes();
     const bytes = stat.size + (unit.liveSize ?? 0);
     withTransaction(db, () => {
       const newId = insertNewMediaRow(db, libraryId, folder, path.posix.join(folder, name), name, unit.classified, stat,
-        quickHash, verifiedHashes[0], meta, liveName ? path.posix.join(folder, liveName) : null, unit.liveSize);
+        quickHash, verifiedHashes[0], meta, liveName ? path.posix.join(folder, liveName) : null, unit.liveSize, bigStat);
       if (liveStat && verifiedHashes[1]) {
         db.prepare(
           'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms) VALUES (?, ?, ?)',
@@ -410,6 +428,7 @@ export async function importStagedUploads(
           unit.liveAbsPath,
           opts.allowedLibraryIds,
           opts.unlockedFolderKeys,
+          { skipFullHashIfNoCandidates: true },
         );
 
         const { contentKey, match: duplicateMatch } = dedup;
@@ -605,6 +624,7 @@ export async function executeLocalImport(
     structureMode: 'flat' | 'preserve' | 'by_month';
     transferMode: 'copy' | 'move';
     skipDuplicates: boolean;
+    duplicateAction?: 'keep' | 'trash';
     unlockedFolderKeys?: ReadonlySet<string>;
     assertTargetAllowed?: (folder: string) => void;
   },
@@ -670,8 +690,13 @@ export async function executeLocalImport(
   }
 
   const duplicates: ImportDuplicateInfo[] = [];
+  const duplicateTrashUnits: Array<{
+    files: Array<{ absPath: string; expectedHash: string }>;
+    existingMediaId: number;
+  }> = [];
   let importedCount = 0;
   let importedBytes = 0;
+  let trashedDuplicateCount = 0;
 
   await scanner.withWatchSuppressed([opts.targetLibraryId], async () => {
     for (const unit of units) {
@@ -687,6 +712,7 @@ export async function executeLocalImport(
           unit.liveAbsPath,
           undefined,
           opts.unlockedFolderKeys,
+          { skipFullHashIfNoCandidates: true },
         );
 
         const { contentKey, match: duplicateMatch } = dedup;
@@ -700,6 +726,22 @@ export async function executeLocalImport(
             existingLibrary: duplicateMatch.libraryName,
             existingPath: duplicateMatch.relPath,
           });
+          if (
+            opts.duplicateAction === 'trash' &&
+            opts.transferMode === 'move' &&
+            duplicateMatch.id > 0
+          ) {
+            const parts: Array<{ absPath: string; expectedHash: string }> = [
+              { absPath: unit.absPath, expectedHash: dedup.fullHash },
+            ];
+            if (unit.liveAbsPath) {
+              const motionHash = contentKey.split(':')[1];
+              if (motionHash) {
+                parts.push({ absPath: unit.liveAbsPath, expectedHash: motionHash });
+              }
+            }
+            duplicateTrashUnits.push({ files: parts, existingMediaId: duplicateMatch.id });
+          }
           continue;
         }
 
@@ -751,6 +793,52 @@ export async function executeLocalImport(
         errors.push(`${unit.relPath} — ${(err as Error).message}`);
       } finally { release?.(); }
     }
+
+    if (duplicateTrashUnits.length > 0) {
+      const expectedByReal = new Map<string, { hash: string; existingMediaId: number }>();
+      const pathsToTrash: string[] = [];
+      for (const du of duplicateTrashUnits) {
+        for (const f of du.files) {
+          try {
+            const real = await fsPromises.realpath(f.absPath);
+            if (!expectedByReal.has(real)) {
+              expectedByReal.set(real, { hash: f.expectedHash, existingMediaId: du.existingMediaId });
+              pathsToTrash.push(f.absPath);
+            }
+          } catch {
+            // File may already be gone
+          }
+        }
+      }
+      const checkExistingDupStmt = db.prepare(
+        `SELECT l.root_path, l.root_identity
+         FROM media m JOIN libraries l ON l.id = m.library_id
+         WHERE m.id = ? AND m.deleted_at IS NULL`,
+      );
+      if (pathsToTrash.length > 0) {
+        const trashRes = await moveFilesToOsTrash(pathsToTrash, [sourcePath], async (file) => {
+          verifyVolumes();
+          const real = await fsPromises.realpath(file);
+          const expected = expectedByReal.get(real);
+          if (!expected || (await fileIdentity(file)).hash !== expected.hash) {
+            throw new Error('重复文件在移入废纸篓前发生变化，已保留');
+          }
+          const dupLib = checkExistingDupStmt.get(expected.existingMediaId) as
+            | { root_path: string; root_identity: string | null }
+            | undefined;
+          if (!dupLib || !rootAvailable(dupLib.root_path, dupLib.root_identity)) {
+            throw new Error('已匹配重复项所在图库当前不可用，已保留收件箱原文件');
+          }
+        });
+        errors.push(...trashRes.errors);
+        const trashedSet = new Set(trashRes.trashed);
+        for (const du of duplicateTrashUnits) {
+          if (du.files.every((f) => trashedSet.has(path.resolve(f.absPath)))) {
+            trashedDuplicateCount++;
+          }
+        }
+      }
+    }
   });
 
   invalidateFolderTreeCache(libRow.root_path);
@@ -762,6 +850,7 @@ export async function executeLocalImport(
     totalScanned: units.length,
     importedCount,
     duplicateCount: duplicates.length,
+    trashedDuplicateCount,
     skippedUnsupported: unsupportedCount,
     unsupportedFiles,
     errorCount: errors.length,

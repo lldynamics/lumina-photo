@@ -28,6 +28,11 @@ function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+function isMissingTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('no such table');
+}
+
 function isTokenRevoked(db: DatabaseSync, token: string): boolean {
   try {
     const tokenHash = hashSessionToken(token);
@@ -36,8 +41,10 @@ function isTokenRevoked(db: DatabaseSync, token: string): boolean {
       .get(tokenHash) as { expires_at: number | bigint } | undefined;
     if (!row) return false;
     return toNumber(row.expires_at) > Date.now();
-  } catch {
-    return false;
+  } catch (err) {
+    if (isMissingTableError(err)) return false;
+    // Fail closed on operational SQLite errors (e.g., SQLITE_BUSY / I/O error)
+    return true;
   }
 }
 
@@ -354,7 +361,12 @@ export function evaluateAdminAuth(
       .prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_active = 1')
       .get() as { cnt: number | bigint };
     hasUsers = toNumber(cntRow.cnt) > 0;
-  } catch {
+  } catch (err) {
+    if (!isMissingTableError(err)) {
+      throw Object.assign(new Error('暂时无法验证账号权限状态，请稍后重试', { cause: err }), {
+        statusCode: 503,
+      });
+    }
     hasUsers = false;
   }
 
@@ -517,6 +529,27 @@ export function registerAuthRoutes(
           String(currentUser.passcode_hash),
           adminSecret,
         );
+        const prevAdminToken = req.cookies?.[ADMIN_COOKIE_NAME];
+        const prevUserToken = req.cookies?.[USER_COOKIE_NAME];
+        const prevFingerprint = computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret);
+        const prevAdminSession = verifyAdminSessionToken(prevAdminToken, prevFingerprint, db, adminSecret);
+        const prevUserSession = verifyUserSessionToken(prevUserToken, db, adminSecret);
+        if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME]) {
+          if (prevUserSession?.user) {
+            const prevSubject = getUnlockSubjectKey(prevUserSession.user.id, req);
+            if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
+              revokeFolderUnlocks(db, prevSubject);
+            }
+          } else if (prevAdminSession.valid) {
+            const prevSubject = getUnlockSubjectKey(null, req);
+            if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
+              revokeFolderUnlocks(db, prevSubject);
+            }
+          }
+        }
+        revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
+        revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
+
         reply.setCookie(USER_COOKIE_NAME, token, cOpts);
         if (req.cookies?.[ADMIN_COOKIE_NAME]) {
           reply.clearCookie(ADMIN_COOKIE_NAME, {
@@ -590,6 +623,26 @@ export function registerAuthRoutes(
         fingerprint,
         adminSecret,
       );
+      const prevAdminToken = req.cookies?.[ADMIN_COOKIE_NAME];
+      const prevUserToken = req.cookies?.[USER_COOKIE_NAME];
+      const prevAdminSession = verifyAdminSessionToken(prevAdminToken, fingerprint, db, adminSecret);
+      const prevUserSession = verifyUserSessionToken(prevUserToken, db, adminSecret);
+      if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME]) {
+        if (prevUserSession?.user) {
+          const prevSubject = getUnlockSubjectKey(prevUserSession.user.id, req);
+          if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
+            revokeFolderUnlocks(db, prevSubject);
+          }
+        } else if (prevAdminSession.valid) {
+          const prevSubject = getUnlockSubjectKey(null, req);
+          if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
+            revokeFolderUnlocks(db, prevSubject);
+          }
+        }
+      }
+      revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
+      revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
+
       reply.setCookie(ADMIN_COOKIE_NAME, adminToken, cOpts);
       if (req.cookies?.[USER_COOKIE_NAME]) {
         reply.clearCookie(USER_COOKIE_NAME, {
@@ -657,7 +710,7 @@ export function registerAuthRoutes(
       requireOnLoopback?: boolean;
       currentPasscode?: string;
     };
-  }>('/api/auth/passcode', async (req, reply) => {
+  }>('/api/auth/passcode', { bodyLimit: 8 * 1024 }, async (req, reply) => {
     if (cfg.adminPasscodeEnv) {
       return reply.code(400).send({
         error: '当前口令由环境变量 LUMINA_ADMIN_PASSCODE 托管，请修改环境变量后重启',
@@ -678,6 +731,9 @@ export function registerAuthRoutes(
           .code(401)
           .send({ error: '局域网修改或关闭管理员口令需先输入当前口令验证' });
       }
+      if (providedCurrent.length > 256) {
+        return reply.code(401).send({ error: '当前口令验证失败' });
+      }
       if (providedCurrent) {
         const releaseAttempt = passcodeChangeLimiter.reserve(`admin-passcode:${getRateLimitClientIp(req, cfg)}`);
         if (!releaseAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
@@ -693,6 +749,7 @@ export function registerAuthRoutes(
     if (body.newPasscode !== undefined) {
       const cleaned = body.newPasscode === null ? '' : body.newPasscode.trim();
       if (cleaned && cleaned.length < 4) return reply.code(400).send({ error: '管理员口令长度至少为 4 位字符' });
+      if (cleaned.length > 256) return reply.code(400).send({ error: '管理员口令长度不能超过 256 位字符' });
       newHash = cleaned ? await hashSecretAsync(cleaned) : null;
     }
     const freshStatus = evaluateAdminAuth(req, cfg, db, adminSecret);
@@ -727,10 +784,12 @@ export function registerAuthRoutes(
         clearedAdminCookie = true;
       } else {
         setSetting(db, 'admin_passcode_hash', newHash);
-        const fp = computePasscodeFingerprint(cfg, newHash, adminSecret)!;
-        const { token: adminToken } = signAdminSessionToken(fp, adminSecret);
-        reply.setCookie(ADMIN_COOKIE_NAME, adminToken, cOpts);
-        issuedAdminCookie = true;
+        if (curStatus.currentUser?.id === null) {
+          const fp = computePasscodeFingerprint(cfg, newHash, adminSecret)!;
+          const { token: adminToken } = signAdminSessionToken(fp, adminSecret);
+          reply.setCookie(ADMIN_COOKIE_NAME, adminToken, cOpts);
+          issuedAdminCookie = true;
+        }
       }
     } else if (
       body.requireOnLoopback === true &&
@@ -807,7 +866,7 @@ export function registerAuthRoutes(
       passcode?: string;
       allowedLibraryIds?: number[] | null;
     };
-  }>('/api/users', async (req, reply) => {
+  }>('/api/users', { bodyLimit: 8 * 1024 }, async (req, reply) => {
     const auth = getRequestAuth(req);
     if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
       return reply.code(403).send({ error: '需要管理员权限' });
@@ -828,6 +887,9 @@ export function registerAuthRoutes(
     }
     if (passcode.length < 4) {
       return reply.code(400).send({ error: '成员登录口令至少需要 4 位字符' });
+    }
+    if (passcode.length > 256) {
+      return reply.code(400).send({ error: '成员登录口令长度不能超过 256 位字符' });
     }
 
     const existing = db
@@ -881,7 +943,7 @@ export function registerAuthRoutes(
       allowedLibraryIds?: number[] | null;
       isActive?: boolean;
     };
-  }>('/api/users/:id', async (req, reply) => {
+  }>('/api/users/:id', { bodyLimit: 8 * 1024 }, async (req, reply) => {
     const auth = getRequestAuth(req);
     if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
       return reply.code(403).send({ error: '需要管理员权限' });
@@ -896,6 +958,9 @@ export function registerAuthRoutes(
     const cleaned = body.passcode?.trim() ?? '';
     if (cleaned && cleaned.length < 4) {
       return reply.code(400).send({ error: '成员口令至少为 4 位字符' });
+    }
+    if (cleaned.length > 256) {
+      return reply.code(400).send({ error: '成员口令长度不能超过 256 位字符' });
     }
     const newHash = cleaned ? await hashSecretAsync(cleaned) : null;
     if (!canManageUsersNow(req)) return reply.code(403).send({ error: '管理员权限已变化' });

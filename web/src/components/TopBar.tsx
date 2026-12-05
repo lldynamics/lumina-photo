@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Album,
   CalendarClock,
+  CheckCircle2,
   CheckSquare,
   Columns2,
   Download,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   Search,
   Share2,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Tag,
@@ -78,6 +80,7 @@ interface TopBarProps {
   onBatchDateSelection?: () => void;
   onSaveSmartAlbum?: () => void;
   onOpenImport: () => void;
+  onOpenInboxTriage?: () => void;
   onOpenExportCurrent: () => void;
   onRequestPurgeSelected: () => void;
   onScanAll: () => void;
@@ -139,6 +142,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onBatchDateSelection,
   onSaveSmartAlbum,
   onOpenImport,
+  onOpenInboxTriage,
   onOpenExportCurrent,
   onRequestPurgeSelected,
   onScanAll,
@@ -155,6 +159,20 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [activePopover, setActivePopover] = useState<
     'move' | 'album' | 'tag' | 'rate' | null
   >(null);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const activeFilterCount =
+    (mediaTypeFilter ? 1 : 0) +
+    (minRating >= 4 ? 1 : 0) +
+    (screenshotsOnly ? 1 : 0);
+
+  useEffect(() => {
+    if (!mobileFiltersOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileFiltersOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileFiltersOpen]);
   const actionClusterRef = useRef<HTMLDivElement | null>(null);
   const [moveMode, setMoveMode] = useState<'move' | 'copy'>('move');
   const [tagMode, setTagMode] = useState<'add' | 'remove'>('add');
@@ -194,24 +212,33 @@ export const TopBar: React.FC<TopBarProps> = ({
   if (selectedCount > 0) {
     return (
       <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between w-full md:w-auto gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onClearSelection}
+              className="p-1.5 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200"
+              title="取消选择 (Esc)"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5">
+              <CheckSquare className="w-4 h-4" />
+              已选 {selectedCount} 项
+            </span>
+          </div>
           <button
             type="button"
             onClick={onClearSelection}
-            className="p-1.5 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200"
-            title="取消选择 (Esc)"
+            className="md:hidden px-2.5 py-1 rounded-lg text-xs font-medium bg-white/80 dark:bg-zinc-800/80 text-blue-700 dark:text-blue-200 border border-blue-200 dark:border-blue-700"
           >
-            <X className="w-4 h-4" />
+            完成
           </button>
-          <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5">
-            <CheckSquare className="w-4 h-4" />
-            已选 {selectedCount} 项
-          </span>
         </div>
 
         <div
           ref={actionClusterRef}
-          className="flex flex-wrap items-center gap-1.5 relative"
+          className="hidden md:flex flex-wrap items-center gap-1.5 relative"
         >
           {!canEdit ? (
             <>
@@ -443,6 +470,18 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </button>
               )}
 
+              {section === 'inbox' && (
+                <button
+                  type="button"
+                  onClick={() => void onBatchAction('markOrganized')}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-xs"
+                  title="标记选中照片已整理，移出待整理收件箱"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  标记已整理
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => void onBatchAction('favorite')}
@@ -629,6 +668,17 @@ export const TopBar: React.FC<TopBarProps> = ({
         <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">
           {totalCount.toLocaleString()} 项
         </span>
+        {section === 'inbox' && canEdit && totalCount > 0 && onOpenInboxTriage && (
+          <button
+            type="button"
+            onClick={onOpenInboxTriage}
+            className="px-2.5 py-1 rounded-full text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-2xs flex items-center gap-1 shrink-0 transition-colors"
+            title="开启单手卡片快速挑片整理模式"
+          >
+            <Layers className="w-3 h-3" />
+            快速挑片
+          </button>
+        )}
         {section === 'folderAlbum' && (
           <button
             type="button"
@@ -803,6 +853,26 @@ export const TopBar: React.FC<TopBarProps> = ({
           ))}
         </div>
 
+        <button
+          type="button"
+          onClick={() => setMobileFiltersOpen((v) => !v)}
+          aria-expanded={mobileFiltersOpen}
+          aria-label="展开或收起筛选与视图选项"
+          className={`xl:hidden flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+            mobileFiltersOpen || activeFilterCount > 0
+              ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
+              : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span>筛选</span>
+          {activeFilterCount > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white text-[10px] font-semibold tabular-nums">
+              {activeFilterCount}
+            </span>
+          )}
+        </button>
+
         {canEdit && (
           <button
             type="button"
@@ -835,6 +905,128 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         )}
       </div>
+
+      {mobileFiltersOpen && (
+        <div
+          role="region"
+          aria-label="筛选与视图选项"
+          className="xl:hidden w-full pt-2 mt-1 border-t border-zinc-200/80 dark:border-zinc-800 flex flex-wrap items-center gap-2"
+        >
+          <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 rounded-xl text-xs">
+            {(
+              [
+                { label: '全部', val: undefined },
+                { label: '照片', val: 'photo' },
+                { label: '视频', val: 'video' },
+              ] as Array<{ label: string; val: MediaType | undefined }>
+            ).map((opt) => (
+              <button
+                key={opt.label}
+                type="button"
+                onClick={() => onMediaTypeChange(opt.val)}
+                className={`px-2.5 py-1 rounded-lg transition-colors ${
+                  mediaTypeFilter === opt.val
+                    ? 'bg-white dark:bg-zinc-700 font-medium shadow-xs'
+                    : 'text-zinc-600 dark:text-zinc-400'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onMinRatingChange(minRating >= 4 ? 0 : 4)}
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+              minRating >= 4
+                ? 'bg-amber-50 border-amber-300 text-amber-700 dark:bg-amber-500/15 dark:border-amber-500/40 dark:text-amber-300'
+                : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+            }`}
+          >
+            <Star className="w-3.5 h-3.5 fill-current" />
+            4★+
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onScreenshotsOnlyChange(!screenshotsOnly)}
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+              screenshotsOnly
+                ? 'bg-purple-50 border-purple-300 text-purple-700 dark:bg-purple-500/15 dark:border-purple-500/40 dark:text-purple-300'
+                : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+            }`}
+          >
+            截屏
+          </button>
+
+          <div className="flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 rounded-xl text-[11px]">
+            {(
+              [
+                { id: 'compact', label: '紧凑' },
+                { id: 'standard', label: '标准' },
+                { id: 'comfortable', label: '舒适' },
+              ] as Array<{ id: GridDensity; label: string }>
+            ).map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                onClick={() => onDensityChange(d.id)}
+                className={`px-2 py-1 rounded-lg transition-colors ${
+                  density === d.id
+                    ? 'bg-white dark:bg-zinc-700 font-medium shadow-xs'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                {d.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileFiltersOpen(false);
+              onOpenExportCurrent();
+            }}
+            className="sm:hidden flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200"
+          >
+            <Download className="w-3.5 h-3.5" />
+            导出视图
+          </button>
+
+          {canEdit &&
+            searchMode !== 'semantic' &&
+            (mediaTypeFilter || minRating > 0 || screenshotsOnly || search.trim()) &&
+            onSaveSmartAlbum && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileFiltersOpen(false);
+                  onSaveSmartAlbum();
+                }}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/80 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                存为智能相册
+              </button>
+            )}
+
+          {activeFilterCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onMediaTypeChange(undefined);
+                onMinRatingChange(0);
+                onScreenshotsOnlyChange(false);
+              }}
+              className="ml-auto px-2 py-1 rounded-lg text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            >
+              重置筛选
+            </button>
+          )}
+        </div>
+      )}
     </header>
   );
 };

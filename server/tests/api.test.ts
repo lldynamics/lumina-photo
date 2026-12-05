@@ -170,6 +170,7 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     const items = bucketRes.json().items as Array<{
       id: number;
       filename: string;
+      thumbhash?: string | null;
     }>;
 
     photoId1 = items.find((i) => i.filename === 'photo1.jpg')!.id;

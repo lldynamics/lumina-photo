@@ -8,9 +8,10 @@ import { toNumber, withTransaction } from '../db/connection.js';
 import { syncMediaFtsBatch } from '../db/queries.js';
 import {
   bufferToFloat32,
-  cosineSimilarity,
+  dotProduct,
   float32ToBuffer,
   l2Normalize,
+  l2NormalizeInto,
 } from './vectorMath.js';
 
 const require = createRequire(import.meta.url);
@@ -255,7 +256,17 @@ export class HumanWasmFaceEngine implements FaceDetectionEngine {
     } catch {
       // ignore
     }
+    const human = this.human as {
+      tf?: { disposeVariables?: () => void };
+      models?: { reset?: () => void };
+    } | null;
     this.human = null;
+    try {
+      human?.models?.reset?.();
+      human?.tf?.disposeVariables?.();
+    } catch {
+      // ignore TFJS disposal errors
+    }
   }
 }
 
@@ -348,22 +359,20 @@ export function clusterFaces(
   withTransaction(db, () => {
     const nowIso = new Date().toISOString();
 
+    const touchedPersonIds = new Set<number>();
+
     if (opts.reclusterUnnamed) {
       if (opts.centroidCache) {
         opts.centroidCache.loaded = false;
         opts.centroidCache.centroids.clear();
       }
-      const unnamedPeople = db
-        .prepare("SELECT id FROM people WHERE name IS NULL OR TRIM(name) = ''")
-        .all() as Array<{ id: number | bigint }>;
-      if (unnamedPeople.length > 0) {
-        const ids = unnamedPeople.map((r) => toNumber(r.id));
-        const ph = ids.map(() => '?').join(',');
-        db.prepare(
-          `UPDATE media_faces SET person_id = NULL WHERE person_id IN (${ph})`,
-        ).run(...ids);
-        db.prepare(`DELETE FROM people WHERE id IN (${ph})`).run(...ids);
-      }
+      // Use subqueries instead of an unchunked IN (?, ?, ...) list so >32,766 unnamed people never crash SQLite
+      db.exec(`
+        UPDATE media_faces
+        SET person_id = NULL
+        WHERE person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = '');
+        DELETE FROM people WHERE name IS NULL OR TRIM(name) = '';
+      `);
     }
 
     const unassigned = db
@@ -459,7 +468,7 @@ export function clusterFaces(
 
       for (const c of centroids.values()) {
         if (c.centroid.length !== vec.length) continue;
-        const sim = cosineSimilarity(vec, c.centroid);
+        const sim = dotProduct(vec, c.centroid);
         if (sim >= bestScore) {
           bestScore = sim;
           best = c;
@@ -470,7 +479,8 @@ export function clusterFaces(
         updFace.run(best.personId, faceId);
         for (let i = 0; i < vec.length; i++) best.sumVec[i] += vec[i];
         best.count++;
-        best.centroid = l2Normalize(best.sumVec);
+        l2NormalizeInto(best.sumVec, best.centroid);
+        touchedPersonIds.add(best.personId);
         if (best.name && best.name.trim()) {
           ftsTouchMediaIds.add(mediaId);
         }
@@ -480,49 +490,80 @@ export function clusterFaces(
         updFace.run(newPid, faceId);
         const sumVec = new Float32Array(vec.length);
         sumVec.set(vec);
+        const centroid = new Float32Array(vec.length);
+        centroid.set(vec);
         centroids.set(newPid, {
           personId: newPid,
           name: null,
           sumVec,
           count: 1,
-          centroid: l2Normalize(sumVec),
+          centroid,
         });
         newPeople++;
       }
       assignedFaces++;
     }
 
-    // Remove orphan unnamed people shells with zero remaining faces
-    db.exec(`
-      DELETE FROM people
-      WHERE (name IS NULL OR TRIM(name) = '')
-        AND NOT EXISTS (
-          SELECT 1 FROM media_faces mf WHERE mf.person_id = people.id
-        );
-    `);
-
-    // Ensure every active person has a valid cover_face_id
-    db.exec(`
-      UPDATE people
-      SET cover_face_id = (
-        SELECT mf.id
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        WHERE mf.person_id = people.id AND m.deleted_at IS NULL
-        ORDER BY mf.confidence DESC, mf.id ASC
-        LIMIT 1
-      ),
-      updated_at = '${nowIso}'
-      WHERE cover_face_id IS NULL
-         OR NOT EXISTS (
-           SELECT 1
-           FROM media_faces mf
-           JOIN media m ON m.id = mf.media_id
-           WHERE mf.id = people.cover_face_id
-             AND mf.person_id = people.id
-             AND m.deleted_at IS NULL
-         );
-    `);
+    if (opts.reclusterUnnamed) {
+      // Remove orphan unnamed people shells with zero remaining faces
+      db.exec(`
+        DELETE FROM people
+        WHERE (name IS NULL OR TRIM(name) = '')
+          AND NOT EXISTS (
+            SELECT 1 FROM media_faces mf WHERE mf.person_id = people.id
+          );
+      `);
+      // Ensure every active person has a valid cover_face_id
+      db.prepare(`
+        UPDATE people
+        SET cover_face_id = (
+          SELECT mf.id
+          FROM media_faces mf
+          JOIN media m ON m.id = mf.media_id
+          WHERE mf.person_id = people.id AND m.deleted_at IS NULL
+          ORDER BY mf.confidence DESC, mf.id ASC
+          LIMIT 1
+        ),
+        updated_at = ?
+        WHERE cover_face_id IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM media_faces mf
+             JOIN media m ON m.id = mf.media_id
+             WHERE mf.id = people.cover_face_id
+               AND mf.person_id = people.id
+               AND m.deleted_at IS NULL
+           )
+      `).run(nowIso);
+    } else if (touchedPersonIds.size > 0) {
+      const fixCover = db.prepare(`
+        UPDATE people
+        SET cover_face_id = (
+          SELECT mf.id
+          FROM media_faces mf
+          JOIN media m ON m.id = mf.media_id
+          WHERE mf.person_id = people.id AND m.deleted_at IS NULL
+          ORDER BY mf.confidence DESC, mf.id ASC
+          LIMIT 1
+        ),
+        updated_at = ?
+        WHERE id = ?
+          AND (
+            cover_face_id IS NULL
+            OR NOT EXISTS (
+              SELECT 1
+              FROM media_faces mf
+              JOIN media m ON m.id = mf.media_id
+              WHERE mf.id = people.cover_face_id
+                AND mf.person_id = people.id
+                AND m.deleted_at IS NULL
+            )
+          )
+      `);
+      for (const pid of touchedPersonIds) {
+        fixCover.run(nowIso, pid);
+      }
+    }
   });
 
   if (ftsTouchMediaIds.size > 0) {

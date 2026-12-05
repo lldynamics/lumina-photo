@@ -294,13 +294,36 @@ export function initSchema(db: DatabaseSync): void {
     addColumn('media', 'estimated_period', 'TEXT');
     addColumn('media', 'estimate_basis', 'TEXT');
     addColumn('media', 'scan_date', 'TEXT');
-    db.exec(`CREATE INDEX IF NOT EXISTS idx_media_period_cover ON media
-      (deleted_at, COALESCE(estimated_period, month_bucket) DESC, taken_at_ts DESC, id DESC,
-       media_type, estimated_period, month_bucket);
+    const periodIdxCols = db
+      .prepare("PRAGMA index_info('idx_media_period_cover')")
+      .all() as Array<{ name: string | null }>;
+    const hasGeomAndScopeCover =
+      periodIdxCols.some((c) => c.name === 'width') &&
+      periodIdxCols.some((c) => c.name === 'height') &&
+      periodIdxCols.some((c) => c.name === 'day_bucket') &&
+      periodIdxCols.some((c) => c.name === 'library_id') &&
+      periodIdxCols.some((c) => c.name === 'folder_path');
+    if (!hasGeomAndScopeCover) {
+      db.exec(`DROP INDEX IF EXISTS idx_media_period_cover;
+        CREATE INDEX idx_media_period_cover ON media
+        (deleted_at, COALESCE(estimated_period, month_bucket) DESC, taken_at_ts DESC, id DESC,
+         media_type, width, height, day_bucket, estimated_period, month_bucket, library_id, folder_path);`);
+    }
+    db.exec(`DROP INDEX IF EXISTS idx_media_period_geom_cover;
       DROP INDEX IF EXISTS idx_media_period_timeline;
+      DROP INDEX IF EXISTS idx_media_timeline;
       CREATE INDEX IF NOT EXISTS idx_media_library_file_key ON media(library_id, indexed_file_key)
-        WHERE indexed_file_key IS NOT NULL AND deleted_at IS NULL;`);
+        WHERE indexed_file_key IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_folder_period ON media
+        (deleted_at, library_id, folder_path, taken_at_ts DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_media_pending_thumbs ON media(taken_at_ts DESC, id DESC)
+        WHERE thumb_ready = 0 AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_dup_cover ON media(deleted_at, quick_hash, file_size)
+        WHERE quick_hash IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_storage_bytes ON media
+        (deleted_at, (file_size + COALESCE(live_photo_size, 0)) DESC, id DESC);`);
     addColumn('media', 'live_split', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('media', 'manual_organized', 'INTEGER NOT NULL DEFAULT 0');
     if (!db.prepare('PRAGMA table_info(media)').all().some(column => column.name === 'manual_location')) {
       db.exec('ALTER TABLE media ADD COLUMN manual_location INTEGER NOT NULL DEFAULT 0');
       // Historical rows did not record provenance. Keep all existing labels on the first upgrade.
@@ -334,6 +357,7 @@ export function initSchema(db: DatabaseSync): void {
         media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
         motion_hash TEXT NOT NULL, mtime_ms REAL NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_live_fingerprints_motion_hash ON live_fingerprints(motion_hash);
       CREATE TABLE IF NOT EXISTS import_receipts (
         operation TEXT NOT NULL, unit TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
         PRIMARY KEY(operation, unit)
@@ -372,7 +396,39 @@ export function initSchema(db: DatabaseSync): void {
       CREATE TRIGGER IF NOT EXISTS set_library_stable AFTER INSERT ON libraries WHEN NEW.stable_id IS NULL
       BEGIN UPDATE libraries SET stable_id = lower(hex(randomblob(16))) WHERE id = NEW.id; END;
       CREATE INDEX IF NOT EXISTS idx_media_live_rel ON media(library_id, live_photo_rel_path) WHERE live_photo_rel_path IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS ingest_watchers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        source_path TEXT NOT NULL UNIQUE,
+        target_library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+        target_folder_path TEXT NOT NULL DEFAULT '',
+        structure_mode TEXT NOT NULL DEFAULT 'by_month' CHECK(structure_mode IN ('flat', 'preserve', 'by_month')),
+        duplicate_action TEXT NOT NULL DEFAULT 'keep' CHECK(duplicate_action IN ('keep', 'trash')),
+        auto_index_ai INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        last_status TEXT,
+        last_error TEXT,
+        total_imported INTEGER NOT NULL DEFAULT 0,
+        total_duplicates INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ingest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
+        ran_at TEXT NOT NULL,
+        status TEXT NOT NULL,
+        imported_count INTEGER NOT NULL DEFAULT 0,
+        duplicate_count INTEGER NOT NULL DEFAULT 0,
+        trashed_duplicate_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        imported_bytes INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ingest_runs_watcher ON ingest_runs(watcher_id, id DESC);
     `);
+    addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');
   });
   backfillOfflineLocationsIfNeeded(db);
   withTransaction(db, () => migrateFtsTableIfNeeded(db));

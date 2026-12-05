@@ -23,7 +23,8 @@ export interface FolderPrivacyRule {
   caseInsensitive?: boolean;
 }
 
-const caseSensitivityCache = new Map<string, boolean>();
+const caseSensitivityCache = new Map<string, { value: boolean; expiresAt: number }>();
+const CASE_PROBE_FALLBACK_TTL_MS = 5_000;
 
 export class FolderPrivacyUnavailableError extends Error {
   readonly statusCode = 503;
@@ -47,29 +48,44 @@ function swapFirstAsciiCase(str: string): string | null {
 }
 
 export function isCaseInsensitiveDirectory(dirPath: string): boolean {
-  if (!dirPath) return process.platform === 'darwin' || process.platform === 'win32';
+  const defaultValue = process.platform === 'darwin' || process.platform === 'win32';
+  if (!dirPath) return defaultValue;
   const resolved = path.resolve(dirPath);
+  const now = Date.now();
   const cached = caseSensitivityCache.get(resolved);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined && (cached.expiresAt === 0 || cached.expiresAt > now)) {
+    return cached.value;
+  }
 
   try {
     if (!fs.existsSync(resolved)) {
-      return process.platform === 'darwin' || process.platform === 'win32';
+      caseSensitivityCache.set(resolved, { value: defaultValue, expiresAt: now + CASE_PROBE_FALLBACK_TTL_MS });
+      return defaultValue;
     }
     const rootStat = fs.lstatSync(resolved);
-    // 1. Prefer probing an existing child entry inside the volume itself
-    const entries = fs.readdirSync(resolved);
-    for (const entry of entries) {
-      const swapped = swapFirstAsciiCase(entry);
-      if (!swapped) continue;
-      const origStat = fs.lstatSync(path.join(resolved, entry), { throwIfNoEntry: false });
-      const altStat = fs.lstatSync(path.join(resolved, swapped), { throwIfNoEntry: false });
-      if (origStat) {
-        const insensitive = Boolean(
-          altStat && origStat.dev === altStat.dev && origStat.ino === altStat.ino,
-        );
-        caseSensitivityCache.set(resolved, insensitive);
-        return insensitive;
+    // 1. Prefer probing an existing child entry inside the volume itself via opendirSync (avoids reading full dir)
+    let dirHandle: fs.Dir | null = null;
+    try {
+      dirHandle = fs.opendirSync(resolved);
+      let entry: fs.Dirent | null;
+      while ((entry = dirHandle.readSync()) !== null) {
+        const swapped = swapFirstAsciiCase(entry.name);
+        if (!swapped) continue;
+        const origStat = fs.lstatSync(path.join(resolved, entry.name), { throwIfNoEntry: false });
+        const altStat = fs.lstatSync(path.join(resolved, swapped), { throwIfNoEntry: false });
+        if (origStat) {
+          const insensitive = Boolean(
+            altStat && origStat.dev === altStat.dev && origStat.ino === altStat.ino,
+          );
+          caseSensitivityCache.set(resolved, { value: insensitive, expiresAt: 0 });
+          return insensitive;
+        }
+      }
+    } finally {
+      try {
+        dirHandle?.closeSync();
+      } catch {
+        // ignore
       }
     }
     // 2. Fallback: walk up ancestors on the same filesystem device
@@ -88,7 +104,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
           const insensitive = Boolean(
             altStat && curStat.dev === altStat.dev && curStat.ino === altStat.ino,
           );
-          caseSensitivityCache.set(resolved, insensitive);
+          caseSensitivityCache.set(resolved, { value: insensitive, expiresAt: 0 });
           return insensitive;
         }
       }
@@ -97,7 +113,8 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
   } catch {
     // ignore probe errors
   }
-  return process.platform === 'darwin' || process.platform === 'win32';
+  caseSensitivityCache.set(resolved, { value: defaultValue, expiresAt: now + CASE_PROBE_FALLBACK_TTL_MS });
+  return defaultValue;
 }
 
 function libraryRootForPrivacy(db: DatabaseSync, libraryId: number): string {
@@ -420,6 +437,32 @@ export function buildUnlockCookieValue(
   return `${encoded}.${sig}`;
 }
 
+export function parseFolderPrivacyKey(
+  key: string,
+): { libraryId: number; folderPath: string } | null {
+  const sep = key.indexOf('::');
+  if (sep <= 0) return null;
+  const libraryId = Number(key.slice(0, sep));
+  if (!Number.isInteger(libraryId) || libraryId <= 0) return null;
+  return { libraryId, folderPath: key.slice(sep + 2) };
+}
+
+export function isUnlockedKeyUnderFolder(
+  key: string,
+  libraryId: number,
+  folderPathRaw: string,
+  caseInsensitive = false,
+): boolean {
+  const parsed = parseFolderPrivacyKey(key);
+  if (!parsed || parsed.libraryId !== libraryId) return false;
+  const targetClean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
+  return isPathCoveredByRule(parsed.libraryId, parsed.folderPath, {
+    libraryId,
+    folderPath: targetClean,
+    caseInsensitive,
+  });
+}
+
 export function remapUnlockedKeysOnRelocate(
   unlockedKeys: ReadonlySet<string>,
   sourceLibraryId: number,
@@ -433,23 +476,25 @@ export function remapUnlockedKeysOnRelocate(
   if (!sourceClean || unlockedKeys.size === 0) {
     return { keys: new Set(unlockedKeys), changed: false };
   }
-  const exactSrc = folderPrivacyKey(sourceLibraryId, sourceClean);
-  const prefixSrc = `${exactSrc}/`;
-  const exactSrcLower = exactSrc.toLowerCase();
-  const prefixSrcLower = prefixSrc.toLowerCase();
+  const sourceSegs = sourceClean.split('/');
+  const sourceFolded = caseInsensitive ? privacyCaseFold(sourceClean) : sourceClean;
   const next = new Set<string>();
   let changed = false;
   for (const key of unlockedKeys) {
-    const isExact = caseInsensitive ? key.toLowerCase() === exactSrcLower : key === exactSrc;
-    const isPrefix = caseInsensitive
-      ? key.toLowerCase().startsWith(prefixSrcLower)
-      : key.startsWith(prefixSrc);
-    if (isExact) {
+    const parsed = parseFolderPrivacyKey(key);
+    if (!parsed || parsed.libraryId !== sourceLibraryId) {
+      next.add(key);
+      continue;
+    }
+    const keyPath = parsed.folderPath;
+    const keyFolded = caseInsensitive ? privacyCaseFold(keyPath) : keyPath;
+    if (keyFolded === sourceFolded) {
       next.add(folderPrivacyKey(targetLibraryId, targetClean));
       changed = true;
-    } else if (isPrefix) {
-      const suffix = key.slice(prefixSrc.length);
-      const mappedPath = targetClean ? `${targetClean}/${suffix}` : suffix;
+    } else if (keyFolded.startsWith(`${sourceFolded}/`)) {
+      const keySegs = keyPath.split('/');
+      const suffix = keySegs.slice(sourceSegs.length).join('/');
+      const mappedPath = targetClean && suffix ? `${targetClean}/${suffix}` : targetClean || suffix;
       next.add(folderPrivacyKey(targetLibraryId, mappedPath));
       changed = true;
     } else {

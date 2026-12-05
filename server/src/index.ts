@@ -6,6 +6,7 @@ import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from './config.js
 import { assertSqliteFts5, openDatabase } from './db/connection.js';
 import { initSchema } from './db/schema.js';
 import { exiftool } from './media/metadata.js';
+import { AutoIngestManager } from './media/autoIngest.js';
 import { ScanManager } from './media/scanner.js';
 import { LanDiscoveryService } from './services/lanDiscovery.js';
 
@@ -38,9 +39,10 @@ async function main() {
 
   const scanner = new ScanManager(db, cfg);
   const ai = new AiManager(db, cfg);
+  const autoIngest = new AutoIngestManager(db, cfg, scanner, { ai });
   const lan = new LanDiscoveryService();
 
-  const app = await buildApp(cfg, db, scanner, lan, ai);
+  const app = await buildApp(cfg, db, scanner, lan, ai, autoIngest);
 
   await app.listen({ host: cfg.host, port: cfg.port });
   const addr = app.server.address();
@@ -52,6 +54,7 @@ async function main() {
   }
   lan.startMdns(boundPort, cfg.host, tlsEnabled);
   scanner.startWatchers();
+  autoIngest.startWatchers();
   scanner.processPendingThumbnails().catch((err) => {
     console.error('[thumbs] Background resume failed:', err);
   });
@@ -98,11 +101,17 @@ async function main() {
     shuttingDown = true;
     console.log(`\n正在关闭 自己用的一个相册 (${signal})...`);
     try {
+      await app.close();
+      await autoIngest.stopAll();
       await ai.stopAll();
       await scanner.stopAll();
       lan.stop();
-      await app.close();
       await exiftool.end();
+      try {
+        db.exec('PRAGMA optimize');
+      } catch {
+        // ignore optimize error on shutdown
+      }
       db.close();
       dataLock.close();
     } catch (err) {

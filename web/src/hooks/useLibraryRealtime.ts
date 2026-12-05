@@ -1,4 +1,5 @@
 import { ResourceRefresh } from '../lib/resourceRefresh';
+import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiHttpError } from '../lib/api';
 import type {
@@ -129,8 +130,39 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const prevStatusRef = useRef<string>('idle');
   useEffect(() => {
     if (!authChecked || (authStatus && !authStatus.authenticated)) return;
+    let openedOnce = false;
+    let closedByCleanup = false;
     const es = new EventSource('/api/system/events');
-    es.addEventListener('access-changed', () => window.location.reload());
+    es.onopen = () => {
+      if (openedOnce) {
+        void refreshMetadata();
+        onDataReloadRef.current();
+      }
+      openedOnce = true;
+    };
+    es.onerror = () => {
+      if (closedByCleanup) return;
+      if (es.readyState === EventSource.CLOSED) {
+        api
+          .getAuthStatus()
+          .then((st) => {
+            if (!st.authenticated) {
+              sharedSmallThumbCache.clearAll();
+              resetRealtimeState();
+              setAuthStatus(st);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    es.addEventListener('access-changed', () => {
+      sharedSmallThumbCache.clearAll();
+      window.location.reload();
+    });
+    es.addEventListener('ingest', () => {
+      void refreshMetadata();
+      onDataReloadRef.current();
+    });
     es.addEventListener('progress', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as ScanProgressEvent;
@@ -150,14 +182,43 @@ export function useLibraryRealtime(onDataReload: () => void) {
         // ignore parse errors
       }
     });
-    return () => es.close();
-  }, [authChecked, authStatus?.authenticated, refreshMetadata]);
+    return () => {
+      closedByCleanup = true;
+      es.close();
+    };
+  }, [authChecked, authStatus?.authenticated, refreshMetadata, resetRealtimeState]);
 
   const prevAiRunningRef = useRef(false);
   useEffect(() => {
     if (!authChecked || (authStatus && !authStatus.authenticated)) return;
+    let openedOnce = false;
+    let closedByCleanup = false;
     const es = new EventSource('/api/ai/events');
-    es.addEventListener('access-changed', () => window.location.reload());
+    es.onopen = () => {
+      if (openedOnce) {
+        api.getAiStatus().then((st) => setAiStatus(st)).catch(() => {});
+      }
+      openedOnce = true;
+    };
+    es.onerror = () => {
+      if (closedByCleanup) return;
+      if (es.readyState === EventSource.CLOSED) {
+        api
+          .getAuthStatus()
+          .then((st) => {
+            if (!st.authenticated) {
+              sharedSmallThumbCache.clearAll();
+              resetRealtimeState();
+              setAuthStatus(st);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    es.addEventListener('access-changed', () => {
+      sharedSmallThumbCache.clearAll();
+      window.location.reload();
+    });
     es.addEventListener('status', (ev) => {
       try {
         const next = JSON.parse((ev as MessageEvent).data) as AiStatusResponse;
@@ -175,8 +236,11 @@ export function useLibraryRealtime(onDataReload: () => void) {
         // ignore parse errors
       }
     });
-    return () => es.close();
-  }, [authChecked, authStatus?.authenticated]);
+    return () => {
+      closedByCleanup = true;
+      es.close();
+    };
+  }, [authChecked, authStatus?.authenticated, resetRealtimeState]);
 
   return {
     authStatus,

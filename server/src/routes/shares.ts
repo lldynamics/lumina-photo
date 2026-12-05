@@ -20,6 +20,7 @@ import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntri
 import { normalizeFolderPath } from '../media/folderAlbums.js';
 import {
   buildPrivacySqlCondition,
+  canonicalizeLibraryFolderPathById,
   filterUnlockedMediaIds,
   getUnlockedFolderKeys,
   isFolderTreeLockedForMutation,
@@ -40,6 +41,7 @@ import {
   extractClientIp,
   getOrCreateHmacSecret,
   hashSecretAsync,
+  MAX_SECRET_LENGTH,
   safeCompareHex,
   signTokenHmac,
   SlidingWindowRateLimiter,
@@ -292,7 +294,15 @@ export function registerShareRoutes(
 ): void {
   const shareSecret = getOrCreateHmacSecret(cfg, '.share_secret');
   const unlockLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
-  const activeArchives = new Map<FastifyReply, number>();
+  class ShareAccessRevokedError extends Error {
+    readonly statusCode = 404;
+    constructor(message: string) {
+      super(message);
+      this.name = 'ShareAccessRevokedError';
+    }
+  }
+  const activeArchives = new Map<FastifyReply, { shareId: number; ip: string }>();
+  const shareQrCache = new Map<string, string>();
 
   app.get('/api/shares', async (req) => {
     const allowed = getAllowedLibraryIds(req);
@@ -326,11 +336,20 @@ export function registerShareRoutes(
         };
         const itemCount = countShareItems(db, shareObj);
         const sharePath = `/s/${shareObj.token}`;
-        const qrSvg = baseUrl ? await QRCode.toString(`${baseUrl}${sharePath}`, {
-          type: 'svg',
-          margin: 1,
-          width: 180,
-        }) : undefined;
+        const qrKey = baseUrl ? `${baseUrl}${sharePath}` : '';
+        let qrSvg: string | undefined;
+        if (qrKey) {
+          qrSvg = shareQrCache.get(qrKey);
+          if (!qrSvg) {
+            qrSvg = await QRCode.toString(qrKey, {
+              type: 'svg',
+              margin: 1,
+              width: 180,
+            });
+            if (shareQrCache.size > 256) shareQrCache.clear();
+            shareQrCache.set(qrKey, qrSvg);
+          }
+        }
         return {
           id: shareObj.id,
           token: shareObj.token,
@@ -410,7 +429,9 @@ export function registerShareRoutes(
         .prepare('SELECT id FROM libraries WHERE id = ?')
         .get(libraryId);
       if (!lib) return reply.code(404).send({ error: '图库目录不存在' });
-      folderPath = normalizeFolderPath(body.folderPath ?? '');
+      folderPath = body.folderPath
+        ? canonicalizeLibraryFolderPathById(db, libraryId, body.folderPath)
+        : '';
       // Never allow creating public share links targeting encrypted folders
       if (isFolderTreeLockedForMutation(db, libraryId, folderPath, new Set())) {
         return reply.code(403).send({
@@ -573,7 +594,7 @@ export function registerShareRoutes(
     if (current && previous?.key !== key) accessCache.set(original, { key, share: current });
     if (!current || (current.expires_at && Date.parse(current.expires_at) <= Date.now()) || current.strip_exif !== original.strip_exif || current.allow_download !== original.allow_download ||
         !isShareUnlocked(req, current, shareSecret) || !isMediaInShare(db, current, id) || !getOnlineMediaFilePaths(db, id)) {
-      throw Object.assign(new Error('该项目的分享权限已变化'), { statusCode: 404 });
+      throw new ShareAccessRevokedError('该项目的分享权限已变化');
     }
   }
 
@@ -597,10 +618,26 @@ export function registerShareRoutes(
       const unlocked = isShareUnlocked(req, share, shareSecret);
       const requested = Number(req.query.page ?? 1);
       if (!Number.isSafeInteger(requested) || requested < 1) return reply.code(400).send({ error: '页码无效' });
+      if (!unlocked) {
+        return {
+          token: share.token,
+          title: share.title,
+          shareType: share.share_type,
+          requiresPasscode: Boolean(share.passcode_hash),
+          unlocked: false,
+          allowDownload: false,
+          stripExif: share.strip_exif === 1,
+          expiresAt: share.expires_at,
+          itemCount: 0,
+          page: 1,
+          pageCount: 1,
+          items: [],
+        };
+      }
       const itemCount = countShareItems(db, share);
       const pageCount = Math.max(1, Math.ceil(itemCount / SHARE_PAGE_SIZE));
       const page = Math.min(requested, pageCount);
-      const items = unlocked ? getShareItems(db, share, (page - 1) * SHARE_PAGE_SIZE) : [];
+      const items = getShareItems(db, share, (page - 1) * SHARE_PAGE_SIZE);
 
       return {
         token: share.token,
@@ -636,6 +673,9 @@ export function registerShareRoutes(
         return { unlocked: true };
       }
       const passcode = req.body?.passcode?.trim() ?? '';
+      if (passcode.length > MAX_SECRET_LENGTH) {
+        return reply.code(401).send({ error: '访问口令不正确' });
+      }
       const valid = await verifySecretAsync(passcode, share.passcode_hash);
       if (!valid) {
         return reply.code(401).send({ error: '访问口令不正确' });
@@ -1033,10 +1073,16 @@ export function registerShareRoutes(
         return reply.code(403).send({ error: '分享者未开放下载权限' });
       }
 
-      if (activeArchives.size >= 4 || [...activeArchives.values()].filter(id => id === share.id).length >= 2) {
+      const clientIp = extractClientIp(req, cfg);
+      const activeList = Array.from(activeArchives.values());
+      if (
+        activeArchives.size >= 4 ||
+        activeList.filter((entry) => entry.shareId === share.id).length >= 2 ||
+        activeList.filter((entry) => entry.ip === clientIp).length >= 2
+      ) {
         return reply.code(429).send({ error: '分享打包任务已达上限，请稍后重试' });
       }
-      activeArchives.set(reply, share.id);
+      activeArchives.set(reply, { shareId: share.id, ip: clientIp });
       const release = () => { activeArchives.delete(reply); };
       reply.raw.once('close', release);
       reply.raw.once('finish', release);
@@ -1167,12 +1213,12 @@ export function registerShareRoutes(
                   out.converted ? undefined : info.rootPath,
                 );
               } catch (liveErr) {
-                if (cancellation.signal.aborted) throw liveErr;
+                if (cancellation.signal.aborted || liveErr instanceof ShareAccessRevokedError) throw liveErr;
                 skippedWarnings.push(`#${item.id}: 实况视频缺失或跳过`);
               }
             }
           } catch (itemErr) {
-            if (cancellation.signal.aborted) {
+            if (cancellation.signal.aborted || itemErr instanceof ShareAccessRevokedError) {
               archive.abort();
               reply.raw.destroy();
               return;

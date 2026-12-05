@@ -34,6 +34,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
     PRAGMA busy_timeout = 5000;
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = -32000;
+    PRAGMA mmap_size = 268435456;
   `);
   return db;
 }

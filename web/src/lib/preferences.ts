@@ -1,6 +1,7 @@
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type MapBasemapMode = 'offline' | 'osm' | 'carto-dark' | 'custom';
 export type SlideshowIntervalSec = 3 | 5 | 8 | 15;
+export type TimelineGranularity = 'year' | 'month' | 'day';
 
 export interface UserPreferences {
   themeMode: ThemeMode;
@@ -8,6 +9,7 @@ export interface UserPreferences {
   mapCustomTileUrl: string;
   slideshowIntervalSec: SlideshowIntervalSec;
   showFaceBoxesDefault: boolean;
+  timelineGranularity: TimelineGranularity;
 }
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
@@ -16,6 +18,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   mapCustomTileUrl: '',
   slideshowIntervalSec: 5,
   showFaceBoxesDefault: false,
+  timelineGranularity: 'month',
 };
 
 const STORAGE_KEY = 'lumina_prefs_v1';
@@ -92,12 +95,20 @@ export function normalizeUserPreferences(
 
   const showFaceBoxesDefault = Boolean(raw?.showFaceBoxesDefault);
 
+  const timelineGranularity: TimelineGranularity =
+    raw?.timelineGranularity === 'year' ||
+    raw?.timelineGranularity === 'month' ||
+    raw?.timelineGranularity === 'day'
+      ? raw.timelineGranularity
+      : DEFAULT_USER_PREFERENCES.timelineGranularity;
+
   return {
     themeMode,
     mapBasemap,
     mapCustomTileUrl,
     slideshowIntervalSec,
     showFaceBoxesDefault,
+    timelineGranularity,
   };
 }
 

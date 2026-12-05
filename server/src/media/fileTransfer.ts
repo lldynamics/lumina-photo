@@ -81,7 +81,11 @@ function sameAfterRename(a: BigIntStats, b: BigIntStats) {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs;
 }
 
-async function copyIntoOwnedFile(source: string, destination: string, expected: BigIntStats): Promise<BigIntStats> {
+async function copyIntoOwnedFile(
+  source: string,
+  destination: string,
+  expected: BigIntStats,
+): Promise<{ stat: BigIntStats; hash: string }> {
   const input = await fs.open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const opened = await input.stat({ bigint: true });
@@ -93,11 +97,13 @@ async function copyIntoOwnedFile(source: string, destination: string, expected: 
     try {
       created = await output.stat({ bigint: true });
       if (!created.isFile() || created.nlink !== 1n) throw new Error('目标文件身份不安全');
+      const digest = crypto.createHash('sha256');
       const buffer = Buffer.allocUnsafe(1024 * 1024);
       let position = 0;
       for (;;) {
         const { bytesRead } = await input.read(buffer, 0, buffer.length, position);
         if (!bytesRead) break;
+        digest.update(buffer.subarray(0, bytesRead));
         let written = 0;
         while (written < bytesRead) {
           const result = await output.write(buffer, written, bytesRead - written, position + written);
@@ -114,7 +120,7 @@ async function copyIntoOwnedFile(source: string, destination: string, expected: 
           atPath.dev !== copied.dev || atPath.ino !== copied.ino || copied.nlink !== 1n) {
         throw new Error('复制期间文件路径或内容发生变化');
       }
-      return copied;
+      return { stat: copied, hash: digest.digest('hex') };
     } catch (error) {
       const current = await fs.lstat(destination, { bigint: true }).catch(() => null);
       if (created && current && current.dev === created.dev && current.ino === created.ino) {
@@ -167,7 +173,18 @@ export async function transferMediaFiles<T>(
   const targetAttachment = rootAttachment(directory);
   const targetIsAttached = () => targetAttachment !== null && rootAttachment(directory) === targetAttachment;
   if (!targetIsAttached() || sourceAttachments.includes(null)) throw new Error('文件所在磁盘暂不可用');
-  const originals = await Promise.all(sources.map(file => fileIdentity(file)));
+  // On POSIX, copyIntoOwnedFile computes the source SHA-256 in a single streaming pass while copying,
+  // avoiding a separate pre-copy full-file read of large photos/videos without weakening verification.
+  const originals: Array<{ stat: BigIntStats; hash: string | null }> =
+    process.platform === 'win32'
+      ? await Promise.all(sources.map(file => fileIdentity(file)))
+      : await Promise.all(
+          sources.map(async (file) => {
+            const st = await fs.stat(file, { bigint: true });
+            if (!st.isFile()) throw new Error('目标不是普通文件');
+            return { stat: st, hash: null };
+          }),
+        );
   const before = originals.map(original => original.stat);
   for (let suffix = 0; ; suffix++) {
     const stem = suffix ? `${name} (${suffix})` : name;
@@ -212,13 +229,17 @@ export async function transferMediaFiles<T>(
         const dest = path.join(directory, names[i]);
         const original = originals[i];
         let destinationStat: BigIntStats;
+        let sourceHash: string;
         if (process.platform === 'win32') {
           await copyWindowsFileWithMetadata(src, dest);
           destinationStat = await fs.lstat(dest, { bigint: true });
+          sourceHash = original.hash!;
         } else {
-          destinationStat = await copyIntoOwnedFile(src, dest, original.stat);
+          const copied = await copyIntoOwnedFile(src, dest, original.stat);
+          destinationStat = copied.stat;
+          sourceHash = copied.hash;
         }
-        const entry = { file: dest, stat: destinationStat, hash: original.hash };
+        const entry = { file: dest, stat: destinationStat, hash: sourceHash };
         if (!entry.stat.isFile() || entry.stat.nlink !== 1n ||
             (entry.stat.dev === original.stat.dev && entry.stat.ino === original.stat.ino)) {
           throw new Error('目标文件身份不安全，已保留来源');
@@ -233,7 +254,7 @@ export async function transferMediaFiles<T>(
         entry.stat = stamped;
         const verified = await fileIdentity(dest, mode === 'move');
         if (!sameRevision(stamped, verified.stat) ||
-            original.hash !== verified.hash || !sameRevision(original.stat, await fs.stat(src, { bigint: true }))) {
+            sourceHash !== verified.hash || !sameRevision(original.stat, await fs.stat(src, { bigint: true }))) {
           throw new Error('复制期间文件内容发生变化，请重试');
         }
       }

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lumina-shell-v4';
+const CACHE_NAME = 'lumina-shell-v6';
 const MAX_ASSET_CACHE_ENTRIES = 80;
 
 function isHtml(response) {
@@ -42,7 +42,14 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/')) return;
+  const isPublicPwaIcon = url.pathname.startsWith('/api/system/pwa-icon/');
+  if (url.pathname.startsWith('/api/') && !isPublicPwaIcon) return;
+
+  const keepAlive = (promise) => {
+    if (typeof event.waitUntil === 'function') {
+      event.waitUntil(promise.catch(() => {}));
+    }
+  };
 
   // Network-first for HTML navigation; never cache private /s/<token> share URLs as cache keys
   if (req.mode === 'navigate') {
@@ -50,9 +57,9 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok && res.status === 200 && !isPublicShareNav) {
+          if (res.ok && res.status === 200 && isHtml(res) && !isPublicShareNav) {
             const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put('/', clone)).catch(() => {});
+            keepAlive(caches.open(CACHE_NAME).then((c) => c.put('/', clone)));
           }
           return res;
         })
@@ -74,16 +81,20 @@ self.addEventListener('fetch', (event) => {
       caches.match(req).then(async (cached) => {
         // Previous builds could accidentally cache the app HTML for a missing script.
         if (cached && !isHtml(cached)) return cached;
-        const res = await fetch(req);
+        let res;
+        try {
+          res = await fetch(req);
+        } catch {
+          return new Response('', { status: 503 });
+        }
         if (res.ok && !isHtml(res)) {
           const clone = res.clone();
-          caches
-            .open(CACHE_NAME)
-            .then(async (c) => {
+          keepAlive(
+            caches.open(CACHE_NAME).then(async (c) => {
               await c.put(req, clone);
               await pruneAssetCache(c);
-            })
-            .catch(() => {});
+            }),
+          );
         }
         return res;
       }),
@@ -91,19 +102,27 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.pathname === '/icon.svg') {
+  if (
+    url.pathname === '/icon.svg' ||
+    url.pathname === '/manifest.webmanifest' ||
+    isPublicPwaIcon
+  ) {
     event.respondWith(
       caches.match(req).then((cached) => {
         const fetched = fetch(req)
           .then((res) => {
-            if (res.ok) {
+            if (res.ok && !isHtml(res)) {
               const clone = res.clone();
-              caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+              keepAlive(caches.open(CACHE_NAME).then((c) => c.put(req, clone)));
             }
             return res;
           })
           .catch(() => cached || new Response('', { status: 404 }));
-        return cached || fetched;
+        if (cached) {
+          keepAlive(fetched);
+          return cached;
+        }
+        return fetched;
       }),
     );
   }

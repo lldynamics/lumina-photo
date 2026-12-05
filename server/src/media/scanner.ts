@@ -161,6 +161,7 @@ export class ScanManager extends EventEmitter {
     thumbnailsTotal: 0,
     currentFile: null,
   };
+  private stopping = false;
 
   constructor(db: DatabaseSync, cfg: AppConfig) {
     super();
@@ -441,6 +442,7 @@ export class ScanManager extends EventEmitter {
   }
 
   async stopAll(): Promise<void> {
+    this.stopping = true;
     clearInterval(this.mountTimer);
     this.mountTimer = undefined;
     this.watchedRoots.clear();
@@ -507,6 +509,7 @@ export class ScanManager extends EventEmitter {
     let rootFailed = false;
 
     const walk = async (absDir: string, relDir: string) => {
+      if (this.stopping) return;
       let dirents: fs.Dirent[];
       try {
         dirents = await fsPromises.readdir(absDir, { withFileTypes: true });
@@ -520,7 +523,9 @@ export class ScanManager extends EventEmitter {
         return;
       }
 
+      const fileDirents: Array<{ name: string; classified: ClassifiedFile }> = [];
       for (const d of dirents) {
+        if (this.stopping) return;
         if (d.isSymbolicLink()) continue;
         if (d.isDirectory()) {
           if (scope) continue;
@@ -539,27 +544,33 @@ export class ScanManager extends EventEmitter {
           if (scope && !scope.stems.has(mediaStem(d.name))) continue;
           const classified = classifyFile(d.name);
           if (!classified) continue;
-          const absFile = path.join(absDir, d.name);
+          fileDirents.push({ name: d.name, classified });
+        }
+      }
+      if (this.stopping) return;
+      if (fileDirents.length > 0) {
+        const list = byDir.get(relDir) ?? [];
+        await mapWithConcurrency(fileDirents, 16, async ({ name, classified }) => {
+          if (this.stopping) return;
+          const absFile = path.join(absDir, name);
           const stat = await fsPromises.lstat(absFile, { bigint: true }).catch(() => null);
-          if (!stat || !stat.isFile()) continue;
-
+          if (!stat || !stat.isFile()) return;
           const relFile = toPosixRel(path.relative(rootResolved, absFile));
-          const ext = path.extname(d.name);
-          const stemLower = d.name
-            .slice(0, d.name.length - ext.length)
+          const ext = path.extname(name);
+          const stemLower = name
+            .slice(0, name.length - ext.length)
             .toLowerCase();
-          const list = byDir.get(relDir) ?? [];
           list.push({
             absPath: absFile,
             relPath: relFile,
             folderPath: relDir,
-            filename: d.name,
+            filename: name,
             stemLower,
             classified,
             stat,
           });
-          byDir.set(relDir, list);
-        }
+        });
+        if (list.length > 0) byDir.set(relDir, list);
       }
     };
 
@@ -1465,15 +1476,12 @@ export class ScanManager extends EventEmitter {
           'UPDATE media SET thumb_ready = 1 WHERE id = ?',
         );
 
-        const skippedOfflineIds = new Set<number>();
+        const skippedOfflineLibraryIds = new Set<number>();
 
-        while (true) {
-          const skipJson =
-            skippedOfflineIds.size > 0
-              ? JSON.stringify(Array.from(skippedOfflineIds))
-              : null;
+        while (!this.stopping) {
+          const skipLibs = Array.from(skippedOfflineLibraryIds);
           const pending = (
-            skipJson
+            skipLibs.length > 0
               ? this.db
                   .prepare(
                     `
@@ -1483,12 +1491,12 @@ export class ScanManager extends EventEmitter {
                     WHERE m.thumb_ready = 0
                       AND m.deleted_at IS NULL
                       AND m.missing_since IS NULL
-                      AND m.id NOT IN (SELECT value FROM json_each(?))
+                      AND m.library_id NOT IN (${skipLibs.map(() => '?').join(',')})
                     ORDER BY m.taken_at_ts DESC, m.id DESC
                     LIMIT ?
                     `,
                   )
-                  .all(skipJson, BATCH_SIZE)
+                  .all(...skipLibs, BATCH_SIZE)
               : this.db
                   .prepare(
                     `
@@ -1520,15 +1528,22 @@ export class ScanManager extends EventEmitter {
 
           if (pending.length === 0) break;
 
+          const libOnlineInBatch = new Map<number, boolean>();
           let cursor = 0;
           const workerCount = Math.min(this.cfg.scanConcurrency, pending.length);
           const workers = Array.from({ length: workerCount }, async () => {
-            while (cursor < pending.length) {
+            while (cursor < pending.length && !this.stopping) {
               const idx = cursor++;
               const row = pending[idx];
               const mediaId = toNumber(row.id);
-              if (!rootAvailable(row.root_path, row.root_identity)) {
-                skippedOfflineIds.add(mediaId);
+              const rowLibId = toNumber(row.library_id);
+              let online = libOnlineInBatch.get(rowLibId);
+              if (online === undefined) {
+                online = rootAvailable(row.root_path, row.root_identity);
+                libOnlineInBatch.set(rowLibId, online);
+              }
+              if (!online) {
+                skippedOfflineLibraryIds.add(rowLibId);
                 this.state.thumbnailsTotal = Math.max(
                   this.state.thumbnailsDone,
                   this.state.thumbnailsTotal - 1,
@@ -1536,7 +1551,6 @@ export class ScanManager extends EventEmitter {
                 this.emitProgress(false);
                 continue;
               }
-              const rowLibId = toNumber(row.library_id);
               const rowFolder = String(row.folder_path ?? '');
               const isPriv = this.isContextPrivate(rowLibId, rowFolder);
               if (isPriv) {
@@ -1622,7 +1636,7 @@ export class ScanManager extends EventEmitter {
     );
     const upd = this.db.prepare('UPDATE media SET phash = ? WHERE id = ?');
 
-    while (processed < MAX_PER_PASS) {
+    while (processed < MAX_PER_PASS && !this.stopping) {
       let missing = selectStmt.all(
         this.phashBackfillCursor,
         PAGE_SIZE,
@@ -1642,7 +1656,9 @@ export class ScanManager extends EventEmitter {
       this.phashBackfillCursor = lastId;
       processed += missing.length;
 
+      const computed: Array<{ id: number; phash: string }> = [];
       await mapWithConcurrency(missing, 4, async (r) => {
+        if (this.stopping) return;
         const id = toNumber(r.id);
         const smPath = getSmallThumbPath(this.cfg, id);
         if (!fs.existsSync(smPath)) return;
@@ -1661,11 +1677,18 @@ export class ScanManager extends EventEmitter {
               if (gray[offset + col] > gray[offset + col + 1]) bits |= 1n;
             }
           }
-          upd.run(bits.toString(16).padStart(16, '0'), id);
+          computed.push({ id, phash: bits.toString(16).padStart(16, '0') });
         } catch {
           // ignore
         }
       });
+      if (computed.length > 0 && !this.stopping) {
+        withTransaction(this.db, () => {
+          for (const item of computed) {
+            upd.run(item.phash, item.id);
+          }
+        });
+      }
 
       if (missing.length < PAGE_SIZE) break;
     }

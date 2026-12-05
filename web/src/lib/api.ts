@@ -1,3 +1,8 @@
+import {
+  decodeThumbBatchBinary,
+  decodeTimelineSkeletonBinary,
+  type DecodedThumbBatchItem,
+} from '../../../server/src/timelineBinary';
 import type {
   AiStatusResponse,
   AiTaskKey,
@@ -18,6 +23,10 @@ import type {
   FolderPrivacyListResponse,
   FolderPrivacyRuleItem,
   ImportResult,
+  IngestRunResult,
+  IngestWatcher,
+  IngestWatcherCreateRequest,
+  IngestWatcherUpdateRequest,
   Library,
   LibraryFolderTree,
   LibraryStats,
@@ -47,6 +56,8 @@ import type {
   SystemInfo,
   TagItem,
   TimelineBucketsResponse,
+  TimelineItemsResponse,
+  TimelineSkeletonData,
   UserRole,
 } from './types';
 
@@ -82,6 +93,29 @@ async function handleResponse<T>(res: Response): Promise<T> {
 export async function apiGet<T>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, { signal, credentials: 'same-origin' });
   return handleResponse<T>(res);
+}
+
+export async function apiGetBinary(
+  url: string,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal, credentials: 'same-origin' });
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    let authRequired = false;
+    try {
+      const data = (await res.json()) as {
+        error?: string;
+        authRequired?: boolean;
+      };
+      if (data?.error) msg = data.error;
+      if (data?.authRequired) authRequired = true;
+    } catch {
+      // ignore non-json
+    }
+    throw new ApiHttpError(msg, res.status, authRequired);
+  }
+  return res.arrayBuffer();
 }
 
 export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
@@ -232,6 +266,42 @@ export const api = {
       `/api/timeline/buckets${buildFilterQuery(filter)}`,
       signal,
     ),
+  getTimelineSkeleton: async (
+    filter: MediaFilterParams,
+    signal?: AbortSignal,
+    groupBy: 'month' | 'day' = 'month',
+  ): Promise<TimelineSkeletonData> => {
+    const params = new URLSearchParams(buildFilterQuery(filter));
+    if (groupBy === 'day') params.set('groupBy', 'day');
+    const qs = params.toString();
+    const buf = await apiGetBinary(
+      `/api/timeline/skeleton${qs ? `?${qs}` : ''}`,
+      signal,
+    );
+    return decodeTimelineSkeletonBinary(buf);
+  },
+  getTimelineItemsByIds: (
+    ids: number[],
+    filter: MediaFilterParams,
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams(buildFilterQuery(filter));
+    params.set('ids', ids.join(','));
+    return apiGet<TimelineItemsResponse>(
+      `/api/timeline/items?${params}`,
+      signal,
+    );
+  },
+  getSmallThumbBatch: async (
+    ids: number[],
+    signal?: AbortSignal,
+  ): Promise<DecodedThumbBatchItem[]> => {
+    const buf = await apiGetBinary(
+      `/api/media/thumbs/sm-batch?ids=${ids.join(',')}`,
+      signal,
+    );
+    return decodeThumbBatchBinary(buf);
+  },
   getBucketMedia: (
     bucket: string, filter: MediaFilterParams, signal?: AbortSignal,
     page: { offset?: number; cursor?: string; direction?: 'prev' | 'next' } = {},
@@ -690,4 +760,23 @@ export const api = {
       '/api/folder-privacy/lock',
       payload ?? { all: true },
     ),
+
+  getIngestWatchers: () =>
+    apiGet<{ watchers: IngestWatcher[] }>('/api/ingest/watchers'),
+  createIngestWatcher: (payload: IngestWatcherCreateRequest) =>
+    apiPost<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(
+      '/api/ingest/watchers',
+      payload,
+    ),
+  updateIngestWatcher: (id: number, patch: IngestWatcherUpdateRequest) =>
+    apiPatch<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(
+      `/api/ingest/watchers/${id}`,
+      patch,
+    ),
+  deleteIngestWatcher: (id: number) =>
+    apiDelete<{ ok: boolean; watchers: IngestWatcher[] }>(
+      `/api/ingest/watchers/${id}`,
+    ),
+  runIngestWatcher: (id: number) =>
+    apiPost<IngestRunResult>(`/api/ingest/watchers/${id}/run`, {}),
 };

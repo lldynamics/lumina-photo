@@ -61,10 +61,9 @@ export async function findDuplicateInLibrary(
   liveFile: string | null = null,
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
+  opts?: { skipFullHashIfNoCandidates?: boolean },
 ): Promise<DedupCheckResult> {
   const quickHash = precomputedQuickHash ?? await computeQuickHash(filePath, fileSize);
-  const fullHash = await computeFullHash(filePath);
-  const contentKey = liveFile ? fullHash + ':' + await computeFullHash(liveFile) : fullHash;
   const scope = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
   const lockCond = buildPrivacySqlCondition(db, 'm', {
     kind: 'locked_only',
@@ -83,6 +82,17 @@ export async function findDuplicateInLibrary(
     WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
       AND (m.live_photo_rel_path IS NOT NULL) = ? ${extraSql}
   `).all(fileSize, quickHash, liveFile ? 1 : 0, ...scope.params, ...lockCond.params);
+  if (candidates.length === 0 && opts?.skipFullHashIfNoCandidates) {
+    return {
+      isDuplicate: false,
+      quickHash,
+      fullHash: '',
+      contentKey: '',
+      match: null,
+    };
+  }
+  const fullHash = await computeFullHash(filePath);
+  const contentKey = liveFile ? fullHash + ':' + await computeFullHash(liveFile) : fullHash;
   for (const row of candidates) {
     const identity = await storedIdentity(row);
     if (identity?.key === contentKey) {

@@ -19,7 +19,13 @@ function getIpPriority(ip: string): number {
 }
 
 function localOnly(host: string): boolean {
-  return host === 'localhost' || host.startsWith('127.') || host === '::1';
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    clean === 'localhost' ||
+    clean.startsWith('127.') ||
+    clean === '::1' ||
+    clean === '::ffff:127.0.0.1'
+  );
 }
 
 export class LanDiscoveryService {
@@ -52,6 +58,7 @@ export class LanDiscoveryService {
       });
       this.service.on('error', () => {
         // Non-fatal in restricted environments
+        this.mdnsStarted = false;
       });
       this.mdnsStarted = true;
     } catch {

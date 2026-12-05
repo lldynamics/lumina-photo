@@ -13,6 +13,7 @@ function isValidTaskTarget(raw: unknown): raw is AiTaskKey | 'all' {
 export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
   sessionStillCurrent: (req: FastifyRequest) => boolean,
   mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
+  filterStillAccessibleMediaIds?: (req: FastifyRequest, ids: number[]) => Set<number>,
 ): void {
   const aiEventStreams = new Map<ServerResponse, number | null>();
   const activeSearches = new Set<number | null>();
@@ -121,7 +122,7 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
+      ...(req.raw.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
       'X-Accel-Buffering': 'no',
     });
     aiEventStreams.set(res, owner);
@@ -133,8 +134,15 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
 
     const writeEvent = (event: string, data: unknown) => {
       if (res.destroyed || res.writableEnded) return;
-      if (!sessionStillCurrent(req)) return res.end('event: access-changed\ndata: {}\n\n');
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      try {
+        if (!sessionStillCurrent(req)) {
+          res.end('event: access-changed\ndata: {}\n\n');
+        } else if (!res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) {
+          res.destroy();
+        }
+      } catch {
+        res.destroy();
+      }
     };
 
     writeEvent('status', sanitizeStatus(initial));
@@ -181,7 +189,15 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
           globalAdmin,
         );
         if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
-        return { ...result, items: result.items.filter(item => mediaAccessStillCurrent(req, item.media.id)) };
+        const allowedSet = filterStillAccessibleMediaIds
+          ? filterStillAccessibleMediaIds(req, result.items.map((item) => item.media.id))
+          : null;
+        return {
+          ...result,
+          items: allowedSet
+            ? result.items.filter((item) => allowedSet.has(item.media.id))
+            : result.items.filter((item) => mediaAccessStillCurrent(req, item.media.id)),
+        };
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError) throw err;
         return reply.code(503).send({
@@ -217,7 +233,15 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
         if (!res || !mediaAccessStillCurrent(req, mediaId)) {
           return reply.code(404).send({ error: '照片不存在或无权访问' });
         }
-        return { ...res, items: res.items.filter(item => mediaAccessStillCurrent(req, item.media.id)) };
+        const allowedSet = filterStillAccessibleMediaIds
+          ? filterStillAccessibleMediaIds(req, res.items.map((item) => item.media.id))
+          : null;
+        return {
+          ...res,
+          items: allowedSet
+            ? res.items.filter((item) => allowedSet.has(item.media.id))
+            : res.items.filter((item) => mediaAccessStillCurrent(req, item.media.id)),
+        };
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError) throw err;
         return reply.code(503).send({
@@ -336,7 +360,8 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
           .send(buf);
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError) throw err;
-        return reply.code(500).send({ error: (err as Error).message });
+        req.log.error({ err, faceId }, 'Face thumbnail generation failed');
+        return reply.code(500).send({ error: '无法生成人脸缩略图' });
       }
     },
   );

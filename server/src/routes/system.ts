@@ -11,6 +11,7 @@ import { getLibraryStats } from '../db/queries.js';
 import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { isPathWithinAllowedRoots } from '../media/osTrash.js';
 import { LEGACY_MOVE_RECOVERY_MESSAGE, type ScanManager } from '../media/scanner.js';
+import type { AutoIngestEvent, AutoIngestManager } from '../media/autoIngest.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
 import type {
   DirBrowseEntry,
@@ -96,6 +97,14 @@ function getQuickRoots(allowedRoots: string[]): DirBrowseEntry[] {
 
   if (process.platform === 'darwin') {
     candidates.push({ name: '外接磁盘 (/Volumes)', path: '/Volumes' });
+  } else if (process.platform === 'win32') {
+    for (let code = 67; code <= 90; code++) {
+      const letter = String.fromCharCode(code);
+      const drivePath = `${letter}:\\`;
+      if (isDirReadable(drivePath)) {
+        candidates.push({ name: `磁盘 (${letter}:)`, path: drivePath });
+      }
+    }
   } else {
     candidates.push({ name: '挂载目录 (/mnt)', path: '/mnt' });
     candidates.push({ name: '媒体目录 (/media)', path: '/media' });
@@ -117,6 +126,7 @@ export function registerSystemRoutes(
   scanner: ScanManager,
   lan: LanDiscoveryService,
   sessionStillCurrent: (req: FastifyRequest) => boolean,
+  autoIngest?: AutoIngestManager,
 ): void {
   const iconCache = new Map<number, Buffer>();
   const eventStreams = new Map<ServerResponse, number | null>();
@@ -277,7 +287,7 @@ export function registerSystemRoutes(
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
+      ...(req.raw.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
     });
     eventStreams.set(reply.raw, owner);
 
@@ -305,15 +315,33 @@ export function registerSystemRoutes(
         reply.raw.destroy();
       }
     };
+    const onIngested = (ev: AutoIngestEvent) => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
+      if (allowed !== null && !allowed.includes(ev.targetLibraryId)) return;
+      let hasLocked = false;
+      try {
+        hasLocked = listFolderPrivacyRules(db).some((rule) => rule.isLocked);
+      } catch {
+        return;
+      }
+      sendEvent(
+        `event: ingest\ndata: ${JSON.stringify({
+          watcherId: isGlobalAdmin ? ev.watcherId : 0,
+          importedCount: hasLocked ? 0 : ev.importedCount,
+        })}\n\n`,
+      );
+    };
     const keepAlive = setInterval(() => sendEvent(': ping\n\n'), 20000);
     keepAlive.unref();
 
     reply.raw.once('close', () => {
       clearInterval(keepAlive);
       scanner.off('progress', onProgress);
+      autoIngest?.off('ingested', onIngested);
       eventStreams.delete(reply.raw);
     });
     scanner.on('progress', onProgress);
+    autoIngest?.on('ingested', onIngested);
     onProgress(initial);
   });
 }

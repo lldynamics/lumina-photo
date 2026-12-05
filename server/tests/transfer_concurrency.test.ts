@@ -73,7 +73,7 @@ test('moving does not delete a replacement created just before source retirement
   const f = await setup(t);
   const saved = path.join(f.root, 'other-program-saved.jpg');
   const rename = atomicFileOps.renameNoReplace;
-  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from, to) => {
+  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from: string, to: string) => {
     if (from === f.source) {
       await fs.rename(f.source, saved);
       await fs.writeFile(f.source, 'concurrent replacement', { flag: 'wx' });
@@ -91,7 +91,7 @@ test('failed moves preserve a destination replacement made during rollback', { s
   const f = await setup(t);
   const saved = path.join(f.root, 'old-copy.jpg');
   const rename = atomicFileOps.renameNoReplace;
-  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from, to) => {
+  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from: string, to: string) => {
     if (from === f.destination) {
       await fs.rename(f.destination, saved);
       await fs.writeFile(f.destination, 'concurrent target', { flag: 'wx' });

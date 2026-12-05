@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Cpu,
   DatabaseBackup,
+  FolderSync,
   Globe2,
   HardDrive,
   Lock,
@@ -37,11 +38,13 @@ import { AiCenterModal } from './AiCenterModal';
 import { BackupRestoreModal } from './BackupRestoreModal';
 import { FolderPrivacySettingsPanel } from './FolderPrivacySettingsPanel';
 import { LanAccessModal } from './LanAccessModal';
+import { MobileBackupPanel } from './MobileBackupPanel';
 import { SetupModal } from './SetupModal';
 
 export type SettingsTab =
   | 'ai'
   | 'libraries'
+  | 'mobileBackup'
   | 'privacy'
   | 'security'
   | 'lan'
@@ -117,6 +120,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (
       !isAdmin &&
       (initialTab === 'libraries' ||
+        initialTab === 'mobileBackup' ||
         initialTab === 'backup' ||
         initialTab === 'privacy')
     ) {
@@ -172,6 +176,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {libraries.length}
         </span>
       ),
+    },
+    {
+      id: 'mobileBackup',
+      label: '手机备份与入库',
+      subtitle: '自动收件箱 / PhotoSync 指南',
+      icon: <FolderSync className="w-4 h-4 text-cyan-500" />,
+      adminOnly: true,
     },
     {
       id: 'privacy',
@@ -349,6 +360,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 libraries={libraries}
                 onClose={onClose}
                 onChanged={onLibrariesChanged}
+              />
+            )}
+
+            {activeTab === 'mobileBackup' && isAdmin && (
+              <MobileBackupPanel
+                folderTrees={folderTrees}
+                onIngested={onLibrariesChanged}
+                onNotify={onNotify}
+                onOpenLan={() => setActiveTab('lan')}
+                onOpenLibraries={() => setActiveTab('libraries')}
               />
             )}
 

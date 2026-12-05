@@ -133,11 +133,18 @@ export function ensurePrivateDataRoot(dataDir: string): string {
     assertPrivateWindowsDataDirectory(realDir);
     return realDir;
   }
+  const defaultPath = path.join(os.homedir(), '.lumina-photo');
+  let defaultRealDir = path.resolve(defaultPath);
+  try {
+    defaultRealDir = fs.realpathSync.native(defaultPath);
+  } catch {
+    // ignore
+  }
   const fd = fs.openSync(realDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   try {
     const st = fs.fstatSync(fd);
     if (st.uid === process.getuid?.() && (st.mode & 0o077) !== 0 &&
-        realDir === path.join(os.homedir(), '.lumina-photo')) {
+        realDir === defaultRealDir) {
       fs.fchmodSync(fd, st.mode & 0o700);
     } else if (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
       throw new Error('数据目录必须归当前用户所有，且仅允许该用户访问。请检查 LUMINA_DATA_DIR 的所有者和权限（0700）。');

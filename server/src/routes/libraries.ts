@@ -6,11 +6,17 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { privacyCaseFold } from '../db/privacyCaseFold.js';
 import { getLibraries, reconcilePeopleIntegrity } from '../db/queries.js';
 import { invalidateFolderTreeCache } from '../media/folderAlbums.js';
 import { deleteCachedThumbs } from '../media/imagePipeline.js';
 import { isPathWithinAllowedRoots } from '../media/osTrash.js';
-import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
+import {
+  assertNotOverlappingIngestWatchers,
+  type AutoIngestManager,
+} from '../media/autoIngest.js';
+import { FolderOperationError } from '../media/folderAlbums.js';
 import type { ScanManager } from '../media/scanner.js';
 import { getRequestAuth, getAllowedLibraryIds, isLibraryAllowed } from './auth.js';
 
@@ -21,6 +27,7 @@ export function registerLibraryRoutes(
   scanner: ScanManager,
   ai?: AiManager,
   sessionStillCurrent?: (req: FastifyRequest) => boolean,
+  autoIngest?: AutoIngestManager,
 ): void {
   const manualScans = new Map<number, boolean>();
   function queueManualScan(req: FastifyRequest, libraryId: number, forcePrune = false) {
@@ -70,21 +77,33 @@ export function registerLibraryRoutes(
         return reply.code(400).send({ error: '文件夹不存在或无法读取' });
       }
 
-      const canonicalRoot = fs.realpathSync(rootPath);
+      const canonicalRoot = fs.realpathSync.native(rootPath);
       if (!isPathWithinAllowedRoots(canonicalRoot, cfg.allowedRoots)) {
         return reply.code(403).send({ error: '该目录的实际位置不在允许访问的根目录内' });
       }
       const roots = db.prepare('SELECT root_path FROM libraries').all();
-      const contains = (parent: string, child: string) => {
-        const rel = path.relative(parent, child);
+      const contains = (parent: string, child: string, ci: boolean) => {
+        const p = ci ? privacyCaseFold(parent) : parent;
+        const c = ci ? privacyCaseFold(child) : child;
+        const rel = path.relative(p, c);
         return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
       };
+      const rootCi = isCaseInsensitiveDirectory(canonicalRoot);
       if (roots.some(row => {
         const stored = String(row.root_path);
-        const other = fs.existsSync(stored) ? fs.realpathSync(stored) : path.resolve(stored);
-        return contains(other, canonicalRoot) || contains(canonicalRoot, other);
+        const other = fs.existsSync(stored) ? fs.realpathSync.native(stored) : path.resolve(stored);
+        const ci = rootCi || isCaseInsensitiveDirectory(other);
+        return contains(other, canonicalRoot, ci) || contains(canonicalRoot, other, ci);
       })) {
         return reply.code(409).send({ error: '该目录已登记，或与已有图库目录重叠' });
+      }
+      try {
+        assertNotOverlappingIngestWatchers(db, canonicalRoot);
+      } catch (err) {
+        if (err instanceof FolderOperationError) {
+          return reply.code(err.statusCode).send({ error: err.message });
+        }
+        throw err;
       }
 
       const name =
@@ -148,6 +167,8 @@ export function registerLibraryRoutes(
         faceIdsByMedia.set(mid, arr);
       }
 
+      await autoIngest?.stopWatchersForLibrary(id);
+
       withTransaction(db, () => {
         if (mediaIds.length > 0) {
           const CHUNK = 400;
@@ -163,6 +184,7 @@ export function registerLibraryRoutes(
         reconcilePeopleIntegrity(db);
       });
 
+      await autoIngest?.syncWatchers();
       ai?.removeMediaVectors(mediaIds);
       Promise.all(
         mediaIds.map((mid) =>

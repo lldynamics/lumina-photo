@@ -658,7 +658,7 @@ async function relocateFolder(
   if (!isCaseOnlyRename && within(src, dest)) throw new FolderOperationError('不能将相册移动到自身或子相册下', 400);
   for (const lib of db.prepare('SELECT id, root_path FROM libraries').all()) {
     const root = String(lib.root_path);
-    const canonical = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+    const canonical = fs.existsSync(root) ? fs.realpathSync.native(root) : path.resolve(root);
     for (const [id, dir] of [[sourceId, src], [targetId, dest]] as const) {
       if (Number(lib.id) !== id && (within(canonical, dir) || within(dir, canonical)))
         throw new FolderOperationError('目录与另一个已登记图库重叠，已保留原位置', 409);
@@ -666,7 +666,7 @@ async function relocateFolder(
   }
   // Include offline media, custom covers, privacy rules, folder shares and pending deleted folders.
   const condition = "(folder_path = ? OR instr(folder_path, ? || '/') = 1)";
-  const ciCondition = "(LOWER(folder_path) = LOWER(?) OR instr(LOWER(folder_path), LOWER(?) || '/') = 1)";
+  const ciCondition = "(lumina_privacy_fold(folder_path) = lumina_privacy_fold(?) OR instr(lumina_privacy_fold(folder_path), lumina_privacy_fold(?) || '/') = 1)";
   const targetCi = isCaseInsensitiveDirectory(to.rootPath);
   const checkCond = targetCi ? ciCondition : condition;
   const reserved = db.prepare(`SELECT 1 FROM media WHERE library_id=? AND ${checkCond}
@@ -708,7 +708,7 @@ async function relocateFolder(
       const now = new Date().toISOString();
       const prefix = source + '/';
       const livePrefixExpr = sourceCi
-        ? 'instr(LOWER(live_photo_rel_path), LOWER(?))=1'
+        ? 'instr(lumina_privacy_fold(live_photo_rel_path), lumina_privacy_fold(?))=1'
         : 'instr(live_photo_rel_path, ?)=1';
       db.prepare(`UPDATE media SET library_id=?, folder_path=? || substr(folder_path,length(?)+1),
         rel_path=? || substr(rel_path,length(?)+1),
@@ -716,7 +716,7 @@ async function relocateFolder(
           ELSE live_photo_rel_path END, updated_at=? WHERE library_id=? AND ${srcMatchCond}`)
         .run(targetId,target,source,target,source,prefix,target,source,now,sourceId,source,source);
       const originalPrefix = sourceCi
-        ? 'instr(lower(backup_rel_path), lower(?)) = 1'
+        ? 'instr(lumina_privacy_fold(backup_rel_path), lumina_privacy_fold(?)) = 1'
         : 'instr(backup_rel_path, ?) = 1';
       db.prepare(`UPDATE edit_originals SET backup_library_id=?, backup_rel_path=? || substr(backup_rel_path,length(?)+1)
         WHERE backup_library_id=? AND ${originalPrefix}`).run(targetId, target, source, sourceId, prefix);
@@ -728,6 +728,11 @@ async function relocateFolder(
         WHERE share_type='folder' AND library_id=? AND ${srcMatchCond}`).run(targetId,target,source,sourceId,source,source);
       db.prepare(`UPDATE deleted_folders SET library_id=?, folder_path=? || substr(folder_path,length(?)+1)
         WHERE library_id=? AND ${srcMatchCond}`).run(targetId,target,source,sourceId,source,source);
+      const ingestTargetCond = sourceCi
+        ? "(lumina_privacy_fold(target_folder_path) = lumina_privacy_fold(?) OR instr(lumina_privacy_fold(target_folder_path), lumina_privacy_fold(?) || '/') = 1)"
+        : "(target_folder_path = ? OR instr(target_folder_path, ? || '/') = 1)";
+      db.prepare(`UPDATE ingest_watchers SET target_library_id=?, target_folder_path=? || substr(target_folder_path,length(?)+1), updated_at=?
+        WHERE target_library_id=? AND ${ingestTargetCond}`).run(targetId,target,source,now,sourceId,source,source);
       if (!isCaseOnlyRename) {
         clearDeletedFoldersForActiveWrite(db, targetId, target);
       }

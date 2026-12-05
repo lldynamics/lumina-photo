@@ -19,7 +19,7 @@ async function setup(t: import('node:test').TestContext) {
 
 test('folder publication never replaces a concurrently created destination', { skip: !supported }, async t => {
   const f = await setup(t), rename = atomicFileOps.renameNoReplace;
-  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from, to) => {
+  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from: string, to: string) => {
     if (from === f.folder && to === f.destination) {
       await fs.mkdir(f.destination); await fs.writeFile(path.join(f.destination, 'other.txt'), 'other folder');
     }
@@ -38,7 +38,7 @@ test('cross-volume folder moves retain the original directory for outstanding wr
   const f = await setup(t), rename = atomicFileOps.renameNoReplace;
   const held = await fs.open(path.join(f.folder, 'photo.jpg'), 'r+');
   t.after(() => held.close());
-  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from, to) => {
+  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from: string, to: string) => {
     if (from === f.folder && to === f.destination) throw Object.assign(new Error('cross-volume'), { code: 'EXDEV' });
     await rename(from, to);
   });
@@ -56,7 +56,7 @@ test('cross-volume folder moves retain the original directory for outstanding wr
 
 test('cross-volume conflicts preserve both the source and newly created target', { skip: !supported }, async t => {
   const f = await setup(t), rename = atomicFileOps.renameNoReplace;
-  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from, to) => {
+  const hook = t.mock.method(atomicFileOps, 'renameNoReplace', async (from: string, to: string) => {
     if (from === f.folder && to === f.destination) throw Object.assign(new Error('cross-volume'), { code: 'EXDEV' });
     if (path.basename(from) === 'copy' && to === f.destination) {
       await fs.mkdir(f.destination); await fs.writeFile(path.join(f.destination, 'other.txt'), 'other folder');

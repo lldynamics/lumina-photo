@@ -42,12 +42,8 @@ function makeItem(id: number, width = 1200, height = 800): MediaItem {
   return {
     id,
     libraryId: 1,
-    relPath: `2025/photo_${id}.jpg`,
-    folderPath: '2025',
     filename: `photo_${id}.jpg`,
-    ext: '.jpg',
     mediaType: 'photo',
-    mimeType: 'image/jpeg',
     fileSize: 1024,
     mtimeMs: 1700000000000,
     width,
@@ -58,16 +54,13 @@ function makeItem(id: number, width = 1200, height = 800): MediaItem {
     monthBucket: '2025-05',
     dayBucket: '2025-05-01',
     thumbhash: null,
+    thumbReady: true,
     isFavorite: false,
     rating: 0,
     isOrganized: false,
     hasLivePhoto: false,
     isScreenshot: false,
     locationName: null,
-    gpsLat: null,
-    gpsLng: null,
-    cameraMake: null,
-    cameraModel: null,
     deletedAt: null,
   };
 }
@@ -159,7 +152,7 @@ describe('Frontend Core Utilities', () => {
 
     assert.equal(
       mediaVideoUrl(42, true, undefined, 12.5),
-      '/api/media/42/video?transcode=1&start=12.5',
+      '/api/media/42/video?transcode=1&start=12.5&access=2',
     );
     assert.equal(
       mediaOriginalUrl(42, true, 'tok_abc', 1700000123456),
@@ -219,7 +212,6 @@ describe('Frontend Core Utilities', () => {
         rootPath: '/photos',
         totalCount: 5,
         directCount: 1,
-        coverMediaId: 10,
         children: [
           {
             libraryId: 1,

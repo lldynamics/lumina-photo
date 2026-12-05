@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { parsePeriodKey } from '../dateEstimate.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
@@ -5,11 +6,17 @@ import {
   buildAllowedLibraryCondition,
   getBucketPage,
   getLocationsSummary,
+  getMediaItemsByIds,
   getOnThisDayMemoriesWithFallback,
   getStorageBreakdown,
   getTimelineBuckets,
   getTimelineSelection,
+  getTimelineSkeleton,
 } from '../db/queries.js';
+import {
+  encodeTimelineSkeletonBinary,
+  SKELETON_MAX_ITEMS,
+} from '../timelineBinary.js';
 import { toNumber } from '../db/connection.js';
 import {
   findSimilarGroupsInLibrary, SIMILAR_CANDIDATE_LIMIT, SIMILAR_NEIGHBORS,
@@ -177,6 +184,13 @@ export function registerTimelineRoutes(
 ): void {
   let duplicateScanRunning = false;
   let duplicateScanCompletedAt = 0;
+  let similarScanRunning = false;
+  let similarScanCompletedAt = 0;
+  const dbRevisionStmt = db.prepare(
+    'SELECT total_changes() AS writes, data_version AS revision FROM pragma_data_version',
+  );
+  const skeletonCache = new Map<string, Buffer>();
+  const MAX_SKELETON_CACHE = 4;
   function scopedFilter(req: FastifyRequest<{ Querystring: TimelineQuery }>) {
     const filter = parseTimelineFilter(req.query);
     const allowed = getAllowedLibraryIds(req);
@@ -189,18 +203,21 @@ export function registerTimelineRoutes(
     return { filter, lock };
   }
 
-  app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string } }>(
+  app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string; groupBy?: string } }>(
     '/api/timeline/selection', async (req, reply) => {
       const { filter, lock } = scopedFilter(req);
       if (lock) return reply.code(403).send({ error: '该文件夹已加密，请先输入密码解锁', folderLocked: true });
-      const { firstBucket, lastBucket } = req.query;
+      const { firstBucket, lastBucket, groupBy } = req.query;
+      const resolvedGroupBy = groupBy === 'day' ? 'day' : 'month';
       const valid = (value?: string): value is string => typeof value === 'string' &&
-        (/^\d{4}-(0[1-9]|1[0-2])$/.test(value) || Boolean(parsePeriodKey(value)));
-      if (firstBucket === undefined && lastBucket === undefined) return getTimelineSelection(db, filter);
+        (/^\d{4}-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?$/.test(value) || Boolean(parsePeriodKey(value)));
+      if (firstBucket === undefined && lastBucket === undefined) {
+        return getTimelineSelection(db, filter, undefined, resolvedGroupBy);
+      }
       if (!valid(firstBucket) || !valid(lastBucket)) return reply.code(400).send({ error: '无效的时间线选择范围' });
       const range: [string, string] = [firstBucket, lastBucket];
       range.sort();
-      return getTimelineSelection(db, filter, range);
+      return getTimelineSelection(db, filter, range, resolvedGroupBy);
     },
   );
 
@@ -221,6 +238,145 @@ export function registerTimelineRoutes(
       }
 
       return getTimelineBuckets(db, filter);
+    },
+  );
+
+  app.get<{ Querystring: TimelineQuery & { maxItems?: string; groupBy?: string } }>(
+    '/api/timeline/skeleton',
+    async (req, reply) => {
+      const { filter, lock } = scopedFilter(req);
+      reply.header('Cache-Control', 'private, no-cache');
+      const rawGroupBy = req.query.groupBy ?? 'month';
+      if (rawGroupBy !== 'month' && rawGroupBy !== 'day') {
+        return reply.code(400).send({ error: '时间线分组粒度参数无效' });
+      }
+      if (lock) {
+        const bytes = encodeTimelineSkeletonBinary(
+          {
+            version: 1,
+            mode: 'full',
+            groupBy: rawGroupBy,
+            totalCount: 0,
+            buckets: [],
+            locked: true,
+            lockedBy: {
+              libraryId: lock.libraryId,
+              folderPath: lock.folderPath,
+            },
+          },
+          new Uint32Array(0),
+          new Uint16Array(0),
+        );
+        return reply
+          .code(200)
+          .type('application/octet-stream')
+          .send(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      }
+
+      let maxItems = SKELETON_MAX_ITEMS;
+      if (req.query.maxItems !== undefined) {
+        const parsed = Number(req.query.maxItems);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > SKELETON_MAX_ITEMS) {
+          return reply.code(400).send({ error: '时间线骨架上限参数无效' });
+        }
+        maxItems = parsed;
+      }
+
+      const dbRev = dbRevisionStmt.get() as { writes: number | bigint; revision: number | bigint };
+      const cacheKeySource = JSON.stringify({
+        w: String(dbRev.writes),
+        r: String(dbRev.revision),
+        g: rawGroupBy,
+        m: maxItems,
+        f: filter,
+      });
+      const etag = `"skel-${crypto.createHash('sha1').update(cacheKeySource).digest('hex').slice(0, 20)}"`;
+      const rawInm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
+      const normalizedInm = rawInm.startsWith('W/') ? rawInm.slice(2) : rawInm;
+      if (normalizedInm === etag) {
+        return reply.code(304).header('ETag', etag).send();
+      }
+
+      let payloadBuf = skeletonCache.get(etag);
+      if (!payloadBuf) {
+        const skeleton = getTimelineSkeleton(db, filter, maxItems, rawGroupBy);
+        if (sessionStillCurrent && !sessionStillCurrent(req)) {
+          return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+        }
+        const bytes = encodeTimelineSkeletonBinary(
+          skeleton.header,
+          skeleton.ids,
+          skeleton.ratios,
+        );
+        payloadBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (skeletonCache.size >= MAX_SKELETON_CACHE) {
+          const oldest = skeletonCache.keys().next().value;
+          if (oldest) skeletonCache.delete(oldest);
+        }
+        skeletonCache.set(etag, payloadBuf);
+      } else {
+        // Refresh LRU order
+        skeletonCache.delete(etag);
+        skeletonCache.set(etag, payloadBuf);
+        if (sessionStillCurrent && !sessionStillCurrent(req)) {
+          return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+        }
+      }
+
+      return reply
+        .code(200)
+        .header('ETag', etag)
+        .type('application/octet-stream')
+        .send(payloadBuf);
+    },
+  );
+
+  app.get<{ Querystring: TimelineQuery & { ids?: string } }>(
+    '/api/timeline/items',
+    async (req, reply) => {
+      const { filter, lock } = scopedFilter(req);
+      reply.header('Cache-Control', 'private, no-cache');
+      if (lock) {
+        return reply.code(403).send({
+          error: '该文件夹已加密，请先输入密码解锁',
+          folderLocked: true,
+          lockedBy: {
+            libraryId: lock.libraryId,
+            folderPath: lock.folderPath,
+          },
+        });
+      }
+
+      const rawIds = req.query.ids?.trim() ?? '';
+      if (!rawIds) {
+        return reply.code(400).send({ error: '缺少媒体 ID 列表' });
+      }
+      const parts = rawIds.split(',');
+      if (parts.length > 256) {
+        return reply.code(400).send({ error: '单次最多查询 256 条媒体记录' });
+      }
+      const parsedIds: number[] = [];
+      const seen = new Set<number>();
+      for (const part of parts) {
+        const trimmed = part.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          return reply.code(400).send({ error: '媒体 ID 列表包含无效项' });
+        }
+        const id = Number(trimmed);
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          return reply.code(400).send({ error: '媒体 ID 列表包含无效项' });
+        }
+        if (!seen.has(id)) {
+          seen.add(id);
+          parsedIds.push(id);
+        }
+      }
+
+      const items = getMediaItemsByIds(db, parsedIds, filter);
+      if (sessionStillCurrent && !sessionStillCurrent(req)) {
+        return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+      }
+      return { items };
     },
   );
 
@@ -287,35 +443,49 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: { maxDistance?: string; limit?: string } }>(
     '/api/timeline/similar',
-    async (req) => {
-      const maxDistance = Math.min(
-        16,
-        Math.max(1, Number(req.query.maxDistance) || 8),
-      );
-      const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
-      const allowed = getAllowedLibraryIds(req);
-      const groups = findSimilarGroupsInLibrary(
-        db,
-        maxDistance,
-        limit,
-        allowed,
-      );
-      const libCond = buildAllowedLibraryCondition('library_id', allowed);
-      const privCond = buildPrivacySqlCondition(db, '', { kind: 'global' });
-      const libSql = [
-        libCond.clause ? `AND ${libCond.clause}` : '',
-        privCond.clause ? `AND ${privCond.clause}` : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-      const counts = db.prepare(`SELECT COUNT(*) AS total,
-        COUNT(CASE WHEN LENGTH(phash)=16 AND phash NOT GLOB '*[^0-9A-Fa-f]*' THEN 1 END) AS eligible
-        FROM media WHERE deleted_at IS NULL AND media_type='photo' ${libSql}`)
-        .get(...libCond.params, ...privCond.params)!;
-      const eligible = toNumber(counts.eligible);
-      return { groups, missingPhashCount: toNumber(counts.total) - eligible,
-        coverage: { eligible, candidates: Math.min(eligible, SIMILAR_CANDIDATE_LIMIT),
-          candidateLimit: SIMILAR_CANDIDATE_LIMIT, neighbors: SIMILAR_NEIGHBORS, groupLimit: limit } };
+    async (req, reply) => {
+      const auth = getRequestAuth(req);
+      const limited = auth?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null;
+      if (similarScanRunning || (limited && Date.now() - similarScanCompletedAt < 3000)) {
+        return reply.code(429).send({ error: '相似照片分析正在运行或刚刚完成，请稍后重试' });
+      }
+      similarScanRunning = true;
+      try {
+        const maxDistance = Math.min(
+          16,
+          Math.max(1, Number(req.query.maxDistance) || 8),
+        );
+        const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
+        const allowed = getAllowedLibraryIds(req);
+        const groups = findSimilarGroupsInLibrary(
+          db,
+          maxDistance,
+          limit,
+          allowed,
+        );
+        if (sessionStillCurrent && !sessionStillCurrent(req)) {
+          return reply.code(403).send({ error: '访问权限已变化' });
+        }
+        const libCond = buildAllowedLibraryCondition('library_id', allowed);
+        const privCond = buildPrivacySqlCondition(db, '', { kind: 'global' });
+        const libSql = [
+          libCond.clause ? `AND ${libCond.clause}` : '',
+          privCond.clause ? `AND ${privCond.clause}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const counts = db.prepare(`SELECT COUNT(*) AS total,
+          COUNT(CASE WHEN LENGTH(phash)=16 AND phash NOT GLOB '*[^0-9A-Fa-f]*' THEN 1 END) AS eligible
+          FROM media WHERE deleted_at IS NULL AND media_type='photo' ${libSql}`)
+          .get(...libCond.params, ...privCond.params)!;
+        const eligible = toNumber(counts.eligible);
+        return { groups, missingPhashCount: toNumber(counts.total) - eligible,
+          coverage: { eligible, candidates: Math.min(eligible, SIMILAR_CANDIDATE_LIMIT),
+            candidateLimit: SIMILAR_CANDIDATE_LIMIT, neighbors: SIMILAR_NEIGHBORS, groupLimit: limit } };
+      } finally {
+        similarScanRunning = false;
+        similarScanCompletedAt = Date.now();
+      }
     },
   );
 

@@ -15,9 +15,9 @@ import { ScanManager } from '../src/media/scanner.js';
 import { hashSecretAsync } from '../src/services/cryptoAuth.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
-const cookie = (headers: Record<string, string | string[] | undefined>, name: string) => {
+const cookie = (headers: Record<string, string | string[] | number | undefined>, name: string) => {
   const values = headers['set-cookie'];
-  const match = (Array.isArray(values) ? values : values ? [values] : []).find(value => value.startsWith(`${name}=`));
+  const match = (Array.isArray(values) ? values : typeof values === 'string' ? [values] : []).find(value => value.startsWith(`${name}=`));
   assert.ok(match, `missing cookie ${name}`);
   return match.split(';')[0];
 };
