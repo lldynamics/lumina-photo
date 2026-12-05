@@ -7,7 +7,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { isAutostartEnabled, setAutostartEnabled } from './autostart.mjs';
-import { buildDesktop } from './build-desktop.mjs';
+import { buildDesktop, findExecutableInPath, findMacosSwiftc } from './build-desktop.mjs';
 import { requireSupportedRuntime } from './check-runtime.mjs';
 import { resolveMacosTrayBundle } from './desktop-paths.mjs';
 import { prepareBundledRuntime } from './bundled-runtime.mjs';
@@ -16,6 +16,7 @@ const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
 );
 const SERVER_ENTRY = path.join(PROJECT_DIR, 'server', 'dist', 'index.js');
+const WEB_INDEX = path.join(PROJECT_DIR, 'web', 'dist', 'index.html');
 const BUILD_SCRIPT = path.join(PROJECT_DIR, 'scripts', 'build.mjs');
 const LINUX_TRAY_SCRIPT = path.join(
   PROJECT_DIR,
@@ -100,8 +101,12 @@ function isPidAlive(pid) {
   }
 }
 
+function normalizeHost(host) {
+  return typeof host === 'string' ? host.trim().replace(/^\[|\]$/g, '').toLowerCase() : '';
+}
+
 function canConnectTcp(host, port, timeoutMs = 450) {
-  const raw = (host || '').trim().replace(/^\[|\]$/g, '');
+  const raw = normalizeHost(host);
   const trySingle = (connectHost) =>
     new Promise((resolve) => {
       const sock = net.connect({ host: connectHost, port });
@@ -133,24 +138,12 @@ function rotateLogIfNeeded(logPath) {
   }
 }
 
-function findInPath(cmd) {
-  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    const full = path.join(dir, cmd);
-    try {
-      if (fs.existsSync(full)) return full;
-    } catch {
-      // ignore
-    }
-  }
-  return null;
-}
-
-function spawnDetached(cmd, args) {
+function spawnDetached(cmd, args, options = {}) {
   try {
     const child = spawn(cmd, args, {
       detached: true,
       stdio: 'ignore',
+      ...options,
     });
     child.on('error', () => {
       // ignore opener errors
@@ -169,7 +162,29 @@ function openExternalTarget(target) {
   } else if (process.platform === 'linux') {
     spawnDetached('xdg-open', [target]);
   } else if (process.platform === 'win32') {
-    spawnDetached('cmd', ['/c', 'start', '', target]);
+    if (/^https?:\/\//i.test(target)) {
+      let parsed;
+      try {
+        parsed = new URL(target);
+      } catch {
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      spawnDetached(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          'Start-Process -FilePath $env:LUMINA_OPEN_TARGET',
+        ],
+        { env: { ...process.env, LUMINA_OPEN_TARGET: parsed.href } },
+      );
+    } else {
+      spawnDetached('explorer.exe', [path.resolve(target)]);
+    }
   }
 }
 
@@ -179,6 +194,8 @@ function copyTextToClipboard(text) {
     const res = spawnSync('/usr/bin/pbcopy', [], {
       input: text,
       encoding: 'utf8',
+      stdio: ['pipe', 'ignore', 'ignore'],
+      timeout: 2000,
     });
     if (res.status === 0) return;
   } else if (process.platform === 'linux') {
@@ -188,10 +205,22 @@ function copyTextToClipboard(text) {
       ['xsel', ['--clipboard', '--input']],
     ];
     for (const [cmd, args] of candidates) {
-      if (!findInPath(cmd)) continue;
-      const res = spawnSync(cmd, args, { input: text, encoding: 'utf8' });
+      if (!findExecutableInPath(cmd)) continue;
+      const res = spawnSync(cmd, args, {
+        input: text,
+        encoding: 'utf8',
+        stdio: ['pipe', 'ignore', 'ignore'],
+        timeout: 2000,
+      });
       if (res.status === 0) return;
     }
+  } else if (process.platform === 'win32') {
+    spawnSync('clip.exe', [], {
+      input: text,
+      encoding: 'utf8',
+      stdio: ['pipe', 'ignore', 'ignore'],
+      timeout: 2000,
+    });
   }
 }
 
@@ -212,19 +241,42 @@ function checkRuntimeAlreadyRunning(runtimePath) {
   }
 }
 
-function reusableRuntimeUrl(info) {
+function reusableRuntimeUrl(info, bindHost) {
   const publicOrigin = process.env.LUMINA_PUBLIC_ORIGIN;
+  const normalizedHost = normalizeHost(bindHost);
   for (const value of [info.openUrl, info.publicUrl, info.localUrl]) {
     if (typeof value !== 'string') continue;
     let url;
     try { url = new URL(value); } catch { continue; }
     if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) continue;
     if (url.protocol === 'https:' && url.origin === publicOrigin) return url.href;
-    if (!['http:', 'https:'].includes(url.protocol) ||
-        !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) continue;
+    if (!['http:', 'https:'].includes(url.protocol)) continue;
+    const hostBare = normalizeHost(url.hostname);
+    const isAllowedHost =
+      ['localhost', '127.0.0.1', '::1'].includes(hostBare) ||
+      (normalizedHost &&
+        normalizedHost !== '0.0.0.0' &&
+        normalizedHost !== '::' &&
+        hostBare === normalizedHost);
+    if (!isAllowedHost) continue;
     if (Number(url.port || (url.protocol === 'https:' ? 443 : 80)) === info.port) return url.href;
   }
   return null;
+}
+
+function resolveRuntimeProbeHost(info, configuredHost) {
+  const recordedHost = normalizeHost(info.host);
+  // Browser URLs may point to a reverse proxy. Probe the service's saved bind address.
+  return recordedHost === 'localhost' || net.isIP(recordedHost) ? recordedHost : configuredHost;
+}
+
+function getDefaultDataDirRealPath() {
+  const defaultPath = path.join(os.homedir(), '.lumina-photo');
+  try {
+    return fs.realpathSync.native(defaultPath);
+  } catch {
+    return path.resolve(defaultPath);
+  }
 }
 
 function ensurePrivateDataDir(dataDir) {
@@ -234,11 +286,12 @@ function ensurePrivateDataDir(dataDir) {
     assertPrivateWindowsDataDirectory(realDir);
     return realDir;
   }
+  const defaultRealDir = getDefaultDataDirRealPath();
   const fd = fs.openSync(realDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   try {
     const st = fs.fstatSync(fd);
     if (st.uid === process.getuid() && (st.mode & 0o077) !== 0 &&
-        realDir === path.join(os.homedir(), '.lumina-photo')) {
+        realDir === defaultRealDir) {
       fs.fchmodSync(fd, st.mode & 0o700);
     } else if (st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
       throw new Error('数据目录必须归当前用户所有，且仅允许该用户访问。请检查 LUMINA_DATA_DIR 的所有者和权限（0700）。');
@@ -307,12 +360,13 @@ async function main() {
 
   const existing = checkRuntimeAlreadyRunning(runtimeFile);
   if (existing && Number.isInteger(existing.port) && existing.port > 0 && existing.port <= 65535) {
+    const probeHost = resolveRuntimeProbeHost(existing, configuredHost);
     const reachable = await canConnectTcp(
-      configuredHost,
+      probeHost,
       existing.port,
     );
     if (reachable) {
-      const targetUrl = reusableRuntimeUrl(existing);
+      const targetUrl = reusableRuntimeUrl(existing, probeHost);
       if (opts.openOnReady && targetUrl) {
         openExternalTarget(targetUrl);
       }
@@ -448,14 +502,26 @@ async function main() {
     }
 
     if (action === 'openDataDir') {
-      fs.mkdirSync(dataDir, { recursive: true });
-      openExternalTarget(dataDir);
+      try {
+        fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+        openExternalTarget(dataDir);
+      } catch (err) {
+        logSupervisor(
+          `打开数据目录失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       return;
     }
 
     if (action === 'openLogs') {
-      fs.closeSync(fs.openSync(logFile, 'a'));
-      openExternalTarget(logFile);
+      try {
+        fs.closeSync(fs.openSync(logFile, 'a'));
+        openExternalTarget(logFile);
+      } catch (err) {
+        logSupervisor(
+          `打开运行日志失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       return;
     }
 
@@ -466,6 +532,21 @@ async function main() {
 
     if (action === 'quit') {
       await shutdown('tray-quit', 0);
+    }
+  };
+
+  const handleTrayLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = JSON.parse(trimmed);
+      void handleTrayAction(parsed).catch((err) => {
+        logSupervisor(
+          `处理托盘指令失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    } catch {
+      // Ignore malformed input.
     }
   };
 
@@ -483,9 +564,7 @@ async function main() {
     if (process.platform === 'darwin') {
       if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return;
 
-      const swiftcAvailable =
-        fs.existsSync('/usr/bin/swiftc') || Boolean(findInPath('swiftc'));
-      if (swiftcAvailable && !opts.appBundlePath) {
+      if (!opts.appBundlePath && findMacosSwiftc()) {
         try {
           await buildDesktop({ projectDir: PROJECT_DIR, ifNeeded: true });
         } catch (err) {
@@ -504,8 +583,16 @@ async function main() {
       });
     } else if (process.platform === 'linux') {
       if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return;
-      const pyBin = findInPath('python3');
+      const pyBin = findExecutableInPath('python3');
       if (!pyBin || !fs.existsSync(LINUX_TRAY_SCRIPT)) return;
+
+      try {
+        await buildDesktop({ projectDir: PROJECT_DIR, ifNeeded: true });
+      } catch (err) {
+        writeLog(
+          `[desktop] 生成 Linux 托盘图标资源失败（继续使用系统默认图标）: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
 
       const pyArgs = [LINUX_TRAY_SCRIPT, '--ipc'];
       if (fs.existsSync(TRAY_ICON_PNG)) {
@@ -529,16 +616,7 @@ async function main() {
 
     if (trayChild.stdout) {
       const rl = readline.createInterface({ input: trayChild.stdout });
-      rl.on('line', (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        try {
-          const parsed = JSON.parse(trimmed);
-          void handleTrayAction(parsed);
-        } catch {
-          // ignore malformed line
-        }
-      });
+      rl.on('line', handleTrayLine);
     }
 
     trayChild.on('exit', (code) => {
@@ -554,7 +632,8 @@ async function main() {
   const ensureBuiltIfNeeded = async () => {
     if (buildHasRun || process.env.LUMINA_SKIP_BUILD === '1') return;
 
-    const shouldCheckBuild = opts.managedByTray || !fs.existsSync(SERVER_ENTRY);
+    const shouldCheckBuild =
+      opts.managedByTray || !fs.existsSync(SERVER_ENTRY) || !fs.existsSync(WEB_INDEX);
     if (!shouldCheckBuild) {
       buildHasRun = true;
       return;
@@ -598,6 +677,7 @@ async function main() {
   };
 
   const startServerProcess = async () => {
+    if (shuttingDown) return;
     state.status = 'starting';
     state.error = null;
     pushState();
@@ -735,6 +815,10 @@ async function main() {
       await waitForChildExit(prev, 6000);
     }
 
+    if (shuttingDown) {
+      isRestarting = false;
+      return;
+    }
     isRestarting = false;
     try {
       await startServerProcess();
@@ -787,16 +871,7 @@ async function main() {
 
   if (opts.managedByTray) {
     const rl = readline.createInterface({ input: process.stdin });
-    rl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      try {
-        const parsed = JSON.parse(trimmed);
-        void handleTrayAction(parsed);
-      } catch {
-        // ignore invalid json line
-      }
-    });
+    rl.on('line', handleTrayLine);
     rl.on('close', () => {
       void shutdown('stdin-eof', 0);
     });

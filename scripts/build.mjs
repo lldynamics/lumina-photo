@@ -22,7 +22,10 @@ function fingerprint(files, labels = files) {
   function visit(file, label) {
     if (label === 'server/dist/' + stampName) return;
     if (fs.statSync(file).isDirectory()) {
-      for (const name of fs.readdirSync(file).sort()) visit(path.join(file, name), label + '/' + name);
+      for (const name of fs.readdirSync(file).sort()) {
+        if (name === '.DS_Store' || name === 'Thumbs.db') continue;
+        visit(path.join(file, name), label + '/' + name);
+      }
     } else {
       const content = fs.readFileSync(file);
       hash.update(label + '\0' + content.length + '\0').update(content);
@@ -62,6 +65,21 @@ function recoverBuild() {
   fs.unlinkSync(journal);
 }
 
+function resolveNpmCli() {
+  if (process.env.npm_execpath) return process.env.npm_execpath;
+  if (process.platform !== 'win32') return null;
+
+  // Official Windows installs and global npm place the CLI next to their PATH shim.
+  const directories = [path.dirname(process.execPath), ...(process.env.PATH || '').split(path.delimiter)];
+  for (const entry of directories) {
+    const directory = entry.replace(/^"|"$/g, '');
+    if (!directory) continue;
+    const cli = path.resolve(directory, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (fs.statSync(cli, { throwIfNoEntry: false })?.isFile()) return cli;
+  }
+  throw new Error('未找到 npm CLI，请在已配置 npm 的终端运行 npm run build。');
+}
+
 function build() {
   recoverBuild();
   const sources = fingerprint(inputs);
@@ -72,6 +90,7 @@ function build() {
       if (previous.sources === sources && previous.outputs === fingerprint(destinations)) return;
     } catch { /* Missing or incomplete output needs a fresh build. */ }
   }
+  const npmCli = resolveNpmCli();
   const stages = [];
   const previous = destinations.map(dest => fs.existsSync(dest));
   try {
@@ -80,10 +99,10 @@ function build() {
       const stage = fs.mkdtempSync(path.resolve(project, '.lumina-build-'));
       stages.push(stage);
       savePhase('building', stages, previous);
+      if (process.platform !== 'win32') fs.chmodSync(stage, 0o755);
       const args = ['--prefix', project, 'run', 'build', '--', '--outDir', stage];
-      const npmCli = process.env.npm_execpath || (process.platform === 'win32' &&
-        path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'));
-      const result = npmCli ? spawnSync(process.execPath, [npmCli, ...args], { stdio: 'inherit' })
+      const result = npmCli
+        ? spawnSync(process.execPath, [npmCli, ...args], { stdio: 'inherit' })
         : spawnSync('npm', args, { stdio: 'inherit' });
       if (result.status !== 0) throw result.error ?? new Error(project + ' 构建失败');
     }

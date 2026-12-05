@@ -186,9 +186,9 @@ npm run start:headless # 以纯命令行无托盘模式启动
 | `LUMINA_TRUST_PROXY` | `false` | 后端仅可由可信反向代理访问时，设为 `true` 或 `1` 以信任 `X-Forwarded-*` 请求头（用于 HTTPS Cookie `Secure`、同源 Origin 校验与按真实客户端 IP 限流） |
 | `LUMINA_NO_TRAY` | 空 | 设为 `1` 时禁用右上角菜单栏 / Linux 系统托盘图标 |
 | `LUMINA_OPEN_ON_READY` | 空 | 设为 `1` 时服务就绪后自动在默认浏览器打开页面 |
-
-已有图库如果在旧版本通过 `LUMINA_ADMIN_PASSCODE` 托管口令，升级时请先带此变量正常启动一次，让程序登记托管模式，再恢复登录自启。自启配置不保存明文口令，需从私有运行环境提供，或按上表切回数据库托管。Windows 自定义数据目录需使用具有私有访问控制的 NTFS 目录。
 | `FFMPEG_PATH` / `FFPROBE_PATH` | 内置静态二进制 | 可选覆盖指定系统自定义 `ffmpeg` / `ffprobe` 路径 |
+
+> 已有图库如果在旧版本通过 `LUMINA_ADMIN_PASSCODE` 托管口令，升级时请先带此变量正常启动一次，让程序登记托管模式，再恢复登录自启。自启配置不保存明文口令，需从私有运行环境提供，或按上表切回数据库托管。Windows 自定义数据目录需使用具有私有访问控制的 NTFS 目录。
 
 ## 许可证
 

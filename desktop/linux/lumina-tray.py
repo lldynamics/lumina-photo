@@ -38,11 +38,17 @@ def detect_backend():
     if not has_display():
         return None, {}
 
+    is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+
     try:
         import gi  # type: ignore
 
         gi.require_version("Gtk", "3.0")
         from gi.repository import Gdk, GLib, Gtk  # type: ignore
+
+        ok, _ = Gtk.init_check([])
+        if not ok:
+            raise RuntimeError("GTK display unavailable")
 
         try:
             gi.require_version("AyatanaAppIndicator3", "0.1")
@@ -70,7 +76,7 @@ def detect_backend():
         except Exception:
             pass
 
-        if hasattr(Gtk, "StatusIcon"):
+        if not is_wayland and hasattr(Gtk, "StatusIcon"):
             return "gtk_status_icon", {"Gtk": Gtk, "Gdk": Gdk, "GLib": GLib}
     except Exception:
         pass
@@ -228,13 +234,14 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
 
     def copy_url(url: str, feedback: str) -> None:
         copied = False
-        try:
-            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            clipboard.set_text(url, -1)
-            clipboard.store()
-            copied = True
-        except Exception:
-            copied = False
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            try:
+                clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                clipboard.set_text(url, -1)
+                clipboard.store()
+                copied = True
+            except Exception:
+                copied = False
         if not copied:
             send_action({"action": "copyUrl", "url": url})
         state.copied_feedback = feedback
@@ -609,6 +616,11 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
 
     signal.signal(signal.SIGINT, lambda *_: bridge.eof_signal.emit())
     signal.signal(signal.SIGTERM, lambda *_: bridge.eof_signal.emit())
+
+    # Periodic no-op timer lets Python process POSIX signals while Qt's C++ event loop is idle.
+    signal_timer = QtCore.QTimer()
+    signal_timer.timeout.connect(lambda: None)
+    signal_timer.start(500)
 
     return app.exec()
 

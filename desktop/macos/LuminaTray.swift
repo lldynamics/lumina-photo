@@ -104,6 +104,26 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
   }
 
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if currentStatus == "running" && !isQuitting {
+      if let raw = currentOpenUrl, let url = safeHttpUrl(raw), NSWorkspace.shared.open(url) {
+        return true
+      }
+      sendAction(["action": "open"])
+    }
+    return true
+  }
+
+  private func safeHttpUrl(_ raw: String) -> URL? {
+    guard let url = URL(string: raw),
+          url.host != nil,
+          let scheme = url.scheme?.lowercased(),
+          scheme == "http" || scheme == "https" else {
+      return nil
+    }
+    return url
+  }
+
   private func installSignalHandlers() {
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
@@ -132,7 +152,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     triggerQuit()
   }
 
-  private func startReadingHandle(_ handle: FileHandle) {
+  private func startReadingHandle(_ handle: FileHandle, supervisor: Process? = nil) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       var buffer = Data()
       while true {
@@ -150,7 +170,8 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
           guard !lineData.isEmpty else { continue }
           if let msg = try? JSONDecoder().decode(TrayMessage.self, from: lineData) {
             DispatchQueue.main.async {
-              self?.handleMessage(msg)
+              guard let self, supervisor == nil || self.supervisorProcess === supervisor else { return }
+              self.handleMessage(msg)
             }
           }
         }
@@ -158,19 +179,20 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func startReadingStderr(_ handle: FileHandle) {
+  private func startReadingStderr(_ handle: FileHandle, supervisor: Process) {
     DispatchQueue.global(qos: .utility).async { [weak self] in
+      var rawBuffer = Data()
       while true {
         let chunk = handle.availableData
         if chunk.isEmpty { break }
-        if let text = String(data: chunk, encoding: .utf8), !text.isEmpty {
-          DispatchQueue.main.async {
-            guard let self else { return }
-            self.stderrTail.append(text)
-            if self.stderrTail.count > 4000 {
-              self.stderrTail = String(self.stderrTail.suffix(4000))
-            }
-          }
+        rawBuffer.append(chunk)
+        if rawBuffer.count > 8192 {
+          rawBuffer = Data(rawBuffer.suffix(8192))
+        }
+        let snapshot = String(String(decoding: rawBuffer, as: UTF8.self).suffix(4000))
+        DispatchQueue.main.async {
+          guard let self, self.supervisorProcess === supervisor else { return }
+          self.stderrTail = snapshot
         }
       }
     }
@@ -389,7 +411,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     ) { [weak self] in
       guard let self else { return }
       if let raw = self.currentOpenUrl,
-         let url = URL(string: raw),
+         let url = self.safeHttpUrl(raw),
          NSWorkspace.shared.open(url) {
         return
       }
@@ -665,15 +687,16 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     proc.standardOutput = outPipe
     proc.standardError = errPipe
 
+    stderrTail = ""
     supervisorProcess = proc
     supervisorWriteHandle = inPipe.fileHandleForWriting
 
-    startReadingHandle(outPipe.fileHandleForReading)
-    startReadingStderr(errPipe.fileHandleForReading)
+    startReadingHandle(outPipe.fileHandleForReading, supervisor: proc)
+    startReadingStderr(errPipe.fileHandleForReading, supervisor: proc)
 
     proc.terminationHandler = { [weak self] finishedProc in
       DispatchQueue.main.async {
-        guard let self else { return }
+        guard let self, self.supervisorProcess === finishedProc else { return }
         self.supervisorProcess = nil
         self.supervisorWriteHandle = nil
         if self.isQuitting || finishedProc.terminationStatus == 0 {

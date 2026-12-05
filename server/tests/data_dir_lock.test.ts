@@ -17,7 +17,10 @@ test('direct server starts enforce one process per data directory across ports a
   const alias = path.join(root, 'alias');
   await fs.mkdir(dataDir, { mode: 0o700 });
   await fs.symlink(dataDir, alias, process.platform === 'win32' ? 'junction' : 'dir');
-  const children: Array<ReturnType<typeof start>> = [];
+  const children: Array<{
+    child: ReturnType<typeof fork>;
+    closed: Promise<{ code: number | null; stderr: string }>;
+  }> = [];
   t.after(async () => {
     for (const { child, closed } of children) {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');

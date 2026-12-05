@@ -23,6 +23,7 @@ import {
 import {
   buildInfoPlist,
   buildLinuxLauncherDesktop,
+  findMacosSwiftc,
   getMacosDevBundlePath,
   MACOS_APP_BUNDLE_NAME,
 } from '../../scripts/build-desktop.mjs';
@@ -33,7 +34,7 @@ const PROJECT_DIR = path.resolve(
 
 function copyFixtureProject(destination: string): void {
   for (const relative of [
-    'package.json', 'scripts', 'desktop/macos', 'desktop/linux',
+    'package.json', 'start-mac.command', 'scripts', 'desktop/macos', 'desktop/linux',
     'server/package.json', 'server/package-lock.json', 'server/tsconfig.json', 'server/src',
     'web/package.json', 'web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts',
     'web/index.html', 'web/src', 'web/public',
@@ -288,7 +289,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       LUMINA_TLS_KEY: path.join(tmpRoot, 'private key.pem'),
       LUMINA_PUBLIC_ORIGIN: 'https://photos.example.test:9443',
     };
-    const previous = Object.entries(settings).map(([key]) => [key, process.env[key]]);
+    const previous: Array<[string, string | undefined]> = Object.entries(settings).map(([key]) => [key, process.env[key]]);
     const common = { homeDir: tempHome, runLaunchctl: false };
     try {
       Object.assign(process.env, settings);
@@ -297,8 +298,10 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       const oldPaths = { projectDir: oldProjectDir, nodePath: oldNodePath, dataDir };
       const mac = setAutostartEnabled(true, { ...macOptions, ...oldPaths, appBundlePath: null }).path!;
       const linux = setAutostartEnabled(true, { ...linuxOptions, ...oldPaths }).path!;
-      fs.chmodSync(mac, 0o600);
-      fs.chmodSync(linux, 0o600);
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(mac).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(linux).mode & 0o777, 0o600);
+      }
       fs.appendFileSync(linux, 'X-User-Setting=Keep this\n');
 
       for (const key of Object.keys(settings)) delete process.env[key];
@@ -312,6 +315,8 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       assert.ok(plist.includes(`<string>${xmlEscape(trayPath)}</string>`));
       assert.ok(!plist.includes('/scripts/start.mjs'));
       assert.ok(plist.includes(`<string>${xmlEscape(path.join(dataDir, 'logs', 'launchd.log'))}</string>`));
+      assert.ok(plist.includes(`<key>PATH</key>\n    <string>${xmlEscape(path.dirname(nodePath))}:`));
+      assert.ok(plist.includes(`:${xmlEscape(path.dirname(oldNodePath))}:`));
       assert.ok(desktop.includes(`Path=${projectDir}`));
       assert.ok(desktop.includes(`Icon=${path.join(projectDir, 'desktop', 'assets', 'app-icon.png')}`));
       assert.ok(desktop.includes(desktopExecEscape(nodePath)));
@@ -415,7 +420,16 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.equal(autoOffMsg.autostart, false);
     assert.equal(fs.existsSync(autostartPath), false);
 
-    // Single-instance check: second supervisor for same dataDir + port emits alreadyRunning and exits 0
+    // A public browser URL and a new HOST setting must not replace the saved bind address.
+    const runtimePath = path.join(dataDir, 'tray-runtime.json');
+    const runtime = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+    const publicOrigin = 'https://photos.example.test:9443';
+    fs.writeFileSync(runtimePath, JSON.stringify({
+      ...runtime,
+      localUrl: null,
+      openUrl: publicOrigin,
+      publicUrl: publicOrigin,
+    }));
     const dupMessages: Array<Record<string, unknown>> = [];
     const dup = spawn(
       process.execPath,
@@ -423,7 +437,12 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       {
         cwd: fixtureDir,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...fixtureEnv(dataDir, port), LUMINA_SKIP_BUILD: '1' },
+        env: {
+          ...fixtureEnv(dataDir, port),
+          HOST: '::1',
+          LUMINA_PUBLIC_ORIGIN: publicOrigin,
+          LUMINA_SKIP_BUILD: '1',
+        },
       },
     );
     spawned.push(dup);
@@ -433,7 +452,10 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       dup.once('exit', (code) => resolve(code)),
     );
     assert.equal(dupExitCode, 0);
-    assert.ok(dupMessages.some((m) => m.type === 'alreadyRunning'));
+    assert.deepEqual(dupMessages.find((m) => m.type === 'alreadyRunning'), {
+      type: 'alreadyRunning',
+      url: publicOrigin + '/',
+    });
 
     // Restart via IPC
     const beforeRestartLen = messages.length;
@@ -541,6 +563,39 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     });
   });
 
+  it('uses a compatible Node after a higher-priority installation fails the Finder launcher check', {
+    skip: process.platform !== 'darwin',
+  }, () => {
+    const launcherHome = path.join(tmpRoot, 'Finder home');
+    const trace = path.join(launcherHome, 'node-calls');
+    for (const [version, name, exit] of [['v25.0.0', 'first', 1], ['v24.0.0', 'second', 0]]) {
+      const bin = path.join(launcherHome, '.nvm', 'versions', 'node', String(version), 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(path.join(bin, 'node'), [
+        '#!/bin/bash',
+        `printf '%s\\n' "${name}:${'$'}{1##*/}" >> "$LUMINA_LAUNCHER_TEST_LOG"`,
+        `exit ${exit}`,
+        '',
+      ].join('\n'), { mode: 0o700 });
+    }
+    execFileSync('/bin/bash', [path.join(fixtureDir, 'start-mac.command'), '--no-open'], {
+      cwd: fixtureDir,
+      env: {
+        ...fixtureEnv(path.join(tmpRoot, 'finder-data')),
+        HOME: launcherHome,
+        LUMINA_LAUNCHER_TEST_LOG: trace,
+      },
+      stdio: 'pipe',
+    });
+    assert.equal(fs.readFileSync(trace, 'utf8'), [
+      'first:check-runtime.mjs',
+      'second:check-runtime.mjs',
+      'second:build.mjs',
+      'second:start.mjs',
+      '',
+    ].join('\n'));
+  });
+
   it('builds and reuses the development launcher without replacing the release app', async () => {
     const releaseContents = path.join(fixtureDir, '自己用的一个相册.app', 'Contents');
     const releaseBinary = path.join(releaseContents, 'MacOS', 'LuminaTray');
@@ -557,7 +612,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       ], { cwd: fixtureDir, env, encoding: 'utf8' });
       return JSON.parse(output);
     };
-    const builtMacApp = process.platform === 'darwin' && fs.existsSync('/usr/bin/swiftc');
+    const builtMacApp = Boolean(findMacosSwiftc());
     if (builtMacApp) {
       const applicationsDir = path.join(tempHome, 'Applications');
       const installedRelease = path.join(applicationsDir, '自己用的一个相册.app');
@@ -606,6 +661,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     const plistContent = fs.readFileSync(plistPath, 'utf8');
     assert.match(plistContent, /<key>LSUIElement<\/key>\s*<true\/>/);
     assert.match(plistContent, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo\.dev<\/string>/);
+    assert.match(plistContent, /<key>LSMinimumSystemVersion<\/key>\s*<string>12\.0<\/string>/);
     fs.writeFileSync(plistPath, plistContent.replace('com.lumina.photo.dev', 'com.lumina.photo'));
     assert.equal(buildIfNeeded().built, true, 'a release bundle ID must invalidate the development cache');
     assert.equal(fs.readFileSync(plistPath, 'utf8'), plistContent);

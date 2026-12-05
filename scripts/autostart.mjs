@@ -104,6 +104,9 @@ function macosLauncherArguments(projectDir, nodePath, appBundlePath) {
     : [nodePath, path.join(projectDir, 'scripts', 'start.mjs')];
 }
 
+/**
+ * @param {{ appBundlePath?: string | null, macosRelease?: boolean, projectDir?: string, nodePath?: string, dataDir?: string }} [options]
+ */
 export function buildMacosPlist({
   appBundlePath = null,
   macosRelease = false,
@@ -176,6 +179,9 @@ export function buildMacosPlist({
   ].join('\n');
 }
 
+/**
+ * @param {{ projectDir?: string, nodePath?: string, iconPath?: string, dataDir?: string }} [options]
+ */
 export function buildLinuxAutostartDesktop({
   projectDir = DEFAULT_PROJECT_DIR,
   nodePath = process.execPath,
@@ -232,6 +238,7 @@ function writeAtomic(filePath, content, mode = 0o644) {
 function refreshMacosLauncher(content, projectDir, nodePath, appBundlePath) {
   const launcherPattern = /(^[ \t]*<key>ProgramArguments<\/key>\s*<array>\s*)<string>([^<]+)<\/string>(?:\s*<string>([^<]+\/scripts\/start\.mjs)<\/string>)?/m;
   const workingDirectoryPattern = /(^[ \t]*<key>WorkingDirectory<\/key>\s*)<string>[^<]*<\/string>/m;
+  const envPathPattern = /(^[ \t]*<key>PATH<\/key>\s*)<string>([^<]*)<\/string>/m;
   const previous = content.match(launcherPattern);
   if (!previous || (!previous[2].endsWith('/Contents/MacOS/LuminaTray') && !previous[3]) ||
     !workingDirectoryPattern.test(content)) {
@@ -239,9 +246,19 @@ function refreshMacosLauncher(content, projectDir, nodePath, appBundlePath) {
   }
   const launcher = macosLauncherArguments(projectDir, nodePath, appBundlePath)
     .map(arg => `<string>${xmlEscape(arg)}</string>`).join('\n    ');
-  return content
+  let next = content
     .replace(launcherPattern, (_, prefix) => prefix + launcher)
     .replace(workingDirectoryPattern, (_, prefix) => `${prefix}<string>${xmlEscape(projectDir)}</string>`);
+  const nodeDir = path.dirname(nodePath);
+  if (nodeDir && envPathPattern.test(next)) {
+    next = next.replace(envPathPattern, (_, prefix, existingPath) => {
+      const parts = existingPath.split(':').filter(Boolean);
+      const escapedNodeDir = xmlEscape(nodeDir);
+      const merged = [escapedNodeDir, ...parts.filter(p => p !== escapedNodeDir)];
+      return `${prefix}<string>${merged.join(':')}</string>`;
+    });
+  }
+  return next;
 }
 
 function refreshLinuxLauncher(content, projectDir, nodePath, iconPath) {
@@ -325,7 +342,7 @@ export function setAutostartEnabled(enabled, options = {}) {
       nodePath,
       dataDir,
     });
-    writeAtomic(targetPath, plist, 0o644);
+    writeAtomic(targetPath, plist, 0o600);
 
     const shouldRunLaunchctl =
       options.runLaunchctl ??
@@ -348,7 +365,7 @@ export function setAutostartEnabled(enabled, options = {}) {
       iconPath: options.iconPath,
       dataDir: options.dataDir,
     });
-    writeAtomic(targetPath, content, 0o644);
+    writeAtomic(targetPath, content, 0o600);
     return { supported: true, enabled: true, path: targetPath };
   }
 

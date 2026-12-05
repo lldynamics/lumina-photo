@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -51,13 +51,29 @@ function resolveCommand(candidates) {
   return null;
 }
 
-function findExecutableInPath(cmd) {
+export function findExecutableInPath(cmd) {
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     const full = path.join(dir, cmd);
-    if (fs.existsSync(full)) return full;
+    try {
+      if (!fs.statSync(full).isFile()) continue;
+      if (process.platform !== 'win32') {
+        fs.accessSync(full, fs.constants.X_OK);
+      }
+      return full;
+    } catch {
+      // ignore
+    }
   }
   return null;
+}
+
+export function findMacosSwiftc() {
+  if (process.platform !== 'darwin' ||
+      spawnSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore' }).status !== 0) {
+    return null;
+  }
+  return resolveCommand(['/usr/bin/swiftc']) ?? findExecutableInPath('swiftc');
 }
 
 function computeDesktopFingerprint(projectDir, platform) {
@@ -255,16 +271,13 @@ export async function buildDesktop({
   projectDir = DEFAULT_PROJECT_DIR,
   ifNeeded = false,
   force = false,
-  macosDeploymentTarget,
+  macosDeploymentTarget = '12.0',
   macosRelease = false,
 } = {}) {
   const DatabaseSync = await requireSupportedRuntime();
   const resolvedProjectDir = path.resolve(projectDir);
   const platform = process.platform;
-  const swiftcBin =
-    platform === 'darwin'
-      ? resolveCommand(['/usr/bin/swiftc']) ?? findExecutableInPath('swiftc')
-      : null;
+  const swiftcBin = findMacosSwiftc();
 
   const stampDir = path.join(resolvedProjectDir, '.lumina-build');
   const stampPath = path.join(stampDir, 'desktop-stamp.json');
