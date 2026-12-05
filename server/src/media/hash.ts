@@ -56,7 +56,7 @@ export async function fileIdentity(file: string, syncData = false, signal?: Abor
     const before = await handle.stat({ bigint: true });
     if (!before.isFile()) throw new Error('目标不是普通文件');
     const digest = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(256 * 1024);
+    const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(256 * 1024, Number(before.size))));
     for (;;) {
       signal?.throwIfAborted();
       const { bytesRead } = await handle.read(buffer);

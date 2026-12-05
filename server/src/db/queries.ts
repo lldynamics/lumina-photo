@@ -386,16 +386,23 @@ export const MEDIA_ITEM_SELECT = `
   m.deleted_at
 `;
 
-export function getTimelineBuckets(
+function timelineBucketSql(groupBy: TimelineGroupBy): string {
+  return `COALESCE(m.estimated_period, m.${groupBy === 'day' ? 'day_bucket' : 'month_bucket'})`;
+}
+
+function readTimelineBuckets(
   db: DatabaseSync,
-  filter: MediaFilterParams = {},
+  where: WhereSpec,
+  groupBy: TimelineGroupBy,
 ): TimelineBucketsResponse {
-  const where = buildWhereClause(db, filter);
+  // Keep the same month sections as the full skeleton, including older day keys.
+  const byDay = groupBy === 'day';
+  const month = timelineBucketSql('month');
   const rows = db
     .prepare(
       `
       SELECT
-        COALESCE(m.estimated_period, m.month_bucket) AS bucket,
+        ${timelineBucketSql(groupBy)} AS bucket,
         COUNT(*) AS count,
         SUM(CASE WHEN m.media_type = 'photo' THEN 1 ELSE 0 END) AS photo_count,
         SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
@@ -410,28 +417,47 @@ export function getTimelineBuckets(
         ) AS sum_ar
       FROM media m
       ${where.sql}
-      GROUP BY bucket
-      ORDER BY bucket DESC
+      GROUP BY ${byDay ? `${month}, ` : ''}bucket
+      ORDER BY ${byDay ? `${month} DESC, ` : ''}bucket DESC
       `,
     )
     .all(...where.params) as Array<Record<string, unknown>>;
 
   let totalCount = 0;
-  const buckets: TimelineBucket[] = rows.map((r) => {
-    const count = toNumber(r.count);
-    totalCount += count;
-    return {
-      bucket: String(r.bucket),
-      count,
-      photoCount: toNumber(r.photo_count),
-      videoCount: toNumber(r.video_count),
-      latestTakenAtTs: toNumber(r.latest_ts),
-      earliestTakenAtTs: toNumber(r.earliest_ts),
-      sumAspectRatio: Number(r.sum_ar ?? 0),
+  const buckets: TimelineBucket[] = [];
+  for (const row of rows) {
+    const bucket = {
+      bucket: String(row.bucket),
+      count: toNumber(row.count),
+      photoCount: toNumber(row.photo_count),
+      videoCount: toNumber(row.video_count),
+      latestTakenAtTs: toNumber(row.latest_ts),
+      earliestTakenAtTs: toNumber(row.earliest_ts),
+      sumAspectRatio: Number(row.sum_ar ?? 0),
     };
-  });
+    totalCount += bucket.count;
+    const previous = buckets.at(-1);
+    // Adjacent legacy day keys can match even across month sections.
+    if (previous?.bucket === bucket.bucket) {
+      previous.count += bucket.count;
+      previous.photoCount += bucket.photoCount;
+      previous.videoCount += bucket.videoCount;
+      previous.latestTakenAtTs = Math.max(previous.latestTakenAtTs, bucket.latestTakenAtTs);
+      previous.earliestTakenAtTs = Math.min(previous.earliestTakenAtTs, bucket.earliestTakenAtTs);
+      previous.sumAspectRatio = (previous.sumAspectRatio ?? 0) + bucket.sumAspectRatio;
+    } else {
+      buckets.push(bucket);
+    }
+  }
 
   return { totalCount, buckets };
+}
+
+export function getTimelineBuckets(
+  db: DatabaseSync,
+  filter: MediaFilterParams = {},
+): TimelineBucketsResponse {
+  return readTimelineBuckets(db, buildWhereClause(db, filter), 'month');
 }
 
 export function getTimelineSkeleton(
@@ -441,12 +467,30 @@ export function getTimelineSkeleton(
   groupBy: TimelineGroupBy = 'month',
 ): TimelineSkeletonData {
   const where = buildWhereClause(db, filter);
+  const limit = Math.max(0, Math.min(SKELETON_MAX_ITEMS, Math.trunc(maxItems))) || 0;
+  const summarize = (): TimelineSkeletonData => {
+    const summary = readTimelineBuckets(db, where, groupBy);
+    return {
+      header: { version: 1, mode: summary.totalCount ? 'fallback' : 'full', groupBy, ...summary },
+      ids: new Uint32Array(0),
+      ratios: new Uint16Array(0),
+    };
+  };
+  if (limit === 0) return summarize();
+
+  // Most small catalogs fit by primary-key bounds alone. Larger or sparse ones
+  // can probe the scoped limit inside SQLite before any rows cross into JS.
+  const catalogFits = db.prepare(`SELECT (SELECT MIN(id) FROM media) > 0
+    AND (SELECT MAX(id) FROM media) <= ? AS fits`).get(limit)?.fits === 1;
+  if (!catalogFits && db.prepare(`SELECT 1 FROM media m ${where.sql} LIMIT 1 OFFSET ?`)
+    .get(...where.params, limit)) return summarize();
+
   const stmt = db.prepare(
     `
     SELECT
-      COALESCE(m.estimated_period, m.month_bucket) AS bucket,
-      COALESCE(m.estimated_period, m.day_bucket) AS day_group,
-      m.id,
+      ${timelineBucketSql('month')} AS bucket,
+      ${timelineBucketSql('day')} AS day_group,
+      CASE WHEN m.id BETWEEN 1 AND 4294967295 THEN m.id END AS id,
       m.media_type,
       m.taken_at_ts,
       m.width,
@@ -457,15 +501,12 @@ export function getTimelineSkeleton(
     `,
   );
 
-  const limit = Math.max(0, Math.min(SKELETON_MAX_ITEMS, Math.trunc(maxItems)));
   const buckets: TimelineBucket[] = [];
   let current: TimelineBucket | null = null;
   let totalCount = 0;
-  let overflowed = false;
 
-  let capacity = Math.min(Math.max(1, limit), 2048);
-  let ids = limit > 0 ? new Uint32Array(capacity) : new Uint32Array(0);
-  let ratios = limit > 0 ? new Uint16Array(capacity) : new Uint16Array(0);
+  let ids = new Uint32Array(Math.min(limit, 2048));
+  let ratios = new Uint16Array(ids.length);
 
   const appendItem = (
     bucketKey: string,
@@ -494,43 +535,28 @@ export function getTimelineSkeleton(
     if (takenAtTs < current.earliestTakenAtTs) current.earliestTakenAtTs = takenAtTs;
     current.sumAspectRatio = (current.sumAspectRatio ?? 0) + ar;
 
-    if (!overflowed) {
-      if (
-        totalCount >= limit ||
-        !Number.isSafeInteger(id) ||
-        id <= 0 ||
-        id > 0xffffffff
-      ) {
-        overflowed = true;
-        ids = new Uint32Array(0);
-        ratios = new Uint16Array(0);
-      } else {
-        if (totalCount >= capacity) {
-          const nextCap = Math.min(limit, capacity * 2);
-          const nextIds = new Uint32Array(nextCap);
-          nextIds.set(ids);
-          const nextRatios = new Uint16Array(nextCap);
-          nextRatios.set(ratios);
-          ids = nextIds;
-          ratios = nextRatios;
-          capacity = nextCap;
-        }
-        ids[totalCount] = id;
-        ratios[totalCount] = Math.round(ar * TIMELINE_ASPECT_SCALE);
-      }
+    if (totalCount === ids.length) {
+      const capacity = Math.min(limit, ids.length * 2);
+      const nextIds = new Uint32Array(capacity);
+      const nextRatios = new Uint16Array(capacity);
+      nextIds.set(ids);
+      nextRatios.set(ratios);
+      ids = nextIds;
+      ratios = nextRatios;
     }
-
+    ids[totalCount] = id;
+    ratios[totalCount] = Math.round(ar * TIMELINE_ASPECT_SCALE);
     totalCount += 1;
   };
 
   if (groupBy === 'month') {
     for (const row of stmt.iterate(...where.params)) {
       const bucketKey = String(row.bucket);
-      const id = toNumber(row.id);
+      if (typeof row.id !== 'number' || totalCount === limit) return summarize();
       const isVideo = row.media_type === 'video';
       const takenAtTs = toNumber(row.taken_at_ts);
       const ar = clampAspectRatio(toNumber(row.width, 0), toNumber(row.height, 0));
-      appendItem(bucketKey, id, isVideo, takenAtTs, ar);
+      appendItem(bucketKey, row.id, isVideo, takenAtTs, ar);
     }
   } else {
     // Day grouping preserves idx_media_period_cover scan (zero SQLite temp sort) while ensuring
@@ -566,6 +592,7 @@ export function getTimelineSkeleton(
     };
 
     for (const row of stmt.iterate(...where.params)) {
+      if (typeof row.id !== 'number' || totalCount + monthBuf.length === limit) return summarize();
       const monthKey = String(row.bucket);
       if (activeMonth !== null && monthKey !== activeMonth) {
         flushMonthBuf();
@@ -578,27 +605,13 @@ export function getTimelineSkeleton(
       lastDayKey = dayKey;
       monthBuf.push({
         dayKey,
-        id: toNumber(row.id),
+        id: row.id,
         isVideo: row.media_type === 'video',
         takenAtTs: toNumber(row.taken_at_ts),
         ar: clampAspectRatio(toNumber(row.width, 0), toNumber(row.height, 0)),
       });
     }
     flushMonthBuf();
-  }
-
-  if (overflowed) {
-    return {
-      header: {
-        version: 1,
-        mode: 'fallback',
-        groupBy,
-        totalCount,
-        buckets,
-      },
-      ids: new Uint32Array(0),
-      ratios: new Uint16Array(0),
-    };
   }
 
   return {
@@ -667,9 +680,7 @@ export function getTimelineSelection(
   const useDay =
     groupBy === 'day' ||
     Boolean(range && (DAY_BUCKET_KEY_RE.test(range[0]) || DAY_BUCKET_KEY_RE.test(range[1])));
-  const period = useDay
-    ? 'COALESCE(m.estimated_period, m.day_bucket)'
-    : 'COALESCE(m.estimated_period, m.month_bucket)';
+  const period = timelineBucketSql(useDay ? 'day' : 'month');
   const where = buildWhereClause(db, filter, range ? [`${period} BETWEEN ? AND ?`] : [], range);
   const rows = db.prepare(`SELECT ${period} AS bucket, m.id FROM media m ${where.sql}
     ORDER BY bucket DESC, m.taken_at_ts DESC, m.id DESC`).iterate(...where.params);
@@ -691,9 +702,7 @@ export function getBucketMedia(
   bucket: string,
   filter: MediaFilterParams = {},
 ): MediaItem[] {
-  const period = DAY_BUCKET_KEY_RE.test(bucket)
-    ? 'COALESCE(m.estimated_period, m.day_bucket)'
-    : 'COALESCE(m.estimated_period, m.month_bucket)';
+  const period = timelineBucketSql(DAY_BUCKET_KEY_RE.test(bucket) ? 'day' : 'month');
   const where = buildWhereClause(db, filter, [`${period} = ?`], [bucket]);
   const rows = db
     .prepare(
@@ -713,9 +722,7 @@ export function getBucketPage(
   db: DatabaseSync, bucket: string, filter: MediaFilterParams,
   options: { limit: number; offset: number; cursor?: [number, number]; previous: boolean; idsOnly: boolean },
 ) {
-  const period = DAY_BUCKET_KEY_RE.test(bucket)
-    ? 'COALESCE(m.estimated_period, m.day_bucket)'
-    : 'COALESCE(m.estimated_period, m.month_bucket)';
+  const period = timelineBucketSql(DAY_BUCKET_KEY_RE.test(bucket) ? 'day' : 'month');
   const clauses = [`${period} = ?`];
   const params: SQLInputValue[] = [bucket];
   if (options.cursor) {

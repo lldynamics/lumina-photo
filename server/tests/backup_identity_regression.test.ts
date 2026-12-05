@@ -10,6 +10,7 @@ import { ZipArchive } from 'archiver';
 import { buildApp } from '../src/app.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
+import { matchBackupLibraries, matchBackupMedia } from '../src/db/restoreIdentity.js';
 import { initSchema } from '../src/db/schema.js';
 import { verifyDuplicateGroupsInLibrary } from '../src/media/dedup.js';
 import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash } from '../src/media/hash.js';
@@ -181,6 +182,77 @@ test('changed bytes between quick-hash samples do not become an archived identit
     await add('different.jpg', replacement, { indexedSha: true });
     assert.deepEqual(await verifyDuplicateGroupsInLibrary(db), []);
     assert.equal(db.prepare('SELECT full_hash FROM media WHERE id=?').get(id)?.full_hash, digest(initial));
+  } finally {
+    await close();
+  }
+});
+
+test('indexed restore candidates preserve original paths, legacy proofs, library scope and ambiguity', async t => {
+  const { db, add, close } = await fixture(t);
+  try {
+    const bytes = Buffer.from('same-size-A');
+    const otherBytes = Buffer.from('same-size-B');
+    const a = await add('original.jpg', bytes);
+    const copy = await add('second.jpg', bytes);
+    const other = await add('outside.jpg', otherBytes);
+    const root = path.dirname(a.file);
+    const outsideRoot = path.join(path.dirname(root), 'other-library');
+    await fs.mkdir(outsideRoot);
+    await fs.rename(other.file, path.join(outsideRoot, 'outside.jpg'));
+    db.prepare("INSERT INTO libraries(id,name,root_path,root_identity,created_at) VALUES(2,'other',?,?,'now')")
+      .run(outsideRoot, rootIdentity(outsideRoot));
+    db.prepare('UPDATE media SET library_id=2 WHERE id=?').run(other.id);
+    db.prepare("UPDATE media SET quick_hash='stale' WHERE id=?").run(copy.id);
+    const libraries = [{ id: 10, root_path: root }, { id: 11, root_path: path.join(root, 'missing') }];
+    const libraryMap = matchBackupLibraries(db, libraries);
+    assert.deepEqual([...libraryMap], [[10, 1]]);
+    const lookup = (rows: Record<string, unknown>[]) => matchBackupMedia(db, libraries, rows);
+    const archived = { id: 90, library_id: 10, rel_path: 'former.jpg', file_size: bytes.length };
+    const modern = { ...archived, fingerprint_id: 90, primary_hash: digest(bytes), quick_hash: a.quick };
+
+    assert.deepEqual(await lookup([modern]), { libraryMap, mediaMap: new Map([[90, a.id]]), missing: 0, ambiguous: 0 });
+    assert.equal((await lookup([{ ...archived, full_hash: digest(bytes) }])).ambiguous, 1);
+    db.prepare('UPDATE media SET quick_hash=NULL WHERE id=?').run(copy.id);
+    assert.equal((await lookup([modern])).ambiguous, 1);
+    assert.equal((await lookup([{ ...modern, rel_path: 'original.jpg', quick_hash: 'stale' }])).mediaMap.get(90), a.id);
+
+    const elsewhere = { ...archived, full_hash: digest(otherBytes) };
+    assert.equal((await lookup([elsewhere])).missing, 1);
+    assert.equal((await lookup([{ ...elsewhere, library_id: 11 }])).mediaMap.get(90), other.id);
+
+    const legacy = { ...archived, rel_path: 'original.jpg', quick_hash: a.quick };
+    assert.equal((await lookup([legacy])).mediaMap.get(90), a.id);
+    assert.equal((await lookup([{ ...legacy, rel_path: 'former.jpg' }])).missing, 1);
+    assert.equal((await lookup([{ ...legacy, fingerprint_id: 90 }])).missing, 1);
+    assert.deepEqual(await lookup([legacy, { ...legacy, id: 91 }]), { libraryMap, mediaMap: new Map(), missing: 0, ambiguous: 2 });
+  } finally {
+    await close();
+  }
+});
+
+test('relocated Live Photos and prepared splits use the identity of each applicable track', async t => {
+  const { db, add, close } = await fixture(t);
+  try {
+    const still = Buffer.from('still-photo');
+    const movie = Buffer.from('motion-good');
+    const wrongMovie = Buffer.from('motion-wrong').subarray(0, movie.length);
+    const a = await add('live.jpg', still, { motion: movie });
+    await add('different.jpg', still, { motion: wrongMovie });
+    const root = path.dirname(a.file);
+    const libraries = [{ id: 10, root_path: root }];
+    const libraryMap = new Map([[10, 1]]);
+    const archived = { id: 3, library_id: 10, rel_path: 'old.jpg', file_size: still.length,
+      live_photo_rel_path: 'old.mov', fingerprint_id: 3, primary_hash: digest(still),
+      motion_hash: digest(wrongMovie), indexed_motion_hash: digest(movie), quick_hash: a.quick };
+    assert.equal((await matchBackupMedia(db, libraries, [archived])).mediaMap.get(3), a.id);
+    assert.equal((await matchBackupMedia(db, libraries, [{ ...archived, fingerprint_id: null, full_hash: digest(still) }])).missing, 1);
+    assert.ok(a.motionFile);
+    const plannedMovie = { id: -a.id, library_id: 1, rel_path: path.basename(a.motionFile), file_size: movie.length,
+      live_photo_rel_path: null, root_path: root, root_identity: rootIdentity(root) };
+    const oldStill = { id: 4, library_id: 10, rel_path: 'live.jpg', file_size: still.length, full_hash: digest(still) };
+    const oldMovie = { id: 5, library_id: 10, rel_path: 'renamed.mov', file_size: movie.length, full_hash: digest(movie) };
+    const matched = await matchBackupMedia(db, libraries, [oldStill, oldMovie], new Map([[a.id, plannedMovie]]));
+    assert.deepEqual(matched, { libraryMap, mediaMap: new Map([[4, a.id], [5, -a.id]]), missing: 0, ambiguous: 0 });
   } finally {
     await close();
   }

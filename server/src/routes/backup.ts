@@ -6,7 +6,7 @@ import { insertNewMediaRow } from '../media/importer.js';
 import { extractMediaMetadata } from '../media/metadata.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
-import { matchBackupMedia, snapshotFingerprints } from '../db/restoreIdentity.js';
+import { matchBackupLibraries, matchBackupMedia, snapshotFingerprints } from '../db/restoreIdentity.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -625,7 +625,7 @@ export async function restoreFromBackupZipFile(
 
     const backupLibraries = backupDb.prepare('SELECT * FROM libraries').all();
     // Prepare split records and their metadata before starting the catalog transaction.
-    const { libraryMap: splitLibraryMap } = await matchBackupMedia(db, backupLibraries, []);
+    const splitLibraryMap = matchBackupLibraries(db, backupLibraries);
     const splitPlans = new Map<number, {
       oldId: number; info: NonNullable<ReturnType<typeof getOnlineMediaFilePaths>>;
       motion: string; photoRevision: string; movieRevision: string;

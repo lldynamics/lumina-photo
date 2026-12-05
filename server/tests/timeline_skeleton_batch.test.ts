@@ -349,7 +349,7 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
     assert.equal(overRes.statusCode, 400);
   });
 
-  it('uses covering index idx_media_period_geom_cover and streams 100,000-row skeleton fast', async () => {
+  it('streams a 100,000-row skeleton and aggregates overflow without reading item rows', async (t) => {
     const benchDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-100k-skel-'));
     const benchDb = openDatabase(path.join(benchDir, 'bench.sqlite'));
     try {
@@ -453,6 +453,40 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
           ['1986~1986~', 1],
         ],
       );
+
+      // Older catalogs may have day keys without a year. Preserve month sections
+      // when the same legacy day appears in more than one section.
+      insDay.run('legacy1.jpg', 'legacy1.jpg', nowIso, 900, '1990-08', '08-15', null, nowIso, nowIso);
+      insDay.run('legacy2.jpg', 'legacy2.jpg', nowIso, 800, '1991-08', '08-15', null, nowIso, nowIso);
+      insDay.run('legacy3.jpg', 'legacy3.jpg', nowIso, 700, '1989-07', '07-20', null, nowIso, nowIso);
+      insDay.run('legacy4.jpg', 'legacy4.jpg', nowIso, 600, '1988-08', '08-15', null, nowIso, nowIso);
+      const summaries = (['month', 'day'] as const).map(groupBy => getTimelineSkeleton(benchDb, {}, 8, groupBy));
+      assert.ok(summaries.every(result => result.header.mode === 'full' && result.ids.length === 8));
+      assert.deepEqual(summaries[1].header.buckets.filter(bucket => bucket.bucket === '08-15').map(bucket => bucket.count), [2, 1]);
+      const prepare = benchDb.prepare.bind(benchDb);
+      const aggregateOnly = t.mock.method(benchDb, 'prepare', (sql: string) => {
+        assert.doesNotMatch(sql, /AS day_group/);
+        return prepare(sql);
+      });
+      try {
+        for (const full of summaries) {
+          for (const maxItems of [0, 7]) {
+            const fallback = getTimelineSkeleton(benchDb, {}, maxItems, full.header.groupBy);
+            assert.deepEqual(fallback.header, { ...full.header, mode: 'fallback' });
+            assert.equal(fallback.ids.length, 0);
+            assert.equal(fallback.ratios.length, 0);
+          }
+        }
+        const empty = getTimelineSkeleton(benchDb, { matchNone: true }, 0, 'day');
+        assert.deepEqual(empty.header, { version: 1, mode: 'full', groupBy: 'day', totalCount: 0, buckets: [] });
+      } finally {
+        aggregateOnly.mock.restore();
+      }
+
+      benchDb.prepare("UPDATE media SET id=? WHERE rel_path='d1.jpg'").run(9_007_199_254_740_993n);
+      const tooWide = getTimelineSkeleton(benchDb, {}, 8, 'day');
+      assert.deepEqual(tooWide.header, { ...summaries[1].header, mode: 'fallback' });
+      assert.equal(tooWide.ids.length, 0);
     } finally {
       benchDb.close();
       await fsPromises.rm(benchDir, { recursive: true, force: true });

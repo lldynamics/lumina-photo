@@ -62,7 +62,19 @@ export async function snapshotPrimaryHash(row: Row, signal?: AbortSignal): Promi
   }
 }
 
-async function fingerprint(row: Row) {
+const fingerprintKey = (primary: string, motion: string | null): string => JSON.stringify([primary, motion]);
+
+function archivedFingerprint(row: Row): string | null {
+  const hasFingerprint = row.fingerprint_id != null;
+  // Some earlier archives recorded conflicting disk fingerprints after indexing.
+  const primary = row.full_hash || (hasFingerprint ? row.primary_hash : null);
+  if (typeof primary !== 'string' || !primary) return null;
+  if (!row.live_photo_rel_path) return fingerprintKey(primary, null);
+  const motion = row.indexed_motion_hash || row.motion_hash;
+  return hasFingerprint && typeof motion === 'string' && motion ? fingerprintKey(primary, motion) : null;
+}
+
+async function fingerprint(row: Row): Promise<string | null> {
   try {
     const root = String(row.root_path);
     if (!rootAvailable(root, row.root_identity)) return null;
@@ -70,8 +82,21 @@ async function fingerprint(row: Row) {
     const motion = row.live_photo_rel_path
       ? (await fileIdentity(resolveSafeMediaPath(root, String(row.live_photo_rel_path)))).hash : null;
     if (!rootAvailable(root, row.root_identity)) return null;
-    return { primary, motion };
+    return fingerprintKey(primary, motion);
   } catch { return null; }
+}
+
+async function legacyQuickMatch(old: Row, row: Row): Promise<boolean> {
+  // A legacy archive without a complete digest can only match a small still at its original path.
+  if (old.fingerprint_id != null || old.live_photo_rel_path || old.full_hash || !old.quick_hash ||
+      toNumber(row.file_size) > COMPLETE_QUICK_HASH_MAX_BYTES || (row.quick_hash && row.quick_hash !== old.quick_hash)) return false;
+  const root = String(row.root_path);
+  if (!rootAvailable(root, row.root_identity)) return false;
+  try {
+    const file = resolveSafeMediaPath(root, String(row.rel_path));
+    const stat = await fs.promises.stat(file);
+    return stat.size === row.file_size && old.quick_hash === await computeQuickHash(file, stat.size);
+  } catch { return false; }
 }
 
 // Keep fingerprints in the snapshot. An unavailable curated original is explicitly recorded as unverifiable.
@@ -114,88 +139,160 @@ export async function snapshotFingerprints(snapshot: DatabaseSync, options: {
   return { identified, unverified: done - identified };
 }
 
-export async function matchBackupMedia(db: DatabaseSync, oldLibraries: Row[], oldMedia: Row[],
-  plannedMotions: ReadonlyMap<number, Row> = new Map(),
-) {
+export function matchBackupLibraries(db: DatabaseSync, oldLibraries: readonly Row[]): Map<number, number> {
   const libraries = db.prepare('SELECT id, stable_id, root_path FROM libraries').all();
+  const byIdentity = new Map<unknown, number>(libraries.filter(row => row.stable_id).map(row => [row.stable_id, toNumber(row.id)]));
+  let byRoot: Map<string, number | null> | undefined;
   const libraryMap = new Map<number, number>();
   for (const lib of oldLibraries) {
-    const byIdentity = libraries.find(r => lib.stable_id && r.stable_id === lib.stable_id);
-    const byRoot = libraries.filter(r => rootKey(String(r.root_path)) === rootKey(String(lib.root_path)));
-    const target = byIdentity ?? (byRoot.length === 1 ? byRoot[0] : null);
-    if (target) libraryMap.set(toNumber(lib.id), toNumber(target.id));
+    let target = byIdentity.get(lib.stable_id);
+    if (target === undefined) {
+      if (!byRoot) {
+        byRoot = new Map();
+        for (const row of libraries) {
+          const root = rootKey(String(row.root_path));
+          byRoot.set(root, byRoot.has(root) ? null : toNumber(row.id));
+        }
+      }
+      target = byRoot.get(rootKey(String(lib.root_path))) ?? undefined;
+    }
+    if (target !== undefined) libraryMap.set(toNumber(lib.id), target);
   }
-  if (!oldMedia.length) return { libraryMap, mediaMap: new Map<number, number>(), missing: 0, ambiguous: 0 };
-  const live = db.prepare(`SELECT m.id, library_id, rel_path, file_size, mtime_ms, quick_hash, full_hash,
-    live_photo_rel_path, live_photo_size, l.root_path, l.root_identity FROM media m JOIN libraries l
-    ON l.id=m.library_id WHERE deleted_at IS NULL`).all().flatMap(row => {
+  return libraryMap;
+}
+
+interface CandidateGroup {
+  rows: Row[];
+  wanted: Set<string>;
+  quickKeys: Set<unknown>;
+  byQuick?: Map<unknown, Row[]>;
+}
+
+type CandidateScopes = Map<string, Map<unknown, CandidateGroup>>;
+
+function candidateScope(row: Row, library?: number): string {
+  return `${library ?? ''}:${Boolean(row.live_photo_rel_path)}`;
+}
+
+export async function matchBackupMedia(db: DatabaseSync, oldLibraries: readonly Row[], oldMedia: readonly Row[],
+  plannedMotions: ReadonlyMap<number, Row> = new Map(),
+) {
+  const libraryMap = matchBackupLibraries(db, oldLibraries);
+  const mediaMap = new Map<number, number>();
+  if (!oldMedia.length) return { libraryMap, mediaMap, missing: 0, ambiguous: 0 };
+  const liveRows = db.prepare(`SELECT m.id, m.library_id, m.rel_path, m.file_size, m.quick_hash,
+    m.live_photo_rel_path, l.root_path, l.root_identity FROM media m JOIN libraries l
+    ON l.id=m.library_id WHERE m.deleted_at IS NULL`).all();
+  const live: Row[] = plannedMotions.size === 0 ? liveRows : liveRows.flatMap(row => {
     const motion = plannedMotions.get(toNumber(row.id));
-    return motion ? [{ ...row, live_photo_rel_path: null, live_photo_size: null }, motion] : [row];
+    return motion ? [{ ...row, live_photo_rel_path: null }, motion] : [row];
   });
-  const byPath = new Map<string, Row>();
-  const bySize = new Map<number, Row[]>();
-  const verified = new Map<number, Awaited<ReturnType<typeof fingerprint>>>();
   const pathKey = (lib: number, rel: unknown) => JSON.stringify([lib, rel]);
+  const mappedLibraries = new Set(libraryMap.values());
+  const byPath = new Map<string, Row>();
   for (const row of live) {
-    byPath.set(pathKey(toNumber(row.library_id), row.rel_path), row);
-    const size = toNumber(row.file_size);
-    const group = bySize.get(size) ?? [];
-    group.push(row);
-    bySize.set(size, group);
+    const library = toNumber(row.library_id);
+    if (mappedLibraries.has(library)) byPath.set(pathKey(library, row.rel_path), row);
   }
-  async function matches(old: Row, row: Row, exact: boolean) {
-    if (old.file_size !== row.file_size || Boolean(old.live_photo_rel_path) !== Boolean(row.live_photo_rel_path)) return false;
-    if (old.fingerprint_id != null) {
-      // Earlier snapshots could contain a conflicting fingerprint from bytes read after indexing.
-      const primary = old.full_hash || old.primary_hash;
-      const motion = old.live_photo_rel_path ? old.indexed_motion_hash || old.motion_hash : null;
-      if (!primary || (old.live_photo_rel_path && !motion)) return false;
-      const id = toNumber(row.id);
-      if (!verified.has(id)) verified.set(id, await fingerprint(row));
-      const actual = verified.get(id);
-      return actual?.primary === primary && actual?.motion === motion;
+  const libraryFor = (row: Row) => libraryMap.get(toNumber(row.library_id)) || undefined;
+  const verified = new Map<Row, string | null>();
+  async function verify(row: Row): Promise<string | null> {
+    let known = verified.get(row);
+    if (known === undefined) {
+      known = await fingerprint(row);
+      verified.set(row, known);
     }
-    // Legacy snapshots cannot establish the identity of a motion track from its byte count.
-    if (old.live_photo_rel_path) return false;
-    if (old.full_hash) {
-      const id = toNumber(row.id);
-      if (!verified.has(id)) verified.set(id, await fingerprint(row));
-      return verified.get(id)?.primary === old.full_hash;
+    return known;
+  }
+
+  let groups: CandidateScopes | undefined;
+  function buildGroups(): CandidateScopes {
+    const result: CandidateScopes = new Map();
+    let hasUnmappedLibrary = false;
+    for (const old of oldMedia) {
+      const key = archivedFingerprint(old);
+      if (!key) continue;
+      const library = libraryFor(old);
+      if (library === undefined) hasUnmappedLibrary = true;
+      const scope = candidateScope(old, library);
+      let sizes = result.get(scope);
+      if (!sizes) result.set(scope, sizes = new Map());
+      // Use the raw size to preserve the previous exact SQLite value check.
+      let group = sizes.get(old.file_size);
+      if (!group) {
+        group = { rows: [], wanted: new Set(), quickKeys: new Set() };
+        sizes.set(old.file_size, group);
+      }
+      group.wanted.add(key);
+      if (old.quick_hash && !old.full_hash) group.quickKeys.add(old.quick_hash);
     }
-    if (!exact || toNumber(row.file_size) > COMPLETE_QUICK_HASH_MAX_BYTES || !old.quick_hash) return false;
-    if (!rootAvailable(String(row.root_path), row.root_identity)) return false;
-    if (row.quick_hash && old.quick_hash !== row.quick_hash) return false;
-    try {
-      const file = resolveSafeMediaPath(String(row.root_path), String(row.rel_path));
-      const stat = await fs.promises.stat(file);
-      if (stat.size !== row.file_size) return false;
-      return old.quick_hash === await computeQuickHash(file, stat.size);
-    } catch { return false; }
+    for (const row of live) {
+      result.get(candidateScope(row, toNumber(row.library_id)))?.get(row.file_size)?.rows.push(row);
+      if (hasUnmappedLibrary) result.get(candidateScope(row))?.get(row.file_size)?.rows.push(row);
+    }
+    return result;
+  }
+
+  // Advance a partition at most once. Keep only relevant verified digests and
+  // stop reading originals once two matches establish ambiguity.
+  const cursors = new WeakMap<Row[], { next: number; matches: Map<string, number[]> }>();
+  async function lookup(rows: Row[] | undefined, wanted: Set<string>, key: string, limit = 2): Promise<number[]> {
+    if (!rows?.length) return [];
+    let cursor = cursors.get(rows);
+    if (!cursor) {
+      cursor = { next: 0, matches: new Map() };
+      cursors.set(rows, cursor);
+    }
+    let matches = cursor.matches.get(key);
+    while ((matches?.length ?? 0) < limit && cursor.next < rows.length) {
+      const row = rows[cursor.next++];
+      const actual = await verify(row);
+      if (actual === null || !wanted.has(actual)) continue;
+      let ids = cursor.matches.get(actual);
+      if (!ids) cursor.matches.set(actual, ids = []);
+      if (ids.length < 2) ids.push(toNumber(row.id));
+      if (actual === key) matches = ids;
+    }
+    return matches?.slice(0, limit) ?? [];
+  }
+
+  async function relocated(old: Row, library: number | undefined, key: string): Promise<number[]> {
+    groups ??= buildGroups();
+    const group = groups.get(candidateScope(old, library))?.get(old.file_size);
+    if (!group) return [];
+    if (!old.quick_hash || old.full_hash) return lookup(group.rows, group.wanted, key);
+    if (!group.byQuick) {
+      group.byQuick = new Map();
+      for (const row of group.rows) {
+        const quick = row.quick_hash || null;
+        if (quick !== null && !group.quickKeys.has(quick)) continue;
+        const rows = group.byQuick.get(quick) ?? [];
+        rows.push(row);
+        group.byQuick.set(quick, rows);
+      }
+    }
+    const matches = await lookup(group.byQuick.get(old.quick_hash), group.wanted, key);
+    if (matches.length === 2) return matches;
+    return matches.concat(await lookup(group.byQuick.get(null), group.wanted, key, 2 - matches.length));
   }
 
   const proposals = new Map<number, number[]>();
   let missing = 0, ambiguous = 0;
   for (const old of oldMedia) {
-    const library = libraryMap.get(toNumber(old.library_id));
+    const library = libraryFor(old);
     const exact = library ? byPath.get(pathKey(library, old.rel_path)) : undefined;
-    const candidates: Row[] = [];
-    if (exact && await matches(old, exact, true)) candidates.push(exact);
-    else if (old.primary_hash || old.full_hash) {
-      for (const row of bySize.get(toNumber(old.file_size)) ?? []) {
-        if (row === exact || (library && toNumber(row.library_id) !== library)) continue;
-        if (old.quick_hash && row.quick_hash && old.quick_hash !== row.quick_hash && !old.full_hash) continue;
-        if (await matches(old, row, false)) candidates.push(row);
-        if (candidates.length === 2) break;
-      }
-    }
+    const key = archivedFingerprint(old);
+    const exactMatches = exact && old.file_size === exact.file_size &&
+      Boolean(old.live_photo_rel_path) === Boolean(exact.live_photo_rel_path) &&
+      (key ? await verify(exact) === key : await legacyQuickMatch(old, exact));
+    const candidates = exact && exactMatches ? [toNumber(exact.id)] : key ? await relocated(old, library, key) : [];
     if (!candidates.length) { missing++; continue; }
     if (candidates.length > 1) { ambiguous++; continue; }
-    const target = toNumber(candidates[0].id);
+    const target = candidates[0];
     const group = proposals.get(target) ?? [];
     group.push(toNumber(old.id));
     proposals.set(target, group);
   }
-  const mediaMap = new Map<number, number>();
   for (const [target, group] of proposals) {
     if (group.length === 1) mediaMap.set(group[0], target);
     else ambiguous += group.length;
