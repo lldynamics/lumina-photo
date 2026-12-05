@@ -73,15 +73,57 @@ export class AiPermissionError extends Error {
 interface InternalTaskState {
   running: boolean;
   stopRequested: boolean;
-  pending: number;
   currentFile: string | null;
   currentFileLibraryId: number | null;
-  currentFileFolderPath?: string | null;
+  currentFileFolderPath: string | null;
   lastError: string | null;
   downloadProgress: number | null;
   downloadMessage: string | null;
   promise: Promise<void> | null;
+  cancelIfQueued?: () => void;
 }
+
+interface MediaRevision {
+  mtimeMs: number;
+  fileSize: number;
+  indexedRevision: string | null;
+}
+
+interface PendingAiMedia extends MediaRevision {
+  id: number;
+  libraryId: number;
+  takenAtTs: number;
+  folderPath: string;
+  filename: string;
+  rootPath: string;
+  rootIdentity: string | null;
+  relPath: string;
+  ext: string;
+}
+
+const mediaRevision = (row: Record<string, unknown>): MediaRevision => ({
+  mtimeMs: toNumber(row.mtime_ms),
+  fileSize: toNumber(row.file_size),
+  indexedRevision: row.indexed_file_revision == null ? null : String(row.indexed_file_revision),
+});
+
+function mediaRevisionMatches(row: Record<string, unknown>, expected: MediaRevision): boolean {
+  const current = mediaRevision(row);
+  return current.mtimeMs === expected.mtimeMs && current.fileSize === expected.fileSize &&
+    current.indexedRevision === expected.indexedRevision;
+}
+
+const newTaskState = (): InternalTaskState => ({
+  running: false,
+  stopRequested: false,
+  currentFile: null,
+  currentFileLibraryId: null,
+  currentFileFolderPath: null,
+  lastError: null,
+  downloadProgress: null,
+  downloadMessage: null,
+  promise: null,
+});
 
 export class AiManager {
   private readonly db: DatabaseSync;
@@ -117,39 +159,9 @@ export class AiManager {
   };
 
   private tasks: Record<AiTaskKey, InternalTaskState> = {
-    clip: {
-      running: false,
-      stopRequested: false,
-      pending: 0,
-      currentFile: null,
-      currentFileLibraryId: null,
-      lastError: null,
-      downloadProgress: null,
-      downloadMessage: null,
-      promise: null,
-    },
-    face: {
-      running: false,
-      stopRequested: false,
-      pending: 0,
-      currentFile: null,
-      currentFileLibraryId: null,
-      lastError: null,
-      downloadProgress: null,
-      downloadMessage: null,
-      promise: null,
-    },
-    ocr: {
-      running: false,
-      stopRequested: false,
-      pending: 0,
-      currentFile: null,
-      currentFileLibraryId: null,
-      lastError: null,
-      downloadProgress: null,
-      downloadMessage: null,
-      promise: null,
-    },
+    clip: newTaskState(),
+    face: newTaskState(),
+    ocr: newTaskState(),
   };
 
   constructor(
@@ -394,94 +406,30 @@ export class AiManager {
     const scopeParams = [...libCond.params, ...privCond.params];
     const privacyRules = listFolderPrivacyRules(this.db);
 
-    const photoRow = this.db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM media m WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${libSql}`,
-      )
-      .get(...scopeParams) as { cnt: number | bigint };
-    const totalPhotos = toNumber(photoRow.cnt);
+    const photo = "m.media_type = 'photo'";
+    const ocrEligible = this.ocrScope === 'screenshots' ? `${photo} AND m.is_screenshot = 1` : photo;
+    const totals = this.db.prepare(`
+      SELECT
+        COUNT(*) FILTER (WHERE ${photo}) AS photos,
+        COUNT(*) FILTER (WHERE ${photo} AND ai.clip_done = 1) AS clip_done,
+        COUNT(*) FILTER (WHERE ${photo} AND ai.face_done = 1) AS face_done,
+        COUNT(*) FILTER (WHERE ${ocrEligible}) AS ocr_total,
+        COUNT(*) FILTER (WHERE ${ocrEligible} AND ai.ocr_done = 1) AS ocr_done,
+        COUNT(*) FILTER (WHERE TRIM(ai.ocr_text) != '') AS ocr_with_text
+      FROM media m
+      LEFT JOIN media_ai_state ai ON ai.media_id = m.id
+      WHERE m.deleted_at IS NULL ${libSql}
+      `).get(...scopeParams)!;
 
-    const clipDoneRow = this.db
-      .prepare(
-        `
-        SELECT COUNT(*) AS cnt
-        FROM media m
-        JOIN media_ai_state ai ON ai.media_id = m.id
-        WHERE m.deleted_at IS NULL AND m.media_type = 'photo' AND ai.clip_done = 1 ${libSql}
-        `,
-      )
-      .get(...scopeParams) as { cnt: number | bigint };
-    const clipDone = toNumber(clipDoneRow.cnt);
+    const faces = this.db.prepare(`
+      SELECT COUNT(*) AS faces, COUNT(DISTINCT p.id) FILTER (WHERE p.is_hidden = 0) AS people
+      FROM media_faces mf
+      JOIN media m ON m.id = mf.media_id
+      LEFT JOIN people p ON p.id = mf.person_id
+      WHERE m.deleted_at IS NULL ${libSql}
+      `).get(...scopeParams)!;
 
-    const faceDoneRow = this.db
-      .prepare(
-        `
-        SELECT COUNT(*) AS cnt
-        FROM media m
-        JOIN media_ai_state ai ON ai.media_id = m.id
-        WHERE m.deleted_at IS NULL AND m.media_type = 'photo' AND ai.face_done = 1 ${libSql}
-        `,
-      )
-      .get(...scopeParams) as { cnt: number | bigint };
-    const faceDone = toNumber(faceDoneRow.cnt);
-
-    const ocrFilterSql =
-      this.ocrScope === 'screenshots'
-        ? `m.deleted_at IS NULL AND m.media_type = 'photo' AND m.is_screenshot = 1 ${libSql}`
-        : `m.deleted_at IS NULL AND m.media_type = 'photo' ${libSql}`;
-
-    const ocrTotals = this.db
-      .prepare(
-        `
-        SELECT
-          COUNT(*) AS total_eligible,
-          COUNT(CASE WHEN ai.ocr_done = 1 THEN 1 END) AS done_cnt
-        FROM media m
-        LEFT JOIN media_ai_state ai ON ai.media_id = m.id
-        WHERE ${ocrFilterSql}
-        `,
-      )
-      .get(...scopeParams) as {
-      total_eligible: number | bigint;
-      done_cnt: number | bigint;
-    };
-
-    const ocrTextRow = this.db
-      .prepare(
-        `
-        SELECT COUNT(*) AS cnt
-        FROM media m
-        JOIN media_ai_state ai ON ai.media_id = m.id
-        WHERE m.deleted_at IS NULL AND ai.ocr_text IS NOT NULL AND TRIM(ai.ocr_text) != '' ${libSql}
-        `,
-      )
-      .get(...scopeParams) as { cnt: number | bigint };
-
-    const peopleRow = this.db
-      .prepare(
-        `
-        SELECT COUNT(DISTINCT p.id) AS cnt
-        FROM people p
-        JOIN media_faces mf ON mf.person_id = p.id
-        JOIN media m ON m.id = mf.media_id
-        WHERE m.deleted_at IS NULL AND p.is_hidden = 0 ${libSql}
-        `,
-      )
-      .get(...scopeParams) as { cnt: number | bigint };
-
-    const facesRow = this.db
-      .prepare(
-        `
-        SELECT COUNT(*) AS cnt
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        WHERE m.deleted_at IS NULL ${libSql}
-        `,
-      )
-      .get(...scopeParams) as { cnt: number | bigint };
-
-    const ocrTotal = toNumber(ocrTotals.total_eligible);
-    const ocrDone = toNumber(ocrTotals.done_cnt);
+    const totalPhotos = toNumber(totals.photos);
 
     const buildTask = (
       key: AiTaskKey,
@@ -552,13 +500,13 @@ export class AiManager {
       },
       totalPhotos,
       tasks: {
-        clip: buildTask('clip', clipDone, totalPhotos, this.clipEngine.isLoaded()),
-        face: buildTask('face', faceDone, totalPhotos, this.faceEngine.isLoaded()),
-        ocr: buildTask('ocr', ocrDone, ocrTotal, this.ocrEngine.isLoaded()),
+        clip: buildTask('clip', toNumber(totals.clip_done), totalPhotos, this.clipEngine.isLoaded()),
+        face: buildTask('face', toNumber(totals.face_done), totalPhotos, this.faceEngine.isLoaded()),
+        ocr: buildTask('ocr', toNumber(totals.ocr_done), toNumber(totals.ocr_total), this.ocrEngine.isLoaded()),
       },
-      peopleCount: toNumber(peopleRow.cnt),
-      facesCount: toNumber(facesRow.cnt),
-      ocrWithTextCount: toNumber(ocrTextRow.cnt),
+      peopleCount: toNumber(faces.people),
+      facesCount: toNumber(faces.faces),
+      ocrWithTextCount: toNumber(totals.ocr_with_text),
     };
   }
 
@@ -714,52 +662,56 @@ export class AiManager {
       task === 'all' ? ['ocr', 'face', 'clip'] : [task];
 
     for (const k of keys) {
-      if (this.tasks[k].running) continue;
+      const state = this.tasks[k];
+      if (state.running) continue;
       if (opts.reindex) {
         this.resetTaskFlag(k);
       }
-      this.tasks[k].stopRequested = false;
-      this.tasks[k].lastError = null;
-      this.tasks[k].running = true;
+      state.stopRequested = false;
+      state.lastError = null;
+      state.running = true;
 
       // Serialize heavy WASM/ONNX/Tesseract loops through executionChain so 'all' never thrashes RAM/CPU
       let startedExecuting = false;
+      let cancelled = false;
       let cancelQueued!: () => void;
       const queuedCancelPromise = new Promise<void>((resolve) => {
         cancelQueued = resolve;
       });
-      (this.tasks[k] as { cancelIfQueued?: () => void }).cancelIfQueued = () => {
+      state.cancelIfQueued = () => {
         if (!startedExecuting) {
-          this.tasks[k].running = false;
-          this.tasks[k].promise = null;
+          cancelled = true;
+          state.running = false;
+          state.promise = null;
+          delete state.cancelIfQueued;
           cancelQueued();
         }
       };
 
       const scheduled = this.executionChain
         .then(async () => {
-          if (this.tasks[k].stopRequested || this.stoppedAll) return;
+          if (cancelled || this.stoppedAll) return;
           startedExecuting = true;
           await this.runLoop(k);
         })
         .catch((err) => {
-          this.tasks[k].lastError = (err as Error).message || String(err);
-          console.warn(`[ai:${k}] task failed:`, this.tasks[k].lastError);
+          state.lastError = (err as Error).message || String(err);
+          console.warn(`[ai:${k}] task failed:`, state.lastError);
         })
         .finally(() => {
-          this.tasks[k].running = false;
-          this.tasks[k].currentFile = null;
-          this.tasks[k].currentFileLibraryId = null;
-          this.tasks[k].currentFileFolderPath = null;
-          this.tasks[k].downloadProgress = null;
-          this.tasks[k].downloadMessage = null;
-          this.tasks[k].promise = null;
-          delete (this.tasks[k] as { cancelIfQueued?: () => void }).cancelIfQueued;
-          cancelQueued();
+          if (cancelled) return;
+          state.running = false;
+          state.currentFile = null;
+          state.currentFileLibraryId = null;
+          state.currentFileFolderPath = null;
+          state.downloadProgress = null;
+          state.downloadMessage = null;
+          state.promise = null;
+          delete state.cancelIfQueued;
           this.emitStatus();
         });
 
-      this.tasks[k].promise = Promise.race([scheduled, queuedCancelPromise]);
+      state.promise = Promise.race([scheduled, queuedCancelPromise]);
       this.executionChain = scheduled.catch(() => undefined);
     }
     this.emitStatus();
@@ -774,11 +726,10 @@ export class AiManager {
       task === 'all' ? ['clip', 'face', 'ocr'] : [task];
     const waits: Promise<void>[] = [];
     for (const k of keys) {
-      this.tasks[k].stopRequested = true;
-      (this.tasks[k] as { cancelIfQueued?: () => void }).cancelIfQueued?.();
-      if (this.tasks[k].promise) {
-        waits.push(this.tasks[k].promise!);
-      }
+      const state = this.tasks[k];
+      state.stopRequested = true;
+      state.cancelIfQueued?.();
+      if (state.promise) waits.push(state.promise);
     }
     await Promise.allSettled(waits);
     this.emitStatus();
@@ -786,123 +737,81 @@ export class AiManager {
   }
 
   private resetTaskFlag(key: AiTaskKey): void {
-    const nowIso = new Date().toISOString();
-    withTransaction(this.db, () => {
-      if (key === 'clip') {
-        this.db
-          .prepare('UPDATE media_ai_state SET clip_done = 0, updated_at = ?')
-          .run(nowIso);
-      } else if (key === 'face') {
-        this.db
-          .prepare('UPDATE media_ai_state SET face_done = 0, updated_at = ?')
-          .run(nowIso);
-      } else if (key === 'ocr') {
-        this.db
-          .prepare('UPDATE media_ai_state SET ocr_done = 0, updated_at = ?')
-          .run(nowIso);
-      }
-    });
+    const flag = { clip: 'clip_done', face: 'face_done', ocr: 'ocr_done' }[key];
+    this.db.prepare(`UPDATE media_ai_state SET ${flag} = 0, updated_at = ?`).run(new Date().toISOString());
   }
 
   private fetchPendingBatch(
     key: AiTaskKey,
-    limit = 20,
+    after: Pick<PendingAiMedia, 'id' | 'takenAtTs'> | null,
+    offlineLibraryIds: ReadonlySet<number>,
     excludeIds?: ReadonlySet<number>,
-    offlineLibraryIds?: ReadonlySet<number>,
-  ): Array<{
-    id: number;
-    libraryId: number;
-    folderPath: string;
-    filename: string;
-    rootPath: string;
-    rootIdentity: string | null;
-    relPath: string;
-    ext: string;
-    mtimeMs: number;
-    fileSize: number;
-  }> {
-    let extraWhere = '';
-    if (key === 'clip') {
-      extraWhere = 'COALESCE(ai.clip_done, 0) = 0';
-    } else if (key === 'face') {
-      extraWhere = 'COALESCE(ai.face_done, 0) = 0';
-    } else {
-      extraWhere =
-        this.ocrScope === 'screenshots'
-          ? 'COALESCE(ai.ocr_done, 0) = 0 AND m.is_screenshot = 1'
-          : 'COALESCE(ai.ocr_done, 0) = 0';
-    }
-
+  ): PendingAiMedia[] {
+    const flag = { clip: 'clip_done', face: 'face_done', ocr: 'ocr_done' }[key];
+    const filters = [`COALESCE(ai.${flag}, 0) = 0`];
+    if (key === 'ocr' && this.ocrScope === 'screenshots') filters.push('m.is_screenshot = 1');
     const params: Array<string | number> = [];
-    let excludeSql = '';
-    if (excludeIds && excludeIds.size > 0) {
-      excludeSql += ' AND m.id NOT IN (SELECT value FROM json_each(?))';
-      params.push(JSON.stringify(Array.from(excludeIds)));
+    if (after) {
+      filters.push('(m.taken_at_ts, m.id) < (?, ?)');
+      params.push(after.takenAtTs, after.id);
     }
-    if (offlineLibraryIds && offlineLibraryIds.size > 0) {
-      const libs = Array.from(offlineLibraryIds);
-      excludeSql += ` AND m.library_id NOT IN (${libs.map(() => '?').join(',')})`;
-      params.push(...libs);
+    if (offlineLibraryIds.size) {
+      filters.push('m.library_id NOT IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify([...offlineLibraryIds]));
     }
-    params.push(limit);
+    if (excludeIds?.size) {
+      filters.push('m.id NOT IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify([...excludeIds]));
+    }
 
     const rows = this.db
       .prepare(
         `
         SELECT m.id, m.library_id, m.folder_path, m.filename, l.root_path, l.root_identity, m.rel_path, m.ext,
-               m.mtime_ms, m.file_size
+               m.mtime_ms, m.file_size, m.indexed_file_revision, m.taken_at_ts
         FROM media m
         JOIN libraries l ON l.id = m.library_id
         LEFT JOIN media_ai_state ai ON ai.media_id = m.id
         WHERE m.deleted_at IS NULL
           AND m.missing_since IS NULL
           AND m.media_type = 'photo'
-          AND ${extraWhere}
-          ${excludeSql}
+          AND ${filters.join(' AND ')}
         ORDER BY m.taken_at_ts DESC, m.id DESC
-        LIMIT ?
+        LIMIT 20
         `,
       )
       .all(...params) as Array<Record<string, unknown>>;
 
     return rows.map((r) => ({
+      ...mediaRevision(r),
       id: toNumber(r.id),
       libraryId: toNumber(r.library_id),
+      takenAtTs: toNumber(r.taken_at_ts),
       folderPath: String(r.folder_path ?? ''),
       filename: String(r.filename),
       rootPath: String(r.root_path),
       rootIdentity: r.root_identity == null ? null : String(r.root_identity),
       relPath: String(r.rel_path),
       ext: String(r.ext),
-      mtimeMs: toNumber(r.mtime_ms),
-      fileSize: toNumber(r.file_size),
     }));
   }
 
   private isMediaRevisionStillCurrent(
     mediaId: number,
-    expected?: { mtimeMs: number; fileSize: number },
+    expected: MediaRevision,
   ): boolean {
     const row = this.db
       .prepare(
-        'SELECT mtime_ms, file_size, deleted_at FROM media WHERE id = ?',
+        'SELECT mtime_ms, file_size, indexed_file_revision FROM media WHERE id = ? AND deleted_at IS NULL',
       )
-      .get(mediaId) as
-      | { mtime_ms: number | bigint; file_size: number | bigint; deleted_at: string | null }
-      | undefined;
-    if (!row || row.deleted_at !== null) return false;
-    if (!expected) return true;
-    return (
-      toNumber(row.mtime_ms) === expected.mtimeMs &&
-      toNumber(row.file_size) === expected.fileSize
-    );
+      .get(mediaId);
+    return Boolean(row && mediaRevisionMatches(row, expected));
   }
 
   private markClipDone(
     mediaId: number,
     vec: Float32Array | null,
-    expected?: { mtimeMs: number; fileSize: number },
-    libraryId = 0,
+    expected: MediaRevision,
   ): void {
     const nowIso = new Date().toISOString();
     let committed = false;
@@ -941,14 +850,8 @@ export class AiManager {
       committed = true;
     });
     if (committed && vec && vec.length > 0 && (this.vectorsReady || this.vectorLoad)) {
-      let resolvedLibId = libraryId;
-      if (resolvedLibId <= 0) {
-        const libRow = this.db
-          .prepare('SELECT library_id FROM media WHERE id = ?')
-          .get(mediaId) as { library_id: number | bigint } | undefined;
-        resolvedLibId = libRow ? toNumber(libRow.library_id) : 0;
-      }
-      this.vectorIndex.upsert(mediaId, vec, resolvedLibId);
+      const current = this.db.prepare('SELECT library_id FROM media WHERE id = ?').get(mediaId);
+      this.vectorIndex.upsert(mediaId, vec, toNumber(current?.library_id));
     }
   }
 
@@ -962,7 +865,7 @@ export class AiManager {
       confidence: number;
       embedding: Float32Array;
     }>,
-    expected?: { mtimeMs: number; fileSize: number },
+    expected: MediaRevision,
   ): void {
     const nowIso = new Date().toISOString();
     const staleFaceIds: number[] = [];
@@ -1067,7 +970,7 @@ export class AiManager {
   private markOcrDone(
     mediaId: number,
     text: string | null,
-    expected?: { mtimeMs: number; fileSize: number },
+    expected: MediaRevision,
   ): void {
     const nowIso = new Date().toISOString();
     const cleaned = text && text.trim() ? text.trim() : null;
@@ -1094,14 +997,20 @@ export class AiManager {
     let unprocessedFacesSinceCluster = 0;
     const deferredIds = new Set<number>();
     const offlineLibraryIds = new Set<number>();
+    let after: Pick<PendingAiMedia, 'id' | 'takenAtTs'> | null = null;
 
     while (!st.stopRequested && !this.stoppedAll) {
-      const batch = this.fetchPendingBatch(key, 20, deferredIds, offlineLibraryIds);
+      let batch = this.fetchPendingBatch(key, after, offlineLibraryIds);
+      if (batch.length === 0 && after) {
+        // An import or edit can add pending work before the cursor during this pass.
+        batch = this.fetchPendingBatch(key, null, offlineLibraryIds, deferredIds);
+      }
       if (batch.length === 0) break;
+      after = batch[batch.length - 1];
 
       for (const item of batch) {
         if (st.stopRequested || this.stoppedAll) break;
-        if (offlineLibraryIds.has(item.libraryId)) continue;
+        if (offlineLibraryIds.has(item.libraryId) || deferredIds.has(item.id)) continue;
         st.currentFile = item.filename;
         st.currentFileLibraryId = item.libraryId;
         st.currentFileFolderPath = item.folderPath;
@@ -1125,7 +1034,6 @@ export class AiManager {
           continue;
         }
 
-        const expectedRev = { mtimeMs: item.mtimeMs, fileSize: item.fileSize };
         if (!source) {
           st.lastError ??= '部分照片的原片和预览暂时不可读取，可在恢复后重新运行。';
           deferredIds.add(item.id);
@@ -1145,10 +1053,10 @@ export class AiManager {
             );
             st.downloadProgress = null;
             st.downloadMessage = null;
-            this.markClipDone(item.id, vec, expectedRev, item.libraryId);
+            this.markClipDone(item.id, vec, item);
           } else if (key === 'face') {
             const faces = await this.faceEngine.detectFaces(imgPath);
-            this.markFaceDone(item.id, faces, expectedRev);
+            this.markFaceDone(item.id, faces, item);
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
               if (unprocessedFacesSinceCluster >= 40) {
@@ -1158,7 +1066,7 @@ export class AiManager {
             }
           } else {
             const text = await this.ocrEngine.extractText(imgPath);
-            this.markOcrDone(item.id, text, expectedRev);
+            this.markOcrDone(item.id, text, item);
           }
         } catch (err) {
           const msg = (err as Error).message || String(err);
@@ -1293,14 +1201,17 @@ export class AiManager {
       .join(' ');
 
     // Ensure caller is allowed to inspect the source media item
-    const sourceCheck = this.db
-      .prepare(
-        `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext FROM media m JOIN libraries l ON l.id = m.library_id WHERE m.id = ? AND m.deleted_at IS NULL ${libSql}`,
-      )
-      .get(mediaId, ...libCond.params) as Record<string, unknown> | undefined;
+    const selectSource = this.db.prepare(`
+      SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext,
+             m.mtime_ms, m.file_size, m.indexed_file_revision
+      FROM media m JOIN libraries l ON l.id = m.library_id
+      WHERE m.id = ? AND m.deleted_at IS NULL ${libSql}
+      `);
+    const sourceCheck = selectSource.get(mediaId, ...libCond.params);
     if (!sourceCheck) {
       return null;
     }
+    const expected = mediaRevision(sourceCheck);
 
     const totalRow = this.db
       .prepare(
@@ -1338,7 +1249,7 @@ export class AiManager {
       if (source && !source.offline) {
         try {
           vec = await this.clipEngine.embedImage(source.filePath);
-          this.markClipDone(mediaId, vec, undefined, toNumber(sourceCheck.library_id));
+          this.markClipDone(mediaId, vec, expected);
         } finally {
           await source.cleanup().catch(() => {});
         }
@@ -1347,7 +1258,9 @@ export class AiManager {
 
     await this.ensureVectorIndex();
     this.touchModelActivity();
-    if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
+    const currentSource = selectSource.get(mediaId, ...libCond.params);
+    if (!currentSource || !mediaRevisionMatches(currentSource, expected) ||
+        isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
     const allowedLibsSet = Array.isArray(allowedLibraryIds)
       ? new Set(allowedLibraryIds)
       : null;

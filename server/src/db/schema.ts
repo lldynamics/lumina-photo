@@ -91,6 +91,9 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_media_folder
       ON media(deleted_at, library_id, folder_path, taken_at_ts DESC);
 
+    CREATE INDEX IF NOT EXISTS idx_media_trash_folder
+      ON media(library_id, folder_path) WHERE deleted_at IS NOT NULL;
+
     CREATE INDEX IF NOT EXISTS idx_media_inbox
       ON media(deleted_at, is_organized, taken_at_ts DESC);
 

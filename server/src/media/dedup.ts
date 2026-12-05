@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
 import {
@@ -14,27 +12,11 @@ import type {
 } from '../types.js';
 import { rootAvailable } from './libraryRoots.js';
 import { buildPrivacySqlCondition } from './folderPrivacy.js';
-import { computeQuickHash, fileIdentity } from './hash.js';
+import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity } from './hash.js';
 import { resolveSafeMediaPath } from './osTrash.js';
 
-const inFlightFullHashes = new Map<string, Promise<string>>();
-
 export async function computeFullHash(filePath: string): Promise<string> {
-  const existing = inFlightFullHashes.get(filePath);
-  if (existing) return existing;
-
-  const task = new Promise<string>((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(hash.digest('hex')));
-  }).finally(() => {
-    inFlightFullHashes.delete(filePath);
-  });
-
-  inFlightFullHashes.set(filePath, task);
-  return task;
+  return (await fileIdentity(filePath)).hash;
 }
 
 export interface DuplicateMatchInfo {
@@ -258,9 +240,11 @@ export function findSimilarGroupsInLibrary(
   const rows = db
     .prepare(
       `
-      SELECT ${MEDIA_ITEM_SELECT}, m.rel_path, m.folder_path, m.phash, m.quick_hash, l.name AS library_name
+      SELECT ${MEDIA_ITEM_SELECT}, m.rel_path, m.folder_path, m.phash, m.quick_hash, m.full_hash,
+             lf.motion_hash, l.name AS library_name
       FROM media m
       JOIN libraries l ON l.id = m.library_id
+      LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
       WHERE m.deleted_at IS NULL
         AND m.media_type = 'photo'
         AND m.phash IS NOT NULL
@@ -275,21 +259,29 @@ export function findSimilarGroupsInLibrary(
   if (rows.length < 2) return [];
 
   interface Candidate {
+    index: number;
     high: number;
     low: number;
     phashHex: string;
-    quickHash: string | null;
+    exactKey: string | null;
     item: DuplicateMediaItem;
   }
 
   const candidates: Candidate[] = [];
-  for (const r of rows) {
+  for (const [index, r] of rows.entries()) {
     const hex = String(r.phash);
+    const size = toNumber(r.file_size);
+    // A sampled quick hash or the still image alone cannot identify an exact duplicate.
+    const primaryKey = r.quick_hash && size <= COMPLETE_QUICK_HASH_MAX_BYTES ? `quick:${size}:${r.quick_hash}`
+      : r.full_hash ? `full:${size}:${r.full_hash}` : null;
+    const exactKey = !primaryKey || !r.live_photo_rel_path ? primaryKey
+      : r.motion_hash ? `${primaryKey}:motion:${r.motion_hash}` : null;
     candidates.push({
+      index,
       high: Number.parseInt(hex.slice(0, 8), 16),
       low: Number.parseInt(hex.slice(8), 16),
       phashHex: hex,
-      quickHash: r.quick_hash === null ? null : String(r.quick_hash),
+      exactKey,
       item: {
         ...mapMediaRow(r),
         relPath: String(r.rel_path),
@@ -313,21 +305,14 @@ export function findSimilarGroupsInLibrary(
       const other = candidates[j];
       const dist = countBits32(anchor.high ^ other.high) + countBits32(anchor.low ^ other.low);
       if (dist <= maxDistance) {
-        visited[j] = 1;
         cluster.push(other);
         if (dist > worstDist) worstDist = dist;
       }
     }
 
     if (cluster.length > 1) {
-      // Skip groups where every item has the exact same quickHash & fileSize (already shown in exact duplicates)
-      const firstKey = `${cluster[0].quickHash}:${cluster[0].item.fileSize}`;
-      const allIdenticalQuick =
-        cluster[0].quickHash !== null &&
-        cluster.every((c) => `${c.quickHash}:${c.item.fileSize}` === firstKey);
-      if (allIdenticalQuick) continue;
-
-      visited[i] = 1;
+      if (anchor.exactKey && cluster.every((candidate) => candidate.exactKey === anchor.exactKey)) continue;
+      for (const candidate of cluster) visited[candidate.index] = 1;
       // Sort best candidate to keep first: favorite -> higher rating -> larger resolution -> larger fileSize
       cluster.sort((a, b) => {
         if (a.item.isFavorite !== b.item.isFavorite) {

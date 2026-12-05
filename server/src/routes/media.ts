@@ -1,7 +1,6 @@
 import { periodKey, validateHistoricalDate } from '../dateEstimate.js';
 import { recheckTrashRestoreFile, trashMedia, verifyTrashRestoreFile } from '../media/trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from '../media/libraryRoots.js';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';

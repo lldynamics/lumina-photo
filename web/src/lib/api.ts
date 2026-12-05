@@ -71,7 +71,7 @@ export class ApiHttpError extends Error {
   }
 }
 
-async function handleResponse<T>(res: Response): Promise<T> {
+async function ensureResponseOk(res: Response): Promise<void> {
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`;
     let authRequired = false;
@@ -87,6 +87,10 @@ async function handleResponse<T>(res: Response): Promise<T> {
     }
     throw new ApiHttpError(msg, res.status, authRequired);
   }
+}
+
+async function handleResponse<T>(res: Response): Promise<T> {
+  await ensureResponseOk(res);
   return (await res.json()) as T;
 }
 
@@ -100,21 +104,7 @@ export async function apiGetBinary(
   signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
   const res = await fetch(url, { signal, credentials: 'same-origin' });
-  if (!res.ok) {
-    let msg = `请求失败 (${res.status})`;
-    let authRequired = false;
-    try {
-      const data = (await res.json()) as {
-        error?: string;
-        authRequired?: boolean;
-      };
-      if (data?.error) msg = data.error;
-      if (data?.authRequired) authRequired = true;
-    } catch {
-      // ignore non-json
-    }
-    throw new ApiHttpError(msg, res.status, authRequired);
-  }
+  await ensureResponseOk(res);
   return res.arrayBuffer();
 }
 

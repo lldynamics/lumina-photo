@@ -295,11 +295,11 @@ export async function decodeToSharpSource(
 
 /**
  * Computes a 64-bit difference hash (dHash) as a 16-char lowercase hex string
- * from an already-decoded small thumbnail buffer (zero disk I/O).
+ * from a small thumbnail, avoiding another decode of the original.
  */
-async function computeDHashFromThumbBuffer(webpBuf: Buffer): Promise<string | null> {
+export async function computeThumbDHash(source: Buffer | string): Promise<string | null> {
   try {
-    const gray = await sharp(webpBuf)
+    const gray = await sharp(source)
       .greyscale()
       .resize(9, 8, { fit: 'fill' })
       .raw()
@@ -425,7 +425,7 @@ export async function generateSmallThumbAndHash(
               .raw()
               .toBuffer({ resolveWithObject: true }),
             mediaType === 'photo'
-              ? computeDHashFromThumbBuffer(webpBuf)
+              ? computeThumbDHash(webpBuf)
               : Promise.resolve(null),
           ]);
 

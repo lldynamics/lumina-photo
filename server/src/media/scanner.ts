@@ -20,12 +20,12 @@ import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { resolveSafeMediaPath } from './osTrash.js';
 import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
 import {
+  computeThumbDHash,
   deleteCachedThumbs,
   generateSmallThumbAndHash,
   getSmallThumbPath,
 } from './imagePipeline.js';
 import { extractMediaMetadata, isLikelyLivePhotoPair, readPhotoDateForMigration } from './metadata.js';
-import sharp from 'sharp';
 
 export const LEGACY_MOVE_RECOVERY_MESSAGE = '发现旧版暂存的原相册，请在图库目录中显示隐藏文件并核对';
 
@@ -1450,7 +1450,7 @@ export class ScanManager extends EventEmitter {
 
         if (initialTotal === 0) {
           await this.backfillMissingPhashes();
-          break;
+          continue;
         }
 
         this.state = {
@@ -1465,53 +1465,32 @@ export class ScanManager extends EventEmitter {
         this.currentFileContext = null;
         this.emitProgress(true);
 
+        const sameSource = `id = ? AND library_id = ? AND rel_path = ? AND mtime_ms = ? AND file_size = ?
+          AND indexed_file_revision IS ? AND deleted_at IS NULL AND missing_since IS NULL AND thumb_ready = 0`;
         const updateReadyStmt = this.db.prepare(`
           UPDATE media
           SET thumbhash = ?, phash = COALESCE(?, phash), thumb_ready = 1,
               width = CASE WHEN width <= 0 THEN ? ELSE width END,
               height = CASE WHEN height <= 0 THEN ? ELSE height END
-          WHERE id = ?
+          WHERE ${sameSource}
         `);
         const markAttemptedStmt = this.db.prepare(
-          'UPDATE media SET thumb_ready = 1 WHERE id = ?',
+          `UPDATE media SET thumb_ready = 1 WHERE ${sameSource}`,
         );
+        const selectPending = this.db.prepare(`
+          SELECT m.id, m.library_id, m.folder_path, l.root_path, l.root_identity, m.rel_path, m.filename,
+                 m.ext, m.media_type, m.duration_ms, m.mtime_ms, m.file_size, m.indexed_file_revision
+          FROM media m JOIN libraries l ON l.id = m.library_id
+          WHERE m.thumb_ready = 0 AND m.deleted_at IS NULL AND m.missing_since IS NULL
+            AND m.library_id NOT IN (SELECT value FROM json_each(?))
+          ORDER BY m.taken_at_ts DESC, m.id DESC
+          LIMIT ?
+        `);
 
         const skippedOfflineLibraryIds = new Set<number>();
 
         while (!this.stopping) {
-          const skipLibs = Array.from(skippedOfflineLibraryIds);
-          const pending = (
-            skipLibs.length > 0
-              ? this.db
-                  .prepare(
-                    `
-                    SELECT m.id, m.library_id, m.folder_path, l.root_path, l.root_identity, m.rel_path, m.filename, m.ext, m.media_type, m.duration_ms, m.width, m.height
-                    FROM media m
-                    JOIN libraries l ON l.id = m.library_id
-                    WHERE m.thumb_ready = 0
-                      AND m.deleted_at IS NULL
-                      AND m.missing_since IS NULL
-                      AND m.library_id NOT IN (${skipLibs.map(() => '?').join(',')})
-                    ORDER BY m.taken_at_ts DESC, m.id DESC
-                    LIMIT ?
-                    `,
-                  )
-                  .all(...skipLibs, BATCH_SIZE)
-              : this.db
-                  .prepare(
-                    `
-                    SELECT m.id, m.library_id, m.folder_path, l.root_path, l.root_identity, m.rel_path, m.filename, m.ext, m.media_type, m.duration_ms, m.width, m.height
-                    FROM media m
-                    JOIN libraries l ON l.id = m.library_id
-                    WHERE m.thumb_ready = 0
-                      AND m.deleted_at IS NULL
-                      AND m.missing_since IS NULL
-                    ORDER BY m.taken_at_ts DESC, m.id DESC
-                    LIMIT ?
-                    `,
-                  )
-                  .all(BATCH_SIZE)
-          ) as Array<{
+          const pending = selectPending.all(JSON.stringify([...skippedOfflineLibraryIds]), BATCH_SIZE) as Array<{
             id: number | bigint;
             library_id: number | bigint;
             folder_path: string;
@@ -1522,8 +1501,9 @@ export class ScanManager extends EventEmitter {
             ext: string;
             media_type: 'photo' | 'video';
             duration_ms: number | bigint | null;
-            width: number | bigint;
-            height: number | bigint;
+            mtime_ms: number | bigint;
+            file_size: number | bigint;
+            indexed_file_revision: string | null;
           }>;
 
           if (pending.length === 0) break;
@@ -1542,7 +1522,7 @@ export class ScanManager extends EventEmitter {
                 online = rootAvailable(row.root_path, row.root_identity);
                 libOnlineInBatch.set(rowLibId, online);
               }
-              if (!online) {
+              if (!online || skippedOfflineLibraryIds.has(rowLibId)) {
                 skippedOfflineLibraryIds.add(rowLibId);
                 this.state.thumbnailsTotal = Math.max(
                   this.state.thumbnailsDone,
@@ -1551,6 +1531,7 @@ export class ScanManager extends EventEmitter {
                 this.emitProgress(false);
                 continue;
               }
+              const revisionParams = [mediaId, rowLibId, row.rel_path, row.mtime_ms, row.file_size, row.indexed_file_revision] as const;
               const rowFolder = String(row.folder_path ?? '');
               const isPriv = this.isContextPrivate(rowLibId, rowFolder);
               if (isPriv) {
@@ -1577,14 +1558,15 @@ export class ScanManager extends EventEmitter {
                   res.phash,
                   res.width,
                   res.height,
-                  mediaId,
+                  ...revisionParams,
                 );
               } catch (err) {
                 console.warn(
                   `[thumbs] Failed thumbnail for media ${mediaId} (${row.rel_path}):`,
                   (err as Error).message,
                 );
-                markAttemptedStmt.run(mediaId);
+                if (rootAvailable(row.root_path, row.root_identity)) markAttemptedStmt.run(...revisionParams);
+                else skippedOfflineLibraryIds.add(rowLibId);
               } finally {
                 if (isPriv) {
                   this.activePrivateWorkerCount = Math.max(
@@ -1623,7 +1605,7 @@ export class ScanManager extends EventEmitter {
 
     const selectStmt = this.db.prepare(
       `
-      SELECT id
+      SELECT id, mtime_ms, file_size, indexed_file_revision
       FROM media
       WHERE deleted_at IS NULL
         AND thumb_ready = 1
@@ -1634,20 +1616,16 @@ export class ScanManager extends EventEmitter {
       LIMIT ?
       `,
     );
-    const upd = this.db.prepare('UPDATE media SET phash = ? WHERE id = ?');
+    const update = this.db.prepare(`UPDATE media SET phash = ? WHERE id = ? AND mtime_ms = ? AND file_size = ?
+      AND indexed_file_revision IS ? AND thumb_ready = 1 AND phash IS NULL AND deleted_at IS NULL`);
 
     while (processed < MAX_PER_PASS && !this.stopping) {
-      let missing = selectStmt.all(
-        this.phashBackfillCursor,
-        PAGE_SIZE,
-      ) as Array<{ id: number | bigint }>;
+      let missing = selectStmt.all(this.phashBackfillCursor, PAGE_SIZE);
 
       if (missing.length === 0) {
         if (this.phashBackfillCursor > 0) {
           this.phashBackfillCursor = 0;
-          missing = selectStmt.all(0, PAGE_SIZE) as Array<{
-            id: number | bigint;
-          }>;
+          missing = selectStmt.all(0, PAGE_SIZE);
         }
         if (missing.length === 0) break;
       }
@@ -1656,36 +1634,16 @@ export class ScanManager extends EventEmitter {
       this.phashBackfillCursor = lastId;
       processed += missing.length;
 
-      const computed: Array<{ id: number; phash: string }> = [];
-      await mapWithConcurrency(missing, 4, async (r) => {
-        if (this.stopping) return;
-        const id = toNumber(r.id);
-        const smPath = getSmallThumbPath(this.cfg, id);
-        if (!fs.existsSync(smPath)) return;
-        try {
-          const gray = await sharp(smPath)
-            .greyscale()
-            .resize(9, 8, { fit: 'fill' })
-            .raw()
-            .toBuffer();
-          if (gray.length < 72) return;
-          let bits = 0n;
-          for (let row = 0; row < 8; row++) {
-            const offset = row * 9;
-            for (let col = 0; col < 8; col++) {
-              bits <<= 1n;
-              if (gray[offset + col] > gray[offset + col + 1]) bits |= 1n;
-            }
-          }
-          computed.push({ id, phash: bits.toString(16).padStart(16, '0') });
-        } catch {
-          // ignore
-        }
+      const computed = await mapWithConcurrency(missing, 4, async (row) => {
+        const thumbnail = getSmallThumbPath(this.cfg, toNumber(row.id));
+        const phash = !this.stopping && fs.existsSync(thumbnail) ? await computeThumbDHash(thumbnail) : null;
+        return { row, phash };
       });
-      if (computed.length > 0 && !this.stopping) {
+      if (this.stopping) break;
+      if (computed.some(item => item.phash)) {
         withTransaction(this.db, () => {
-          for (const item of computed) {
-            upd.run(item.phash, item.id);
+          for (const { row, phash } of computed) {
+            if (phash) update.run(phash, row.id, row.mtime_ms, row.file_size, row.indexed_file_revision);
           }
         });
       }

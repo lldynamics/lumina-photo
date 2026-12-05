@@ -20,7 +20,7 @@ import type { FastifyInstance } from 'fastify';
 import { backup, DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
-import { openDatabase, toNumber, withTransaction } from '../db/connection.js';
+import { toNumber, withTransaction } from '../db/connection.js';
 import {
   getOnlineMediaFilePaths, updateIndexedLiveSplit,
   recomputeOrganizedFlag,

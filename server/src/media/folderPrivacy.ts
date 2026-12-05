@@ -274,18 +274,24 @@ export function listFolderPrivacyRules(db: DatabaseSync): FolderPrivacyRule[] {
       )
       .all() as Array<Record<string, unknown>>;
 
+    const caseByLibrary = new Map<number, boolean>();
     return rows.map((r) => {
       const hash = r.lock_passcode_hash ? String(r.lock_passcode_hash) : null;
-      const rootPath = r.root_path ? String(r.root_path) : '';
+      const libraryId = toNumber(r.library_id);
+      let caseInsensitive = caseByLibrary.get(libraryId);
+      if (caseInsensitive === undefined) {
+        caseInsensitive = isCaseInsensitiveDirectory(String(r.root_path ?? ''));
+        caseByLibrary.set(libraryId, caseInsensitive);
+      }
       return {
-        libraryId: toNumber(r.library_id),
+        libraryId,
         folderPath: String(r.folder_path ?? ''),
         isExcluded: toNumber(r.is_excluded) === 1,
         lockPasscodeHash: hash,
         isLocked: hash !== null && hash.length > 0,
         lockUpdatedAt: r.lock_updated_at ? String(r.lock_updated_at) : null,
         updatedAt: String(r.updated_at ?? ''),
-        caseInsensitive: isCaseInsensitiveDirectory(rootPath),
+        caseInsensitive,
       };
     });
   } catch (cause) {
@@ -519,27 +525,77 @@ export function getUnlockedFolderKeyList(req: FastifyRequest): string[] {
   return Array.from(getUnlockedFolderKeys(req));
 }
 
-export function getBlockingLockRule(
-  rules: FolderPrivacyRule[],
+type RankedRule = { rule: FolderPrivacyRule; rank: number };
+type RulesByPath = Map<string, RankedRule[]>;
+const ruleIndexes = new WeakMap<readonly FolderPrivacyRule[], Map<number, [RulesByPath, RulesByPath]>>();
+
+function getRuleIndex(rules: readonly FolderPrivacyRule[]) {
+  const cached = ruleIndexes.get(rules);
+  if (cached) return cached;
+  const index = new Map<number, [RulesByPath, RulesByPath]>();
+  for (const [rank, rule] of rules.entries()) {
+    let library = index.get(rule.libraryId);
+    if (!library) {
+      library = [new Map(), new Map()];
+      index.set(rule.libraryId, library);
+    }
+    const paths = library[Number(Boolean(rule.caseInsensitive))];
+    const key = rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : rule.folderPath;
+    const entries = paths.get(key);
+    if (entries) entries.push({ rule, rank });
+    else paths.set(key, [{ rule, rank }]);
+  }
+  ruleIndexes.set(rules, index);
+  return index;
+}
+
+export function* folderAncestors(folderPath: string): Iterable<string> {
+  yield folderPath;
+  for (let end = folderPath.lastIndexOf('/'); end > 0; end = folderPath.lastIndexOf('/', end - 1)) {
+    yield folderPath.slice(0, end);
+  }
+  if (folderPath) yield '';
+}
+
+export function getFolderPrivacyState(
+  rules: readonly FolderPrivacyRule[],
   libraryId: number,
-  folderPathRaw: string,
+  folderPath: string,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
-): FolderPrivacyRule | null {
-  const clean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
-  const unlockedSet =
-    unlockedKeys instanceof Set
-      ? unlockedKeys
-      : new Set(unlockedKeys ?? []);
-  // Rules are sorted shallowest -> deepest, so user unlocks parent vault before nested vault
-  for (const r of rules) {
-    if (!r.isLocked) continue;
-    if (isPathCoveredByRule(libraryId, clean, r)) {
-      if (!unlockedSet.has(folderPrivacyKey(r.libraryId, r.folderPath))) {
-        return r;
+) {
+  const clean = folderPath ? normalizeFolderPath(folderPath) : '';
+  const index = getRuleIndex(rules).get(libraryId);
+  let effectiveLocked = false;
+  let effectiveExcluded = false;
+  let blocking: RankedRule | null = null;
+  if (index) {
+    const unlocked = unlockedKeys instanceof Set ? unlockedKeys : new Set(unlockedKeys);
+    for (const [fold, paths] of index.entries()) {
+      if (!paths.size) continue;
+      for (const ancestor of folderAncestors(fold ? privacyCaseFold(clean) : clean)) {
+        for (const match of paths.get(ancestor) ?? []) {
+          const { rule, rank } = match;
+          effectiveLocked ||= rule.isLocked;
+          effectiveExcluded ||= rule.isExcluded || rule.isLocked;
+          // Preserve the list's rule order across case-folded aliases and nested locks.
+          if (rule.isLocked && (!blocking || rank < blocking.rank) &&
+              !unlocked.has(folderPrivacyKey(libraryId, rule.folderPath))) {
+            blocking = match;
+          }
+        }
       }
     }
   }
-  return null;
+  return { effectiveLocked, effectiveExcluded, blockingLock: blocking?.rule ?? null };
+}
+
+export function getBlockingLockRule(
+  rules: readonly FolderPrivacyRule[],
+  libraryId: number,
+  folderPath: string,
+  unlockedKeys?: ReadonlySet<string> | readonly string[],
+): FolderPrivacyRule | null {
+  return getFolderPrivacyState(rules, libraryId, folderPath, unlockedKeys).blockingLock;
 }
 
 export function getBlockingLockForFolder(
@@ -672,44 +728,48 @@ export function buildPrivacySqlCondition(
         : new Set(mode.unlockedKeys)
       : new Set<string>();
 
-  const suppressed: FolderPrivacyRule[] = [];
-  for (const r of rules) {
-    if (mode.kind === 'all_locked') {
-      if (r.isLocked) suppressed.push(r);
-      continue;
-    }
-    if (mode.kind === 'locked_only') {
-      if (r.isLocked && !unlockedSet.has(folderPrivacyKey(r.libraryId, r.folderPath))) {
-        suppressed.push(r);
-      }
-      continue;
-    }
-    if (mode.kind === 'global') {
-      if (r.isExcluded || (r.isLocked && !unlockedSet.has(folderPrivacyKey(r.libraryId, r.folderPath)))) {
-        suppressed.push(r);
-      }
-      continue;
-    }
-    // mode.kind === 'folder'
-    if (r.isLocked && !unlockedSet.has(folderPrivacyKey(r.libraryId, r.folderPath))) {
-      suppressed.push(r);
-      continue;
-    }
-    if (r.isExcluded || r.isLocked) {
-      const targetInsideRule = isPathCoveredByRule(
-        mode.targetLibraryId,
-        mode.targetFolderPath,
-        r,
-      );
-      if (!targetInsideRule) {
-        suppressed.push(r);
-      }
-    }
-  }
+  const suppressed = rules.filter((rule) => {
+    if (mode.kind === 'all_locked') return rule.isLocked;
+    const sealed = rule.isLocked && !unlockedSet.has(folderPrivacyKey(rule.libraryId, rule.folderPath));
+    if (mode.kind === 'locked_only') return sealed;
+    if (mode.kind === 'global') return sealed || rule.isExcluded;
+    return sealed || ((rule.isExcluded || rule.isLocked) &&
+      !isPathCoveredByRule(mode.targetLibraryId, mode.targetFolderPath, rule));
+  });
 
   if (suppressed.length === 0) return { clause: '', params: [] };
 
   const prefix = tableAlias ? `${tableAlias}.` : '';
+  // Keep common small scopes inlined. Large rule sets must fit SQLite's expression-depth limit.
+  if (suppressed.length > 32) {
+    const folderColumn = `${prefix}folder_path`;
+    const paths: string[] = [];
+    if (suppressed.some((rule) => !rule.caseInsensitive)) paths.push(`SELECT 0, ${folderColumn}`);
+    if (suppressed.some((rule) => rule.caseInsensitive)) paths.push(`SELECT 1, lumina_privacy_fold(${folderColumn})`);
+    return {
+      clause: `NOT EXISTS (
+        WITH RECURSIVE privacy_rules AS MATERIALIZED (
+          SELECT value ->> 0 AS lib, value ->> 1 AS folded, value ->> 2 AS folder
+          FROM json_each(?)
+        ), target_paths(folded, path) AS (
+          ${paths.join(' UNION ALL ')}
+        ), ancestors(folded, folder, path, remaining, consumed) AS (
+          SELECT folded, '', path, path || '/', 0 FROM target_paths
+          UNION ALL
+          SELECT folded, substr(path, 1, consumed + instr(remaining, '/') - 1), path,
+                 substr(remaining, instr(remaining, '/') + 1), consumed + instr(remaining, '/')
+          FROM ancestors WHERE remaining <> ''
+        )
+        SELECT 1 FROM ancestors a CROSS JOIN privacy_rules r
+        WHERE r.lib = ${prefix}library_id AND r.folded = a.folded AND r.folder = a.folder
+      )`,
+      params: [JSON.stringify(suppressed.map((rule) => [
+        rule.libraryId,
+        Number(Boolean(rule.caseInsensitive)),
+        rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : rule.folderPath,
+      ]))],
+    };
+  }
   const parts: string[] = [];
   const params: Array<string | number> = [];
 

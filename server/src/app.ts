@@ -41,7 +41,6 @@ import {
   FolderPrivacyUnavailableError,
   getBlockingLockRule,
   getUnlockSubjectKey,
-  getBlockingLockForFolder,
   listFolderPrivacyRules,
   parseUnlockedFolderKeys,
   setRequestUnlockedFolders,
@@ -511,7 +510,7 @@ export async function buildApp(
   registerSystemRoutes(app, cfg, db, scanner, lan, sessionStillCurrent, autoIngestManager);
   registerLibraryRoutes(app, cfg, db, scanner, aiManager, sessionStillCurrent, autoIngestManager);
   registerIngestRoutes(app, autoIngestManager);
-  registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
+  registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, sessionStillCurrent);
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
   registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
   registerExportRoutes(app, cfg, db, sessionStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);

@@ -12,7 +12,9 @@ import { openDatabase } from '../src/db/connection.js';
 import { getAlbumTree, getLibraries, getSmartAlbumsWithCounts, getStorageBreakdown, getTagsWithCounts, getTimelineSelection, syncMediaFts } from '../src/db/queries.js';
 import { initSchema } from '../src/db/schema.js';
 import { findSimilarGroupsInLibrary } from '../src/media/dedup.js';
-import { FolderPrivacyUnavailableError, getFolderPrivacyRule, listFolderPrivacyRules } from '../src/media/folderPrivacy.js';
+import { buildPrivacySqlCondition, FolderPrivacyUnavailableError, getFolderPrivacyRule, listFolderPrivacyRules } from '../src/media/folderPrivacy.js';
+import { getSmallThumbPath } from '../src/media/imagePipeline.js';
+import { rootIdentity } from '../src/media/libraryRoots.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { createBackupArchive, extractZipEntryToFile } from '../src/routes/backup.js';
@@ -90,6 +92,47 @@ test('privacy reads distinguish absence from an unavailable policy and recover w
   assert.equal((await app.inject({ url: '/api/timeline/buckets' })).statusCode, 200);
 });
 
+test('large folder rule sets preserve scope, nested lock order and folder covers', async t => {
+  const { db, app, add } = await fixture(t);
+  add(1, '2020-01', 'Vault/nested');
+  add(2, '2020-01', 'Vault-open');
+  add(3, '2020-01', 'Hidden');
+  add(4, '2020-01', 'Vault');
+  db.exec(`INSERT INTO folder_privacy VALUES
+    (1,'Vault',0,'fixture-parent','now','now'), (1,'Vault/nested',0,'fixture-child','now','now'),
+    (1,'Hidden',1,NULL,NULL,'now');
+    INSERT INTO folder_covers VALUES (1,'Vault-open',1,'now')`);
+  const unlockedKeys = new Set(['1::Vault']);
+  const scopes = [
+    { kind: 'global', unlockedKeys },
+    { kind: 'folder', targetLibraryId: 1, targetFolderPath: 'Hidden', unlockedKeys },
+    { kind: 'locked_only', unlockedKeys },
+    { kind: 'all_locked' },
+  ] as const;
+  function visibleMedia() {
+    return scopes.map(scope => {
+      const condition = buildPrivacySqlCondition(db, 'm', scope);
+      return db.prepare(`SELECT m.id FROM media m WHERE ${condition.clause} ORDER BY m.id`)
+        .all(...condition.params).map(row => row.id);
+    });
+  }
+  assert.deepEqual(visibleMedia(), [[2, 4], [2, 3], [2, 3, 4], [2, 3]]);
+
+  const write = db.prepare('INSERT INTO folder_privacy VALUES (1,?,1,?,NULL,?)');
+  for (let i = 0; i < 1200; i++) write.run(`Archived-${i}`, 'fixture', 'now');
+  assert.deepEqual(visibleMedia(), [[2, 4], [2, 3], [2, 3, 4], [2, 3]]);
+  const tree = await app.inject({ url: '/api/folder-albums/tree' });
+  assert.equal(tree.statusCode, 200);
+  const folders = tree.json().libraries[0].children;
+  const vault = folders.find((folder: { folderPath: string }) => folder.folderPath === 'Vault');
+  assert.deepEqual(vault.children, []);
+  assert.equal(vault.totalCount, 0);
+  assert.equal(vault.lockedByPath, 'Vault');
+  const open = folders.find((folder: { folderPath: string }) => folder.folderPath === 'Vault-open');
+  assert.equal(open.coverMediaId, 2);
+  assert.equal((await app.inject({ url: '/api/timeline/buckets' })).json().totalCount, 1);
+});
+
 test('one selection captures visible IDs with inclusive period bounds, filters and stable ties', async t => {
   const { db, app, add } = await fixture(t);
   add(1, '2020-01'); add(2, '2020-01'); add(3, '2020-02'); add(4, '2020-03', 'private'); add(5);
@@ -116,6 +159,12 @@ test('one selection captures visible IDs with inclusive period bounds, filters a
   assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=1').get()?.is_favorite, 0);
   assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=3').get()?.is_favorite, 1);
   assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=6').get()?.is_favorite, 0);
+});
+
+test('timeline routes reject ambiguous scalar filters with a client error', async t => {
+  const { app } = await fixture(t);
+  assert.equal((await app.inject({ url: '/api/timeline/buckets?search=one&search=two' })).statusCode, 400);
+  assert.equal((await app.inject({ url: '/api/timeline/buckets?search=one' })).statusCode, 200);
 });
 
 test('metadata patches write the full-text index only when searchable text changes and rebuilds preserve every field', async t => {
@@ -174,6 +223,111 @@ test('64-bit perceptual distance respects thresholds in both halves of the hash'
     update.run((0x8000000080000000n ^ (high << 32n) ^ low).toString(16).padStart(16,'0'), 1);
     assert.equal(findSimilarGroupsInLibrary(db, distance - 1).length, 0);
     assert.equal(findSimilarGroupsInLibrary(db, distance)[0].maxDistance, distance);
+  }
+});
+
+test('near-duplicate groups keep sampled-hash matches and motion pairs', async t => {
+  const { db, add } = await fixture(t);
+  add(1); add(2);
+  db.exec(`UPDATE media SET phash='8000000080000000', quick_hash='same-edges', file_size=200000`);
+  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  db.exec("UPDATE media SET full_hash='matching-complete-digest'");
+  assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+  db.exec("UPDATE media SET live_photo_rel_path=id || '.mov'");
+  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  db.exec("INSERT INTO live_fingerprints VALUES (1,'motion-first',0), (2,'motion-second',0)");
+  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  db.exec("UPDATE live_fingerprints SET motion_hash='motion-first'");
+  assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+});
+
+test('cancelling and restarting a queued AI task invokes only the new job', { timeout: 5000 }, async t => {
+  const { db, cfg, library, add } = await fixture(t);
+  const identity = rootIdentity(library);
+  assert.ok(identity);
+  db.prepare('UPDATE libraries SET root_identity=?').run(identity);
+  add(1);
+  db.exec('UPDATE media SET is_screenshot=1');
+  await fs.writeFile(path.join(library, '1.jpg'), 'fixture');
+  const faceStarted = Promise.withResolvers<void>();
+  const releaseFace = Promise.withResolvers<void>();
+  const ocrStarted = Promise.withResolvers<void>();
+  let embedCalls = 0;
+  const ai = new AiManager(db, cfg, {
+    faceEngine: { isLoaded: () => true, dispose: async () => {}, detectFaces: async () => {
+      faceStarted.resolve();
+      await releaseFace.promise;
+      return [];
+    } },
+    clipEngine: { modelId: 'fixture', isLoaded: () => true, dispose: async () => {},
+      embedText: async () => new Float32Array([1]), embedImage: async () => {
+        embedCalls++;
+        throw new Error('fixture analysis should stay pending');
+      } },
+    ocrEngine: { isLoaded: () => true, dispose: async () => {}, extractText: async () => {
+      ocrStarted.resolve();
+      return '';
+    } },
+  });
+  try {
+    await ai.startTask('face');
+    await faceStarted.promise;
+    await ai.startTask('clip');
+    assert.equal((await ai.stopTask('clip')).tasks.clip.paused, true);
+    await ai.startTask('clip');
+    await ai.startTask('ocr');
+    releaseFace.resolve();
+    await ocrStarted.promise;
+    assert.equal(embedCalls, 1);
+  } finally {
+    releaseFace.resolve();
+    await ai.stopAll();
+  }
+});
+
+test('AI cursor catches newer work and visual search discards results for a changed indexed revision', { timeout: 5000 }, async t => {
+  const { db, cfg, library, add } = await fixture(t);
+  const identity = rootIdentity(library);
+  assert.ok(identity);
+  db.prepare('UPDATE libraries SET root_identity=?').run(identity);
+  for (let id = 1; id <= 25; id++) {
+    add(id);
+    await fs.writeFile(path.join(library, `${id}.jpg`), 'fixture');
+  }
+  const observed: number[] = [];
+  let changing = false;
+  const vector = new Float32Array([1, 0]);
+  const ai = new AiManager(db, cfg, { clipEngine: {
+    modelId: 'fixture', isLoaded: () => true, dispose: async () => {}, embedText: async () => vector,
+    embedImage: async file => {
+      const id = Number(path.basename(file, '.jpg'));
+      observed.push(id);
+      if (id === 25) {
+        add(26);
+        db.exec('UPDATE media SET taken_at_ts=1 WHERE id=26');
+        await fs.writeFile(path.join(library, '26.jpg'), 'fixture');
+      }
+      if (changing) db.exec("UPDATE media SET indexed_file_revision='new-revision' WHERE id=1");
+      return vector;
+    },
+  } });
+  const finished = Promise.withResolvers<void>();
+  const unsubscribe = ai.onStatusChange(status => {
+    if (!status.tasks.clip.running) finished.resolve();
+  });
+  try {
+    await ai.startTask('clip');
+    await finished.promise;
+    assert.deepEqual(observed, [...Array.from({ length: 25 }, (_, i) => 25 - i), 26]);
+    assert.equal(ai.getStatus().tasks.clip.processed, 26);
+
+    db.exec('DELETE FROM media_embeddings WHERE media_id=1');
+    changing = true;
+    assert.equal(await ai.findSimilarByMediaId(1), null);
+    assert.equal(db.prepare('SELECT 1 FROM media_embeddings WHERE media_id=1').get(), undefined);
+  } finally {
+    unsubscribe();
+    await ai.stopAll();
   }
 });
 
@@ -243,6 +397,28 @@ test('watch additions visit only matching stems and a cross-folder rename retain
   assert.equal(row?.rel_path, 'B/renamed.jpg');
   assert.equal(row?.notes, 'saved');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media').get()?.n, 3);
+});
+
+test('requests arriving during hash backfill still generate pending thumbnails', async t => {
+  const { db, cfg, scanner, library, add } = await fixture(t);
+  const identity = rootIdentity(library);
+  assert.ok(identity);
+  db.prepare('UPDATE libraries SET root_identity=?').run(identity);
+  add(1);
+  db.exec('UPDATE media SET thumb_ready=1 WHERE id=1');
+  const pixels = { create: { width: 32, height: 32, channels: 3 as const, background: 'orange' } };
+  const cached = getSmallThumbPath(cfg, 1);
+  await fs.mkdir(path.dirname(cached), { recursive: true });
+  await sharp(pixels).webp().toFile(cached);
+  await sharp(pixels).jpeg().toFile(path.join(library, '2.jpg'));
+
+  const initial = scanner.processPendingThumbnails();
+  add(2);
+  await Promise.all([initial, scanner.processPendingThumbnails()]);
+  const media = db.prepare('SELECT id,thumb_ready,phash FROM media ORDER BY id').all();
+  assert.deepEqual(media.map(row => row.thumb_ready), [1, 1]);
+  assert.ok(media.every(row => typeof row.phash === 'string' && row.phash.length === 16));
+  assert.ok((await fs.stat(getSmallThumbPath(cfg, 2))).isFile());
 });
 
 test('both backup formats keep the same snapshot when live metadata changes during backup', async t => {

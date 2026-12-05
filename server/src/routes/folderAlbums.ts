@@ -10,7 +10,6 @@ import {
   FolderOperationError,
   moveFolderAlbum,
   moveOrCopyMediaToFolder,
-  normalizeFolderPath,
   renameFolderAlbum,
   setFolderAlbumCover,
 } from '../media/folderAlbums.js';
@@ -111,6 +110,7 @@ export function registerFolderAlbumRoutes(
   importTargetStillCurrent?: (req: FastifyRequest, libraryId: number, folderPath: string) => boolean,
   mediaAccessStillCurrent?: (req: FastifyRequest, id: number) => boolean,
   readCurrentUnlocks = getUnlockedFolderKeys,
+  sessionStillCurrent?: (req: FastifyRequest) => boolean,
 ): void {
   const assertFolderAccess = (req: FastifyRequest, libraryId: number, folderPath: string, wholeTree = false) => {
     const unlocked = readCurrentUnlocks(req);
@@ -122,7 +122,12 @@ export function registerFolderAlbumRoutes(
     }
   };
   app.get('/api/folder-albums/tree', async (req) => {
-    const libraries = await getScopedTrees(db, req);
+    const libraries = await buildFolderAlbumTrees(db, () => {
+      if (sessionStillCurrent && !sessionStillCurrent(req)) {
+        throw new FolderOperationError('访问权限已变化，请重新登录', 401);
+      }
+      return readCurrentUnlocks(req);
+    }, getAllowedLibraryIds(req));
     return { libraries };
   });
 

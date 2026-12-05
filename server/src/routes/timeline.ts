@@ -73,51 +73,32 @@ export interface TimelineQuery {
 }
 
 export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
+  if (Object.values(q).some(value => typeof value !== 'string' && value !== undefined)) {
+    throw Object.assign(new Error('时间线参数需要提供单个值'), { statusCode: 400 });
+  }
   const filter: MediaFilterParams = {};
   if (q.matchNone === '1') filter.matchNone = true;
-  if (q.type === 'photo' || q.type === 'video') {
-    filter.mediaType = q.type as MediaType;
+  if (q.type === 'photo' || q.type === 'video') filter.mediaType = q.type;
+  if (q.includeSubAlbums === '0' || q.includeSubAlbums === 'false') filter.includeSubAlbums = false;
+  if (q.folderPath !== undefined) filter.folderPath = q.folderPath.replace(/^\/+|\/+$/g, '');
+  for (const [query, field] of [
+    ['favorite', 'favoriteOnly'], ['inbox', 'inboxOnly'], ['trashed', 'trashedOnly'],
+    ['screenshots', 'screenshotsOnly'], ['rawOnly', 'rawOnly'],
+    ['hasLivePhotoOnly', 'hasLivePhotoOnly'], ['includeSubfolders', 'includeSubfolders'],
+  ] as const) {
+    if (q[query] === '1' || q[query] === 'true') filter[field] = true;
   }
-  if (q.favorite === '1' || q.favorite === 'true') filter.favoriteOnly = true;
-  if (q.inbox === '1' || q.inbox === 'true') filter.inboxOnly = true;
-  if (q.trashed === '1' || q.trashed === 'true') filter.trashedOnly = true;
-  if (q.screenshots === '1' || q.screenshots === 'true') {
-    filter.screenshotsOnly = true;
+  for (const field of ['minRating', 'minFileSizeBytes', 'maxFileSizeBytes', 'recentDays'] as const) {
+    const value = Number(q[field]);
+    if (Number.isFinite(value) && value > 0) filter[field] = value;
   }
-  if (q.rawOnly === '1' || q.rawOnly === 'true') {
-    filter.rawOnly = true;
+  for (const field of ['albumId', 'libraryId', 'personId'] as const) {
+    const value = Number(q[field]);
+    if (Number.isInteger(value) && value > 0) filter[field] = value;
   }
-  if (q.hasLivePhotoOnly === '1' || q.hasLivePhotoOnly === 'true') {
-    filter.hasLivePhotoOnly = true;
-  }
-  if (q.minRating) {
-    const r = Number(q.minRating);
-    if (Number.isFinite(r) && r > 0) filter.minRating = r;
-  }
-  if (q.minFileSizeBytes) {
-    const b = Number(q.minFileSizeBytes);
-    if (Number.isFinite(b) && b > 0) filter.minFileSizeBytes = b;
-  }
-  if (q.maxFileSizeBytes) {
-    const b = Number(q.maxFileSizeBytes);
-    if (Number.isFinite(b) && b > 0) filter.maxFileSizeBytes = b;
-  }
-  if (q.recentDays) {
-    const d = Number(q.recentDays);
-    if (Number.isFinite(d) && d > 0) filter.recentDays = d;
-  }
-  if (q.albumId) {
-    const a = Number(q.albumId);
-    if (Number.isInteger(a) && a > 0) filter.albumId = a;
-  }
-  if (q.includeSubAlbums === '0' || q.includeSubAlbums === 'false') {
-    filter.includeSubAlbums = false;
-  }
-  if (q.tagPath && q.tagPath.trim().length > 0) {
-    filter.tagPath = q.tagPath.trim();
-  }
-  if (q.location && q.location.trim().length > 0) {
-    filter.location = q.location.trim();
+  for (const field of ['tagPath', 'location', 'dateFrom', 'dateTo', 'search'] as const) {
+    const value = q[field]?.trim();
+    if (value) filter[field] = value;
   }
   if (
     q.minLat !== undefined &&
@@ -148,29 +129,6 @@ export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
       filter.minLng = minLng;
       filter.maxLng = maxLng;
     }
-  }
-  if (q.dateFrom && q.dateFrom.trim().length > 0) {
-    filter.dateFrom = q.dateFrom.trim();
-  }
-  if (q.dateTo && q.dateTo.trim().length > 0) {
-    filter.dateTo = q.dateTo.trim();
-  }
-  if (q.libraryId) {
-    const l = Number(q.libraryId);
-    if (Number.isInteger(l) && l > 0) filter.libraryId = l;
-  }
-  if (q.folderPath !== undefined) {
-    filter.folderPath = q.folderPath.replace(/^\/+|\/+$/g, '');
-  }
-  if (q.includeSubfolders === '1' || q.includeSubfolders === 'true') {
-    filter.includeSubfolders = true;
-  }
-  if (q.search && q.search.trim().length > 0) {
-    filter.search = q.search.trim();
-  }
-  if (q.personId) {
-    const pid = Number(q.personId);
-    if (Number.isInteger(pid) && pid > 0) filter.personId = pid;
   }
   return filter;
 }

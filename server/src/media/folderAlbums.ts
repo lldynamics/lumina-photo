@@ -23,11 +23,11 @@ import type {
 import { computeFullHash } from './dedup.js';
 import {
   canonicalizeLibraryFolderPath,
+  folderAncestors,
   folderPrivacyKey,
   getBlockingLockRule,
+  getFolderPrivacyState,
   isCaseInsensitiveDirectory,
-  isMediaIdLockedForRequest,
-  isPathCoveredByRule,
   listFolderPrivacyRules,
 } from './folderPrivacy.js';
 import { classifyFile, isIgnoredEntryName } from './formats.js';
@@ -162,36 +162,44 @@ async function collectDiskFolders(rootPath: string): Promise<string[]> {
 
 export async function buildFolderAlbumTrees(
   db: DatabaseSync,
-  unlockedKeys?: ReadonlySet<string>,
+  unlocks?: ReadonlySet<string> | (() => ReadonlySet<string>),
   allowedLibraryIds: number[] | null = null,
 ): Promise<LibraryFolderTree[]> {
+  const selectLibraries = db.prepare('SELECT id, name, root_path FROM libraries ORDER BY created_at ASC, id ASC');
+  const allowed = allowedLibraryIds === null ? null : new Set(allowedLibraryIds);
+  const diskFoldersByRoot = new Map<string, string[]>();
+  for (const library of selectLibraries.all()) {
+    if (allowed && !allowed.has(toNumber(library.id))) continue;
+    const root = String(library.root_path);
+    diskFoldersByRoot.set(root, await collectDiskFolders(root));
+  }
+
+  // Resolve current policy after yielding to the disk walker, then assemble the catalog view synchronously.
+  const unlockedKeys = typeof unlocks === 'function' ? unlocks() : unlocks;
   const privacyRules = listFolderPrivacyRules(db);
   const privacyByKey = new Map(
     privacyRules.map((r) => [folderPrivacyKey(r.libraryId, r.folderPath), r]),
   );
-  const libs = db
-    .prepare(
-      'SELECT id, name, root_path FROM libraries ORDER BY created_at ASC, id ASC',
-    )
-    .all() as Array<{
+  const libs = selectLibraries.all() as Array<{
     id: number | bigint;
     name: string;
     root_path: string;
   }>;
 
   const statsStmt = db.prepare(`
-    SELECT
-      folder_path,
-      COUNT(CASE WHEN deleted_at IS NULL THEN 1 END) AS active_cnt,
-      COUNT(CASE WHEN deleted_at IS NOT NULL THEN 1 END) AS trashed_cnt,
-      MAX(CASE WHEN deleted_at IS NULL THEN id END) AS cover_id
+    SELECT folder_path, COUNT(*) AS active_cnt, 0 AS trashed_cnt, MAX(id) AS cover_id
     FROM media
-    WHERE library_id = ?
+    WHERE deleted_at IS NULL AND library_id = ?
+    GROUP BY folder_path
+    UNION ALL
+    SELECT folder_path, 0, COUNT(*), NULL
+    FROM media
+    WHERE deleted_at IS NOT NULL AND library_id = ?
     GROUP BY folder_path
   `);
 
   const customCoversStmt = db.prepare(`
-    SELECT fc.folder_path, fc.cover_media_id
+    SELECT fc.folder_path, fc.cover_media_id, m.folder_path AS cover_folder_path
     FROM folder_covers fc
     JOIN media m ON m.id = fc.cover_media_id
     WHERE fc.library_id = ? AND m.library_id = fc.library_id AND m.deleted_at IS NULL
@@ -207,9 +215,9 @@ export async function buildFolderAlbumTrees(
 
   for (const lib of libs) {
     const libraryId = toNumber(lib.id);
-    if (allowedLibraryIds !== null && !allowedLibraryIds.includes(libraryId)) continue;
+    if (allowed && !allowed.has(libraryId)) continue;
     const rootPath = lib.root_path;
-    const rows = statsStmt.all(libraryId) as Array<{
+    const rows = statsStmt.all(libraryId, libraryId) as Array<{
       folder_path: string;
       active_cnt: number | bigint;
       trashed_cnt: number | bigint;
@@ -219,12 +227,12 @@ export async function buildFolderAlbumTrees(
     const customCoverRows = customCoversStmt.all(libraryId) as Array<{
       folder_path: string;
       cover_media_id: number | bigint;
+      cover_folder_path: string;
     }>;
     const customCoverMap = new Map<string, number>();
     for (const cr of customCoverRows) {
-      const cid = toNumber(cr.cover_media_id);
-      if (!isMediaIdLockedForRequest(db, cid, unlockedKeys)) {
-        customCoverMap.set(cr.folder_path, cid);
+      if (!getBlockingLockRule(privacyRules, libraryId, cr.cover_folder_path, unlockedKeys)) {
+        customCoverMap.set(cr.folder_path, toNumber(cr.cover_media_id));
       }
     }
 
@@ -272,8 +280,7 @@ export async function buildFolderAlbumTrees(
       }
     }
 
-    const diskFolders = await collectDiskFolders(rootPath);
-    const allFolderSet = new Set<string>(diskFolders);
+    const allFolderSet = new Set(diskFoldersByRoot.get(rootPath));
     for (const fp of directCountMap.keys()) {
       if (!fp) continue;
       const parts = fp.split('/');
@@ -287,36 +294,26 @@ export async function buildFolderAlbumTrees(
     }
 
     const nodeMap = new Map<string, InternalNode>();
-    const sortedPaths = Array.from(allFolderSet).sort(
+    const compareNames = new Intl.Collator('zh-CN').compare;
+    const sortedPaths = Array.from(allFolderSet, (folderPath) => ({ folderPath, parts: folderPath.split('/') })).sort(
       (a, b) =>
-        a.split('/').length - b.split('/').length ||
-        a.localeCompare(b, 'zh-CN'),
+        a.parts.length - b.parts.length || compareNames(a.folderPath, b.folderPath),
     );
 
     const roots: InternalNode[] = [];
-    for (const fp of sortedPaths) {
-      const parts = fp.split('/');
+    for (const { folderPath: fp, parts } of sortedPaths) {
       const name = parts[parts.length - 1];
       const directCount = directCountMap.get(fp) ?? 0;
       const directTrashed = directTrashedMap.get(fp) ?? 0;
       const customCover = customCoverMap.get(fp);
       const ownRule = privacyByKey.get(folderPrivacyKey(libraryId, fp));
-      const blockingLock = getBlockingLockRule(
+      const { effectiveLocked, effectiveExcluded, blockingLock } = getFolderPrivacyState(
         privacyRules,
         libraryId,
         fp,
         unlockedKeys,
       );
-      const coveringLocks = privacyRules.filter(
-        (r) => r.isLocked && isPathCoveredByRule(libraryId, fp, r),
-      );
-      const effectiveLocked = coveringLocks.length > 0;
       const isUnlocked = effectiveLocked && blockingLock === null;
-      const effectiveExcluded =
-        effectiveLocked ||
-        privacyRules.some(
-          (r) => r.isExcluded && isPathCoveredByRule(libraryId, fp, r),
-        );
       const node: InternalNode = {
         libraryId,
         name,
@@ -383,7 +380,7 @@ export async function buildFolderAlbumTrees(
         }
       }
 
-      keptChildren.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+      keptChildren.sort((a, b) => compareNames(a.name, b.name));
       node.children = isSealedLock ? [] : keptChildren;
       node.totalCount = isSealedLock ? 0 : sumActive;
       node.trashedSubtotal = sumTrashed;
@@ -397,12 +394,6 @@ export async function buildFolderAlbumTrees(
         deletedFolderSet.delete(node.folderPath);
       }
 
-      const isExplicitlyDeleted =
-        deletedFolderSet.has(node.folderPath) ||
-        Array.from(deletedFolderSet).some((df) =>
-          node.folderPath.startsWith(`${df}/`),
-        );
-
       // Hide folders whose ONLY contents are soft-deleted items in Recycle Bin (e.g. deleted via trash_contents)
       // or folders explicitly marked deleted while awaiting Recycle Bin purge.
       // Always keep explicitly locked folders visible unless explicitly deleted while unlocked.
@@ -411,7 +402,8 @@ export async function buildFolderAlbumTrees(
         !node.isLocked &&
         sumActive === 0 &&
         keptChildren.length === 0 &&
-        ((!node.isExcluded && sumTrashed > 0) || isExplicitlyDeleted);
+        ((!node.isExcluded && sumTrashed > 0) ||
+          folderWasDeleted(node.folderPath));
       const cleanNode = node as Partial<InternalNode>;
       delete cleanNode.trashedSubtotal;
       return {
@@ -419,6 +411,14 @@ export async function buildFolderAlbumTrees(
         trashed: sumTrashed,
         keep: !onlyTrashedRemnants,
       };
+    };
+
+    const folderWasDeleted = (folderPath: string): boolean => {
+      if (!deletedFolderSet.size) return false;
+      for (const ancestor of folderAncestors(folderPath)) {
+        if (ancestor && deletedFolderSet.has(ancestor)) return true;
+      }
+      return false;
     };
 
     const libOwnRule = privacyByKey.get(folderPrivacyKey(libraryId, ''));
@@ -443,7 +443,7 @@ export async function buildFolderAlbumTrees(
           keptRoots.push(r);
         }
       }
-      keptRoots.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+      keptRoots.sort((a, b) => compareNames(a.name, b.name));
     }
 
     trees.push({

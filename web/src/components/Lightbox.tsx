@@ -517,6 +517,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         if (action === 'trash') {
           onItemTrashed?.(targetId);
           onMutated({ structural: false });
+          if (activeDetailId.current !== targetId) return;
           if (nextItem && nextItem.id !== targetId) {
             onChangeId(nextItem.id);
           } else {
