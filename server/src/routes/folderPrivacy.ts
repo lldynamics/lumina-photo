@@ -2,11 +2,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
-import {
-  buildFolderAlbumTrees,
-  FolderOperationError,
-  invalidateFolderTreeCache,
-} from '../media/folderAlbums.js';
+import { buildFolderAlbumTrees, invalidateFolderTreeCache } from '../media/folderAlbums.js';
+import { FolderOperationError } from '../media/folderPath.js';
 import {
   buildUnlockCookieValue,
   canonicalizeLibraryFolderPath,
@@ -32,46 +29,23 @@ import {
   verifySecretAsync,
 } from '../services/cryptoAuth.js';
 import type { FolderPrivacyRuleItem } from '../types.js';
-import {
-  getAllowedLibraryIds,
-  getRequestAuth,
-  isLibraryAllowed,
-  isSecureRequest,
-} from './auth.js';
-import { parsePositiveId, sendRouteError, writeFolderUnlockCookie } from './routeUtils.js';
+import { getAllowedLibraryIds, getRequestAuth, isLibraryAllowed, isSecureRequest, requireGlobalAdmin } from './auth.js';
+import { requirePositiveId, sendRouteError, writeFolderUnlockCookie } from './routeUtils.js';
 
 const unlockLimiter = new SlidingWindowRateLimiter(10, 5 * 60_000);
 const unlockIpLimiter = new SlidingWindowRateLimiter(30, 5 * 60_000);
 
-function getClientIp(req: FastifyRequest, cfg: AppConfig): string {
-  return extractClientIp(req, cfg);
-}
-
-function getRequestSubjectKey(req: FastifyRequest): string {
-  return getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req);
-}
-
-function setUnlockCookie(
-  reply: FastifyReply,
-  req: FastifyRequest,
-  db: DatabaseSync,
-  cfg: AppConfig,
-  unlocked: Set<string>,
-  adminSecret: string,
-  newlyVerifiedKey?: string,
-  revokePrevious = true,
-): void {
-  const subject = getRequestSubjectKey(req);
-  if (!folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
-    unlocked.clear();
-    if (newlyVerifiedKey) unlocked.add(newlyVerifiedKey);
+function resolveFolderOr400(reply: FastifyReply, fn: () => string): string | null {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof FolderOperationError) {
+      sendRouteError(reply, err);
+      return null;
+    }
+    reply.code(400).send({ error: '文件夹路径不合法' });
+    return null;
   }
-  if (revokePrevious) {
-    revokeFolderUnlocks(db, subject);
-  }
-  const cookieVal = buildUnlockCookieValue(unlocked, db, adminSecret, subject);
-  setRequestUnlockedFolders(req, unlocked);
-  writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookieVal);
 }
 
 function buildRuleItems(
@@ -79,38 +53,21 @@ function buildRuleItems(
   unlockedKeys: ReadonlySet<string>,
   allowedLibraryIds: number[] | null,
 ): FolderPrivacyRuleItem[] {
-  const rules = listFolderPrivacyRules(db);
-  const libRows = db
-    .prepare('SELECT id, name FROM libraries')
-    .all() as Array<{ id: number | bigint; name: string }>;
-  const libNameMap = new Map<number, string>();
-  for (const r of libRows) libNameMap.set(toNumber(r.id), r.name);
+  const libRows = db.prepare('SELECT id, name FROM libraries').all() as Array<{ id: number | bigint; name: string }>;
+  const libNameMap = new Map<number, string>(libRows.map((r) => [toNumber(r.id), r.name]));
 
-  return rules
-    .filter(
-      (r) => allowedLibraryIds === null || allowedLibraryIds.includes(r.libraryId),
-    )
+  return listFolderPrivacyRules(db)
+    .filter((r) => allowedLibraryIds === null || allowedLibraryIds.includes(r.libraryId))
     .map((r) => ({
       libraryId: r.libraryId,
       libraryName: libNameMap.get(r.libraryId) ?? `图库 #${r.libraryId}`,
       folderPath: r.folderPath,
       isExcluded: r.isExcluded,
       isLocked: r.isLocked,
-      isUnlocked: r.isLocked
-        ? unlockedKeys.has(folderPrivacyKey(r.libraryId, r.folderPath))
-        : false,
+      isUnlocked: r.isLocked ? unlockedKeys.has(folderPrivacyKey(r.libraryId, r.folderPath)) : false,
       lockUpdatedAt: r.lockUpdatedAt,
       updatedAt: r.updatedAt,
     }));
-}
-
-async function getScopedTrees(
-  db: DatabaseSync,
-  req: FastifyRequest,
-  unlockedKeys: ReadonlySet<string>,
-) {
-  const allowed = getAllowedLibraryIds(req);
-  return buildFolderAlbumTrees(db, unlockedKeys, allowed);
 }
 
 export function registerFolderPrivacyRoutes(
@@ -120,22 +77,33 @@ export function registerFolderPrivacyRoutes(
   adminSecret: string,
   sessionStillCurrent?: (req: FastifyRequest) => boolean,
 ): void {
-  // List all configured excluded / encrypted folders (global admin only)
-  app.get('/api/folder-privacy/rules', async (req, reply) => {
-    const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-    const allowed = getAllowedLibraryIds(req);
-    if (role !== 'admin' || allowed !== null) {
-      return reply.code(403).send({ error: '仅管理员可管理隐私与排除文件夹规则' });
+  const getScopedTrees = (req: FastifyRequest, unlockedKeys: ReadonlySet<string>) =>
+    buildFolderAlbumTrees(db, unlockedKeys, getAllowedLibraryIds(req));
+
+  function setUnlockCookie(
+    reply: FastifyReply,
+    req: FastifyRequest,
+    unlocked: Set<string>,
+    newlyVerifiedKey?: string,
+    revokePrevious = true,
+  ): void {
+    const subject = getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req);
+    if (!folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
+      unlocked.clear();
+      if (newlyVerifiedKey) unlocked.add(newlyVerifiedKey);
     }
-    const unlocked = getUnlockedFolderKeys(req);
-    const rules = buildRuleItems(db, unlocked, allowed);
-    return {
-      rules,
-      unlockedCount: rules.filter((r) => r.isUnlocked).length,
-    };
+    if (revokePrevious) revokeFolderUnlocks(db, subject);
+    const cookieVal = buildUnlockCookieValue(unlocked, db, adminSecret, subject);
+    setRequestUnlockedFolders(req, unlocked);
+    writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookieVal);
+  }
+
+  app.get('/api/folder-privacy/rules', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '仅管理员可管理隐私与排除文件夹规则')) return;
+    const rules = buildRuleItems(db, getUnlockedFolderKeys(req), null);
+    return { rules, unlockedCount: rules.filter((r) => r.isUnlocked).length };
   });
 
-  // Update exclusion or encryption lock for a folder (global admin only)
   app.put<{
     Body: {
       libraryId: number;
@@ -147,41 +115,20 @@ export function registerFolderPrivacyRoutes(
       forceAdminReset?: boolean;
     };
   }>('/api/folder-privacy/rule', { bodyLimit: 8 * 1024 }, async (req, reply) => {
-    const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-    const allowed = getAllowedLibraryIds(req);
-    if (role !== 'admin' || allowed !== null) {
-      return reply.code(403).send({ error: '仅管理员可设置文件夹加密或排除显示' });
-    }
+    if (!requireGlobalAdmin(req, reply, '仅管理员可设置文件夹加密或排除显示')) return;
+    const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的图库 ID');
+    if (!libraryId) return;
+    const libRow = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(libraryId) as { id: number | bigint; root_path: string } | undefined;
+    if (!libRow) return reply.code(404).send({ error: '图库不存在' });
 
-    const libraryId = parsePositiveId(req.body?.libraryId);
-    if (!libraryId) {
-      return reply.code(400).send({ error: '无效的图库 ID' });
-    }
-    const libRow = db
-      .prepare('SELECT id, root_path FROM libraries WHERE id = ?')
-      .get(libraryId) as { id: number | bigint; root_path: string } | undefined;
-    if (!libRow) {
-      return reply.code(404).send({ error: '图库不存在' });
-    }
-
-    let folderPath: string;
-    try {
-      folderPath = req.body?.folderPath
-        ? canonicalizeLibraryFolderPath(libRow.root_path, req.body.folderPath)
-        : '';
-    } catch (err) {
-      if (err instanceof FolderOperationError) {
-        return sendRouteError(reply, err);
-      }
-      return reply.code(400).send({ error: '文件夹路径不合法' });
-    }
+    const folderPath = resolveFolderOr400(reply, () =>
+      req.body?.folderPath ? canonicalizeLibraryFolderPath(libRow.root_path, req.body.folderPath) : '',
+    );
+    if (folderPath === null) return;
 
     const existing = getFolderPrivacyRule(db, libraryId, folderPath);
     const resolvedRulePath = existing ? existing.folderPath : folderPath;
-    const nextExcluded =
-      typeof req.body?.isExcluded === 'boolean'
-        ? req.body.isExcluded
-        : (existing?.isExcluded ?? false);
+    const nextExcluded = typeof req.body?.isExcluded === 'boolean' ? req.body.isExcluded : (existing?.isExcluded ?? false);
     let nextLockHash = existing?.lockPasscodeHash ?? null;
     let nextLockUpdatedAt = existing?.lockUpdatedAt ?? null;
     const nowIso = new Date().toISOString();
@@ -202,17 +149,11 @@ export function registerFolderPrivacyRoutes(
       }
       return await hashSecretAsync(pw);
     };
-
     const verifyCurrentPasscodeIfRequired = async (invalidMsg: string): Promise<boolean> => {
-      if (!existing?.isLocked || !existing.lockPasscodeHash || req.body?.forceAdminReset) {
-        return true;
-      }
+      if (!existing?.isLocked || !existing.lockPasscodeHash || req.body?.forceAdminReset) return true;
       const ok = await verifySecretAsync(String(req.body?.currentPasscode ?? ''), existing.lockPasscodeHash);
-      if (!ok) {
-        reply.code(401).send({ error: invalidMsg });
-        return false;
-      }
-      return true;
+      if (!ok) reply.code(401).send({ error: invalidMsg });
+      return ok;
     };
 
     if (lockAction === 'set') {
@@ -225,9 +166,7 @@ export function registerFolderPrivacyRoutes(
       nextLockUpdatedAt = nowIso;
       unlocked.delete(key);
     } else if (lockAction === 'change') {
-      if (!existing?.isLocked || !existing.lockPasscodeHash) {
-        return reply.code(400).send({ error: '该文件夹尚未启用加密' });
-      }
+      if (!existing?.isLocked || !existing.lockPasscodeHash) return reply.code(400).send({ error: '该文件夹尚未启用加密' });
       if (!(await verifyCurrentPasscodeIfRequired('原文件夹密码不正确'))) return;
       const hashed = await validateAndHashNewPasscode('新密码至少需要 4 位字符');
       if (!hashed) return;
@@ -241,207 +180,129 @@ export function registerFolderPrivacyRoutes(
       unlocked.delete(key);
     }
 
-    if (sessionStillCurrent && !sessionStillCurrent(req)) {
-      return reply.code(403).send({ error: '管理员权限已变化，请重新登录' });
-    }
+    if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '管理员权限已变化，请重新登录' });
     const current = getFolderPrivacyRule(db, libraryId, folderPath);
-    if ((current?.lockPasscodeHash ?? null) !== (existing?.lockPasscodeHash ?? null) ||
-        (current?.isExcluded ?? false) !== (existing?.isExcluded ?? false) ||
-        (current?.updatedAt ?? null) !== (existing?.updatedAt ?? null)) {
+    if (
+      (current?.lockPasscodeHash ?? null) !== (existing?.lockPasscodeHash ?? null) ||
+      (current?.isExcluded ?? false) !== (existing?.isExcluded ?? false) ||
+      (current?.updatedAt ?? null) !== (existing?.updatedAt ?? null)
+    ) {
       return reply.code(409).send({ error: '文件夹隐私规则已更改，请重试' });
     }
+
     const caseInsensitive = isCaseInsensitiveDirectory(libRow.root_path);
     withTransaction(db, () => {
       if (!nextExcluded && !nextLockHash) {
-        if (caseInsensitive) {
-          if (existing) db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
-        } else {
-          db.prepare(
-            'DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?',
-          ).run(libraryId, folderPath);
+        if (!caseInsensitive || existing) {
+          db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing ? existing.folderPath : folderPath);
         }
       } else {
         if (caseInsensitive && existing && existing.folderPath !== folderPath) {
           db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
         }
         db.prepare(
-          `
-          INSERT INTO folder_privacy (library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?)
-          ON CONFLICT(library_id, folder_path) DO UPDATE SET
-            is_excluded = excluded.is_excluded,
-            lock_passcode_hash = excluded.lock_passcode_hash,
-            lock_updated_at = excluded.lock_updated_at,
-            updated_at = excluded.updated_at
-          `,
-        ).run(
-          libraryId,
-          folderPath,
-          nextExcluded ? 1 : 0,
-          nextLockHash,
-          nextLockUpdatedAt,
-          nowIso,
-        );
+          `INSERT INTO folder_privacy (library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(library_id, folder_path) DO UPDATE SET
+             is_excluded = excluded.is_excluded,
+             lock_passcode_hash = excluded.lock_passcode_hash,
+             lock_updated_at = excluded.lock_updated_at,
+             updated_at = excluded.updated_at`,
+        ).run(libraryId, folderPath, nextExcluded ? 1 : 0, nextLockHash, nextLockUpdatedAt, nowIso);
       }
     });
 
     invalidateFolderTreeCache(libRow.root_path);
     if (lockAction !== undefined || (existing && existing.folderPath !== folderPath)) {
-      setUnlockCookie(
-        reply,
-        req,
-        db,
-        cfg,
-        unlocked,
-        adminSecret,
-        undefined,
-        true,
-      );
+      setUnlockCookie(reply, req, unlocked, undefined, true);
     }
 
-    const rules = buildRuleItems(db, unlocked, allowed);
-    const libraries = await getScopedTrees(db, req, unlocked);
+    const rules = buildRuleItems(db, unlocked, null);
     return {
       ok: true,
       rules,
       unlockedCount: rules.filter((r) => r.isUnlocked).length,
-      libraries,
+      libraries: await getScopedTrees(req, unlocked),
     };
   });
 
-  // Unlock a locked folder for current browser session
-  app.post<{
-    Body: { libraryId: number; folderPath?: string; passcode: string };
-  }>('/api/folder-privacy/unlock', { bodyLimit: 8 * 1024 }, async (req, reply) => {
-    const libraryId = Number(req.body?.libraryId);
-    if (!Number.isInteger(libraryId) || libraryId <= 0) {
-      return reply.code(400).send({ error: '无效的图库 ID' });
-    }
-    if (!isLibraryAllowed(req, libraryId)) {
-      return reply.code(403).send({ error: '无权访问该图库' });
-    }
+  app.post<{ Body: { libraryId: number; folderPath?: string; passcode: string } }>(
+    '/api/folder-privacy/unlock',
+    { bodyLimit: 8 * 1024 },
+    async (req, reply) => {
+      const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的图库 ID');
+      if (!libraryId) return;
+      if (!isLibraryAllowed(req, libraryId)) return reply.code(403).send({ error: '无权访问该图库' });
 
-    let folderPath: string;
-    try {
-      folderPath = req.body?.folderPath
-        ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath)
-        : '';
-    } catch {
-      return reply.code(400).send({ error: '文件夹路径不合法' });
-    }
+      const folderPath = resolveFolderOr400(reply, () =>
+        req.body?.folderPath ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath) : '',
+      );
+      if (folderPath === null) return;
 
-    const allRules = listFolderPrivacyRules(db);
-    const unlocked = new Set(getUnlockedFolderKeys(req));
-    const blocking = getBlockingLockRule(allRules, libraryId, folderPath, unlocked);
-    if (!blocking || !blocking.lockPasscodeHash) {
-      const libraries = await getScopedTrees(db, req, unlocked);
-      return { ok: true, unlocked: true, libraries };
-    }
-
-    const clientIp = getClientIp(req, cfg);
-    const releaseIpAttempt = unlockIpLimiter.reserve(clientIp);
-    if (!releaseIpAttempt) {
-      return reply.code(429).send({
-        error: '密码错误次数过多，请 5 分钟后再试',
-      });
-    }
-    const rateKey = `${clientIp}::${folderPrivacyKey(blocking.libraryId, blocking.folderPath)}`;
-    const releaseAttempt = unlockLimiter.reserve(rateKey);
-    if (!releaseAttempt) {
-      releaseIpAttempt();
-      return reply.code(429).send({
-        error: '密码错误次数过多，请 5 分钟后再试',
-      });
-    }
-
-    const passcode = String(req.body?.passcode ?? '');
-    if (passcode.length > MAX_SECRET_LENGTH) {
-      return reply.code(401).send({ error: '文件夹密码不正确' });
-    }
-    const valid = await verifySecretAsync(passcode, blocking.lockPasscodeHash);
-    if (!valid) {
-      return reply.code(401).send({ error: '文件夹密码不正确' });
-    }
-
-    if (sessionStillCurrent && !sessionStillCurrent(req)) {
-      return reply.code(403).send({ error: '访问权限已变化，请重新登录' });
-    }
-    // The rule may have changed while scrypt was running. Never sign a grant
-    // for a replacement password that was not the one just verified.
-    const currentRule = getFolderPrivacyRule(db, blocking.libraryId, blocking.folderPath);
-    if (!currentRule || currentRule.lockPasscodeHash !== blocking.lockPasscodeHash || currentRule.lockUpdatedAt !== blocking.lockUpdatedAt) {
-      return reply.code(409).send({ error: '文件夹密码已更改，请重试' });
-    }
-    releaseAttempt();
-    releaseIpAttempt();
-    const verifiedKey = folderPrivacyKey(blocking.libraryId, blocking.folderPath);
-    unlocked.add(verifiedKey);
-    setUnlockCookie(
-      reply,
-      req,
-      db,
-      cfg,
-      unlocked,
-      adminSecret,
-      verifiedKey,
-      false,
-    );
-
-    const libraries = await getScopedTrees(db, req, unlocked);
-    const stillBlocked = getBlockingLockRule(
-      allRules,
-      libraryId,
-      folderPath,
-      unlocked,
-    );
-    return {
-      ok: true,
-      unlocked: !stillBlocked,
-      nextLockedBy: stillBlocked
-        ? {
-            libraryId: stillBlocked.libraryId,
-            folderPath: stillBlocked.folderPath,
-          }
-        : null,
-      libraries,
-    };
-  });
-
-  // Immediately re-lock one folder or all unlocked folders in current session
-  app.post<{
-    Body?: { libraryId?: number; folderPath?: string; all?: boolean };
-  }>('/api/folder-privacy/lock', async (req, reply) => {
-    const unlocked = new Set(getUnlockedFolderKeys(req));
-    if (req.body?.all || req.body?.libraryId === undefined) {
-      unlocked.clear();
-    } else {
-      const libraryId = Number(req.body.libraryId);
-      let folderPath = '';
-      try {
-        folderPath = req.body.folderPath
-          ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath)
-          : '';
-      } catch {
-        return reply.code(400).send({ error: '文件夹路径不合法' });
+      const allRules = listFolderPrivacyRules(db);
+      const unlocked = new Set(getUnlockedFolderKeys(req));
+      const blocking = getBlockingLockRule(allRules, libraryId, folderPath, unlocked);
+      if (!blocking || !blocking.lockPasscodeHash) {
+        return { ok: true, unlocked: true, libraries: await getScopedTrees(req, unlocked) };
       }
-      const ci = isLibraryCaseInsensitive(db, libraryId);
-      // Lock the exact folder and any unlocked nested descendants inside it (using Unicode privacyCaseFold)
-      for (const k of Array.from(unlocked)) {
-        if (isUnlockedKeyUnderFolder(k, libraryId, folderPath, ci)) {
-          unlocked.delete(k);
+
+      const clientIp = extractClientIp(req, cfg);
+      const releaseIpAttempt = unlockIpLimiter.reserve(clientIp);
+      if (!releaseIpAttempt) return reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
+      const releaseAttempt = unlockLimiter.reserve(`${clientIp}::${folderPrivacyKey(blocking.libraryId, blocking.folderPath)}`);
+      if (!releaseAttempt) {
+        releaseIpAttempt();
+        return reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
+      }
+
+      const passcode = String(req.body?.passcode ?? '');
+      if (passcode.length > MAX_SECRET_LENGTH || !(await verifySecretAsync(passcode, blocking.lockPasscodeHash))) {
+        return reply.code(401).send({ error: '文件夹密码不正确' });
+      }
+      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化，请重新登录' });
+
+      const currentRule = getFolderPrivacyRule(db, blocking.libraryId, blocking.folderPath);
+      if (!currentRule || currentRule.lockPasscodeHash !== blocking.lockPasscodeHash || currentRule.lockUpdatedAt !== blocking.lockUpdatedAt) {
+        return reply.code(409).send({ error: '文件夹密码已更改，请重试' });
+      }
+      releaseAttempt();
+      releaseIpAttempt();
+
+      const verifiedKey = folderPrivacyKey(blocking.libraryId, blocking.folderPath);
+      unlocked.add(verifiedKey);
+      setUnlockCookie(reply, req, unlocked, verifiedKey, false);
+
+      const libraries = await getScopedTrees(req, unlocked);
+      const stillBlocked = getBlockingLockRule(allRules, libraryId, folderPath, unlocked);
+      return {
+        ok: true,
+        unlocked: !stillBlocked,
+        nextLockedBy: stillBlocked ? { libraryId: stillBlocked.libraryId, folderPath: stillBlocked.folderPath } : null,
+        libraries,
+      };
+    },
+  );
+
+  app.post<{ Body?: { libraryId?: number; folderPath?: string; all?: boolean } }>(
+    '/api/folder-privacy/lock',
+    async (req, reply) => {
+      const unlocked = new Set(getUnlockedFolderKeys(req));
+      if (req.body?.all || req.body?.libraryId === undefined) {
+        unlocked.clear();
+      } else {
+        const libraryId = Number(req.body.libraryId);
+        const folderPath = resolveFolderOr400(reply, () =>
+          req.body?.folderPath ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath) : '',
+        );
+        if (folderPath === null) return;
+        const ci = isLibraryCaseInsensitive(db, libraryId);
+        for (const k of Array.from(unlocked)) {
+          if (isUnlockedKeyUnderFolder(k, libraryId, folderPath, ci)) unlocked.delete(k);
         }
       }
-    }
 
-    setUnlockCookie(
-      reply,
-      req,
-      db,
-      cfg,
-      unlocked,
-      adminSecret,
-    );
-    const libraries = await getScopedTrees(db, req, unlocked);
-    return { ok: true, libraries };
-  });
+      setUnlockCookie(reply, req, unlocked);
+      return { ok: true, libraries: await getScopedTrees(req, unlocked) };
+    },
+  );
 }

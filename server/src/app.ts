@@ -14,7 +14,7 @@ import fastifyMultipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import type { DatabaseSync } from 'node:sqlite';
 import { createConfig, type AppConfig } from './config.js';
-import { AiManager } from './ai/aiManager.js';
+import { AiManager, AiPermissionError } from './ai/aiManager.js';
 import { AutoIngestManager } from './media/autoIngest.js';
 import type { ScanManager } from './media/scanner.js';
 import {
@@ -257,6 +257,9 @@ export async function buildApp(
     }
   });
   app.setErrorHandler((error, _req, reply) => {
+    if (error instanceof AiPermissionError) {
+      return reply.code(error.statusCode).send({ error: error.message });
+    }
     if (error instanceof FolderPrivacyUnavailableError) {
       return reply.code(503).send({ error: error.message });
     }

@@ -1,17 +1,18 @@
 import fs from 'node:fs';
 import type { ServerResponse } from 'node:http';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AiPermissionError, type AiManager } from '../ai/aiManager.js';
 import { FolderPrivacyUnavailableError, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import type { AiTaskKey } from '../types.js';
-import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
-import { isTruthyQueryFlag, openSseStream, parsePositiveId, parsePositiveIdArray } from './routeUtils.js';
+import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
+import { isTruthyQueryFlag, openSseStream, parsePositiveIdArray, requirePositiveId } from './routeUtils.js';
 
-function isValidTaskTarget(raw: unknown): raw is AiTaskKey | 'all' {
-  return raw === 'clip' || raw === 'face' || raw === 'ocr' || raw === 'all';
-}
+const isValidTaskTarget = (raw: unknown): raw is AiTaskKey | 'all' =>
+  raw === 'clip' || raw === 'face' || raw === 'ocr' || raw === 'all';
 
-export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
+export function registerAiRoutes(
+  app: FastifyInstance,
+  ai: AiManager,
   sessionStillCurrent: (req: FastifyRequest) => boolean,
   mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
   filterStillAccessibleMediaIds?: (req: FastifyRequest, ids: number[]) => Set<number>,
@@ -22,100 +23,75 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
     for (const stream of aiEventStreams.keys()) stream.end();
   });
 
-  app.get('/api/ai/status', async (req) => {
-    const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-    const allowed = getAllowedLibraryIds(req);
-    const status = ai.getStatus(allowed);
-    if (role !== 'admin' || allowed !== null) {
-      return {
-        ...status,
-        clipModel: { ...status.clipModel, cacheDir: '' },
-      };
-    }
-    return status;
-  });
+  const redactStatus = (req: FastifyRequest, status: ReturnType<typeof ai.getStatus>) =>
+    isGlobalAdmin(req) ? status : { ...status, clipModel: { ...status.clipModel, cacheDir: '' } };
 
-  app.patch<{
-    Body: { hfMirror?: 'official' | 'mirror'; ocrScope?: 'screenshots' | 'all' };
-  }>('/api/ai/settings', async (req) => {
-    return ai.updateSettings(req.body ?? {});
-  });
+  async function runVectorSearch<T extends { items: Array<{ media: { id: number } }> }>(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    errPrefix: string,
+    fn: () => Promise<T | null>,
+  ) {
+    const owner = getRequestAuth(req)?.currentUser?.id ?? null;
+    if (activeSearches.size >= 3 || activeSearches.has(owner)) {
+      return reply.code(429).send({ error: 'AI 搜索正在处理，请稍后重试' });
+    }
+    activeSearches.add(owner);
+    try {
+      const res = await fn();
+      if (!res) return;
+      const allowedSet = filterStillAccessibleMediaIds
+        ? filterStillAccessibleMediaIds(req, res.items.map((item) => item.media.id))
+        : null;
+      return {
+        ...res,
+        items: allowedSet
+          ? res.items.filter((item) => allowedSet.has(item.media.id))
+          : res.items.filter((item) => mediaAccessStillCurrent(req, item.media.id)),
+      };
+    } catch (err) {
+      if (err instanceof FolderPrivacyUnavailableError) throw err;
+      return reply.code(503).send({ error: `${errPrefix}: ${(err as Error).message}` });
+    } finally {
+      activeSearches.delete(owner);
+    }
+  }
+
+  app.get('/api/ai/status', async (req) => redactStatus(req, ai.getStatus(getAllowedLibraryIds(req))));
+
+  app.patch<{ Body: { hfMirror?: 'official' | 'mirror'; ocrScope?: 'screenshots' | 'all' } }>(
+    '/api/ai/settings',
+    async (req) => ai.updateSettings(req.body ?? {}),
+  );
 
   app.post('/api/ai/models/clip/download', async (req, reply) => {
-    const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-    const allowed = getAllowedLibraryIds(req);
-    if (role !== 'admin' || allowed !== null) {
-      return reply
-        .code(403)
-        .send({ error: '仅管理员可下载或管理本地 AI 模型' });
-    }
-    return await ai.downloadClipModel(allowed);
+    if (!requireGlobalAdmin(req, reply, '仅管理员可下载或管理本地 AI 模型')) return;
+    return await ai.downloadClipModel(null);
   });
 
   app.delete('/api/ai/models/clip/cache', async (req, reply) => {
-    const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-    const allowed = getAllowedLibraryIds(req);
-    if (role !== 'admin' || allowed !== null) {
-      return reply
-        .code(403)
-        .send({ error: '仅管理员可清理本地 AI 模型缓存' });
-    }
-    try {
-      return await ai.clearClipModelCache(allowed);
-    } catch (err) {
-      if (err instanceof AiPermissionError) {
-        return reply.code(err.statusCode).send({ error: err.message });
-      }
-      throw err;
-    }
+    if (!requireGlobalAdmin(req, reply, '仅管理员可清理本地 AI 模型缓存')) return;
+    return await ai.clearClipModelCache(null);
   });
 
-  app.post<{ Body: { task?: string; reindex?: boolean } }>(
-    '/api/ai/start',
-    async (req, reply) => {
-      const task = req.body?.task ?? 'all';
-      if (!isValidTaskTarget(task)) {
-        return reply.code(400).send({ error: '无效的 AI 任务类型' });
-      }
-      const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-      const allowed = getAllowedLibraryIds(req);
-      if (role !== 'admin' || allowed !== null) {
-        return reply
-          .code(403)
-          .send({ error: '仅全局管理员可启动或重置全库 AI 索引任务' });
-      }
-      return await ai.startTask(task, {
-        reindex: req.body?.reindex === true,
-        allowedLibraryIds: allowed,
-      });
-    },
-  );
+  app.post<{ Body: { task?: string; reindex?: boolean } }>('/api/ai/start', async (req, reply) => {
+    const task = req.body?.task ?? 'all';
+    if (!isValidTaskTarget(task)) return reply.code(400).send({ error: '无效的 AI 任务类型' });
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可启动或重置全库 AI 索引任务')) return;
+    return await ai.startTask(task, { reindex: req.body?.reindex === true, allowedLibraryIds: null });
+  });
 
-  app.post<{ Body: { task?: string } }>(
-    '/api/ai/stop',
-    async (req, reply) => {
-      const task = req.body?.task ?? 'all';
-      if (!isValidTaskTarget(task)) {
-        return reply.code(400).send({ error: '无效的 AI 任务类型' });
-      }
-      const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-      const allowed = getAllowedLibraryIds(req);
-      if (role !== 'admin' || allowed !== null) {
-        return reply
-          .code(403)
-          .send({ error: '仅全局管理员可停止全库 AI 索引任务' });
-      }
-      return await ai.stopTask(task, allowed);
-    },
-  );
+  app.post<{ Body: { task?: string } }>('/api/ai/stop', async (req, reply) => {
+    const task = req.body?.task ?? 'all';
+    if (!isValidTaskTarget(task)) return reply.code(400).send({ error: '无效的 AI 任务类型' });
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可停止全库 AI 索引任务')) return;
+    return await ai.stopTask(task, null);
+  });
 
   app.get('/api/ai/events', async (req, reply) => {
-    const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
     const allowed = getAllowedLibraryIds(req);
-    const hideCacheDir = role !== 'admin' || allowed !== null;
     const initial = ai.getStatus(allowed);
     let unsubscribe = () => {};
-
     const sse = openSseStream(req, reply, {
       streams: aiEventStreams,
       owner: getRequestAuth(req)?.currentUser?.id ?? null,
@@ -128,241 +104,111 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
     });
     if (!sse) return;
 
-    const sanitizeStatus = (s: ReturnType<typeof ai.getStatus>) =>
-      hideCacheDir
-        ? { ...s, clipModel: { ...s.clipModel, cacheDir: '' } }
-        : s;
-
-    sse.sendEvent('status', sanitizeStatus(initial));
+    sse.sendEvent('status', redactStatus(req, initial));
     unsubscribe = ai.onStatusChange((status) => {
-      sse.sendEvent('status', sanitizeStatus(allowed ? ai.getStatus(allowed) : status));
+      sse.sendEvent('status', redactStatus(req, allowed ? ai.getStatus(allowed) : status));
     });
   });
 
-  app.get<{ Querystring: { q?: string; limit?: string } }>(
-    '/api/ai/search',
-    async (req, reply) => {
-      const q = String(req.query.q ?? '').trim();
-      if (q.length > 1024) return reply.code(400).send({ error: '搜索关键词太长' });
-      const limit = Number(req.query.limit || 60);
-      const globalAdmin = getRequestAuth(req)?.currentUser?.role === 'admin' && getAllowedLibraryIds(req) === null;
-      if (q && !globalAdmin && !ai.isClipLoaded('text')) {
-        return reply.code(403).send({ error: '请管理员先加载语义搜索模型' });
-      }
-      const owner = getRequestAuth(req)?.currentUser?.id ?? null;
-      if (activeSearches.size >= 3 || activeSearches.has(owner)) {
-        return reply.code(429).send({ error: 'AI 搜索正在处理，请稍后重试' });
-      }
-      activeSearches.add(owner);
-      try {
-        const result = await ai.semanticSearch(
-          q,
-          Number.isFinite(limit) ? limit : 60,
-          getAllowedLibraryIds(req),
-          globalAdmin,
-        );
-        if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
-        const allowedSet = filterStillAccessibleMediaIds
-          ? filterStillAccessibleMediaIds(req, result.items.map((item) => item.media.id))
-          : null;
-        return {
-          ...result,
-          items: allowedSet
-            ? result.items.filter((item) => allowedSet.has(item.media.id))
-            : result.items.filter((item) => mediaAccessStillCurrent(req, item.media.id)),
-        };
-      } catch (err) {
-        if (err instanceof FolderPrivacyUnavailableError) throw err;
-        return reply.code(503).send({
-          error: `本地语义搜索模型不可用: ${(err as Error).message}`,
-        });
-      } finally {
-        activeSearches.delete(owner);
-      }
-    },
-  );
-
-  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
-    '/api/ai/similar-visual/:id',
-    async (req, reply) => {
-      const mediaId = parsePositiveId(req.params.id);
-      if (!mediaId) {
-        return reply.code(400).send({ error: '无效的媒体 ID' });
-      }
-      const limit = Number(req.query.limit || 30);
-      const owner = getRequestAuth(req)?.currentUser?.id ?? null;
-      if (activeSearches.size >= 3 || activeSearches.has(owner)) {
-        return reply.code(429).send({ error: 'AI 搜索正在处理，请稍后重试' });
-      }
-      activeSearches.add(owner);
-      try {
-        const res = await ai.findSimilarByMediaId(
-          mediaId,
-          Number.isFinite(limit) ? limit : 30,
-          getAllowedLibraryIds(req),
-          getUnlockedFolderKeys(req),
-          getRequestAuth(req)?.currentUser?.role === 'admin' && getAllowedLibraryIds(req) === null,
-        );
-        if (!res || !mediaAccessStillCurrent(req, mediaId)) {
-          return reply.code(404).send({ error: '照片不存在或无权访问' });
-        }
-        const allowedSet = filterStillAccessibleMediaIds
-          ? filterStillAccessibleMediaIds(req, res.items.map((item) => item.media.id))
-          : null;
-        return {
-          ...res,
-          items: allowedSet
-            ? res.items.filter((item) => allowedSet.has(item.media.id))
-            : res.items.filter((item) => mediaAccessStillCurrent(req, item.media.id)),
-        };
-      } catch (err) {
-        if (err instanceof FolderPrivacyUnavailableError) throw err;
-        return reply.code(503).send({
-          error: `视觉相似搜索失败: ${(err as Error).message}`,
-        });
-      } finally {
-        activeSearches.delete(owner);
-      }
-    },
-  );
-
-  app.get<{ Querystring: { includeHidden?: string } }>(
-    '/api/people',
-    async (req) => {
-      const includeHidden = isTruthyQueryFlag(req.query.includeHidden);
-      return {
-        people: ai.getPeople(includeHidden, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
-      };
-    },
-  );
-
-  app.patch<{
-    Params: { id: string };
-    Body: { name?: string | null; coverFaceId?: number; isHidden?: boolean };
-  }>('/api/people/:id', async (req, reply) => {
-    const personId = parsePositiveId(req.params.id);
-    if (!personId) {
-      return reply.code(400).send({ error: '无效的人物 ID' });
+  app.get<{ Querystring: { q?: string; limit?: string } }>('/api/ai/search', async (req, reply) => {
+    const q = String(req.query.q ?? '').trim();
+    if (q.length > 1024) return reply.code(400).send({ error: '搜索关键词太长' });
+    const limit = Number(req.query.limit || 60);
+    const globalAdmin = isGlobalAdmin(req);
+    if (q && !globalAdmin && !ai.isClipLoaded('text')) {
+      return reply.code(403).send({ error: '请管理员先加载语义搜索模型' });
     }
-    try {
-      const updated = ai.updatePerson(
-        personId,
-        req.body ?? {},
-        getAllowedLibraryIds(req),
-        getUnlockedFolderKeys(req),
-      );
-      if (!updated) {
-        return reply.code(404).send({ error: '人物不存在' });
+    return await runVectorSearch(req, reply, '本地语义搜索模型不可用', async () => {
+      const result = await ai.semanticSearch(q, Number.isFinite(limit) ? limit : 60, getAllowedLibraryIds(req), globalAdmin);
+      if (!sessionStillCurrent(req)) {
+        reply.code(403).send({ error: '访问权限已变化' });
+        return null;
       }
-      return { person: updated };
-    } catch (err) {
-      if (err instanceof AiPermissionError) {
-        return reply.code(err.statusCode).send({ error: err.message });
-      }
-      throw err;
-    }
+      return result;
+    });
   });
 
-  app.post<{ Body: { sourcePersonIds?: number[]; targetPersonId?: number } }>(
-    '/api/people/merge',
+  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>('/api/ai/similar-visual/:id', async (req, reply) => {
+    const mediaId = requirePositiveId(req.params.id, reply, '无效的媒体 ID');
+    if (!mediaId) return;
+    const limit = Number(req.query.limit || 30);
+    return await runVectorSearch(req, reply, '视觉相似搜索失败', async () => {
+      const res = await ai.findSimilarByMediaId(
+        mediaId, Number.isFinite(limit) ? limit : 30, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), isGlobalAdmin(req),
+      );
+      if (!res || !mediaAccessStillCurrent(req, mediaId)) {
+        reply.code(404).send({ error: '照片不存在或无权访问' });
+        return null;
+      }
+      return res;
+    });
+  });
+
+  app.get<{ Querystring: { includeHidden?: string } }>('/api/people', async (req) => ({
+    people: ai.getPeople(isTruthyQueryFlag(req.query.includeHidden), getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
+  }));
+
+  app.patch<{ Params: { id: string }; Body: { name?: string | null; coverFaceId?: number; isHidden?: boolean } }>(
+    '/api/people/:id',
     async (req, reply) => {
-      const targetPersonId = parsePositiveId(req.body?.targetPersonId);
-      const sourcePersonIds = parsePositiveIdArray(req.body?.sourcePersonIds);
-      if (!targetPersonId || sourcePersonIds.length === 0) {
-        return reply.code(400).send({ error: '请提供有效的源人物与目标人物 ID' });
-      }
-      const allowed = getAllowedLibraryIds(req);
-      try {
-        const ok = ai.mergePeople(sourcePersonIds, targetPersonId, allowed, getUnlockedFolderKeys(req));
-        if (!ok) {
-          return reply.code(404).send({ error: '目标人物不存在' });
-        }
-        return { ok: true, people: ai.getPeople(true, allowed, getUnlockedFolderKeys(req)) };
-      } catch (err) {
-        if (err instanceof AiPermissionError) {
-          return reply.code(err.statusCode).send({ error: err.message });
-        }
-        throw err;
-      }
+      const personId = requirePositiveId(req.params.id, reply, '无效的人物 ID');
+      if (!personId) return;
+      const updated = ai.updatePerson(personId, req.body ?? {}, getAllowedLibraryIds(req), getUnlockedFolderKeys(req));
+      return updated ? { person: updated } : reply.code(404).send({ error: '人物不存在' });
     },
   );
 
-  app.post<{ Body: { threshold?: number } }>(
-    '/api/people/recluster',
-    async (req, reply) => {
-      const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
-      const allowed = getAllowedLibraryIds(req);
-      if (role !== 'admin' || allowed !== null) {
-        return reply.code(403).send({ error: '仅管理员可执行全库人物重新聚类' });
-      }
-      const threshold =
-        typeof req.body?.threshold === 'number' ? req.body.threshold : undefined;
-      const result = ai.reclusterUnnamedFaces(threshold);
-      return { ...result, people: ai.getPeople(false, allowed, getUnlockedFolderKeys(req)) };
-    },
-  );
-
-  app.get<{ Params: { faceId: string } }>(
-    '/api/faces/:faceId/thumb',
-    async (req, reply) => {
-      const faceId = parsePositiveId(req.params.faceId);
-      if (!faceId) {
-        return reply.code(400).send({ error: '无效的人脸 ID' });
-      }
-      try {
-        const mediaId = ai.getFaceMediaId(faceId);
-        const thumbPath = await ai.ensureFaceThumb(
-          faceId,
-          getAllowedLibraryIds(req),
-          getUnlockedFolderKeys(req),
-        );
-        if (!thumbPath || !fs.existsSync(thumbPath)) {
-          return reply.code(404).send({ error: '未找到人脸缩略图' });
-        }
-        const buf = await fs.promises.readFile(thumbPath);
-        if (mediaId === null || ai.getFaceMediaId(faceId) !== mediaId || !mediaAccessStillCurrent(req, mediaId)) {
-          return reply.code(404).send({ error: '未找到人脸缩略图' });
-        }
-        return reply
-          .code(200)
-          .header('Content-Type', 'image/webp')
-          .header('Cache-Control', 'private, no-cache')
-          .send(buf);
-      } catch (err) {
-        if (err instanceof FolderPrivacyUnavailableError) throw err;
-        req.log.error({ err, faceId }, 'Face thumbnail generation failed');
-        return reply.code(500).send({ error: '无法生成人脸缩略图' });
-      }
-    },
-  );
-
-  app.post<{
-    Params: { faceId: string };
-    Body: { personId?: number | null; newPersonName?: string };
-  }>('/api/faces/:faceId/reassign', async (req, reply) => {
-    const faceId = parsePositiveId(req.params.faceId);
-    if (!faceId) {
-      return reply.code(400).send({ error: '无效的人脸 ID' });
-    }
+  app.post<{ Body: { sourcePersonIds?: number[]; targetPersonId?: number } }>('/api/people/merge', async (req, reply) => {
+    const targetPersonId = requirePositiveId(req.body?.targetPersonId, reply, '请提供有效的源人物与目标人物 ID');
+    if (!targetPersonId) return;
+    const sourcePersonIds = parsePositiveIdArray(req.body?.sourcePersonIds);
+    if (sourcePersonIds.length === 0) return reply.code(400).send({ error: '请提供有效的源人物与目标人物 ID' });
     const allowed = getAllowedLibraryIds(req);
+    const unlocked = getUnlockedFolderKeys(req);
+    if (!ai.mergePeople(sourcePersonIds, targetPersonId, allowed, unlocked)) return reply.code(404).send({ error: '目标人物不存在' });
+    return { ok: true, people: ai.getPeople(true, allowed, unlocked) };
+  });
+
+  app.post<{ Body: { threshold?: number } }>('/api/people/recluster', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '仅管理员可执行全库人物重新聚类')) return;
+    const threshold = typeof req.body?.threshold === 'number' ? req.body.threshold : undefined;
+    return { ...ai.reclusterUnnamedFaces(threshold), people: ai.getPeople(false, null, getUnlockedFolderKeys(req)) };
+  });
+
+  app.get<{ Params: { faceId: string } }>('/api/faces/:faceId/thumb', async (req, reply) => {
+    const faceId = requirePositiveId(req.params.faceId, reply, '无效的人脸 ID');
+    if (!faceId) return;
     try {
-      const res = ai.reassignFace(
-        faceId,
-        req.body?.personId ?? null,
-        req.body?.newPersonName,
-        allowed,
-        getUnlockedFolderKeys(req),
-      );
-      if (!res) {
-        return reply.code(404).send({ error: '未找到人脸记录' });
+      const mediaId = ai.getFaceMediaId(faceId);
+      const thumbPath = await ai.ensureFaceThumb(faceId, getAllowedLibraryIds(req), getUnlockedFolderKeys(req));
+      if (!thumbPath || !fs.existsSync(thumbPath)) return reply.code(404).send({ error: '未找到人脸缩略图' });
+      const buf = await fs.promises.readFile(thumbPath);
+      if (mediaId === null || ai.getFaceMediaId(faceId) !== mediaId || !mediaAccessStillCurrent(req, mediaId)) {
+        return reply.code(404).send({ error: '未找到人脸缩略图' });
       }
-      return { ok: true, ...res, people: ai.getPeople(false, allowed, getUnlockedFolderKeys(req)) };
+      return reply.code(200).header('Content-Type', 'image/webp').header('Cache-Control', 'private, no-cache').send(buf);
     } catch (err) {
-      if (err instanceof AiPermissionError) {
-        return reply.code(err.statusCode).send({ error: err.message });
-      }
       if (err instanceof FolderPrivacyUnavailableError) throw err;
-      return reply.code(400).send({ error: (err as Error).message });
+      req.log.error({ err, faceId }, 'Face thumbnail generation failed');
+      return reply.code(500).send({ error: '无法生成人脸缩略图' });
     }
   });
+
+  app.post<{ Params: { faceId: string }; Body: { personId?: number | null; newPersonName?: string } }>(
+    '/api/faces/:faceId/reassign',
+    async (req, reply) => {
+      const faceId = requirePositiveId(req.params.faceId, reply, '无效的人脸 ID');
+      if (!faceId) return;
+      const allowed = getAllowedLibraryIds(req);
+      const unlocked = getUnlockedFolderKeys(req);
+      try {
+        const res = ai.reassignFace(faceId, req.body?.personId ?? null, req.body?.newPersonName, allowed, unlocked);
+        if (!res) return reply.code(404).send({ error: '未找到人脸记录' });
+        return { ok: true, ...res, people: ai.getPeople(false, allowed, unlocked) };
+      } catch (err) {
+        if (err instanceof AiPermissionError || err instanceof FolderPrivacyUnavailableError) throw err;
+        return reply.code(400).send({ error: (err as Error).message });
+      }
+    },
+  );
 }
