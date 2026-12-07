@@ -1,4 +1,3 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useState } from 'react';
 import {
   AlertCircle,
@@ -14,11 +13,11 @@ import {
   Sparkles,
   Trash2,
   Users,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import type { AiStatusResponse, AiTaskKey, UserRole } from '../lib/types';
+import { ModalShell } from './shared/ModalShell';
 
 interface AiCenterModalProps {
   open: boolean;
@@ -46,8 +45,6 @@ export const AiCenterModal: React.FC<AiCenterModalProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const canEdit = userRole !== 'viewer';
   const isAdmin = isAdminProp ?? userRole === 'admin';
-
-  const modalRef = useModalFocus(open && !embedded);
 
   if (!open) return null;
 
@@ -554,34 +551,21 @@ export const AiCenterModal: React.FC<AiCenterModalProps> = ({
         </div>
   );
 
-  if (embedded) return body;
-
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="本地 AI 中心" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">
-      <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-xs">
-              <Cpu className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold">本地离线 AI 智能中心</h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                所有识别完全在本机运行，照片绝不离开你的电脑或外接硬盘
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-          >
-            <X className="w-4 h-4" />
-          </button>
+    <ModalShell
+      open={open}
+      embedded={embedded}
+      onClose={onClose}
+      ariaLabel="本地 AI 中心"
+      title="本地离线 AI 智能中心"
+      subtitle="所有识别完全在本机运行，照片绝不离开你的电脑或外接硬盘"
+      icon={
+        <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-xs">
+          <Cpu className="w-4 h-4" />
         </div>
-        {body}
-      </div>
-    </div>
+      }
+    >
+      {body}
+    </ModalShell>
   );
 };

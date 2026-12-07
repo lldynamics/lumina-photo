@@ -8,6 +8,8 @@ import {
 } from '../../server/src/timelineBinary.ts';
 import type { TimelineSkeletonData } from '../src/lib/types.ts';
 import { mediaVideoUrl } from '../src/lib/format.ts';
+import { batchCatalogChange, catalogResources, type CatalogResource } from '../src/lib/catalogRefresh.ts';
+import { ResourceRefresh } from '../src/lib/resourceRefresh.ts';
 import { SmallThumbCache } from '../src/lib/thumbCache.ts';
 import {
   buildIdIndexMap,
@@ -15,6 +17,30 @@ import {
 } from '../src/lib/timelineLayoutEngine.ts';
 
 describe('Audit v6 Frontend Cache, Layout Mutation & Service Worker Regressions', () => {
+  it('refreshes affected catalog resources once and drops queued or stale responses on access changes', async () => {
+    const requests = new ResourceRefresh<CatalogResource>();
+    const dispatched: CatalogResource[] = [];
+    const observe = (key: CatalogResource) => dispatched.push(key);
+    const favorite = catalogResources(batchCatalogChange('favorite'), { updated: ['stats'] });
+    assert.deepEqual(favorite, ['smartAlbums', 'memories', 'timeline']);
+    assert(!catalogResources('files').some(key => key === 'albums' || key === 'tags'));
+    requests.enqueue(favorite, observe);
+    requests.enqueue(catalogResources('thumbnails'), observe);
+    await Promise.resolve();
+    assert.deepEqual(dispatched, ['smartAlbums', 'memories', 'timeline', 'folders']);
+
+    let resolve!: (value: number) => void;
+    const applied: number[] = [];
+    const old = requests.load('stats', () => new Promise<number>(done => { resolve = done; }),
+      value => applied.push(value), error => assert.fail(String(error)));
+    requests.enqueue(catalogResources('all'), observe);
+    requests.cancelAll();
+    resolve(1);
+    await old;
+    assert.deepEqual(applied, []);
+    assert.equal(dispatched.length, 4);
+  });
+
   it('does not let an aborted flight finally() clear a replacement flight inFlightIds entry', async () => {
     const flightResolvers: Array<{
       resolve: (items: DecodedThumbBatchItem[]) => void;
@@ -180,6 +206,46 @@ describe('Audit v6 Frontend Cache, Layout Mutation & Service Worker Regressions'
     assert.equal(next.header.buckets[0].photoCount, 1);
     assert.equal(next.header.buckets[0].videoCount, 0);
     assert.ok(Math.abs((next.header.buckets[0].sumAspectRatio ?? 0) - 1.0) < 0.01);
+
+    // Mixed photo+video bucket decrements the exact removed mediaType
+    const mixed: TimelineSkeletonData = {
+      header: {
+        version: 1,
+        mode: 'full',
+        totalCount: 2,
+        buckets: [
+          {
+            bucket: '2025-07',
+            count: 2,
+            photoCount: 1,
+            videoCount: 1,
+            latestTakenAtTs: 2000,
+            earliestTakenAtTs: 1000,
+            sumAspectRatio: 3.0,
+          },
+        ],
+      },
+      ids: new Uint32Array([201, 202]),
+      ratios: new Uint16Array([ar1, ar2]),
+    };
+    const mixedMap = buildIdIndexMap(mixed.ids);
+    const afterPhotoRemoved = mutateSkeletonInline(mixed, mixedMap, {
+      type: 'remove',
+      id: 201,
+      mediaType: 'photo',
+    });
+    assert.ok(afterPhotoRemoved);
+    assert.equal(afterPhotoRemoved.header.buckets[0].photoCount, 0);
+    assert.equal(afterPhotoRemoved.header.buckets[0].videoCount, 1);
+
+    const afterVideoRemoved = mutateSkeletonInline(mixed, mixedMap, {
+      type: 'remove',
+      id: 202,
+      mediaType: 'video',
+    });
+    assert.ok(afterVideoRemoved);
+    assert.equal(afterVideoRemoved.header.buckets[0].photoCount, 1);
+    assert.equal(afterVideoRemoved.header.buckets[0].videoCount, 0);
   });
 
   it('service worker uses event.waitUntil for cache writes, handles offline /assets/ cleanly, and never caches /s/ share nav', async () => {

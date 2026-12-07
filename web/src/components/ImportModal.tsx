@@ -1,17 +1,13 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowUp,
   CheckCircle2,
   CopyCheck,
   FileUp,
-  Folder,
   FolderPlus,
   HardDrive,
   SearchCheck,
   Upload,
-  X,
 } from 'lucide-react';
 import { api, ApiHttpError } from '../lib/api';
 import { fingerprintUpload } from '../lib/uploadFingerprint';
@@ -24,6 +20,8 @@ import type {
   LibraryFolderTree,
   LocalImportPreview,
 } from '../lib/types';
+import { HostDirBrowser } from './shared/HostDirBrowser';
+import { ErrorBanner, ModalShell } from './shared/ModalShell';
 
 interface ImportModalProps {
   open: boolean;
@@ -237,10 +235,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     uploadQueue.current?.abort();
     onClose();
   };
-
-  const modalRef = useModalFocus(open, () => {
-    if (!uploading && !executingLocal) onClose();
-  });
 
   if (!open) return null;
 
@@ -648,29 +642,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   );
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="导入照片" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <CopyCheck className="w-5 h-5 text-blue-500" />
-            <div>
-              <h2 className="text-base font-semibold">
-                导入照片与视频（自动精确查重）
-              </h2>
-              <p className="text-xs text-zinc-500">
-                导入前自动比对文件指纹与 SHA-256，防止重复占用磁盘空间
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={safeClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+    <ModalShell
+      open={open}
+      onClose={safeClose}
+      onEscape={() => {
+        if (!uploading && !executingLocal) onClose();
+      }}
+      ariaLabel="导入照片"
+      title="导入照片与视频（自动精确查重）"
+      subtitle="导入前自动比对文件指纹与 SHA-256，防止重复占用磁盘空间"
+      icon={<CopyCheck className="w-5 h-5 text-blue-500" />}
+    >
 
         {folderTrees.length === 0 ? (
           <div className="p-8 text-center space-y-3">
@@ -826,11 +808,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
                   {uploadResult && renderResultCard(uploadResult)}
 
-                  {error && (
-                    <div className="text-xs text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-                      {error}
-                    </div>
-                  )}
+                  <ErrorBanner message={error} />
 
                   <div className="flex justify-end gap-2">
                     <button
@@ -857,58 +835,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     <label className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
                       选择要导入的来源文件夹（如 SD 卡、微信导出目录、旧硬盘）
                     </label>
-                    {browse && browse.quickRoots.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {browse.quickRoots.map((qr) => (
-                          <button
-                            key={qr.path}
-                            type="button"
-                            onClick={() => void loadBrowseDir(qr.path)}
-                            className="px-2.5 py-1 rounded-lg text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                          >
-                            {qr.name}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-                      <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-50 dark:bg-zinc-800/70 border-b border-zinc-200 dark:border-zinc-800 text-xs">
-                        {browse?.parentPath && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void loadBrowseDir(browse.parentPath!)
-                            }
-                            className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        <input
-                          value={sourcePath}
-                          onChange={(e) => {
-                            setSourcePath(e.target.value);
-                            setPreview(null);
-                          }}
-                          className="flex-1 bg-transparent font-mono text-[11px] outline-none"
-                        />
-                      </div>
-                      <div className="max-h-36 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/60">
-                        {browse?.entries.map((entry) => (
-                          <button
-                            key={entry.path}
-                            type="button"
-                            disabled={!entry.isReadable}
-                            onClick={() => void loadBrowseDir(entry.path)}
-                            className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
-                          >
-                            <Folder className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                            <span className="truncate">{entry.name}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                    <HostDirBrowser
+                      browse={browse}
+                      onNavigate={(dirPath) => void loadBrowseDir(dirPath)}
+                      pathValue={sourcePath}
+                      onPathChange={(next) => {
+                        setSourcePath(next);
+                        setPreview(null);
+                      }}
+                      folderIconClass="w-3.5 h-3.5 text-blue-500"
+                      listMaxHeightClass="max-h-36"
+                    />
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -1005,11 +942,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
                   {localResult && renderResultCard(localResult)}
 
-                  {error && (
-                    <div className="text-xs text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-                      {error}
-                    </div>
-                  )}
+                  <ErrorBanner message={error} />
 
                   <div className="flex flex-wrap justify-end gap-2">
                     <button
@@ -1042,7 +975,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             </div>
           </>
         )}
-      </div>
-    </div>
+    </ModalShell>
   );
 };

@@ -1,5 +1,8 @@
-import { HistoricalDateSection } from './HistoricalDateFields';
+import { LightboxFaceOverlay } from './lightbox/LightboxFaceOverlay';
+import { LightboxInfoDrawer } from './lightbox/LightboxInfoDrawer';
+import { LightboxShortcutsOverlay } from './lightbox/LightboxShortcutsOverlay';
 import { useModalFocus } from '../hooks/useModalFocus';
+import { batchCatalogChange, type CatalogChange } from '../lib/catalogRefresh';
 import React, {
   useCallback,
   useEffect,
@@ -8,12 +11,10 @@ import React, {
   useState,
 } from 'react';
 import {
-  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Copy,
   Crop,
   Download,
   Film,
@@ -22,36 +23,26 @@ import {
   Heart,
   History,
   Image as ImageIcon,
-  ImagePlus,
   Info,
   Keyboard,
-  MapPin,
   Maximize2,
   Pause,
-  Pencil,
   Play,
-  Plus,
   RotateCcw,
   RotateCw,
   ScanFace,
-  ScanSearch,
-  ScanText,
   Sparkles,
   Star,
-  Tag,
   Trash2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { flattenFolderTrees } from '../lib/folderTree';
 import { isDoubleTap } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import type { SlideshowIntervalSec } from '../lib/preferences';
 import {
-  faceThumbUrl,
-  formatBytes,
   formatDuration,
   formatCaptureDate,
   mediaLiveBundleUrl,
@@ -60,16 +51,15 @@ import {
   mediaThumbLgUrl,
   mediaThumbSmUrl,
   mediaVideoUrl,
-  toDatetimeLocalValue,
 } from '../lib/format';
 import type {
   AlbumNode,
   BatchActionType,
   LibraryFolderTree,
+  LibraryStats,
   MediaDetail,
   MediaMetadataPatch,
   MediaItem,
-  PersonSummary,
   PhotoTransformRequest,
   TagItem,
 } from '../lib/types';
@@ -81,7 +71,7 @@ interface LightboxProps {
   onClose: () => void;
   onChangeId: (id: number) => void;
   onNearBoundary?: (direction: 'prev' | 'next') => void;
-  onMutated: (opts?: { structural?: boolean }) => void;
+  onMutated: (opts: { change: CatalogChange; structural?: boolean; stats?: LibraryStats }) => void;
   onItemPatched?: (updated: MediaDetail) => void;
   onItemCreated?: (created: MediaDetail, sourceId: number) => void;
   onItemTrashed?: (id: number) => void;
@@ -109,20 +99,6 @@ interface LightboxProps {
   defaultSlideshowIntervalSec?: SlideshowIntervalSec;
   defaultShowFaceBoxes?: boolean;
   onSlideshowIntervalChange?: (sec: SlideshowIntervalSec) => void;
-}
-
-function flattenAlbums(
-  nodes: AlbumNode[],
-  depth = 0,
-): Array<{ id: number; label: string }> {
-  const out: Array<{ id: number; label: string }> = [];
-  for (const n of nodes) {
-    out.push({ id: n.id, label: `${'  '.repeat(depth)}${n.name}` });
-    if (n.children.length > 0) {
-      out.push(...flattenAlbums(n.children, depth + 1));
-    }
-  }
-  return out;
 }
 
 function touchDistance(t1: React.Touch, t2: React.Touch): number {
@@ -236,9 +212,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
     };
   }, []);
 
-  const [notesDraft, setNotesDraft] = useState('');
-  const [dateDraft, setDateDraft] = useState('');
-  const [tagInput, setTagInput] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
 
   const [editingFaceId, setEditingFaceId] = useState<number | null>(null);
@@ -266,13 +239,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
     width: number;
     height: number;
   } | null>(null);
-
-  const [peopleOptions, setPeopleOptions] = useState<PersonSummary[] | null>(
-    null,
-  );
-  const [reassignTargetId, setReassignTargetId] = useState<string>('__new__');
-  const [reassignNewName, setReassignNewName] = useState('');
-  const [reassigning, setReassigning] = useState(false);
 
   const measureImgBox = useCallback(() => {
     const img = mainImgRef.current;
@@ -306,6 +272,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [mainImgLoaded, infoOpen, currentId, measureImgBox]);
 
   useEffect(() => {
+    if (liveLongPressRef.current !== null) {
+      window.clearTimeout(liveLongPressRef.current);
+      liveLongPressRef.current = null;
+    }
     setScale(1);
     setPan({ x: 0, y: 0 });
     setShowOriginal(false);
@@ -324,7 +294,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setCropModeOpen(false);
     setEditingFaceId(null);
     setHoveredFaceId(null);
-    setReassignNewName('');
   }, [currentId]);
 
   useEffect(() => {
@@ -405,8 +374,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
       .then((d) => {
         if (controller.signal.aborted) return;
         setDetail(d);
-        setNotesDraft(d.notes ?? '');
-        setDateDraft(toDatetimeLocalValue(d.takenAt));
       })
       .catch(() => {
         if (!controller.signal.aborted) setDetailFailed(true);
@@ -416,16 +383,27 @@ export const Lightbox: React.FC<LightboxProps> = ({
     };
   }, [currentItem?.id, shareToken, detailRetry]);
 
+  const prevPhotoItem = currentIndex > 0 ? items[currentIndex - 1] : undefined;
+  const nextPhotoItem =
+    currentIndex >= 0 && currentIndex < items.length - 1
+      ? items[currentIndex + 1]
+      : undefined;
+  const prevPhotoPreloadUrl =
+    prevPhotoItem?.mediaType === 'photo'
+      ? mediaThumbLgUrl(prevPhotoItem.id, shareToken, prevPhotoItem.mtimeMs)
+      : null;
+  const nextPhotoPreloadUrl =
+    nextPhotoItem?.mediaType === 'photo'
+      ? mediaThumbLgUrl(nextPhotoItem.id, shareToken, nextPhotoItem.mtimeMs)
+      : null;
+
   useEffect(() => {
-    if (currentIndex < 0) return;
-    const neighbors = [items[currentIndex - 1], items[currentIndex + 1]].filter(
-      (n): n is MediaItem => Boolean(n && n.mediaType === 'photo'),
-    );
-    for (const n of neighbors) {
+    for (const url of [prevPhotoPreloadUrl, nextPhotoPreloadUrl]) {
+      if (!url) continue;
       const img = new Image();
-      img.src = mediaThumbLgUrl(n.id, shareToken, n.mtimeMs);
+      img.src = url;
     }
-  }, [currentIndex, items, shareToken]);
+  }, [prevPhotoPreloadUrl, nextPhotoPreloadUrl]);
 
   const goPrev = useCallback(() => {
     if (currentIndex > 0) {
@@ -487,7 +465,8 @@ export const Lightbox: React.FC<LightboxProps> = ({
         const updated = await api.updateMedia(currentItem.id, patch);
         setDetail(updated);
         onItemPatched?.(updated);
-        onMutated({ structural: patch.takenAt !== undefined || patch.estimatedDate !== undefined });
+        const structural = patch.takenAt !== undefined || patch.estimatedDate !== undefined || patch.scanDate !== undefined;
+        onMutated({ change: structural ? 'dates' : 'marks', structural });
       } catch (err) {
         onNotify?.((err as Error).message || '保存更改失败');
       } finally {
@@ -509,14 +488,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
           ? items[currentIndex + 1] ?? items[currentIndex - 1] ?? null
           : null;
       try {
-        await api.batchMedia({
+        const res = await api.batchMedia({
           mediaIds: [targetId],
           action,
           ...extra,
         });
         if (action === 'trash') {
           onItemTrashed?.(targetId);
-          onMutated({ structural: false });
+          onMutated({ change: 'all', stats: res.stats });
           if (activeDetailId.current !== targetId) return;
           if (nextItem && nextItem.id !== targetId) {
             onChangeId(nextItem.id);
@@ -528,7 +507,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         const refreshed = await api.getMediaDetail(targetId);
         setDetail(refreshed);
         onItemPatched?.(refreshed);
-        onMutated({ structural: false });
+        onMutated({ change: batchCatalogChange(action), stats: res.stats });
       } catch (err) {
         onNotify?.((err as Error).message || '操作失败，请重试');
       }
@@ -574,7 +553,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
           setImgRetryKey(key => key + 1);
         }
         onItemPatched?.(res.media);
-        onMutated({ structural: false });
+        onMutated({ change: 'edited' });
         onNotify?.(`已旋转 ${angle}°，原片已保存至同目录 ${res.originalBackup}`);
       } catch (err) {
         onNotify?.((err as Error).message);
@@ -609,7 +588,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         }
         if (res.saveMode === 'copy') {
           onItemCreated?.(res.media, currentItem.id);
-          onMutated({ structural: true });
+          onMutated({ change: 'all', structural: true });
           onNotify?.(`已另存为新照片「${res.media.filename}」`);
         } else {
           if (isCurrent) {
@@ -617,7 +596,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             setImgRetryKey(key => key + 1);
           }
           onItemPatched?.(res.media);
-          onMutated({ structural: false });
+          onMutated({ change: 'edited' });
           onNotify?.(
             res.originalBackup
               ? `已保存修改，最初原片已安全留底于 ${res.originalBackup}`
@@ -672,7 +651,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         setPan({ x: 0, y: 0 });
       }
       onItemPatched?.(res.media);
-      onMutated({ structural: false });
+      onMutated({ change: 'edited' });
       onNotify?.('已无损恢复至最初原图');
     } catch (err) {
       onNotify?.((err as Error).message);
@@ -837,6 +816,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     cropModeOpen,
+    infoOpen,
     transformBusy,
     liveDownloadOpen,
     shortcutsOpen,
@@ -854,12 +834,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
     currentItem?.isFavorite,
     currentItem?.mediaType,
   ]);
-
-  const flatAlbums = useMemo(() => flattenAlbums(albums), [albums]);
-  const flatFolders = useMemo(
-    () => flattenFolderTrees(folderTrees),
-    [folderTrees],
-  );
 
   const modalRef = useModalFocus(Boolean(currentItem));
 
@@ -961,7 +935,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                         setDetail(res.media);
                         if (activeDetailId.current === currentItem.id) setPlayingLive(false);
                         onItemPatched?.(res.media);
-                        onMutated({ structural: true });
+                        onMutated({ change: 'all', structural: true });
                         onNotify?.(res.videoIndexed ? '照片和视频已分开显示' : '已解除配对。视频可访问后请重新扫描图库');
                       } catch (error) {
                         onNotify?.((error as Error).message);
@@ -1783,103 +1757,23 @@ export const Lightbox: React.FC<LightboxProps> = ({
                     />
                   )}
 
-                  {/* Pixel-accurate On-Photo Face Bounding Boxes */}
-                  {!shareToken &&
-                    mainImgLoaded &&
-                    imgBox &&
-                    detail?.faces &&
-                    detail.faces.length > 0 &&
-                    (showFaceBoxes ||
-                      hoveredFaceId !== null ||
-                      editingFaceId !== null) && (
-                      <div
-                        className="absolute pointer-events-none z-10"
-                        style={{
-                          left: `${imgBox.left}px`,
-                          top: `${imgBox.top}px`,
-                          width: `${imgBox.width}px`,
-                          height: `${imgBox.height}px`,
-                        }}
-                      >
-                        {detail.faces
-                          .filter(
-                            (f) =>
-                              showFaceBoxes ||
-                              f.id === hoveredFaceId ||
-                              f.id === editingFaceId,
-                          )
-                          .map((face) => {
-                            const isActive =
-                              face.id === hoveredFaceId ||
-                              face.id === editingFaceId;
-                            const label =
-                              face.personName ||
-                              (face.personId
-                                ? `未命名 #${face.personId}`
-                                : '人物');
-                            const leftPct = Math.max(
-                              0,
-                              Math.min(100, face.boxX * 100),
-                            );
-                            const topPct = Math.max(
-                              0,
-                              Math.min(100, face.boxY * 100),
-                            );
-                            const widthPct = Math.max(
-                              2,
-                              Math.min(100 - leftPct, face.boxW * 100),
-                            );
-                            const heightPct = Math.max(
-                              2,
-                              Math.min(100 - topPct, face.boxH * 100),
-                            );
-                            return (
-                              <div
-                                key={face.id}
-                                style={{
-                                  left: `${leftPct}%`,
-                                  top: `${topPct}%`,
-                                  width: `${widthPct}%`,
-                                  height: `${heightPct}%`,
-                                }}
-                                onMouseEnter={() => setHoveredFaceId(face.id)}
-                                onMouseLeave={() => setHoveredFaceId(null)}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setInfoOpen(true);
-                                  setHoveredFaceId(face.id);
-                                }}
-                                className={`pointer-events-auto absolute rounded-lg border-2 transition-all cursor-pointer ${
-                                  isActive
-                                    ? 'border-sky-400 bg-sky-400/15 shadow-[0_0_0_2px_rgba(56,189,248,0.35)]'
-                                    : 'border-white/75 hover:border-sky-300 bg-black/5'
-                                }`}
-                                title={`${label} · 点击定位至人物面板`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (face.personId && onJumpToPerson) {
-                                      onJumpToPerson(face.personId);
-                                      onClose();
-                                    } else {
-                                      setInfoOpen(true);
-                                    }
-                                  }}
-                                  className={`absolute left-1/2 -translate-x-1/2 -bottom-6 px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap shadow-md transition-colors ${
-                                    isActive
-                                      ? 'bg-sky-500 text-white'
-                                      : 'bg-black/75 text-zinc-100 hover:bg-sky-600'
-                                  }`}
-                                >
-                                  {label}
-                                </button>
-                              </div>
-                            );
-                          })}
-                      </div>
-                    )}
+                  {!shareToken && mainImgLoaded && (
+                    <LightboxFaceOverlay
+                      imgBox={imgBox}
+                      faces={detail?.faces}
+                      showFaceBoxes={showFaceBoxes}
+                      hoveredFaceId={hoveredFaceId}
+                      editingFaceId={editingFaceId}
+                      onHoverFace={setHoveredFaceId}
+                      onSelectFace={(id) => {
+                        setInfoOpen(true);
+                        setHoveredFaceId(id);
+                      }}
+                      onJumpToPerson={onJumpToPerson}
+                      onOpenInfo={() => setInfoOpen(true)}
+                      onCloseLightbox={onClose}
+                    />
+                  )}
                 </>
               )}
             </div>
@@ -2034,638 +1928,44 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
       {/* Right EXIF & Organization Drawer (full overlay on narrow mobile screens) */}
       {infoOpen && !shareToken && (
-        <aside className="fixed inset-0 z-40 w-full sm:static sm:z-auto sm:w-96 bg-zinc-900 sm:border-l border-zinc-800 h-full overflow-y-auto p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] space-y-5 text-xs">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">整理与拍摄参数</h3>
-            <button
-              type="button"
-              onClick={() => setInfoOpen(false)}
-              className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          {detail ? (
-            <>
-              {/* Physical Folder-Album Move & Set Cover */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400 font-medium">
-                    所在相册文件夹
-                  </span>
-                  {!readOnly && detail.folderPath && onSetFolderCover && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void onSetFolderCover(
-                          detail.libraryId,
-                          detail.folderPath,
-                          detail.id,
-                        )
-                      }
-                      className="text-[11px] text-blue-400 hover:underline flex items-center gap-1"
-                    >
-                      <ImagePlus className="w-3 h-3" />
-                      设为该文件夹封面
-                    </button>
-                  )}
-                </div>
-                <div className="px-2.5 py-1.5 rounded-lg bg-zinc-800/80 border border-zinc-700/70 text-zinc-200 font-mono text-[11px] truncate">
-                  {detail.folderPath || '根目录'}
-                </div>
-                {!readOnly && flatFolders.length > 0 && onMoveToFolder && (
-                  <select
-                    value={`${detail.libraryId}::${detail.folderPath}`}
-                    onChange={async (e) => {
-                      const raw = e.target.value;
-                      const sep = raw.indexOf('::');
-                      if (sep === -1) return;
-                      const libId = Number(raw.slice(0, sep));
-                      const fp = raw.slice(sep + 2);
-                      if (
-                        libId === detail.libraryId &&
-                        fp === detail.folderPath
-                      ) {
-                        return;
-                      }
-                      await onMoveToFolder(detail.id, libId, fp);
-                      const refreshed = await api.getMediaDetail(detail.id);
-                      setDetail(refreshed);
-                      onItemPatched?.(refreshed);
-                      onMutated({ structural: true });
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none"
-                  >
-                    {flatFolders.map((f) => (
-                      <option
-                        key={`${f.libraryId}::${f.folderPath}`}
-                        value={`${f.libraryId}::${f.folderPath}`}
-                        disabled={Boolean(f.isLockedSealed)}
-                      >
-                        移动到：{f.label}
-                        {f.isLockedSealed ? '（🔒 需先解锁）' : ''}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-
-              {/* Virtual Curated Albums */}
-              {(detail.albums.length > 0 || (!readOnly && flatAlbums.length > 0)) && (
-                <div className="space-y-2">
-                  <div className="text-zinc-400 font-medium">
-                    虚拟精选集（不移动原文件）
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {detail.albums.map((a) => (
-                      <span
-                        key={a.id}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-500/20 text-indigo-300"
-                      >
-                        {a.name}
-                        {!readOnly && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void applyBatch('removeFromAlbum', {
-                                albumId: a.id,
-                              })
-                            }
-                            className="hover:text-white"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        )}
-                      </span>
-                    ))}
-                  </div>
-                  {!readOnly && flatAlbums.length > 0 && (
-                    <select
-                      value=""
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        if (val) {
-                          void applyBatch('addToAlbum', { albumId: val });
-                        }
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none"
-                    >
-                      <option value="">+ 加入虚拟精选集...</option>
-                      {flatAlbums.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.label}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-              )}
-
-              {/* Hierarchical Tags */}
-              {(detail.tags.length > 0 || !readOnly) && (
-                <div className="space-y-2">
-                  <div className="text-zinc-400 font-medium">标签</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {detail.tags.map((t) => (
-                      <span
-                        key={t.id}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300"
-                      >
-                        <Tag className="w-3 h-3" />
-                        {t.path}
-                        {!readOnly && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void applyBatch('removeTag', { tagPath: t.path })
-                            }
-                            className="hover:text-white"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        )}
-                      </span>
-                    ))}
-                  </div>
-                  {!readOnly && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const clean = tagInput.trim();
-                        if (!clean) return;
-                        void applyBatch('addTag', { tagPath: clean });
-                        setTagInput('');
-                      }}
-                      className="flex gap-1.5"
-                    >
-                      <input
-                        list="lumina-tag-suggestions"
-                        value={tagInput}
-                        onChange={(e) => setTagInput(e.target.value)}
-                        placeholder="添加标签 (如 旅行/京都)"
-                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none focus:border-emerald-500"
-                      />
-                      <datalist id="lumina-tag-suggestions">
-                        {tags.map((t) => (
-                          <option key={t.id} value={t.path} />
-                        ))}
-                      </datalist>
-                      <button
-                        type="submit"
-                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                    </form>
-                  )}
-                </div>
-              )}
-
-              {/* Notes */}
-              {(!readOnly || detail.notes) && (
-                <div className="space-y-1.5">
-                  <div className="text-zinc-400 font-medium">备注说明</div>
-                  {readOnly ? (
-                    <div className="px-2.5 py-1.5 rounded-lg bg-zinc-800/80 border border-zinc-700/70 text-zinc-200 whitespace-pre-wrap">
-                      {detail.notes}
-                    </div>
-                  ) : (
-                    <textarea
-                      rows={2}
-                      value={notesDraft}
-                      onChange={(e) => setNotesDraft(e.target.value)}
-                      onBlur={() => {
-                        if ((detail.notes ?? '') !== notesDraft) {
-                          void applySingleUpdate({ notes: notesDraft });
-                        }
-                      }}
-                      placeholder="写点拍摄故事或关键词，方便日后搜索..."
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none focus:border-blue-500 resize-none"
-                    />
-                  )}
-                </div>
-              )}
-
-              {(!readOnly || detail.estimatedDate || detail.scanDate) && <HistoricalDateSection key={detail.id}
-                item={detail} readOnly={readOnly} saving={savingMeta} onSave={applySingleUpdate} />}
-              {/* Fix Date */}
-              {!readOnly && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-zinc-400">
-                    <span className="font-medium">拍摄时间修正</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800">
-                      来源: {detail.timeSource}
-                    </span>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="datetime-local"
-                      value={dateDraft}
-                      onChange={(e) => setDateDraft(e.target.value)}
-                      className="flex-1 px-2 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={savingMeta}
-                      onClick={() => {
-                        if (!dateDraft) return;
-                        const parsedDate = new Date(dateDraft);
-                        if (!Number.isFinite(parsedDate.getTime())) {
-                          onNotify?.('请输入有效的日期与时间');
-                          return;
-                        }
-                        void applySingleUpdate({
-                          takenAt: parsedDate.toISOString(),
-                        });
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600"
-                    >
-                      {detail.estimatedDate ? '改用精确时间' : '修正'}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Technical EXIF */}
-              <div className="pt-3 border-t border-zinc-800 space-y-2.5">
-                <div className="text-zinc-400 font-medium">文件与相机信息</div>
-                <div className="space-y-1.5 text-zinc-300">
-                  <div className="flex items-start gap-2">
-                    <FolderOpen className="w-3.5 h-3.5 text-zinc-500 mt-0.5 shrink-0" />
-                    <span className="break-all text-zinc-400">
-                      {detail.relPath}
-                    </span>
-                  </div>
-                  {(detail.cameraModel || detail.cameraMake) && (
-                    <div className="flex items-start gap-2">
-                      <Camera className="w-3.5 h-3.5 text-zinc-500 mt-0.5 shrink-0" />
-                      <div>
-                        <div>
-                          {[detail.cameraMake, detail.cameraModel]
-                            .filter(Boolean)
-                            .join(' ')}
-                        </div>
-                        {detail.lensModel && (
-                          <div className="text-zinc-400">{detail.lensModel}</div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] text-zinc-400">
-                    <div>
-                      尺寸: {detail.width} × {detail.height}
-                    </div>
-                    <div>大小: {formatBytes(detail.fileSize)}</div>
-                    {detail.focalLength && <div>焦距: {detail.focalLength}</div>}
-                    {detail.aperture && <div>光圈: {detail.aperture}</div>}
-                    {detail.shutterSpeed && (
-                      <div>快门: {detail.shutterSpeed}</div>
-                    )}
-                    {detail.iso && <div>ISO: {detail.iso}</div>}
-                  </div>
-                  {(detail.locationName ||
-                    (detail.gpsLat !== null && detail.gpsLng !== null)) && (
-                    <div className="pt-1 space-y-1">
-                      {detail.locationName && (
-                        <div className="text-zinc-200 flex items-center gap-1.5">
-                          <MapPin className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          <span>{detail.locationName}</span>
-                        </div>
-                      )}
-                      {detail.gpsLat !== null && detail.gpsLng !== null && (
-                        <a
-                          href={`https://www.openstreetmap.org/?mlat=${detail.gpsLat}&mlon=${detail.gpsLng}#map=15/${detail.gpsLat}/${detail.gpsLng}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 text-blue-400 hover:underline"
-                        >
-                          <MapPin className="w-3.5 h-3.5" />
-                          地图定位 ({detail.gpsLat.toFixed(4)},{' '}
-                          {detail.gpsLng.toFixed(4)})
-                        </a>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* AI People, OCR Text & Visual Similarity */}
-              {(detail.faces && detail.faces.length > 0) ||
-              detail.ocrText ||
-              (detail.mediaType === 'photo' && onFindVisualSimilar) ? (
-                <div className="pt-3 border-t border-zinc-800 space-y-3">
-                  {detail.faces && detail.faces.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-400 font-medium">
-                          画面人物 ({detail.faces.length})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowFaceBoxes((v) => !v)}
-                          className={`text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors ${
-                            showFaceBoxes
-                              ? 'bg-sky-500/20 text-sky-300'
-                              : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
-                          }`}
-                        >
-                          <ScanFace className="w-3 h-3" />
-                          {showFaceBoxes ? '隐藏人脸框' : '显示人脸框'}
-                        </button>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {detail.faces.map((face) => (
-                          <div
-                            key={face.id}
-                            onMouseEnter={() => setHoveredFaceId(face.id)}
-                            onMouseLeave={() => setHoveredFaceId(null)}
-                            className={`inline-flex items-center rounded-full border transition-colors ${
-                              editingFaceId === face.id ||
-                              hoveredFaceId === face.id
-                                ? 'bg-sky-600/25 border-sky-400'
-                                : 'bg-zinc-800 border-zinc-700'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (face.personId && onJumpToPerson) {
-                                  onJumpToPerson(face.personId);
-                                  onClose();
-                                }
-                              }}
-                              className="flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-l-full hover:bg-zinc-700/80 transition-colors"
-                              title="查看该人物相册"
-                            >
-                              <span className="w-6 h-6 rounded-full overflow-hidden bg-zinc-700 flex items-center justify-center shrink-0">
-                                <img
-                                  src={faceThumbUrl(face.id)}
-                                  alt={face.personName ?? '人物'}
-                                  className="w-full h-full object-cover"
-                                />
-                              </span>
-                              <span className="text-[11px] text-zinc-200 max-w-[90px] truncate">
-                                {face.personName ||
-                                  (face.personId
-                                    ? `未命名 #${face.personId}`
-                                    : '人物')}
-                              </span>
-                            </button>
-                            {!readOnly && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (editingFaceId === face.id) {
-                                    setEditingFaceId(null);
-                                    return;
-                                  }
-                                  setEditingFaceId(face.id);
-                                  setReassignTargetId('__new__');
-                                  setReassignNewName('');
-                                  if (!peopleOptions) {
-                                    void api
-                                      .getPeople(true)
-                                      .then((res) =>
-                                        setPeopleOptions(res.people),
-                                      )
-                                      .catch(() => {});
-                                  }
-                                }}
-                                className="pr-2.5 pl-1 py-1.5 text-zinc-400 hover:text-blue-400 rounded-r-full"
-                                title="纠错：重新指定该人脸所属人物"
-                              >
-                                <Pencil className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-
-                      {!readOnly && editingFaceId !== null && (
-                        <div className="rounded-xl bg-zinc-800/90 border border-zinc-700 p-2.5 space-y-2">
-                          <div className="flex items-center justify-between text-[11px] text-zinc-300">
-                            <span>纠错归属该人脸</span>
-                            <button
-                              type="button"
-                              onClick={() => setEditingFaceId(null)}
-                              className="text-zinc-500 hover:text-zinc-300"
-                            >
-                              取消
-                            </button>
-                          </div>
-                          <select
-                            value={reassignTargetId}
-                            onChange={(e) =>
-                              setReassignTargetId(e.target.value)
-                            }
-                            className="w-full px-2 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs outline-none"
-                          >
-                            <option value="__new__">
-                              + 拆分为独立新人物...
-                            </option>
-                            {(peopleOptions ?? [])
-                              .filter((p) => {
-                                const curFace = detail.faces?.find(
-                                  (f) => f.id === editingFaceId,
-                                );
-                                return p.id !== curFace?.personId;
-                              })
-                              .map((p) => (
-                                <option key={p.id} value={String(p.id)}>
-                                  归入：{p.displayName}（{p.mediaCount} 张）
-                                </option>
-                              ))}
-                          </select>
-                          {reassignTargetId === '__new__' && (
-                            <input
-                              value={reassignNewName}
-                              onChange={(e) =>
-                                setReassignNewName(e.target.value)
-                              }
-                              placeholder="可选：直接输入新人物姓名"
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs outline-none focus:border-blue-500"
-                            />
-                          )}
-                          <button
-                            type="button"
-                            disabled={reassigning}
-                            onClick={async () => {
-                              setReassigning(true);
-                              try {
-                                const payload =
-                                  reassignTargetId === '__new__'
-                                    ? {
-                                        newPersonName:
-                                          reassignNewName.trim() || undefined,
-                                      }
-                                    : { personId: Number(reassignTargetId) };
-                                const res = await api.reassignFace(
-                                  editingFaceId,
-                                  payload,
-                                );
-                                setPeopleOptions(res.people);
-                                const refreshed = await api.getMediaDetail(
-                                  detail.id,
-                                );
-                                setDetail(refreshed);
-                                setEditingFaceId(null);
-                                setReassignNewName('');
-                                onMutated({ structural: false });
-                                onNotify?.('已更新该人脸的人物归属');
-                              } catch (err) {
-                                onNotify?.((err as Error).message);
-                              } finally {
-                                setReassigning(false);
-                              }
-                            }}
-                            className="w-full py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium disabled:opacity-50"
-                          >
-                            {reassigning ? '保存中...' : '确认修改归属'}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {detail.ocrText && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-zinc-400 font-medium flex items-center gap-1">
-                          <ScanText className="w-3.5 h-3.5 text-emerald-400" />
-                          图中文字 (OCR)
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard
-                              ?.writeText(detail.ocrText ?? '')
-                              .then(() =>
-                                onNotify?.('已复制图中识别文字'),
-                              )
-                              .catch(() => onNotify?.('复制失败，请手动选中复制'));
-                          }}
-                          className="text-[11px] text-emerald-400 hover:underline flex items-center gap-1"
-                        >
-                          <Copy className="w-3 h-3" />
-                          复制文字
-                        </button>
-                      </div>
-                      <pre className="p-2.5 rounded-xl bg-zinc-800/80 border border-zinc-700/80 text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-40 overflow-y-auto font-sans select-text leading-relaxed">
-                        {detail.ocrText}
-                      </pre>
-                    </div>
-                  )}
-
-                  {detail.mediaType === 'photo' && onFindVisualSimilar && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onFindVisualSimilar(detail);
-                        onClose();
-                      }}
-                      className="w-full py-2 px-3 rounded-xl bg-purple-600/20 hover:bg-purple-600/35 border border-purple-500/40 text-purple-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
-                    >
-                      <ScanSearch className="w-3.5 h-3.5" />
-                      AI 以图搜相似照片
-                    </button>
-                  )}
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <div className="text-zinc-400 py-8 text-center">
-              {detailFailed ? <button type="button" onClick={() => setDetailRetry(n => n + 1)}>详情加载失败，点击重试</button> : '加载详情中...'}
-            </div>
-          )}
-        </aside>
-      )}
-
-      {/* Keyboard Shortcuts Cheat Sheet Overlay */}
-      {shortcutsOpen && (
-        <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setShortcutsOpen(false);
+        <LightboxInfoDrawer
+          detail={detail}
+          detailFailed={detailFailed}
+          onRetryDetail={() => setDetailRetry((n) => n + 1)}
+          readOnly={readOnly}
+          savingMeta={savingMeta}
+          folderTrees={folderTrees}
+          albums={albums}
+          tags={tags}
+          showFaceBoxes={showFaceBoxes}
+          onToggleFaceBoxes={() => setShowFaceBoxes((v) => !v)}
+          hoveredFaceId={hoveredFaceId}
+          onHoverFace={setHoveredFaceId}
+          editingFaceId={editingFaceId}
+          onChangeEditingFaceId={setEditingFaceId}
+          onCloseDrawer={() => setInfoOpen(false)}
+          onCloseLightbox={onClose}
+          onDetailUpdated={(refreshed) => {
+            setDetail(refreshed);
+            onItemPatched?.(refreshed);
           }}
-        >
-          <div className="w-full max-w-md rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl overflow-hidden text-xs text-zinc-200">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
-              <div className="flex items-center gap-2 font-semibold text-sm text-white">
-                <Keyboard className="w-4 h-4 text-sky-400" />
-                灯箱快捷键速查
-              </div>
-              <button
-                type="button"
-                onClick={() => setShortcutsOpen(false)}
-                className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-4 space-y-3">
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-zinc-400">
-                  浏览与幻灯片
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {[
-                    ['← / →', '上一张 / 下一张'],
-                    ['Space', '幻灯片播放 / 暂停'],
-                    ['+ / -', '放大 / 缩小照片'],
-                    ['Z / 双击', '2× 缩放 / 还原'],
-                    ['Esc', '关闭面板 / 退出灯箱'],
-                    ['?', '打开 / 关闭本速查'],
-                  ].map(([k, desc]) => (
-                    <div
-                      key={k}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-800/80"
-                    >
-                      <span className="text-zinc-300">{desc}</span>
-                      <kbd className="px-1.5 py-0.5 rounded bg-zinc-700 text-white font-mono text-[10px] shrink-0">
-                        {k}
-                      </kbd>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {!shareToken && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-zinc-400">
-                    挑片与标注
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {[
-                      ...(!readOnly
-                        ? [
-                            ['1 – 5 / 0', '打星 / 清除星级'],
-                            ['F', '收藏 / 取消收藏'],
-                            ['R / Shift+R', '顺 / 逆时针旋转 90°'],
-                            ['C', '裁剪、翻转与比例调整'],
-                            ['X / Del', '移入软件回收站'],
-                          ]
-                        : []),
-                      ['I', '开关右侧详情面板'],
-                      ['B', '开关原图人脸框'],
-                    ].map(([k, desc]) => (
-                      <div
-                        key={k}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-800/80"
-                      >
-                        <span className="text-zinc-300">{desc}</span>
-                        <kbd className="px-1.5 py-0.5 rounded bg-zinc-700 text-white font-mono text-[10px] shrink-0">
-                          {k}
-                        </kbd>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+          onApplyBatch={applyBatch}
+          onApplySingleUpdate={applySingleUpdate}
+          onMoveToFolder={onMoveToFolder}
+          onSetFolderCover={onSetFolderCover}
+          onJumpToPerson={onJumpToPerson}
+          onFindVisualSimilar={onFindVisualSimilar}
+          onMutated={onMutated}
+          onNotify={onNotify}
+        />
       )}
+
+      <LightboxShortcutsOverlay
+        open={shortcutsOpen}
+        shareToken={shareToken}
+        readOnly={readOnly}
+        onClose={() => setShortcutsOpen(false)}
+      />
     </div>
   );
 };

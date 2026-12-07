@@ -5,30 +5,11 @@ import React, {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from 'react';
-import {
-  Check,
-  ChevronsUpDown,
-  Film,
-  Heart,
-  Play,
-  Sparkles,
-  Star,
-} from 'lucide-react';
+import { Film } from 'lucide-react';
 import { api, buildFilterQuery } from '../lib/api';
-import {
-  formatDuration,
-  formatMonthLabel,
-  mediaThumbSmUrl,
-  mediaVideoPreviewUrl,
-} from '../lib/format';
-import {
-  computeJustifiedLayout,
-  type JustifiedRow,
-} from '../lib/justifiedLayout';
+import { computeJustifiedLayout } from '../lib/justifiedLayout';
 import type { TimelineGranularity } from '../lib/preferences';
-import { decodeThumbHashUrl } from '../lib/thumbhash';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import {
   buildIdIndexMap,
@@ -39,7 +20,6 @@ import {
   findRowIndexForItem,
   findVisibleBucketRange,
   findVisibleRowRange,
-  intersectMarqueeInLayout,
   materializeRowBoxes,
   mutateSkeletonInline,
   resolveAnchorCanvasY,
@@ -64,6 +44,9 @@ import {
 } from '../lib/timelineScheduler';
 import { TimelineDateOverlay } from './TimelineDateOverlay';
 import { TimelineYearOverview } from './TimelineYearOverview';
+import { TimelineCanvas } from './timeline/TimelineCanvas';
+import { TimelineScrubberOverlays } from './timeline/TimelineScrubberOverlays';
+import { useTimelineMarquee } from './timeline/useTimelineMarquee';
 import type {
   GridDensity,
   MediaFilterParams,
@@ -139,390 +122,6 @@ function getDensityConfig(
   }
   return { rowHeight: isMobile ? 140 : 210, gap: 6 };
 }
-
-function sliceVisibleRows(
-  rows: JustifiedRow[],
-  bucketBodyTop: number,
-  minAbsY: number,
-  maxAbsY: number,
-): JustifiedRow[] {
-  if (rows.length === 0) return [];
-  const relMin = minAbsY - bucketBodyTop;
-  const relMax = maxAbsY - bucketBodyTop;
-
-  let lo = 0;
-  let hi = rows.length - 1;
-  let startIdx = rows.length;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    if (rows[mid].top + rows[mid].height >= relMin) {
-      startIdx = mid;
-      hi = mid - 1;
-    } else {
-      lo = mid + 1;
-    }
-  }
-  if (startIdx >= rows.length) return [];
-
-  const visible: JustifiedRow[] = [];
-  for (let i = startIdx; i < rows.length; i++) {
-    if (rows[i].top > relMax) break;
-    visible.push(rows[i]);
-  }
-  return visible;
-}
-
-interface MediaTileProps {
-  item: MediaItem;
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  isSelected: boolean;
-  isHighlighted?: boolean;
-  selectionMode: boolean;
-  useBatchThumbCache: boolean;
-  onSelect: (id: number, shiftKey: boolean) => void;
-  onOpen: (item: MediaItem) => void;
-  onContextMenuItem?: (e: React.MouseEvent, item: MediaItem) => void;
-  onDragStartItem?: (e: React.DragEvent, id: number) => void;
-  shareToken?: string;
-}
-
-const MediaTile: React.FC<MediaTileProps> = React.memo(
-  ({
-    item,
-    left,
-    top,
-    width,
-    height,
-    isSelected,
-    isHighlighted = false,
-    selectionMode,
-    useBatchThumbCache,
-    onSelect,
-    onOpen,
-    onContextMenuItem,
-    onDragStartItem,
-    shareToken,
-  }) => {
-    const subscribeThumb = useCallback(
-      (cb: () => void) =>
-        useBatchThumbCache ? sharedSmallThumbCache.subscribe(item.id, cb) : () => {},
-      [useBatchThumbCache, item.id],
-    );
-
-    const cachedBlobUrl = useSyncExternalStore(
-      subscribeThumb,
-      () =>
-        useBatchThumbCache
-          ? sharedSmallThumbCache.getObjectUrl(item.id, item.mtimeMs)
-          : null,
-      () => null,
-    );
-
-    const pendingFallback = useSyncExternalStore(
-      subscribeThumb,
-      () =>
-        useBatchThumbCache
-          ? sharedSmallThumbCache.isPendingFallback(item.id, item.mtimeMs)
-          : true,
-      () => false,
-    );
-
-    const directUrl = useMemo(
-      () => mediaThumbSmUrl(item.id, shareToken, item.mtimeMs),
-      [item.id, shareToken, item.mtimeMs],
-    );
-
-    const alreadySeenDirect =
-      !useBatchThumbCache || pendingFallback
-        ? sharedSmallThumbCache.isDirectUrlLoaded(directUrl)
-        : false;
-
-    const [directLoaded, setDirectLoaded] = useState(alreadySeenDirect);
-    const [hoverPreview, setHoverPreview] = useState(false);
-    const hoverTimerRef = useRef<number | null>(null);
-    const longPressTimerRef = useRef<number | null>(null);
-    const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
-    const longPressFiredRef = useRef(false);
-    const thumbHashUrl = useMemo(
-      () => decodeThumbHashUrl(item.thumbhash),
-      [item.thumbhash],
-    );
-
-    useEffect(() => {
-      setDirectLoaded(sharedSmallThumbCache.isDirectUrlLoaded(directUrl));
-    }, [directUrl]);
-
-    useEffect(() => {
-      return () => {
-        if (hoverTimerRef.current !== null) {
-          window.clearTimeout(hoverTimerRef.current);
-        }
-        if (longPressTimerRef.current !== null) {
-          window.clearTimeout(longPressTimerRef.current);
-        }
-      };
-    }, []);
-
-    const cancelLongPress = useCallback(() => {
-      if (longPressTimerRef.current !== null) {
-        window.clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-      longPressStartRef.current = null;
-    }, []);
-
-    const handleDirectImgRef = useCallback(
-      (img: HTMLImageElement | null) => {
-        if (img && img.complete && img.naturalWidth > 0) {
-          sharedSmallThumbCache.markDirectUrlLoaded(directUrl);
-          setDirectLoaded(true);
-        }
-      },
-      [directUrl],
-    );
-
-    const shouldUseDirectImg = !useBatchThumbCache || (!cachedBlobUrl && pendingFallback);
-    const hasInstantImage = Boolean(cachedBlobUrl) || (shouldUseDirectImg && directLoaded);
-
-    return (
-      <div
-        data-media-tile="true"
-        draggable={!shareToken}
-        onMouseEnter={
-          item.mediaType === 'video' && !shareToken
-            ? () => {
-                if (hoverTimerRef.current !== null) {
-                  window.clearTimeout(hoverTimerRef.current);
-                }
-                hoverTimerRef.current = window.setTimeout(() => {
-                  setHoverPreview(true);
-                }, 280);
-              }
-            : undefined
-        }
-        onMouseLeave={
-          item.mediaType === 'video' && !shareToken
-            ? () => {
-                if (hoverTimerRef.current !== null) {
-                  window.clearTimeout(hoverTimerRef.current);
-                  hoverTimerRef.current = null;
-                }
-                setHoverPreview(false);
-              }
-            : undefined
-        }
-        onDragStart={
-          !shareToken && onDragStartItem
-            ? (e) => onDragStartItem(e, item.id)
-            : undefined
-        }
-        onContextMenu={
-          !shareToken && onContextMenuItem
-            ? (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (longPressFiredRef.current) return;
-                onContextMenuItem(e, item);
-              }
-            : undefined
-        }
-        onTouchStart={
-          !shareToken
-            ? (e) => {
-                if (e.touches.length !== 1 || selectionMode) {
-                  cancelLongPress();
-                  return;
-                }
-                longPressFiredRef.current = false;
-                longPressStartRef.current = {
-                  x: e.touches[0].clientX,
-                  y: e.touches[0].clientY,
-                };
-                if (longPressTimerRef.current !== null) {
-                  window.clearTimeout(longPressTimerRef.current);
-                }
-                longPressTimerRef.current = window.setTimeout(() => {
-                  longPressTimerRef.current = null;
-                  longPressFiredRef.current = true;
-                  if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-                    try {
-                      navigator.vibrate(12);
-                    } catch {
-                      // ignore unsupported vibrate
-                    }
-                  }
-                  onSelect(item.id, false);
-                }, 420);
-              }
-            : undefined
-        }
-        onTouchMove={
-          !shareToken
-            ? (e) => {
-                if (!longPressStartRef.current || e.touches.length !== 1) {
-                  cancelLongPress();
-                  return;
-                }
-                const dx = e.touches[0].clientX - longPressStartRef.current.x;
-                const dy = e.touches[0].clientY - longPressStartRef.current.y;
-                if (Math.hypot(dx, dy) > 10) {
-                  cancelLongPress();
-                }
-              }
-            : undefined
-        }
-        onTouchEnd={!shareToken ? cancelLongPress : undefined}
-        onTouchCancel={!shareToken ? cancelLongPress : undefined}
-        className={`group absolute overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800 cursor-pointer select-none transition-transform duration-150 ${
-          isSelected
-            ? 'ring-3 ring-blue-500 scale-[0.97]'
-            : isHighlighted
-              ? 'ring-3 ring-blue-400 shadow-lg shadow-blue-500/25 z-10'
-              : ''
-        }`}
-        style={{
-          left: `${left}px`,
-          top: `${top}px`,
-          width: `${width}px`,
-          height: `${height}px`,
-        }}
-        onClick={(e) => {
-          if (longPressFiredRef.current) {
-            longPressFiredRef.current = false;
-            return;
-          }
-          if (selectionMode || e.metaKey || e.ctrlKey || e.shiftKey) {
-            onSelect(item.id, e.shiftKey);
-          } else {
-            onOpen(item);
-          }
-        }}
-      >
-        <button
-          type="button"
-          aria-label={`${selectionMode ? '选择' : '打开'} ${item.filename}`}
-          className="absolute inset-0 h-full w-full focus-visible:outline focus-visible:outline-4 focus-visible:outline-offset-[-4px] focus-visible:outline-blue-500"
-        >
-          {thumbHashUrl && !hasInstantImage && (
-            <img
-              src={thumbHashUrl}
-              alt=""
-              aria-hidden="true"
-              className="absolute inset-0 w-full h-full object-cover scale-105"
-            />
-          )}
-
-          {cachedBlobUrl ? (
-            <img
-              src={cachedBlobUrl}
-              alt={item.filename}
-              decoding="async"
-              onError={() => {
-                sharedSmallThumbCache.invalidateMedia(item.id);
-              }}
-              className="w-full h-full object-cover group-hover:brightness-95"
-            />
-          ) : shouldUseDirectImg ? (
-            <img
-              ref={handleDirectImgRef}
-              src={directUrl}
-              alt={item.filename}
-              decoding="async"
-              onLoad={() => {
-                sharedSmallThumbCache.markDirectUrlLoaded(directUrl);
-                setDirectLoaded(true);
-              }}
-              onError={() => {
-                setDirectLoaded(true);
-              }}
-              className={`w-full h-full object-cover group-hover:brightness-95 ${
-                alreadySeenDirect
-                  ? 'opacity-100'
-                  : directLoaded
-                    ? 'opacity-100 transition-opacity duration-150'
-                    : 'opacity-0'
-              }`}
-            />
-          ) : null}
-        </button>
-
-        {hoverPreview && item.mediaType === 'video' && !shareToken && (
-          <video
-            src={mediaVideoPreviewUrl(item.id, item.mtimeMs)}
-            autoPlay
-            muted
-            loop
-            playsInline
-            preload="auto"
-            className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-          />
-        )}
-
-        {!shareToken && (
-          <button
-            type="button"
-            aria-label={`选择 ${item.filename}`}
-            aria-pressed={isSelected}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelect(item.id, e.shiftKey);
-            }}
-            className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-all ${
-              isSelected
-                ? 'bg-blue-600 border-blue-600 text-white opacity-100 shadow-sm'
-                : selectionMode
-                  ? 'bg-black/35 border-white/85 text-transparent opacity-100 hover:bg-black/55'
-                  : 'bg-black/35 border-white/80 text-transparent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/55'
-            }`}
-          >
-            <Check className="w-3.5 h-3.5 stroke-[3]" />
-          </button>
-        )}
-
-        <div className="absolute top-2 right-2 flex items-center gap-1 pointer-events-none">
-          {item.isMissing && (
-            <span className="px-1.5 rounded bg-black/70 text-white text-[10px]">
-              原片离线
-            </span>
-          )}
-          {item.hasLivePhoto && (
-            <span className="px-1.5 py-0.5 rounded-full bg-black/55 text-white text-[10px] font-medium flex items-center gap-0.5 backdrop-blur-xs">
-              <Sparkles className="w-2.5 h-2.5" />
-              实况
-            </span>
-          )}
-          {item.isFavorite && (
-            <span className="w-5 h-5 rounded-full bg-black/45 flex items-center justify-center">
-              <Heart className="w-3 h-3 text-rose-400 fill-rose-400" />
-            </span>
-          )}
-        </div>
-
-        <div className="absolute bottom-1.5 inset-x-2 flex items-center justify-between pointer-events-none">
-          <div className="flex items-center gap-1">
-            {item.rating > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-black/55 text-amber-300 text-[10px] flex items-center gap-0.5 backdrop-blur-xs">
-                <Star className="w-2.5 h-2.5 fill-current" />
-                {item.rating}
-              </span>
-            )}
-          </div>
-          {item.mediaType === 'video' && (
-            <span className="px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px] font-medium flex items-center gap-1 backdrop-blur-xs tabular-nums">
-              <Play className="w-2.5 h-2.5 fill-current" />
-              {formatDuration(item.durationMs)}
-            </span>
-          )}
-        </div>
-      </div>
-    );
-  },
-);
-
-MediaTile.displayName = 'MediaTile';
 
 interface ActiveMetaFlight {
   controller: AbortController;
@@ -619,7 +218,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const activeMetaFlightsRef = useRef<Set<ActiveMetaFlight>>(new Set());
   const staleMetaIdsRef = useRef<Set<number>>(new Set());
   const missingMetaIdsRef = useRef<Set<number>>(new Set());
-  const marqueeCleanupRef = useRef<(() => void) | null>(null);
   const fetchGenRef = useRef(0);
   const filterAbortRef = useRef<AbortController | null>(null);
   const prevFilterKeyRef = useRef<string | null>(null);
@@ -758,6 +356,8 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     }
     return buildIdIndexMap(skeletonIds);
   }, [skeletonIds]);
+  const idToIndexRef = useRef(idToIndex);
+  idToIndexRef.current = idToIndex;
 
   // Capture anchor BEFORE layout geometry changes (resize or density toggle)
   const prevLayoutRef = useRef<{
@@ -938,7 +538,11 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
               Math.max(0, scrollRef.current.scrollTop - headerOffset),
             );
           }
-          const idx = prev.ids.indexOf(inlineMutation.id);
+          const cachedIdx = idToIndexRef.current.get(inlineMutation.id);
+          const idx =
+            cachedIdx !== undefined && prev.ids[cachedIdx] === inlineMutation.id
+              ? cachedIdx
+              : prev.ids.indexOf(inlineMutation.id);
           if (idx === -1) return prev;
           const updated = mutateSkeletonInline(prev, new Map([[inlineMutation.id, idx]]), {
             type: 'patch',
@@ -973,6 +577,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     }
 
     if (inlineMutation.type === 'remove') {
+      const removedMediaType = itemsByIdRef.current.get(inlineMutation.id)?.mediaType;
       sharedSmallThumbCache.invalidateMedia(inlineMutation.id);
       setItemsById((prev) => {
         if (!prev.has(inlineMutation.id)) return prev;
@@ -991,11 +596,16 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
               Math.max(0, scrollRef.current.scrollTop - headerOffset),
             );
           }
-          const idx = prev.ids.indexOf(inlineMutation.id);
+          const cachedIdx = idToIndexRef.current.get(inlineMutation.id);
+          const idx =
+            cachedIdx !== undefined && prev.ids[cachedIdx] === inlineMutation.id
+              ? cachedIdx
+              : prev.ids.indexOf(inlineMutation.id);
           if (idx === -1) return prev;
           const updated = mutateSkeletonInline(prev, new Map([[inlineMutation.id, idx]]), {
             type: 'remove',
             id: inlineMutation.id,
+            mediaType: removedMediaType,
           });
           return updated ?? prev;
         }
@@ -2119,144 +1729,15 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const onReplaceSelectionRef = useRef(onReplaceSelection);
   onReplaceSelectionRef.current = onReplaceSelection;
 
-  const [marqueeRect, setMarqueeRect] = useState<{
-    left: number;
-    top: number;
-    width: number;
-    height: number;
-  } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      marqueeCleanupRef.current?.();
-      marqueeCleanupRef.current = null;
-    };
-  }, []);
-
-  const handleMouseDownMarquee = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (e.button !== 0 || shareToken || !onReplaceSelectionRef.current) return;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.closest('button, a, input, textarea, select') ||
-        (target?.closest('[data-media-tile="true"]') && !e.altKey)
-      ) {
-        return;
-      }
-
-      marqueeCleanupRef.current?.();
-      const startRect = canvas.getBoundingClientRect();
-      const startX = e.clientX - startRect.left;
-      const startY = e.clientY - startRect.top;
-      const additive = e.shiftKey || e.metaKey || e.ctrlKey;
-      const baseIds = additive
-        ? new Set(selectedIdsRef.current)
-        : new Set<number>();
-      let activated = false;
-      let rafId: number | null = null;
-      let latestEv: MouseEvent | null = null;
-      let lastCommitted: Set<number> = selectedIdsRef.current;
-
-      const processMove = () => {
-        rafId = null;
-        const ev = latestEv;
-        const curCanvas = canvasRef.current;
-        if (!ev || !curCanvas) return;
-        const rect = curCanvas.getBoundingClientRect();
-        const curX = ev.clientX - rect.left;
-        const curY = ev.clientY - rect.top;
-
-        if (!activated && Math.hypot(curX - startX, curY - startY) < 6) {
-          return;
-        }
-        activated = true;
-
-        const minX = Math.min(startX, curX);
-        const maxX = Math.max(startX, curX);
-        const minY = Math.min(startY, curY);
-        const maxY = Math.max(startY, curY);
-
-        setMarqueeRect({
-          left: Math.max(0, minX),
-          top: Math.max(0, minY),
-          width: Math.max(0, maxX - Math.max(0, minX)),
-          height: Math.max(0, maxY - Math.max(0, minY)),
-        });
-
-        const nextSet = new Set(baseIds);
-        const curFullLayout = fullLayoutRef.current;
-        const curSkel = skeletonRef.current;
-        if (curFullLayout && curSkel && curSkel.header.mode === 'full') {
-          const hitIds = intersectMarqueeInLayout(
-            curFullLayout,
-            curSkel.ids,
-            curSkel.ratios,
-            minX,
-            maxX,
-            minY,
-            maxY,
-          );
-          for (const id of hitIds) nextSet.add(id);
-        } else {
-          for (const bp of fallbackPositionsRef.current) {
-            if (bp.top + bp.height < minY || bp.top > maxY || !bp.layout) continue;
-            for (const row of bp.layout.rows) {
-              const absRowTop = bp.top + bp.headerHeight + row.top;
-              const absRowBottom = absRowTop + row.height;
-              if (absRowBottom < minY || absRowTop > maxY) continue;
-              for (const box of row.boxes) {
-                if (box.left + box.width >= minX && box.left <= maxX) {
-                  nextSet.add(box.item.id);
-                }
-              }
-            }
-          }
-        }
-        let changed = nextSet.size !== lastCommitted.size;
-        if (!changed) {
-          for (const id of nextSet) {
-            if (!lastCommitted.has(id)) {
-              changed = true;
-              break;
-            }
-          }
-        }
-        if (changed) {
-          lastCommitted = nextSet;
-          onReplaceSelectionRef.current?.(nextSet);
-        }
-      };
-
-      const onMouseMove = (ev: MouseEvent) => {
-        latestEv = ev;
-        if (rafId === null) {
-          rafId = window.requestAnimationFrame(processMove);
-        }
-      };
-
-      const cleanup = () => {
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
-      };
-
-      const onMouseUp = () => {
-        cleanup();
-        marqueeCleanupRef.current = null;
-        setMarqueeRect(null);
-      };
-
-      marqueeCleanupRef.current = cleanup;
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
-    },
-    [shareToken],
-  );
+  const { marqueeRect, handleMouseDownMarquee } = useTimelineMarquee({
+    canvasRef,
+    shareToken,
+    selectedIdsRef,
+    onReplaceSelectionRef,
+    fullLayoutRef,
+    skeletonRef,
+    fallbackPositionsRef,
+  });
 
   const handleDragStartItem = useCallback((e: React.DragEvent, id: number) => {
     const sel = selectedIdsRef.current;
@@ -2390,438 +1871,61 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             onOpenMonth={handleDrillDownFromYear}
           />
         ) : (
-          <div
-            ref={canvasRef}
-            className="relative w-full"
-            style={{ height: `${totalCanvasHeight}px` }}
-          >
-            {marqueeRect && marqueeRect.width > 2 && marqueeRect.height > 2 && (
-              <div
-                className="absolute z-30 border-2 border-blue-500 bg-blue-500/15 rounded-xs pointer-events-none"
-                style={{
-                  left: `${marqueeRect.left}px`,
-                  top: `${marqueeRect.top}px`,
-                  width: `${marqueeRect.width}px`,
-                  height: `${marqueeRect.height}px`,
-                }}
-              />
-            )}
-
-            {isFullSkeletonMode && skeleton ? (
-              <>
-                {renderedSkeletonBuckets.map((span) => {
-                  let allSelected = span.itemEnd > span.itemStart;
-                  if (allSelected && selectedIds.size < span.itemEnd - span.itemStart) {
-                    allSelected = false;
-                  } else if (allSelected) {
-                    for (let i = span.itemStart; i < span.itemEnd; i++) {
-                      if (!selectedIds.has(skeleton.ids[i])) {
-                        allSelected = false;
-                        break;
-                      }
-                    }
-                  }
-
-                  return (
-                    <div
-                      key={span.bucket.bucket}
-                      className="absolute left-0 right-0 flex items-center justify-between group"
-                      style={{
-                        top: `${span.top}px`,
-                        height: `${HEADER_HEIGHT}px`,
-                      }}
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <h2 className="text-sm sm:text-base font-semibold tracking-tight">
-                          {formatMonthLabel(span.bucket.bucket)}
-                        </h2>
-                        <span className="text-xs text-zinc-400 tabular-nums">
-                          {span.bucket.count} 项
-                        </span>
-                      </div>
-
-                      {!shareToken && span.itemEnd > span.itemStart && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const monthIds = Array.from(
-                              skeleton.ids.subarray(span.itemStart, span.itemEnd),
-                            );
-                            onSelectMultiple(monthIds, !allSelected);
-                          }}
-                          className={`text-xs px-2.5 py-1 rounded-lg transition-opacity ${
-                            allSelected
-                              ? 'opacity-100 bg-blue-50 text-blue-600 dark:bg-blue-500/20 dark:text-blue-300'
-                              : selectionMode
-                                ? 'opacity-100 bg-zinc-100/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-300'
-                                : 'opacity-0 group-hover:opacity-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
-                          }`}
-                        >
-                          {span.bucket.bucket.includes('~')
-                            ? allSelected
-                              ? '取消全选'
-                              : '全选本组'
-                            : activeGranularity === 'day'
-                              ? allSelected
-                                ? '取消本日全选'
-                                : '全选本日'
-                              : allSelected
-                                ? '取消本月全选'
-                                : '全选本月'}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {renderedSkeletonRows.map((box) => {
-                  const item = itemsById.get(box.id);
-                  if (!item) {
-                    const isSelected = selectedIds.has(box.id);
-                    return (
-                      <div
-                        key={box.id}
-                        data-media-tile="true"
-                        className={`absolute overflow-hidden rounded-lg bg-zinc-200/80 dark:bg-zinc-800/80 ${
-                          isSelected ? 'ring-3 ring-blue-500 scale-[0.97]' : ''
-                        }`}
-                        style={{
-                          left: `${box.left}px`,
-                          top: `${box.top}px`,
-                          width: `${box.width}px`,
-                          height: `${box.height}px`,
-                        }}
-                      />
-                    );
-                  }
-                  return (
-                    <MediaTile
-                      key={item.id}
-                      item={item}
-                      left={box.left}
-                      top={box.top}
-                      width={box.width}
-                      height={box.height}
-                      isSelected={selectedIds.has(item.id)}
-                      isHighlighted={highlightedId === item.id}
-                      selectionMode={selectionMode}
-                      useBatchThumbCache={useBatchThumbCache}
-                      onSelect={handleSelectTile}
-                      onOpen={handleOpenTile}
-                      onContextMenuItem={
-                        onContextMenuTile ? handleContextMenuTile : undefined
-                      }
-                      onDragStartItem={handleDragStartItem}
-                      shareToken={shareToken}
-                    />
-                  );
-                })}
-              </>
-            ) : (
-              visibleFallbackEntries.map((bp) => {
-                const items = bp.items;
-                const layout = bp.layout;
-                const monthIds =
-                  fallbackMonthSelectionsRef.current.get(bp.bucket.bucket) ??
-                  (items?.length === bp.bucket.count
-                    ? items.map((it) => it.id)
-                    : []);
-                const allBucketSelected =
-                  monthIds.length > 0 &&
-                  monthIds.every((id) => selectedIds.has(id));
-                const visibleRows = layout
-                  ? sliceVisibleRows(
-                      layout.rows,
-                      bp.top + bp.headerHeight,
-                      minVisibleY,
-                      maxVisibleY,
-                    )
-                  : [];
-
-                return (
-                  <section
-                    key={bp.key}
-                    className="absolute left-0 right-0"
-                    style={{
-                      top: `${bp.top}px`,
-                      height: `${bp.height}px`,
-                    }}
-                  >
-                    {bp.headerHeight > 0 && (
-                      <div
-                        className="flex items-center justify-between group"
-                        style={{ height: `${HEADER_HEIGHT}px` }}
-                      >
-                        <div className="flex items-center gap-2.5">
-                          <h2 className="text-sm sm:text-base font-semibold tracking-tight">
-                            {formatMonthLabel(bp.bucket.bucket)}
-                          </h2>
-                          <span className="text-xs text-zinc-400 tabular-nums">
-                            {bp.bucket.count} 项
-                          </span>
-                        </div>
-
-                        {!shareToken && items && items.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void collectFallbackSelection(
-                                [bp.bucket.bucket],
-                                (ids) =>
-                                  onSelectMultiple(
-                                    ids,
-                                    !ids.every((id) =>
-                                      selectedIdsRef.current.has(id),
-                                    ),
-                                  ),
-                              )
-                            }
-                            className={`text-xs px-2.5 py-1 rounded-lg transition-opacity ${
-                              allBucketSelected
-                                ? 'opacity-100 bg-blue-50 text-blue-600 dark:bg-blue-500/20 dark:text-blue-300'
-                                : selectionMode
-                                  ? 'opacity-100 bg-zinc-100/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-300'
-                                  : 'opacity-0 group-hover:opacity-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
-                            }`}
-                          >
-                            {bp.bucket.bucket.includes('~')
-                              ? allBucketSelected
-                                ? '取消全选'
-                                : '全选本组'
-                              : allBucketSelected
-                                ? '取消本月全选'
-                                : '全选本月'}
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {layout ? (
-                      <div
-                        className="relative"
-                        style={{ height: `${layout.totalHeight}px` }}
-                      >
-                        {visibleRows.map((row) =>
-                          row.boxes.map((box) => (
-                            <MediaTile
-                              key={box.item.id}
-                              item={box.item}
-                              left={box.left}
-                              top={row.top}
-                              width={box.width}
-                              height={box.height}
-                              isSelected={selectedIds.has(box.item.id)}
-                              isHighlighted={highlightedId === box.item.id}
-                              selectionMode={selectionMode}
-                              useBatchThumbCache={false}
-                              onSelect={handleSelectTile}
-                              onOpen={handleOpenTile}
-                              onContextMenuItem={
-                                onContextMenuTile
-                                  ? handleContextMenuTile
-                                  : undefined
-                              }
-                              onDragStartItem={handleDragStartItem}
-                              shareToken={shareToken}
-                            />
-                          )),
-                        )}
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 opacity-40">
-                        {Array.from({
-                          length: Math.min(10, bp.bucket.count),
-                        }).map((_, i) => (
-                          <div
-                            key={i}
-                            className="aspect-[4/3] rounded-lg bg-zinc-200 dark:bg-zinc-800"
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </section>
-                );
-              })
-            )}
-          </div>
+          <TimelineCanvas
+            canvasRef={canvasRef}
+            totalCanvasHeight={totalCanvasHeight}
+            headerHeight={HEADER_HEIGHT}
+            marqueeRect={marqueeRect}
+            isFullSkeletonMode={isFullSkeletonMode}
+            skeleton={skeleton}
+            renderedSkeletonBuckets={renderedSkeletonBuckets}
+            renderedSkeletonRows={renderedSkeletonRows}
+            visibleFallbackEntries={visibleFallbackEntries}
+            itemsById={itemsById}
+            selectedIds={selectedIds}
+            selectedIdsRef={selectedIdsRef}
+            fallbackMonthSelectionsRef={fallbackMonthSelectionsRef}
+            highlightedId={highlightedId}
+            selectionMode={selectionMode}
+            useBatchThumbCache={useBatchThumbCache}
+            isDayGranularity={activeGranularity === 'day'}
+            shareToken={shareToken}
+            minVisibleY={minVisibleY}
+            maxVisibleY={maxVisibleY}
+            hasContextMenu={Boolean(onContextMenuTile)}
+            onSelectMultiple={onSelectMultiple}
+            onCollectFallbackSelection={collectFallbackSelection}
+            onSelectTile={handleSelectTile}
+            onOpenTile={handleOpenTile}
+            onContextMenuTile={handleContextMenuTile}
+            onDragStartItem={handleDragStartItem}
+          />
         )}
       </div>
 
-      {showScrubberRail && (
-        <div
-          ref={railRef}
-          data-timeline-scrubber="desktop"
-          className="hidden sm:flex w-11 shrink-0 relative flex-col justify-between py-4 select-none cursor-ns-resize border-l border-zinc-200/50 dark:border-zinc-800/50 bg-white/50 dark:bg-[#0f1115]/50"
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            scrubberActiveRef.current = true;
-            setScrubberActive(true);
-            jumpToRailPosition(e.clientY, railRef.current);
-          }}
-          onPointerMove={(e) => {
-            if (scrubberActiveRef.current) {
-              jumpToRailPosition(e.clientY, railRef.current);
-            } else {
-              const hovered = resolveRailLabel(e.clientY, railRef.current);
-              setRailHoverLabel(
-                hovered
-                  ? { bucket: hovered.bucket, count: hovered.count, y: hovered.y }
-                  : null,
-              );
-            }
-          }}
-          onPointerLeave={() => {
-            if (!scrubberActiveRef.current) setRailHoverLabel(null);
-          }}
-          onPointerUp={() => {
-            scrubberActiveRef.current = false;
-            setScrubberActive(false);
-            setScrubberLabel(null);
-          }}
-          onPointerCancel={() => {
-            scrubberActiveRef.current = false;
-            setScrubberActive(false);
-            setScrubberLabel(null);
-          }}
-        >
-          {/* Live current scroll-position indicator pill */}
-          <div
-            data-scrubber-thumb="true"
-            className={`absolute left-0.5 w-1.5 h-5 rounded-full transition-colors pointer-events-none ${
-              scrubberActive
-                ? 'bg-blue-600 shadow-sm shadow-blue-500/40 scale-y-110'
-                : 'bg-blue-500/80 dark:bg-blue-400/80'
-            }`}
-            style={{
-              top: `calc(${2 + scrollFraction * 94}% - 10px)`,
-            }}
-          />
-
-          {!scrubberActive && railHoverLabel && (
-            <div
-              className="absolute left-0.5 w-1.5 h-1.5 rounded-full bg-zinc-400 dark:bg-zinc-500 pointer-events-none"
-              style={{ top: `${railHoverLabel.y - 3}px` }}
-            />
-          )}
-
-          {yearMarkers.map((ym) => (
-            <div
-              key={ym.year}
-              className="absolute right-1.5 text-[10px] font-medium text-zinc-400 tabular-nums pointer-events-none"
-              style={{
-                top: `calc(${Math.min(94, Math.max(2, ym.fraction * 100))}%)`,
-              }}
-            >
-              {ym.year}
-            </div>
-          ))}
-
-          {activeBubble && (
-            <div
-              data-scrubber-bubble="true"
-              className="absolute right-13 z-40 px-3 py-1.5 rounded-xl bg-zinc-900/95 text-white dark:bg-zinc-100/95 dark:text-zinc-900 shadow-lg text-xs font-medium whitespace-nowrap pointer-events-none -translate-y-1/2"
-              style={{ top: `${activeBubble.y}px` }}
-            >
-              {formatMonthLabel(activeBubble.bucket)} · {activeBubble.count} 项
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Mobile auto-hiding edge touch scrubber */}
-      {showMobileScrubber && (
-        <div
-          ref={mobileRailRef}
-          data-timeline-scrubber="mobile"
-          className="sm:hidden absolute top-3 bottom-18 right-0 w-10 z-20 pointer-events-none select-none"
-        >
-          <div
-            role="slider"
-            aria-label="快速时间轴滑块"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(scrollFraction * 100)}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              e.currentTarget.setPointerCapture(e.pointerId);
-              scrubberActiveRef.current = true;
-              setScrubberActive(true);
-              setMobileThumbVisible(true);
-              jumpToRailPosition(e.clientY, mobileRailRef.current);
-            }}
-            onPointerMove={(e) => {
-              if (!scrubberActiveRef.current) return;
-              jumpToRailPosition(e.clientY, mobileRailRef.current);
-            }}
-            onPointerUp={() => {
-              scrubberActiveRef.current = false;
-              setScrubberActive(false);
-              setScrubberLabel(null);
-            }}
-            onPointerCancel={() => {
-              scrubberActiveRef.current = false;
-              setScrubberActive(false);
-              setScrubberLabel(null);
-            }}
-            className={`absolute right-0 w-7 h-11 rounded-l-xl border border-r-0 border-zinc-200/90 dark:border-zinc-700/90 bg-white/92 dark:bg-zinc-900/92 backdrop-blur-md shadow-lg flex items-center justify-center text-zinc-600 dark:text-zinc-300 touch-none transition-opacity duration-200 -translate-y-1/2 ${
-              scrubberActive || mobileThumbVisible
-                ? 'opacity-100 pointer-events-auto'
-                : 'opacity-0 pointer-events-none'
-            }`}
-            style={{
-              top: `${Math.min(94, Math.max(6, scrollFraction * 100))}%`,
-            }}
-          >
-            <ChevronsUpDown className="w-3.5 h-3.5" />
-          </div>
-
-          {scrubberActive && scrubberLabel && (
-            <div
-              data-mobile-scrubber-bubble="true"
-              className="absolute right-11 z-40 px-3 py-1.5 rounded-xl bg-zinc-900/95 text-white dark:bg-zinc-100/95 dark:text-zinc-900 shadow-lg text-xs font-semibold whitespace-nowrap pointer-events-none -translate-y-1/2"
-              style={{ top: `${scrubberLabel.y}px` }}
-            >
-              {formatMonthLabel(scrubberLabel.bucket)} · {scrubberLabel.count} 项
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Floating bottom-centered glass Year / Month / Day segmented pill */}
-      {!loadingIndex && !indexError && buckets.length > 0 && (
-        <div
-          role="tablist"
-          aria-label="时间轴分组粒度"
-          data-timeline-granularity-bar="true"
-          className="absolute bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-lg"
-        >
-          {(
-            [
-              { id: 'year', label: '年' },
-              { id: 'month', label: '月' },
-              { id: 'day', label: '日' },
-            ] as Array<{ id: TimelineGranularity; label: string }>
-          ).map((opt) => {
-            const active = activeGranularity === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => handleSwitchGranularity(opt.id)}
-                className={`px-3.5 py-1 rounded-full text-xs font-medium transition-all ${
-                  active
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <TimelineScrubberOverlays
+        showScrubberRail={showScrubberRail}
+        railRef={railRef}
+        showMobileScrubber={showMobileScrubber}
+        mobileRailRef={mobileRailRef}
+        scrubberActiveRef={scrubberActiveRef}
+        scrubberActive={scrubberActive}
+        setScrubberActive={setScrubberActive}
+        scrubberLabel={scrubberLabel}
+        setScrubberLabel={setScrubberLabel}
+        railHoverLabel={railHoverLabel}
+        setRailHoverLabel={setRailHoverLabel}
+        activeBubble={activeBubble}
+        scrollFraction={scrollFraction}
+        yearMarkers={yearMarkers}
+        mobileThumbVisible={mobileThumbVisible}
+        setMobileThumbVisible={setMobileThumbVisible}
+        jumpToRailPosition={jumpToRailPosition}
+        resolveRailLabel={resolveRailLabel}
+        showGranularityBar={!loadingIndex && !indexError && buckets.length > 0}
+        activeGranularity={activeGranularity}
+        onSwitchGranularity={handleSwitchGranularity}
+      />
     </div>
   );
 };

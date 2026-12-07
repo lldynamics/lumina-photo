@@ -1,11 +1,11 @@
 import { HistoricalDateFields } from './HistoricalDateFields';
 import { historicalDateDraft, historicalDatePatch } from '../lib/historicalDates';
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarClock, Clock, MapPin, X } from 'lucide-react';
+import { CalendarClock, Clock, MapPin } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatFullDateTime, toDatetimeLocalValue } from '../lib/format';
 import type { MediaItem } from '../lib/types';
+import { ErrorBanner, ModalShell } from './shared/ModalShell';
 
 interface BatchDateModalProps {
   open: boolean;
@@ -80,10 +80,6 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
     return sampleItem.takenAt;
   }, [sampleItem, mode, totalOffsetMinutes, explicitDate]);
 
-  const modalRef = useModalFocus(open && mediaIds.length > 0, () => {
-    if (!saving) onClose();
-  });
-
   if (!open || mediaIds.length === 0) return null;
 
   const handleApplyPreset = (totalMins: number) => {
@@ -130,29 +126,19 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
   };
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="批量修正拍摄时间与地点" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="flex max-h-[92dvh] w-full max-w-lg flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <CalendarClock className="w-5 h-5 text-blue-500" />
-            <div>
-              <h2 className="text-base font-semibold">
-                批量修正拍摄时间与地点（已选 {mediaIds.length} 项）
-              </h2>
-              <p className="text-xs text-zinc-500">
-                可调整记录时间、标注老照片年代或批量补充地点
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+    <ModalShell
+      open={open && mediaIds.length > 0}
+      onClose={onClose}
+      onEscape={() => {
+        if (!saving) onClose();
+      }}
+      ariaLabel="批量修正拍摄时间与地点"
+      title={`批量修正拍摄时间与地点（已选 ${mediaIds.length} 项）`}
+      subtitle="可调整记录时间、标注老照片年代或批量补充地点"
+      icon={<CalendarClock className="w-5 h-5 text-blue-500" />}
+      maxWidthClass="max-w-lg"
+      maxHeightClass="max-h-[92dvh]"
+    >
 
         <form onSubmit={handleSubmit} className="min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
           {/* Mode tabs */}
@@ -305,11 +291,7 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
             )}
           </div>
 
-          {error && (
-            <div className="text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-              {error}
-            </div>
-          )}
+          <ErrorBanner message={error} />
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button
@@ -328,7 +310,6 @@ export const BatchDateModal: React.FC<BatchDateModalProps> = ({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

@@ -1,3 +1,4 @@
+import { galleryReadUrl } from './gallerySession';
 import { describePeriod, parsePeriodKey } from '../../../server/src/dateEstimate';
 import type { BatchActionResult, MediaItem, TrashRestoreIssue } from './types';
 
@@ -91,8 +92,8 @@ export function mediaThumbSmUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/thumb/sm`
     : `/api/media/${id}/thumb/sm`;
-  if (!shareToken) return `${base}?access=2${versionMs ? '&v=' + versionMs : ''}`;
-  return versionMs ? `${base}?v=${versionMs}` : base;
+  if (!shareToken) return galleryReadUrl(`${base}?access=2${versionMs ? '&v=' + versionMs : ''}`);
+  return galleryReadUrl(versionMs ? `${base}?v=${versionMs}` : base);
 }
 
 export function mediaThumbLgUrl(
@@ -103,8 +104,8 @@ export function mediaThumbLgUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/thumb/lg`
     : `/api/media/${id}/thumb/lg`;
-  if (!shareToken) return `${base}?access=2${versionMs ? '&v=' + versionMs : ''}`;
-  return versionMs ? `${base}?v=${versionMs}` : base;
+  if (!shareToken) return galleryReadUrl(`${base}?access=2${versionMs ? '&v=' + versionMs : ''}`);
+  return galleryReadUrl(versionMs ? `${base}?v=${versionMs}` : base);
 }
 
 export function mediaOriginalUrl(
@@ -121,7 +122,7 @@ export function mediaOriginalUrl(
   if (versionMs && !shareToken) params.set('v', String(versionMs));
   if (!shareToken) params.set('access', '2');
   const qs = params.toString();
-  return qs ? `${base}?${qs}` : base;
+  return galleryReadUrl(qs ? `${base}?${qs}` : base);
 }
 
 export function mediaVideoUrl(
@@ -133,13 +134,13 @@ export function mediaVideoUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/video`
     : `/api/media/${id}/video`;
-  if (!transcode) return shareToken ? base : `${base}?access=2`;
+  if (!transcode) return galleryReadUrl(shareToken ? base : `${base}?access=2`);
   const qs = new URLSearchParams({ transcode: '1' });
   if (typeof startSec === 'number' && startSec > 0) {
     qs.set('start', startSec.toFixed(1));
   }
   if (!shareToken) qs.set('access', '2');
-  return `${base}?${qs.toString()}`;
+  return galleryReadUrl(`${base}?${qs.toString()}`);
 }
 
 export function mediaLiveVideoUrl(
@@ -150,29 +151,29 @@ export function mediaLiveVideoUrl(
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/live-video`
     : `/api/media/${id}/live-video`;
-  if (!opts) return shareToken ? base : `${base}?access=2`;
+  if (!opts) return galleryReadUrl(shareToken ? base : `${base}?access=2`);
   const params = new URLSearchParams();
   if (opts.download) params.set('download', '1');
   if (opts.transcode) params.set('transcode', '1');
   if (opts.versionMs && !shareToken) params.set('v', String(opts.versionMs));
   if (!shareToken) params.set('access', '2');
   const qs = params.toString();
-  return qs ? `${base}?${qs}` : base;
+  return galleryReadUrl(qs ? `${base}?${qs}` : base);
 }
 
 export function mediaLiveBundleUrl(id: number, shareToken?: string): string {
-  return shareToken
+  return galleryReadUrl(shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/live-bundle`
-    : `/api/media/${id}/live-bundle`;
+    : `/api/media/${id}/live-bundle`);
 }
 
 export function faceThumbUrl(faceId: number): string {
-  return `/api/faces/${faceId}/thumb?access=2`;
+  return galleryReadUrl(`/api/faces/${faceId}/thumb?access=2`);
 }
 
 export function mediaVideoPreviewUrl(id: number, versionMs?: number): string {
   const base = `/api/media/${id}/video-preview`;
-  return `${base}?access=2${versionMs ? '&v=' + versionMs : ''}`;
+  return galleryReadUrl(`${base}?access=2${versionMs ? '&v=' + versionMs : ''}`);
 }
 
 export function svgToDataUrl(svg: string): string {

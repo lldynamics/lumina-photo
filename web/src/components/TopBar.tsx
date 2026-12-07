@@ -36,6 +36,7 @@ import type {
   TagItem,
   UserRole,
 } from '../lib/types';
+import { DensitySelector } from './shared/DensitySelector';
 
 interface TopBarProps {
   title: string;
@@ -830,28 +831,11 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
           )}
 
-        <div className="hidden sm:flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 rounded-xl text-[11px]">
-          {(
-            [
-              { id: 'compact', label: '紧凑' },
-              { id: 'standard', label: '标准' },
-              { id: 'comfortable', label: '舒适' },
-            ] as Array<{ id: GridDensity; label: string }>
-          ).map((d) => (
-            <button
-              key={d.id}
-              type="button"
-              onClick={() => onDensityChange(d.id)}
-              className={`px-2 py-1 rounded-lg transition-colors ${
-                density === d.id
-                  ? 'bg-white dark:bg-zinc-700 font-medium shadow-xs'
-                  : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              {d.label}
-            </button>
-          ))}
-        </div>
+        <DensitySelector
+          density={density}
+          onChange={onDensityChange}
+          className="hidden sm:flex"
+        />
 
         <button
           type="button"
@@ -960,28 +944,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             截屏
           </button>
 
-          <div className="flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 rounded-xl text-[11px]">
-            {(
-              [
-                { id: 'compact', label: '紧凑' },
-                { id: 'standard', label: '标准' },
-                { id: 'comfortable', label: '舒适' },
-              ] as Array<{ id: GridDensity; label: string }>
-            ).map((d) => (
-              <button
-                key={d.id}
-                type="button"
-                onClick={() => onDensityChange(d.id)}
-                className={`px-2 py-1 rounded-lg transition-colors ${
-                  density === d.id
-                    ? 'bg-white dark:bg-zinc-700 font-medium shadow-xs'
-                    : 'text-zinc-500 dark:text-zinc-400'
-                }`}
-              >
-                {d.label}
-              </button>
-            ))}
-          </div>
+          <DensitySelector density={density} onChange={onDensityChange} />
 
           <button
             type="button"

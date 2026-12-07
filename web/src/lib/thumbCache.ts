@@ -229,15 +229,24 @@ export class SmallThumbCache {
 
   invalidateMedia(id: number): void {
     const prevKey = this.idToKey.get(id);
-    if (prevKey) {
-      this.deleteKey(prevKey);
-    }
+    const removed = prevKey ? this.removeKey(prevKey) : null;
     this.pendingById.delete(id);
     this.deniedById.delete(id);
     this.notifyIds([id]);
+    if (removed) {
+      this.safeRevokeUrl(removed.objectUrl);
+    }
   }
 
-  private deleteKey(key: string): number | null {
+  private safeRevokeUrl(url: string): void {
+    try {
+      this.revokeObjectUrl(url);
+    } catch {
+      // ignore revoke errors
+    }
+  }
+
+  private removeKey(key: string): { id: number; objectUrl: string } | null {
     const entry = this.entries.get(key);
     if (!entry) return null;
     this.entries.delete(key);
@@ -245,12 +254,14 @@ export class SmallThumbCache {
       this.idToKey.delete(entry.id);
     }
     this.totalBytes = Math.max(0, this.totalBytes - entry.byteLength);
-    try {
-      this.revokeObjectUrl(entry.objectUrl);
-    } catch {
-      // ignore revoke errors
-    }
-    return entry.id;
+    return { id: entry.id, objectUrl: entry.objectUrl };
+  }
+
+  private deleteKey(key: string): number | null {
+    const removed = this.removeKey(key);
+    if (!removed) return null;
+    this.safeRevokeUrl(removed.objectUrl);
+    return removed.id;
   }
 
   private evictIfNeeded(): void {
@@ -278,6 +289,7 @@ export class SmallThumbCache {
     }
 
     const evictedSubscribedIds: number[] = [];
+    const mountedUrlsToRevoke: string[] = [];
 
     farCandidates.sort((a, b) => b.distance - a.distance || a.seq - b.seq);
     for (const cand of farCandidates) {
@@ -287,10 +299,9 @@ export class SmallThumbCache {
       this.deleteKey(cand.key);
     }
 
-    // Hard safety cap: if still over 1.25x byte budget or maxEntries, evict oldest unmounted near entries first,
-    // and only evict mounted entries as a last resort (notifying them so they never hold revoked blob: URLs)
-    const hardByteCap = Math.round(this.maxBytes * 1.25);
-    if (this.totalBytes > hardByteCap || this.entries.size > this.maxEntries) {
+    // Evict oldest unmounted near entries whenever budget is still exceeded so we don't thrash
+    // in the [maxBytes, hardByteCap] band, while protecting mounted entries up to hardByteCap.
+    if (this.totalBytes > this.maxBytes || this.entries.size > this.maxEntries) {
       nearUnmounted.sort((a, b) => a.seq - b.seq);
       for (const cand of nearUnmounted) {
         if (this.totalBytes <= targetBytes && this.entries.size <= targetEntries) {
@@ -300,21 +311,28 @@ export class SmallThumbCache {
       }
     }
 
+    const hardByteCap = Math.round(this.maxBytes * 1.25);
     if (this.totalBytes > hardByteCap || this.entries.size > this.maxEntries) {
       nearMounted.sort((a, b) => a.seq - b.seq);
       for (const cand of nearMounted) {
         if (this.totalBytes <= this.maxBytes && this.entries.size <= this.maxEntries) {
           break;
         }
-        const evictedId = this.deleteKey(cand.key);
-        if (evictedId !== null && this.listenersById.has(evictedId)) {
-          evictedSubscribedIds.push(evictedId);
+        const removed = this.removeKey(cand.key);
+        if (removed) {
+          mountedUrlsToRevoke.push(removed.objectUrl);
+          if (this.listenersById.has(removed.id)) {
+            evictedSubscribedIds.push(removed.id);
+          }
         }
       }
     }
 
     if (evictedSubscribedIds.length > 0) {
       this.notifyIds(evictedSubscribedIds);
+    }
+    for (const url of mountedUrlsToRevoke) {
+      this.safeRevokeUrl(url);
     }
   }
 
@@ -434,13 +452,7 @@ export class SmallThumbCache {
     this.epoch += 1;
     this.abortAllInFlight();
     const touchedIds = Array.from(this.listenersById.keys());
-    for (const entry of this.entries.values()) {
-      try {
-        this.revokeObjectUrl(entry.objectUrl);
-      } catch {
-        // ignore
-      }
-    }
+    const urlsToRevoke = Array.from(this.entries.values(), (entry) => entry.objectUrl);
     this.entries.clear();
     this.idToKey.clear();
     this.pendingById.clear();
@@ -449,6 +461,9 @@ export class SmallThumbCache {
     this.totalBytes = 0;
     if (touchedIds.length > 0) {
       this.notifyIds(touchedIds);
+    }
+    for (const url of urlsToRevoke) {
+      this.safeRevokeUrl(url);
     }
   }
 }

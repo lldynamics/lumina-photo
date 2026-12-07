@@ -1,4 +1,3 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useCallback, useEffect, useState } from 'react';
 import { isUnencryptedRemoteUrl } from '../lib/shareUrl';
 import {
@@ -11,7 +10,6 @@ import {
   Trash2,
   UserCheck,
   Users,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import type {
@@ -20,6 +18,7 @@ import type {
   Library,
   UserRole,
 } from '../lib/types';
+import { ModalShell } from './shared/ModalShell';
 
 interface AdminLoginGateProps {
   authStatus?: AuthStatusResponse | null;
@@ -55,7 +54,7 @@ export const AdminLoginGate: React.FC<AdminLoginGateProps> = ({
   };
 
   const adminPasscodeMissingOnLan = Boolean(
-    !memberMode && authStatus?.hasUsers && !authStatus?.hasPasscode,
+    !memberMode && authStatus && !authStatus.isLoopback && !authStatus.hasPasscode,
   );
 
   return (
@@ -84,6 +83,9 @@ export const AdminLoginGate: React.FC<AdminLoginGateProps> = ({
           </div>
         )}
 
+        {!memberMode && authStatus?.isLoopback && !authStatus.hasPasscode && (
+          <p className="text-xs">首次登录请使用相册数据目录中 .owner-access 文件的内容作为口令。默认位置为用户主目录下的 .lumina-photo 文件夹。</p>
+        )}
         {(authStatus?.hasUsers || memberMode) && (
           <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-xl text-xs">
             <button
@@ -220,7 +222,7 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
 
   const isAdmin = (authStatus?.currentUser?.role ?? 'admin') === 'admin' && authStatus?.currentUser?.allowedLibraryIds == null;
   const needCurrentPasscode = Boolean(
-    authStatus?.hasPasscode && !authStatus?.isLoopback,
+    authStatus?.hasPasscode,
   );
 
   const loadUsers = useCallback(async () => {
@@ -248,16 +250,12 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
     }
   }, [open, authStatus, isAdmin, loadUsers]);
 
-  const modalRef = useModalFocus(open && !embedded, () => {
-    if (!saving && !savingEdit) onClose();
-  });
-
   if (!open) return null;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (needCurrentPasscode && !currentPasscode.trim()) {
-      setError('局域网修改安全设置前请先输入当前管理员口令');
+      setError('修改安全设置前请先输入当前管理员口令');
       return;
     }
     setSaving(true);
@@ -289,7 +287,7 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
 
   const handleClearPasscode = async () => {
     if (needCurrentPasscode && !currentPasscode.trim()) {
-      setError('局域网关闭管理员口令保护前请先输入当前管理员口令');
+      setError('关闭管理员口令保护前请先输入当前管理员口令');
       return;
     }
     const hasFamilyUsers = users.length > 0 || Boolean(authStatus?.hasUsers);
@@ -436,7 +434,7 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
                         type="password"
                         value={currentPasscode}
                         onChange={(e) => setCurrentPasscode(e.target.value)}
-                        placeholder="非本机修改或关闭口令需验证当前管理员口令..."
+                        placeholder="输入当前管理员口令..."
                         className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500"
                       />
                     </div>
@@ -469,7 +467,7 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
                       className="mt-0.5"
                     />
                     <span className="text-zinc-600 dark:text-zinc-300 leading-relaxed">
-                      本机电脑浏览器（localhost / 127.0.0.1）访问时也要求输入口令（默认不勾选，本机免密直连更顺手）
+                      本机管理工具也必须登录（关闭时可使用数据目录中的 .owner-access 凭据）
                     </span>
                   </label>
 
@@ -872,32 +870,21 @@ export const AdminSecurityModal: React.FC<AdminSecurityModalProps> = ({
     </>
   );
 
-  if (embedded) return body;
-
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="安全与成员" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="w-5 h-5 text-emerald-500" />
-            <div>
-              <h2 className="text-base font-semibold">访问安全与家庭成员权限</h2>
-              <p className="text-xs text-zinc-500">
-                支持独立管理口令与家庭多成员（管理员 / 可整理成员 / 只读访客）角色隔离
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        {body}
-      </div>
-    </div>
+    <ModalShell
+      open={open}
+      embedded={embedded}
+      onClose={onClose}
+      onEscape={() => {
+        if (!saving && !savingEdit) onClose();
+      }}
+      ariaLabel="安全与成员"
+      title="访问安全与家庭成员权限"
+      subtitle="支持独立管理口令与家庭多成员（管理员 / 可整理成员 / 只读访客）角色隔离"
+      icon={<ShieldCheck className="w-5 h-5 text-emerald-500" />}
+      maxWidthClass="max-w-xl"
+    >
+      {body}
+    </ModalShell>
   );
 };

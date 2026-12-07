@@ -1,17 +1,15 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowUp,
-  Folder,
   FolderPlus,
   HardDrive,
   RefreshCw,
   Trash2,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import type { DirBrowseResponse, Library } from '../lib/types';
+import { HostDirBrowser } from './shared/HostDirBrowser';
+import { ErrorBanner, ModalShell } from './shared/ModalShell';
 
 interface SetupModalProps {
   open: boolean;
@@ -52,8 +50,6 @@ export const SetupModal: React.FC<SetupModalProps> = ({
       void loadDir();
     }
   }, [open]);
-
-  const modalRef = useModalFocus(open && !embedded);
 
   if (!open) return null;
 
@@ -167,68 +163,14 @@ export const SetupModal: React.FC<SetupModalProps> = ({
               选择新的照片文件夹
             </div>
 
-            {browse && browse.quickRoots.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {browse.quickRoots.map((qr) => (
-                  <button
-                    key={qr.path}
-                    type="button"
-                    onClick={() => void loadDir(qr.path)}
-                    className={`px-2.5 py-1 rounded-lg text-xs border transition-colors ${
-                      browse.currentPath === qr.path
-                        ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300'
-                        : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                    }`}
-                  >
-                    {qr.name}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-              <div className="flex items-center gap-2 px-3 py-2 bg-zinc-50 dark:bg-zinc-800/70 border-b border-zinc-200 dark:border-zinc-800 text-xs">
-                {browse?.parentPath && (
-                  <button
-                    type="button"
-                    onClick={() => void loadDir(browse.parentPath!)}
-                    className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                    title="返回上一级"
-                  >
-                    <ArrowUp className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                <span className="truncate font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
-                  {browse?.currentPath || '/'}
-                </span>
-              </div>
-
-              <div className="max-h-52 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/60">
-                {browse?.entries.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-xs text-zinc-400">
-                    此目录下没有子文件夹，可直接下方点击「添加此目录」
-                  </div>
-                ) : (
-                  browse?.entries.map((entry) => (
-                    <button
-                      key={entry.path}
-                      type="button"
-                      disabled={!entry.isReadable}
-                      onClick={() => void loadDir(entry.path)}
-                      className="w-full flex items-center justify-between px-3.5 py-2 text-left text-xs hover:bg-zinc-50 dark:hover:bg-zinc-800/60 disabled:opacity-40"
-                    >
-                      <span className="flex items-center gap-2 truncate">
-                        <Folder className="w-4 h-4 text-blue-500 shrink-0" />
-                        <span className="truncate">{entry.name}</span>
-                      </span>
-                      {!entry.isReadable && (
-                        <span className="text-[10px] text-zinc-400">无权限</span>
-                      )}
-                    </button>
-                  ))
-                )}
-              </div>
-            </div>
+            <HostDirBrowser
+              browse={browse}
+              onNavigate={(dirPath) => void loadDir(dirPath)}
+              highlightActiveRoot
+              listMaxHeightClass="max-h-52"
+              emptyMessage="此目录下没有子文件夹，可直接下方点击「添加此目录」"
+              showUnreadableBadge
+            />
 
             <form onSubmit={handleAdd} className="space-y-2.5 pt-1">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -246,11 +188,7 @@ export const SetupModal: React.FC<SetupModalProps> = ({
                 />
               </div>
 
-              {error && (
-                <div className="text-xs text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-                  {error}
-                </div>
-              )}
+              <ErrorBanner message={error} />
 
               <div className="flex items-center justify-end gap-2">
                 {!embedded && (
@@ -282,32 +220,17 @@ export const SetupModal: React.FC<SetupModalProps> = ({
         </div>
   );
 
-  if (embedded) return body;
-
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="管理本地照片目录" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <HardDrive className="w-5 h-5 text-blue-500" />
-            <div>
-              <h2 className="text-base font-semibold">管理本地照片目录</h2>
-              <p className="text-xs text-zinc-500">
-                仅建立只读索引与缩略图缓存，绝不擅自改动您的原有文件夹
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        {body}
-      </div>
-    </div>
+    <ModalShell
+      open={open}
+      embedded={embedded}
+      onClose={onClose}
+      ariaLabel="管理本地照片目录"
+      title="管理本地照片目录"
+      subtitle="仅建立只读索引与缩略图缓存，绝不擅自改动您的原有文件夹"
+      icon={<HardDrive className="w-5 h-5 text-blue-500" />}
+    >
+      {body}
+    </ModalShell>
   );
 };

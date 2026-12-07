@@ -574,6 +574,7 @@ export function mutateSkeletonInline(
     id: number;
     width?: number;
     height?: number;
+    mediaType?: 'photo' | 'video';
   },
 ): TimelineSkeletonData | null {
   if (skeleton.header.mode !== 'full') return null;
@@ -615,12 +616,36 @@ export function mutateSkeletonInline(
     if (idx >= start && idx < end) {
       if (b.count > 1) {
         const nextCount = b.count - 1;
-        const nextPhotoCount =
-          b.photoCount !== undefined ? Math.min(nextCount, Math.max(0, b.photoCount - (b.videoCount === 0 ? 1 : 0))) : undefined;
-        const nextVideoCount =
-          b.videoCount !== undefined
-            ? Math.min(nextCount - (nextPhotoCount ?? 0), Math.max(0, b.videoCount - (b.photoCount === 0 ? 1 : 0)))
-            : undefined;
+        let nextPhotoCount: number | undefined;
+        let nextVideoCount: number | undefined;
+        if (mutation.mediaType === 'photo') {
+          nextPhotoCount =
+            b.photoCount !== undefined
+              ? Math.min(nextCount, Math.max(0, b.photoCount - 1))
+              : undefined;
+          nextVideoCount =
+            b.videoCount !== undefined
+              ? Math.min(nextCount - (nextPhotoCount ?? 0), Math.max(0, b.videoCount))
+              : undefined;
+        } else if (mutation.mediaType === 'video') {
+          nextVideoCount =
+            b.videoCount !== undefined
+              ? Math.min(nextCount, Math.max(0, b.videoCount - 1))
+              : undefined;
+          nextPhotoCount =
+            b.photoCount !== undefined
+              ? Math.min(nextCount - (nextVideoCount ?? 0), Math.max(0, b.photoCount))
+              : undefined;
+        } else {
+          nextPhotoCount =
+            b.photoCount !== undefined
+              ? Math.min(nextCount, Math.max(0, b.photoCount - (b.videoCount === 0 ? 1 : 0)))
+              : undefined;
+          nextVideoCount =
+            b.videoCount !== undefined
+              ? Math.min(nextCount - (nextPhotoCount ?? 0), Math.max(0, b.videoCount - (b.photoCount === 0 ? 1 : 0)))
+              : undefined;
+        }
         nextBuckets.push({
           ...b,
           count: nextCount,

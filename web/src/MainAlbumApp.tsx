@@ -1,39 +1,32 @@
 import { intersectToolbarFilter } from './lib/timelineFilter';
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { FolderPlus } from 'lucide-react';
 import { AdminLoginGate } from './components/AdminAuthModal';
-import { ContextMenu } from './components/ContextMenu';
-import { ErrorBoundary } from './components/ErrorBoundary';
+import { AppMainContent } from './components/app/AppMainContent';
+import { AppOverlays } from './components/app/AppOverlays';
 import type { ExportTarget } from './components/ExportModal';
 import { FolderAlbumHeader } from './components/FolderAlbumHeader';
-import {
-  FolderPrivacyModal,
-  type FolderPrivacyTarget,
-} from './components/FolderPrivacyModal';
-import { LockedFolderGate } from './components/LockedFolderGate';
+import type { FolderPrivacyTarget } from './components/FolderPrivacyModal';
 import { MobileNav } from './components/MobileNav';
 import { MobileSelectionBar } from './components/MobileSelectionBar';
 import type { SettingsTab } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
-import {
-  VirtualTimeline,
-  type TimelineInlineMutation,
-  type TimelineRevealRequest,
+import type {
+  TimelineInlineMutation,
+  TimelineRevealRequest,
 } from './components/VirtualTimeline';
 import { sharedSmallThumbCache } from './lib/thumbCache';
 import type { ViewportAnchor } from './lib/timelineLayoutEngine';
 import { useLibraryRealtime } from './hooks/useLibraryRealtime';
 import { useNavHistory } from './hooks/useNavHistory';
 import { useSemanticSearch, type SemanticSearchTarget } from './hooks/useSemanticSearch';
+import { batchCatalogChange } from './lib/catalogRefresh';
 import {
   buildContextMenuView,
   type AppContextMenuState,
@@ -50,71 +43,6 @@ import {
   saveUserPreferences,
   type UserPreferences,
 } from './lib/preferences';
-
-const BatchDateModal = lazy(() =>
-  import('./components/BatchDateModal').then((m) => ({
-    default: m.BatchDateModal,
-  })),
-);
-const CompareModal = lazy(() =>
-  import('./components/CompareModal').then((m) => ({
-    default: m.CompareModal,
-  })),
-);
-const DuplicatesView = lazy(() =>
-  import('./components/DuplicatesView').then((m) => ({
-    default: m.DuplicatesView,
-  })),
-);
-const ExportModal = lazy(() =>
-  import('./components/ExportModal').then((m) => ({ default: m.ExportModal })),
-);
-const FolderPickerModal = lazy(() =>
-  import('./components/FolderPickerModal').then((m) => ({
-    default: m.FolderPickerModal,
-  })),
-);
-const ImportModal = lazy(() =>
-  import('./components/ImportModal').then((m) => ({ default: m.ImportModal })),
-);
-const Lightbox = lazy(() =>
-  import('./components/Lightbox').then((m) => ({ default: m.Lightbox })),
-);
-const MapView = lazy(() =>
-  import('./components/MapView').then((m) => ({ default: m.MapView })),
-);
-const MobileTriageModal = lazy(() =>
-  import('./components/MobileTriageModal').then((m) => ({
-    default: m.MobileTriageModal,
-  })),
-);
-const PeopleView = lazy(() =>
-  import('./components/PeopleView').then((m) => ({ default: m.PeopleView })),
-);
-const SemanticSearchView = lazy(() =>
-  import('./components/SemanticSearchView').then((m) => ({
-    default: m.SemanticSearchView,
-  })),
-);
-const SettingsModal = lazy(() =>
-  import('./components/SettingsModal').then((m) => ({
-    default: m.SettingsModal,
-  })),
-);
-const ShareModal = lazy(() =>
-  import('./components/ShareModal').then((m) => ({ default: m.ShareModal })),
-);
-const SmartAlbumModal = lazy(() =>
-  import('./components/SmartAlbumModal').then((m) => ({
-    default: m.SmartAlbumModal,
-  })),
-);
-const StorageView = lazy(() =>
-  import('./components/StorageView').then((m) => ({ default: m.StorageView })),
-);
-const TrashView = lazy(() =>
-  import('./components/TrashView').then((m) => ({ default: m.TrashView })),
-);
 import { api } from './lib/api';
 import { findFolderNode } from './lib/folderTree';
 import { formatBytes, formatTrashRestoreResult } from './lib/format';
@@ -197,8 +125,7 @@ export function MainAlbumApp() {
     scan,
     aiStatus,
     setAiStatus,
-    refreshMetadata,
-    refreshLightweightStatsAndTags,
+    refreshCatalog,
     resetRealtimeState,
   } = useLibraryRealtime(triggerReload);
 
@@ -501,11 +428,13 @@ export function MainAlbumApp() {
     return loadSemanticSearch(target);
   }, [loadSemanticSearch]);
 
-  const refreshAfterPrivacyChange = useCallback(() => {
+  const refreshAfterPrivacyChange = useCallback((nextLibraries: Parameters<typeof setFolderTrees>[0]) => {
     clearSensitiveClientState(false);
+    setFolderTrees(nextLibraries);
+    refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
     if (section === 'semantic' && semanticQuery) void runSemanticSearch({ query: semanticQuery });
     else if (section === 'semantic') setTotalCount(0);
-  }, [section, semanticQuery, runSemanticSearch, clearSensitiveClientState]);
+  }, [section, semanticQuery, runSemanticSearch, clearSensitiveClientState, setFolderTrees, refreshCatalog]);
 
   const handleJumpToPerson = useCallback((personId: number) => {
     setSection('people');
@@ -816,8 +745,7 @@ export function MainAlbumApp() {
         setStats(res.stats);
         if (action === 'restore') showTrashRestoreResult(res);
         else setSelectedIds(new Set());
-        setReloadToken((t) => t + 1);
-        void refreshMetadata();
+        refreshCatalog(batchCatalogChange(action), { updated: ['stats'] });
 
         if (action === 'trash') showToast(`已将 ${res.affected} 项移入回收站`);
         else if (action === 'favorite') showToast(`已收藏 ${ids.length} 项`);
@@ -836,7 +764,7 @@ export function MainAlbumApp() {
         showToast((err as Error).message || '批量操作失败');
       }
     },
-    [refreshMetadata, showToast, showTrashRestoreResult],
+    [refreshCatalog, showToast, showTrashRestoreResult],
   );
 
   const handleBatchAction = async (
@@ -863,7 +791,7 @@ export function MainAlbumApp() {
         );
         setFolderTrees(res.libraries);
         setStats(res.stats);
-        setReloadToken((t) => t + 1);
+        refreshCatalog('all', { updated: ['folders', 'stats'] });
         const destLabel = targetFolderPath || '图库根目录';
         const okCount = mode === 'move' ? res.movedCount : res.copiedCount;
         if (okCount > 0) {
@@ -894,7 +822,7 @@ export function MainAlbumApp() {
         if (rethrowOnError) throw err;
       }
     },
-    [showToast],
+    [showToast, refreshCatalog],
   );
 
   const handleCreateFolderAlbum = async (
@@ -940,7 +868,7 @@ export function MainAlbumApp() {
           folderPath: `${res.folderPath}${suffix}`,
         });
       }
-      setReloadToken((t) => t + 1);
+      refreshCatalog('timeline', { updated: ['folders'] });
       showToast(`已将文件夹移动到「${res.folderPath}」`);
     } catch (err) {
       showToast((err as Error).message);
@@ -965,7 +893,7 @@ export function MainAlbumApp() {
         const suffix = activeFolder.folderPath.slice(folderPath.length);
         setActiveFolder({ libraryId, folderPath: `${res.folderPath}${suffix}` });
       }
-      setReloadToken((t) => t + 1);
+      refreshCatalog('timeline', { updated: ['folders'] });
       showToast(`已重命名为「${newName}」`);
     } catch (err) {
       showToast((err as Error).message);
@@ -1019,7 +947,7 @@ export function MainAlbumApp() {
           setFolderTrees(res.libraries);
           setStats(res.stats);
           setSelectedIds(new Set());
-          setReloadToken((t) => t + 1);
+          refreshCatalog('all', { updated: ['folders', 'stats'] });
           if (
             section === 'folderAlbum' &&
             activeFolder?.libraryId === libraryId &&
@@ -1040,8 +968,7 @@ export function MainAlbumApp() {
     const res = await api.purgeMedia({ mediaIds: target, confirm: true });
     setPurgeTarget(null);
     setSelectedIds(new Set());
-    setReloadToken((t) => t + 1);
-    void refreshMetadata();
+    refreshCatalog('all');
     if (res.errors.length > 0) {
       showToast(
         `已移入系统废纸篓 ${res.purgedCount} 项，部分异常: ${res.errors[0]}`,
@@ -1170,17 +1097,14 @@ export function MainAlbumApp() {
     async (libraryId: number, folderPath: string) => {
       try {
         const res = await api.lockFolder({ libraryId, folderPath });
-        refreshAfterPrivacyChange();
-        setFolderTrees(res.libraries);
+        refreshAfterPrivacyChange(res.libraries);
         setPrivacyRefreshNonce((n) => n + 1);
-        setReloadToken((t) => t + 1);
-        void refreshMetadata();
         showToast('已立即重新上锁该隐私文件夹');
       } catch (err) {
         showToast((err as Error).message || '上锁失败');
       }
     },
-    [refreshAfterPrivacyChange, setFolderTrees, refreshMetadata, showToast],
+    [refreshAfterPrivacyChange, showToast],
   );
 
   const isViewingLockedFolder = useMemo(() => {
@@ -1263,7 +1187,7 @@ export function MainAlbumApp() {
               fileSize: media.fileSize,
             },
           });
-          void refreshLightweightStatsAndTags();
+          refreshCatalog('edited', { timeline: false });
         },
         onNotify: showToast,
       }),
@@ -1279,7 +1203,7 @@ export function MainAlbumApp() {
       openCompareForIds,
       openFolderPrivacy,
       patchSemanticMedia,
-      refreshLightweightStatsAndTags,
+      refreshCatalog,
       showToast,
     ],
   );
@@ -1409,6 +1333,78 @@ export function MainAlbumApp() {
       />
     );
   }
+
+  const emitInlineMutation = useCallback(
+    (mutation: Omit<TimelineInlineMutation, 'seq'>) => {
+      mutationSeqRef.current += 1;
+      setInlineMutation({ ...mutation, seq: mutationSeqRef.current });
+    },
+    [],
+  );
+
+  const handleMoveSelectionToFolder = useCallback(
+    (libId: number, fp: string, mode: 'move' | 'copy') =>
+      handleMoveMediaToFolder(Array.from(selectedIds), libId, fp, mode),
+    [selectedIds, handleMoveMediaToFolder],
+  );
+
+  const handleCreateFolderAndMoveSelection = useCallback(
+    async (
+      libId: number,
+      parentPath: string,
+      newName: string,
+      mode: 'move' | 'copy',
+    ) => {
+      try {
+        const created = await api.createFolderAlbum(libId, parentPath, newName);
+        setFolderTrees(created.libraries);
+        await handleMoveMediaToFolder(
+          Array.from(selectedIds),
+          created.libraryId,
+          created.folderPath,
+          mode,
+        );
+      } catch (err) {
+        showToast((err as Error).message || '新建并移动失败');
+      }
+    },
+    [selectedIds, setFolderTrees, handleMoveMediaToFolder, showToast],
+  );
+
+  const handleShareSelection = useCallback(() => {
+    setShareTarget({
+      shareType: 'selection',
+      mediaIds: Array.from(selectedIds),
+      defaultTitle: `精选照片分享 (${selectedIds.size}项)`,
+    });
+    setShareOpen(true);
+  }, [selectedIds]);
+
+  const handleExportSelection = useCallback(() => {
+    const ids = Array.from(selectedIds);
+    setExportTarget({
+      label: `已选中的 ${ids.length} 项照片/视频`,
+      scope: 'selection',
+      mediaIds: ids,
+      defaultZipName: `精选导出_${ids.length}项`,
+    });
+    setExportOpen(true);
+  }, [selectedIds]);
+
+  const handleCompareSelection = useCallback(
+    () => void openCompareForIds(Array.from(selectedIds)),
+    [selectedIds, openCompareForIds],
+  );
+
+  const handleBatchDateSelection = useCallback(
+    () => openBatchDateForIds(Array.from(selectedIds)),
+    [selectedIds, openBatchDateForIds],
+  );
+
+  const handleRequestPurgeSelected = useCallback(
+    () => setPurgeTarget(Array.from(selectedIds)),
+    [selectedIds],
+  );
 
   const handleLogout = async () => {
     try {
@@ -1551,7 +1547,7 @@ export function MainAlbumApp() {
               setSection('all');
               setActiveAlbumId(null);
             }
-            void refreshLightweightStatsAndTags();
+            refreshCatalog('albums', { updated: ['albums'] });
             showToast('已删除虚拟精选集');
           } catch (err) {
             showToast((err as Error).message);
@@ -1562,7 +1558,7 @@ export function MainAlbumApp() {
             const res = await api.addAlbumMedia(albumId, mediaIds);
             setAlbums(res.albums);
             setSelectedIds(new Set());
-            void refreshLightweightStatsAndTags();
+            refreshCatalog('albums', { updated: ['albums'] });
             showToast(`已将 ${mediaIds.length} 项加入精选集`);
           } catch (err) {
             showToast((err as Error).message);
@@ -1605,6 +1601,7 @@ export function MainAlbumApp() {
                 setActiveTagPath(`${cleanNew}${activeTagPath.slice(prevTag.path.length)}`);
               }
             }
+            refreshCatalog('tags', { updated: ['tags'] });
             showToast(`标签已更新为 #${cleanNew}`);
           } catch (err) {
             showToast((err as Error).message);
@@ -1625,7 +1622,7 @@ export function MainAlbumApp() {
               setSection('all');
               setActiveTagPath(null);
             }
-            void refreshLightweightStatsAndTags();
+            refreshCatalog('tags', { updated: ['tags'] });
             showToast('已删除标签');
           } catch (err) {
             showToast((err as Error).message);
@@ -1672,56 +1669,12 @@ export function MainAlbumApp() {
           selectedCount={selectedIds.size}
           onClearSelection={() => setSelectedIds(new Set())}
           onBatchAction={handleBatchAction}
-          onMoveSelectionToFolder={(libId, fp, mode) =>
-            handleMoveMediaToFolder(Array.from(selectedIds), libId, fp, mode)
-          }
-          onCreateFolderAndMoveSelection={async (
-            libId,
-            parentPath,
-            newName,
-            mode,
-          ) => {
-            try {
-              const created = await api.createFolderAlbum(
-                libId,
-                parentPath,
-                newName,
-              );
-              setFolderTrees(created.libraries);
-              await handleMoveMediaToFolder(
-                Array.from(selectedIds),
-                created.libraryId,
-                created.folderPath,
-                mode,
-              );
-            } catch (err) {
-              showToast((err as Error).message || '新建并移动失败');
-            }
-          }}
-          onShareSelection={() => {
-            setShareTarget({
-              shareType: 'selection',
-              mediaIds: Array.from(selectedIds),
-              defaultTitle: `精选照片分享 (${selectedIds.size}项)`,
-            });
-            setShareOpen(true);
-          }}
-          onExportSelection={() => {
-            const ids = Array.from(selectedIds);
-            setExportTarget({
-              label: `已选中的 ${ids.length} 项照片/视频`,
-              scope: 'selection',
-              mediaIds: ids,
-              defaultZipName: `精选导出_${ids.length}项`,
-            });
-            setExportOpen(true);
-          }}
-          onCompareSelection={() =>
-            void openCompareForIds(Array.from(selectedIds))
-          }
-          onBatchDateSelection={() =>
-            openBatchDateForIds(Array.from(selectedIds))
-          }
+          onMoveSelectionToFolder={handleMoveSelectionToFolder}
+          onCreateFolderAndMoveSelection={handleCreateFolderAndMoveSelection}
+          onShareSelection={handleShareSelection}
+          onExportSelection={handleExportSelection}
+          onCompareSelection={handleCompareSelection}
+          onBatchDateSelection={handleBatchDateSelection}
           onSaveSmartAlbum={() =>
             setSmartAlbumModalState({
               editing: null,
@@ -1731,7 +1684,7 @@ export function MainAlbumApp() {
           onOpenImport={() => setImportOpen(true)}
           onOpenInboxTriage={() => setTriageOpen(true)}
           onOpenExportCurrent={openExportForCurrentView}
-          onRequestPurgeSelected={() => setPurgeTarget(Array.from(selectedIds))}
+          onRequestPurgeSelected={handleRequestPurgeSelected}
           onScanAll={() => {
             void api.scanAll();
             showToast('已开始增量扫描所有目录');
@@ -1745,330 +1698,67 @@ export function MainAlbumApp() {
           isSelectionInLockedFolder={isViewingLockedFolder}
         />
 
-        <ErrorBoundary
-          compact
-          key={section}
-          title="当前视图渲染出错"
-          onReset={() => setReloadToken((t) => t + 1)}
-        >
-        {showOnboarding ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <img
-              src="/icon.svg?v=2"
-              alt="自己用的一个相册"
-              className="w-20 h-20 rounded-3xl shadow-lg mb-5"
-            />
-            {isAdmin ? (
-              <>
-                <h2 className="text-xl font-bold">
-                  欢迎使用「自己用的一个相册」
-                </h2>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-2 max-w-md leading-relaxed">
-                  选择电脑或外接硬盘里的照片文件夹后，左侧会自动按真实文件夹建立树状相册；导入自动查重、拖拽或按钮移动照片直接同步硬盘目录，也支持跨目录虚拟精选集与一键打包导出。
-                </p>
-                <button
-                  type="button"
-                  onClick={() => openSettings('libraries')}
-                  className="mt-6 px-6 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium shadow-md flex items-center gap-2 transition-colors"
-                >
-                  <FolderPlus className="w-4 h-4" />
-                  添加第一个本地照片文件夹
-                </button>
-              </>
-            ) : (
-              <>
-                <h2 className="text-xl font-bold">当前账号暂无可访问的相册图库</h2>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-2 max-w-md leading-relaxed">
-                  请联系相册管理员添加本地照片目录，或在「安全与成员」中为当前账号开启对应的图库目录访问权限。
-                </p>
-              </>
-            )}
-          </div>
-        ) : section === 'map' ? (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-                正在加载地图视图...
-              </div>
-            }
-          >
-            <MapView
-              onExportFilter={rememberMapFilter}
-              onBucketsLoaded={rememberTimeline}
-              baseFilter={baseFilter}
-              density={density}
-              reloadToken={reloadToken}
-              inlineMutation={inlineMutation}
-              selectedIds={selectedIds}
-              keyboardSelectionEnabled={!anyOverlayOpen}
-              basemap={preferences.mapBasemap}
-              customTileUrl={preferences.mapCustomTileUrl}
-              onChangeBasemap={(mode) =>
-                updatePreferences({ mapBasemap: mode })
-              }
-              onOpenMapSettings={() => openSettings('appearance')}
-              onToggleSelect={handleToggleSelect}
-              onSelectMultiple={handleSelectMultiple}
-              onReplaceSelection={setSelectedIds}
-              onClearSelection={() => setSelectedIds(new Set())}
-              onLoadedItemsChange={handleLoadedItemsChange}
-              onOpenLightbox={(item, list) => {
-                openLightbox(item, list, { boundary: true });
-              }}
-              onContextMenuTile={handleContextMenuTile}
-              onTotalCountChange={setTotalCount}
-            />
-          </Suspense>
-        ) : section === 'people' ? (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-                正在加载人物相册...
-              </div>
-            }
-          >
-            <PeopleView
-              onBucketsLoaded={rememberTimeline}
-              aiStatus={aiStatus}
-              activePersonId={activePersonId}
-              onSelectPerson={setActivePersonId}
-              baseFilter={baseFilter}
-              density={density}
-              reloadToken={reloadToken}
-              inlineMutation={inlineMutation}
-              selectedIds={selectedIds}
-              keyboardSelectionEnabled={!anyOverlayOpen}
-              onToggleSelect={handleToggleSelect}
-              onSelectMultiple={handleSelectMultiple}
-              onReplaceSelection={setSelectedIds}
-              onClearSelection={() => setSelectedIds(new Set())}
-              onLoadedItemsChange={handleLoadedItemsChange}
-              onOpenLightbox={(item, list) => {
-                openLightbox(item, list, { boundary: true });
-              }}
-              onContextMenuTile={handleContextMenuTile}
-              onTotalCountChange={setTotalCount}
-              onOpenAiModal={() => openSettings('ai')}
-              onNotify={showToast}
-              onRefreshAiStatus={() => {
-                void api
-                  .getAiStatus()
-                  .then(setAiStatus)
-                  .catch(() => undefined);
-              }}
-              readOnly={!canEdit}
-              isAdmin={isAdmin}
-            />
-          </Suspense>
-        ) : section === 'semantic' ? (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-                正在加载语义搜图...
-              </div>
-            }
-          >
-            <SemanticSearchView
-              query={semanticQuery}
-              similarSourceItem={semanticSourceItem}
-              result={semanticResult}
-              loading={semanticLoading}
-              error={semanticError}
-              aiStatus={aiStatus}
-              selectedIds={selectedIds}
-              onToggleSelect={handleToggleSelect}
-              onQuickQuery={(query) => {
-                setSearchInput(query);
-                void runSemanticSearch({ query });
-              }}
-              onOpenLightbox={(item, list) => {
-                openLightbox(item, list, { boundary: false });
-              }}
-              onContextMenuTile={handleContextMenuTile}
-              onOpenAiModal={() => openSettings('ai')}
-              onClear={() => {
-                setSearchMode('keyword');
-                setSection('all');
-              }}
-            />
-          </Suspense>
-        ) : section === 'storage' ? (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-                正在加载空间分析...
-              </div>
-            }
-          >
-            <StorageView
-              onExportIds={rememberExportIds}
-              reloadToken={reloadToken}
-              onTrashIds={async (ids) => {
-                try {
-                  await api.batchMedia({ mediaIds: ids, action: 'trash' });
-                  setReloadToken((t) => t + 1);
-                  void refreshMetadata();
-                  showToast(`已将 ${ids.length} 个大文件移入回收站`);
-                } catch (err) {
-                  showToast((err as Error).message || '移入回收站失败');
-                  throw err;
-                }
-              }}
-              onOpenLightbox={(item, list) => {
-                openLightbox(item, list, { boundary: false });
-              }}
-              onTotalCountChange={setTotalCount}
-              readOnly={!canEdit}
-              isAdmin={isAdmin}
-              onNotify={showToast}
-              onReloadRequest={() => {
-                setReloadToken((t) => t + 1);
-                void refreshMetadata();
-              }}
-            />
-          </Suspense>
-        ) : section === 'trash' ? (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-                正在加载回收站...
-              </div>
-            }
-          >
-            <TrashView
-              onBucketsLoaded={rememberTimeline}
-              stats={stats}
-              baseFilter={baseFilter}
-              density={density}
-              reloadToken={reloadToken}
-              inlineMutation={inlineMutation}
-              selectedIds={selectedIds}
-              keyboardSelectionEnabled={!anyOverlayOpen}
-              onToggleSelect={handleToggleSelect}
-              onSelectMultiple={handleSelectMultiple}
-              onReplaceSelection={setSelectedIds}
-              onClearSelection={() => setSelectedIds(new Set())}
-              onLoadedItemsChange={handleLoadedItemsChange}
-              onOpenLightbox={(item, list) => {
-                openLightbox(item, list, { boundary: true });
-              }}
-              onContextMenuTile={handleContextMenuTile}
-              onTotalCountChange={setTotalCount}
-              onRestoreAll={async () => {
-                const res = await api.batchMedia({
-                  mediaIds: 'all_trashed',
-                  action: 'restore',
-                });
-                setStats(res.stats);
-                setReloadToken((t) => t + 1);
-                void refreshMetadata();
-                showTrashRestoreResult(res);
-              }}
-              onPurgeConfirm={handlePurgeConfirm}
-              purgeTarget={purgeTarget}
-              onSetPurgeTarget={setPurgeTarget}
-              userRole={userRole}
-              isAdmin={isAdmin}
-            />
-          </Suspense>
-        ) : section === 'duplicates' ? (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-                正在加载重复查重...
-              </div>
-            }
-          >
-            <DuplicatesView
-              onExportIds={rememberExportIds}
-              reloadToken={reloadToken}
-              onTrashIds={async (ids) => {
-                try {
-                  await api.batchMedia({ mediaIds: ids, action: 'trash' });
-                  setReloadToken((t) => t + 1);
-                  void refreshMetadata();
-                  showToast(`已将 ${ids.length} 个项目移入回收站`);
-                } catch (err) {
-                  showToast((err as Error).message || '移入回收站失败');
-                  throw err;
-                }
-              }}
-              onOpenLightbox={(item, list) => {
-                openLightbox(item, list, { boundary: false });
-              }}
-              onCompareItems={(items) => setCompareItems(items)}
-              onTotalCountChange={setTotalCount}
-              readOnly={!canEdit}
-            />
-          </Suspense>
-        ) : activeFolderLockState ? (
-          <LockedFolderGate
-            libraryId={activeFolderLockState.libraryId}
-            libraryName={activeFolderLockState.libraryName}
-            folderPath={activeFolderLockState.folderPath}
-            lockedByPath={activeFolderLockState.lockedByPath}
-            isAdmin={isAdmin}
-            onUnlocked={(nextLibraries) => {
-              setFolderTrees(nextLibraries);
-              setPrivacyRefreshNonce((n) => n + 1);
-              setReloadToken((t) => t + 1);
-              void refreshMetadata();
-              showToast('已解锁隐私文件夹');
-            }}
-            onOpenManagePrivacy={
-              isAdmin
-                ? () =>
-                    openFolderPrivacy(
-                      activeFolderLockState.libraryId,
-                      activeFolderLockState.lockedByPath,
-                    )
-                : undefined
-            }
-          />
-        ) : (
-          <VirtualTimeline
-            filter={baseFilter}
-            density={density}
-            reloadToken={reloadToken}
-            inlineMutation={inlineMutation}
-            selectedIds={selectedIds}
-            keyboardSelectionEnabled={!anyOverlayOpen}
-            onToggleSelect={handleToggleSelect}
-            onSelectMultiple={handleSelectMultiple}
-            onReplaceSelection={setSelectedIds}
-            onClearSelection={handleClearSelection}
-            onLoadedItemsChange={handleLoadedItemsChange}
-            onOpenLightbox={handleOpenTimelineLightbox}
-            onContextMenuTile={handleContextMenuTile}
-            onBucketsLoaded={rememberTimeline}
-            onTotalCountChange={setTotalCount}
-            initialAnchor={restoredAnchor}
-            onAnchorChange={handleTimelineAnchorChange}
-            revealMedia={revealMedia}
-            granularity={preferences.timelineGranularity}
-            onGranularityChange={handleGranularityChange}
-            headerSlot={folderAlbumHeaderSlot}
-            emptyTitle={
-              section === 'inbox'
-                ? '太棒了！待整理收件箱已清空'
-                : section === 'folderAlbum'
-                  ? '此相册文件夹暂无直属照片'
-                  : section === 'album'
-                    ? '此虚拟精选集暂无照片'
-                    : '当前视图暂无照片或视频'
-            }
-            emptySubtitle={
-              section === 'inbox'
-                ? '所有照片均已归入精选集、贴标签或打分收藏'
-                : section === 'folderAlbum'
-                  ? '可直接把照片拖拽到左侧此文件夹，或点击「导入照片(查重)」导入到这里'
-                  : section === 'album'
-                    ? '可在浏览照片时直接拖拽照片到左侧此精选集，或选中后点击顶部「精选集」'
-                    : '尝试清空搜索框或切换筛选条件'
-            }
-          />
-        )}
-        </ErrorBoundary>
+        <AppMainContent
+          showOnboarding={showOnboarding}
+          isAdmin={isAdmin}
+          canEdit={canEdit}
+          userRole={userRole}
+          section={section}
+          onSelectSection={setSection}
+          onOpenLibrariesSettings={() => openSettings('libraries')}
+          onOpenAiSettings={() => openSettings('ai')}
+          onOpenMapSettings={() => openSettings('appearance')}
+          baseFilter={baseFilter}
+          density={density}
+          reloadToken={reloadToken}
+          inlineMutation={inlineMutation}
+          selectedIds={selectedIds}
+          anyOverlayOpen={anyOverlayOpen}
+          preferences={preferences}
+          onUpdatePreferences={updatePreferences}
+          aiStatus={aiStatus}
+          onSetAiStatus={setAiStatus}
+          activePersonId={activePersonId}
+          onSelectPerson={setActivePersonId}
+          stats={stats}
+          onSetStats={setStats}
+          purgeTarget={purgeTarget}
+          onSetPurgeTarget={setPurgeTarget}
+          onPurgeConfirm={handlePurgeConfirm}
+          onTrashRestoreResult={showTrashRestoreResult}
+          semanticQuery={semanticQuery}
+          semanticSourceItem={semanticSourceItem}
+          semanticResult={semanticResult}
+          semanticLoading={semanticLoading}
+          semanticError={semanticError}
+          onRunSemanticSearch={runSemanticSearch}
+          onSetSearchInput={setSearchInput}
+          onSetSearchMode={setSearchMode}
+          activeFolderLockState={activeFolderLockState}
+          onSetFolderTrees={setFolderTrees}
+          onBumpPrivacyRefresh={() => setPrivacyRefreshNonce((n) => n + 1)}
+          onOpenFolderPrivacy={openFolderPrivacy}
+          restoredAnchor={restoredAnchor}
+          onAnchorChange={handleTimelineAnchorChange}
+          revealMedia={revealMedia}
+          onGranularityChange={handleGranularityChange}
+          folderAlbumHeaderSlot={folderAlbumHeaderSlot}
+          onRememberExportIds={rememberExportIds}
+          onRememberMapFilter={rememberMapFilter}
+          onBucketsLoaded={rememberTimeline}
+          onToggleSelect={handleToggleSelect}
+          onSelectMultiple={handleSelectMultiple}
+          onReplaceSelection={setSelectedIds}
+          onClearSelection={handleClearSelection}
+          onLoadedItemsChange={handleLoadedItemsChange}
+          onOpenLightbox={openLightbox}
+          onContextMenuTile={handleContextMenuTile}
+          onTotalCountChange={setTotalCount}
+          onCompareItems={setCompareItems}
+          onRefreshCatalog={refreshCatalog}
+          onNotify={showToast}
+          onHandleOpenTimelineLightbox={handleOpenTimelineLightbox}
+        />
       </main>
 
       {selectedIds.size > 0 ? (
@@ -2083,57 +1773,13 @@ export function MainAlbumApp() {
           isAdmin={isAdmin}
           isSelectionInLockedFolder={isViewingLockedFolder}
           onBatchAction={handleBatchAction}
-          onMoveSelectionToFolder={(libId, fp, mode) =>
-            handleMoveMediaToFolder(Array.from(selectedIds), libId, fp, mode)
-          }
-          onCreateFolderAndMoveSelection={async (
-            libId,
-            parentPath,
-            newName,
-            mode,
-          ) => {
-            try {
-              const created = await api.createFolderAlbum(
-                libId,
-                parentPath,
-                newName,
-              );
-              setFolderTrees(created.libraries);
-              await handleMoveMediaToFolder(
-                Array.from(selectedIds),
-                created.libraryId,
-                created.folderPath,
-                mode,
-              );
-            } catch (err) {
-              showToast((err as Error).message || '新建并移动失败');
-            }
-          }}
-          onExportSelection={() => {
-            const ids = Array.from(selectedIds);
-            setExportTarget({
-              label: `已选中的 ${ids.length} 项照片/视频`,
-              scope: 'selection',
-              mediaIds: ids,
-              defaultZipName: `精选导出_${ids.length}项`,
-            });
-            setExportOpen(true);
-          }}
-          onShareSelection={() => {
-            setShareTarget({
-              shareType: 'selection',
-              mediaIds: Array.from(selectedIds),
-              defaultTitle: `精选照片分享 (${selectedIds.size}项)`,
-            });
-            setShareOpen(true);
-          }}
-          onCompareSelection={() =>
-            void openCompareForIds(Array.from(selectedIds))
-          }
-          onBatchDateSelection={() =>
-            openBatchDateForIds(Array.from(selectedIds))
-          }
-          onRequestPurgeSelected={() => setPurgeTarget(Array.from(selectedIds))}
+          onMoveSelectionToFolder={handleMoveSelectionToFolder}
+          onCreateFolderAndMoveSelection={handleCreateFolderAndMoveSelection}
+          onExportSelection={handleExportSelection}
+          onShareSelection={handleShareSelection}
+          onCompareSelection={handleCompareSelection}
+          onBatchDateSelection={handleBatchDateSelection}
+          onRequestPurgeSelected={handleRequestPurgeSelected}
         />
       ) : (
         <MobileNav
@@ -2161,422 +1807,113 @@ export function MainAlbumApp() {
         />
       )}
 
-      <Suspense fallback={null}>
-        {triageOpen && (
-          <ErrorBoundary
-            title="快速挑片遇到异常"
-            onReset={() => setTriageOpen(false)}
-          >
-            <MobileTriageModal
-              open={triageOpen}
-              filter={baseFilter}
-              folderTrees={folderTrees}
-              onClose={() => setTriageOpen(false)}
-              onChanged={() => {
-                setReloadToken((t) => t + 1);
-                void refreshMetadata();
-              }}
-              onMoveToFolder={handleMoveMediaToFolder}
-              onCreateFolderAlbum={handleCreateFolderAlbum}
-              onNotify={showToast}
-            />
-          </ErrorBoundary>
-        )}
-        {lightboxId !== null && (
-          <ErrorBoundary
-            title="大图预览遇到异常"
-            onReset={() => setLightboxId(null)}
-          >
-          <Lightbox
-            items={lightboxItems}
-            currentId={lightboxId}
-            onClose={() => {
-              const closingId = lightboxIdRef.current;
-              setLightboxInitialCrop(false);
-              setLightboxId(null);
-              triggerRevealFromLightbox(closingId);
-            }}
-            onChangeId={setLightboxId}
-            initialCropOpen={lightboxInitialCrop}
-            onClearInitialCrop={() => setLightboxInitialCrop(false)}
-            onNearBoundary={
-              lightboxBoundaryEnabled ? handleLightboxNearBoundary : undefined
-            }
-            onItemCreated={(created, sourceId) => {
-              loadedItemMapRef.current.set(created.id, created);
-              setLightboxItems((prev) => [
-                created,
-                ...prev.filter((it) => it.id !== created.id),
-              ]);
-              setLightboxId(current => current === sourceId ? created.id : current);
-            }}
-            onItemPatched={(updated) => {
-              loadedItemMapRef.current.set(updated.id, updated);
-              setLightboxItems((prev) =>
-                prev.map((it) =>
-                  it.id === updated.id ? { ...it, ...updated } : it,
-                ),
-              );
-              patchSemanticMedia(updated);
-              mutationSeqRef.current += 1;
-              setInlineMutation({
-                seq: mutationSeqRef.current,
-                type: 'patch',
-                id: updated.id,
-                patch: {
-                  isFavorite: updated.isFavorite,
-                  rating: updated.rating,
-                  isOrganized: updated.isOrganized,
-                  estimatedDate: updated.estimatedDate,
-                  takenAt: updated.takenAt,
-                  takenAtTs: updated.takenAtTs,
-                  monthBucket: updated.monthBucket,
-                  dayBucket: updated.dayBucket,
-                  width: updated.width,
-                  height: updated.height,
-                  mtimeMs: updated.mtimeMs,
-                  thumbhash: updated.thumbhash,
-                  fileSize: updated.fileSize,
-                },
-              });
-            }}
-            onItemTrashed={(id) => {
-              const trashedItem =
-                lightboxItems.find((it) => it.id === id) ??
-                loadedItemMapRef.current.get(id);
-              loadedItemMapRef.current.delete(id);
-              setSelectedIds((prev) => {
-                if (!prev.has(id)) return prev;
-                const next = new Set(prev);
-                next.delete(id);
-                return next;
-              });
-              setLightboxItems((prev) => prev.filter((it) => it.id !== id));
-              removeSemanticMedia(id);
-              mutationSeqRef.current += 1;
-              setInlineMutation({
-                seq: mutationSeqRef.current,
-                type: 'remove',
-                id,
-                monthBucket: trashedItem?.monthBucket,
-              });
-              setTotalCount((c) => Math.max(0, c - 1));
-            }}
-            onNotify={showToast}
-            onMoveToFolder={async (mediaId, libId, fp) => {
-              await handleMoveMediaToFolder([mediaId], libId, fp, 'move');
-            }}
-            onSetFolderCover={async (libId, fp, mediaId) => {
-              try {
-                const res = await api.setFolderAlbumCover(libId, fp, mediaId);
-                setFolderTrees(res.libraries);
-                showToast('已将该照片设为相册文件夹封面');
-              } catch (err) {
-                showToast((err as Error).message);
-              }
-            }}
-            onJumpToPerson={handleJumpToPerson}
-            onFindVisualSimilar={(source) => void runSemanticSearch({ source })}
-            onMutated={(opts) => {
-              // Reload view if item sort order/filter membership may have changed
-              const filterMayExclude =
-                section === 'favorites' ||
-                section === 'inbox' ||
-                section === 'smartAlbum' ||
-                section === 'album' ||
-                section === 'tag' ||
-                section === 'people' ||
-                section === 'storage' ||
-                section === 'duplicates' ||
-                minRating > 0 ||
-                Boolean(debouncedSearch) ||
-                Boolean(opts?.structural);
-              if (filterMayExclude) {
-                setReloadToken((t) => t + 1);
-              }
-              void refreshLightweightStatsAndTags();
-            }}
-            folderTrees={folderTrees}
-            albums={albums}
-            tags={tags}
-            readOnly={!canEdit || section === 'trash'}
-            defaultSlideshowIntervalSec={preferences.slideshowIntervalSec}
-            defaultShowFaceBoxes={preferences.showFaceBoxesDefault}
-            onSlideshowIntervalChange={(sec) =>
-              updatePreferences({ slideshowIntervalSec: sec })
-            }
-          />
-          </ErrorBoundary>
-        )}
-
-        {settingsTab !== null && (
-          <SettingsModal
-            open={settingsTab !== null}
-            initialTab={settingsTab}
-            onClose={() => setSettingsTab(null)}
-            isAdmin={isAdmin}
-            userRole={userRole}
-            authStatus={authStatus}
-            libraries={libraries}
-            folderTrees={folderTrees}
-            aiStatus={aiStatus}
-            density={density}
-            preferences={preferences}
-            privacyRefreshNonce={privacyRefreshNonce}
-            onUpdatePreferences={updatePreferences}
-            onDensityChange={setDensity}
-            onAiStatusUpdated={setAiStatus}
-            onLibrariesChanged={() => {
-              setReloadToken((t) => t + 1);
-              void refreshMetadata();
-            }}
-            onOpenFolderPrivacy={openFolderPrivacy}
-            onJumpToFolder={(libraryId, folderPath) => {
-              setSection('folderAlbum');
-              setActiveFolder({ libraryId, folderPath });
-              setActiveAlbumId(null);
-              setActivePersonId(null);
-              setActiveSmartAlbumId(null);
-              setActiveTagPath(null);
-            }}
-            onFolderTreesUpdated={(nextLibraries) => {
-              refreshAfterPrivacyChange();
-              setFolderTrees(nextLibraries);
-              setReloadToken((t) => t + 1);
-              void refreshMetadata();
-            }}
-            onAuthUpdated={(st) => {
-              setAuthStatus(st);
-              showToast('安全与成员配置已更新');
-            }}
-            onLogout={() => void handleLogout()}
-            onRestored={() => {
-              setReloadToken((t) => t + 1);
-              void refreshMetadata();
-            }}
-            onNotify={showToast}
-          />
-        )}
-
-        {importOpen && (
-          <ImportModal
-            open={importOpen}
-            folderTrees={folderTrees}
-            defaultTarget={importDefaultTarget ?? activeFolder}
-            onClose={() => {
-              setImportOpen(false);
-              setImportDefaultTarget(null);
-            }}
-            onImported={() => {
-              setReloadToken((t) => t + 1);
-              void refreshMetadata();
-            }}
-            onOpenSetup={() => openSettings('libraries')}
-            isAdmin={isAdmin}
-          />
-        )}
-
-        {exportOpen && (
-          <ExportModal
-            open={exportOpen}
-            target={exportTarget}
-            onClose={() => setExportOpen(false)}
-            isAdmin={isAdmin}
-          />
-        )}
-
-        {shareOpen && (
-          <ShareModal
-            open={shareOpen}
-            target={shareTarget}
-            authStatus={authStatus}
-            onOpenSecurity={() => {
-              setShareOpen(false);
-              openSettings('security');
-            }}
-            onClose={() => setShareOpen(false)}
-          />
-        )}
-
-        {folderPickerState !== null && (
-          <FolderPickerModal
-            open={folderPickerState !== null}
-            title={
-              folderPickerState?.kind === 'moveFolder'
-                ? `移动文件夹「${folderPickerState.name}」`
-                : folderPickerState?.title ?? '选择目标相册文件夹'
-            }
-            subtitle={
-              folderPickerState?.kind === 'moveFolder'
-                ? '将会在硬盘上将整个目录及其照片一起搬迁到所选父文件夹下'
-                : folderPickerState?.kind === 'copyMedia'
-                  ? '保留原图，在目标文件夹新建一份副本'
-                  : '将在硬盘上把原文件（及关联实况视频）移动到目标文件夹'
-            }
-            confirmLabel={
-              folderPickerState?.kind === 'copyMedia'
-                ? '确认复制到此处'
-                : '确认移动到此处'
-            }
-            folderTrees={folderTrees}
-            excludeFolder={
-              folderPickerState?.kind === 'moveFolder'
-                ? {
-                    libraryId: folderPickerState.libraryId,
-                    folderPath: folderPickerState.folderPath,
-                  }
-                : undefined
-            }
-            onCreateFolder={handleCreateFolderAlbum}
-            onConfirm={async (targetLibId, targetPath) => {
-              if (!folderPickerState) return;
-              if (folderPickerState.kind === 'moveFolder') {
-                await handleMoveFolderAlbum(
-                  folderPickerState.libraryId,
-                  folderPickerState.folderPath,
-                  targetLibId,
-                  targetPath,
-                  true,
-                );
-              } else {
-                await handleMoveMediaToFolder(
-                  folderPickerState.mediaIds,
-                  targetLibId,
-                  targetPath,
-                  folderPickerState.kind === 'copyMedia' ? 'copy' : 'move',
-                  true,
-                );
-              }
-            }}
-            onClose={() => setFolderPickerState(null)}
-          />
-        )}
-
-        {compareItems !== null && (
-          <CompareModal
-            open={compareItems !== null}
-            items={compareItems ?? []}
-            onClose={() => setCompareItems(null)}
-            readOnly={!canEdit}
-            onKeepOnly={async (_keepId, trashIds) => {
-              if (trashIds.length > 0) {
-                await api.batchMedia({ mediaIds: trashIds, action: 'trash' });
-                setReloadToken((t) => t + 1);
-                void refreshMetadata();
-                showToast(`已保留最佳照片，并将 ${trashIds.length} 张移入回收站`);
-              }
-              setCompareItems(null);
-              setSelectedIds(new Set());
-            }}
-            onTrashSingle={async (id) => {
-              await api.batchMedia({ mediaIds: [id], action: 'trash' });
-              setReloadToken((t) => t + 1);
-              void refreshMetadata();
-              setCompareItems((prev) => {
-                if (!prev) return null;
-                const next = prev.filter((x) => x.id !== id);
-                return next.length > 0 ? next : null;
-              });
-              showToast('已移入回收站');
-            }}
-            onToggleFavorite={async (item) => {
-              const updated = await api.updateMedia(item.id, {
-                isFavorite: !item.isFavorite,
-              });
-              setCompareItems((prev) =>
-                prev
-                  ? prev.map((it) =>
-                      it.id === item.id ? { ...it, ...updated } : it,
-                    )
-                  : null,
-              );
-              mutationSeqRef.current += 1;
-              setInlineMutation({
-                seq: mutationSeqRef.current,
-                type: 'patch',
-                id: updated.id,
-                patch: { isFavorite: updated.isFavorite },
-              });
-              void refreshMetadata();
-            }}
-          />
-        )}
-
-        {batchDateState !== null && (
-          <BatchDateModal
-            open={batchDateState !== null}
-            mediaIds={batchDateState?.mediaIds ?? []}
-            sampleItem={batchDateState?.sampleItem}
-            onClose={() => setBatchDateState(null)}
-            onSaved={(affected) => {
-              setReloadToken((t) => t + 1);
-              setSelectedIds(new Set());
-              void refreshMetadata();
-              showToast(`已更新 ${affected} 项的日期或地点`);
-            }}
-          />
-        )}
-
-        {smartAlbumModalState !== null && (
-          <SmartAlbumModal
-            open={smartAlbumModalState !== null}
-            editing={smartAlbumModalState?.editing ?? null}
-            initialFilter={smartAlbumModalState?.initialFilter}
-            tags={tags}
-            onClose={() => setSmartAlbumModalState(null)}
-            onSaved={(list, createdId) => {
-              setSmartAlbums(list);
-              if (createdId) {
-                setSection('smartAlbum');
-                setActiveSmartAlbumId(createdId);
-                setActiveFolder(null);
-                setActiveAlbumId(null);
-                setActivePersonId(null);
-                setActiveTagPath(null);
-              } else {
-                setReloadToken((t) => t + 1);
-              }
-              showToast('已保存智能相册规则');
-            }}
-          />
-        )}
-      </Suspense>
-
-      {folderPrivacyTarget !== null && (
-        <FolderPrivacyModal
-          open={folderPrivacyTarget !== null}
-          target={folderPrivacyTarget}
-          onClose={() => setFolderPrivacyTarget(null)}
-          onUpdated={({ libraries: nextLibraries }) => {
-            refreshAfterPrivacyChange();
-            setFolderTrees(nextLibraries);
-            setPrivacyRefreshNonce((n) => n + 1);
-            setReloadToken((t) => t + 1);
-            void refreshMetadata();
-          }}
-          onNotify={showToast}
-        />
-      )}
-
-      {contextMenu && contextMenuView && (
-        <ContextMenu
-          x={contextMenu.x}
-          y={contextMenu.y}
-          header={contextMenuView.header}
-          entries={contextMenuView.entries}
-          onClose={() => setContextMenu(null)}
-        />
-      )}
-
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-16 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium shadow-xl"
-        >
-          {toast}
-        </div>
-      )}
+      <AppOverlays
+        triageOpen={triageOpen}
+        onCloseTriage={() => setTriageOpen(false)}
+        baseFilter={baseFilter}
+        folderTrees={folderTrees}
+        onSetFolderTrees={setFolderTrees}
+        onMoveToFolder={handleMoveMediaToFolder}
+        onCreateFolderAlbum={handleCreateFolderAlbum}
+        onMoveFolderAlbum={handleMoveFolderAlbum}
+        onNotify={showToast}
+        lightboxId={lightboxId}
+        lightboxIdRef={lightboxIdRef}
+        lightboxItems={lightboxItems}
+        onSetLightboxItems={setLightboxItems}
+        onSetLightboxId={setLightboxId}
+        lightboxInitialCrop={lightboxInitialCrop}
+        onSetLightboxInitialCrop={setLightboxInitialCrop}
+        lightboxBoundaryEnabled={lightboxBoundaryEnabled}
+        onLightboxNearBoundary={handleLightboxNearBoundary}
+        onTriggerRevealFromLightbox={triggerRevealFromLightbox}
+        loadedItemMapRef={loadedItemMapRef}
+        onPatchSemanticMedia={patchSemanticMedia}
+        onRemoveSemanticMedia={removeSemanticMedia}
+        onEmitInlineMutation={emitInlineMutation}
+        onSetSelectedIds={setSelectedIds}
+        onSetTotalCount={setTotalCount}
+        onSetStats={setStats}
+        onJumpToPerson={handleJumpToPerson}
+        onRunSemanticSearch={runSemanticSearch}
+        section={section}
+        minRating={minRating}
+        debouncedSearch={debouncedSearch}
+        albums={albums}
+        tags={tags}
+        canEdit={canEdit}
+        isAdmin={isAdmin}
+        userRole={userRole}
+        preferences={preferences}
+        onUpdatePreferences={updatePreferences}
+        settingsTab={settingsTab}
+        onOpenSettings={openSettings}
+        onCloseSettings={() => setSettingsTab(null)}
+        authStatus={authStatus}
+        onSetAuthStatus={setAuthStatus}
+        libraries={libraries}
+        aiStatus={aiStatus}
+        onSetAiStatus={setAiStatus}
+        density={density}
+        onDensityChange={setDensity}
+        privacyRefreshNonce={privacyRefreshNonce}
+        onBumpPrivacyRefresh={() => setPrivacyRefreshNonce((n) => n + 1)}
+        onOpenFolderPrivacy={openFolderPrivacy}
+        onJumpToFolder={(libraryId, folderPath) => {
+          setSection('folderAlbum');
+          setActiveFolder({ libraryId, folderPath });
+          setActiveAlbumId(null);
+          setActivePersonId(null);
+          setActiveSmartAlbumId(null);
+          setActiveTagPath(null);
+        }}
+        onFolderTreesUpdated={refreshAfterPrivacyChange}
+        onLogout={handleLogout}
+        importOpen={importOpen}
+        importDefaultTarget={importDefaultTarget}
+        activeFolder={activeFolder}
+        onCloseImport={() => {
+          setImportOpen(false);
+          setImportDefaultTarget(null);
+        }}
+        exportOpen={exportOpen}
+        exportTarget={exportTarget}
+        onCloseExport={() => setExportOpen(false)}
+        shareOpen={shareOpen}
+        shareTarget={shareTarget}
+        onCloseShare={() => setShareOpen(false)}
+        folderPickerState={folderPickerState}
+        onCloseFolderPicker={() => setFolderPickerState(null)}
+        compareItems={compareItems}
+        onSetCompareItems={setCompareItems}
+        batchDateState={batchDateState}
+        onCloseBatchDate={() => setBatchDateState(null)}
+        smartAlbumModalState={smartAlbumModalState}
+        onCloseSmartAlbumModal={() => setSmartAlbumModalState(null)}
+        onSmartAlbumSaved={(list, createdId) => {
+          setSmartAlbums(list);
+          if (createdId) {
+            setSection('smartAlbum');
+            setActiveSmartAlbumId(createdId);
+            setActiveFolder(null);
+            setActiveAlbumId(null);
+            setActivePersonId(null);
+            setActiveTagPath(null);
+          }
+          refreshCatalog('timeline', {
+            timeline: !createdId,
+            updated: ['smartAlbums'],
+          });
+          showToast('已保存智能相册规则');
+        }}
+        folderPrivacyTarget={folderPrivacyTarget}
+        onCloseFolderPrivacy={() => setFolderPrivacyTarget(null)}
+        contextMenu={contextMenu}
+        contextMenuView={contextMenuView}
+        onCloseContextMenu={() => setContextMenu(null)}
+        toast={toast}
+        onRefreshCatalog={refreshCatalog}
+      />
     </div>
   );
 }

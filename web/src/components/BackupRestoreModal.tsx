@@ -1,4 +1,4 @@
-import { useModalFocus } from '../hooks/useModalFocus';
+import { galleryReadUrl } from '../lib/gallerySession';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArchiveRestore,
@@ -9,11 +9,11 @@ import {
   Plus,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatBytes, formatFullDateTime } from '../lib/format';
 import type { BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../lib/types';
+import { ModalShell } from './shared/ModalShell';
 
 interface BackupRestoreModalProps {
   open: boolean;
@@ -79,10 +79,6 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     const timer = window.setInterval(poll, 800);
     return () => { alive = false; window.clearInterval(timer); };
   }, [open, loadSummary]);
-
-  const modalRef = useModalFocus(open && !embedded, () => {
-    if (!creating && !restoringTarget) onClose();
-  });
 
   if (!open) return null;
 
@@ -309,7 +305,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
 
                     <div className="flex items-center gap-1.5 shrink-0">
                       <a
-                        href={b.downloadUrl}
+                        href={galleryReadUrl(b.downloadUrl)}
                         download={b.filename}
                         className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1"
                       >
@@ -371,34 +367,24 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
         </div>
   );
 
-  if (embedded) return body;
-
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="相册元数据备份与合并" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-              <DatabaseBackup className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold">相册元数据备份与合并</h2>
-              <p className="text-xs text-zinc-500">
-                备份数据库内的收藏、评分、标签、精选集、智能相册、人物命名与 OCR 索引
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
+    <ModalShell
+      open={open}
+      embedded={embedded}
+      onClose={onClose}
+      onEscape={() => {
+        if (!creating && !restoringTarget) onClose();
+      }}
+      ariaLabel="相册元数据备份与合并"
+      title="相册元数据备份与合并"
+      subtitle="备份数据库内的收藏、评分、标签、精选集、智能相册、人物命名与 OCR 索引"
+      icon={
+        <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+          <DatabaseBackup className="w-5 h-5" />
         </div>
-        {body}
-      </div>
-    </div>
+      }
+    >
+      {body}
+    </ModalShell>
   );
 };

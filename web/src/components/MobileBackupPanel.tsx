@@ -1,14 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowUp,
   Cable,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   Cpu,
-  Folder,
   FolderSync,
   Loader2,
   Pause,
@@ -29,6 +27,7 @@ import type {
   IngestWatcher,
   LibraryFolderTree,
 } from '../lib/types';
+import { HostDirBrowser } from './shared/HostDirBrowser';
 
 interface MobileBackupPanelProps {
   folderTrees: LibraryFolderTree[];
@@ -619,64 +618,15 @@ export const MobileBackupPanel: React.FC<MobileBackupPanelProps> = ({
                 新建自动收件箱目录
               </div>
 
-              {browse && browse.quickRoots.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {browse.quickRoots.map((qr) => (
-                    <button
-                      key={qr.path}
-                      type="button"
-                      onClick={() => void loadDir(qr.path)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] border transition-colors ${
-                        browse.currentPath === qr.path
-                          ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300'
-                          : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                      }`}
-                    >
-                      {qr.name}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-                <div className="flex items-center gap-2 px-3 py-2 bg-zinc-50 dark:bg-zinc-800/70 border-b border-zinc-200 dark:border-zinc-800">
-                  {browse?.parentPath && (
-                    <button
-                      type="button"
-                      onClick={() => void loadDir(browse.parentPath!)}
-                      className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                      title="返回上一级"
-                    >
-                      <ArrowUp className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                  <span className="truncate font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
-                    {browse?.currentPath || '/'}
-                  </span>
-                </div>
-                <div className="max-h-40 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/60">
-                  {browse?.entries.length === 0 ? (
-                    <div className="px-4 py-4 text-center text-[11px] text-zinc-400">
-                      此目录下没有子文件夹，可直接选择当前目录作为收件箱
-                    </div>
-                  ) : (
-                    browse?.entries.map((entry) => (
-                      <button
-                        key={entry.path}
-                        type="button"
-                        disabled={!entry.isReadable}
-                        onClick={() => void loadDir(entry.path)}
-                        className="w-full flex items-center justify-between px-3 py-1.5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/60 disabled:opacity-40"
-                      >
-                        <span className="flex items-center gap-2 truncate">
-                          <Folder className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                          <span className="truncate">{entry.name}</span>
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
+              <HostDirBrowser
+                browse={browse}
+                onNavigate={(dirPath) => void loadDir(dirPath)}
+                highlightActiveRoot
+                rootButtonTextClass="text-[11px]"
+                folderIconClass="w-3.5 h-3.5 text-blue-500"
+                listMaxHeightClass="max-h-40"
+                emptyMessage="此目录下没有子文件夹，可直接选择当前目录作为收件箱"
+              />
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <input

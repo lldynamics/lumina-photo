@@ -1,3 +1,4 @@
+import { galleryFetch, sessionProof } from './gallerySession';
 import {
   decodeThumbBatchBinary,
   decodeTimelineSkeletonBinary,
@@ -95,7 +96,7 @@ async function handleResponse<T>(res: Response): Promise<T> {
 }
 
 export async function apiGet<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, { signal, credentials: 'same-origin' });
+  const res = await galleryFetch(url, { signal, credentials: 'same-origin' });
   return handleResponse<T>(res);
 }
 
@@ -103,14 +104,18 @@ export async function apiGetBinary(
   url: string,
   signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
-  const res = await fetch(url, { signal, credentials: 'same-origin' });
+  const res = await galleryFetch(url, { signal, credentials: 'same-origin' });
   await ensureResponseOk(res);
   return res.arrayBuffer();
 }
 
-export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method: 'POST',
+async function apiRequest<T>(
+  method: 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+  url: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await galleryFetch(url, {
+    method,
     headers:
       body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -119,36 +124,14 @@ export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
   return handleResponse<T>(res);
 }
 
-export async function apiPatch<T>(url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    credentials: 'same-origin',
-  });
-  return handleResponse<T>(res);
-}
-
-export async function apiPut<T>(url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    credentials: 'same-origin',
-  });
-  return handleResponse<T>(res);
-}
-
-export async function apiDelete<T>(url: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method: 'DELETE',
-    headers:
-      body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    credentials: 'same-origin',
-  });
-  return handleResponse<T>(res);
-}
+export const apiPost = <T>(url: string, body?: unknown) =>
+  apiRequest<T>('POST', url, body);
+export const apiPatch = <T>(url: string, body: unknown) =>
+  apiRequest<T>('PATCH', url, body);
+export const apiPut = <T>(url: string, body: unknown) =>
+  apiRequest<T>('PUT', url, body);
+export const apiDelete = <T>(url: string, body?: unknown) =>
+  apiRequest<T>('DELETE', url, body);
 
 export function buildFilterQuery(filter: MediaFilterParams): string {
   const qs = new URLSearchParams();
@@ -317,10 +300,7 @@ export const api = {
       signal,
     ),
   getSimilarGroups: (maxDistance = 8, signal?: AbortSignal) =>
-    apiGet<{ groups: SimilarGroup[]; missingPhashCount: number; coverage: SimilarSearchCoverage }>(
-      `/api/timeline/similar?maxDistance=${maxDistance}`,
-      signal,
-    ),
+    api.getSimilar(maxDistance, signal),
   getMemories: (signal?: AbortSignal) => apiGet<MemoriesResponse>('/api/timeline/memories', signal),
   getLocations: (signal?: AbortSignal) =>
     apiGet<LocationsSummaryResponse>('/api/timeline/locations', signal),
@@ -531,6 +511,9 @@ export const api = {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/import/upload');
+      // Browsers strip Authorization on cross-origin redirects.
+      const proof = sessionProof();
+      if (proof) xhr.setRequestHeader('Authorization', 'Lumina ' + proof);
       xhr.withCredentials = true;
 
       if (onProgress) {
@@ -665,7 +648,7 @@ export const api = {
   }) => apiPost<ChunkedUploadInitResponse>('/api/import/chunked/init', payload),
 
   uploadChunk: async (uploadId: string, chunkIndex: number, blob: Blob) => {
-    const res = await fetch(
+    const res = await galleryFetch(
       `/api/import/chunked/${encodeURIComponent(uploadId)}/${chunkIndex}`,
       {
         method: 'PUT',
@@ -706,7 +689,7 @@ export const api = {
     const fd = new FormData();
     fd.append('confirm', '1');
     fd.append('file', file, file.name);
-    const res = await fetch('/api/backup/restore', {
+    const res = await galleryFetch('/api/backup/restore', {
       method: 'POST',
       body: fd,
       credentials: 'same-origin',

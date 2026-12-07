@@ -1,5 +1,6 @@
 import { intersectToolbarFilter } from '../src/lib/timelineFilter.ts';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import { galleryFetch, galleryReadUrl } from '../src/lib/gallerySession.ts';
 import { fingerprintUpload } from '../src/lib/uploadFingerprint.ts';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -380,4 +381,25 @@ it('refreshes metadata independently, discards superseded responses and clears o
   rejectOld(new Error('response from previous account'));
   await pending;
   assert.equal(errors.length, 1);
+});
+
+it('keeps the browser proof out of media URLs and private API redirects', async t => {
+  const proof = '61'.repeat(32);
+  const calls: RequestInit[] = [];
+  t.mock.method(globalThis, 'fetch', async (_path: string, options: RequestInit) => {
+    calls.push(options);
+    return new Response('{}', { headers: { 'x-lumina-session-proof': proof } });
+  });
+  await galleryFetch('/api/auth/login', { method: 'POST' });
+  try {
+    await galleryFetch('/api/system/info', {});
+    assert.equal(new Headers(calls[1].headers).get('x-lumina-session-proof'), proof);
+    assert.equal(calls[1].redirect, 'error');
+    const thumb = galleryReadUrl('/api/media/42/thumb/sm?v=7');
+    const signature = createHmac('sha256', proof).update('GET /api/media/42/thumb/sm?v=7').digest('hex');
+    assert.equal(thumb, '/api/media/42/thumb/sm?v=7&lumina_sig=' + signature);
+    assert.equal(galleryReadUrl('/api/public/shares/fixture'), '/api/public/shares/fixture');
+  } finally {
+    await galleryFetch('/api/auth/logout', { method: 'POST' });
+  }
 });

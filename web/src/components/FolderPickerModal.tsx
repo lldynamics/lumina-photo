@@ -1,8 +1,8 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useMemo, useState } from 'react';
-import { Folder, FolderPlus, HardDrive, Search, X } from 'lucide-react';
+import { Folder, FolderPlus, HardDrive, Search } from 'lucide-react';
 import { flattenFolderTrees } from '../lib/folderTree';
 import type { LibraryFolderTree } from '../lib/types';
+import { ModalShell } from './shared/ModalShell';
 
 interface FolderPickerModalProps {
   open: boolean;
@@ -64,10 +64,6 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-
-  const modalRef = useModalFocus(open, () => {
-    if (!submitting && !creating) onClose();
-  });
 
   if (!open) return null;
 
@@ -131,24 +127,37 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   };
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="选择文件夹" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-md max-h-[85vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="min-w-0">
-            <h2 className="text-base font-semibold truncate">{title}</h2>
-            {subtitle && (
-              <p className="text-xs text-zinc-500 truncate mt-0.5">{subtitle}</p>
-            )}
-          </div>
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      onEscape={() => {
+        if (!submitting && !creating) onClose();
+      }}
+      ariaLabel="选择文件夹"
+      title={title}
+      subtitle={subtitle}
+      maxWidthClass="max-w-md"
+      maxHeightClass="max-h-[85vh]"
+      footer={
+        <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="px-4 py-2 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
-            <X className="w-4 h-4" />
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={submitting || !selectedKey}
+            onClick={() => void handleConfirm()}
+            className="px-4 py-2 rounded-xl text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {submitting ? '处理中...' : confirmLabel}
           </button>
         </div>
+      }
+    >
 
         <div className="p-4 space-y-3 flex-1 overflow-y-auto text-xs">
           {/* Search */}
@@ -229,25 +238,6 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
             </button>
           </form>
         </div>
-
-        <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={submitting || !selectedKey}
-            onClick={() => void handleConfirm()}
-            className="px-4 py-2 rounded-xl text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            {submitting ? '处理中...' : confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

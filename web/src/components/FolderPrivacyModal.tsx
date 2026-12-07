@@ -7,14 +7,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   Unlock,
-  X,
 } from 'lucide-react';
-import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
 import type {
   FolderPrivacyRuleItem,
   LibraryFolderTree,
 } from '../lib/types';
+import { ModalShell } from './shared/ModalShell';
 
 export interface FolderPrivacyTarget {
   libraryId: number;
@@ -69,10 +68,6 @@ export const FolderPrivacyModal: React.FC<FolderPrivacyModalProps> = ({
     setError(null);
     setSuccess(null);
   }, [open, target]);
-
-  const modalRef = useModalFocus(open, () => {
-    if (!saving) onClose();
-  });
 
   if (!open || !target) return null;
 
@@ -216,45 +211,26 @@ export const FolderPrivacyModal: React.FC<FolderPrivacyModalProps> = ({
   };
 
   return (
-    <div
-      ref={modalRef}
-      role="dialog"
-      aria-modal="true"
-      aria-label="文件夹隐私与加密设置"
-      tabIndex={-1}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+    <ModalShell
+      open={open && Boolean(target)}
+      onClose={onClose}
+      onEscape={() => {
+        if (!saving) onClose();
       }}
-    >
-      <div className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
-              <Lock className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold truncate">
-                文件夹隐私与加密设置
-              </h2>
-              <p
-                className="text-xs text-zinc-500 truncate font-mono"
-                title={displayPath}
-              >
-                {displayPath}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-          >
-            <X className="w-4 h-4" />
-          </button>
+      ariaLabel="文件夹隐私与加密设置"
+      title="文件夹隐私与加密设置"
+      subtitle={
+        <span className="block truncate font-mono" title={displayPath}>
+          {displayPath}
+        </span>
+      }
+      icon={
+        <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+          <Lock className="w-4 h-4" />
         </div>
-
+      }
+      maxWidthClass="max-w-lg"
+    >
         <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
           {/* Section 1: Exclude from All Photos & Search */}
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
@@ -470,7 +446,6 @@ export const FolderPrivacyModal: React.FC<FolderPrivacyModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

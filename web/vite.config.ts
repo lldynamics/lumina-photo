@@ -10,6 +10,14 @@ export default defineConfig({
       '/api': {
         target: process.env.LUMINA_API_TARGET ?? 'http://127.0.0.1:3840',
         changeOrigin: true,
+        configure(proxy) {
+          proxy.on('proxyReq', (outbound, incoming) => {
+            for (const name of outbound.getHeaderNames()) {
+              if (name === 'forwarded' || name === 'x-real-ip' || name.startsWith('x-forwarded-') || name.startsWith('cf-')) outbound.removeHeader(name);
+            }
+            outbound.setHeader('x-forwarded-for', incoming.socket.remoteAddress ?? 'unknown');
+          });
+        },
       },
     },
   },

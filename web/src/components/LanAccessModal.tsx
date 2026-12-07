@@ -1,4 +1,3 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useState } from 'react';
 import {
   Check,
@@ -7,11 +6,11 @@ import {
   ShieldCheck,
   Smartphone,
   Wifi,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { svgToDataUrl } from '../lib/format';
 import type { AuthStatusResponse, NetworkInfo } from '../lib/types';
+import { ModalShell } from './shared/ModalShell';
 
 interface LanAccessModalProps {
   open: boolean;
@@ -36,8 +35,6 @@ export const LanAccessModal: React.FC<LanAccessModalProps> = ({
     if (!open) return;
     api.getNetworkInfo().then(setInfo).catch(() => {});
   }, [open]);
-
-  const modalRef = useModalFocus(open && !embedded);
 
   if (!open) return null;
 
@@ -94,7 +91,7 @@ export const LanAccessModal: React.FC<LanAccessModalProps> = ({
               <span>
                 {authStatus?.hasPasscode || authStatus?.hasUsers
                   ? '访问保护：已开启口令 / 家庭成员验证'
-                  : '本机可免密访问，局域网登录需要管理员口令或家庭账号'}
+                  : '本机使用数据目录中的 .owner-access 凭据登录，局域网登录需要管理员口令或家庭账号'}
               </span>
             </div>
             <button
@@ -287,36 +284,24 @@ export const LanAccessModal: React.FC<LanAccessModalProps> = ({
     </>
   );
 
-  if (embedded) return body;
-
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="多设备与远程访问向导" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-xl rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            {tab === 'lan' ? (
-              <Wifi className="w-5 h-5 text-blue-500" />
-            ) : (
-              <Globe className="w-5 h-5 text-indigo-500" />
-            )}
-            <div>
-              <h2 className="text-base font-semibold">多设备与远程访问向导</h2>
-              <p className="text-xs text-zinc-500">
-                支持家庭 Wi-Fi 扫码直连，或通过 Tailscale / Cloudflare 安全远程查看相册
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        {body}
-      </div>
-    </div>
+    <ModalShell
+      open={open}
+      embedded={embedded}
+      onClose={onClose}
+      ariaLabel="多设备与远程访问向导"
+      title="多设备与远程访问向导"
+      subtitle="支持家庭 Wi-Fi 扫码直连，或通过 Tailscale / Cloudflare 安全远程查看相册"
+      icon={
+        tab === 'lan' ? (
+          <Wifi className="w-5 h-5 text-blue-500" />
+        ) : (
+          <Globe className="w-5 h-5 text-indigo-500" />
+        )
+      }
+      maxWidthClass="max-w-xl"
+    >
+      {body}
+    </ModalShell>
   );
 };

@@ -1,6 +1,5 @@
-import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useState } from 'react';
-import { Sparkles, X } from 'lucide-react';
+import { Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
 import type {
   MediaFilterParams,
@@ -8,6 +7,7 @@ import type {
   SmartAlbum,
   TagItem,
 } from '../lib/types';
+import { ErrorBanner, ModalShell } from './shared/ModalShell';
 
 interface SmartAlbumModalProps {
   open: boolean;
@@ -80,10 +80,6 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
     setSearch(f.search ?? '');
     setError(null);
   }, [open, editing, initialFilter]);
-
-  const modalRef = useModalFocus(open, () => {
-    if (!saving) onClose();
-  });
 
   if (!open) return null;
 
@@ -176,29 +172,18 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
   };
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="智能相册" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="w-5 h-5 text-indigo-500" />
-            <div>
-              <h2 className="text-base font-semibold">
-                {editing ? '编辑智能相册' : '新建动态智能相册'}
-              </h2>
-              <p className="text-xs text-zinc-500">
-                设定筛选条件后，新导入的照片符合规则会自动归入其中
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      onEscape={() => {
+        if (!saving) onClose();
+      }}
+      ariaLabel="智能相册"
+      title={editing ? '编辑智能相册' : '新建动态智能相册'}
+      subtitle="设定筛选条件后，新导入的照片符合规则会自动归入其中"
+      icon={<Sparkles className="w-5 h-5 text-indigo-500" />}
+      maxWidthClass="max-w-lg"
+    >
 
         <form
           onSubmit={handleSubmit}
@@ -382,11 +367,7 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
             />
           </div>
 
-          {error && (
-            <div className="text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-              {error}
-            </div>
-          )}
+          <ErrorBanner message={error} />
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button
@@ -405,7 +386,6 @@ export const SmartAlbumModal: React.FC<SmartAlbumModalProps> = ({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

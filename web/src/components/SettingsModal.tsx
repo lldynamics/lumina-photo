@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
+import { DensitySelector } from './shared/DensitySelector';
 import {
   validateTileUrlTemplate,
   type MapBasemapMode,
@@ -478,28 +479,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="text-zinc-600 dark:text-zinc-300 font-medium">
                       时间轴默认网格密度
                     </span>
-                    <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg">
-                      {(
-                        [
-                          { id: 'compact', label: '紧凑' },
-                          { id: 'standard', label: '标准' },
-                          { id: 'comfortable', label: '舒适' },
-                        ] as Array<{ id: GridDensity; label: string }>
-                      ).map((d) => (
-                        <button
-                          key={d.id}
-                          type="button"
-                          onClick={() => onDensityChange(d.id)}
-                          className={`px-3 py-1 rounded-md transition-colors ${
-                            density === d.id
-                              ? 'bg-white dark:bg-zinc-700 text-zinc-900 dark:text-white font-medium shadow-2xs'
-                              : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-                          }`}
-                        >
-                          {d.label}
-                        </button>
-                      ))}
-                    </div>
+                    <DensitySelector
+                      density={density}
+                      onChange={onDensityChange}
+                      variant="settings"
+                    />
                   </div>
                 </div>
 

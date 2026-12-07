@@ -1,13 +1,10 @@
-import { useModalFocus } from '../hooks/useModalFocus';
+import { galleryReadUrl } from '../lib/gallerySession';
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowUp,
   CheckCircle2,
   Download,
-  Folder,
   FolderOutput,
   Package,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
@@ -18,6 +15,8 @@ import type {
   LocalExportResult,
   MediaFilterParams,
 } from '../lib/types';
+import { HostDirBrowser } from './shared/HostDirBrowser';
+import { ErrorBanner, ModalShell } from './shared/ModalShell';
 
 export interface ExportTarget {
   label: string;
@@ -80,10 +79,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   }, [open, target, isAdmin]);
 
-  const modalRef = useModalFocus(open && Boolean(target), () => {
-    if (!preparingZip && !exportingLocal) onClose();
-  });
-
   if (!open || !target) return null;
 
   const buildRequest = (extra: Partial<ExportRequest> = {}): ExportRequest => ({
@@ -108,7 +103,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         buildRequest({ zipName: zipName.trim() || '自己用的一个相册导出' }),
       );
       const a = document.createElement('a');
-      a.href = res.downloadUrl;
+      a.href = galleryReadUrl(res.downloadUrl);
       a.download = `${zipName.trim() || 'export'}.zip`;
       document.body.appendChild(a);
       a.click();
@@ -158,27 +153,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="导出照片与视频" tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="w-full max-w-xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <FolderOutput className="w-5 h-5 text-indigo-500" />
-            <div>
-              <h2 className="text-base font-semibold">导出照片与视频</h2>
-              <p className="text-xs text-zinc-500 truncate max-w-sm">
-                范围：{target.label}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+    <ModalShell
+      open={open && Boolean(target)}
+      onClose={onClose}
+      onEscape={() => {
+        if (!preparingZip && !exportingLocal) onClose();
+      }}
+      ariaLabel="导出照片与视频"
+      title="导出照片与视频"
+      subtitle={<span className="block truncate max-w-sm">范围：{target.label}</span>}
+      icon={<FolderOutput className="w-5 h-5 text-indigo-500" />}
+      maxWidthClass="max-w-xl"
+    >
 
         {/* Mode Tabs */}
         <div className="px-5 pt-3 border-b border-zinc-200 dark:border-zinc-800 flex gap-2">
@@ -274,11 +260,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </div>
               </div>
 
-              {error && (
-                <div className="text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-                  {error}
-                </div>
-              )}
+              <ErrorBanner message={error} />
 
               <div className="flex justify-end gap-2">
                 <button
@@ -303,52 +285,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <div className="space-y-3 pt-1">
               <div className="space-y-2">
                 <label className="block text-zinc-500">选择导出目标文件夹</label>
-                {browse && browse.quickRoots.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {browse.quickRoots.map((qr) => (
-                      <button
-                        key={qr.path}
-                        type="button"
-                        onClick={() => void loadBrowse(qr.path)}
-                        className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                      >
-                        {qr.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-                  <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-50 dark:bg-zinc-800/70 border-b border-zinc-200 dark:border-zinc-800">
-                    {browse?.parentPath && (
-                      <button
-                        type="button"
-                        onClick={() => void loadBrowse(browse.parentPath!)}
-                        className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                      >
-                        <ArrowUp className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    <input
-                      value={destPath}
-                      onChange={(e) => setDestPath(e.target.value)}
-                      className="flex-1 bg-transparent font-mono text-[11px] outline-none"
-                    />
-                  </div>
-                  <div className="max-h-36 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/60">
-                    {browse?.entries.map((entry) => (
-                      <button
-                        key={entry.path}
-                        type="button"
-                        disabled={!entry.isReadable}
-                        onClick={() => void loadBrowse(entry.path)}
-                        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
-                      >
-                        <Folder className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                        <span className="truncate">{entry.name}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <HostDirBrowser
+                  browse={browse}
+                  onNavigate={(dirPath) => void loadBrowse(dirPath)}
+                  pathValue={destPath}
+                  onPathChange={setDestPath}
+                  folderIconClass="w-3.5 h-3.5 text-indigo-500"
+                  listMaxHeightClass="max-h-36"
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
@@ -386,11 +330,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </div>
               )}
 
-              {error && (
-                <div className="text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl">
-                  {error}
-                </div>
-              )}
+              <ErrorBanner message={error} />
 
               <div className="flex justify-end gap-2">
                 <button
@@ -412,7 +352,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };
