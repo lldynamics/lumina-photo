@@ -11,6 +11,7 @@ import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
   buildScopedMediaFilter,
+  cloneMediaRow,
   getLibraryStats,
   getMediaDetail,
   getMediaFilePaths,
@@ -1095,44 +1096,38 @@ export function registerMediaRoutes(
               assertCurrentAccess(req, id);
               let createdId = 0;
               withTransaction(db, () => {
-                const ins = db
-                  .prepare(
-                    `INSERT INTO media (
-                      library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
-                      file_size, mtime_ms, quick_hash, full_hash, taken_at, taken_at_ts, month_bucket, day_bucket,
-                      time_source, width, height, orientation, duration_ms, thumb_ready,
-                      live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
-                      focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
-                      gps_lat, gps_lng, location_name, is_screenshot, is_favorite, rating, notes, is_organized,
-                      manual_location, estimated_period, estimate_basis, scan_date, created_at, updated_at
-                    ) VALUES (
-                      ?, ?, ?, ?, ?, 'photo', ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, 1, NULL, 0, NULL, NULL, ?, ?, ?,
-                      ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                    )`,
-                  )
-                  .run(
-                    info.libraryId, nextRelPath, folderPath, finalFilename, rendered.outExt, rendered.mimeType,
-                    destStat.size, Math.round(destStat.mtimeMs), quickHash, resolvedFullHash,
-                    String(rowFull.taken_at), toNumber(rowFull.taken_at_ts), String(rowFull.month_bucket), String(rowFull.day_bucket),
-                    String(rowFull.time_source), rendered.width, rendered.height,
-                    rowFull.camera_make == null ? null : String(rowFull.camera_make),
-                    rowFull.camera_model == null ? null : String(rowFull.camera_model),
-                    rowFull.lens_model == null ? null : String(rowFull.lens_model),
-                    rowFull.focal_length == null ? null : String(rowFull.focal_length),
-                    rowFull.aperture == null ? null : String(rowFull.aperture),
-                    rowFull.shutter_speed == null ? null : String(rowFull.shutter_speed),
-                    rowFull.iso == null ? null : toNumber(rowFull.iso),
-                    rowFull.gps_lat == null ? null : Number(rowFull.gps_lat),
-                    rowFull.gps_lng == null ? null : Number(rowFull.gps_lng),
-                    rowFull.location_name == null ? null : String(rowFull.location_name),
-                    toNumber(rowFull.is_screenshot), toNumber(rowFull.is_favorite), toNumber(rowFull.rating),
-                    rowFull.notes == null ? null : String(rowFull.notes), toNumber(rowFull.is_organized),
-                    toNumber(rowFull.manual_location), rowFull.estimated_period as string | null,
-                    rowFull.estimate_basis as string | null, rowFull.scan_date as string | null, nowIso, nowIso,
-                  );
-                createdId = toNumber(ins.lastInsertRowid);
-                db.prepare('INSERT OR IGNORE INTO media_tags (tag_id, media_id) SELECT tag_id, ? FROM media_tags WHERE media_id = ?').run(createdId, id);
+                createdId = cloneMediaRow(
+                  db,
+                  rowFull,
+                  {
+                    libraryId: info.libraryId,
+                    relPath: nextRelPath,
+                    folderPath,
+                    filename: finalFilename,
+                    ext: rendered.outExt,
+                    mediaType: 'photo',
+                    mimeType: rendered.mimeType,
+                    fileSize: destStat.size,
+                    mtimeMs: Math.round(destStat.mtimeMs),
+                    quickHash,
+                    fullHash: resolvedFullHash,
+                    indexedFileKey: null,
+                    indexedFileRevision: null,
+                    phash: null,
+                    width: rendered.width,
+                    height: rendered.height,
+                    orientation: 1,
+                    durationMs: null,
+                    livePhotoRelPath: null,
+                    livePhotoSize: null,
+                    videoCodec: null,
+                    audioCodec: null,
+                    liveSplit: 0,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  { copyTagsFromId: id },
+                );
                 clearDeletedFoldersForActiveWrite(db, info.libraryId, folderPath);
                 recomputeOrganizedFlag(db, [createdId]);
                 syncMediaFts(db, createdId);

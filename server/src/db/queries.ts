@@ -1,5 +1,10 @@
 export { syncMediaFts, syncMediaFtsBatch } from './mediaFts.js';
 export {
+  cloneMediaRow,
+  insertMediaRecord,
+  type MediaInsertRecord,
+} from './mediaWrite.js';
+export {
   buildAllowedLibraryCondition,
   buildScopedMediaFilter,
   buildWhereClause,

@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { watch } from 'chokidar';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
-import { reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
+import { insertMediaRecord, reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
 import type { ScanProgressEvent } from '../types.js';
 import {
   clearDeletedFoldersForActiveWrite,
@@ -1203,24 +1203,6 @@ export class ScanManager extends EventEmitter {
       for (const item of pendingUpserts) needFullExtract.push(item);
     }
 
-    const insertStmt = this.db.prepare(`
-      INSERT INTO media (
-        library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
-        file_size, mtime_ms, quick_hash, taken_at, taken_at_ts, month_bucket, day_bucket,
-        time_source, width, height, orientation, duration_ms, thumb_ready,
-        live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
-        focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
-        gps_lat, gps_lng, location_name, is_screenshot, created_at, updated_at, indexed_file_key, indexed_file_revision
-      ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, 0,
-        ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?
-      )
-    `);
-
     // Preserve user-corrected manual dates (`time_source = 'manual'`) on mtime updates!
     const updateStmt = this.db.prepare(`
       UPDATE media SET
@@ -1318,47 +1300,28 @@ export class ScanManager extends EventEmitter {
           if (!current?.isFile() || fileRevision(current) !== revision) continue;
           const mtimeMs = Math.round(fileMtimeMs(f.stat));
           if (item.existingId === null) {
-            const res = insertStmt.run(
-              libraryId,
-              f.relPath,
-              f.folderPath,
-              f.filename,
-              f.classified.ext,
-              f.classified.mediaType,
-              f.classified.mimeType,
-              Number(f.stat.size),
-              mtimeMs,
-              quickHash,
-              meta.takenAt,
-              meta.takenAtTs,
-              meta.monthBucket,
-              meta.dayBucket,
-              meta.timeSource,
-              meta.width,
-              meta.height,
-              meta.orientation,
-              meta.durationMs,
-              f.livePhotoRelPath,
-              f.livePhotoSize,
-              meta.cameraMake,
-              meta.cameraModel,
-              meta.lensModel,
-              meta.focalLength,
-              meta.aperture,
-              meta.shutterSpeed,
-              meta.iso,
-              meta.videoCodec,
-              meta.audioCodec,
-              meta.gpsLat,
-              meta.gpsLng,
-              meta.locationName,
-              f.classified.isScreenshot ? 1 : 0,
-              nowIso,
-              nowIso,
-              `${f.stat.dev}:${f.stat.ino}`,
-              revision,
+            insertedIds.push(
+              insertMediaRecord(this.db, {
+                ...meta,
+                libraryId,
+                relPath: f.relPath,
+                folderPath: f.folderPath,
+                filename: f.filename,
+                ext: f.classified.ext,
+                mediaType: f.classified.mediaType,
+                mimeType: f.classified.mimeType,
+                fileSize: Number(f.stat.size),
+                mtimeMs,
+                quickHash,
+                livePhotoRelPath: f.livePhotoRelPath,
+                livePhotoSize: f.livePhotoSize,
+                isScreenshot: f.classified.isScreenshot ? 1 : 0,
+                indexedFileKey: `${f.stat.dev}:${f.stat.ino}`,
+                indexedFileRevision: revision,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
             );
-            insertedIds.push(toNumber(res.lastInsertRowid));
             if (f.folderPath) {
               clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
             }

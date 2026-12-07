@@ -29,9 +29,8 @@ const CASE_PROBE_FALLBACK_TTL_MS = 5_000;
 const CASE_CACHE_MAX_ENTRIES = 2048;
 
 function setCaseSensitivityCache(key: string, value: boolean, ttlMs: number): void {
-  if (caseSensitivityCache.has(key)) {
-    caseSensitivityCache.delete(key);
-  } else if (caseSensitivityCache.size >= CASE_CACHE_MAX_ENTRIES) {
+  if (caseSensitivityCache.has(key)) caseSensitivityCache.delete(key);
+  else if (caseSensitivityCache.size >= CASE_CACHE_MAX_ENTRIES) {
     const oldest = caseSensitivityCache.keys().next().value;
     if (oldest !== undefined) caseSensitivityCache.delete(oldest);
   }
@@ -40,7 +39,6 @@ function setCaseSensitivityCache(key: string, value: boolean, ttlMs: number): vo
 
 export class FolderPrivacyUnavailableError extends Error {
   readonly statusCode = 503;
-
   constructor(cause: unknown) {
     super('暂时无法读取文件夹隐私规则，请稍后重试', { cause });
   }
@@ -49,14 +47,19 @@ export class FolderPrivacyUnavailableError extends Error {
 function swapFirstAsciiCase(str: string): string | null {
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
-    const upper = ch.toUpperCase();
-    const lower = ch.toLowerCase();
-    if (upper !== lower) {
-      const toggled = ch === upper ? lower : upper;
-      return str.slice(0, i) + toggled + str.slice(i + 1);
-    }
+    const [upper, lower] = [ch.toUpperCase(), ch.toLowerCase()];
+    if (upper !== lower) return str.slice(0, i) + (ch === upper ? lower : upper) + str.slice(i + 1);
   }
   return null;
+}
+
+function probeCaseInsensitivePair(parentDir: string, baseName: string): boolean | null {
+  const swapped = swapFirstAsciiCase(baseName);
+  if (!swapped) return null;
+  const orig = fs.lstatSync(path.join(parentDir, baseName), { throwIfNoEntry: false });
+  if (!orig) return null;
+  const alt = fs.lstatSync(path.join(parentDir, swapped), { throwIfNoEntry: false });
+  return Boolean(alt && orig.dev === alt.dev && orig.ino === alt.ino);
 }
 
 export function isCaseInsensitiveDirectory(dirPath: string): boolean {
@@ -65,9 +68,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
   const resolved = path.resolve(dirPath);
   const now = Date.now();
   const cached = caseSensitivityCache.get(resolved);
-  if (cached !== undefined && cached.expiresAt > now) {
-    return cached.value;
-  }
+  if (cached !== undefined && cached.expiresAt > now) return cached.value;
 
   try {
     if (!fs.existsSync(resolved)) {
@@ -75,64 +76,42 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
       return defaultValue;
     }
     const rootStat = fs.lstatSync(resolved);
-    // 1. Prefer probing an existing child entry inside the volume itself via opendirSync (avoids reading full dir)
     let dirHandle: fs.Dir | null = null;
     try {
       dirHandle = fs.opendirSync(resolved);
       let entry: fs.Dirent | null;
       while ((entry = dirHandle.readSync()) !== null) {
-        const swapped = swapFirstAsciiCase(entry.name);
-        if (!swapped) continue;
-        const origStat = fs.lstatSync(path.join(resolved, entry.name), { throwIfNoEntry: false });
-        const altStat = fs.lstatSync(path.join(resolved, swapped), { throwIfNoEntry: false });
-        if (origStat) {
-          const insensitive = Boolean(
-            altStat && origStat.dev === altStat.dev && origStat.ino === altStat.ino,
-          );
-          setCaseSensitivityCache(resolved, insensitive, CASE_PROBE_TTL_MS);
-          return insensitive;
+        const res = probeCaseInsensitivePair(resolved, entry.name);
+        if (res !== null) {
+          setCaseSensitivityCache(resolved, res, CASE_PROBE_TTL_MS);
+          return res;
         }
       }
     } finally {
-      try {
-        dirHandle?.closeSync();
-      } catch {
-        // ignore
-      }
+      try { dirHandle?.closeSync(); } catch { /* ignore */ }
     }
-    // 2. Fallback: walk up ancestors on the same filesystem device
+
     let cur = resolved;
     while (true) {
       const parent = path.dirname(cur);
       if (parent === cur) break;
       const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
       if (!parentStat || parentStat.dev !== rootStat.dev) break;
-      const base = path.basename(cur);
-      const swapped = swapFirstAsciiCase(base);
-      if (swapped) {
-        const curStat = fs.lstatSync(cur, { throwIfNoEntry: false });
-        const altStat = fs.lstatSync(path.join(parent, swapped), { throwIfNoEntry: false });
-        if (curStat) {
-          const insensitive = Boolean(
-            altStat && curStat.dev === altStat.dev && curStat.ino === altStat.ino,
-          );
-          setCaseSensitivityCache(resolved, insensitive, CASE_PROBE_TTL_MS);
-          return insensitive;
-        }
+      const res = probeCaseInsensitivePair(parent, path.basename(cur));
+      if (res !== null) {
+        setCaseSensitivityCache(resolved, res, CASE_PROBE_TTL_MS);
+        return res;
       }
       cur = parent;
     }
-  } catch {
-    // ignore probe errors
-  }
+  } catch { /* ignore probe errors */ }
   setCaseSensitivityCache(resolved, defaultValue, CASE_PROBE_FALLBACK_TTL_MS);
   return defaultValue;
 }
 
 function libraryRootForPrivacy(db: DatabaseSync, libraryId: number): string {
   try {
-    const row = db.prepare('SELECT root_path FROM libraries WHERE id = ?').get(libraryId);
-    return String(row?.root_path ?? '');
+    return String(db.prepare('SELECT root_path FROM libraries WHERE id = ?').get(libraryId)?.root_path ?? '');
   } catch (cause) {
     throw new FolderPrivacyUnavailableError(cause);
   }
@@ -142,29 +121,22 @@ export function isLibraryCaseInsensitive(db: DatabaseSync, libraryId: number): b
   return isCaseInsensitiveDirectory(libraryRootForPrivacy(db, libraryId));
 }
 
-export function canonicalizeLibraryFolderPath(
-  libraryRoot: string,
-  folderPathRaw: string,
-): string {
+export function canonicalizeLibraryFolderPath(libraryRoot: string, folderPathRaw: string): string {
   const clean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
   if (!clean) return '';
   try {
     if (!fs.existsSync(libraryRoot)) return clean;
     const realRoot = fs.realpathSync.native(libraryRoot);
-    const parts = clean.split('/');
     const resolvedParts: string[] = [];
     let curReal = realRoot;
     let stillExisting = true;
-
-    for (const seg of parts) {
+    for (const seg of clean.split('/')) {
       if (stillExisting) {
         const candidate = path.join(curReal, seg);
         if (fs.existsSync(candidate)) {
           const realCandidate = fs.realpathSync.native(candidate);
           const rel = path.relative(realRoot, realCandidate);
           if (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
-            // A symlink may jump several levels within the library. Preserve
-            // the full canonical path, not just the target's basename.
             resolvedParts.splice(0, resolvedParts.length, ...rel.split(path.sep).filter(Boolean));
             curReal = realCandidate;
             continue;
@@ -180,21 +152,11 @@ export function canonicalizeLibraryFolderPath(
   }
 }
 
-export function canonicalizeLibraryFolderPathById(
-  db: DatabaseSync,
-  libraryId: number,
-  folderPathRaw: string,
-): string {
+export function canonicalizeLibraryFolderPathById(db: DatabaseSync, libraryId: number, folderPathRaw: string): string {
   const clean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
   if (!clean) return '';
   const root = libraryRootForPrivacy(db, libraryId);
   return root ? canonicalizeLibraryFolderPath(root, clean) : clean;
-}
-
-interface UnlockCookieItem {
-  l: number;
-  p: string;
-  f: string;
 }
 
 interface UnlockCookiePayload {
@@ -202,7 +164,7 @@ interface UnlockCookiePayload {
   u?: string;
   nonce?: string;
   generation?: number;
-  items: UnlockCookieItem[];
+  items: Array<{ l: number; p: string; f: string }>;
 }
 
 const requestUnlockedFoldersMap = new WeakMap<FastifyRequest, Set<string>>();
@@ -217,8 +179,10 @@ export function getUnlockSubjectKey(userId: number | null | undefined, req?: Fas
 export function revokeFolderUnlocks(db: DatabaseSync, subjectKey: string): void {
   const now = Date.now();
   db.prepare('DELETE FROM folder_unlock_generations WHERE updated_at < ?').run(now - FOLDER_UNLOCK_TTL_MS);
-  db.prepare(`INSERT INTO folder_unlock_generations (subject, generation, updated_at) VALUES (?, 1, ?)
-    ON CONFLICT(subject) DO UPDATE SET generation = generation + 1, updated_at = excluded.updated_at`).run(subjectKey, now);
+  db.prepare(
+    `INSERT INTO folder_unlock_generations (subject, generation, updated_at) VALUES (?, 1, ?)
+     ON CONFLICT(subject) DO UPDATE SET generation = generation + 1, updated_at = excluded.updated_at`,
+  ).run(subjectKey, now);
 }
 
 function unlockGeneration(db: DatabaseSync, subjectKey: string): number {
@@ -226,25 +190,47 @@ function unlockGeneration(db: DatabaseSync, subjectKey: string): number {
   return row ? toNumber(row.generation) : 0;
 }
 
-// Check the session generation even when a rule was just renamed or changed,
-// so an older concurrent request cannot reissue grants after a re-lock.
-export function folderUnlockCookieIsCurrent(req: FastifyRequest, db: DatabaseSync, secret: string, subjectKey: string): boolean {
-  const raw = req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME];
-  if (!raw) return true;
+function verifyUnlockCookie(
+  raw: unknown,
+  db: DatabaseSync,
+  secret: string,
+  subjectKey: string,
+): 'absent' | 'invalid' | UnlockCookiePayload {
+  if (!raw || typeof raw !== 'string') return 'absent';
   const dot = raw.lastIndexOf('.');
-  if (dot <= 0) return false;
+  if (dot <= 0) return 'invalid';
   const encoded = raw.slice(0, dot);
-  if (!safeCompareHex(raw.slice(dot + 1), signTokenHmac(`folder-unlock:${encoded}`, secret))) return false;
+  if (!safeCompareHex(raw.slice(dot + 1), signTokenHmac(`folder-unlock:${encoded}`, secret))) return 'invalid';
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as UnlockCookiePayload;
-    return typeof payload.exp === 'number' && payload.exp > Date.now() &&
-      (payload.u ?? 'admin') === subjectKey && (payload.generation ?? 0) === unlockGeneration(db, subjectKey);
-  } catch { return false; }
+    if (
+      !payload ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= Date.now() ||
+      (payload.u ?? 'admin') !== subjectKey ||
+      (payload.generation ?? 0) !== unlockGeneration(db, subjectKey)
+    ) {
+      return 'invalid';
+    }
+    return payload;
+  } catch {
+    return 'invalid';
+  }
+}
+
+// Check the session generation even when a rule was just renamed or changed,
+// so an older concurrent request cannot reissue grants after a re-lock.
+export function folderUnlockCookieIsCurrent(
+  req: FastifyRequest,
+  db: DatabaseSync,
+  secret: string,
+  subjectKey: string,
+): boolean {
+  return verifyUnlockCookie(req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME], db, secret, subjectKey) !== 'invalid';
 }
 
 export function folderPrivacyKey(libraryId: number, folderPath: string): string {
-  const clean = folderPath ? normalizeFolderPath(folderPath) : '';
-  return `${libraryId}::${clean}`;
+  return `${libraryId}::${folderPath ? normalizeFolderPath(folderPath) : ''}`;
 }
 
 export function isPathCoveredByRule(
@@ -254,57 +240,50 @@ export function isPathCoveredByRule(
 ): boolean {
   if (libraryId !== rule.libraryId) return false;
   if (rule.folderPath === '') return true;
-  if (rule.caseInsensitive) {
-    const t = privacyCaseFold(targetFolderPath);
-    const r = privacyCaseFold(rule.folderPath);
-    return t === r || t.startsWith(`${r}/`);
-  }
-  if (targetFolderPath === rule.folderPath) return true;
-  return targetFolderPath.startsWith(`${rule.folderPath}/`);
+  const target = rule.caseInsensitive ? privacyCaseFold(targetFolderPath) : targetFolderPath;
+  const rulePath = rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : rule.folderPath;
+  return target === rulePath || target.startsWith(`${rulePath}/`);
 }
 
 export function computeLockFingerprint(lockPasscodeHash: string): string {
-  return crypto
-    .createHash('sha256')
-    .update(`folder-lock:${lockPasscodeHash}`)
-    .digest('hex')
-    .slice(0, 16);
+  return crypto.createHash('sha256').update(`folder-lock:${lockPasscodeHash}`).digest('hex').slice(0, 16);
+}
+
+function mapPrivacyRuleRow(r: Record<string, unknown>, caseInsensitive: boolean): FolderPrivacyRule {
+  const hash = r.lock_passcode_hash ? String(r.lock_passcode_hash) : null;
+  return {
+    libraryId: toNumber(r.library_id),
+    folderPath: String(r.folder_path ?? ''),
+    isExcluded: toNumber(r.is_excluded) === 1,
+    lockPasscodeHash: hash,
+    isLocked: hash !== null && hash.length > 0,
+    lockUpdatedAt: r.lock_updated_at ? String(r.lock_updated_at) : null,
+    updatedAt: String(r.updated_at ?? ''),
+    caseInsensitive,
+  };
 }
 
 export function listFolderPrivacyRules(db: DatabaseSync): FolderPrivacyRule[] {
   try {
     const rows = db
       .prepare(
-        `
-        SELECT fp.library_id, fp.folder_path, fp.is_excluded, fp.lock_passcode_hash,
-               fp.lock_updated_at, fp.updated_at, l.root_path
-        FROM folder_privacy fp
-        LEFT JOIN libraries l ON l.id = fp.library_id
-        WHERE fp.is_excluded = 1 OR fp.lock_passcode_hash IS NOT NULL
-        ORDER BY fp.library_id ASC, LENGTH(fp.folder_path) ASC, fp.folder_path ASC
-        `,
+        `SELECT fp.library_id, fp.folder_path, fp.is_excluded, fp.lock_passcode_hash,
+                fp.lock_updated_at, fp.updated_at, l.root_path
+         FROM folder_privacy fp LEFT JOIN libraries l ON l.id = fp.library_id
+         WHERE fp.is_excluded = 1 OR fp.lock_passcode_hash IS NOT NULL
+         ORDER BY fp.library_id ASC, LENGTH(fp.folder_path) ASC, fp.folder_path ASC`,
       )
       .all() as Array<Record<string, unknown>>;
 
     const caseByLibrary = new Map<number, boolean>();
     return rows.map((r) => {
-      const hash = r.lock_passcode_hash ? String(r.lock_passcode_hash) : null;
       const libraryId = toNumber(r.library_id);
-      let caseInsensitive = caseByLibrary.get(libraryId);
-      if (caseInsensitive === undefined) {
-        caseInsensitive = isCaseInsensitiveDirectory(String(r.root_path ?? ''));
-        caseByLibrary.set(libraryId, caseInsensitive);
+      let ci = caseByLibrary.get(libraryId);
+      if (ci === undefined) {
+        ci = isCaseInsensitiveDirectory(String(r.root_path ?? ''));
+        caseByLibrary.set(libraryId, ci);
       }
-      return {
-        libraryId,
-        folderPath: String(r.folder_path ?? ''),
-        isExcluded: toNumber(r.is_excluded) === 1,
-        lockPasscodeHash: hash,
-        isLocked: hash !== null && hash.length > 0,
-        lockUpdatedAt: r.lock_updated_at ? String(r.lock_updated_at) : null,
-        updatedAt: String(r.updated_at ?? ''),
-        caseInsensitive,
-      };
+      return mapPrivacyRuleRow(r, ci);
     });
   } catch (cause) {
     throw new FolderPrivacyUnavailableError(cause);
@@ -320,25 +299,16 @@ export function getFolderPrivacyRule(
   const folderPath = root ? canonicalizeLibraryFolderPath(root, folderPathRaw) : normalizeFolderPath(folderPathRaw || '');
   const caseInsensitive = isCaseInsensitiveDirectory(root);
   try {
-    const rows = db.prepare(`SELECT library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at
-      FROM folder_privacy WHERE library_id = ? AND ${caseInsensitive
-        ? 'lumina_privacy_fold(folder_path) = lumina_privacy_fold(?)'
-        : 'folder_path = ?'}`).all(libraryId, folderPath) as Array<Record<string, unknown>>;
-    // Never delete or weaken one of several ambiguous folded rules.
+    const rows = db
+      .prepare(
+        `SELECT library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at
+         FROM folder_privacy WHERE library_id = ? AND ${
+           caseInsensitive ? 'lumina_privacy_fold(folder_path) = lumina_privacy_fold(?)' : 'folder_path = ?'
+         }`,
+      )
+      .all(libraryId, folderPath) as Array<Record<string, unknown>>;
     if (rows.length > 1) throw new Error('文件夹隐私规则存在大小写冲突');
-    const r = rows[0];
-    if (!r) return null;
-    const hash = r.lock_passcode_hash ? String(r.lock_passcode_hash) : null;
-    return {
-      libraryId: toNumber(r.library_id),
-      folderPath: String(r.folder_path ?? ''),
-      isExcluded: toNumber(r.is_excluded) === 1,
-      lockPasscodeHash: hash,
-      isLocked: hash !== null && hash.length > 0,
-      lockUpdatedAt: r.lock_updated_at ? String(r.lock_updated_at) : null,
-      updatedAt: String(r.updated_at ?? ''),
-      caseInsensitive,
-    };
+    return rows[0] ? mapPrivacyRuleRow(rows[0], caseInsensitive) : null;
   } catch (cause) {
     throw new FolderPrivacyUnavailableError(cause);
   }
@@ -350,54 +320,19 @@ export function parseUnlockedFolderKeys(
   secret: string,
   subjectKey = 'admin',
 ): Set<string> {
-  const raw = req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME];
-  if (!raw || typeof raw !== 'string') return new Set();
-  const dot = raw.lastIndexOf('.');
-  if (dot <= 0) return new Set();
-  const encoded = raw.slice(0, dot);
-  const sig = raw.slice(dot + 1);
-  const expected = signTokenHmac(`folder-unlock:${encoded}`, secret);
-  if (!safeCompareHex(sig, expected)) return new Set();
+  const payload = verifyUnlockCookie(req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME], db, secret, subjectKey);
+  if (typeof payload !== 'object' || !Array.isArray(payload.items)) return new Set();
 
-  let payload: UnlockCookiePayload;
-  try {
-    const json = Buffer.from(encoded, 'base64url').toString('utf8');
-    payload = JSON.parse(json) as UnlockCookiePayload;
-  } catch {
-    return new Set();
-  }
-  if (
-    !payload ||
-    typeof payload.exp !== 'number' ||
-    payload.exp <= Date.now() ||
-    !Array.isArray(payload.items) ||
-    (payload.u ?? 'admin') !== subjectKey ||
-    (payload.generation ?? 0) !== unlockGeneration(db, subjectKey)
-  ) {
-    return new Set();
-  }
-
-  const rules = listFolderPrivacyRules(db);
   const fingerprintByKey = new Map<string, string>();
-  for (const r of rules) {
+  for (const r of listFolderPrivacyRules(db)) {
     if (r.isLocked && r.lockPasscodeHash) {
-      fingerprintByKey.set(
-        folderPrivacyKey(r.libraryId, r.folderPath),
-        computeLockFingerprint(r.lockPasscodeHash),
-      );
+      fingerprintByKey.set(folderPrivacyKey(r.libraryId, r.folderPath), computeLockFingerprint(r.lockPasscodeHash));
     }
   }
 
   const unlocked = new Set<string>();
   for (const it of payload.items) {
-    if (
-      !it ||
-      typeof it.l !== 'number' ||
-      typeof it.p !== 'string' ||
-      typeof it.f !== 'string'
-    ) {
-      continue;
-    }
+    if (!it || typeof it.l !== 'number' || typeof it.p !== 'string' || typeof it.f !== 'string') continue;
     let key: string;
     try {
       key = folderPrivacyKey(it.l, it.p);
@@ -405,9 +340,7 @@ export function parseUnlockedFolderKeys(
       continue;
     }
     const currentFp = fingerprintByKey.get(key);
-    if (currentFp && safeCompareHex(it.f, currentFp)) {
-      unlocked.add(key);
-    }
+    if (currentFp && safeCompareHex(it.f, currentFp)) unlocked.add(key);
   }
   return unlocked;
 }
@@ -418,29 +351,22 @@ export function buildUnlockCookieValue(
   secret: string,
   subjectKey = 'admin',
 ): string | null {
-  const rules = listFolderPrivacyRules(db);
   const byKey = new Map<string, FolderPrivacyRule>();
-  for (const r of rules) {
-    if (r.isLocked && r.lockPasscodeHash) {
-      byKey.set(folderPrivacyKey(r.libraryId, r.folderPath), r);
-    }
+  for (const r of listFolderPrivacyRules(db)) {
+    if (r.isLocked && r.lockPasscodeHash) byKey.set(folderPrivacyKey(r.libraryId, r.folderPath), r);
   }
 
-  const items: UnlockCookieItem[] = [];
+  const items: UnlockCookiePayload['items'] = [];
   const seen = new Set<string>();
   for (const key of unlockedKeys) {
     if (seen.has(key)) continue;
     const rule = byKey.get(key);
-    if (!rule || !rule.lockPasscodeHash) continue;
+    if (!rule?.lockPasscodeHash) continue;
     seen.add(key);
-    items.push({
-      l: rule.libraryId,
-      p: rule.folderPath,
-      f: computeLockFingerprint(rule.lockPasscodeHash),
-    });
+    items.push({ l: rule.libraryId, p: rule.folderPath, f: computeLockFingerprint(rule.lockPasscodeHash) });
   }
-
   if (items.length === 0) return null;
+
   const payload: UnlockCookiePayload = {
     exp: Date.now() + FOLDER_UNLOCK_TTL_MS,
     u: subjectKey,
@@ -448,21 +374,15 @@ export function buildUnlockCookieValue(
     generation: unlockGeneration(db, subjectKey),
     items,
   };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString(
-    'base64url',
-  );
-  const sig = signTokenHmac(`folder-unlock:${encoded}`, secret);
-  return `${encoded}.${sig}`;
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `${encoded}.${signTokenHmac(`folder-unlock:${encoded}`, secret)}`;
 }
 
-export function parseFolderPrivacyKey(
-  key: string,
-): { libraryId: number; folderPath: string } | null {
+export function parseFolderPrivacyKey(key: string): { libraryId: number; folderPath: string } | null {
   const sep = key.indexOf('::');
   if (sep <= 0) return null;
   const libraryId = Number(key.slice(0, sep));
-  if (!Number.isInteger(libraryId) || libraryId <= 0) return null;
-  return { libraryId, folderPath: key.slice(sep + 2) };
+  return Number.isInteger(libraryId) && libraryId > 0 ? { libraryId, folderPath: key.slice(sep + 2) } : null;
 }
 
 export function isUnlockedKeyUnderFolder(
@@ -473,10 +393,9 @@ export function isUnlockedKeyUnderFolder(
 ): boolean {
   const parsed = parseFolderPrivacyKey(key);
   if (!parsed || parsed.libraryId !== libraryId) return false;
-  const targetClean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
   return isPathCoveredByRule(parsed.libraryId, parsed.folderPath, {
     libraryId,
-    folderPath: targetClean,
+    folderPath: folderPathRaw ? normalizeFolderPath(folderPathRaw) : '',
     caseInsensitive,
   });
 }
@@ -491,29 +410,25 @@ export function remapUnlockedKeysOnRelocate(
 ): { keys: Set<string>; changed: boolean } {
   const sourceClean = sourceFolderPathRaw ? normalizeFolderPath(sourceFolderPathRaw) : '';
   const targetClean = targetFolderPathRaw ? normalizeFolderPath(targetFolderPathRaw) : '';
-  if (!sourceClean || unlockedKeys.size === 0) {
-    return { keys: new Set(unlockedKeys), changed: false };
-  }
+  if (!sourceClean || unlockedKeys.size === 0) return { keys: new Set(unlockedKeys), changed: false };
   const sourceSegs = sourceClean.split('/');
   const sourceFolded = caseInsensitive ? privacyCaseFold(sourceClean) : sourceClean;
   const next = new Set<string>();
   let changed = false;
+
   for (const key of unlockedKeys) {
     const parsed = parseFolderPrivacyKey(key);
     if (!parsed || parsed.libraryId !== sourceLibraryId) {
       next.add(key);
       continue;
     }
-    const keyPath = parsed.folderPath;
-    const keyFolded = caseInsensitive ? privacyCaseFold(keyPath) : keyPath;
+    const keyFolded = caseInsensitive ? privacyCaseFold(parsed.folderPath) : parsed.folderPath;
     if (keyFolded === sourceFolded) {
       next.add(folderPrivacyKey(targetLibraryId, targetClean));
       changed = true;
     } else if (keyFolded.startsWith(`${sourceFolded}/`)) {
-      const keySegs = keyPath.split('/');
-      const suffix = keySegs.slice(sourceSegs.length).join('/');
-      const mappedPath = targetClean && suffix ? `${targetClean}/${suffix}` : targetClean || suffix;
-      next.add(folderPrivacyKey(targetLibraryId, mappedPath));
+      const suffix = parsed.folderPath.split('/').slice(sourceSegs.length).join('/');
+      next.add(folderPrivacyKey(targetLibraryId, targetClean && suffix ? `${targetClean}/${suffix}` : targetClean || suffix));
       changed = true;
     } else {
       next.add(key);
@@ -522,10 +437,7 @@ export function remapUnlockedKeysOnRelocate(
   return { keys: next, changed };
 }
 
-export function setRequestUnlockedFolders(
-  req: FastifyRequest,
-  unlocked: Set<string>,
-): void {
+export function setRequestUnlockedFolders(req: FastifyRequest, unlocked: Set<string>): void {
   requestUnlockedFoldersMap.set(req, unlocked);
 }
 
@@ -586,12 +498,13 @@ export function getFolderPrivacyState(
       if (!paths.size) continue;
       for (const ancestor of folderAncestors(fold ? privacyCaseFold(clean) : clean)) {
         for (const match of paths.get(ancestor) ?? []) {
-          const { rule, rank } = match;
-          effectiveLocked ||= rule.isLocked;
-          effectiveExcluded ||= rule.isExcluded || rule.isLocked;
-          // Preserve the list's rule order across case-folded aliases and nested locks.
-          if (rule.isLocked && (!blocking || rank < blocking.rank) &&
-              !unlocked.has(folderPrivacyKey(libraryId, rule.folderPath))) {
+          effectiveLocked ||= match.rule.isLocked;
+          effectiveExcluded ||= match.rule.isExcluded || match.rule.isLocked;
+          if (
+            match.rule.isLocked &&
+            (!blocking || match.rank < blocking.rank) &&
+            !unlocked.has(folderPrivacyKey(libraryId, match.rule.folderPath))
+          ) {
             blocking = match;
           }
         }
@@ -616,8 +529,7 @@ export function getBlockingLockForFolder(
   folderPathRaw: string,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
 ): FolderPrivacyRule | null {
-  const rules = listFolderPrivacyRules(db);
-  return getBlockingLockRule(rules, libraryId, folderPathRaw, unlockedKeys);
+  return getBlockingLockRule(listFolderPrivacyRules(db), libraryId, folderPathRaw, unlockedKeys);
 }
 
 export function isFolderTreeLockedForMutation(
@@ -627,25 +539,12 @@ export function isFolderTreeLockedForMutation(
   unlockedKeys?: ReadonlySet<string> | readonly string[],
 ): FolderPrivacyRule | null {
   const clean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
-  const rules = listFolderPrivacyRules(db);
-  const unlockedSet =
-    unlockedKeys instanceof Set
-      ? unlockedKeys
-      : new Set(unlockedKeys ?? []);
-  // Check both ancestors covering this folder AND any locked descendant inside this folder
-  for (const r of rules) {
-    if (!r.isLocked) continue;
-    const isUnlocked = unlockedSet.has(
-      folderPrivacyKey(r.libraryId, r.folderPath),
-    );
-    if (isUnlocked) continue;
+  const unlockedSet = unlockedKeys instanceof Set ? unlockedKeys : new Set(unlockedKeys ?? []);
+  for (const r of listFolderPrivacyRules(db)) {
+    if (!r.isLocked || unlockedSet.has(folderPrivacyKey(r.libraryId, r.folderPath))) continue;
     if (
       isPathCoveredByRule(libraryId, clean, r) ||
-      isPathCoveredByRule(r.libraryId, r.folderPath, {
-        libraryId,
-        folderPath: clean,
-        caseInsensitive: r.caseInsensitive,
-      })
+      isPathCoveredByRule(r.libraryId, r.folderPath, { libraryId, folderPath: clean, caseInsensitive: r.caseInsensitive })
     ) {
       return r;
     }
@@ -660,18 +559,10 @@ export function isMediaIdLockedForRequest(
 ): boolean {
   const rules = listFolderPrivacyRules(db);
   if (!rules.some((r) => r.isLocked)) return false;
-  const row = db
-    .prepare('SELECT library_id, folder_path FROM media WHERE id = ?')
-    .get(mediaId) as { library_id: number | bigint; folder_path: string } | undefined;
-  if (!row) return false;
-  return (
-    getBlockingLockRule(
-      rules,
-      toNumber(row.library_id),
-      String(row.folder_path ?? ''),
-      unlockedKeys,
-    ) !== null
-  );
+  const row = db.prepare('SELECT library_id, folder_path FROM media WHERE id = ?').get(mediaId) as
+    | { library_id: number | bigint; folder_path: string }
+    | undefined;
+  return Boolean(row && getBlockingLockRule(rules, toNumber(row.library_id), String(row.folder_path ?? ''), unlockedKeys));
 }
 
 export function filterUnlockedMediaIds(
@@ -684,26 +575,13 @@ export function filterUnlockedMediaIds(
   if (!rules.some((r) => r.isLocked)) return mediaIds;
 
   const allowed: number[] = [];
-  const CHUNK = 400;
-  for (let i = 0; i < mediaIds.length; i += CHUNK) {
-    const slice = mediaIds.slice(i, i + CHUNK);
-    const ph = slice.map(() => '?').join(',');
+  for (let i = 0; i < mediaIds.length; i += 400) {
+    const slice = mediaIds.slice(i, i + 400);
     const rows = db
-      .prepare(`SELECT id, library_id, folder_path FROM media WHERE id IN (${ph})`)
-      .all(...slice) as Array<{
-      id: number | bigint;
-      library_id: number | bigint;
-      folder_path: string;
-    }>;
+      .prepare(`SELECT id, library_id, folder_path FROM media WHERE id IN (${slice.map(() => '?').join(',')})`)
+      .all(...slice) as Array<{ id: number | bigint; library_id: number | bigint; folder_path: string }>;
     for (const r of rows) {
-      if (
-        !getBlockingLockRule(
-          rules,
-          toNumber(r.library_id),
-          String(r.folder_path ?? ''),
-          unlockedKeys,
-        )
-      ) {
+      if (!getBlockingLockRule(rules, toNumber(r.library_id), String(r.folder_path ?? ''), unlockedKeys)) {
         allowed.push(toNumber(r.id));
       }
     }
@@ -713,16 +591,8 @@ export function filterUnlockedMediaIds(
 
 export type PrivacySqlMode =
   | { kind: 'global'; unlockedKeys?: ReadonlySet<string> | readonly string[] }
-  | {
-      kind: 'folder';
-      targetLibraryId: number;
-      targetFolderPath: string;
-      unlockedKeys?: ReadonlySet<string> | readonly string[];
-    }
-  | {
-      kind: 'locked_only';
-      unlockedKeys?: ReadonlySet<string> | readonly string[];
-    }
+  | { kind: 'folder'; targetLibraryId: number; targetFolderPath: string; unlockedKeys?: ReadonlySet<string> | readonly string[] }
+  | { kind: 'locked_only'; unlockedKeys?: ReadonlySet<string> | readonly string[] }
   | { kind: 'all_locked' };
 
 function matchesFolderRulePrefix(ruleSet: ReadonlySet<string>, candidatePath: string): boolean {
@@ -740,17 +610,16 @@ function buildLegacyPrivacySqlCondition(
   prefix: string,
   suppressed: FolderPrivacyRule[],
 ): { clause: string; params: Array<string | number> } {
-  // Fallback for synthetic DBs lacking catalog_folders.
   if (suppressed.length > 32) {
-    const folderColumn = `${prefix}folder_path`;
-    const paths: string[] = [];
-    if (suppressed.some((rule) => !rule.caseInsensitive)) paths.push(`SELECT 0, ${folderColumn}`);
-    if (suppressed.some((rule) => rule.caseInsensitive)) paths.push(`SELECT 1, lumina_privacy_fold(${folderColumn})`);
+    const folderCol = `${prefix}folder_path`;
+    const paths = [
+      ...(suppressed.some((r) => !r.caseInsensitive) ? [`SELECT 0, ${folderCol}`] : []),
+      ...(suppressed.some((r) => r.caseInsensitive) ? [`SELECT 1, lumina_privacy_fold(${folderCol})`] : []),
+    ];
     return {
       clause: `NOT EXISTS (
         WITH RECURSIVE privacy_rules AS MATERIALIZED (
-          SELECT value ->> 0 AS lib, value ->> 1 AS folded, value ->> 2 AS folder
-          FROM json_each(?)
+          SELECT value ->> 0 AS lib, value ->> 1 AS folded, value ->> 2 AS folder FROM json_each(?)
         ), target_paths(folded, path) AS (
           ${paths.join(' UNION ALL ')}
         ), ancestors(folded, folder, path, remaining, consumed) AS (
@@ -763,37 +632,39 @@ function buildLegacyPrivacySqlCondition(
         SELECT 1 FROM ancestors a CROSS JOIN privacy_rules r
         WHERE r.lib = ${prefix}library_id AND r.folded = a.folded AND r.folder = a.folder
       )`,
-      params: [JSON.stringify(suppressed.map((rule) => [
-        rule.libraryId,
-        Number(Boolean(rule.caseInsensitive)),
-        rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : rule.folderPath,
-      ]))],
+      params: [
+        JSON.stringify(suppressed.map((r) => [r.libraryId, Number(Boolean(r.caseInsensitive)), r.caseInsensitive ? privacyCaseFold(r.folderPath) : r.folderPath])),
+      ],
     };
   }
+
   const parts: string[] = [];
   const params: Array<string | number> = [];
-
   for (const r of suppressed) {
     if (r.folderPath === '') {
       parts.push(`(${prefix}library_id != ?)`);
       params.push(r.libraryId);
-    } else if (r.caseInsensitive) {
-      parts.push(
-        `NOT (${prefix}library_id = ? AND (lumina_privacy_fold(${prefix}folder_path) = lumina_privacy_fold(?) OR instr(lumina_privacy_fold(${prefix}folder_path), lumina_privacy_fold(?)) = 1))`,
-      );
-      params.push(r.libraryId, r.folderPath, `${r.folderPath}/`);
     } else {
-      parts.push(
-        `NOT (${prefix}library_id = ? AND (${prefix}folder_path = ? OR instr(${prefix}folder_path, ?) = 1))`,
-      );
+      const colExpr = r.caseInsensitive ? `lumina_privacy_fold(${prefix}folder_path)` : `${prefix}folder_path`;
+      const rhsExpr = r.caseInsensitive ? 'lumina_privacy_fold(?)' : '?';
+      parts.push(`NOT (${prefix}library_id = ? AND (${colExpr} = ${rhsExpr} OR instr(${colExpr}, ${rhsExpr}) = 1))`);
       params.push(r.libraryId, r.folderPath, `${r.folderPath}/`);
     }
   }
+  return { clause: parts.join(' AND '), params };
+}
 
-  return {
-    clause: parts.join(' AND '),
-    params,
-  };
+function buildNotInListExpr<T extends string | number>(colExpr: string, items: T[], params: Array<string | number>): string {
+  if (items.length === 1) {
+    params.push(items[0]);
+    return `${colExpr} != ?`;
+  }
+  if (items.length <= 32) {
+    params.push(...items);
+    return `${colExpr} NOT IN (${items.map(() => '?').join(',')})`;
+  }
+  params.push(JSON.stringify(items));
+  return `${colExpr} NOT IN (SELECT value FROM json_each(?))`;
 }
 
 export function buildPrivacySqlCondition(
@@ -816,39 +687,21 @@ export function buildPrivacySqlCondition(
     const sealed = rule.isLocked && !unlockedSet.has(folderPrivacyKey(rule.libraryId, rule.folderPath));
     if (mode.kind === 'locked_only') return sealed;
     if (mode.kind === 'global') return sealed || rule.isExcluded;
-    return sealed || ((rule.isExcluded || rule.isLocked) &&
-      !isPathCoveredByRule(mode.targetLibraryId, mode.targetFolderPath, rule));
+    return sealed || ((rule.isExcluded || rule.isLocked) && !isPathCoveredByRule(mode.targetLibraryId, mode.targetFolderPath, rule));
   });
-
   if (suppressed.length === 0) return { clause: '', params: [] };
 
   const prefix = tableAlias ? `${tableAlias}.` : '';
-  const blockedLibraries = new Set<number>();
+  const blockedLibraries = new Set<number>(suppressed.filter((r) => r.folderPath === '').map((r) => r.libraryId));
   const exactRulesByLib = new Map<number, Set<string>>();
   const foldedRulesByLib = new Map<number, Set<string>>();
 
   for (const r of suppressed) {
-    if (r.folderPath === '') {
-      blockedLibraries.add(r.libraryId);
-    }
-  }
-  for (const r of suppressed) {
     if (r.folderPath === '' || blockedLibraries.has(r.libraryId)) continue;
-    if (r.caseInsensitive) {
-      let set = foldedRulesByLib.get(r.libraryId);
-      if (!set) {
-        set = new Set<string>();
-        foldedRulesByLib.set(r.libraryId, set);
-      }
-      set.add(privacyCaseFold(r.folderPath));
-    } else {
-      let set = exactRulesByLib.get(r.libraryId);
-      if (!set) {
-        set = new Set<string>();
-        exactRulesByLib.set(r.libraryId, set);
-      }
-      set.add(r.folderPath);
-    }
+    const targetMap = r.caseInsensitive ? foldedRulesByLib : exactRulesByLib;
+    const set = targetMap.get(r.libraryId) ?? new Set<string>();
+    set.add(r.caseInsensitive ? privacyCaseFold(r.folderPath) : r.folderPath);
+    targetMap.set(r.libraryId, set);
   }
 
   const affectedLibIds = Array.from(new Set([...exactRulesByLib.keys(), ...foldedRulesByLib.keys()]));
@@ -858,17 +711,12 @@ export function buildPrivacySqlCondition(
     let folderRows: Array<{ library_id: number | bigint; folder_path: string }> | null = null;
     try {
       folderRows = db
-        .prepare(
-          'SELECT library_id, folder_path FROM catalog_folders WHERE library_id IN (SELECT value FROM json_each(?))',
-        )
+        .prepare('SELECT library_id, folder_path FROM catalog_folders WHERE library_id IN (SELECT value FROM json_each(?))')
         .all(JSON.stringify(affectedLibIds)) as Array<{ library_id: number | bigint; folder_path: string }>;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('no such table')) throw new FolderPrivacyUnavailableError(err);
-      folderRows = null;
-    }
-
-    if (folderRows === null) {
+      if (!String(err instanceof Error ? err.message : err).includes('no such table')) {
+        throw new FolderPrivacyUnavailableError(err);
+      }
       return buildLegacyPrivacySqlCondition(prefix, suppressed);
     }
 
@@ -878,36 +726,22 @@ export function buildPrivacySqlCondition(
       if (!fp) continue;
       const exactSet = exactRulesByLib.get(libId);
       const foldedSet = foldedRulesByLib.get(libId);
-      const matched =
+      if (
         (exactSet !== undefined && matchesFolderRulePrefix(exactSet, fp)) ||
-        (foldedSet !== undefined && matchesFolderRulePrefix(foldedSet, privacyCaseFold(fp)));
-      if (matched) {
-        let list = blockedFoldersByLib.get(libId);
-        if (!list) {
-          list = [];
-          blockedFoldersByLib.set(libId, list);
-        }
+        (foldedSet !== undefined && matchesFolderRulePrefix(foldedSet, privacyCaseFold(fp)))
+      ) {
+        const list = blockedFoldersByLib.get(libId) ?? [];
         list.push(fp);
+        blockedFoldersByLib.set(libId, list);
       }
     }
   }
 
   const parts: string[] = [];
   const params: Array<string | number> = [];
-
-  if (blockedLibraries.size === 1) {
-    const [onlyLib] = blockedLibraries;
-    parts.push(`(${prefix}library_id != ?)`);
-    params.push(onlyLib);
-  } else if (blockedLibraries.size > 1 && blockedLibraries.size <= 32) {
-    const libs = Array.from(blockedLibraries);
-    parts.push(`(${prefix}library_id NOT IN (${libs.map(() => '?').join(',')}))`);
-    params.push(...libs);
-  } else if (blockedLibraries.size > 32) {
-    parts.push(`(${prefix}library_id NOT IN (SELECT value FROM json_each(?)))`);
-    params.push(JSON.stringify(Array.from(blockedLibraries)));
+  if (blockedLibraries.size > 0) {
+    parts.push(`(${buildNotInListExpr(`${prefix}library_id`, Array.from(blockedLibraries), params)})`);
   }
-
   for (const [libId, folders] of blockedFoldersByLib.entries()) {
     if (folders.length === 1) {
       parts.push(`NOT (${prefix}library_id = ? AND ${prefix}folder_path = ?)`);
@@ -921,8 +755,5 @@ export function buildPrivacySqlCondition(
     }
   }
 
-  return {
-    clause: parts.join(' AND '),
-    params,
-  };
+  return { clause: parts.join(' AND '), params };
 }

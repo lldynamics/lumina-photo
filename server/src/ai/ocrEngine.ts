@@ -23,22 +23,24 @@ interface TesseractWorkerLike {
  */
 export function normalizeOcrText(raw: string): string {
   if (!raw) return '';
-  const cleanedLines = raw
+  const joined = raw
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) =>
       line
-        .replace(/([\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])[ \t]+(?=[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])/g, '$1')
+        .replace(
+          /([\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])[ \t]+(?=[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])/g,
+          '$1',
+        )
         .replace(/[ \t]{2,}/g, ' ')
         .trim(),
     )
-    .filter((line) => line.length > 0);
+    .filter((line) => line.length > 0)
+    .join('\n')
+    .trim();
 
-  const joined = cleanedLines.join('\n').trim();
   // Discard pure 1-char punctuation noise from photo backgrounds
-  const meaningful = joined.replace(/[\s\p{P}\p{S}]/gu, '');
-  if (meaningful.length < 2) return '';
-  return joined;
+  return joined.replace(/[\s\p{P}\p{S}]/gu, '').length < 2 ? '' : joined;
 }
 
 export class TesseractOcrEngine implements OcrEngine {
@@ -57,29 +59,21 @@ export class TesseractOcrEngine implements OcrEngine {
 
   private ensureTessdata(): string {
     fs.mkdirSync(this.tessDir, { recursive: true });
-    const sources: Array<{ pkg: string; file: string }> = [
+    for (const item of [
       { pkg: '@tesseract.js-data/chi_sim', file: 'chi_sim.traineddata.gz' },
       { pkg: '@tesseract.js-data/eng', file: 'eng.traineddata.gz' },
-    ];
-    for (const item of sources) {
+    ]) {
       const dest = path.join(this.tessDir, item.file);
       if (fs.existsSync(dest)) continue;
       const pkgMod = require(item.pkg) as { langPath?: string };
-      const srcDir = pkgMod?.langPath ?? path.dirname(require.resolve(item.pkg));
-      const src = path.join(srcDir, item.file);
-      if (!fs.existsSync(src)) {
-        throw new Error(`未找到离线 OCR 语言包文件: ${src}`);
-      }
+      const src = path.join(pkgMod?.langPath ?? path.dirname(require.resolve(item.pkg)), item.file);
+      if (!fs.existsSync(src)) throw new Error(`未找到离线 OCR 语言包文件: ${src}`);
       const tmpDest = `${dest}.${process.pid}.${Date.now()}.tmp`;
       try {
         fs.copyFileSync(src, tmpDest);
         fs.renameSync(tmpDest, dest);
       } catch (err) {
-        try {
-          fs.unlinkSync(tmpDest);
-        } catch {
-          // ignore
-        }
+        try { fs.unlinkSync(tmpDest); } catch { /* ignore */ }
         throw err;
       }
     }
@@ -89,34 +83,17 @@ export class TesseractOcrEngine implements OcrEngine {
   private async getWorker(): Promise<TesseractWorkerLike> {
     if (this.worker) return this.worker;
     if (this.loadingPromise) return this.loadingPromise;
-
     this.loadingPromise = (async () => {
       const langPath = this.ensureTessdata();
-      const tesseractMod = (await import('tesseract.js')) as unknown as {
-        createWorker: (
-          langs: string[],
-          oem?: number,
-          options?: Record<string, unknown>,
-        ) => Promise<TesseractWorkerLike>;
-        default?: {
-          createWorker: (
-            langs: string[],
-            oem?: number,
-            options?: Record<string, unknown>,
-          ) => Promise<TesseractWorkerLike>;
-        };
+      const mod = (await import('tesseract.js')) as unknown as {
+        createWorker: (langs: string[], oem?: number, opts?: Record<string, unknown>) => Promise<TesseractWorkerLike>;
+        default?: { createWorker: (langs: string[], oem?: number, opts?: Record<string, unknown>) => Promise<TesseractWorkerLike> };
       };
-      const createWorker =
-        tesseractMod.createWorker ?? tesseractMod.default?.createWorker;
-      const worker = await createWorker(['chi_sim', 'eng'], 1, {
-        langPath,
-        gzip: true,
-        cacheMethod: 'none',
-      });
+      const createWorker = mod.createWorker ?? mod.default!.createWorker;
+      const worker = await createWorker(['chi_sim', 'eng'], 1, { langPath, gzip: true, cacheMethod: 'none' });
       this.worker = worker;
       return worker;
     })();
-
     try {
       return await this.loadingPromise;
     } finally {
@@ -162,24 +139,14 @@ export class TesseractOcrEngine implements OcrEngine {
         if (timer) clearTimeout(timer);
       }
     });
-
     this.queue = task.catch(() => undefined);
     return task;
   }
 
   async dispose(): Promise<void> {
-    try {
-      await this.queue.catch(() => undefined);
-    } catch {
-      // ignore
-    }
+    await this.queue.catch(() => undefined);
     if (this.loadingPromise) {
-      try {
-        const w = await this.loadingPromise;
-        await w.terminate();
-      } catch {
-        // ignore
-      }
+      await this.loadingPromise.then((w) => w.terminate()).catch(() => undefined);
     }
     if (this.worker) {
       const w = this.worker;

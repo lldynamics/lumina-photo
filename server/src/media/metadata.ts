@@ -1,9 +1,9 @@
-import { exiftool, safeExifToolPath } from './exifTool.js';
 import path from 'node:path';
 import type { Stats } from 'node:fs';
 import { ExifDateTime } from 'exiftool-vendored';
 import sharp from 'sharp';
 import type { MediaType } from '../types.js';
+import { exiftool, safeExifToolPath } from './exifTool.js';
 import { RAW_EXTS } from './formats.js';
 import { reverseGeocodeOffline } from './geocoder.js';
 import { probeVideo } from './videoPipeline.js';
@@ -44,187 +44,100 @@ interface ParsedWallDate {
 export function formatBucketsFromDate(
   date: Date,
   wallOverride?: { monthBucket?: string; dayBucket?: string },
-): {
-  takenAt: string;
-  takenAtTs: number;
-  monthBucket: string;
-  dayBucket: string;
-} {
-  const ts = date.getTime();
+): { takenAt: string; takenAtTs: number; monthBucket: string; dayBucket: string } {
   const y = String(date.getFullYear()).padStart(4, '0');
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return {
     takenAt: date.toISOString(),
-    takenAtTs: ts,
+    takenAtTs: date.getTime(),
     monthBucket: wallOverride?.monthBucket ?? `${y}-${m}`,
     dayBucket: wallOverride?.dayBucket ?? `${y}-${m}-${d}`,
   };
 }
 
+function withWallBuckets(date: Date, year?: unknown, month?: unknown, day?: unknown): ParsedWallDate {
+  if (
+    typeof year === 'number' &&
+    Number.isInteger(year) &&
+    year >= 1 &&
+    typeof month === 'number' &&
+    Number.isInteger(month) &&
+    month >= 1 &&
+    month <= 12 &&
+    typeof day === 'number' &&
+    Number.isInteger(day) &&
+    day >= 1 &&
+    day <= 31
+  ) {
+    const monthBucket = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+    return { date, monthBucket, dayBucket: `${monthBucket}-${String(day).padStart(2, '0')}` };
+  }
+  return { date };
+}
+
 function parseExifDate(val: unknown): ParsedWallDate | null {
   if (!val) return null;
-
-  if (val instanceof ExifDateTime) {
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : { date: val };
+  if (val instanceof ExifDateTime || (typeof val === 'object' && val !== null && 'toDate' in val)) {
     try {
-      const d = val.toDate();
-      if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
-        if (
-          Number.isInteger(val.year) &&
-          val.year >= 1 &&
-          Number.isInteger(val.month) &&
-          val.month >= 1 &&
-          val.month <= 12 &&
-          Number.isInteger(val.day) &&
-          val.day >= 1 &&
-          val.day <= 31
-        ) {
-          const ym = `${String(val.year).padStart(4, '0')}-${String(val.month).padStart(2, '0')}`;
-          const ymd = `${ym}-${String(val.day).padStart(2, '0')}`;
-          return { date: d, monthBucket: ym, dayBucket: ymd };
-        }
-        return { date: d };
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (val instanceof Date) {
-    return Number.isNaN(val.getTime()) ? null : { date: val };
-  }
-
-  if (typeof val === 'object' && val !== null && 'toDate' in val) {
-    try {
-      const obj = val as {
-        toDate: () => Date;
-        year?: number;
-        month?: number;
-        day?: number;
-      };
+      const obj = val as { toDate: () => Date; year?: number; month?: number; day?: number };
       const d = obj.toDate();
       if (d instanceof Date && !Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
-        if (
-          typeof obj.year === 'number' &&
-          obj.year >= 1 &&
-          typeof obj.month === 'number' &&
-          obj.month >= 1 &&
-          obj.month <= 12 &&
-          typeof obj.day === 'number' &&
-          obj.day >= 1 &&
-          obj.day <= 31
-        ) {
-          const ym = `${String(obj.year).padStart(4, '0')}-${String(obj.month).padStart(2, '0')}`;
-          const ymd = `${ym}-${String(obj.day).padStart(2, '0')}`;
-          return { date: d, monthBucket: ym, dayBucket: ymd };
-        }
-        return { date: d };
+        return withWallBuckets(d, obj.year, obj.month, obj.day);
       }
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
+    return null;
   }
-
   if (typeof val === 'string') {
-    const wallMatch = val
-      .trim()
-      .match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})/);
-    const cleaned = val
-      .trim()
-      .replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3');
-    const d = new Date(cleaned);
+    const trimmed = val.trim();
+    const wallMatch = trimmed.match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})/);
+    const d = new Date(trimmed.replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3'));
     if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
-      if (wallMatch) {
-        const [, yy, mm, dd] = wallMatch;
-        const mNum = Number(mm);
-        const dNum = Number(dd);
-        if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
-          return {
-            date: d,
-            monthBucket: `${yy}-${mm}`,
-            dayBucket: `${yy}-${mm}-${dd}`,
-          };
-        }
-      }
-      return { date: d };
+      return wallMatch ? withWallBuckets(d, Number(wallMatch[1]), Number(wallMatch[2]), Number(wallMatch[3])) : { date: d };
     }
   }
-
   return null;
 }
 
 export function parseDateFromFilename(filename: string): Date | null {
   const base = path.basename(filename, path.extname(filename));
-  let m = base.match(
-    /(?:^|[^\d])(19\d{2}|20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ T](\d{2})[:_.]?(\d{2})[:_.]?(\d{2})(?:[^\d]|$)/,
-  );
-  if (m) {
-    const [, yy, mm, dd, hh, mi, ss] = m;
-    const d = new Date(
-      Number(yy),
-      Number(mm) - 1,
-      Number(dd),
-      Number(hh),
-      Number(mi),
-      Number(ss),
-    );
-    if (
-      !Number.isNaN(d.getTime()) &&
-      d.getMonth() === Number(mm) - 1 &&
-      d.getDate() === Number(dd)
-    ) {
-      return d;
-    }
+  const full = base.match(/(?:^|[^\d])(19\d{2}|20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ T](\d{2})[:_.]?(\d{2})[:_.]?(\d{2})(?:[^\d]|$)/);
+  if (full) {
+    const [, yy, mm, dd, hh, mi, ss] = full;
+    const d = new Date(Number(yy), Number(mm) - 1, Number(dd), Number(hh), Number(mi), Number(ss));
+    if (!Number.isNaN(d.getTime()) && d.getMonth() === Number(mm) - 1 && d.getDate() === Number(dd)) return d;
   }
-
-  m = base.match(
-    /(?:^|[^\d])(19\d{2}|20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:[^\d]|$)/,
-  );
-  if (m) {
-    const [, yy, mm, dd] = m;
-    const monthNum = Number(mm);
-    const dayNum = Number(dd);
-    if (monthNum >= 1 && monthNum <= 12 && dayNum >= 1 && dayNum <= 31) {
-      const d = new Date(Number(yy), monthNum - 1, dayNum, 12, 0, 0);
-      if (
-        !Number.isNaN(d.getTime()) &&
-        d.getMonth() === monthNum - 1 &&
-        d.getDate() === dayNum
-      ) {
-        return d;
-      }
+  const dayOnly = base.match(/(?:^|[^\d])(19\d{2}|20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:[^\d]|$)/);
+  if (dayOnly) {
+    const [, yy, mm, dd] = dayOnly;
+    const mNum = Number(mm);
+    const dNum = Number(dd);
+    if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+      const d = new Date(Number(yy), mNum - 1, dNum, 12, 0, 0);
+      if (!Number.isNaN(d.getTime()) && d.getMonth() === mNum - 1 && d.getDate() === dNum) return d;
     }
   }
   return null;
 }
 
 function formatShutterSpeed(val: unknown): string | null {
-  if (val === undefined || val === null) return null;
   if (typeof val === 'string') return val.endsWith('s') ? val : `${val}s`;
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    if (val >= 1) return `${Number(val.toFixed(2))}s`;
-    return `1/${Math.round(1 / val)}s`;
-  }
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val >= 1 ? `${Number(val.toFixed(2))}s` : `1/${Math.round(1 / val)}s`;
   return null;
 }
 
 function formatAperture(val: unknown): string | null {
-  if (val === undefined || val === null) return null;
+  if (val == null) return null;
   const num = Number(val);
   if (Number.isFinite(num) && num > 0) return `f/${Number(num.toFixed(1))}`;
-  if (typeof val === 'string' && val.trim()) return val.trim();
-  return null;
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
 }
 
 function formatFocalLength(val: unknown): string | null {
-  if (val === undefined || val === null) return null;
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    return `${Math.round(val)}mm`;
-  }
-  if (typeof val === 'string' && val.trim()) {
-    return val.trim().replace(/\s+/g, '');
-  }
-  return null;
+  if (val == null) return null;
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return `${Math.round(val)}mm`;
+  return typeof val === 'string' && val.trim() ? val.trim().replace(/\s+/g, '') : null;
 }
 
 function numOrNull(val: unknown): number | null {
@@ -248,19 +161,16 @@ export async function isLikelyLivePhotoPair(photoPath: string, moviePath: string
   if (movie.contentIdentifier) {
     const tags = await exiftool.read(safeExifToolPath(photoPath)).catch(() => null);
     const stillId = strOrNull(tags?.ContentIdentifier) ?? strOrNull(tags && 'MediaGroupUUID' in tags ? tags.MediaGroupUUID : null);
-    if (stillId) return stillId.toLowerCase() === movie.contentIdentifier.toLowerCase();
-    return true;
+    return stillId ? stillId.toLowerCase() === movie.contentIdentifier.toLowerCase() : true;
   }
   return movie.durationMs !== null && movie.durationMs <= 6500;
 }
 
-function photoCaptureDate(tags: { DateTimeOriginal?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) {
-  return parseExifDate(tags.DateTimeOriginal) ?? parseExifDate(tags.CreateDate) ?? parseExifDate(tags.MediaCreateDate);
-}
+const photoCaptureDate = (tags: { DateTimeOriginal?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) =>
+  parseExifDate(tags.DateTimeOriginal) ?? parseExifDate(tags.CreateDate) ?? parseExifDate(tags.MediaCreateDate);
 
 export async function readPhotoDateForMigration(filePath: string) {
-  const tags = await exiftool.read(safeExifToolPath(filePath));
-  const date = photoCaptureDate(tags);
+  const date = photoCaptureDate(await exiftool.read(safeExifToolPath(filePath)));
   return date ? formatBucketsFromDate(date.date, date) : null;
 }
 
@@ -271,108 +181,45 @@ export async function extractMediaMetadata(
   stat: Pick<Stats, 'mtime'>,
   filename = path.basename(filePath),
 ): Promise<ExtractedMetadata> {
-  if (mediaType === 'video') {
-    const [probe, tags] = await Promise.all([
-      probeVideo(filePath).catch(() => null),
-      exiftool.read(safeExifToolPath(filePath))
-        .then((t) => t as unknown as Record<string, unknown>)
-        .catch(() => ({} as Record<string, unknown>)),
-    ]);
+  const [probe, tags] =
+    mediaType === 'video'
+      ? await Promise.all([
+          probeVideo(filePath).catch(() => null),
+          exiftool.read(safeExifToolPath(filePath)).then((t) => t as unknown as Record<string, unknown>).catch(() => ({} as Record<string, unknown>)),
+        ])
+      : [
+          null,
+          await exiftool.read(safeExifToolPath(filePath)).then((t) => t as unknown as Record<string, unknown>).catch(() => ({} as Record<string, unknown>)),
+        ];
 
-    const exifParsed =
-      parseExifDate(tags.DateTimeOriginal) ??
-      parseExifDate(tags.CreateDate) ??
-      parseExifDate(tags.MediaCreateDate) ??
-      (probe?.creationTime ? { date: probe.creationTime } : null);
-    const filenameDate = !exifParsed
-      ? parseDateFromFilename(filename)
-      : null;
-
-    const chosenDate = exifParsed?.date ?? filenameDate ?? stat.mtime;
-    const timeSource = exifParsed
-      ? 'exif'
-      : filenameDate
-        ? 'filename'
-        : 'mtime';
-
-    const contentIdentifier =
-      probe?.contentIdentifier ??
-      strOrNull(tags.ContentIdentifier) ??
-      strOrNull(tags.MediaGroupUUID) ??
-      null;
-
-    const gpsLat = probe?.gpsLat ?? numOrNull(tags.GPSLatitude);
-    const gpsLng = probe?.gpsLng ?? numOrNull(tags.GPSLongitude);
-
-    return {
-      ...formatBucketsFromDate(chosenDate, exifParsed ?? undefined),
-      timeSource,
-      width: probe?.width || numOrNull(tags.ImageWidth) || 0,
-      height: probe?.height || numOrNull(tags.ImageHeight) || 0,
-      orientation: 1,
-      durationMs: probe?.durationMs ?? null,
-      cameraMake: strOrNull(tags.Make),
-      cameraModel: strOrNull(tags.Model),
-      lensModel: strOrNull(tags.LensModel),
-      focalLength: null,
-      aperture: null,
-      shutterSpeed: null,
-      iso: null,
-      videoCodec: probe?.videoCodec ?? null,
-      audioCodec: probe?.audioCodec ?? null,
-      gpsLat,
-      gpsLng,
-      locationName: reverseGeocodeOffline(gpsLat, gpsLng),
-      contentIdentifier,
-    };
-  }
-
-  let tags: Record<string, unknown> = {};
-  try {
-    tags = (await exiftool.read(safeExifToolPath(filePath))) as unknown as Record<string, unknown>;
-  } catch {
-    tags = {};
-  }
-
-  let width = numOrNull(tags.ExifImageWidth) ?? numOrNull(tags.ImageWidth) ?? 0;
-  let height =
-    numOrNull(tags.ExifImageHeight) ?? numOrNull(tags.ImageHeight) ?? 0;
-  let orientation = numOrNull(tags.Orientation) ?? 1;
-
-  if (!RAW_EXTS.has(ext) && (!width || !height)) {
-    try {
-      const meta = await sharp(filePath, { failOn: 'none' }).metadata();
-      width = meta.width ?? width;
-      height = meta.height ?? height;
-      orientation = meta.orientation ?? orientation;
-    } catch {
-      // ignore
-    }
-  }
-
-  if (orientation >= 5 && orientation <= 8 && width > 0 && height > 0) {
-    [width, height] = [height, width];
-  }
-
-  const exifParsed = photoCaptureDate(tags);
-  const filenameDate = !exifParsed
-    ? parseDateFromFilename(filename)
-    : null;
-
+  const exifParsed = photoCaptureDate(tags) ?? (probe?.creationTime ? { date: probe.creationTime } : null);
+  const filenameDate = !exifParsed ? parseDateFromFilename(filename) : null;
   const chosenDate = exifParsed?.date ?? filenameDate ?? stat.mtime;
-  const timeSource = exifParsed
-    ? 'exif'
-    : filenameDate
-      ? 'filename'
-      : 'mtime';
+  const timeSource = exifParsed ? 'exif' : filenameDate ? 'filename' : 'mtime';
+  const gpsLat = probe?.gpsLat ?? numOrNull(tags.GPSLatitude);
+  const gpsLng = probe?.gpsLng ?? numOrNull(tags.GPSLongitude);
+  const contentIdentifier = probe?.contentIdentifier ?? strOrNull(tags.ContentIdentifier) ?? strOrNull(tags.MediaGroupUUID) ?? null;
 
-  const contentIdentifier =
-    strOrNull(tags.ContentIdentifier) ??
-    strOrNull(tags.MediaGroupUUID) ??
-    null;
-
-  const gpsLat = numOrNull(tags.GPSLatitude);
-  const gpsLng = numOrNull(tags.GPSLongitude);
+  let width = 0;
+  let height = 0;
+  let orientation = 1;
+  if (mediaType === 'video') {
+    width = probe?.width || numOrNull(tags.ImageWidth) || 0;
+    height = probe?.height || numOrNull(tags.ImageHeight) || 0;
+  } else {
+    width = numOrNull(tags.ExifImageWidth) ?? numOrNull(tags.ImageWidth) ?? 0;
+    height = numOrNull(tags.ExifImageHeight) ?? numOrNull(tags.ImageHeight) ?? 0;
+    orientation = numOrNull(tags.Orientation) ?? 1;
+    if (!RAW_EXTS.has(ext) && (!width || !height)) {
+      try {
+        const meta = await sharp(filePath, { failOn: 'none' }).metadata();
+        width = meta.width ?? width;
+        height = meta.height ?? height;
+        orientation = meta.orientation ?? orientation;
+      } catch { /* ignore */ }
+    }
+    if (orientation >= 5 && orientation <= 8 && width > 0 && height > 0) [width, height] = [height, width];
+  }
 
   return {
     ...formatBucketsFromDate(chosenDate, exifParsed ?? undefined),
@@ -380,18 +227,16 @@ export async function extractMediaMetadata(
     width: width || 0,
     height: height || 0,
     orientation,
-    durationMs: null,
+    durationMs: probe?.durationMs ?? null,
     cameraMake: strOrNull(tags.Make),
     cameraModel: strOrNull(tags.Model),
-    lensModel: strOrNull(tags.LensModel) ?? strOrNull(tags.LensID),
-    focalLength: formatFocalLength(tags.FocalLength),
-    aperture: formatAperture(tags.FNumber ?? tags.ApertureValue),
-    shutterSpeed: formatShutterSpeed(
-      tags.ExposureTime ?? tags.ShutterSpeedValue,
-    ),
-    iso: numOrNull(tags.ISO),
-    videoCodec: null,
-    audioCodec: null,
+    lensModel: mediaType === 'video' ? strOrNull(tags.LensModel) : (strOrNull(tags.LensModel) ?? strOrNull(tags.LensID)),
+    focalLength: mediaType === 'video' ? null : formatFocalLength(tags.FocalLength),
+    aperture: mediaType === 'video' ? null : formatAperture(tags.FNumber ?? tags.ApertureValue),
+    shutterSpeed: mediaType === 'video' ? null : formatShutterSpeed(tags.ExposureTime ?? tags.ShutterSpeedValue),
+    iso: mediaType === 'video' ? null : numOrNull(tags.ISO),
+    videoCodec: probe?.videoCodec ?? null,
+    audioCodec: probe?.audioCodec ?? null,
     gpsLat,
     gpsLng,
     locationName: reverseGeocodeOffline(gpsLat, gpsLng),

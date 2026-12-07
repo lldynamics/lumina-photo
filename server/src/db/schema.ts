@@ -1,346 +1,188 @@
-import { initShortSearchIndex, insertMediaFtsSql, resetShortSearchIndex, syncMediaFtsBatch } from './mediaFts.js';
-import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js';
 import type { DatabaseSync } from 'node:sqlite';
-import { toNumber, withTransaction } from './connection.js';
 import { reverseGeocodeOffline } from '../media/geocoder.js';
+import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js';
+import { toNumber, withTransaction } from './connection.js';
+import { initShortSearchIndex, insertMediaFtsSql, resetShortSearchIndex, syncMediaFtsBatch } from './mediaFts.js';
 
 let ftsTrigramEnabled = true;
+export const isFtsTrigramEnabled = () => ftsTrigramEnabled;
 
-export function isFtsTrigramEnabled(): boolean {
-  return ftsTrigramEnabled;
+function upsertSetting(db: DatabaseSync, key: string, value: string, nowIso: string): void {
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(key, value, nowIso);
 }
 
 export function initSchema(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS app_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS folder_unlock_generations (
-      subject TEXT PRIMARY KEY,
-      generation INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-
+    CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS folder_unlock_generations (subject TEXT PRIMARY KEY, generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS libraries (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      root_path TEXT NOT NULL UNIQUE,
-      is_readonly INTEGER NOT NULL DEFAULT 1,
-      last_scan_at TEXT,
-      created_at TEXT NOT NULL
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+      is_readonly INTEGER NOT NULL DEFAULT 1, last_scan_at TEXT, created_at TEXT NOT NULL
     );
-
     CREATE TABLE IF NOT EXISTS media (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-      rel_path TEXT NOT NULL,
-      folder_path TEXT NOT NULL DEFAULT '',
-      filename TEXT NOT NULL,
-      ext TEXT NOT NULL,
-      media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')),
-      mime_type TEXT NOT NULL,
-      file_size INTEGER NOT NULL,
-      mtime_ms INTEGER NOT NULL,
-      quick_hash TEXT,
-      full_hash TEXT,
-      phash TEXT,
-      taken_at TEXT NOT NULL,
-      taken_at_ts INTEGER NOT NULL,
-      month_bucket TEXT NOT NULL,
-      day_bucket TEXT NOT NULL,
-      time_source TEXT NOT NULL DEFAULT 'mtime',
-      width INTEGER NOT NULL DEFAULT 0,
-      height INTEGER NOT NULL DEFAULT 0,
-      orientation INTEGER NOT NULL DEFAULT 1,
-      duration_ms INTEGER,
-      thumbhash TEXT,
-      thumb_ready INTEGER NOT NULL DEFAULT 0,
-      live_photo_rel_path TEXT,
-      live_photo_size INTEGER,
-      camera_make TEXT,
-      camera_model TEXT,
-      lens_model TEXT,
-      focal_length TEXT,
-      aperture TEXT,
-      shutter_speed TEXT,
-      iso INTEGER,
-      video_codec TEXT,
-      audio_codec TEXT,
-      gps_lat REAL,
-      gps_lng REAL,
-      location_name TEXT,
-      is_screenshot INTEGER NOT NULL DEFAULT 0,
-      is_favorite INTEGER NOT NULL DEFAULT 0,
-      rating INTEGER NOT NULL DEFAULT 0,
-      notes TEXT,
-      is_organized INTEGER NOT NULL DEFAULT 0,
-      deleted_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
+      id INTEGER PRIMARY KEY AUTOINCREMENT, library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+      rel_path TEXT NOT NULL, folder_path TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL, ext TEXT NOT NULL,
+      media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')), mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, quick_hash TEXT, full_hash TEXT, phash TEXT,
+      taken_at TEXT NOT NULL, taken_at_ts INTEGER NOT NULL, month_bucket TEXT NOT NULL, day_bucket TEXT NOT NULL,
+      time_source TEXT NOT NULL DEFAULT 'mtime', width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0,
+      orientation INTEGER NOT NULL DEFAULT 1, duration_ms INTEGER, thumbhash TEXT, thumb_ready INTEGER NOT NULL DEFAULT 0,
+      live_photo_rel_path TEXT, live_photo_size INTEGER, camera_make TEXT, camera_model TEXT, lens_model TEXT,
+      focal_length TEXT, aperture TEXT, shutter_speed TEXT, iso INTEGER, video_codec TEXT, audio_codec TEXT,
+      gps_lat REAL, gps_lng REAL, location_name TEXT, is_screenshot INTEGER NOT NULL DEFAULT 0,
+      is_favorite INTEGER NOT NULL DEFAULT 0, rating INTEGER NOT NULL DEFAULT 0, notes TEXT,
+      is_organized INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
       UNIQUE(library_id, rel_path)
     );
-
-    CREATE INDEX IF NOT EXISTS idx_media_taken
-      ON media(deleted_at, taken_at_ts DESC, id DESC);
-
-    CREATE INDEX IF NOT EXISTS idx_media_trash_folder
-      ON media(library_id, folder_path) WHERE deleted_at IS NOT NULL;
-
-    CREATE INDEX IF NOT EXISTS idx_media_inbox
-      ON media(deleted_at, is_organized, taken_at_ts DESC);
-
-    CREATE INDEX IF NOT EXISTS idx_media_fav
-      ON media(deleted_at, is_favorite, taken_at_ts DESC);
-
-    CREATE INDEX IF NOT EXISTS idx_media_quick_hash
-      ON media(quick_hash);
-
-    CREATE INDEX IF NOT EXISTS idx_media_full_hash
-      ON media(full_hash);
-
-    CREATE INDEX IF NOT EXISTS idx_media_phash
-      ON media(deleted_at, phash);
-
-    CREATE INDEX IF NOT EXISTS idx_media_day_bucket
-      ON media(deleted_at, day_bucket);
-
-    CREATE INDEX IF NOT EXISTS idx_media_gps
-      ON media(deleted_at, gps_lat, gps_lng);
-
-    CREATE INDEX IF NOT EXISTS idx_media_location
-      ON media(deleted_at, location_name);
-
-    CREATE INDEX IF NOT EXISTS idx_media_filesize
-      ON media(deleted_at, file_size DESC);
-
+    CREATE INDEX IF NOT EXISTS idx_media_taken ON media(deleted_at, taken_at_ts DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_trash_folder ON media(library_id, folder_path) WHERE deleted_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_media_inbox ON media(deleted_at, is_organized, taken_at_ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_fav ON media(deleted_at, is_favorite, taken_at_ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_quick_hash ON media(quick_hash);
+    CREATE INDEX IF NOT EXISTS idx_media_full_hash ON media(full_hash);
+    CREATE INDEX IF NOT EXISTS idx_media_phash ON media(deleted_at, phash);
+    CREATE INDEX IF NOT EXISTS idx_media_day_bucket ON media(deleted_at, day_bucket);
+    CREATE INDEX IF NOT EXISTS idx_media_gps ON media(deleted_at, gps_lat, gps_lng);
+    CREATE INDEX IF NOT EXISTS idx_media_location ON media(deleted_at, location_name);
+    CREATE INDEX IF NOT EXISTS idx_media_filesize ON media(deleted_at, file_size DESC);
     CREATE TABLE IF NOT EXISTS smart_albums (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      icon TEXT NOT NULL DEFAULT 'sparkles',
-      filter_json TEXT NOT NULL,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'sparkles',
+      filter_json TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
-
     CREATE TABLE IF NOT EXISTS folder_covers (
-      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-      folder_path TEXT NOT NULL,
-      cover_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY (library_id, folder_path)
+      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, folder_path TEXT NOT NULL,
+      cover_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL, updated_at TEXT NOT NULL, PRIMARY KEY (library_id, folder_path)
     );
-
     CREATE TABLE IF NOT EXISTS folder_privacy (
-      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-      folder_path TEXT NOT NULL,
-      is_excluded INTEGER NOT NULL DEFAULT 0,
-      lock_passcode_hash TEXT,
-      lock_updated_at TEXT,
-      updated_at TEXT NOT NULL,
+      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, folder_path TEXT NOT NULL,
+      is_excluded INTEGER NOT NULL DEFAULT 0, lock_passcode_hash TEXT, lock_updated_at TEXT, updated_at TEXT NOT NULL,
       PRIMARY KEY (library_id, folder_path)
     );
-
     CREATE TABLE IF NOT EXISTS albums (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      description TEXT,
-      parent_id INTEGER REFERENCES albums(id) ON DELETE CASCADE,
-      cover_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT,
+      parent_id INTEGER REFERENCES albums(id) ON DELETE CASCADE, cover_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
-
     CREATE INDEX IF NOT EXISTS idx_albums_parent ON albums(parent_id, sort_order, id);
-
     CREATE TABLE IF NOT EXISTS edit_originals (
       media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
-      backup_library_id INTEGER NOT NULL,
-      backup_rel_path TEXT NOT NULL,
-      original_sha256 TEXT NOT NULL,
-      edited_sha256 TEXT NOT NULL
+      backup_library_id INTEGER NOT NULL, backup_rel_path TEXT NOT NULL, original_sha256 TEXT NOT NULL, edited_sha256 TEXT NOT NULL
     );
-
     CREATE TABLE IF NOT EXISTS album_media (
       album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
-      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-      added_at TEXT NOT NULL,
-      PRIMARY KEY (album_id, media_id)
+      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, added_at TEXT NOT NULL, PRIMARY KEY (album_id, media_id)
     );
-
     CREATE INDEX IF NOT EXISTS idx_album_media_media ON album_media(media_id);
-
-    CREATE TABLE IF NOT EXISTS tags (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      path TEXT NOT NULL UNIQUE,
-      color TEXT,
-      created_at TEXT NOT NULL
-    );
-
+    CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, color TEXT, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS media_tags (
       tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-      PRIMARY KEY (tag_id, media_id)
+      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, PRIMARY KEY (tag_id, media_id)
     );
-
     CREATE INDEX IF NOT EXISTS idx_media_tags_media ON media_tags(media_id);
-
     CREATE TABLE IF NOT EXISTS shares (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      token TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
+      id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
       share_type TEXT NOT NULL CHECK(share_type IN ('album', 'selection', 'folder')),
-      album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE,
-      library_id INTEGER REFERENCES libraries(id) ON DELETE CASCADE,
-      folder_path TEXT,
-      passcode_hash TEXT,
-      allow_download INTEGER NOT NULL DEFAULT 1,
-      strip_exif INTEGER NOT NULL DEFAULT 0,
-      expires_at TEXT,
-      created_at TEXT NOT NULL
+      album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE, library_id INTEGER REFERENCES libraries(id) ON DELETE CASCADE,
+      folder_path TEXT, passcode_hash TEXT, allow_download INTEGER NOT NULL DEFAULT 1,
+      strip_exif INTEGER NOT NULL DEFAULT 0, expires_at TEXT, created_at TEXT NOT NULL
     );
-
     CREATE TABLE IF NOT EXISTS share_media (
       share_id INTEGER NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
-      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-      PRIMARY KEY (share_id, media_id)
+      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, PRIMARY KEY (share_id, media_id)
     );
-
     CREATE TABLE IF NOT EXISTS media_ai_state (
       media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
-      clip_done INTEGER NOT NULL DEFAULT 0,
-      face_done INTEGER NOT NULL DEFAULT 0,
-      ocr_done INTEGER NOT NULL DEFAULT 0,
-      ocr_text TEXT,
-      updated_at TEXT NOT NULL
+      clip_done INTEGER NOT NULL DEFAULT 0, face_done INTEGER NOT NULL DEFAULT 0, ocr_done INTEGER NOT NULL DEFAULT 0,
+      ocr_text TEXT, updated_at TEXT NOT NULL
     );
-
     CREATE INDEX IF NOT EXISTS idx_ai_state_clip ON media_ai_state(clip_done);
     CREATE INDEX IF NOT EXISTS idx_ai_state_face ON media_ai_state(face_done);
     CREATE INDEX IF NOT EXISTS idx_ai_state_ocr ON media_ai_state(ocr_done);
-
     CREATE TABLE IF NOT EXISTS media_embeddings (
       media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
-      model TEXT NOT NULL,
-      dim INTEGER NOT NULL,
-      vector BLOB NOT NULL,
-      updated_at TEXT NOT NULL
+      model TEXT NOT NULL, dim INTEGER NOT NULL, vector BLOB NOT NULL, updated_at TEXT NOT NULL
     );
-
     CREATE INDEX IF NOT EXISTS idx_embeddings_model_id ON media_embeddings(model, media_id);
-
     CREATE TABLE IF NOT EXISTS people (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT,
-      cover_face_id INTEGER,
-      is_hidden INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, cover_face_id INTEGER,
+      is_hidden INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
-
     CREATE TABLE IF NOT EXISTS media_faces (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+      id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
       person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
-      box_x REAL NOT NULL,
-      box_y REAL NOT NULL,
-      box_w REAL NOT NULL,
-      box_h REAL NOT NULL,
-      confidence REAL NOT NULL DEFAULT 0,
-      embedding BLOB NOT NULL,
-      created_at TEXT NOT NULL
+      box_x REAL NOT NULL, box_y REAL NOT NULL, box_w REAL NOT NULL, box_h REAL NOT NULL,
+      confidence REAL NOT NULL DEFAULT 0, embedding BLOB NOT NULL, created_at TEXT NOT NULL
     );
-
     CREATE INDEX IF NOT EXISTS idx_faces_media ON media_faces(media_id);
     CREATE INDEX IF NOT EXISTS idx_faces_person ON media_faces(person_id);
-
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL UNIQUE,
-      display_name TEXT NOT NULL,
-      role TEXT NOT NULL CHECK(role IN ('admin', 'member', 'viewer')),
-      passcode_hash TEXT NOT NULL,
-      allowed_library_ids TEXT,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'member', 'viewer')), passcode_hash TEXT NOT NULL,
+      allowed_library_ids TEXT, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
   `);
 
   migrateSharesTableIfNeeded(db);
   withTransaction(db, () => {
+    const hasColumn = (table: string, name: string) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name);
     const addColumn = (table: string, name: string, declaration: string) => {
-      if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === name)) {
-        db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);
-      }
+      if (!hasColumn(table, name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);
     };
     addColumn('shares', 'folder_identity', 'TEXT');
     addColumn('shares', 'creator_user_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
-    addColumn('media', 'missing_since', 'TEXT');
-    addColumn('media', 'indexed_file_key', 'TEXT');
-    addColumn('media', 'indexed_file_revision', 'TEXT');
-    if (!db.prepare('PRAGMA table_info(media)').all().some(column => column.name === 'legacy_date_check')) {
+    for (const [col, def] of [
+      ['missing_since', 'TEXT'],
+      ['indexed_file_key', 'TEXT'],
+      ['indexed_file_revision', 'TEXT'],
+    ] as const) addColumn('media', col, def);
+    if (!hasColumn('media', 'legacy_date_check')) {
       db.exec(`ALTER TABLE media ADD COLUMN legacy_date_check INTEGER NOT NULL DEFAULT 0;
         UPDATE media SET legacy_date_check=1 WHERE media_type='photo' AND time_source IN ('mtime','filename')`);
     }
-    addColumn('media', 'estimated_period', 'TEXT');
-    addColumn('media', 'estimate_basis', 'TEXT');
-    addColumn('media', 'scan_date', 'TEXT');
-    const periodIdxCols = db
-      .prepare("PRAGMA index_info('idx_media_period_cover')")
-      .all() as Array<{ name: string | null }>;
-    const hasGeomAndScopeCover =
-      periodIdxCols.some((c) => c.name === 'width') &&
-      periodIdxCols.some((c) => c.name === 'height') &&
-      periodIdxCols.some((c) => c.name === 'day_bucket') &&
-      periodIdxCols.some((c) => c.name === 'library_id') &&
-      periodIdxCols.some((c) => c.name === 'folder_path');
-    if (!hasGeomAndScopeCover) {
+    for (const [col, def] of [
+      ['estimated_period', 'TEXT'],
+      ['estimate_basis', 'TEXT'],
+      ['scan_date', 'TEXT'],
+    ] as const) addColumn('media', col, def);
+
+    const periodCols = new Set((db.prepare("PRAGMA index_info('idx_media_period_cover')").all() as Array<{ name: string | null }>).map((c) => c.name));
+    if (!['width', 'height', 'day_bucket', 'library_id', 'folder_path'].every((c) => periodCols.has(c))) {
       db.exec(`DROP INDEX IF EXISTS idx_media_period_cover;
         CREATE INDEX idx_media_period_cover ON media
         (deleted_at, COALESCE(estimated_period, month_bucket) DESC, taken_at_ts DESC, id DESC,
          media_type, width, height, day_bucket, estimated_period, month_bucket, library_id, folder_path);`);
     }
-    db.exec(`DROP INDEX IF EXISTS idx_media_period_geom_cover;
+
+    db.exec(`
+      DROP INDEX IF EXISTS idx_media_period_geom_cover;
       DROP INDEX IF EXISTS idx_media_period_timeline;
       DROP INDEX IF EXISTS idx_media_timeline;
       DROP INDEX IF EXISTS idx_media_folder;
       DROP INDEX IF EXISTS idx_media_thumb_ready;
-      CREATE INDEX IF NOT EXISTS idx_media_library_file_key ON media(library_id, indexed_file_key)
-        WHERE indexed_file_key IS NOT NULL AND deleted_at IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_media_folder_period ON media
-        (deleted_at, library_id, folder_path, taken_at_ts DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_media_pending_thumbs ON media(taken_at_ts DESC, id DESC)
-        WHERE thumb_ready = 0 AND deleted_at IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_media_dup_cover ON media(deleted_at, quick_hash, file_size)
-        WHERE quick_hash IS NOT NULL AND deleted_at IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_media_storage_bytes ON media
-        (deleted_at, (file_size + COALESCE(live_photo_size, 0)) DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_media_library_file_key ON media(library_id, indexed_file_key) WHERE indexed_file_key IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_folder_period ON media(deleted_at, library_id, folder_path, taken_at_ts DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_media_pending_thumbs ON media(taken_at_ts DESC, id DESC) WHERE thumb_ready = 0 AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_dup_cover ON media(deleted_at, quick_hash, file_size) WHERE quick_hash IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_storage_bytes ON media(deleted_at, (file_size + COALESCE(live_photo_size, 0)) DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_share_media_media ON share_media(media_id);
-      CREATE INDEX IF NOT EXISTS idx_folder_covers_media ON folder_covers(cover_media_id)
-        WHERE cover_media_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_albums_cover_media ON albums(cover_media_id)
-        WHERE cover_media_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_folder_covers_media ON folder_covers(cover_media_id) WHERE cover_media_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_albums_cover_media ON albums(cover_media_id) WHERE cover_media_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_media_faces_person_conf ON media_faces(person_id, confidence DESC, id ASC);
-      CREATE INDEX IF NOT EXISTS idx_media_month_day ON media(substr(day_bucket, 6, 5), day_bucket)
-        WHERE deleted_at IS NULL;`);
+      CREATE INDEX IF NOT EXISTS idx_media_month_day ON media(substr(day_bucket, 6, 5), day_bucket) WHERE deleted_at IS NULL;
+    `);
     addColumn('media', 'live_split', 'INTEGER NOT NULL DEFAULT 0');
     addColumn('media', 'manual_organized', 'INTEGER NOT NULL DEFAULT 0');
-    if (!db.prepare('PRAGMA table_info(media)').all().some(column => column.name === 'manual_location')) {
-      db.exec('ALTER TABLE media ADD COLUMN manual_location INTEGER NOT NULL DEFAULT 0');
-      // Historical rows did not record provenance. Keep all existing labels on the first upgrade.
-      db.exec('UPDATE media SET manual_location = 1 WHERE location_name IS NOT NULL');
+    if (!hasColumn('media', 'manual_location')) {
+      db.exec('ALTER TABLE media ADD COLUMN manual_location INTEGER NOT NULL DEFAULT 0; UPDATE media SET manual_location = 1 WHERE location_name IS NOT NULL');
     }
+
     for (const table of ['albums', 'smart_albums']) {
       addColumn(table, 'stable_id', 'TEXT');
       if (table === 'smart_albums') {
-        db.exec(`UPDATE smart_albums SET stable_id = 'lumina-default-' || id
-          WHERE stable_id IS NULL AND id BETWEEN 1 AND 3 AND created_at =
-            (SELECT updated_at FROM app_settings WHERE key='smart_albums_seeded')`);
+        db.exec(`UPDATE smart_albums SET stable_id = 'lumina-default-' || id WHERE stable_id IS NULL AND id BETWEEN 1 AND 3 AND created_at = (SELECT updated_at FROM app_settings WHERE key='smart_albums_seeded')`);
       }
       db.exec(`
         UPDATE ${table} SET stable_id = lower(hex(randomblob(16))) WHERE stable_id IS NULL;
@@ -353,21 +195,12 @@ export function initSchema(db: DatabaseSync): void {
     addColumn('libraries', 'root_identity', 'TEXT');
     db.exec(`
       CREATE TABLE IF NOT EXISTS deleted_folders (
-        library_id INTEGER NOT NULL,
-        folder_path TEXT NOT NULL,
-        deleted_at TEXT NOT NULL,
-        PRIMARY KEY (library_id, folder_path),
-        FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE
+        library_id INTEGER NOT NULL, folder_path TEXT NOT NULL, deleted_at TEXT NOT NULL,
+        PRIMARY KEY (library_id, folder_path), FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE
       );
-      CREATE TABLE IF NOT EXISTS live_fingerprints (
-        media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
-        motion_hash TEXT NOT NULL, mtime_ms REAL NOT NULL
-      );
+      CREATE TABLE IF NOT EXISTS live_fingerprints (media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, motion_hash TEXT NOT NULL, mtime_ms REAL NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_live_fingerprints_motion_hash ON live_fingerprints(motion_hash);
-      CREATE TABLE IF NOT EXISTS import_receipts (
-        operation TEXT NOT NULL, unit TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
-        PRIMARY KEY(operation, unit)
-      );
+      CREATE TABLE IF NOT EXISTS import_receipts (operation TEXT NOT NULL, unit TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(operation, unit));
       CREATE INDEX IF NOT EXISTS idx_import_receipts_age ON import_receipts(created_at);
       CREATE TABLE IF NOT EXISTS folder_move_journal (
         id TEXT PRIMARY KEY, owner_pid INTEGER NOT NULL, source_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
@@ -376,82 +209,49 @@ export function initSchema(db: DatabaseSync): void {
         reservation_id TEXT NOT NULL, copy_id TEXT, source_digest TEXT, copy_digest TEXT, committed INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS trash_fingerprints (
-        media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
-        primary_hash TEXT, motion_hash TEXT, primary_stamp TEXT, motion_stamp TEXT,
-        had_motion INTEGER NOT NULL, detached INTEGER NOT NULL DEFAULT 0
+        media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, primary_hash TEXT, motion_hash TEXT,
+        primary_stamp TEXT, motion_stamp TEXT, had_motion INTEGER NOT NULL, detached INTEGER NOT NULL DEFAULT 0
       );
       CREATE TRIGGER IF NOT EXISTS clear_restored_trash_identity AFTER UPDATE OF deleted_at ON media
-      WHEN OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL BEGIN
-        DELETE FROM trash_fingerprints WHERE media_id=NEW.id;
-      END;
-      CREATE TABLE IF NOT EXISTS purge_receipts (
-        media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-        rel_path TEXT NOT NULL, PRIMARY KEY(media_id, rel_path)
-      );
-      CREATE TABLE IF NOT EXISTS revoked_sessions (
-        token_hash TEXT PRIMARY KEY,
-        expires_at INTEGER NOT NULL
-      );
+      WHEN OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL BEGIN DELETE FROM trash_fingerprints WHERE media_id=NEW.id; END;
+      CREATE TABLE IF NOT EXISTS purge_receipts (media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, rel_path TEXT NOT NULL, PRIMARY KEY(media_id, rel_path));
+      CREATE TABLE IF NOT EXISTS revoked_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_revoked_sessions_exp ON revoked_sessions(expires_at);
       CREATE TRIGGER IF NOT EXISTS clear_restored_purge_receipts AFTER UPDATE OF deleted_at ON media
-      WHEN OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL BEGIN
-        DELETE FROM purge_receipts WHERE media_id=NEW.id;
-      END;
+      WHEN OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL BEGIN DELETE FROM purge_receipts WHERE media_id=NEW.id; END;
       UPDATE libraries SET stable_id = lower(hex(randomblob(16))) WHERE stable_id IS NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_library_stable ON libraries(stable_id);
       CREATE TRIGGER IF NOT EXISTS set_library_stable AFTER INSERT ON libraries WHEN NEW.stable_id IS NULL
       BEGIN UPDATE libraries SET stable_id = lower(hex(randomblob(16))) WHERE id = NEW.id; END;
       CREATE INDEX IF NOT EXISTS idx_media_live_rel ON media(library_id, live_photo_rel_path) WHERE live_photo_rel_path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS ingest_watchers (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        source_path TEXT NOT NULL UNIQUE,
-        target_library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-        target_folder_path TEXT NOT NULL DEFAULT '',
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, source_path TEXT NOT NULL UNIQUE,
+        target_library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, target_folder_path TEXT NOT NULL DEFAULT '',
         structure_mode TEXT NOT NULL DEFAULT 'by_month' CHECK(structure_mode IN ('flat', 'preserve', 'by_month')),
         duplicate_action TEXT NOT NULL DEFAULT 'keep' CHECK(duplicate_action IN ('keep', 'trash')),
-        auto_index_ai INTEGER NOT NULL DEFAULT 1,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        last_run_at TEXT,
-        last_status TEXT,
-        last_error TEXT,
-        total_imported INTEGER NOT NULL DEFAULT 0,
-        total_duplicates INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        auto_index_ai INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT, last_status TEXT, last_error TEXT, total_imported INTEGER NOT NULL DEFAULT 0,
+        total_duplicates INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ingest_runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
-        ran_at TEXT NOT NULL,
-        status TEXT NOT NULL,
-        imported_count INTEGER NOT NULL DEFAULT 0,
-        duplicate_count INTEGER NOT NULL DEFAULT 0,
-        trashed_duplicate_count INTEGER NOT NULL DEFAULT 0,
-        error_count INTEGER NOT NULL DEFAULT 0,
-        imported_bytes INTEGER NOT NULL DEFAULT 0,
-        error_message TEXT
+        id INTEGER PRIMARY KEY AUTOINCREMENT, watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
+        ran_at TEXT NOT NULL, status TEXT NOT NULL, imported_count INTEGER NOT NULL DEFAULT 0, duplicate_count INTEGER NOT NULL DEFAULT 0,
+        trashed_duplicate_count INTEGER NOT NULL DEFAULT 0, error_count INTEGER NOT NULL DEFAULT 0,
+        imported_bytes INTEGER NOT NULL DEFAULT 0, error_message TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ingest_runs_watcher ON ingest_runs(watcher_id, id DESC);
       CREATE TABLE IF NOT EXISTS catalog_folders (
-        library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-        folder_path TEXT NOT NULL,
-        PRIMARY KEY (library_id, folder_path)
+        library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, folder_path TEXT NOT NULL, PRIMARY KEY (library_id, folder_path)
       ) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS lumina_catalog_folders_ins AFTER INSERT ON media BEGIN
-        INSERT OR IGNORE INTO catalog_folders (library_id, folder_path)
-        VALUES (NEW.library_id, NEW.folder_path);
+        INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) VALUES (NEW.library_id, NEW.folder_path);
       END;
       CREATE TRIGGER IF NOT EXISTS lumina_catalog_folders_upd AFTER UPDATE OF library_id, folder_path ON media
       WHEN OLD.library_id IS NOT NEW.library_id OR OLD.folder_path IS NOT NEW.folder_path BEGIN
-        INSERT OR IGNORE INTO catalog_folders (library_id, folder_path)
-        VALUES (NEW.library_id, NEW.folder_path);
+        INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) VALUES (NEW.library_id, NEW.folder_path);
       END;
     `);
-    if (
-      !db.prepare('SELECT 1 FROM catalog_folders LIMIT 1').get() &&
-      db.prepare('SELECT 1 FROM media LIMIT 1').get()
-    ) {
+    if (!db.prepare('SELECT 1 FROM catalog_folders LIMIT 1').get() && db.prepare('SELECT 1 FROM media LIMIT 1').get()) {
       db.exec('INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) SELECT DISTINCT library_id, folder_path FROM media');
     }
     addColumn('ingest_watchers', 'source_identity', 'TEXT');
@@ -465,51 +265,33 @@ export function initSchema(db: DatabaseSync): void {
 }
 
 function migrateSharesTableIfNeeded(db: DatabaseSync): void {
-  const cols = db.prepare('PRAGMA table_info(shares)').all() as Array<{
-    name: string;
-  }>;
-  const hasFolderPath = cols.some((c) => c.name === 'folder_path');
-  if (!hasFolderPath) {
+  const cols = db.prepare('PRAGMA table_info(shares)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'folder_path')) {
     db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
     try {
       db.exec(`
         CREATE TABLE shares_new (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          token TEXT NOT NULL UNIQUE,
-          title TEXT NOT NULL,
+          id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
           share_type TEXT NOT NULL CHECK(share_type IN ('album', 'selection', 'folder')),
-          album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE,
-          library_id INTEGER REFERENCES libraries(id) ON DELETE CASCADE,
-          folder_path TEXT,
-          passcode_hash TEXT,
-          allow_download INTEGER NOT NULL DEFAULT 1,
-          strip_exif INTEGER NOT NULL DEFAULT 0,
-          expires_at TEXT,
-          created_at TEXT NOT NULL
+          album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE, library_id INTEGER REFERENCES libraries(id) ON DELETE CASCADE,
+          folder_path TEXT, passcode_hash TEXT, allow_download INTEGER NOT NULL DEFAULT 1,
+          strip_exif INTEGER NOT NULL DEFAULT 0, expires_at TEXT, created_at TEXT NOT NULL
         );
-
         INSERT INTO shares_new (id, token, title, share_type, album_id, passcode_hash, allow_download, expires_at, created_at)
         SELECT id, token, title, share_type, album_id, passcode_hash, allow_download, expires_at, created_at FROM shares;
-
         DROP TABLE shares;
         ALTER TABLE shares_new RENAME TO shares;
         COMMIT;
       `);
     } catch (err) {
-      try {
-        db.exec('ROLLBACK;');
-      } catch {
-        // ignore
-      }
+      try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
       throw err;
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
     return;
   }
-
-  const hasStripExif = cols.some((c) => c.name === 'strip_exif');
-  if (!hasStripExif) {
+  if (!cols.some((c) => c.name === 'strip_exif')) {
     db.exec('ALTER TABLE shares ADD COLUMN strip_exif INTEGER NOT NULL DEFAULT 0;');
   }
 }
@@ -517,42 +299,21 @@ function migrateSharesTableIfNeeded(db: DatabaseSync): void {
 const OFFLINE_GEOCODE_VERSION = '2';
 
 function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
-  const verRow = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'offline_geocode_version'")
-    .get() as { value: string } | undefined;
+  const verRow = db.prepare("SELECT value FROM app_settings WHERE key = 'offline_geocode_version'").get() as { value: string } | undefined;
   const cursorRow =
     verRow?.value === OFFLINE_GEOCODE_VERSION
-      ? (db
-          .prepare("SELECT value FROM app_settings WHERE key = 'offline_geocode_cursor'")
-          .get() as { value: string } | undefined)
+      ? (db.prepare("SELECT value FROM app_settings WHERE key = 'offline_geocode_cursor'").get() as { value: string } | undefined)
       : undefined;
   const startId = cursorRow ? Math.max(0, Number(cursorRow.value) || 0) : 0;
-
   const missingGps = db
     .prepare(
-      `
-      SELECT id, gps_lat, gps_lng
-      FROM media
-      WHERE id > ? AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0
-      ORDER BY id ASC
-      LIMIT 5000
-      `,
+      'SELECT id, gps_lat, gps_lng FROM media WHERE id > ? AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0 ORDER BY id ASC LIMIT 5000',
     )
     .all(startId) as Array<{ id: number | bigint; gps_lat: number; gps_lng: number }>;
 
   const nowIso = new Date().toISOString();
-  const upsertSetting = db.prepare(
-    `
-    INSERT INTO app_settings (key, value, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `,
-  );
-
   if (missingGps.length === 0) {
-    if (verRow?.value !== OFFLINE_GEOCODE_VERSION) {
-      upsertSetting.run('offline_geocode_version', OFFLINE_GEOCODE_VERSION, nowIso);
-    }
+    if (verRow?.value !== OFFLINE_GEOCODE_VERSION) upsertSetting(db, 'offline_geocode_version', OFFLINE_GEOCODE_VERSION, nowIso);
     return;
   }
 
@@ -570,134 +331,56 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
         geocodedIds.push(id);
       }
     }
-    upsertSetting.run('offline_geocode_version', OFFLINE_GEOCODE_VERSION, nowIso);
-    upsertSetting.run('offline_geocode_cursor', String(maxScannedId), nowIso);
+    upsertSetting(db, 'offline_geocode_version', OFFLINE_GEOCODE_VERSION, nowIso);
+    upsertSetting(db, 'offline_geocode_cursor', String(maxScannedId), nowIso);
     db.exec('COMMIT');
   } catch {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
     return;
   }
-  const ftsVer = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'fts_version'")
-    .get() as { value: string } | undefined;
+
+  const ftsVer = db.prepare("SELECT value FROM app_settings WHERE key = 'fts_version'").get() as { value: string } | undefined;
   if (ftsVer?.value === '4' && geocodedIds.length > 0) {
-    try {
-      syncMediaFtsBatch(db, geocodedIds);
-    } catch {
-      // ignore if FTS table not yet created
-    }
+    try { syncMediaFtsBatch(db, geocodedIds); } catch { /* ignore if FTS table not yet created */ }
   }
 }
 
 function migrateFtsTableIfNeeded(db: DatabaseSync): void {
-  const versionRow = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'fts_version'")
-    .get() as { value: string } | undefined;
-  const trigramRow = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'fts_trigram'")
-    .get() as { value: string } | undefined;
-
+  const versionRow = db.prepare("SELECT value FROM app_settings WHERE key = 'fts_version'").get() as { value: string } | undefined;
+  const trigramRow = db.prepare("SELECT value FROM app_settings WHERE key = 'fts_trigram'").get() as { value: string } | undefined;
   if (versionRow?.value === '4') {
     ftsTrigramEnabled = trigramRow?.value !== '0';
     return;
   }
 
   db.exec('DROP TABLE IF EXISTS media_fts;');
+  const ftsCols = 'media_id UNINDEXED, filename, folder_path, camera_model, lens_model, location_name, notes, tags_text';
   let usedTrigram = true;
   try {
-    db.exec(`
-      CREATE VIRTUAL TABLE media_fts USING fts5(
-        media_id UNINDEXED,
-        filename,
-        folder_path,
-        camera_model,
-        lens_model,
-        location_name,
-        notes,
-        tags_text,
-        tokenize = 'trigram'
-      );
-    `);
+    db.exec(`CREATE VIRTUAL TABLE media_fts USING fts5(${ftsCols}, tokenize = 'trigram');`);
   } catch {
     usedTrigram = false;
-    db.exec(`
-      CREATE VIRTUAL TABLE media_fts USING fts5(
-        media_id UNINDEXED,
-        filename,
-        folder_path,
-        camera_model,
-        lens_model,
-        location_name,
-        notes,
-        tags_text
-      );
-    `);
+    db.exec(`CREATE VIRTUAL TABLE media_fts USING fts5(${ftsCols});`);
   }
 
   ftsTrigramEnabled = usedTrigram;
   const nowIso = new Date().toISOString();
-
   db.exec(insertMediaFtsSql);
   resetShortSearchIndex(db);
   bumpSearchRevision(db);
-
-  const upsertSetting = db.prepare(`
-    INSERT INTO app_settings (key, value, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-  `);
-  upsertSetting.run('fts_version', '4', nowIso);
-  upsertSetting.run('fts_trigram', usedTrigram ? '1' : '0', nowIso);
+  upsertSetting(db, 'fts_version', '4', nowIso);
+  upsertSetting(db, 'fts_trigram', usedTrigram ? '1' : '0', nowIso);
 }
 
 function seedDefaultSmartAlbumsIfNeeded(db: DatabaseSync): void {
-  const row = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'smart_albums_seeded'")
-    .get() as { value: string } | undefined;
-  if (row) return;
-
-  const existing = db
-    .prepare('SELECT COUNT(*) AS cnt FROM smart_albums')
-    .get() as { cnt: number | bigint };
+  if (db.prepare("SELECT value FROM app_settings WHERE key = 'smart_albums_seeded'").get()) return;
+  const existing = db.prepare('SELECT COUNT(*) AS cnt FROM smart_albums').get() as { cnt: number | bigint };
   const nowIso = new Date().toISOString();
-
   if (toNumber(existing.cnt) === 0) {
-    const ins = db.prepare(
-      `
-      INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at, stable_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      `,
-    );
+    const ins = db.prepare('INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at, stable_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
     ins.run('五星精选', 'star', JSON.stringify({ minRating: 5 }), 1, nowIso, nowIso, 'lumina-default-1');
-    ins.run(
-      '大视频 (>100MB)',
-      'film',
-      JSON.stringify({ mediaType: 'video', minFileSizeBytes: 104857600 }),
-      2,
-      nowIso,
-      nowIso,
-      'lumina-default-2',
-    );
-    ins.run(
-      '手机截屏',
-      'smartphone',
-      JSON.stringify({ screenshotsOnly: true }),
-      3,
-      nowIso,
-      nowIso,
-      'lumina-default-3',
-    );
+    ins.run('大视频 (>100MB)', 'film', JSON.stringify({ mediaType: 'video', minFileSizeBytes: 104857600 }), 2, nowIso, nowIso, 'lumina-default-2');
+    ins.run('手机截屏', 'smartphone', JSON.stringify({ screenshotsOnly: true }), 3, nowIso, nowIso, 'lumina-default-3');
   }
-
-  db.prepare(
-    `
-    INSERT INTO app_settings (key, value, updated_at)
-    VALUES ('smart_albums_seeded', '1', ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `,
-  ).run(nowIso);
+  upsertSetting(db, 'smart_albums_seeded', '1', nowIso);
 }

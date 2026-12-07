@@ -14,7 +14,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
-import { recomputeOrganizedFlag, syncMediaFts, syncMediaFtsBatch } from '../db/queries.js';
+import { cloneMediaRow, recomputeOrganizedFlag, syncMediaFts, syncMediaFtsBatch } from '../db/queries.js';
 import type {
   FolderAlbumNode,
   LibraryFolderTree,
@@ -1372,33 +1372,6 @@ export async function moveOrCopyMediaToFolder(
     WHERE id = ? AND library_id = ? AND rel_path = ? AND deleted_at IS NULL
   `);
 
-  const insertCopyStmt = db.prepare(`
-    INSERT INTO media (
-      library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
-      file_size, mtime_ms, quick_hash, full_hash, indexed_file_key, indexed_file_revision, phash, taken_at, taken_at_ts, month_bucket, day_bucket,
-      time_source, width, height, orientation, duration_ms, thumb_ready,
-      live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
-      focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
-      gps_lat, gps_lng, location_name, is_screenshot, is_favorite, rating, notes, is_organized,
-      created_at, updated_at
-    ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, 0,
-      ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?
-    )
-  `);
-
-  const selectTagsStmt = db.prepare(
-    'SELECT tag_id FROM media_tags WHERE media_id = ?',
-  );
-  const insertTagStmt = db.prepare(
-    'INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)',
-  );
-
   await scanner.withWatchSuppressed(Array.from(involvedLibs), async () => {
     for (const row of rows) {
       const id = toNumber(row.id);
@@ -1517,72 +1490,37 @@ export async function moveOrCopyMediaToFolder(
               row.full_hash !== null
                 ? String(row.full_hash)
                 : await computeFullHash(destAbs);
-            const ext = String(row.ext);
             const classified = classifyFile(primaryFilename);
             const nowIso = new Date().toISOString();
 
             withTransaction(db, () => {
               checkAccess();
-              const ins = insertCopyStmt.run(
-                targetLibraryId,
-                nextRelPath,
-                targetFolderPath,
-                primaryFilename,
-                ext,
-                row.media_type as string,
-                classified?.mimeType ?? String(row.mime_type),
-                destFileSize,
-                destMtimeMs,
-                quickHash,
-                fullHash,
-                destFileKey,
-                destRevision,
-                row.phash === null ? null : String(row.phash),
-                String(row.taken_at),
-                toNumber(row.taken_at_ts),
-                String(row.month_bucket),
-                String(row.day_bucket),
-                String(row.time_source),
-                toNumber(row.width),
-                toNumber(row.height),
-                toNumber(row.orientation, 1),
-                row.duration_ms === null ? null : toNumber(row.duration_ms),
-                nextLiveRelPath,
-                liveSize,
-                row.camera_make === null ? null : String(row.camera_make),
-                row.camera_model === null ? null : String(row.camera_model),
-                row.lens_model === null ? null : String(row.lens_model),
-                row.focal_length === null ? null : String(row.focal_length),
-                row.aperture === null ? null : String(row.aperture),
-                row.shutter_speed === null ? null : String(row.shutter_speed),
-                row.iso === null ? null : toNumber(row.iso),
-                row.video_codec === null ? null : String(row.video_codec),
-                row.audio_codec === null ? null : String(row.audio_codec),
-                row.gps_lat === null ? null : Number(row.gps_lat),
-                row.gps_lng === null ? null : Number(row.gps_lng),
-                row.location_name === null ? null : String(row.location_name),
-                toNumber(row.is_screenshot),
-                toNumber(row.is_favorite),
-                toNumber(row.rating),
-                row.notes === null ? null : String(row.notes),
-                toNumber(row.is_organized),
-                nowIso,
-                nowIso,
+              const newId = cloneMediaRow(
+                db,
+                row,
+                {
+                  libraryId: targetLibraryId,
+                  relPath: nextRelPath,
+                  folderPath: targetFolderPath,
+                  filename: primaryFilename,
+                  mimeType: classified?.mimeType ?? String(row.mime_type),
+                  fileSize: destFileSize,
+                  mtimeMs: destMtimeMs,
+                  quickHash,
+                  fullHash,
+                  indexedFileKey: destFileKey,
+                  indexedFileRevision: destRevision,
+                  livePhotoRelPath: nextLiveRelPath,
+                  livePhotoSize: liveSize,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                { copyTagsFromId: id },
               );
-              const newId = toNumber(ins.lastInsertRowid);
-              db.prepare(`UPDATE media SET manual_location=?, live_split=?, estimated_period=?, estimate_basis=?, scan_date=? WHERE id=?`)
-                .run(toNumber(row.manual_location), toNumber(row.live_split), row.estimated_period as string | null,
-                  row.estimate_basis as string | null, row.scan_date as string | null, newId);
               if (liveStat && verifiedHashes[1]) {
                 db.prepare(
                   'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms) VALUES (?, ?, ?)',
                 ).run(newId, verifiedHashes[1], Math.round(liveStat.mtimeMs));
-              }
-              const tagRows = selectTagsStmt.all(id) as Array<{
-                tag_id: number | bigint;
-              }>;
-              for (const tr of tagRows) {
-                insertTagStmt.run(toNumber(tr.tag_id), newId);
               }
               clearDeletedFoldersForActiveWrite(db, targetLibraryId, targetFolderPath);
               recomputeOrganizedFlag(db, [newId]);
