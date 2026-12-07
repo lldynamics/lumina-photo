@@ -19,6 +19,34 @@ interface SidebarInlineFormProps {
   style?: React.CSSProperties;
 }
 
+export const SIDEBAR_ROW_ACTIONS_CLS =
+  'flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100';
+
+const ACTION_TONE_CLS = {
+  default: 'hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500',
+  danger: 'hover:bg-red-100 dark:hover:bg-red-900/40 text-zinc-400 hover:text-red-500',
+  amber: 'hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-600 dark:text-amber-400',
+} as const;
+
+export const SidebarActionButton: React.FC<{
+  title: string;
+  onClick: () => void;
+  tone?: keyof typeof ACTION_TONE_CLS;
+  children: React.ReactNode;
+}> = ({ title, onClick, tone = 'default', children }) => (
+  <button
+    type="button"
+    title={title}
+    onClick={(e) => {
+      e.stopPropagation();
+      onClick();
+    }}
+    className={`p-0.5 rounded ${ACTION_TONE_CLS[tone]}`}
+  >
+    {children}
+  </button>
+);
+
 export const SidebarInlineForm: React.FC<SidebarInlineFormProps> = ({
   value,
   onChange,

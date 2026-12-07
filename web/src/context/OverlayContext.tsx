@@ -1,0 +1,366 @@
+import React, { useMemo, useRef, useState } from 'react';
+import type { ExportTarget } from '../components/ExportModal';
+import type { FolderPrivacyTarget } from '../components/FolderPrivacyModal';
+import type { SettingsTab } from '../components/SettingsModal';
+import type { TimelineRevealRequest } from '../components/VirtualTimeline';
+import { useNavHistory } from '../hooks/useNavHistory';
+import { api } from '../lib/api';
+import {
+  buildContextMenuView,
+  type AppContextMenuState,
+  type AppFolderPickerState,
+  type AppShareTarget,
+} from '../lib/buildContextMenu';
+import { findFolderNode } from '../lib/folderTree';
+import { formatBytes } from '../lib/format';
+import { sharedSmallThumbCache } from '../lib/thumbCache';
+import type {
+  ActiveFolderSelection, LibraryFolderTree, MediaFilterParams, MediaItem, SmartAlbum,
+} from '../lib/types';
+import { useCatalog } from './CatalogContext';
+import { createAppContext } from './createAppContext';
+import { useNavigation } from './NavigationContext';
+import { useSelectionActions } from './SelectionContext';
+
+function useOverlayController() {
+  const catalog = useCatalog();
+  const nav = useNavigation();
+  const sel = useSelectionActions();
+
+  const [lightboxId, setLightboxId] = useState<number | null>(null);
+  const [lightboxItems, setLightboxItems] = useState<MediaItem[]>([]);
+  const [lightboxBoundaryEnabled, setLightboxBoundaryEnabled] = useState(true);
+  const [lightboxInitialCrop, setLightboxInitialCrop] = useState(false);
+  const [revealMedia, setRevealMedia] = useState<TimelineRevealRequest | null>(null);
+
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [folderPrivacyTarget, setFolderPrivacyTarget] = useState<FolderPrivacyTarget | null>(null);
+  const [importModal, setImportModal] = useState<{ defaultTarget: ActiveFolderSelection | null } | null>(null);
+  const [triageOpen, setTriageOpen] = useState(false);
+  const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
+  const [shareTarget, setShareTarget] = useState<AppShareTarget | null>(null);
+  const [purgeTarget, setPurgeTarget] = useState<number[] | 'all_trashed' | null>(null);
+  const [compareItems, setCompareItems] = useState<MediaItem[] | null>(null);
+  const [batchDateState, setBatchDateState] = useState<{ mediaIds: number[]; sampleItem: MediaItem | null } | null>(null);
+  const [smartAlbumModalState, setSmartAlbumModalState] = useState<{
+    editing: SmartAlbum | null; initialFilter?: MediaFilterParams;
+  } | null>(null);
+  const [folderPickerState, setFolderPickerState] = useState<AppFolderPickerState | null>(null);
+  const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
+  const [sidebarCreateTrigger, setSidebarCreateTrigger] = useState<{
+    libraryId: number; parentPath: string; nonce: number;
+  } | null>(null);
+  const [sidebarRenameTrigger, setSidebarRenameTrigger] = useState<{
+    libraryId: number; folderPath: string; currentName: string; nonce: number;
+  } | null>(null);
+
+  const revealSeqRef = useRef(0);
+  const lightboxIdRef = useRef(lightboxId);
+  lightboxIdRef.current = lightboxId;
+  const lightboxItemsRef = useRef(lightboxItems);
+  lightboxItemsRef.current = lightboxItems;
+  const latestRef = useRef({ catalog, nav, sel });
+  latestRef.current = { catalog, nav, sel };
+
+  const actions = useMemo(() => {
+    const triggerRevealFromLightbox = (closingId: number | null) => {
+      if (closingId === null) return;
+      revealSeqRef.current += 1;
+      setRevealMedia({ id: closingId, seq: revealSeqRef.current });
+    };
+
+    const openLightbox = (item: MediaItem, list: MediaItem[], opts?: { boundary?: boolean; crop?: boolean }) => {
+      setLightboxItems(list);
+      setLightboxBoundaryEnabled(opts?.boundary ?? true);
+      setLightboxInitialCrop(Boolean(opts?.crop));
+      setLightboxId(item.id);
+    };
+
+    const openCompareForIds = async (ids: number[]) => {
+      const { catalog: cat, sel: s } = latestRef.current;
+      const list: MediaItem[] = [];
+      for (const id of ids.slice(0, 4)) {
+        let it = s.loadedItemMapRef.current.get(id);
+        if (!it) {
+          try { it = await api.getMediaDetail(id); s.loadedItemMapRef.current.set(id, it); }
+          catch { /* ignore missing or locked item */ }
+        }
+        if (it?.mediaType === 'photo') list.push(it);
+      }
+      if (list.length < 2) return cat.showToast('请至少选择 2 张照片进行并排对比');
+      setCompareItems(list);
+    };
+
+    const openBatchDateForIds = (ids: number[], fallbackSample?: MediaItem) => {
+      if (ids.length === 0) return;
+      const sample = fallbackSample ?? latestRef.current.sel.loadedItemMapRef.current.get(ids[0]) ?? null;
+      setBatchDateState({ mediaIds: ids, sampleItem: sample });
+    };
+
+    const openFolderPrivacy = (libraryId: number, folderPath: string) => {
+      const trees = latestRef.current.catalog.folderTrees;
+      const lib = trees.find((t) => t.libraryId === libraryId);
+      const libraryName = lib?.libraryName ?? `图库 #${libraryId}`;
+      const found = folderPath ? findFolderNode(trees, libraryId, folderPath) : null;
+      setFolderPrivacyTarget({
+        libraryId, libraryName, folderPath,
+        folderName: !folderPath ? libraryName : (found?.node?.name ?? folderPath.split('/').pop() ?? libraryName),
+        isExcluded: Boolean(folderPath ? found?.node?.isExcluded : lib?.isExcluded),
+        isLocked: Boolean(folderPath ? found?.node?.isLocked : lib?.isLocked),
+        isUnlocked: Boolean(folderPath ? found?.node?.isUnlocked : lib?.isUnlocked),
+      });
+    };
+
+    const clearSensitiveClientState = (fullReset = false) => {
+      const { nav: n, sel: s } = latestRef.current;
+      sharedSmallThumbCache.clearAll();
+      setRevealMedia(null);
+      s.clearSelectionAndCaches();
+      setLightboxId(null);
+      setLightboxItems([]);
+      setLightboxInitialCrop(false);
+      setCompareItems(null);
+      setBatchDateState(null);
+      setTriageOpen(false);
+      setExportTarget(null);
+      setShareTarget(null);
+      setFolderPickerState(null);
+      setContextMenu(null);
+      setPurgeTarget(null);
+      n.resetNavigation(fullReset);
+    };
+
+    const refreshAfterPrivacyChange = (nextLibraries: LibraryFolderTree[]) => {
+      clearSensitiveClientState(false);
+      const { catalog: cat, nav: n } = latestRef.current;
+      cat.setFolderTrees(nextLibraries);
+      cat.refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
+      if (n.section === 'semantic' && n.semanticQuery) void n.runSemanticSearch({ query: n.semanticQuery });
+      else if (n.section === 'semantic') n.setTotalCount(0);
+    };
+
+    return {
+      triggerRevealFromLightbox,
+      openLightbox,
+      closeLightbox: () => {
+        const closingId = lightboxIdRef.current;
+        setLightboxInitialCrop(false);
+        setLightboxId(null);
+        triggerRevealFromLightbox(closingId);
+      },
+      handleLightboxNearBoundary: (direction: 'prev' | 'next') => {
+        const { buckets, filter, prefetching } = latestRef.current.nav.timelineBucketsRef.current;
+        const items = lightboxItemsRef.current;
+        if (!buckets.length || !items.length) return;
+        const edgeItem = direction === 'prev' ? items[0] : items[items.length - 1];
+        if (!edgeItem) return;
+        const edgeBucketKey = /^\d{4}-\d{2}-\d{2}$/.test(buckets[0].bucket) ? edgeItem.dayBucket : edgeItem.monthBucket;
+        const curBucketIdx = buckets.findIndex((b) => b.bucket === edgeBucketKey);
+        if (curBucketIdx === -1) return;
+        const context = latestRef.current.nav.timelineBucketsRef.current;
+        const key = `${direction}/${edgeItem.id}`;
+        if (prefetching.has(key)) return;
+        prefetching.add(key);
+        void (async () => {
+          let page = await api.getBucketMedia(edgeBucketKey, filter, undefined, {
+            direction, cursor: `${edgeItem.takenAtTs}:${edgeItem.id}`,
+          });
+          if (!page.items.length) {
+            const adj = buckets[curBucketIdx + (direction === 'prev' ? -1 : 1)];
+            if (!adj) return;
+            page = await api.getBucketMedia(adj.bucket, filter, undefined, { direction });
+          }
+          if (latestRef.current.nav.timelineBucketsRef.current !== context || !page.items.length) return;
+          setLightboxItems((prev) => {
+            const edge = direction === 'prev' ? prev[0] : prev[prev.length - 1];
+            if (edge?.id !== edgeItem.id) return prev;
+            const seen = new Set(prev.map((it) => it.id));
+            const fresh = page.items.filter((it) => !seen.has(it.id));
+            return direction === 'prev' ? [...fresh, ...prev] : [...prev, ...fresh];
+          });
+        })().catch(() => {}).finally(() => prefetching.delete(key));
+      },
+      openSettings: (tab?: SettingsTab) => setSettingsTab(tab ?? (latestRef.current.catalog.isAdmin ? 'ai' : 'appearance')),
+      openFolderPrivacy,
+      openImport: (target?: ActiveFolderSelection) => setImportModal({ defaultTarget: target ?? null }),
+      openExportSelection: () => {
+        const ids = Array.from(latestRef.current.sel.selectedIdsRef.current);
+        setExportTarget({
+          label: `已选中的 ${ids.length} 项照片/视频`, scope: 'selection',
+          mediaIds: ids, defaultZipName: `精选导出_${ids.length}项`,
+        });
+      },
+      openExportFolder: (libraryId: number, folderPath: string, title: string) =>
+        setExportTarget({
+          label: `相册文件夹：${folderPath || title}`, scope: 'folder',
+          libraryId, folderPath, includeSubfolders: true, defaultZipName: title,
+        }),
+      openExportForCurrentView: () => {
+        const { catalog: cat, nav: n } = latestRef.current;
+        if (n.section === 'semantic') {
+          const ids = n.semanticResult?.items.map(({ media }) => media.id) ?? [];
+          if (!ids.length || n.semanticLoading) return cat.showToast('请先取得搜索结果');
+          return setExportTarget({
+            scope: 'selection', mediaIds: ids, label: `搜索结果（${ids.length} 项）`, defaultZipName: '搜索结果',
+          });
+        }
+        if (['duplicates', 'map', 'storage'].includes(n.section)) {
+          const target = n.viewExportRef.current;
+          if (!target) return cat.showToast('请等待当前视图加载完成');
+          const count = target.mediaIds?.length ?? n.totalCount;
+          if (!count) return cat.showToast('当前视图没有可导出的照片');
+          return setExportTarget({
+            ...target, label: `${n.sectionTitle}（${count} 项）`, expectedCount: count, defaultZipName: n.sectionTitle,
+          });
+        }
+        if (n.section === 'people' && n.activePersonId === null) return cat.showToast('请先打开需要导出的人物相册');
+        setExportTarget({
+          label: `${n.sectionTitle}（当前筛选结果，共 ${n.totalCount} 项）`, scope: 'filter',
+          filter: n.baseFilter, expectedCount: n.totalCount, defaultZipName: n.sectionTitle || '自己用的一个相册导出',
+        });
+      },
+      openShareSelection: () => {
+        const ids = Array.from(latestRef.current.sel.selectedIdsRef.current);
+        setShareTarget({ shareType: 'selection', mediaIds: ids, defaultTitle: `精选照片分享 (${ids.length}项)` });
+      },
+      openShareFolder: (libraryId: number, folderPath: string, title: string) =>
+        setShareTarget({ shareType: 'folder', libraryId, folderPath, defaultTitle: title }),
+      openShareAlbum: (albumId: number, title: string) =>
+        setShareTarget({ shareType: 'album', albumId, defaultTitle: title }),
+      requestPurgeSelected: () => setPurgeTarget(Array.from(latestRef.current.sel.selectedIdsRef.current)),
+      handlePurgeConfirm: async (target: number[] | 'all_trashed') => {
+        const { catalog: cat, sel: s } = latestRef.current;
+        const res = await api.purgeMedia({ mediaIds: target, confirm: true });
+        setPurgeTarget(null);
+        s.setSelectedIds(new Set());
+        cat.refreshCatalog('all');
+        cat.showToast(res.errors.length > 0
+          ? `已移入系统废纸篓 ${res.purgedCount} 项，部分异常: ${res.errors[0]}`
+          : `已将 ${res.purgedCount} 个文件移入系统废纸篓，释放 ${formatBytes(res.freedBytes)}`);
+      },
+      openCompareForIds,
+      openCompareSelection: () => void openCompareForIds(Array.from(latestRef.current.sel.selectedIdsRef.current)),
+      openBatchDateForIds,
+      openBatchDateSelection: () => openBatchDateForIds(Array.from(latestRef.current.sel.selectedIdsRef.current)),
+      handleContextMenuTile: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => {
+        const ids = latestRef.current.sel.selectedIdsRef.current;
+        setContextMenu({
+          kind: 'media', x: e.clientX, y: e.clientY, item, orderedItems,
+          targetIds: ids.has(item.id) && ids.size > 1 ? Array.from(ids) : [item.id],
+        });
+      },
+      handleContextMenuFolder: (e: React.MouseEvent, target: { libraryId: number; folderPath: string; name: string; isRoot: boolean }) => {
+        const trees = latestRef.current.catalog.folderTrees;
+        const lib = trees.find((t) => t.libraryId === target.libraryId);
+        const found = target.isRoot || !target.folderPath ? null : findFolderNode(trees, target.libraryId, target.folderPath);
+        setContextMenu({
+          kind: 'folder', x: e.clientX, y: e.clientY, ...target,
+          isEffectiveLocked: Boolean(target.isRoot || !target.folderPath ? lib?.isLocked : found?.node?.effectiveLocked),
+          isUnlocked: Boolean(target.isRoot || !target.folderPath ? lib?.isUnlocked : found?.node?.isUnlocked),
+        });
+      },
+      clearSensitiveClientState,
+      refreshAfterPrivacyChange,
+      handleLockFolder: async (libraryId: number, folderPath: string) => {
+        const { catalog: cat } = latestRef.current;
+        try {
+          refreshAfterPrivacyChange((await api.lockFolder({ libraryId, folderPath })).libraries);
+          cat.bumpPrivacyRefresh();
+          cat.showToast('已立即重新上锁该隐私文件夹');
+        } catch (err) { cat.showToast((err as Error).message || '上锁失败'); }
+      },
+      handleLogout: async () => {
+        const { catalog: cat } = latestRef.current;
+        try {
+          const res = await api.logoutAdmin();
+          clearSensitiveClientState(true);
+          cat.resetRealtimeState();
+          cat.setAuthStatus(res.status);
+          setSettingsTab(null);
+          cat.showToast('已退出登录');
+        } catch { /* ignore */ }
+      },
+    };
+  }, []);
+
+  useNavHistory({
+    section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,
+    activeSmartAlbumId: nav.activeSmartAlbumId, activePersonId: nav.activePersonId,
+    activeTagPath: nav.activeTagPath, lightboxOpen: lightboxId !== null,
+    onEntryChange: (entryId, isPopRestore) => {
+      nav.activeNavEntryIdRef.current = entryId;
+      nav.setRestoredAnchor(isPopRestore ? (nav.savedAnchorsByEntryRef.current.get(entryId) ?? null) : null);
+    },
+    onRestoreState: (st) => {
+      if (st.closeLightbox) {
+        const closingId = lightboxIdRef.current;
+        setLightboxId(null);
+        actions.triggerRevealFromLightbox(closingId);
+      }
+      nav.restoreNavState(st);
+    },
+  });
+
+  const contextMenuView = useMemo(
+    () => buildContextMenuView({
+      contextMenu, section: nav.section, canEdit: catalog.canEdit, isAdmin: catalog.isAdmin,
+      isSelectionInLockedFolder: nav.isViewingLockedFolder,
+      onCloseMenu: () => setContextMenu(null),
+      onOpenExport: setExportTarget, onOpenShare: setShareTarget, onOpenImport: actions.openImport,
+      onTriggerSidebarCreate: (libraryId, parentPath) => setSidebarCreateTrigger({ libraryId, parentPath, nonce: Date.now() }),
+      onTriggerSidebarRename: (libraryId, folderPath, currentName) =>
+        setSidebarRenameTrigger({ libraryId, folderPath, currentName, nonce: Date.now() }),
+      onOpenFolderPicker: setFolderPickerState, onOpenFolderPrivacy: actions.openFolderPrivacy,
+      onSelectFolderAlbum: nav.selectFolderAlbum,
+      onDeleteFolderAlbum: (libraryId, folderPath) => void sel.deleteFolderAlbum(libraryId, folderPath),
+      onRunBatch: sel.runBatchOnIds, onRequestPurge: setPurgeTarget,
+      onOpenLightbox: (item, orderedItems) =>
+        actions.openLightbox(item, orderedItems, { boundary: !['storage', 'semantic', 'duplicates'].includes(nav.section) }),
+      onOpenLightboxCrop: (item, orderedItems) =>
+        actions.openLightbox(item, orderedItems, { boundary: !['storage', 'semantic', 'duplicates'].includes(nav.section), crop: true }),
+      onOpenCompare: (ids) => void actions.openCompareForIds(ids),
+      onOpenBatchDate: actions.openBatchDateForIds,
+      onPatchRotated: (media) => {
+        sel.loadedItemMapRef.current.set(media.id, media);
+        nav.patchSemanticMedia(media);
+        sel.emitInlineMutation({
+          type: 'patch', id: media.id,
+          patch: { width: media.width, height: media.height, mtimeMs: media.mtimeMs, thumbhash: media.thumbhash, fileSize: media.fileSize },
+        });
+        catalog.refreshCatalog('edited', { timeline: false });
+      },
+      onNotify: catalog.showToast,
+    }),
+    [contextMenu, nav.section, catalog.canEdit, catalog.isAdmin, nav.isViewingLockedFolder, actions, nav, sel, catalog],
+  );
+
+  const anyOverlayOpen =
+    lightboxId !== null || triageOpen || settingsTab !== null || folderPrivacyTarget !== null ||
+    importModal !== null || exportTarget !== null || shareTarget !== null || compareItems !== null ||
+    batchDateState !== null || smartAlbumModalState !== null || folderPickerState !== null || purgeTarget !== null;
+
+  return useMemo(() => ({
+    ...actions,
+    lightboxId, setLightboxId, lightboxItems, setLightboxItems,
+    lightboxBoundaryEnabled, lightboxInitialCrop, setLightboxInitialCrop, revealMedia,
+    settingsTab, setSettingsTab, folderPrivacyTarget, setFolderPrivacyTarget,
+    importModal, setImportModal, triageOpen, setTriageOpen,
+    exportTarget, setExportTarget, shareTarget, setShareTarget,
+    purgeTarget, setPurgeTarget, compareItems, setCompareItems,
+    batchDateState, setBatchDateState, smartAlbumModalState, setSmartAlbumModalState,
+    folderPickerState, setFolderPickerState, contextMenu, setContextMenu, contextMenuView,
+    sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
+  }), [
+    actions, lightboxId, lightboxItems, lightboxBoundaryEnabled, lightboxInitialCrop, revealMedia,
+    settingsTab, folderPrivacyTarget, importModal, triageOpen, exportTarget, shareTarget, purgeTarget,
+    compareItems, batchDateState, smartAlbumModalState, folderPickerState, contextMenu, contextMenuView,
+    sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
+  ]);
+}
+
+const [OverlayCtx, useOverlay] = createAppContext<ReturnType<typeof useOverlayController>>('useOverlay');
+export { useOverlay };
+
+export const OverlayProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <OverlayCtx.Provider value={useOverlayController()}>{children}</OverlayCtx.Provider>
+);

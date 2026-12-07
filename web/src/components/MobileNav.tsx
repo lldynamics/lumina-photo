@@ -1,49 +1,24 @@
 import React from 'react';
-import {
-  FolderOpen,
-  Heart,
-  Image as ImageIcon,
-  Inbox,
-  Menu,
-} from 'lucide-react';
-import type { LibraryStats, NavSection } from '../lib/types';
+import { FolderOpen, Heart, Image as ImageIcon, Inbox, Menu } from 'lucide-react';
+import { useCatalog } from '../context/CatalogContext';
+import { useNavigation } from '../context/NavigationContext';
+import type { NavSection } from '../lib/types';
 
-interface MobileNavProps {
-  section: NavSection;
-  stats: LibraryStats | null;
-  onSelectSection: (s: NavSection) => void;
-  onOpenMenu: () => void;
-}
+export const MobileNav: React.FC = () => {
+  const { stats } = useCatalog();
+  const nav = useNavigation();
 
-export const MobileNav: React.FC<MobileNavProps> = ({
-  section,
-  stats,
-  onSelectSection,
-  onOpenMenu,
-}) => {
   const itemClass = (active: boolean) =>
     `flex flex-col items-center justify-center gap-0.5 flex-1 py-1.5 text-[11px] ${
-      active
-        ? 'text-blue-600 dark:text-blue-400 font-medium'
-        : 'text-zinc-500 dark:text-zinc-400'
+      active ? 'text-blue-600 dark:text-blue-400 font-medium' : 'text-zinc-500 dark:text-zinc-400'
     }`;
 
-  return (
-    <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-[#14171d]/95 backdrop-blur-md flex items-center pb-[env(safe-area-inset-bottom)]">
-      <button
-        type="button"
-        className={itemClass(section === 'all')}
-        onClick={() => onSelectSection('all')}
-      >
-        <ImageIcon className="w-5 h-5" />
-        <span>照片</span>
-      </button>
-
-      <button
-        type="button"
-        className={itemClass(section === 'inbox')}
-        onClick={() => onSelectSection('inbox')}
-      >
+  const buttons: Array<{ target: NavSection; label: string; icon: React.ReactNode }> = [
+    { target: 'all', label: '照片', icon: <ImageIcon className="w-5 h-5" /> },
+    {
+      target: 'inbox',
+      label: '待整理',
+      icon: (
         <div className="relative">
           <Inbox className="w-5 h-5" />
           {stats && stats.inboxCount > 0 && (
@@ -52,32 +27,21 @@ export const MobileNav: React.FC<MobileNavProps> = ({
             </span>
           )}
         </div>
-        <span>待整理</span>
-      </button>
+      ),
+    },
+    { target: 'favorites', label: '收藏', icon: <Heart className="w-5 h-5" /> },
+    { target: 'folderAlbum', label: '相册目录', icon: <FolderOpen className="w-5 h-5" /> },
+  ];
 
-      <button
-        type="button"
-        className={itemClass(section === 'favorites')}
-        onClick={() => onSelectSection('favorites')}
-      >
-        <Heart className="w-5 h-5" />
-        <span>收藏</span>
-      </button>
-
-      <button
-        type="button"
-        className={itemClass(section === 'folderAlbum')}
-        onClick={() => onSelectSection('folderAlbum')}
-      >
-        <FolderOpen className="w-5 h-5" />
-        <span>相册目录</span>
-      </button>
-
-      <button
-        type="button"
-        className={itemClass(false)}
-        onClick={onOpenMenu}
-      >
+  return (
+    <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-[#14171d]/95 backdrop-blur-md flex items-center pb-[env(safe-area-inset-bottom)]">
+      {buttons.map((b) => (
+        <button key={b.target} type="button" className={itemClass(nav.section === b.target)} onClick={() => nav.selectMobileSection(b.target)}>
+          {b.icon}
+          <span>{b.label}</span>
+        </button>
+      ))}
+      <button type="button" className={itemClass(false)} onClick={() => nav.setMobileMenuOpen(true)}>
         <Menu className="w-5 h-5" />
         <span>更多</span>
       </button>

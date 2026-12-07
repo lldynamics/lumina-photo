@@ -1,0 +1,145 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLibraryRealtime } from '../hooks/useLibraryRealtime';
+import { api } from '../lib/api';
+import { getUserPermissions } from '../lib/permissions';
+import {
+  loadMapPreferences, loadUserPreferences, normalizeUserPreferences,
+  resolveThemeIsDark, saveMapPreferences, saveUserPreferences,
+  type UserPreferences,
+} from '../lib/preferences';
+import { createAppContext } from './createAppContext';
+
+function useCatalogController() {
+  const [sharedPreferences, setSharedPreferences] = useState<UserPreferences>(() => loadUserPreferences());
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(
+    () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!mq) return;
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  const darkMode = resolveThemeIsDark(sharedPreferences.themeMode, systemPrefersDark);
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', darkMode ? '#0f1115' : '#ffffff');
+  }, [darkMode]);
+
+  const [reloadToken, setReloadToken] = useState(0);
+  const triggerReload = useCallback(() => setReloadToken((t) => t + 1), []);
+  const realtime = useLibraryRealtime(triggerReload);
+  const { authStatus, setFolderTrees, setAlbums, setTags } = realtime;
+
+  const mapUser = authStatus?.authenticated ? authStatus.currentUser : null;
+  const mapOwner = mapUser ? JSON.stringify([mapUser.id, mapUser.username]) : null;
+  const savedMapPreferences = useMemo(() => loadMapPreferences(mapOwner), [mapOwner]);
+  const [mapOverride, setMapOverride] = useState<{
+    owner: string; prefs: ReturnType<typeof loadMapPreferences>;
+  } | null>(null);
+
+  const preferences = useMemo<UserPreferences>(
+    () => ({
+      ...sharedPreferences,
+      ...(mapOverride && mapOverride.owner === mapOwner ? mapOverride.prefs : savedMapPreferences),
+    }),
+    [sharedPreferences, mapOverride, mapOwner, savedMapPreferences],
+  );
+
+  const [privacyRefreshNonce, setPrivacyRefreshNonce] = useState(0);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  const perms = getUserPermissions(authStatus);
+  const latestRef = useRef({ mapOwner, savedMapPreferences, darkMode });
+  latestRef.current = { mapOwner, savedMapPreferences, darkMode };
+
+  const actions = useMemo(() => {
+    const showToast = (msg: string) => {
+      setToast(msg);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast((cur) => (cur === msg ? null : cur));
+        toastTimerRef.current = null;
+      }, 3500);
+    };
+
+    const updatePreferences = (patch: Partial<UserPreferences>) => {
+      const { mapBasemap, mapCustomTileUrl, ...sharedPatch } = patch;
+      const { mapOwner: owner, savedMapPreferences: saved } = latestRef.current;
+      if (owner && (mapBasemap !== undefined || mapCustomTileUrl !== undefined)) {
+        setMapOverride((current) => {
+          const base = current?.owner === owner ? current.prefs : saved;
+          const next = normalizeUserPreferences({
+            mapBasemap: mapBasemap ?? base.mapBasemap,
+            mapCustomTileUrl: mapCustomTileUrl ?? base.mapCustomTileUrl,
+          });
+          const prefs = { mapBasemap: next.mapBasemap, mapCustomTileUrl: next.mapCustomTileUrl };
+          saveMapPreferences(owner, prefs);
+          return { owner, prefs };
+        });
+      }
+      if (Object.keys(sharedPatch).length) {
+        setSharedPreferences((prev) => {
+          const next = normalizeUserPreferences({ ...prev, ...sharedPatch });
+          saveUserPreferences(next);
+          return next;
+        });
+      }
+    };
+
+    return {
+      triggerReload,
+      bumpPrivacyRefresh: () => setPrivacyRefreshNonce((n) => n + 1),
+      showToast,
+      updatePreferences,
+      toggleDarkMode: () => updatePreferences({ themeMode: latestRef.current.darkMode ? 'light' : 'dark' }),
+      createFolderAlbum: async (libraryId: number, parentPath: string, name: string) => {
+        try {
+          const res = await api.createFolderAlbum(libraryId, parentPath, name);
+          setFolderTrees(res.libraries);
+          showToast(`已创建相册文件夹「${res.folderPath}」`);
+          return res.folderPath;
+        } catch (err) { showToast((err as Error).message); return null; }
+      },
+      createAlbum: async (name: string, parentId?: number | null) => {
+        try { const res = await api.createAlbum(name, parentId); setAlbums(res.albums); showToast(`已创建精选集「${name}」`); }
+        catch (err) { showToast((err as Error).message); }
+      },
+      renameAlbum: async (albumId: number, name: string) => {
+        try { const res = await api.updateAlbum(albumId, { name }); setAlbums(res.albums); showToast(`已重命名为「${name}」`); }
+        catch (err) { showToast((err as Error).message); }
+      },
+      createTag: async (p: string) => {
+        try { setTags((await api.createTag(p)).tags); }
+        catch (err) { showToast((err as Error).message); }
+      },
+      setFolderCover: async (libraryId: number, folderPath: string, mediaId: number) => {
+        try {
+          setFolderTrees((await api.setFolderAlbumCover(libraryId, folderPath, mediaId)).libraries);
+          showToast('已将该照片设为相册文件夹封面');
+        } catch (err) { showToast((err as Error).message); }
+      },
+      scanAll: () => { void api.scanAll(); showToast('已开始增量扫描所有目录'); },
+    };
+  }, [triggerReload, setFolderTrees, setAlbums, setTags]);
+
+  return useMemo(() => ({
+    ...realtime, ...actions,
+    reloadToken, privacyRefreshNonce, preferences, darkMode, toast,
+    userRole: perms.userRole, canEdit: perms.canEdit, isAdmin: perms.isGlobalAdmin, canShareAlbum: perms.canShareAlbum,
+  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toast, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
+}
+
+const [CatalogCtx, useCatalog] = createAppContext<ReturnType<typeof useCatalogController>>('useCatalog');
+export { useCatalog };
+
+export const CatalogProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <CatalogCtx.Provider value={useCatalogController()}>{children}</CatalogCtx.Provider>
+);

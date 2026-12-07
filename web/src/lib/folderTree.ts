@@ -1,4 +1,4 @@
-import type { FolderAlbumNode, LibraryFolderTree } from './types';
+import type { AlbumNode, FolderAlbumNode, LibraryFolderTree } from './types';
 
 export interface FlatFolderOption {
   libraryId: number;
@@ -9,6 +9,39 @@ export interface FlatFolderOption {
   totalCount: number;
   isLockedSealed?: boolean;
   isEffectiveLocked?: boolean;
+}
+
+export interface FlatAlbumOption {
+  id: number;
+  label: string;
+  count: number;
+}
+
+export function flattenAlbumOptions(
+  nodes: AlbumNode[],
+  depth = 0,
+): FlatAlbumOption[] {
+  const out: FlatAlbumOption[] = [];
+  for (const n of nodes) {
+    out.push({
+      id: n.id,
+      label: `${'  '.repeat(depth)}${n.name}`,
+      count: n.itemCount,
+    });
+    if (n.children.length > 0) {
+      out.push(...flattenAlbumOptions(n.children, depth + 1));
+    }
+  }
+  return out;
+}
+
+export function findAlbumById(nodes: AlbumNode[], id: number): AlbumNode | null {
+  for (const n of nodes) {
+    if (n.id === id) return n;
+    const hit = findAlbumById(n.children, id);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 export function flattenFolderTrees(
