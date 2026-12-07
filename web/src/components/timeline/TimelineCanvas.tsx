@@ -1,16 +1,10 @@
 import React from 'react';
 import type { JustifiedRow } from '../../lib/justifiedLayout';
-import type {
-  BucketLayoutSpan,
-  MaterializedTileBox,
-} from '../../lib/timelineLayoutEngine';
+import type { BucketLayoutSpan, MaterializedTileBox } from '../../lib/timelineLayoutEngine';
 import type { MediaItem, TimelineSkeletonData } from '../../lib/types';
 import { MediaTile } from './MediaTile';
 import { TimelineBucketHeader } from './TimelineBucketHeader';
-import type {
-  FallbackBucketPosition,
-  MarqueeRect,
-} from './useTimelineMarquee';
+import type { FallbackBucketPosition, MarqueeRect } from './useTimelineMarquee';
 
 function sliceVisibleRows(
   rows: JustifiedRow[],
@@ -21,7 +15,6 @@ function sliceVisibleRows(
   if (rows.length === 0) return [];
   const relMin = minAbsY - bucketBodyTop;
   const relMax = maxAbsY - bucketBodyTop;
-
   let lo = 0;
   let hi = rows.length - 1;
   let startIdx = rows.length;
@@ -34,11 +27,8 @@ function sliceVisibleRows(
       lo = mid + 1;
     }
   }
-  if (startIdx >= rows.length) return [];
-
   const visible: JustifiedRow[] = [];
-  for (let i = startIdx; i < rows.length; i++) {
-    if (rows[i].top > relMax) break;
+  for (let i = startIdx; i < rows.length && rows[i].top <= relMax; i++) {
     visible.push(rows[i]);
   }
   return visible;
@@ -67,10 +57,7 @@ interface TimelineCanvasProps {
   maxVisibleY: number;
   hasContextMenu: boolean;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
-  onCollectFallbackSelection: (
-    buckets: string[],
-    cb: (ids: number[]) => void,
-  ) => Promise<void>;
+  onCollectFallbackSelection: (buckets: string[], cb: (ids: number[]) => void) => Promise<void>;
   onSelectTile: (id: number, shiftKey: boolean) => void;
   onOpenTile: (item: MediaItem) => void;
   onContextMenuTile: (e: React.MouseEvent, item: MediaItem) => void;
@@ -106,12 +93,35 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   onContextMenuTile,
   onDragStartItem,
 }) => {
+  const renderTile = (
+    item: MediaItem,
+    left: number,
+    top: number,
+    width: number,
+    height: number,
+    batchCache: boolean,
+  ) => (
+    <MediaTile
+      key={item.id}
+      item={item}
+      left={left}
+      top={top}
+      width={width}
+      height={height}
+      isSelected={selectedIds.has(item.id)}
+      isHighlighted={highlightedId === item.id}
+      selectionMode={selectionMode}
+      useBatchThumbCache={batchCache}
+      onSelect={onSelectTile}
+      onOpen={onOpenTile}
+      onContextMenuItem={hasContextMenu ? onContextMenuTile : undefined}
+      onDragStartItem={onDragStartItem}
+      shareToken={shareToken}
+    />
+  );
+
   return (
-    <div
-      ref={canvasRef}
-      className="relative w-full"
-      style={{ height: `${totalCanvasHeight}px` }}
-    >
+    <div ref={canvasRef} className="relative w-full" style={{ height: `${totalCanvasHeight}px` }}>
       {marqueeRect && marqueeRect.width > 2 && marqueeRect.height > 2 && (
         <div
           className="absolute z-30 border-2 border-blue-500 bg-blue-500/15 rounded-xs pointer-events-none"
@@ -127,18 +137,11 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       {isFullSkeletonMode && skeleton ? (
         <>
           {renderedSkeletonBuckets.map((span) => {
-            let allSelected = span.itemEnd > span.itemStart;
-            if (allSelected && selectedIds.size < span.itemEnd - span.itemStart) {
-              allSelected = false;
-            } else if (allSelected) {
-              for (let i = span.itemStart; i < span.itemEnd; i++) {
-                if (!selectedIds.has(skeleton.ids[i])) {
-                  allSelected = false;
-                  break;
-                }
-              }
+            const count = span.itemEnd - span.itemStart;
+            let allSelected = count > 0 && selectedIds.size >= count;
+            for (let i = span.itemStart; allSelected && i < span.itemEnd; i++) {
+              if (!selectedIds.has(skeleton.ids[i])) allSelected = false;
             }
-
             return (
               <TimelineBucketHeader
                 key={span.bucket.bucket}
@@ -146,90 +149,48 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 count={span.bucket.count}
                 headerHeight={headerHeight}
                 top={span.top}
-                showSelectButton={!shareToken && span.itemEnd > span.itemStart}
+                showSelectButton={!shareToken && count > 0}
                 allSelected={allSelected}
                 selectionMode={selectionMode}
                 isDayGranularity={isDayGranularity}
-                onToggleSelect={() => {
-                  const monthIds = Array.from(
-                    skeleton.ids.subarray(span.itemStart, span.itemEnd),
-                  );
-                  onSelectMultiple(monthIds, !allSelected);
-                }}
+                onToggleSelect={() =>
+                  onSelectMultiple(Array.from(skeleton.ids.subarray(span.itemStart, span.itemEnd)), !allSelected)
+                }
               />
             );
           })}
 
           {renderedSkeletonRows.map((box) => {
             const item = itemsById.get(box.id);
-            if (!item) {
-              const isSelected = selectedIds.has(box.id);
-              return (
-                <div
-                  key={box.id}
-                  data-media-tile="true"
-                  className={`absolute overflow-hidden rounded-lg bg-zinc-200/80 dark:bg-zinc-800/80 ${
-                    isSelected ? 'ring-3 ring-blue-500 scale-[0.97]' : ''
-                  }`}
-                  style={{
-                    left: `${box.left}px`,
-                    top: `${box.top}px`,
-                    width: `${box.width}px`,
-                    height: `${box.height}px`,
-                  }}
-                />
-              );
-            }
+            if (item) return renderTile(item, box.left, box.top, box.width, box.height, useBatchThumbCache);
             return (
-              <MediaTile
-                key={item.id}
-                item={item}
-                left={box.left}
-                top={box.top}
-                width={box.width}
-                height={box.height}
-                isSelected={selectedIds.has(item.id)}
-                isHighlighted={highlightedId === item.id}
-                selectionMode={selectionMode}
-                useBatchThumbCache={useBatchThumbCache}
-                onSelect={onSelectTile}
-                onOpen={onOpenTile}
-                onContextMenuItem={hasContextMenu ? onContextMenuTile : undefined}
-                onDragStartItem={onDragStartItem}
-                shareToken={shareToken}
+              <div
+                key={box.id}
+                data-media-tile="true"
+                className={`absolute overflow-hidden rounded-lg bg-zinc-200/80 dark:bg-zinc-800/80 ${
+                  selectedIds.has(box.id) ? 'ring-3 ring-blue-500 scale-[0.97]' : ''
+                }`}
+                style={{ left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` }}
               />
             );
           })}
         </>
       ) : (
         visibleFallbackEntries.map((bp) => {
-          const items = bp.items;
-          const layout = bp.layout;
+          const { items, layout } = bp;
           const monthIds =
             fallbackMonthSelectionsRef.current.get(bp.bucket.bucket) ??
-            (items?.length === bp.bucket.count
-              ? items.map((it) => it.id)
-              : []);
-          const allBucketSelected =
-            monthIds.length > 0 &&
-            monthIds.every((id) => selectedIds.has(id));
+            (items?.length === bp.bucket.count ? items.map((it) => it.id) : []);
+          const allBucketSelected = monthIds.length > 0 && monthIds.every((id) => selectedIds.has(id));
           const visibleRows = layout
-            ? sliceVisibleRows(
-                layout.rows,
-                bp.top + bp.headerHeight,
-                minVisibleY,
-                maxVisibleY,
-              )
+            ? sliceVisibleRows(layout.rows, bp.top + bp.headerHeight, minVisibleY, maxVisibleY)
             : [];
 
           return (
             <section
               key={bp.key}
               className="absolute left-0 right-0"
-              style={{
-                top: `${bp.top}px`,
-                height: `${bp.height}px`,
-              }}
+              style={{ top: `${bp.top}px`, height: `${bp.height}px` }}
             >
               {bp.headerHeight > 0 && (
                 <TimelineBucketHeader
@@ -241,56 +202,23 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                   selectionMode={selectionMode}
                   isDayGranularity={false}
                   onToggleSelect={() =>
-                    void onCollectFallbackSelection(
-                      [bp.bucket.bucket],
-                      (ids) =>
-                        onSelectMultiple(
-                          ids,
-                          !ids.every((id) => selectedIdsRef.current.has(id)),
-                        ),
+                    void onCollectFallbackSelection([bp.bucket.bucket], (ids) =>
+                      onSelectMultiple(ids, !ids.every((id) => selectedIdsRef.current.has(id))),
                     )
                   }
                 />
               )}
 
               {layout ? (
-                <div
-                  className="relative"
-                  style={{ height: `${layout.totalHeight}px` }}
-                >
+                <div className="relative" style={{ height: `${layout.totalHeight}px` }}>
                   {visibleRows.map((row) =>
-                    row.boxes.map((box) => (
-                      <MediaTile
-                        key={box.item.id}
-                        item={box.item}
-                        left={box.left}
-                        top={row.top}
-                        width={box.width}
-                        height={box.height}
-                        isSelected={selectedIds.has(box.item.id)}
-                        isHighlighted={highlightedId === box.item.id}
-                        selectionMode={selectionMode}
-                        useBatchThumbCache={false}
-                        onSelect={onSelectTile}
-                        onOpen={onOpenTile}
-                        onContextMenuItem={
-                          hasContextMenu ? onContextMenuTile : undefined
-                        }
-                        onDragStartItem={onDragStartItem}
-                        shareToken={shareToken}
-                      />
-                    )),
+                    row.boxes.map((box) => renderTile(box.item, box.left, row.top, box.width, box.height, false)),
                   )}
                 </div>
               ) : (
                 <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 opacity-40">
-                  {Array.from({
-                    length: Math.min(10, bp.bucket.count),
-                  }).map((_, i) => (
-                    <div
-                      key={i}
-                      className="aspect-[4/3] rounded-lg bg-zinc-200 dark:bg-zinc-800"
-                    />
+                  {Array.from({ length: Math.min(10, bp.bucket.count) }).map((_, i) => (
+                    <div key={i} className="aspect-[4/3] rounded-lg bg-zinc-200 dark:bg-zinc-800" />
                   ))}
                 </div>
               )}

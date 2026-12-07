@@ -24,6 +24,7 @@ import {
   mutateSkeletonInline,
   resolveAnchorCanvasY,
   resolveMediaCenterCanvasY,
+  type TimelineGeometryLayout,
   type ViewportAnchor,
 } from '../lib/timelineLayoutEngine';
 import {
@@ -45,7 +46,7 @@ import {
 import { TimelineDateOverlay } from './TimelineDateOverlay';
 import { TimelineYearOverview } from './TimelineYearOverview';
 import { TimelineCanvas } from './timeline/TimelineCanvas';
-import { TimelineScrubberOverlays } from './timeline/TimelineScrubberOverlays';
+import { TimelineScrubberOverlays, type ScrubberLabelState } from './timeline/TimelineScrubberOverlays';
 import { useTimelineMarquee } from './timeline/useTimelineMarquee';
 import type {
   GridDensity,
@@ -80,15 +81,8 @@ export interface VirtualTimelineProps {
   onReplaceSelection?: (ids: Set<number>) => void;
   onClearSelection?: () => void;
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
-  onContextMenuTile?: (
-    e: React.MouseEvent,
-    item: MediaItem,
-    orderedItems: MediaItem[],
-  ) => void;
-  onBucketsLoaded?: (
-    buckets: TimelineBucket[],
-    filter: MediaFilterParams,
-  ) => void;
+  onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
+  onBucketsLoaded?: (buckets: TimelineBucket[], filter: MediaFilterParams) => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
   onTotalCountChange?: (total: number) => void;
   initialAnchor?: ViewportAnchor | null;
@@ -109,25 +103,57 @@ const BUCKET_GAP = 14;
 const OVERSCAN_PX = 750;
 const FALLBACK_MAX_CACHED_PAGES = 36;
 
-function getDensityConfig(
-  density: GridDensity,
-  width: number,
-): { rowHeight: number; gap: number } {
-  const isMobile = width < 640;
-  if (density === 'compact') {
-    return { rowHeight: isMobile ? 110 : 155, gap: 4 };
-  }
-  if (density === 'comfortable') {
-    return { rowHeight: isMobile ? 175 : 265, gap: 8 };
-  }
-  return { rowHeight: isMobile ? 140 : 210, gap: 6 };
-}
-
 interface ActiveMetaFlight {
   controller: AbortController;
   ids: number[];
   minIndex: number;
   maxIndex: number;
+}
+
+function getDensityConfig(density: GridDensity, width: number): { rowHeight: number; gap: number } {
+  const isMobile = width < 640;
+  if (density === 'compact') return { rowHeight: isMobile ? 110 : 155, gap: 4 };
+  if (density === 'comfortable') return { rowHeight: isMobile ? 175 : 265, gap: 8 };
+  return { rowHeight: isMobile ? 140 : 210, gap: 6 };
+}
+
+function abortMetaFlights(
+  flights: Set<ActiveMetaFlight>,
+  inFlightIds: Set<number>,
+  keepRange: [number, number] | null,
+) {
+  for (const flight of Array.from(flights)) {
+    const out = !keepRange || flight.maxIndex < keepRange[0] || flight.minIndex > keepRange[1];
+    if (!out) continue;
+    flight.controller.abort();
+    flights.delete(flight);
+    for (const id of flight.ids) inFlightIds.delete(id);
+  }
+}
+
+function mutateFullSkeleton(
+  prev: TimelineSkeletonData,
+  fullLayout: TimelineGeometryLayout | null,
+  scroller: HTMLDivElement | null,
+  headerOffset: number,
+  idToIndexMap: Map<number, number>,
+  pendingAnchorRef: React.MutableRefObject<ViewportAnchor | null>,
+  mutation: { type: 'patch'; id: number; width: number; height: number } | { type: 'remove'; id: number; mediaType?: 'photo' | 'video' },
+): TimelineSkeletonData {
+  if (fullLayout && scroller) {
+    pendingAnchorRef.current = captureViewportAnchor(fullLayout, prev.ids, Math.max(0, scroller.scrollTop - headerOffset));
+  }
+  const cachedIdx = idToIndexMap.get(mutation.id);
+  const idx = cachedIdx !== undefined && prev.ids[cachedIdx] === mutation.id ? cachedIdx : prev.ids.indexOf(mutation.id);
+  if (idx === -1) return prev;
+  return mutateSkeletonInline(prev, new Map([[mutation.id, idx]]), mutation) ?? prev;
+}
+
+function clearTimer(ref: React.MutableRefObject<number | null>) {
+  if (ref.current !== null) {
+    window.clearTimeout(ref.current);
+    ref.current = null;
+  }
 }
 
 export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
@@ -163,20 +189,14 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const railRef = useRef<HTMLDivElement>(null);
   const mobileRailRef = useRef<HTMLDivElement>(null);
 
-  const [internalGranularity, setInternalGranularity] =
-    useState<TimelineGranularity>('month');
-  const activeGranularity: TimelineGranularity =
-    granularityProp ?? internalGranularity;
+  const [internalGranularity, setInternalGranularity] = useState<TimelineGranularity>('month');
+  const activeGranularity: TimelineGranularity = granularityProp ?? internalGranularity;
   const setActiveGranularity = useCallback(
-    (next: TimelineGranularity) => {
-      if (onGranularityChange) onGranularityChange(next);
-      else setInternalGranularity(next);
-    },
+    (next: TimelineGranularity) => (onGranularityChange ? onGranularityChange(next) : setInternalGranularity(next)),
     [onGranularityChange],
   );
   const isYearView = activeGranularity === 'year';
-  const apiGroupBy: 'month' | 'day' =
-    activeGranularity === 'day' ? 'day' : 'month';
+  const apiGroupBy: 'month' | 'day' = activeGranularity === 'day' ? 'day' : 'month';
 
   const [containerWidth, setContainerWidth] = useState(900);
   const [viewportHeight, setViewportHeight] = useState(700);
@@ -191,21 +211,15 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const [retryPage, setRetryPage] = useState(0);
   const [selectionError, setSelectionError] = useState('');
 
-  // Skeleton mode: loaded MediaItem cache keyed by id (bounded by adaptive budget)
   const [itemsById, setItemsById] = useState<Map<number, MediaItem>>(new Map());
   const itemsByIdRef = useRef(itemsById);
   itemsByIdRef.current = itemsById;
 
-  // Fallback mode (>300k items): bucket-page items + per-page layout cache
-  const [fallbackPagesMap, setFallbackPagesMap] = useState<
-    Map<string, MediaItem[]>
-  >(new Map());
+  const [fallbackPagesMap, setFallbackPagesMap] = useState<Map<string, MediaItem[]>>(new Map());
   const fallbackPagesMapRef = useRef(fallbackPagesMap);
   fallbackPagesMapRef.current = fallbackPagesMap;
   const fallbackMeasuredHeightsRef = useRef<Map<string, number>>(new Map());
-  const fallbackLayoutCacheRef = useRef<
-    WeakMap<MediaItem[], { key: string; layout: ReturnType<typeof computeJustifiedLayout> }>
-  >(new WeakMap());
+  const fallbackLayoutCacheRef = useRef<WeakMap<MediaItem[], { key: string; layout: ReturnType<typeof computeJustifiedLayout> }>>(new WeakMap());
   const fallbackInFlightRef = useRef<Map<string, AbortController>>(new Map());
   const staleFallbackKeysRef = useRef<Set<string>>(new Set());
   const prevFallbackHeightsRef = useRef<Array<{ key: string; top: number; height: number }>>([]);
@@ -213,7 +227,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const selectionRequestRef = useRef<AbortController | null>(null);
   const lastAnchorMonthRef = useRef<string | null>(null);
 
-  // Skeleton metadata fetch coordination & SWR refresh tracking
   const inFlightMetaIdsRef = useRef<Set<number>>(new Set());
   const activeMetaFlightsRef = useRef<Set<ActiveMetaFlight>>(new Set());
   const staleMetaIdsRef = useRef<Set<number>>(new Set());
@@ -225,7 +238,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const filterRef = useRef(filter);
   filterRef.current = filter;
 
-  // rAF scroll loop + velocity tracker + settle timer
   const scrollRafRef = useRef<number | null>(null);
   const resizeRafRef = useRef<number | null>(null);
   const settleTimerRef = useRef<number | null>(null);
@@ -234,20 +246,9 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const [isFastScrolling, setIsFastScrolling] = useState(false);
   const scrollDirectionRef = useRef<-1 | 0 | 1>(0);
   const [scrubberActive, setScrubberActive] = useState(false);
-  const scrubberActiveRef = useRef(false);
   const [mobileThumbVisible, setMobileThumbVisible] = useState(false);
-  const [scrubberLabel, setScrubberLabel] = useState<{
-    bucket: string;
-    count: number;
-    y: number;
-  } | null>(null);
-  const [railHoverLabel, setRailHoverLabel] = useState<{
-    bucket: string;
-    count: number;
-    y: number;
-  } | null>(null);
+  const [scrubberLabel, setScrubberLabel] = useState<ScrubberLabelState | null>(null);
 
-  // Anchoring across resize, density change, reloadToken SWR, back-nav restore & lightbox reveal
   const pendingAnchorRef = useRef<ViewportAnchor | null>(null);
   const pendingBucketJumpRef = useRef<string | null>(null);
   const initialAnchorAppliedForFilterRef = useRef<string | null>(null);
@@ -260,31 +261,27 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const lastReportedAnchorIdRef = useRef<number | null>(null);
   const lastAnchorReportTsRef = useRef(0);
 
-  // Highlight pulse after Lightbox close reveal
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const lastHandledRevealSeqRef = useRef<number>(0);
 
   const filterKey = useMemo(() => buildFilterQuery(filter), [filter]);
   const useBatchThumbCache = !shareToken && !filter.trashedOnly;
-  const isFullSkeletonMode = Boolean(
-    skeleton && skeleton.header.mode === 'full' && !skeleton.header.locked,
-  );
+  const isFullSkeletonMode = Boolean(skeleton && skeleton.header.mode === 'full' && !skeleton.header.locked);
   const buckets = skeleton?.header.buckets ?? [];
 
+  const applyScrollTop = useCallback((nextTop: number) => {
+    if (!scrollRef.current) return;
+    scrollRef.current.scrollTop = nextTop;
+    setScrollTop(nextTop);
+  }, []);
+
   const abortAllMetaFlights = useCallback(() => {
-    for (const flight of Array.from(activeMetaFlightsRef.current)) {
-      flight.controller.abort();
-      for (const id of flight.ids) inFlightMetaIdsRef.current.delete(id);
-    }
-    activeMetaFlightsRef.current.clear();
-    for (const ctrl of fallbackInFlightRef.current.values()) {
-      ctrl.abort();
-    }
+    abortMetaFlights(activeMetaFlightsRef.current, inFlightMetaIdsRef.current, null);
+    for (const ctrl of fallbackInFlightRef.current.values()) ctrl.abort();
     fallbackInFlightRef.current.clear();
   }, []);
 
-  // Measure scroller dimensions with rAF coalescing & adaptive LRU refresh
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -305,166 +302,84 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     ro.observe(el);
     return () => {
       ro.disconnect();
-      if (resizeRafRef.current !== null) {
-        window.cancelAnimationFrame(resizeRafRef.current);
-        resizeRafRef.current = null;
-      }
+      if (resizeRafRef.current !== null) window.cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
     };
   }, []);
 
-  // Measure headerSlot offset accurately so canvas coordinates match scrollTop (observe once on mount)
   useEffect(() => {
     const el = headerWrapRef.current;
-    if (!el) {
-      setHeaderOffset(0);
-      return;
-    }
-    const update = () => {
-      const h = el.offsetHeight;
-      setHeaderOffset((prev) => (prev === h ? prev : h));
-    };
+    if (!el) return setHeaderOffset(0);
+    const update = () => setHeaderOffset((prev) => (prev === el.offsetHeight ? prev : el.offsetHeight));
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  const { rowHeight, gap } = useMemo(
-    () => getDensityConfig(density, containerWidth),
-    [density, containerWidth],
-  );
+  const { rowHeight, gap } = useMemo(() => getDensityConfig(density, containerWidth), [density, containerWidth]);
   const gridWidth = Math.max(240, containerWidth - 20);
 
-  // Full numeric geometry layout (runs in ~2-4ms for 100k items, zero tile object allocations)
   const fullLayout = useMemo(() => {
     if (!skeleton || skeleton.header.mode !== 'full') return null;
-    return buildTimelineGeometryLayout(
-      skeleton.header.buckets,
-      skeleton.ratios,
-      gridWidth,
-      rowHeight,
-      gap,
-      HEADER_HEIGHT,
-      BUCKET_GAP,
-    );
+    return buildTimelineGeometryLayout(skeleton.header.buckets, skeleton.ratios, gridWidth, rowHeight, gap, HEADER_HEIGHT, BUCKET_GAP);
   }, [skeleton, gridWidth, rowHeight, gap]);
 
   const skeletonIds = skeleton?.header.mode === 'full' ? skeleton.ids : null;
-  const idToIndex = useMemo(() => {
-    if (!skeletonIds) {
-      return new Map<number, number>();
-    }
-    return buildIdIndexMap(skeletonIds);
-  }, [skeletonIds]);
+  const idToIndex = useMemo(() => (skeletonIds ? buildIdIndexMap(skeletonIds) : new Map<number, number>()), [skeletonIds]);
   const idToIndexRef = useRef(idToIndex);
   idToIndexRef.current = idToIndex;
 
-  // Capture anchor BEFORE layout geometry changes (resize or density toggle)
-  const prevLayoutRef = useRef<{
-    layout: typeof fullLayout;
-    ids: Uint32Array | null;
-    gridWidth: number;
-    rowHeight: number;
-    gap: number;
-  }>({
-    layout: null,
-    ids: null,
-    gridWidth,
-    rowHeight,
-    gap,
+  const prevLayoutRef = useRef<{ layout: typeof fullLayout; ids: Uint32Array | null; gridWidth: number; rowHeight: number; gap: number }>({
+    layout: null, ids: null, gridWidth, rowHeight, gap,
   });
 
   if (
     fullLayout &&
     prevLayoutRef.current.layout &&
     prevLayoutRef.current.ids &&
-    (prevLayoutRef.current.gridWidth !== gridWidth ||
-      prevLayoutRef.current.rowHeight !== rowHeight ||
-      prevLayoutRef.current.gap !== gap)
+    (prevLayoutRef.current.gridWidth !== gridWidth || prevLayoutRef.current.rowHeight !== rowHeight || prevLayoutRef.current.gap !== gap)
   ) {
     if (!pendingAnchorRef.current && scrollRef.current) {
-      const prevCanvasY = Math.max(0, scrollRef.current.scrollTop - headerOffset);
-      pendingAnchorRef.current = captureViewportAnchor(
-        prevLayoutRef.current.layout,
-        prevLayoutRef.current.ids,
-        prevCanvasY,
-      );
+      pendingAnchorRef.current = captureViewportAnchor(prevLayoutRef.current.layout, prevLayoutRef.current.ids, Math.max(0, scrollRef.current.scrollTop - headerOffset));
     }
   }
 
-  // Apply pending anchor synchronously before browser paint (zero visual jump!)
   useLayoutEffect(() => {
-    prevLayoutRef.current = {
-      layout: fullLayout,
-      ids: skeleton?.ids ?? null,
-      gridWidth,
-      rowHeight,
-      gap,
-    };
-
+    prevLayoutRef.current = { layout: fullLayout, ids: skeleton?.ids ?? null, gridWidth, rowHeight, gap };
     if (!fullLayout || !skeleton || !scrollRef.current || isYearView) return;
 
-    // 0. Pending jump to a specific month/day bucket (e.g. drill-down from Year Overview)
     const targetBucket = pendingBucketJumpRef.current;
     if (targetBucket) {
-      const span = fullLayout.buckets.find(
-        (b) => b.bucket.bucket === targetBucket || b.bucket.bucket.startsWith(targetBucket),
-      );
+      const span = fullLayout.buckets.find((b) => b.bucket.bucket === targetBucket || b.bucket.bucket.startsWith(targetBucket));
       if (span) {
         pendingBucketJumpRef.current = null;
         pendingAnchorRef.current = null;
-        const nextTop = headerOffset + span.top;
-        scrollRef.current.scrollTop = nextTop;
-        setScrollTop(nextTop);
+        applyScrollTop(headerOffset + span.top);
         return;
       }
     }
 
-    // 1. Restore saved history anchor once when a filter/view first loads its skeleton
-    if (
-      initialAnchorRef.current &&
-      initialAnchorAppliedForFilterRef.current !== filterKey
-    ) {
+    if (initialAnchorRef.current && initialAnchorAppliedForFilterRef.current !== filterKey) {
       initialAnchorAppliedForFilterRef.current = filterKey;
-      const targetCanvasY = resolveAnchorCanvasY(
-        fullLayout,
-        idToIndex,
-        initialAnchorRef.current,
-      );
+      const targetCanvasY = resolveAnchorCanvasY(fullLayout, idToIndex, initialAnchorRef.current);
       if (targetCanvasY !== null) {
-        const nextTop = headerOffset + targetCanvasY;
-        scrollRef.current.scrollTop = nextTop;
-        setScrollTop(nextTop);
         pendingAnchorRef.current = null;
+        applyScrollTop(headerOffset + targetCanvasY);
         return;
       }
     }
 
-    // 2. Restore anchor after resize, density change, granularity switch, inline mutation, or SWR reload
     const anchor = pendingAnchorRef.current;
     if (!anchor) return;
     pendingAnchorRef.current = null;
     const targetCanvasY = resolveAnchorCanvasY(fullLayout, idToIndex, anchor);
     if (targetCanvasY !== null) {
       const nextTop = headerOffset + targetCanvasY;
-      if (Math.abs(scrollRef.current.scrollTop - nextTop) > 1) {
-        scrollRef.current.scrollTop = nextTop;
-        setScrollTop(nextTop);
-      }
+      if (Math.abs(scrollRef.current.scrollTop - nextTop) > 1) applyScrollTop(nextTop);
     }
-  }, [
-    fullLayout,
-    skeleton,
-    idToIndex,
-    gridWidth,
-    rowHeight,
-    gap,
-    headerOffset,
-    filterKey,
-    isYearView,
-  ]);
+  }, [fullLayout, skeleton, idToIndex, gridWidth, rowHeight, gap, headerOffset, filterKey, isYearView, applyScrollTop]);
 
-  // Lightbox close -> scroll to & highlight last viewed photo if off-screen
   useEffect(() => {
     if (!revealMedia || revealMedia.seq === lastHandledRevealSeqRef.current) return;
     if (!fullLayout || !scrollRef.current) return;
@@ -477,42 +392,44 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       const rowTopAbs = headerOffset + fullLayout.rowTop[rowIdx];
       const rowBottomAbs = rowTopAbs + fullLayout.rowHeight[rowIdx];
       const curTop = scrollRef.current.scrollTop;
-      const curBottom = curTop + viewportHeight;
-      const alreadyVisible = rowTopAbs >= curTop + 16 && rowBottomAbs <= curBottom - 16;
-
-      if (!alreadyVisible) {
-        const centerCanvasY = resolveMediaCenterCanvasY(
-          fullLayout,
-          idToIndex,
-          revealMedia.id,
-          viewportHeight,
-        );
-        if (centerCanvasY !== null) {
-          const nextTop = headerOffset + centerCanvasY;
-          scrollRef.current.scrollTop = nextTop;
-          setScrollTop(nextTop);
-        }
+      if (rowTopAbs < curTop + 16 || rowBottomAbs > curTop + viewportHeight - 16) {
+        const centerCanvasY = resolveMediaCenterCanvasY(fullLayout, idToIndex, revealMedia.id, viewportHeight);
+        if (centerCanvasY !== null) applyScrollTop(headerOffset + centerCanvasY);
       }
     }
 
     setHighlightedId(revealMedia.id);
-    if (highlightTimerRef.current !== null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
+    clearTimer(highlightTimerRef);
     highlightTimerRef.current = window.setTimeout(() => {
       setHighlightedId(null);
       highlightTimerRef.current = null;
     }, 1400);
-  }, [revealMedia, fullLayout, idToIndex, headerOffset, viewportHeight]);
+  }, [revealMedia, fullLayout, idToIndex, headerOffset, viewportHeight, applyScrollTop]);
 
-  // Clear fallback measured heights on layout parameter change
   useEffect(() => {
     fallbackMeasuredHeightsRef.current.clear();
   }, [gridWidth, rowHeight, gap, filterKey]);
 
-  // Apply lightweight inline mutations (star, favorite, notes, rotate/crop dimensions, single trash)
   useEffect(() => {
     if (!inlineMutation) return;
+
+    const updateFallbackPages = (mapEntry: (k: string, list: MediaItem[]) => MediaItem[] | null) => {
+      setFallbackPagesMap((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map<string, MediaItem[]>();
+        for (const [k, list] of prev.entries()) {
+          const updated = mapEntry(k, list);
+          if (updated) {
+            changed = true;
+            next.set(k, updated);
+          } else {
+            next.set(k, list);
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
 
     if (inlineMutation.type === 'patch' && inlineMutation.patch) {
       const patch = inlineMutation.patch;
@@ -524,54 +441,30 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         return next;
       });
 
-      if (patch.mtimeMs !== undefined) {
-        sharedSmallThumbCache.invalidateMedia(inlineMutation.id);
-      }
+      if (patch.mtimeMs !== undefined) sharedSmallThumbCache.invalidateMedia(inlineMutation.id);
 
       if (patch.width !== undefined && patch.height !== undefined) {
-        setSkeleton((prev) => {
-          if (!prev || prev.header.mode !== 'full') return prev;
-          if (fullLayout && scrollRef.current) {
-            pendingAnchorRef.current = captureViewportAnchor(
-              fullLayout,
-              prev.ids,
-              Math.max(0, scrollRef.current.scrollTop - headerOffset),
-            );
-          }
-          const cachedIdx = idToIndexRef.current.get(inlineMutation.id);
-          const idx =
-            cachedIdx !== undefined && prev.ids[cachedIdx] === inlineMutation.id
-              ? cachedIdx
-              : prev.ids.indexOf(inlineMutation.id);
-          if (idx === -1) return prev;
-          const updated = mutateSkeletonInline(prev, new Map([[inlineMutation.id, idx]]), {
-            type: 'patch',
-            id: inlineMutation.id,
-            width: patch.width,
-            height: patch.height,
-          });
-          return updated ?? prev;
-        });
+        const w = patch.width;
+        const h = patch.height;
+        setSkeleton((prev) =>
+          prev?.header.mode === 'full'
+            ? mutateFullSkeleton(prev, fullLayout, scrollRef.current, headerOffset, idToIndexRef.current, pendingAnchorRef, {
+                type: 'patch', id: inlineMutation.id, width: w, height: h,
+              })
+            : prev,
+        );
       }
 
-      // Also update fallback map if active
-      setFallbackPagesMap((prev) => {
-        if (prev.size === 0) return prev;
-        let changed = false;
-        const next = new Map<string, MediaItem[]>();
-        for (const [k, list] of prev.entries()) {
-          let hit = false;
-          const mapped = list.map((it) => {
-            if (it.id === inlineMutation.id) {
-              hit = true;
-              return { ...it, ...patch };
-            }
-            return it;
-          });
-          if (hit) changed = true;
-          next.set(k, hit ? mapped : list);
-        }
-        return changed ? next : prev;
+      updateFallbackPages((_k, list) => {
+        let hit = false;
+        const mapped = list.map((it) => {
+          if (it.id === inlineMutation.id) {
+            hit = true;
+            return { ...it, ...patch };
+          }
+          return it;
+        });
+        return hit ? mapped : null;
       });
       return;
     }
@@ -589,31 +482,14 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       setSkeleton((prev) => {
         if (!prev) return prev;
         if (prev.header.mode === 'full') {
-          if (fullLayout && scrollRef.current) {
-            pendingAnchorRef.current = captureViewportAnchor(
-              fullLayout,
-              prev.ids,
-              Math.max(0, scrollRef.current.scrollTop - headerOffset),
-            );
-          }
-          const cachedIdx = idToIndexRef.current.get(inlineMutation.id);
-          const idx =
-            cachedIdx !== undefined && prev.ids[cachedIdx] === inlineMutation.id
-              ? cachedIdx
-              : prev.ids.indexOf(inlineMutation.id);
-          if (idx === -1) return prev;
-          const updated = mutateSkeletonInline(prev, new Map([[inlineMutation.id, idx]]), {
-            type: 'remove',
-            id: inlineMutation.id,
-            mediaType: removedMediaType,
+          return mutateFullSkeleton(prev, fullLayout, scrollRef.current, headerOffset, idToIndexRef.current, pendingAnchorRef, {
+            type: 'remove', id: inlineMutation.id, mediaType: removedMediaType,
           });
-          return updated ?? prev;
         }
         const resolvedMonth =
           inlineMutation.monthBucket ??
-          [...fallbackPagesMapRef.current.values()]
-            .find((rows) => rows.some((row) => row.id === inlineMutation.id))
-            ?.find((row) => row.id === inlineMutation.id)?.monthBucket;
+          [...fallbackPagesMapRef.current.values()].find((rows) => rows.some((r) => r.id === inlineMutation.id))
+            ?.find((r) => r.id === inlineMutation.id)?.monthBucket;
         if (!resolvedMonth) return prev;
         return {
           ...prev,
@@ -621,37 +497,22 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             ...prev.header,
             totalCount: Math.max(0, prev.header.totalCount - 1),
             buckets: prev.header.buckets
-              .map((b) =>
-                b.bucket === resolvedMonth
-                  ? { ...b, count: Math.max(0, b.count - 1) }
-                  : b,
-              )
+              .map((b) => (b.bucket === resolvedMonth ? { ...b, count: Math.max(0, b.count - 1) } : b))
               .filter((b) => b.count > 0),
           },
         };
       });
 
-      setFallbackPagesMap((prev) => {
-        if (prev.size === 0) return prev;
-        let changed = false;
-        const next = new Map<string, MediaItem[]>();
-        for (const [k, list] of prev.entries()) {
-          const filtered = list.filter((it) => it.id !== inlineMutation.id);
-          if (filtered.length !== list.length) {
-            changed = true;
-            fallbackMeasuredHeightsRef.current.delete(k);
-            next.set(k, filtered);
-          } else {
-            next.set(k, list);
-          }
-        }
-        return changed ? next : prev;
+      updateFallbackPages((k, list) => {
+        const filtered = list.filter((it) => it.id !== inlineMutation.id);
+        if (filtered.length === list.length) return null;
+        fallbackMeasuredHeightsRef.current.delete(k);
+        return filtered;
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inlineMutation?.seq]);
 
-  // Load skeleton (or staticItems) with Stale-While-Revalidate on reloadToken
   useEffect(() => {
     fallbackMonthSelectionsRef.current.clear();
     selectionRequestRef.current?.abort();
@@ -692,17 +553,12 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       fallbackMeasuredHeightsRef.current.clear();
     } else if (!isYearView && fullLayout && skeleton && scrollRef.current) {
       missingMetaIdsRef.current.clear();
-      // SWR reloadToken or month<->day switch: keep exact anchor photo pinned in place
       if (!pendingAnchorRef.current && !pendingBucketJumpRef.current) {
-        pendingAnchorRef.current = captureViewportAnchor(
-          fullLayout,
-          skeleton.ids,
-          Math.max(0, scrollRef.current.scrollTop - headerOffset),
-        );
+        pendingAnchorRef.current = captureViewportAnchor(fullLayout, skeleton.ids, Math.max(0, scrollRef.current.scrollTop - headerOffset));
       }
     }
 
-    const signal = filterAbortRef.current.signal;
+    const { signal } = filterAbortRef.current;
     const activeFilter = filterRef.current;
 
     api
@@ -715,28 +571,15 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         setLoadingIndex(false);
 
         if (isFilterChanged) {
-          if (!initialAnchorRef.current && scrollRef.current) {
-            scrollRef.current.scrollTop = 0;
-            setScrollTop(0);
-          }
+          if (!initialAnchorRef.current && scrollRef.current) applyScrollTop(0);
         } else if (!isGroupByChanged) {
-          // SWR reloadToken: keep existing loaded items rendered, mark stale for silent refresh
           if (res.header.mode === 'full') {
-            const nextStale = new Set<number>();
-            for (const id of itemsByIdRef.current.keys()) {
-              nextStale.add(id);
-            }
-            staleMetaIdsRef.current = nextStale;
-            setRetryPage((n) => n + 1);
+            staleMetaIdsRef.current = new Set(itemsByIdRef.current.keys());
           } else {
-            const nextStalePages = new Set<string>();
-            for (const k of fallbackPagesMapRef.current.keys()) {
-              nextStalePages.add(k);
-            }
-            staleFallbackKeysRef.current = nextStalePages;
+            staleFallbackKeysRef.current = new Set(fallbackPagesMapRef.current.keys());
             fallbackMeasuredHeightsRef.current.clear();
-            setRetryPage((n) => n + 1);
           }
+          setRetryPage((n) => n + 1);
         }
       })
       .catch((err) => {
@@ -748,67 +591,38 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterKey, reloadToken, staticItems, retryIndex, apiGroupBy]);
 
-  useEffect(() => {
-    return () => {
-      filterAbortRef.current?.abort();
-      selectionRequestRef.current?.abort();
-      abortAllMetaFlights();
-      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
-      if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
-      if (mobileThumbTimerRef.current !== null) window.clearTimeout(mobileThumbTimerRef.current);
-      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
-      onLoadedItemsChangeRef.current?.([]);
-    };
+  useEffect(() => () => {
+    filterAbortRef.current?.abort();
+    selectionRequestRef.current?.abort();
+    abortAllMetaFlights();
+    if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+    clearTimer(settleTimerRef);
+    clearTimer(mobileThumbTimerRef);
+    clearTimer(highlightTimerRef);
+    onLoadedItemsChangeRef.current?.([]);
   }, [abortAllMetaFlights]);
 
   const canvasScrollTop = Math.max(0, scrollTop - headerOffset);
   const minVisibleY = Math.max(0, canvasScrollTop - OVERSCAN_PX);
   const maxVisibleY = canvasScrollTop + viewportHeight + OVERSCAN_PX;
 
-  // Compute visible rows & buckets in Full Skeleton Mode
   const skeletonViewport = useMemo(() => {
     if (!fullLayout || !skeleton || skeleton.header.mode !== 'full') return null;
-    const strictRows = findVisibleRowRange(
-      fullLayout,
-      canvasScrollTop,
-      canvasScrollTop + viewportHeight,
-    );
+    const strictRows = findVisibleRowRange(fullLayout, canvasScrollTop, canvasScrollTop + viewportHeight);
     const overscanRows = findVisibleRowRange(fullLayout, minVisibleY, maxVisibleY);
     const visibleBuckets = findVisibleBucketRange(fullLayout, minVisibleY, maxVisibleY);
-
-    const visibleStartIdx =
-      strictRows.startRow < fullLayout.rowCount
-        ? fullLayout.rowItemStart[strictRows.startRow]
-        : 0;
-    const visibleEndIdx =
-      strictRows.endRow > strictRows.startRow
-        ? fullLayout.rowItemStart[strictRows.endRow]
-        : visibleStartIdx;
-    const overscanStartIdx =
-      overscanRows.startRow < fullLayout.rowCount
-        ? fullLayout.rowItemStart[overscanRows.startRow]
-        : 0;
-    const overscanEndIdx =
-      overscanRows.endRow > overscanRows.startRow
-        ? fullLayout.rowItemStart[overscanRows.endRow]
-        : overscanStartIdx;
-
-    return {
-      strictRows,
-      overscanRows,
-      visibleBuckets,
-      visibleStartIdx,
-      visibleEndIdx,
-      overscanStartIdx,
-      overscanEndIdx,
+    const spanIndices = (rows: { startRow: number; endRow: number }) => {
+      const start = rows.startRow < fullLayout.rowCount ? fullLayout.rowItemStart[rows.startRow] : 0;
+      const end = rows.endRow > rows.startRow ? fullLayout.rowItemStart[rows.endRow] : start;
+      return [start, end] as const;
     };
+    const [visibleStartIdx, visibleEndIdx] = spanIndices(strictRows);
+    const [overscanStartIdx, overscanEndIdx] = spanIndices(overscanRows);
+    return { strictRows, overscanRows, visibleBuckets, visibleStartIdx, visibleEndIdx, overscanStartIdx, overscanEndIdx };
   }, [fullLayout, skeleton, canvasScrollTop, viewportHeight, minVisibleY, maxVisibleY]);
 
-  // Report viewport anchor to parent for Back-navigation history restoration (throttled)
   useEffect(() => {
-    if (!onAnchorChangeRef.current || !fullLayout || !skeleton || !isFullSkeletonMode) {
-      return;
-    }
+    if (!onAnchorChangeRef.current || !fullLayout || !skeleton || !isFullSkeletonMode) return;
     const now = performance.now();
     if (now - lastAnchorReportTsRef.current < 160 && !scrubberActive) return;
     const anchor = captureViewportAnchor(fullLayout, skeleton.ids, canvasScrollTop);
@@ -818,24 +632,12 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     onAnchorChangeRef.current(anchor);
   }, [fullLayout, skeleton, isFullSkeletonMode, canvasScrollTop, scrubberActive]);
 
-  // Skeleton Mode: velocity-aware metadata + batch thumbnail orchestration
   useEffect(() => {
-    if (
-      staticItems ||
-      isYearView ||
-      !isFullSkeletonMode ||
-      !skeleton ||
-      !skeletonViewport
-    ) {
-      return;
-    }
-
+    if (staticItems || isYearView || !isFullSkeletonMode || !skeleton || !skeletonViewport) return;
     const totalCount = skeleton.ids.length;
     if (totalCount === 0) return;
 
-    const centerIndex = Math.floor(
-      (skeletonViewport.visibleStartIdx + skeletonViewport.visibleEndIdx) / 2,
-    );
+    const centerIndex = Math.floor((skeletonViewport.visibleStartIdx + skeletonViewport.visibleEndIdx) / 2);
     sharedSmallThumbCache.setViewportCenter(centerIndex);
 
     const plan = computeTimelineFetchPlan({
@@ -847,36 +649,18 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       isFastScrolling,
     });
 
-    // Cancel off-screen in-flight requests whenever scrubbing, fast-scrolling, or moving far away
     if (!plan.shouldFetch) {
-      for (const flight of Array.from(activeMetaFlightsRef.current)) {
-        if (
-          flight.maxIndex < skeletonViewport.overscanStartIdx ||
-          flight.minIndex > skeletonViewport.overscanEndIdx
-        ) {
-          flight.controller.abort();
-          activeMetaFlightsRef.current.delete(flight);
-          for (const id of flight.ids) inFlightMetaIdsRef.current.delete(id);
-        }
-      }
-      sharedSmallThumbCache.abortOutsideRange(
+      abortMetaFlights(activeMetaFlightsRef.current, inFlightMetaIdsRef.current, [
         skeletonViewport.overscanStartIdx,
         skeletonViewport.overscanEndIdx,
-      );
+      ]);
+      sharedSmallThumbCache.abortOutsideRange(skeletonViewport.overscanStartIdx, skeletonViewport.overscanEndIdx);
       return;
     }
 
     const [visStart, visEnd] = plan.visibleRange;
     const [preStart, preEnd] = plan.prefetchRange;
-
-    // Abort requests strictly outside the extended prefetch window
-    for (const flight of Array.from(activeMetaFlightsRef.current)) {
-      if (flight.maxIndex < preStart || flight.minIndex > preEnd) {
-        flight.controller.abort();
-        activeMetaFlightsRef.current.delete(flight);
-        for (const id of flight.ids) inFlightMetaIdsRef.current.delete(id);
-      }
-    }
+    abortMetaFlights(activeMetaFlightsRef.current, inFlightMetaIdsRef.current, [preStart, preEnd]);
     sharedSmallThumbCache.abortOutsideRange(preStart, preEnd);
 
     const gen = fetchGenRef.current;
@@ -884,37 +668,18 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     const currentItems = itemsByIdRef.current;
     const staleSet = staleMetaIdsRef.current;
     const missingSet = missingMetaIdsRef.current;
-
-    // Build effective loaded map excluding stale SWR entries, while skipping known-missing IDs to prevent infinite refetch loops
     const freshLoaded =
       staleSet.size === 0 && missingSet.size === 0
         ? currentItems
-        : {
-            has: (id: number) =>
-              missingSet.has(id) || (currentItems.has(id) && !staleSet.has(id)),
-          };
+        : { has: (id: number) => missingSet.has(id) || (currentItems.has(id) && !staleSet.has(id)) };
 
-    const visibleChunks = collectMissingIdChunks(
-      skeleton.ids,
-      visStart,
-      visEnd,
-      freshLoaded as ReadonlyMap<number, MediaItem>,
-      inFlightMetaIdsRef.current,
-    );
-    const prefetchChunks = collectMissingIdChunks(
-      skeleton.ids,
-      preStart,
-      preEnd,
-      freshLoaded as ReadonlyMap<number, MediaItem>,
-      inFlightMetaIdsRef.current,
-    );
-
-    const orderedChunks = [...visibleChunks, ...prefetchChunks];
+    const orderedChunks = [
+      ...collectMissingIdChunks(skeleton.ids, visStart, visEnd, freshLoaded as ReadonlyMap<number, MediaItem>, inFlightMetaIdsRef.current),
+      ...collectMissingIdChunks(skeleton.ids, preStart, preEnd, freshLoaded as ReadonlyMap<number, MediaItem>, inFlightMetaIdsRef.current),
+    ];
     const budgets = getAdaptiveClientBudgets();
 
     for (const chunkIds of orderedChunks) {
-      if (chunkIds.length === 0) continue;
-      // Deduplicate against already queued chunks in this same effect pass
       const uniqueChunk = chunkIds.filter((id) => !inFlightMetaIdsRef.current.has(id));
       if (uniqueChunk.length === 0) continue;
 
@@ -928,12 +693,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       }
 
       const controller = new AbortController();
-      const flight: ActiveMetaFlight = {
-        controller,
-        ids: uniqueChunk,
-        minIndex: minIdx,
-        maxIndex: maxIdx,
-      };
+      const flight: ActiveMetaFlight = { controller, ids: uniqueChunk, minIndex: minIdx, maxIndex: maxIdx };
       activeMetaFlightsRef.current.add(flight);
 
       api
@@ -941,9 +701,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         .then((res) => {
           if (controller.signal.aborted || gen !== fetchGenRef.current) return;
           for (const id of uniqueChunk) staleMetaIdsRef.current.delete(id);
-
-          const returnedById = new Map<number, MediaItem>();
-          for (const it of res.items) returnedById.set(it.id, it);
+          const returnedById = new Map<number, MediaItem>(res.items.map((it) => [it.id, it]));
 
           setItemsById((prev) => {
             const next = new Map(prev);
@@ -952,38 +710,22 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
               if (fresh) {
                 missingMetaIdsRef.current.delete(id);
                 const old = next.get(id);
-                if (old && old.mtimeMs !== fresh.mtimeMs) {
-                  sharedSmallThumbCache.invalidateMedia(id);
-                }
+                if (old && old.mtimeMs !== fresh.mtimeMs) sharedSmallThumbCache.invalidateMedia(id);
                 next.set(id, fresh);
               } else {
                 next.delete(id);
-                if (missingMetaIdsRef.current.size < 2000) {
-                  missingMetaIdsRef.current.add(id);
-                }
+                if (missingMetaIdsRef.current.size < 2000) missingMetaIdsRef.current.add(id);
               }
             }
             const protectedIds = new Set<number>();
-            for (let i = preStart; i < preEnd; i++) {
-              protectedIds.add(skeleton.ids[i]);
-            }
-            evictFurthestMetadata(
-              next,
-              idToIndex,
-              centerIndex,
-              budgets.metadataMaxEntries,
-              protectedIds,
-            );
+            for (let i = preStart; i < preEnd; i++) protectedIds.add(skeleton.ids[i]);
+            evictFurthestMetadata(next, idToIndex, centerIndex, budgets.metadataMaxEntries, protectedIds);
             return next;
           });
 
           if (useBatchThumbCache && res.items.length > 0) {
             sharedSmallThumbCache.requestBatch(
-              res.items.map((it) => ({
-                id: it.id,
-                mtimeMs: it.mtimeMs,
-                timelineIndex: idToIndex.get(it.id) ?? centerIndex,
-              })),
+              res.items.map((it) => ({ id: it.id, mtimeMs: it.mtimeMs, timelineIndex: idToIndex.get(it.id) ?? centerIndex })),
             );
           }
         })
@@ -1001,42 +743,22 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         });
     }
 
-    // Request batch thumbnails for items whose metadata is already loaded in visible + prefetch range
     if (useBatchThumbCache) {
-      const thumbBatch: Array<{
-        id: number;
-        mtimeMs?: number;
-        timelineIndex: number;
-      }> = [];
-      for (let i = visStart; i < visEnd; i++) {
-        const id = skeleton.ids[i];
-        const it = currentItems.get(id);
-        if (it) thumbBatch.push({ id, mtimeMs: it.mtimeMs, timelineIndex: i });
-      }
-      for (let i = preStart; i < preEnd; i++) {
-        if (i >= visStart && i < visEnd) continue;
-        const id = skeleton.ids[i];
-        const it = currentItems.get(id);
-        if (it) thumbBatch.push({ id, mtimeMs: it.mtimeMs, timelineIndex: i });
-      }
-      if (thumbBatch.length > 0) {
-        sharedSmallThumbCache.requestBatch(thumbBatch);
-      }
+      const thumbBatch: Array<{ id: number; mtimeMs?: number; timelineIndex: number }> = [];
+      const appendThumbRange = (start: number, end: number, skipStart = -1, skipEnd = -1) => {
+        for (let i = start; i < end; i++) {
+          if (i >= skipStart && i < skipEnd) continue;
+          const id = skeleton.ids[i];
+          const it = currentItems.get(id);
+          if (it) thumbBatch.push({ id, mtimeMs: it.mtimeMs, timelineIndex: i });
+        }
+      };
+      appendThumbRange(visStart, visEnd);
+      appendThumbRange(preStart, preEnd, visStart, visEnd);
+      if (thumbBatch.length > 0) sharedSmallThumbCache.requestBatch(thumbBatch);
     }
-  }, [
-    staticItems,
-    isYearView,
-    isFullSkeletonMode,
-    skeleton,
-    skeletonViewport,
-    idToIndex,
-    scrubberActive,
-    isFastScrolling,
-    useBatchThumbCache,
-    retryPage,
-  ]);
+  }, [staticItems, isYearView, isFullSkeletonMode, skeleton, skeletonViewport, idToIndex, scrubberActive, isFastScrolling, useBatchThumbCache, retryPage]);
 
-  // Fallback Mode (>300k items): bucket-page layout with sumAspectRatio estimation & scroll anchoring
   const fallbackBucketPositions = useMemo(() => {
     if (isFullSkeletonMode || !skeleton || skeleton.header.locked) return [];
     const layoutGeomKey = `${gridWidth}:${rowHeight}:${gap}`;
@@ -1058,13 +780,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           if (cached && cached.key === cacheKey) {
             layout = cached.layout;
           } else {
-            layout = computeJustifiedLayout(
-              items,
-              gridWidth,
-              rowHeight,
-              gap,
-              justifyLast,
-            );
+            layout = computeJustifiedLayout(items, gridWidth, rowHeight, gap, justifyLast);
             fallbackLayoutCacheRef.current.set(items, { key: cacheKey, layout });
           }
           fallbackMeasuredHeightsRef.current.set(key, layout.totalHeight);
@@ -1075,38 +791,22 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           fallbackMeasuredHeightsRef.current.get(key) ??
           estimateFallbackPageBodyHeight(bucket, count, gridWidth, rowHeight, gap);
         const headerHeight = page === 0 ? HEADER_HEIGHT : 0;
-        const height =
-          headerHeight + bodyHeight + (page === pageCount - 1 ? BUCKET_GAP : gap);
-        const entry = {
-          key,
-          bucket,
-          offset,
-          headerHeight,
-          top: currentTop,
-          height,
-          layout,
-          items: items ?? null,
-        };
+        const height = headerHeight + bodyHeight + (page === pageCount - 1 ? BUCKET_GAP : gap);
+        const entry = { key, bucket, offset, headerHeight, top: currentTop, height, layout, items: items ?? null };
         currentTop += height;
         return entry;
       });
     });
   }, [isFullSkeletonMode, skeleton, fallbackPagesMap, gridWidth, rowHeight, gap]);
 
-  // Scroll anchoring in Fallback Mode whenever pages strictly above the viewport change height
   useLayoutEffect(() => {
     if (isFullSkeletonMode || !scrollRef.current) {
       prevFallbackHeightsRef.current = [];
       return;
     }
     const prev = prevFallbackHeightsRef.current;
-    const nextSnapshot = fallbackBucketPositions.map((bp) => ({
-      key: bp.key,
-      top: bp.top,
-      height: bp.height,
-    }));
+    const nextSnapshot = fallbackBucketPositions.map((bp) => ({ key: bp.key, top: bp.top, height: bp.height }));
     prevFallbackHeightsRef.current = nextSnapshot;
-
     if (prev.length === 0 || prev.length !== nextSnapshot.length) return;
     const curCanvasTop = Math.max(0, scrollRef.current.scrollTop - headerOffset);
     if (curCanvasTop <= 0) return;
@@ -1114,42 +814,22 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     let deltaAbove = 0;
     for (let i = 0; i < prev.length; i++) {
       if (prev[i].key !== nextSnapshot[i].key) return;
-      if (prev[i].top + prev[i].height <= curCanvasTop) {
-        deltaAbove += nextSnapshot[i].height - prev[i].height;
-      } else {
-        break;
-      }
+      if (prev[i].top + prev[i].height <= curCanvasTop) deltaAbove += nextSnapshot[i].height - prev[i].height;
+      else break;
     }
     if (Math.abs(deltaAbove) >= 1) {
-      const nextTop = Math.max(0, scrollRef.current.scrollTop + deltaAbove);
-      scrollRef.current.scrollTop = nextTop;
-      setScrollTop(nextTop);
+      applyScrollTop(Math.max(0, scrollRef.current.scrollTop + deltaAbove));
     }
-  }, [isFullSkeletonMode, fallbackBucketPositions, headerOffset]);
+  }, [isFullSkeletonMode, fallbackBucketPositions, headerOffset, applyScrollTop]);
 
-  const visibleFallbackEntries = useMemo(() => {
-    if (isFullSkeletonMode) return [];
-    return fallbackBucketPositions.filter(
-      (bp) => bp.top + bp.height >= minVisibleY && bp.top <= maxVisibleY,
-    );
-  }, [isFullSkeletonMode, fallbackBucketPositions, minVisibleY, maxVisibleY]);
-
-  const visibleFallbackKeys = useMemo(
-    () => visibleFallbackEntries.map((v) => v.key).join(','),
-    [visibleFallbackEntries],
+  const visibleFallbackEntries = useMemo(
+    () => (isFullSkeletonMode ? [] : fallbackBucketPositions.filter((bp) => bp.top + bp.height >= minVisibleY && bp.top <= maxVisibleY)),
+    [isFullSkeletonMode, fallbackBucketPositions, minVisibleY, maxVisibleY],
   );
+  const visibleFallbackKeys = useMemo(() => visibleFallbackEntries.map((v) => v.key).join(','), [visibleFallbackEntries]);
 
-  // Fallback Mode page fetcher with velocity gating & furthest-page eviction
   useEffect(() => {
-    if (
-      staticItems ||
-      isFullSkeletonMode ||
-      !visibleFallbackKeys ||
-      scrubberActive ||
-      isFastScrolling
-    ) {
-      return;
-    }
+    if (staticItems || isFullSkeletonMode || !visibleFallbackKeys || scrubberActive || isFastScrolling) return;
     const keys = visibleFallbackKeys.split(',').filter(Boolean);
     const keepSet = new Set(keys);
     const activeFilter = filterRef.current;
@@ -1163,20 +843,12 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     }
 
     for (const bKey of keys) {
-      if (
-        (fallbackPagesMapRef.current.has(bKey) &&
-          !staleFallbackKeysRef.current.has(bKey)) ||
-        fallbackInFlightRef.current.has(bKey)
-      ) {
-        continue;
-      }
+      if ((fallbackPagesMapRef.current.has(bKey) && !staleFallbackKeysRef.current.has(bKey)) || fallbackInFlightRef.current.has(bKey)) continue;
       const ctrl = new AbortController();
       fallbackInFlightRef.current.set(bKey, ctrl);
       const [month, offset] = bKey.split('/');
       api
-        .getBucketMedia(month, activeFilter, ctrl.signal, {
-          offset: Number(offset),
-        })
+        .getBucketMedia(month, activeFilter, ctrl.signal, { offset: Number(offset) })
         .then((res) => {
           if (ctrl.signal.aborted || gen !== fetchGenRef.current) return;
           fallbackInFlightRef.current.delete(bKey);
@@ -1186,17 +858,10 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             next.set(bKey, res.items);
             if (next.size > FALLBACK_MAX_CACHED_PAGES) {
               const centerY = canvasScrollTop + viewportHeight / 2;
-              const posByKey = new Map<string, number>();
-              for (const bp of fallbackBucketPositions) {
-                posByKey.set(bp.key, bp.top + bp.height / 2);
-              }
+              const posByKey = new Map(fallbackBucketPositions.map((bp) => [bp.key, bp.top + bp.height / 2]));
               const evictable = Array.from(next.keys())
                 .filter((k) => !keepSet.has(k))
-                .sort(
-                  (a, b) =>
-                    Math.abs((posByKey.get(b) ?? 0) - centerY) -
-                    Math.abs((posByKey.get(a) ?? 0) - centerY),
-                );
+                .sort((a, b) => Math.abs((posByKey.get(b) ?? 0) - centerY) - Math.abs((posByKey.get(a) ?? 0) - centerY));
               for (const key of evictable) {
                 if (next.size <= FALLBACK_MAX_CACHED_PAGES) break;
                 next.delete(key);
@@ -1214,17 +879,12 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           }
         });
     }
-  }, [
-    staticItems,
-    isFullSkeletonMode,
-    visibleFallbackKeys,
-    scrubberActive,
-    isFastScrolling,
-    retryPage,
-    canvasScrollTop,
-    viewportHeight,
-    fallbackBucketPositions,
-  ]);
+  }, [staticItems, isFullSkeletonMode, visibleFallbackKeys, scrubberActive, isFastScrolling, retryPage, canvasScrollTop, viewportHeight, fallbackBucketPositions]);
+
+  const bucketSpans: ReadonlyArray<{ bucket: TimelineBucket; top: number; height: number }> = useMemo(
+    () => (isFullSkeletonMode && fullLayout ? fullLayout.buckets : fallbackBucketPositions),
+    [isFullSkeletonMode, fullLayout, fallbackBucketPositions],
+  );
 
   const totalCanvasHeight = useMemo(() => {
     if (isFullSkeletonMode && fullLayout) return fullLayout.totalHeight;
@@ -1233,17 +893,10 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     return last.top + last.height;
   }, [isFullSkeletonMode, fullLayout, fallbackBucketPositions]);
 
-  // Keep parent's loadedItemMapRef synced cleanly
   const orderedLoadedItems = useMemo(() => {
-    if (isFullSkeletonMode && skeleton) {
-      const out: MediaItem[] = [];
-      for (const it of itemsById.values()) out.push(it);
-      return out;
-    }
+    if (isFullSkeletonMode && skeleton) return Array.from(itemsById.values());
     const out: MediaItem[] = [];
-    for (const bp of fallbackBucketPositions) {
-      if (bp.items) out.push(...bp.items);
-    }
+    for (const bp of fallbackBucketPositions) if (bp.items) out.push(...bp.items);
     return out;
   }, [isFullSkeletonMode, skeleton, itemsById, fallbackBucketPositions]);
 
@@ -1251,52 +904,41 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     onLoadedItemsChange?.(orderedLoadedItems);
   }, [orderedLoadedItems, onLoadedItemsChange]);
 
-  const collectFallbackSelection = useCallback(
-    async (months: string[] | null, apply: (ids: number[]) => void) => {
-      selectionRequestRef.current?.abort();
-      const controller = new AbortController();
-      selectionRequestRef.current = controller;
-      const { signal } = controller;
-      const currentFilter = filterRef.current;
-      const ids: number[] = [];
-      try {
-        const res = await api.getTimelineSelection(
-          currentFilter,
-          months ? [months[0], months[months.length - 1]] : undefined,
-          signal,
-        );
-        if (signal.aborted) return;
-        for (const page of res.buckets) {
-          fallbackMonthSelectionsRef.current.set(page.bucket, page.ids);
-          for (const id of page.ids) ids.push(id);
-        }
-        setSelectionError('');
-        apply(ids);
-      } catch (error) {
-        if (!signal.aborted) setSelectionError((error as Error).message);
-      } finally {
-        if (selectionRequestRef.current === controller) {
-          selectionRequestRef.current = null;
-        }
+  const collectFallbackSelection = useCallback(async (months: string[] | null, apply: (ids: number[]) => void) => {
+    selectionRequestRef.current?.abort();
+    const controller = new AbortController();
+    selectionRequestRef.current = controller;
+    const { signal } = controller;
+    const ids: number[] = [];
+    try {
+      const res = await api.getTimelineSelection(
+        filterRef.current,
+        months ? [months[0], months[months.length - 1]] : undefined,
+        signal,
+      );
+      if (signal.aborted) return;
+      for (const page of res.buckets) {
+        fallbackMonthSelectionsRef.current.set(page.bucket, page.ids);
+        for (const id of page.ids) ids.push(id);
       }
-    },
-    [],
-  );
+      setSelectionError('');
+      apply(ids);
+    } catch (error) {
+      if (!signal.aborted) setSelectionError((error as Error).message);
+    } finally {
+      if (selectionRequestRef.current === controller) selectionRequestRef.current = null;
+    }
+  }, []);
 
-  // Keyboard Cmd+A & Esc selection (instant local in skeleton mode!)
   useEffect(() => {
     if (!keyboardSelectionEnabled || shareToken) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if ((e.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && buckets.length) {
         e.preventDefault();
         if (e.repeat) return;
-        if (isFullSkeletonMode && skeleton) {
-          onSelectMultiple(Array.from(skeleton.ids), true);
-        } else {
-          void collectFallbackSelection(null, (ids) => onSelectMultiple(ids, true));
-        }
+        if (isFullSkeletonMode && skeleton) onSelectMultiple(Array.from(skeleton.ids), true);
+        else void collectFallbackSelection(null, (ids) => onSelectMultiple(ids, true));
       } else if (e.key === 'Escape') {
         selectionRequestRef.current?.abort();
         if (selectedIds.size) {
@@ -1307,55 +949,33 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    keyboardSelectionEnabled,
-    shareToken,
-    buckets.length,
-    isFullSkeletonMode,
-    skeleton,
-    collectFallbackSelection,
-    selectedIds.size,
-    onSelectMultiple,
-    onClearSelection,
-  ]);
+  }, [keyboardSelectionEnabled, shareToken, buckets.length, isFullSkeletonMode, skeleton, collectFallbackSelection, selectedIds.size, onSelectMultiple, onClearSelection]);
 
   const getContiguousLoadedRun = useCallback(
     (item: MediaItem): MediaItem[] => {
       if (staticItems) return staticItems;
+      const expand = (len: number, at: number, hasAt: (i: number) => MediaItem | MediaItem[] | undefined): MediaItem[] => {
+        let lo = at;
+        let hi = at;
+        while (lo > 0 && hasAt(lo - 1)) lo--;
+        while (hi < len - 1 && hasAt(hi + 1)) hi++;
+        const out: MediaItem[] = [];
+        for (let i = lo; i <= hi; i++) {
+          const val = hasAt(i);
+          if (Array.isArray(val)) out.push(...val);
+          else if (val) out.push(val);
+        }
+        return out.length > 0 ? out : [item];
+      };
       if (isFullSkeletonMode && skeleton) {
         const idx = idToIndex.get(item.id);
         if (idx === undefined) return [item];
         const map = itemsByIdRef.current;
-        let lo = idx;
-        while (lo > 0 && map.has(skeleton.ids[lo - 1])) lo--;
-        let hi = idx;
-        while (hi < skeleton.ids.length - 1 && map.has(skeleton.ids[hi + 1])) hi++;
-        const out: MediaItem[] = [];
-        for (let i = lo; i <= hi; i++) {
-          const it = map.get(skeleton.ids[i]);
-          if (it) out.push(it);
-        }
-        return out.length > 0 ? out : [item];
+        return expand(skeleton.ids.length, idx, (i) => map.get(skeleton.ids[i]));
       }
-      const pageIdx = fallbackBucketPositions.findIndex((page) =>
-        page.items?.some((row) => row.id === item.id),
-      );
+      const pageIdx = fallbackBucketPositions.findIndex((page) => page.items?.some((row) => row.id === item.id));
       if (pageIdx === -1) return [item];
-      let lo = pageIdx;
-      while (lo > 0 && fallbackBucketPositions[lo - 1].items) lo--;
-      let hi = pageIdx;
-      while (
-        hi < fallbackBucketPositions.length - 1 &&
-        fallbackBucketPositions[hi + 1].items
-      ) {
-        hi++;
-      }
-      const out: MediaItem[] = [];
-      for (let i = lo; i <= hi; i++) {
-        const pageItems = fallbackBucketPositions[i].items;
-        if (pageItems) out.push(...pageItems);
-      }
-      return out.length > 0 ? out : [item];
+      return expand(fallbackBucketPositions.length, pageIdx, (i) => fallbackBucketPositions[i].items ?? undefined);
     },
     [staticItems, isFullSkeletonMode, skeleton, idToIndex, fallbackBucketPositions],
   );
@@ -1365,129 +985,60 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
   const handleSelectTile = useCallback(
     (id: number, shiftKey: boolean) => {
-      // Full skeleton mode: instant local range selection across any span of months!
       if (isFullSkeletonMode && skeleton) {
         onToggleSelect(id, shiftKey, shiftKey ? Array.from(skeleton.ids) : []);
         return;
       }
-
       const loaded = orderedLoadedItemsRef.current;
-      const targetItem = loaded.find((it) => it.id === id);
-      const targetMonth = targetItem?.monthBucket ?? null;
-      if (shiftKey && !staticItems) {
+      const targetMonth = loaded.find((it) => it.id === id)?.monthBucket ?? null;
+      if (shiftKey && !staticItems && targetMonth) {
         const anchorMonth = lastAnchorMonthRef.current;
-        if (anchorMonth && targetMonth) {
-          const aIdx = buckets.findIndex((b) => b.bucket === anchorMonth);
-          const bIdx = buckets.findIndex((b) => b.bucket === targetMonth);
-          if (aIdx !== -1 && bIdx !== -1) {
-            const [lo, hi] = aIdx < bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
-            const rangeBuckets = buckets.slice(lo, hi + 1);
-            lastAnchorMonthRef.current = targetMonth;
-            void collectFallbackSelection(
-              rangeBuckets.map((b) => b.bucket),
-              (ids) => onToggleSelect(id, true, ids),
-            );
-            return;
-          }
-        }
-        if (targetMonth) {
-          lastAnchorMonthRef.current = targetMonth;
-          void collectFallbackSelection([targetMonth], (ids) =>
-            onToggleSelect(id, true, ids),
-          );
-          return;
-        }
+        const aIdx = anchorMonth ? buckets.findIndex((b) => b.bucket === anchorMonth) : -1;
+        const bIdx = buckets.findIndex((b) => b.bucket === targetMonth);
+        const range =
+          aIdx !== -1 && bIdx !== -1
+            ? buckets.slice(Math.min(aIdx, bIdx), Math.max(aIdx, bIdx) + 1).map((b) => b.bucket)
+            : [targetMonth];
+        lastAnchorMonthRef.current = targetMonth;
+        void collectFallbackSelection(range, (ids) => onToggleSelect(id, true, ids));
+        return;
       }
       if (targetMonth) lastAnchorMonthRef.current = targetMonth;
       selectionRequestRef.current?.abort();
-      onToggleSelect(
-        id,
-        shiftKey,
-        loaded.map((it) => it.id),
-      );
+      onToggleSelect(id, shiftKey, loaded.map((it) => it.id));
     },
-    [
-      isFullSkeletonMode,
-      skeleton,
-      onToggleSelect,
-      staticItems,
-      buckets,
-      collectFallbackSelection,
-    ],
+    [isFullSkeletonMode, skeleton, onToggleSelect, staticItems, buckets, collectFallbackSelection],
   );
 
-  const handleOpenTile = useCallback(
-    (item: MediaItem) => {
-      onOpenLightbox(item, getContiguousLoadedRun(item));
-    },
-    [onOpenLightbox, getContiguousLoadedRun],
-  );
+  const handleOpenTile = useCallback((item: MediaItem) => onOpenLightbox(item, getContiguousLoadedRun(item)), [onOpenLightbox, getContiguousLoadedRun]);
+  const handleContextMenuTile = useCallback((e: React.MouseEvent, item: MediaItem) => onContextMenuTile?.(e, item, getContiguousLoadedRun(item)), [onContextMenuTile, getContiguousLoadedRun]);
 
-  const handleContextMenuTile = useCallback(
-    (e: React.MouseEvent, item: MediaItem) => {
-      onContextMenuTile?.(e, item, getContiguousLoadedRun(item));
-    },
-    [onContextMenuTile, getContiguousLoadedRun],
-  );
-
-  // Right-hand year markers (accurate for both full skeleton & fallback)
   const yearMarkers = useMemo(() => {
     const seen = new Set<string>();
     const all: Array<{ year: string; fraction: number }> = [];
     if (totalCanvasHeight <= 0) return all;
-
-    if (isFullSkeletonMode && fullLayout) {
-      for (const span of fullLayout.buckets) {
-        const y = span.bucket.bucket.startsWith('0000~')
-          ? '不详'
-          : span.bucket.bucket.slice(0, 4);
-        if (!seen.has(y)) {
-          seen.add(y);
-          all.push({ year: y, fraction: span.top / totalCanvasHeight });
-        }
-      }
-    } else {
-      for (const bp of fallbackBucketPositions) {
-        const y = bp.bucket.bucket.startsWith('0000~')
-          ? '不详'
-          : bp.bucket.bucket.slice(0, 4);
-        if (!seen.has(y)) {
-          seen.add(y);
-          all.push({ year: y, fraction: bp.top / totalCanvasHeight });
-        }
+    for (const span of bucketSpans) {
+      const y = span.bucket.bucket.startsWith('0000~') ? '不详' : span.bucket.bucket.slice(0, 4);
+      if (!seen.has(y)) {
+        seen.add(y);
+        all.push({ year: y, fraction: span.top / totalCanvasHeight });
       }
     }
-
     if (all.length <= 1) return all;
     const minGapFraction = 0.048;
-    const out: Array<{ year: string; fraction: number }> = [all[0]];
+    const last = all[all.length - 1];
+    const out = [all[0]];
     for (let i = 1; i < all.length - 1; i++) {
-      const prev = out[out.length - 1];
-      const last = all[all.length - 1];
-      if (
-        all[i].fraction - prev.fraction >= minGapFraction &&
-        last.fraction - all[i].fraction >= minGapFraction
-      ) {
+      if (all[i].fraction - out[out.length - 1].fraction >= minGapFraction && last.fraction - all[i].fraction >= minGapFraction) {
         out.push(all[i]);
       }
     }
-    const last = all[all.length - 1];
-    if (last.fraction - out[out.length - 1].fraction >= 0.025) {
-      out.push(last);
-    }
+    if (last.fraction - out[out.length - 1].fraction >= 0.025) out.push(last);
     return out;
-  }, [isFullSkeletonMode, fullLayout, fallbackBucketPositions, totalCanvasHeight]);
+  }, [bucketSpans, totalCanvasHeight]);
 
-  // Year overview cards & Year x Month quick-jump matrix (derived with zero extra API calls)
-  const yearOverviewGroups = useMemo(() => {
-    if (!skeleton || !isYearView) return [];
-    return buildYearOverviewGroups(skeleton);
-  }, [skeleton, isYearView]);
-
-  const quickJumpYears = useMemo(
-    () => buildQuickJumpIndex(buckets),
-    [buckets],
-  );
+  const yearOverviewGroups = useMemo(() => (skeleton && isYearView ? buildYearOverviewGroups(skeleton) : []), [skeleton, isYearView]);
+  const quickJumpYears = useMemo(() => buildQuickJumpIndex(buckets), [buckets]);
 
   const activeBucketOverlay = useMemo(() => {
     if (isYearView || buckets.length === 0) return null;
@@ -1503,15 +1054,8 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       };
     }
     if (fallbackBucketPositions.length === 0) return null;
-    let hit = fallbackBucketPositions[0];
-    for (const bp of fallbackBucketPositions) {
-      if (bp.top + bp.height > canvasScrollTop) {
-        hit = bp;
-        break;
-      }
-    }
-    const firstPageForBucket =
-      fallbackBucketPositions.find((bp) => bp.bucket.bucket === hit.bucket.bucket) ?? hit;
+    const hit = fallbackBucketPositions.find((bp) => bp.top + bp.height > canvasScrollTop) ?? fallbackBucketPositions[0];
+    const firstPageForBucket = fallbackBucketPositions.find((bp) => bp.bucket.bucket === hit.bucket.bucket) ?? hit;
     return {
       bucket: hit.bucket.bucket,
       count: hit.bucket.count,
@@ -1533,38 +1077,17 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
   const handleJumpToBucket = useCallback(
     (targetBucket: string) => {
-      const scroller = scrollRef.current;
-      if (!scroller) return;
-      if (isFullSkeletonMode && fullLayout) {
-        const span = fullLayout.buckets.find(
-          (b) => b.bucket.bucket === targetBucket || b.bucket.bucket.startsWith(targetBucket),
-        );
-        if (!span) return;
-        const nextTop = headerOffset + span.top;
-        scroller.scrollTop = nextTop;
-        setScrollTop(nextTop);
-        return;
-      }
-      const bp = fallbackBucketPositions.find(
-        (p) => p.bucket.bucket === targetBucket || p.bucket.bucket.startsWith(targetBucket),
-      );
-      if (!bp) return;
-      const nextTop = headerOffset + bp.top;
-      scroller.scrollTop = nextTop;
-      setScrollTop(nextTop);
+      const span = bucketSpans.find((s) => s.bucket.bucket === targetBucket || s.bucket.bucket.startsWith(targetBucket));
+      if (span) applyScrollTop(headerOffset + span.top);
     },
-    [isFullSkeletonMode, fullLayout, fallbackBucketPositions, headerOffset],
+    [bucketSpans, headerOffset, applyScrollTop],
   );
 
   const handleSwitchGranularity = useCallback(
     (next: TimelineGranularity) => {
       if (next === activeGranularity) return;
       if (!isYearView && fullLayout && skeleton && scrollRef.current) {
-        pendingAnchorRef.current = captureViewportAnchor(
-          fullLayout,
-          skeleton.ids,
-          Math.max(0, scrollRef.current.scrollTop - headerOffset),
-        );
+        pendingAnchorRef.current = captureViewportAnchor(fullLayout, skeleton.ids, Math.max(0, scrollRef.current.scrollTop - headerOffset));
       }
       setActiveGranularity(next);
     },
@@ -1574,13 +1097,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const handleDrillDownFromYear = useCallback(
     (bucket: string, firstMediaId: number) => {
       pendingBucketJumpRef.current = bucket;
-      if (firstMediaId > 0) {
-        pendingAnchorRef.current = {
-          mediaId: firstMediaId,
-          fallbackIds: [],
-          offsetInRow: 0,
-        };
-      }
+      if (firstMediaId > 0) pendingAnchorRef.current = { mediaId: firstMediaId, fallbackIds: [], offsetInRow: 0 };
       setActiveGranularity('month');
     },
     [setActiveGranularity],
@@ -1589,101 +1106,48 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const handleOpenYearGroup = useCallback(
     (group: YearOverviewGroup) => {
       const targetBucket = group.months[0]?.bucket;
-      if (targetBucket) {
-        handleDrillDownFromYear(targetBucket, group.firstMediaId);
-      } else {
-        setActiveGranularity('month');
-      }
+      if (targetBucket) handleDrillDownFromYear(targetBucket, group.firstMediaId);
+      else setActiveGranularity('month');
     },
     [handleDrillDownFromYear, setActiveGranularity],
   );
 
-  const scrollFraction = useMemo(
-    () => computeScrollFraction(canvasScrollTop, totalCanvasHeight, viewportHeight),
-    [canvasScrollTop, totalCanvasHeight, viewportHeight],
-  );
+  const scrollFraction = useMemo(() => computeScrollFraction(canvasScrollTop, totalCanvasHeight, viewportHeight), [canvasScrollTop, totalCanvasHeight, viewportHeight]);
 
-  const resolveRailLabel = (
-    clientY: number,
-    railEl: HTMLDivElement | null,
-  ): {
-    targetCanvasY: number;
-    bucket: string;
-    count: number;
-    y: number;
-  } | null => {
+  const resolveRailLabel = (clientY: number, railEl: HTMLDivElement | null) => {
     if (!railEl || totalCanvasHeight <= 0) return null;
     const rect = railEl.getBoundingClientRect();
     if (rect.height <= 0) return null;
     const frac = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
-    const clampedY = Math.min(rect.height - 20, Math.max(12, clientY - rect.top));
+    const y = Math.min(rect.height - 20, Math.max(12, clientY - rect.top));
 
     if (isFullSkeletonMode && fullLayout) {
       const hit = resolveScrubberTarget(fullLayout, frac, viewportHeight);
-      if (!hit) return null;
-      return {
-        targetCanvasY: hit.targetCanvasY,
-        bucket: hit.span.bucket.bucket,
-        count: hit.span.bucket.count,
-        y: clampedY,
-      };
+      return hit ? { targetCanvasY: hit.targetCanvasY, bucket: hit.span.bucket.bucket, count: hit.span.bucket.count, y } : null;
     }
-
     if (fallbackBucketPositions.length === 0) return null;
-    const maxCanvasScroll = Math.max(0, totalCanvasHeight - viewportHeight);
-    const targetCanvasY = frac * maxCanvasScroll;
-    let target = fallbackBucketPositions[fallbackBucketPositions.length - 1];
-    for (const bp of fallbackBucketPositions) {
-      if (bp.top + bp.height >= targetCanvasY) {
-        target = bp;
-        break;
-      }
-    }
-    return {
-      targetCanvasY: target.top,
-      bucket: target.bucket.bucket,
-      count: target.bucket.count,
-      y: clampedY,
-    };
+    const targetCanvasY = frac * Math.max(0, totalCanvasHeight - viewportHeight);
+    const target =
+      fallbackBucketPositions.find((bp) => bp.top + bp.height >= targetCanvasY) ??
+      fallbackBucketPositions[fallbackBucketPositions.length - 1];
+    return { targetCanvasY: target.top, bucket: target.bucket.bucket, count: target.bucket.count, y };
   };
 
-  const jumpToRailPosition = (
-    clientY: number,
-    railEl: HTMLDivElement | null = railRef.current,
-  ) => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
+  const jumpToRailPosition = (clientY: number, railEl: HTMLDivElement | null = railRef.current) => {
     const resolved = resolveRailLabel(clientY, railEl);
     if (!resolved) return;
-
-    const nextTop = headerOffset + resolved.targetCanvasY;
-    scroller.scrollTop = nextTop;
-    setScrollTop(nextTop);
-    setScrubberLabel({
-      bucket: resolved.bucket,
-      count: resolved.count,
-      y: resolved.y,
-    });
+    applyScrollTop(headerOffset + resolved.targetCanvasY);
+    setScrubberLabel({ bucket: resolved.bucket, count: resolved.count, y: resolved.y });
   };
 
-  // Native scroll handler: rAF-coalesced + velocity tracker + fast-scroll settle timer
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
-      const nextTop = e.currentTarget.scrollTop;
-      const sample = recordScrollSample(
-        velocityRef.current,
-        nextTop,
-        performance.now(),
-        viewportHeight,
-      );
+      const sample = recordScrollSample(velocityRef.current, e.currentTarget.scrollTop, performance.now(), viewportHeight);
       scrollDirectionRef.current = sample.direction;
 
-      // Show mobile edge scrubber handle briefly while scrolling on compact viewports only
       if (containerWidth < 640) {
         setMobileThumbVisible(true);
-        if (mobileThumbTimerRef.current !== null) {
-          window.clearTimeout(mobileThumbTimerRef.current);
-        }
+        clearTimer(mobileThumbTimerRef);
         mobileThumbTimerRef.current = window.setTimeout(() => {
           mobileThumbTimerRef.current = null;
           setMobileThumbVisible(false);
@@ -1692,26 +1156,20 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
       if (sample.isFastScrolling) {
         setIsFastScrolling(true);
-        if (settleTimerRef.current !== null) {
-          window.clearTimeout(settleTimerRef.current);
-        }
+        clearTimer(settleTimerRef);
         settleTimerRef.current = window.setTimeout(() => {
           settleTimerRef.current = null;
           setIsFastScrolling(false);
         }, 80);
       } else if (sample.screensPerSec < 1.2 && settleTimerRef.current !== null) {
-        // Clear fast-scroll immediately once user slows down so continuous slow browsing loads normally
-        window.clearTimeout(settleTimerRef.current);
-        settleTimerRef.current = null;
+        clearTimer(settleTimerRef);
         setIsFastScrolling(false);
       }
 
       if (scrollRafRef.current !== null) return;
       scrollRafRef.current = window.requestAnimationFrame(() => {
         scrollRafRef.current = null;
-        if (scrollRef.current) {
-          setScrollTop(scrollRef.current.scrollTop);
-        }
+        if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop);
       });
     },
     [viewportHeight, containerWidth],
@@ -1730,51 +1188,33 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   onReplaceSelectionRef.current = onReplaceSelection;
 
   const { marqueeRect, handleMouseDownMarquee } = useTimelineMarquee({
-    canvasRef,
-    shareToken,
-    selectedIdsRef,
-    onReplaceSelectionRef,
-    fullLayoutRef,
-    skeletonRef,
-    fallbackPositionsRef,
+    canvasRef, shareToken, selectedIdsRef, onReplaceSelectionRef, fullLayoutRef, skeletonRef, fallbackPositionsRef,
   });
 
   const handleDragStartItem = useCallback((e: React.DragEvent, id: number) => {
     const sel = selectedIdsRef.current;
     const ids = sel.has(id) && sel.size > 0 ? Array.from(sel) : [id];
-    e.dataTransfer.setData(
-      'application/x-lumina-media-ids',
-      JSON.stringify(ids),
-    );
+    e.dataTransfer.setData('application/x-lumina-media-ids', JSON.stringify(ids));
     e.dataTransfer.effectAllowed = 'copyMove';
   }, []);
 
-  // Pre-materialize only visible rows for Full Skeleton Mode
   const renderedSkeletonRows = useMemo(() => {
-    if (!isFullSkeletonMode || !fullLayout || !skeleton || !skeletonViewport) {
-      return [];
-    }
+    if (!isFullSkeletonMode || !fullLayout || !skeleton || !skeletonViewport) return [];
     const { startRow, endRow } = skeletonViewport.overscanRows;
     const boxes: ReturnType<typeof materializeRowBoxes> = [];
     for (let r = startRow; r < endRow; r++) {
-      const rowBoxes = materializeRowBoxes(fullLayout, skeleton.ids, skeleton.ratios, r);
-      for (let i = 0; i < rowBoxes.length; i++) {
-        boxes.push(rowBoxes[i]);
-      }
+      boxes.push(...materializeRowBoxes(fullLayout, skeleton.ids, skeleton.ratios, r));
     }
     return boxes;
   }, [isFullSkeletonMode, fullLayout, skeleton, skeletonViewport]);
 
   const renderedSkeletonBuckets = useMemo(() => {
     if (!isFullSkeletonMode || !fullLayout || !skeletonViewport) return [];
-    const { startBucket, endBucket } = skeletonViewport.visibleBuckets;
-    return fullLayout.buckets.slice(startBucket, endBucket);
+    return fullLayout.buckets.slice(skeletonViewport.visibleBuckets.startBucket, skeletonViewport.visibleBuckets.endBucket);
   }, [isFullSkeletonMode, fullLayout, skeletonViewport]);
 
-  const activeBubble = scrubberActive ? scrubberLabel : railHoverLabel;
   const showScrubberRail = !isYearView && buckets.length > 2;
-  const showMobileScrubber =
-    showScrubberRail && totalCanvasHeight > viewportHeight * 1.25;
+  const showMobileScrubber = showScrubberRail && totalCanvasHeight > viewportHeight * 1.25;
 
   return (
     <div className="relative flex-1 min-h-0 flex">
@@ -1784,21 +1224,14 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           activeBucket={activeBucketOverlay.bucket}
           activeCount={activeBucketOverlay.count}
           isDayMode={activeGranularity === 'day'}
-          canSelectGroup={
-            !shareToken &&
-            isFullSkeletonMode &&
-            activeBucketOverlay.itemEnd > activeBucketOverlay.itemStart
-          }
+          canSelectGroup={!shareToken && isFullSkeletonMode && activeBucketOverlay.itemEnd > activeBucketOverlay.itemStart}
           allGroupSelected={activeOverlayAllSelected}
           onToggleSelectGroup={() => {
             if (!skeleton || !isFullSkeletonMode) return;
-            const ids = Array.from(
-              skeleton.ids.subarray(
-                activeBucketOverlay.itemStart,
-                activeBucketOverlay.itemEnd,
-              ),
+            onSelectMultiple(
+              Array.from(skeleton.ids.subarray(activeBucketOverlay.itemStart, activeBucketOverlay.itemEnd)),
+              !activeOverlayAllSelected,
             );
-            onSelectMultiple(ids, !activeOverlayAllSelected);
           }}
           quickJumpYears={quickJumpYears}
           onJumpToBucket={handleJumpToBucket}
@@ -1825,10 +1258,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           </button>
         )}
         {selectionError && (
-          <div
-            role="alert"
-            className="mt-3 mb-2 px-3.5 py-2 rounded-xl text-xs bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-300"
-          >
+          <div role="alert" className="mt-3 mb-2 px-3.5 py-2 rounded-xl text-xs bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-300">
             {selectionError}
           </div>
         )}
@@ -1846,10 +1276,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         ) : loadingIndex ? (
           <div className="py-10 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2 animate-pulse">
             {Array.from({ length: 15 }).map((_, idx) => (
-              <div
-                key={idx}
-                className="aspect-[4/3] rounded-lg bg-zinc-200 dark:bg-zinc-800"
-              />
+              <div key={idx} className="aspect-[4/3] rounded-lg bg-zinc-200 dark:bg-zinc-800" />
             ))}
           </div>
         ) : buckets.length === 0 ? (
@@ -1857,9 +1284,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             <div className="w-16 h-16 rounded-2xl bg-zinc-100 dark:bg-zinc-800/80 flex items-center justify-center mb-4">
               <Film className="w-7 h-7 text-zinc-400" />
             </div>
-            <div className="text-base font-medium text-zinc-700 dark:text-zinc-200">
-              {emptyTitle}
-            </div>
+            <div className="text-base font-medium text-zinc-700 dark:text-zinc-200">{emptyTitle}</div>
             <div className="text-xs mt-1.5 max-w-sm">{emptySubtitle}</div>
           </div>
         ) : isYearView ? (
@@ -1908,14 +1333,10 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         railRef={railRef}
         showMobileScrubber={showMobileScrubber}
         mobileRailRef={mobileRailRef}
-        scrubberActiveRef={scrubberActiveRef}
         scrubberActive={scrubberActive}
         setScrubberActive={setScrubberActive}
         scrubberLabel={scrubberLabel}
         setScrubberLabel={setScrubberLabel}
-        railHoverLabel={railHoverLabel}
-        setRailHoverLabel={setRailHoverLabel}
-        activeBubble={activeBubble}
         scrollFraction={scrollFraction}
         yearMarkers={yearMarkers}
         mobileThumbVisible={mobileThumbVisible}

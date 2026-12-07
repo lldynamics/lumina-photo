@@ -1,62 +1,33 @@
-import React, { useCallback, useEffect, useSyncExternalStore } from 'react';
+import React, { useEffect } from 'react';
 import { Calendar, Film, Image as ImageIcon } from 'lucide-react';
 import { mediaThumbSmUrl } from '../lib/format';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import type { YearOverviewGroup } from '../lib/timelineNavigation';
+import { useCachedSmallThumb } from './timeline/MediaTile';
 
-interface YearCoverImageProps {
+const YearCoverImage: React.FC<{
   mediaId: number;
   useBatchThumbCache: boolean;
   shareToken?: string;
   className?: string;
-}
+}> = React.memo(({ mediaId, useBatchThumbCache, shareToken, className = '' }) => {
+  const { cachedBlobUrl, pendingFallback } = useCachedSmallThumb(mediaId, useBatchThumbCache);
+  const src =
+    cachedBlobUrl ?? (pendingFallback || !useBatchThumbCache ? mediaThumbSmUrl(mediaId, shareToken) : null);
 
-const YearCoverImage: React.FC<YearCoverImageProps> = React.memo(
-  ({ mediaId, useBatchThumbCache, shareToken, className = '' }) => {
-    const subscribe = useCallback(
-      (cb: () => void) =>
-        useBatchThumbCache ? sharedSmallThumbCache.subscribe(mediaId, cb) : () => {},
-      [useBatchThumbCache, mediaId],
-    );
-
-    const blobUrl = useSyncExternalStore(
-      subscribe,
-      () =>
-        useBatchThumbCache ? sharedSmallThumbCache.getObjectUrl(mediaId) : null,
-      () => null,
-    );
-
-    const pendingFallback = useSyncExternalStore(
-      subscribe,
-      () =>
-        useBatchThumbCache
-          ? sharedSmallThumbCache.isPendingFallback(mediaId)
-          : true,
-      () => false,
-    );
-
-    const src =
-      blobUrl ??
-      (pendingFallback || !useBatchThumbCache
-        ? mediaThumbSmUrl(mediaId, shareToken)
-        : null);
-
-    return (
-      <div
-        className={`relative overflow-hidden bg-zinc-200 dark:bg-zinc-800 ${className}`}
-      >
-        {src && (
-          <img
-            src={src}
-            alt=""
-            decoding="async"
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-          />
-        )}
-      </div>
-    );
-  },
-);
+  return (
+    <div className={`relative overflow-hidden bg-zinc-200 dark:bg-zinc-800 ${className}`}>
+      {src && (
+        <img
+          src={src}
+          alt=""
+          decoding="async"
+          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+        />
+      )}
+    </div>
+  );
+});
 
 YearCoverImage.displayName = 'YearCoverImage';
 
@@ -77,25 +48,24 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
 }) => {
   useEffect(() => {
     if (!useBatchThumbCache || groups.length === 0) return;
-    const reqs: Array<{ id: number; timelineIndex: number }> = [];
     let idx = 0;
-    for (const g of groups) {
-      for (const id of g.coverIds) {
-        reqs.push({ id, timelineIndex: idx++ });
-      }
-    }
-    if (reqs.length > 0) {
-      sharedSmallThumbCache.requestBatch(reqs);
-    }
+    const reqs = groups.flatMap((g) => g.coverIds.map((id) => ({ id, timelineIndex: idx++ })));
+    if (reqs.length > 0) sharedSmallThumbCache.requestBatch(reqs);
   }, [groups, useBatchThumbCache]);
 
   return (
-    <div
-      data-timeline-year-overview="true"
-      className="py-4 pb-24 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
-    >
+    <div data-timeline-year-overview="true" className="py-4 pb-24 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
       {groups.map((group) => {
-        const covers = group.coverIds;
+        const covers = group.coverIds.slice(0, 4);
+        const gridCls =
+          covers.length === 1
+            ? 'grid-cols-1'
+            : covers.length === 2
+              ? 'grid-cols-2'
+              : covers.length === 3
+                ? 'grid-cols-3 grid-rows-2'
+                : 'grid-cols-2 grid-rows-2';
+
         return (
           <article
             key={group.yearKey}
@@ -115,55 +85,15 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
                 <div className="w-full h-full flex items-center justify-center text-zinc-400">
                   <Calendar className="w-8 h-8 opacity-50" />
                 </div>
-              ) : covers.length === 1 ? (
-                <YearCoverImage
-                  mediaId={covers[0]}
-                  useBatchThumbCache={useBatchThumbCache}
-                  shareToken={shareToken}
-                  className="w-full h-full"
-                />
-              ) : covers.length === 2 ? (
-                <div className="w-full h-full grid grid-cols-2 gap-0.5 bg-white/30 dark:bg-black/40">
-                  {covers.map((id) => (
-                    <YearCoverImage
-                      key={id}
-                      mediaId={id}
-                      useBatchThumbCache={useBatchThumbCache}
-                      shareToken={shareToken}
-                      className="w-full h-full"
-                    />
-                  ))}
-                </div>
-              ) : covers.length === 3 ? (
-                <div className="w-full h-full grid grid-cols-3 grid-rows-2 gap-0.5 bg-white/30 dark:bg-black/40">
-                  <YearCoverImage
-                    mediaId={covers[0]}
-                    useBatchThumbCache={useBatchThumbCache}
-                    shareToken={shareToken}
-                    className="col-span-2 row-span-2 w-full h-full"
-                  />
-                  <YearCoverImage
-                    mediaId={covers[1]}
-                    useBatchThumbCache={useBatchThumbCache}
-                    shareToken={shareToken}
-                    className="w-full h-full"
-                  />
-                  <YearCoverImage
-                    mediaId={covers[2]}
-                    useBatchThumbCache={useBatchThumbCache}
-                    shareToken={shareToken}
-                    className="w-full h-full"
-                  />
-                </div>
               ) : (
-                <div className="w-full h-full grid grid-cols-2 grid-rows-2 gap-0.5 bg-white/30 dark:bg-black/40">
-                  {covers.slice(0, 4).map((id) => (
+                <div className={`w-full h-full grid gap-0.5 bg-white/30 dark:bg-black/40 ${gridCls}`}>
+                  {covers.map((id, idx) => (
                     <YearCoverImage
                       key={id}
                       mediaId={id}
                       useBatchThumbCache={useBatchThumbCache}
                       shareToken={shareToken}
-                      className="w-full h-full"
+                      className={covers.length === 3 && idx === 0 ? 'col-span-2 row-span-2 w-full h-full' : 'w-full h-full'}
                     />
                   ))}
                 </div>
@@ -171,9 +101,7 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
 
               <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-4 pt-8 pb-3 flex items-end justify-between text-white pointer-events-none">
                 <div>
-                  <h3 className="text-xl font-bold tracking-tight drop-shadow-xs">
-                    {group.label}
-                  </h3>
+                  <h3 className="text-xl font-bold tracking-tight drop-shadow-xs">{group.label}</h3>
                   <div className="flex items-center gap-2.5 text-[11px] text-white/85 mt-0.5 tabular-nums">
                     {group.photoCount > 0 && (
                       <span className="flex items-center gap-1">
@@ -209,9 +137,7 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
                     title={`跳转到 ${m.label}（${m.count} 项）`}
                   >
                     <span>{m.shortLabel}</span>
-                    <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
-                      {m.count}
-                    </span>
+                    <span className="text-[10px] text-zinc-400 dark:text-zinc-500">{m.count}</span>
                   </button>
                 ))}
               </div>

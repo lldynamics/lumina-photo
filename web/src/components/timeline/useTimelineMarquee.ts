@@ -1,15 +1,8 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { computeJustifiedLayout } from '../../lib/justifiedLayout';
-import {
-  intersectMarqueeInLayout,
-  type TimelineGeometryLayout,
-} from '../../lib/timelineLayoutEngine';
-import type {
-  MediaItem,
-  TimelineBucket,
-  TimelineSkeletonData,
-} from '../../lib/types';
+import { intersectMarqueeInLayout, type TimelineGeometryLayout } from '../../lib/timelineLayoutEngine';
+import type { MediaItem, TimelineBucket, TimelineSkeletonData } from '../../lib/types';
 
 export interface MarqueeRect {
   left: number;
@@ -29,14 +22,10 @@ export interface FallbackBucketPosition {
   items: MediaItem[] | null;
 }
 
-interface UseTimelineMarqueeOptions {
-  canvasRef: React.RefObject<HTMLDivElement | null>;
-  shareToken?: string;
-  selectedIdsRef: React.RefObject<Set<number>>;
-  onReplaceSelectionRef: React.RefObject<((ids: Set<number>) => void) | undefined>;
-  fullLayoutRef: React.RefObject<TimelineGeometryLayout | null>;
-  skeletonRef: React.RefObject<TimelineSkeletonData | null>;
-  fallbackPositionsRef: React.RefObject<FallbackBucketPosition[]>;
+function setsEqual(a: Set<number>, b: Set<number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
 }
 
 export function useTimelineMarquee({
@@ -47,15 +36,21 @@ export function useTimelineMarquee({
   fullLayoutRef,
   skeletonRef,
   fallbackPositionsRef,
-}: UseTimelineMarqueeOptions) {
+}: {
+  canvasRef: React.RefObject<HTMLDivElement | null>;
+  shareToken?: string;
+  selectedIdsRef: React.RefObject<Set<number>>;
+  onReplaceSelectionRef: React.RefObject<((ids: Set<number>) => void) | undefined>;
+  fullLayoutRef: React.RefObject<TimelineGeometryLayout | null>;
+  skeletonRef: React.RefObject<TimelineSkeletonData | null>;
+  fallbackPositionsRef: React.RefObject<FallbackBucketPosition[]>;
+}) {
   const marqueeCleanupRef = useRef<(() => void) | null>(null);
   const [marqueeRect, setMarqueeRect] = useState<MarqueeRect | null>(null);
 
-  useEffect(() => {
-    return () => {
-      marqueeCleanupRef.current?.();
-      marqueeCleanupRef.current = null;
-    };
+  useEffect(() => () => {
+    marqueeCleanupRef.current?.();
+    marqueeCleanupRef.current = null;
   }, []);
 
   const handleMouseDownMarquee = useCallback(
@@ -75,14 +70,11 @@ export function useTimelineMarquee({
       const startRect = canvas.getBoundingClientRect();
       const startX = e.clientX - startRect.left;
       const startY = e.clientY - startRect.top;
-      const additive = e.shiftKey || e.metaKey || e.ctrlKey;
-      const baseIds = additive
-        ? new Set(selectedIdsRef.current)
-        : new Set<number>();
+      const baseIds = e.shiftKey || e.metaKey || e.ctrlKey ? new Set(selectedIdsRef.current) : new Set<number>();
       let activated = false;
       let rafId: number | null = null;
       let latestEv: MouseEvent | null = null;
-      let lastCommitted: Set<number> = selectedIdsRef.current;
+      let lastCommitted = selectedIdsRef.current;
 
       const processMove = () => {
         rafId = null;
@@ -92,21 +84,18 @@ export function useTimelineMarquee({
         const rect = curCanvas.getBoundingClientRect();
         const curX = ev.clientX - rect.left;
         const curY = ev.clientY - rect.top;
-
-        if (!activated && Math.hypot(curX - startX, curY - startY) < 6) {
-          return;
-        }
+        if (!activated && Math.hypot(curX - startX, curY - startY) < 6) return;
         activated = true;
 
         const minX = Math.min(startX, curX);
         const maxX = Math.max(startX, curX);
         const minY = Math.min(startY, curY);
         const maxY = Math.max(startY, curY);
-
+        const clampedLeft = Math.max(0, minX);
         setMarqueeRect({
-          left: Math.max(0, minX),
+          left: clampedLeft,
           top: Math.max(0, minY),
-          width: Math.max(0, maxX - Math.max(0, minX)),
+          width: Math.max(0, maxX - clampedLeft),
           height: Math.max(0, maxY - Math.max(0, minY)),
         });
 
@@ -114,41 +103,22 @@ export function useTimelineMarquee({
         const curFullLayout = fullLayoutRef.current;
         const curSkel = skeletonRef.current;
         if (curFullLayout && curSkel && curSkel.header.mode === 'full') {
-          const hitIds = intersectMarqueeInLayout(
-            curFullLayout,
-            curSkel.ids,
-            curSkel.ratios,
-            minX,
-            maxX,
-            minY,
-            maxY,
-          );
-          for (const id of hitIds) nextSet.add(id);
+          for (const id of intersectMarqueeInLayout(curFullLayout, curSkel.ids, curSkel.ratios, minX, maxX, minY, maxY)) {
+            nextSet.add(id);
+          }
         } else {
           for (const bp of fallbackPositionsRef.current) {
             if (bp.top + bp.height < minY || bp.top > maxY || !bp.layout) continue;
             for (const row of bp.layout.rows) {
               const absRowTop = bp.top + bp.headerHeight + row.top;
-              const absRowBottom = absRowTop + row.height;
-              if (absRowBottom < minY || absRowTop > maxY) continue;
+              if (absRowTop + row.height < minY || absRowTop > maxY) continue;
               for (const box of row.boxes) {
-                if (box.left + box.width >= minX && box.left <= maxX) {
-                  nextSet.add(box.item.id);
-                }
+                if (box.left + box.width >= minX && box.left <= maxX) nextSet.add(box.item.id);
               }
             }
           }
         }
-        let changed = nextSet.size !== lastCommitted.size;
-        if (!changed) {
-          for (const id of nextSet) {
-            if (!lastCommitted.has(id)) {
-              changed = true;
-              break;
-            }
-          }
-        }
-        if (changed) {
+        if (!setsEqual(nextSet, lastCommitted)) {
           lastCommitted = nextSet;
           onReplaceSelectionRef.current?.(nextSet);
         }
@@ -156,16 +126,12 @@ export function useTimelineMarquee({
 
       const onMouseMove = (ev: MouseEvent) => {
         latestEv = ev;
-        if (rafId === null) {
-          rafId = window.requestAnimationFrame(processMove);
-        }
+        if (rafId === null) rafId = window.requestAnimationFrame(processMove);
       };
 
       const cleanup = () => {
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = null;
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
         window.removeEventListener('blur', onMouseUp);
@@ -182,15 +148,7 @@ export function useTimelineMarquee({
       window.addEventListener('mouseup', onMouseUp);
       window.addEventListener('blur', onMouseUp);
     },
-    [
-      canvasRef,
-      fallbackPositionsRef,
-      fullLayoutRef,
-      onReplaceSelectionRef,
-      selectedIdsRef,
-      shareToken,
-      skeletonRef,
-    ],
+    [canvasRef, fallbackPositionsRef, fullLayoutRef, onReplaceSelectionRef, selectedIdsRef, shareToken, skeletonRef],
   );
 
   return { marqueeRect, handleMouseDownMarquee };

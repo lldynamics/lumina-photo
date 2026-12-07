@@ -7,11 +7,7 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { Check, Heart, Play, Sparkles, Star } from 'lucide-react';
-import {
-  formatDuration,
-  mediaThumbSmUrl,
-  mediaVideoPreviewUrl,
-} from '../../lib/format';
+import { formatDuration, mediaThumbSmUrl, mediaVideoPreviewUrl } from '../../lib/format';
 import { decodeThumbHashUrl } from '../../lib/thumbhash';
 import { sharedSmallThumbCache } from '../../lib/thumbCache';
 import type { MediaItem } from '../../lib/types';
@@ -33,6 +29,36 @@ export interface MediaTileProps {
   shareToken?: string;
 }
 
+export function useCachedSmallThumb(
+  mediaId: number,
+  useBatchThumbCache: boolean,
+  mtimeMs?: number,
+) {
+  const subscribe = useCallback(
+    (cb: () => void) =>
+      useBatchThumbCache ? sharedSmallThumbCache.subscribe(mediaId, cb) : () => {},
+    [useBatchThumbCache, mediaId],
+  );
+  const cachedBlobUrl = useSyncExternalStore(
+    subscribe,
+    () => (useBatchThumbCache ? sharedSmallThumbCache.getObjectUrl(mediaId, mtimeMs) : null),
+    () => null,
+  );
+  const pendingFallback = useSyncExternalStore(
+    subscribe,
+    () => (useBatchThumbCache ? sharedSmallThumbCache.isPendingFallback(mediaId, mtimeMs) : true),
+    () => false,
+  );
+  return { cachedBlobUrl, pendingFallback };
+}
+
+function clearTimer(ref: React.MutableRefObject<number | null>) {
+  if (ref.current !== null) {
+    window.clearTimeout(ref.current);
+    ref.current = null;
+  }
+}
+
 export const MediaTile: React.FC<MediaTileProps> = React.memo(
   ({
     item,
@@ -50,35 +76,15 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
     onDragStartItem,
     shareToken,
   }) => {
-    const subscribeThumb = useCallback(
-      (cb: () => void) =>
-        useBatchThumbCache ? sharedSmallThumbCache.subscribe(item.id, cb) : () => {},
-      [useBatchThumbCache, item.id],
+    const { cachedBlobUrl, pendingFallback } = useCachedSmallThumb(
+      item.id,
+      useBatchThumbCache,
+      item.mtimeMs,
     );
-
-    const cachedBlobUrl = useSyncExternalStore(
-      subscribeThumb,
-      () =>
-        useBatchThumbCache
-          ? sharedSmallThumbCache.getObjectUrl(item.id, item.mtimeMs)
-          : null,
-      () => null,
-    );
-
-    const pendingFallback = useSyncExternalStore(
-      subscribeThumb,
-      () =>
-        useBatchThumbCache
-          ? sharedSmallThumbCache.isPendingFallback(item.id, item.mtimeMs)
-          : true,
-      () => false,
-    );
-
     const directUrl = useMemo(
       () => mediaThumbSmUrl(item.id, shareToken, item.mtimeMs),
       [item.id, shareToken, item.mtimeMs],
     );
-
     const alreadySeenDirect =
       !useBatchThumbCache || pendingFallback
         ? sharedSmallThumbCache.isDirectUrlLoaded(directUrl)
@@ -90,31 +96,19 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
     const longPressTimerRef = useRef<number | null>(null);
     const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
     const longPressFiredRef = useRef(false);
-    const thumbHashUrl = useMemo(
-      () => decodeThumbHashUrl(item.thumbhash),
-      [item.thumbhash],
-    );
+    const thumbHashUrl = useMemo(() => decodeThumbHashUrl(item.thumbhash), [item.thumbhash]);
 
     useEffect(() => {
       setDirectLoaded(sharedSmallThumbCache.isDirectUrlLoaded(directUrl));
     }, [directUrl]);
 
-    useEffect(() => {
-      return () => {
-        if (hoverTimerRef.current !== null) {
-          window.clearTimeout(hoverTimerRef.current);
-        }
-        if (longPressTimerRef.current !== null) {
-          window.clearTimeout(longPressTimerRef.current);
-        }
-      };
+    useEffect(() => () => {
+      clearTimer(hoverTimerRef);
+      clearTimer(longPressTimerRef);
     }, []);
 
     const cancelLongPress = useCallback(() => {
-      if (longPressTimerRef.current !== null) {
-        window.clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
+      clearTimer(longPressTimerRef);
       longPressStartRef.current = null;
     }, []);
 
@@ -128,6 +122,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       [directUrl],
     );
 
+    const canHoverVideo = item.mediaType === 'video' && !shareToken;
     const shouldUseDirectImg = !useBatchThumbCache || (!cachedBlobUrl && pendingFallback);
     const hasInstantImage = Boolean(cachedBlobUrl) || (shouldUseDirectImg && directLoaded);
 
@@ -135,89 +130,46 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       <div
         data-media-tile="true"
         draggable={!shareToken}
-        onMouseEnter={
-          item.mediaType === 'video' && !shareToken
-            ? () => {
-                if (hoverTimerRef.current !== null) {
-                  window.clearTimeout(hoverTimerRef.current);
-                }
-                hoverTimerRef.current = window.setTimeout(() => {
-                  setHoverPreview(true);
-                }, 280);
-              }
-            : undefined
-        }
-        onMouseLeave={
-          item.mediaType === 'video' && !shareToken
-            ? () => {
-                if (hoverTimerRef.current !== null) {
-                  window.clearTimeout(hoverTimerRef.current);
-                  hoverTimerRef.current = null;
-                }
-                setHoverPreview(false);
-              }
-            : undefined
-        }
-        onDragStart={
-          !shareToken && onDragStartItem
-            ? (e) => onDragStartItem(e, item.id)
-            : undefined
-        }
-        onContextMenu={
-          !shareToken && onContextMenuItem
-            ? (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (longPressFiredRef.current) return;
-                onContextMenuItem(e, item);
-              }
-            : undefined
-        }
-        onTouchStart={
-          !shareToken
-            ? (e) => {
-                if (e.touches.length !== 1 || selectionMode) {
-                  cancelLongPress();
-                  return;
-                }
-                longPressFiredRef.current = false;
-                longPressStartRef.current = {
-                  x: e.touches[0].clientX,
-                  y: e.touches[0].clientY,
-                };
-                if (longPressTimerRef.current !== null) {
-                  window.clearTimeout(longPressTimerRef.current);
-                }
-                longPressTimerRef.current = window.setTimeout(() => {
-                  longPressTimerRef.current = null;
-                  longPressFiredRef.current = true;
-                  if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-                    try {
-                      navigator.vibrate(12);
-                    } catch {
-                      // ignore unsupported vibrate
-                    }
-                  }
-                  onSelect(item.id, false);
-                }, 420);
-              }
-            : undefined
-        }
-        onTouchMove={
-          !shareToken
-            ? (e) => {
-                if (!longPressStartRef.current || e.touches.length !== 1) {
-                  cancelLongPress();
-                  return;
-                }
-                const dx = e.touches[0].clientX - longPressStartRef.current.x;
-                const dy = e.touches[0].clientY - longPressStartRef.current.y;
-                if (Math.hypot(dx, dy) > 10) {
-                  cancelLongPress();
-                }
-              }
-            : undefined
-        }
+        onMouseEnter={canHoverVideo ? () => {
+          clearTimer(hoverTimerRef);
+          hoverTimerRef.current = window.setTimeout(() => setHoverPreview(true), 280);
+        } : undefined}
+        onMouseLeave={canHoverVideo ? () => {
+          clearTimer(hoverTimerRef);
+          setHoverPreview(false);
+        } : undefined}
+        onDragStart={!shareToken && onDragStartItem ? (e) => onDragStartItem(e, item.id) : undefined}
+        onContextMenu={!shareToken && onContextMenuItem ? (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!longPressFiredRef.current) onContextMenuItem(e, item);
+        } : undefined}
+        onTouchStart={!shareToken ? (e) => {
+          if (e.touches.length !== 1 || selectionMode) {
+            cancelLongPress();
+            return;
+          }
+          longPressFiredRef.current = false;
+          longPressStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          clearTimer(longPressTimerRef);
+          longPressTimerRef.current = window.setTimeout(() => {
+            longPressTimerRef.current = null;
+            longPressFiredRef.current = true;
+            try {
+              if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(12);
+            } catch { /* ignore unsupported vibrate */ }
+            onSelect(item.id, false);
+          }, 420);
+        } : undefined}
+        onTouchMove={!shareToken ? (e) => {
+          if (!longPressStartRef.current || e.touches.length !== 1) {
+            cancelLongPress();
+            return;
+          }
+          const dx = e.touches[0].clientX - longPressStartRef.current.x;
+          const dy = e.touches[0].clientY - longPressStartRef.current.y;
+          if (Math.hypot(dx, dy) > 10) cancelLongPress();
+        } : undefined}
         onTouchEnd={!shareToken ? cancelLongPress : undefined}
         onTouchCancel={!shareToken ? cancelLongPress : undefined}
         className={`group absolute overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800 cursor-pointer select-none transition-transform duration-150 ${
@@ -227,12 +179,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
               ? 'ring-3 ring-blue-400 shadow-lg shadow-blue-500/25 z-10'
               : ''
         }`}
-        style={{
-          left: `${left}px`,
-          top: `${top}px`,
-          width: `${width}px`,
-          height: `${height}px`,
-        }}
+        style={{ left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` }}
         onClick={(e) => {
           if (longPressFiredRef.current) {
             longPressFiredRef.current = false;
@@ -251,12 +198,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           className="absolute inset-0 h-full w-full focus-visible:outline focus-visible:outline-4 focus-visible:outline-offset-[-4px] focus-visible:outline-blue-500"
         >
           {thumbHashUrl && !hasInstantImage && (
-            <img
-              src={thumbHashUrl}
-              alt=""
-              aria-hidden="true"
-              className="absolute inset-0 w-full h-full object-cover scale-105"
-            />
+            <img src={thumbHashUrl} alt="" aria-hidden="true" className="absolute inset-0 w-full h-full object-cover scale-105" />
           )}
 
           {cachedBlobUrl ? (
@@ -264,9 +206,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
               src={cachedBlobUrl}
               alt={item.filename}
               decoding="async"
-              onError={() => {
-                sharedSmallThumbCache.invalidateMedia(item.id);
-              }}
+              onError={() => sharedSmallThumbCache.invalidateMedia(item.id)}
               className="w-full h-full object-cover group-hover:brightness-95"
             />
           ) : shouldUseDirectImg ? (
@@ -279,9 +219,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
                 sharedSmallThumbCache.markDirectUrlLoaded(directUrl);
                 setDirectLoaded(true);
               }}
-              onError={() => {
-                setDirectLoaded(true);
-              }}
+              onError={() => setDirectLoaded(true)}
               className={`w-full h-full object-cover group-hover:brightness-95 ${
                 alreadySeenDirect
                   ? 'opacity-100'
@@ -293,14 +231,10 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           ) : null}
         </button>
 
-        {hoverPreview && item.mediaType === 'video' && !shareToken && (
+        {hoverPreview && canHoverVideo && (
           <video
             src={mediaVideoPreviewUrl(item.id, item.mtimeMs)}
-            autoPlay
-            muted
-            loop
-            playsInline
-            preload="auto"
+            autoPlay muted loop playsInline preload="auto"
             className="absolute inset-0 w-full h-full object-cover pointer-events-none"
           />
         )}
@@ -328,9 +262,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
 
         <div className="absolute top-2 right-2 flex items-center gap-1 pointer-events-none">
           {item.isMissing && (
-            <span className="px-1.5 rounded bg-black/70 text-white text-[10px]">
-              原片离线
-            </span>
+            <span className="px-1.5 rounded bg-black/70 text-white text-[10px]">原片离线</span>
           )}
           {item.hasLivePhoto && (
             <span className="px-1.5 py-0.5 rounded-full bg-black/55 text-white text-[10px] font-medium flex items-center gap-0.5 backdrop-blur-xs">
