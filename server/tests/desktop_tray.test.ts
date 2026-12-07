@@ -28,6 +28,30 @@ import {
   MACOS_APP_BUNDLE_NAME,
 } from '../../scripts/build-desktop.mjs';
 
+import { reusableRuntimeUrl } from '../src/services/listenerAddress.mjs';
+
+it('reopens only the saved listener address or the configured public HTTPS origin', (t) => {
+  for (const [host, url] of [
+    ['192.0.2.7', 'http://192.0.2.7:3840/'], ['::1', 'http://[::1]:3840/'],
+    ['0.0.0.0', 'http://127.0.0.1:3840/'], ['::', 'http://[::1]:3840/'],
+  ]) {
+    const saved = { host, port: 3840, openUrl: 'http://localhost:3840' };
+    assert.equal(reusableRuntimeUrl(saved, undefined), url);
+    assert.equal(reusableRuntimeUrl({ ...saved, localUrl: url }, undefined), url);
+    assert.equal(reusableRuntimeUrl({ ...saved, publicUrl: 'https://photos.example' }, 'https://photos.example/'), 'https://photos.example/');
+  }
+  t.mock.method(os, 'networkInterfaces', () => ({ wired: [{ address: '192.0.2.7', family: 'IPv4' }] }));
+  const wildcard = { host: '0.0.0.0', port: 3840, openUrl: 'https://192.0.2.7:3840/' };
+  assert.equal(reusableRuntimeUrl(wildcard, undefined), wildcard.openUrl);
+  assert.equal(reusableRuntimeUrl({ ...wildcard, host: '::' }, undefined), null);
+  assert.equal(reusableRuntimeUrl({ ...wildcard, openUrl: 'https://192.0.2.9:3840/' }, undefined), null);
+  t.mock.method(os, 'hostname', () => 'Studio.local');
+  const mdnsUrl = 'https://studio.local:3840';
+  const advertised = { ...wildcard, openUrl: mdnsUrl, mdnsUrl };
+  assert.equal(reusableRuntimeUrl(advertised, undefined), mdnsUrl + '/');
+  assert.equal(reusableRuntimeUrl({ ...advertised, host: '192.0.2.7' }, undefined), null);
+});
+
 const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../../', import.meta.url)),
 );
@@ -85,6 +109,12 @@ async function waitFor<T>(
     await new Promise((r) => setTimeout(r, stepMs));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+function fetchOwnerInfo(dataDir: string, port: number) {
+  return fetch(`http://127.0.0.1:${port}/api/system/info`, {
+    headers: { 'x-lumina-local-owner': fs.readFileSync(path.join(dataDir, '.owner-access'), 'utf8').trim() },
+  });
 }
 
 function terminateChildIfAlive(child: ChildProcess | null | undefined): void {
@@ -389,7 +419,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       60000,
     );
     assert.equal(running1.port, port);
-    assert.equal(running1.localUrl, `http://localhost:${port}`);
+    assert.equal(running1.localUrl, `http://127.0.0.1:${port}`);
     assert.equal(running1.autostart, false);
     const stderr = stderrChunks.join('').replace(
       /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n(?:\(Use \x60node --trace-warnings \.\.\.\x60 to show where the warning was created\)\r?\n)?/gm,
@@ -397,7 +427,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     );
     assert.equal(stderr, '');
 
-    const infoRes1 = await fetch(`http://127.0.0.1:${port}/api/system/info`);
+    const infoRes1 = await fetchOwnerInfo(dataDir, port);
     assert.equal(infoRes1.status, 200);
     const infoJson1 = (await infoRes1.json()) as { dataDir: string };
     assert.equal(infoJson1.dataDir, dataDir);
@@ -465,7 +495,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       20000,
     );
     assert.equal(running2.port, port);
-    const infoRes2 = await fetch(`http://127.0.0.1:${port}/api/system/info`);
+    const infoRes2 = await fetchOwnerInfo(dataDir, port);
     assert.equal(infoRes2.status, 200);
 
     // Quit cleanly via IPC
@@ -494,7 +524,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       60000,
     );
 
-    const res = await fetch(`http://127.0.0.1:${port}/api/system/info`);
+    const res = await fetchOwnerInfo(dataDir, port);
     assert.equal(res.status, 200);
 
     child.kill('SIGTERM');
@@ -701,5 +731,144 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       8000,
     );
     assert.equal(exitCode.code, 0);
+  });
+
+  it('terminates an in-flight build child on SIGTERM and enforces 0600 supervisor log permissions', async () => {
+    const miniProj = path.join(tmpRoot, 'build-abort-proj');
+    const miniDataDir = path.join(tmpRoot, 'build-abort-data');
+    const markerFile = path.join(tmpRoot, 'build-abort.pid');
+    for (const rel of [
+      'package.json',
+      'scripts/start.mjs',
+      'scripts/check-runtime.mjs',
+      'scripts/autostart.mjs',
+      'scripts/build-desktop.mjs',
+      'scripts/desktop-paths.mjs',
+      'scripts/bundled-runtime.mjs',
+      'server/src/services/listenerAddress.mjs',
+      'server/src/services/windowsDataDirectory.mjs',
+    ]) {
+      const dst = path.join(miniProj, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(fixtureDir, rel), dst);
+    }
+    fs.writeFileSync(
+      path.join(miniProj, 'scripts', 'build.mjs'),
+      `import fs from 'node:fs';\n` +
+        `fs.writeFileSync(${JSON.stringify(markerFile)}, String(process.pid));\n` +
+        `setInterval(() => {}, 1000);\n`,
+      'utf8',
+    );
+
+    const supProc = spawn(
+      process.execPath,
+      [path.join(miniProj, 'scripts', 'start.mjs'), '--no-tray', '--no-open'],
+      {
+        cwd: miniProj,
+        env: fixtureEnv(miniDataDir),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    spawned.push(supProc);
+
+    let buildPid = 0;
+    try {
+      const pidText = await waitFor(
+        () => (fs.existsSync(markerFile) ? fs.readFileSync(markerFile, 'utf8').trim() || null : null),
+        8000,
+        50,
+      );
+      buildPid = Number(pidText);
+      assert.ok(Number.isInteger(buildPid) && buildPid > 0);
+
+      supProc.kill('SIGTERM');
+      const exitStatus = await waitFor(
+        () =>
+          supProc.exitCode !== null || supProc.signalCode !== null
+            ? { code: supProc.exitCode, signal: supProc.signalCode }
+            : null,
+        8000,
+        50,
+      );
+      assert.equal(exitStatus.code, 0);
+
+      const buildGone = await waitFor(() => {
+        try {
+          process.kill(buildPid, 0);
+          return false;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === 'ESRCH';
+        }
+      }, 3000, 50);
+      assert.equal(buildGone, true);
+
+      if (process.platform !== 'win32') {
+        const logStat = fs.statSync(path.join(miniDataDir, 'logs', 'server.log'));
+        assert.equal(logStat.mode & 0o777, 0o600);
+      }
+    } finally {
+      if (buildPid > 0) {
+        try {
+          process.kill(buildPid, 'SIGKILL');
+        } catch {
+          // already terminated
+        }
+      }
+    }
+  });
+
+  it('builds consistent Linux tray menu specs across states and tolerates non-dict lanAddresses', () => {
+    let pythonBin: string | null = null;
+    for (const candidate of [
+      '/usr/bin/python3',
+      '/usr/local/bin/python3',
+      '/Library/Frameworks/Python.framework/Versions/Current/bin/python3',
+    ]) {
+      if (fs.existsSync(candidate)) {
+        pythonBin = candidate;
+        break;
+      }
+    }
+    if (!pythonBin) return;
+
+    const linuxTrayScript = path.join(fixtureDir, 'desktop', 'linux', 'lumina-tray.py');
+    const out = execFileSync(
+      pythonBin,
+      [
+        '-B',
+        '-c',
+        `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('lumina_tray', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+s = mod.TrayState()
+starting = mod.build_menu_spec(s)
+assert starting[0] == ('disabled', '◐ 正在启动相册服务...')
+assert any(item[0] == 'action' and item[2] == 'open' and item[4] is False for item in starting)
+s.apply({
+  'status': 'running',
+  'port': 3840,
+  'openUrl': 'http://127.0.0.1:3840',
+  'localUrl': 'http://127.0.0.1:3840',
+  'publicUrl': 'https://photos.example',
+  'lanUrl': 'http://192.168.1.5:3840',
+  'tailscaleUrl': 'http://100.64.0.1:3840',
+  'lanAddresses': ['malformed-entry'],
+  'dataDir': '/tmp/data',
+  'autostart': True,
+})
+running = mod.build_menu_spec(s)
+assert running[0] == ('disabled', '● 自己用的一个相册 · 运行中 (端口 3840)')
+assert any(item[0] == 'copy' and '192.168.1.5:3840' in item[1] for item in running)
+assert any(item[0] == 'check' and item[3] is True for item in running)
+s.apply({'status': 'error', 'error': 'x' * 90})
+err_spec = mod.build_menu_spec(s)
+assert err_spec[1][1].startswith('  原因: ') and err_spec[1][1].endswith('...')
+print('OK')`,
+        linuxTrayScript,
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    assert.equal(out.trim(), 'OK');
   });
 });

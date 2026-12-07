@@ -154,10 +154,10 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
 
   private func startReadingHandle(_ handle: FileHandle, supervisor: Process? = nil) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      defer { try? handle.close() }
       var buffer = Data()
       while true {
-        let chunk = handle.availableData
-        if chunk.isEmpty {
+        guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else {
           DispatchQueue.main.async {
             self?.handleInputEof()
           }
@@ -175,16 +175,19 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
             }
           }
         }
+        if buffer.count > 262_144 {
+          buffer.removeAll(keepingCapacity: false)
+        }
       }
     }
   }
 
   private func startReadingStderr(_ handle: FileHandle, supervisor: Process) {
     DispatchQueue.global(qos: .utility).async { [weak self] in
+      defer { try? handle.close() }
       var rawBuffer = Data()
       while true {
-        let chunk = handle.availableData
-        if chunk.isEmpty { break }
+        guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else { break }
         rawBuffer.append(chunk)
         if rawBuffer.count > 8192 {
           rawBuffer = Data(rawBuffer.suffix(8192))
@@ -217,7 +220,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
 
     if let status = msg.status { currentStatus = status }
     if let port = msg.port { currentPort = port }
-    currentOpenUrl = msg.openUrl ?? msg.url ?? currentOpenUrl
+    currentOpenUrl = msg.openUrl ?? msg.url
     currentLocalUrl = msg.localUrl
     currentLanUrl = msg.lanUrl
     currentMdnsUrl = msg.mdnsUrl
@@ -544,16 +547,8 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
   }
 
   private func resolveProjectDir(config: BundleConfig?) -> String? {
-    if let envDir = ProcessInfo.processInfo.environment["LUMINA_PROJECT_DIR"],
-       hasStartScript(envDir) {
-      return envDir
-    }
-    let bundleParent = URL(fileURLWithPath: Bundle.main.bundlePath).deletingLastPathComponent().path
-    if hasStartScript(bundleParent) {
-      return bundleParent
-    }
-    if let cfgDir = config?.projectDir, hasStartScript(cfgDir) {
-      return cfgDir
+    if let dir = config?.projectDir, (dir as NSString).isAbsolutePath, hasStartScript(dir) {
+      return dir
     }
     return nil
   }
@@ -691,13 +686,11 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     supervisorProcess = proc
     supervisorWriteHandle = inPipe.fileHandleForWriting
 
-    startReadingHandle(outPipe.fileHandleForReading, supervisor: proc)
-    startReadingStderr(errPipe.fileHandleForReading, supervisor: proc)
-
     proc.terminationHandler = { [weak self] finishedProc in
       DispatchQueue.main.async {
         guard let self, self.supervisorProcess === finishedProc else { return }
         self.supervisorProcess = nil
+        try? self.supervisorWriteHandle?.close()
         self.supervisorWriteHandle = nil
         if self.isQuitting || finishedProc.terminationStatus == 0 {
           NSApp.terminate(nil)
@@ -718,11 +711,20 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     do {
       try proc.run()
     } catch {
+      try? inPipe.fileHandleForWriting.close()
+      try? outPipe.fileHandleForReading.close()
+      try? errPipe.fileHandleForReading.close()
+      supervisorProcess = nil
+      supervisorWriteHandle = nil
       showFatalAlert(
         title: "无法启动相册后台进程",
         message: error.localizedDescription
       )
+      return
     }
+
+    startReadingHandle(outPipe.fileHandleForReading, supervisor: proc)
+    startReadingStderr(errPipe.fileHandleForReading, supervisor: proc)
   }
 }
 

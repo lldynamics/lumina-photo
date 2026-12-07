@@ -74,6 +74,7 @@ try {
     'server/package.json', 'server/package-lock.json', 'scripts/start.mjs',
     'scripts/autostart.mjs', 'scripts/build-desktop.mjs', 'scripts/bundled-runtime.mjs',
     'scripts/check-runtime.mjs', 'scripts/desktop-paths.mjs', 'server/src/services/windowsDataDirectory.mjs',
+    'server/src/services/listenerAddress.mjs',
   ], project, app);
   fs.writeFileSync(path.join(app, 'BUILD_COMMIT'), `${commit}\n`);
   fs.cpSync(path.join(project, 'server', 'dist'), path.join(app, 'server', 'dist'), {
@@ -95,7 +96,7 @@ try {
   fs.writeFileSync(path.join(archiveRoot, '使用说明.txt'), [
     `Lumina Photo v${version} · Apple Silicon · macOS ${minimumMacOS}+`,
     '解压后打开「自己用的一个相册.app」。首次启动需要联网安装依赖。',
-    '安装依赖后可以离线启动。默认仅本机访问，地址为 http://localhost:3840。',
+    '安装依赖后可以离线启动。默认仅本机访问，请打开托盘显示的地址。首次本机登录使用数据目录中的 .owner-access 凭据。',
     '此下载包使用 ad-hoc 签名，首次打开的说明见 GitHub Releases。',
     `源码 https://github.com/lldynamics/lumina-photo/tree/${commit}`,
     `随包提供 Node.js ${nodeVersion}，发行源码 https://nodejs.org/dist/${nodeVersion}/`,

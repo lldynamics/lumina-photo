@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 
 EXIT_UNAVAILABLE = 75
+MAX_LINE_BYTES = 262_144
 
 
 def has_display() -> bool:
@@ -129,7 +130,7 @@ class TrayState:
             self.status = msg["status"]
         if msg.get("port") is not None:
             self.port = msg["port"]
-        self.open_url = msg.get("openUrl") or msg.get("url") or self.open_url
+        self.open_url = msg.get("openUrl") or msg.get("url")
         self.local_url = msg.get("localUrl")
         self.lan_url = msg.get("lanUrl")
         self.mdns_url = msg.get("mdnsUrl")
@@ -170,6 +171,74 @@ class TrayState:
         return None
 
 
+def build_menu_spec(state: TrayState) -> list[tuple]:
+    entries: list[tuple] = [("disabled", state.status_title())]
+    sub = state.subtitle()
+    if sub:
+        entries.append(("disabled", sub))
+    if state.copied_feedback:
+        entries.append(("disabled", f"✓ {state.copied_feedback}"))
+
+    entries.append(("separator",))
+    entries.append(
+        (
+            "action",
+            "打开相册",
+            "open",
+            None,
+            state.status == "running" and bool(state.open_url) and not state.quitting,
+        )
+    )
+
+    if state.local_url:
+        entries.append(
+            ("copy", f"复制本机地址 ({state.local_url})", state.local_url, "已复制本机地址", not state.quitting)
+        )
+
+    remote_added = False
+    if state.public_url:
+        remote_added = True
+        entries.append(
+            ("copy", f"复制公网地址 ({state.public_url})", state.public_url, "已复制公网地址", not state.quitting)
+        )
+
+    if state.lan_url:
+        remote_added = True
+        first_lan = state.lan_addresses[0] if state.lan_addresses else None
+        iface = first_lan.get("interfaceName") if isinstance(first_lan, dict) else None
+        suffix = f" · {iface}" if iface else ""
+        entries.append(
+            ("copy", f"复制局域网地址 ({state.lan_url}{suffix})", state.lan_url, "已复制局域网地址", not state.quitting)
+        )
+    elif state.mdns_url:
+        remote_added = True
+        entries.append(
+            ("copy", f"复制局域网域名 ({state.mdns_url})", state.mdns_url, "已复制局域网域名", not state.quitting)
+        )
+
+    if state.tailscale_url:
+        remote_added = True
+        entries.append(
+            ("copy", f"复制 Tailscale 地址 ({state.tailscale_url})", state.tailscale_url, "已复制 Tailscale 地址", not state.quitting)
+        )
+
+    if state.status == "running" and not remote_added:
+        entries.append(("disabled", "  局域网未开放（当前仅限本机访问）"))
+
+    entries.extend(
+        [
+            ("separator",),
+            ("check", "开机自动启动", "toggleAutostart", state.autostart, not state.quitting),
+            ("action", "打开数据目录", "openDataDir", None, not state.quitting and bool(state.data_dir)),
+            ("action", "查看运行日志", "openLogs", None, not state.quitting),
+            ("separator",),
+            ("action", "重启服务", "restart", None, not state.quitting),
+            ("action", "退出相册", "quit", None, not state.quitting),
+        ]
+    )
+    return entries
+
+
 def send_action(payload: dict) -> None:
     try:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -182,10 +251,16 @@ def start_stdin_reader(on_message, on_eof) -> None:
     def reader() -> None:
         try:
             while True:
-                line = sys.stdin.readline()
+                line = sys.stdin.readline(MAX_LINE_BYTES + 1)
                 if line == "":
                     on_eof()
                     return
+                if len(line) > MAX_LINE_BYTES and not line.endswith("\n"):
+                    while True:
+                        rest = sys.stdin.readline(MAX_LINE_BYTES)
+                        if rest == "" or rest.endswith("\n"):
+                            break
+                    continue
                 text = line.strip()
                 if not text:
                     continue
@@ -267,123 +342,58 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
             item.connect("activate", lambda *_: cb())
         menu.append(item)
 
+    def on_restart():
+        state.status = "restarting"
+        rebuild_menu()
+        send_action({"action": "restart"})
+
+    def on_quit():
+        if state.quitting:
+            return
+        state.quitting = True
+        rebuild_menu()
+        send_action({"action": "quit"})
+        GLib.timeout_add(800, lambda: (Gtk.main_quit(), False)[1])
+
+    def dispatch_action(action: str) -> None:
+        if action == "restart":
+            on_restart()
+        elif action == "quit":
+            on_quit()
+        else:
+            send_action({"action": action})
+
     def rebuild_menu() -> None:
         updating["flag"] = True
         try:
             for child in menu.get_children():
                 menu.remove(child)
 
-            add_disabled(state.status_title())
-            sub = state.subtitle()
-            if sub:
-                add_disabled(sub)
-            if state.copied_feedback:
-                add_disabled(f"✓ {state.copied_feedback}")
-
-            menu.append(Gtk.SeparatorMenuItem())
-
-            add_action(
-                "打开相册",
-                lambda: send_action({"action": "open"}),
-                enabled=(state.status == "running" and bool(state.open_url) and not state.quitting),
-            )
-
-            if state.local_url:
-                local_url = state.local_url
-                add_action(
-                    f"复制本机地址 ({local_url})",
-                    lambda u=local_url: copy_url(u, "已复制本机地址"),
-                    enabled=not state.quitting,
-                )
-
-            remote_added = False
-            if state.public_url:
-                remote_added = True
-                pub_url = state.public_url
-                add_action(
-                    f"复制公网地址 ({pub_url})",
-                    lambda u=pub_url: copy_url(u, "已复制公网地址"),
-                    enabled=not state.quitting,
-                )
-
-            if state.lan_url:
-                remote_added = True
-                lan_url = state.lan_url
-                iface = (
-                    state.lan_addresses[0].get("interfaceName")
-                    if state.lan_addresses
-                    else None
-                )
-                suffix = f" · {iface}" if iface else ""
-                add_action(
-                    f"复制局域网地址 ({lan_url}{suffix})",
-                    lambda u=lan_url: copy_url(u, "已复制局域网地址"),
-                    enabled=not state.quitting,
-                )
-            elif state.mdns_url:
-                remote_added = True
-                mdns_url = state.mdns_url
-                add_action(
-                    f"复制局域网域名 ({mdns_url})",
-                    lambda u=mdns_url: copy_url(u, "已复制局域网域名"),
-                    enabled=not state.quitting,
-                )
-
-            if state.tailscale_url:
-                remote_added = True
-                ts_url = state.tailscale_url
-                add_action(
-                    f"复制 Tailscale 地址 ({ts_url})",
-                    lambda u=ts_url: copy_url(u, "已复制 Tailscale 地址"),
-                    enabled=not state.quitting,
-                )
-
-            if state.status == "running" and not remote_added:
-                add_disabled("  局域网未开放（当前仅限本机访问）")
-
-            menu.append(Gtk.SeparatorMenuItem())
-
-            autostart_item = Gtk.CheckMenuItem(label="开机自动启动")
-            autostart_item.set_active(state.autostart)
-            autostart_item.set_sensitive(not state.quitting)
-
             def on_toggle_autostart(*_):
                 if updating["flag"]:
                     return
                 send_action({"action": "toggleAutostart"})
 
-            autostart_item.connect("toggled", on_toggle_autostart)
-            menu.append(autostart_item)
+            for spec in build_menu_spec(state):
+                kind = spec[0]
+                if kind == "disabled":
+                    add_disabled(spec[1])
+                elif kind == "separator":
+                    menu.append(Gtk.SeparatorMenuItem())
+                elif kind == "copy":
+                    _, label, url, feedback, enabled = spec
+                    add_action(label, lambda u=url, fb=feedback: copy_url(u, fb), enabled=enabled)
+                elif kind == "check":
+                    _, label, _action, checked, enabled = spec
+                    autostart_item = Gtk.CheckMenuItem(label=label)
+                    autostart_item.set_active(bool(checked))
+                    autostart_item.set_sensitive(enabled)
+                    autostart_item.connect("toggled", on_toggle_autostart)
+                    menu.append(autostart_item)
+                elif kind == "action":
+                    _, label, action, _extra, enabled = spec
+                    add_action(label, lambda a=action: dispatch_action(a), enabled=enabled)
 
-            add_action(
-                "打开数据目录",
-                lambda: send_action({"action": "openDataDir"}),
-                enabled=(not state.quitting and bool(state.data_dir)),
-            )
-            add_action(
-                "查看运行日志",
-                lambda: send_action({"action": "openLogs"}),
-                enabled=not state.quitting,
-            )
-
-            menu.append(Gtk.SeparatorMenuItem())
-
-            def on_restart():
-                state.status = "restarting"
-                rebuild_menu()
-                send_action({"action": "restart"})
-
-            add_action("重启服务", on_restart, enabled=not state.quitting)
-
-            def on_quit():
-                if state.quitting:
-                    return
-                state.quitting = True
-                rebuild_menu()
-                send_action({"action": "quit"})
-                GLib.timeout_add(800, lambda: (Gtk.main_quit(), False)[1])
-
-            add_action("退出相册", on_quit, enabled=not state.quitting)
             menu.show_all()
 
             if status_icon is not None:
@@ -452,13 +462,16 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
     tray.show()
 
     def copy_url(url: str, feedback: str) -> None:
-        try:
-            cb = app.clipboard()
-            if cb is not None:
-                cb.setText(url)
-            else:
-                send_action({"action": "copyUrl", "url": url})
-        except Exception:
+        copied = False
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            try:
+                cb = app.clipboard()
+                if cb is not None:
+                    cb.setText(url)
+                    copied = True
+            except Exception:
+                copied = False
+        if not copied:
             send_action({"action": "copyUrl", "url": url})
         state.copied_feedback = feedback
         rebuild_menu()
@@ -487,116 +500,47 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
         actions_ref.append(act)
         menu.addAction(act)
 
+    def on_restart():
+        state.status = "restarting"
+        rebuild_menu()
+        send_action({"action": "restart"})
+
+    def on_quit():
+        if state.quitting:
+            return
+        state.quitting = True
+        rebuild_menu()
+        send_action({"action": "quit"})
+        QtCore.QTimer.singleShot(800, app.quit)
+
+    def dispatch_action(action: str) -> None:
+        if action == "restart":
+            on_restart()
+        elif action == "quit":
+            on_quit()
+        else:
+            send_action({"action": action})
+
     def rebuild_menu() -> None:
         menu.clear()
         actions_ref.clear()
-
-        add_disabled(state.status_title())
         tray.setToolTip(state.status_title())
-        sub = state.subtitle()
-        if sub:
-            add_disabled(sub)
-        if state.copied_feedback:
-            add_disabled(f"✓ {state.copied_feedback}")
 
-        menu.addSeparator()
-
-        add_action(
-            "打开相册",
-            lambda: send_action({"action": "open"}),
-            enabled=(state.status == "running" and bool(state.open_url) and not state.quitting),
-        )
-
-        if state.local_url:
-            local_url = state.local_url
-            add_action(
-                f"复制本机地址 ({local_url})",
-                lambda u=local_url: copy_url(u, "已复制本机地址"),
-                enabled=not state.quitting,
-            )
-
-        remote_added = False
-        if state.public_url:
-            remote_added = True
-            pub_url = state.public_url
-            add_action(
-                f"复制公网地址 ({pub_url})",
-                lambda u=pub_url: copy_url(u, "已复制公网地址"),
-                enabled=not state.quitting,
-            )
-
-        if state.lan_url:
-            remote_added = True
-            lan_url = state.lan_url
-            iface = (
-                state.lan_addresses[0].get("interfaceName")
-                if state.lan_addresses
-                else None
-            )
-            suffix = f" · {iface}" if iface else ""
-            add_action(
-                f"复制局域网地址 ({lan_url}{suffix})",
-                lambda u=lan_url: copy_url(u, "已复制局域网地址"),
-                enabled=not state.quitting,
-            )
-        elif state.mdns_url:
-            remote_added = True
-            mdns_url = state.mdns_url
-            add_action(
-                f"复制局域网域名 ({mdns_url})",
-                lambda u=mdns_url: copy_url(u, "已复制局域网域名"),
-                enabled=not state.quitting,
-            )
-
-        if state.tailscale_url:
-            remote_added = True
-            ts_url = state.tailscale_url
-            add_action(
-                f"复制 Tailscale 地址 ({ts_url})",
-                lambda u=ts_url: copy_url(u, "已复制 Tailscale 地址"),
-                enabled=not state.quitting,
-            )
-
-        if state.status == "running" and not remote_added:
-            add_disabled("  局域网未开放（当前仅限本机访问）")
-
-        menu.addSeparator()
-
-        add_action(
-            "开机自动启动",
-            lambda: send_action({"action": "toggleAutostart"}),
-            enabled=not state.quitting,
-            checked=state.autostart,
-        )
-        add_action(
-            "打开数据目录",
-            lambda: send_action({"action": "openDataDir"}),
-            enabled=(not state.quitting and bool(state.data_dir)),
-        )
-        add_action(
-            "查看运行日志",
-            lambda: send_action({"action": "openLogs"}),
-            enabled=not state.quitting,
-        )
-
-        menu.addSeparator()
-
-        def on_restart():
-            state.status = "restarting"
-            rebuild_menu()
-            send_action({"action": "restart"})
-
-        add_action("重启服务", on_restart, enabled=not state.quitting)
-
-        def on_quit():
-            if state.quitting:
-                return
-            state.quitting = True
-            rebuild_menu()
-            send_action({"action": "quit"})
-            QtCore.QTimer.singleShot(800, app.quit)
-
-        add_action("退出相册", on_quit, enabled=not state.quitting)
+        for spec in build_menu_spec(state):
+            kind = spec[0]
+            if kind == "disabled":
+                add_disabled(spec[1])
+            elif kind == "separator":
+                menu.addSeparator()
+            elif kind == "copy":
+                _, label, url, feedback, enabled = spec
+                add_action(label, lambda u=url, fb=feedback: copy_url(u, fb), enabled=enabled)
+            elif kind == "check":
+                _, label, action, checked, enabled = spec
+                add_action(label, lambda a=action: dispatch_action(a), enabled=enabled, checked=bool(checked))
+            elif kind == "action":
+                _, label, action, _extra, enabled = spec
+                add_action(label, lambda a=action: dispatch_action(a), enabled=enabled)
 
     def on_msg(msg: dict) -> None:
         ctrl = state.apply(msg)
@@ -614,13 +558,18 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
         lambda: bridge.eof_signal.emit(),
     )
 
-    signal.signal(signal.SIGINT, lambda *_: bridge.eof_signal.emit())
-    signal.signal(signal.SIGTERM, lambda *_: bridge.eof_signal.emit())
+    stop_requested = [False]
 
-    # Periodic no-op timer lets Python process POSIX signals while Qt's C++ event loop is idle.
+    def handle_stop_signal(*_):
+        stop_requested[0] = True
+
+    signal.signal(signal.SIGINT, handle_stop_signal)
+    signal.signal(signal.SIGTERM, handle_stop_signal)
+
+    # Periodic check lets Python process POSIX signals safely without emitting Qt signals from signal context.
     signal_timer = QtCore.QTimer()
-    signal_timer.timeout.connect(lambda: None)
-    signal_timer.start(500)
+    signal_timer.timeout.connect(lambda: app.quit() if stop_requested[0] else None)
+    signal_timer.start(200)
 
     return app.exec()
 

@@ -1,4 +1,6 @@
+import { browserAddressForListener, reusableRuntimeUrl } from '../server/src/services/listenerAddress.mjs';
 import { assertPrivateWindowsDataDirectory } from '../server/src/services/windowsDataDirectory.mjs';
+import crypto from 'node:crypto';
 import { fork, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -120,10 +122,7 @@ function canConnectTcp(host, port, timeoutMs = 450) {
       sock.once('error', () => done(false));
     });
 
-  if (raw === '::') {
-    return trySingle('127.0.0.1').then((ok) => (ok ? true : trySingle('::1')));
-  }
-  const primary = !raw || raw === '0.0.0.0' ? '127.0.0.1' : raw;
+  const primary = browserAddressForListener(raw) ?? raw;
   return trySingle(primary);
 }
 
@@ -241,29 +240,6 @@ function checkRuntimeAlreadyRunning(runtimePath) {
   }
 }
 
-function reusableRuntimeUrl(info, bindHost) {
-  const publicOrigin = process.env.LUMINA_PUBLIC_ORIGIN;
-  const normalizedHost = normalizeHost(bindHost);
-  for (const value of [info.openUrl, info.publicUrl, info.localUrl]) {
-    if (typeof value !== 'string') continue;
-    let url;
-    try { url = new URL(value); } catch { continue; }
-    if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) continue;
-    if (url.protocol === 'https:' && url.origin === publicOrigin) return url.href;
-    if (!['http:', 'https:'].includes(url.protocol)) continue;
-    const hostBare = normalizeHost(url.hostname);
-    const isAllowedHost =
-      ['localhost', '127.0.0.1', '::1'].includes(hostBare) ||
-      (normalizedHost &&
-        normalizedHost !== '0.0.0.0' &&
-        normalizedHost !== '::' &&
-        hostBare === normalizedHost);
-    if (!isAllowedHost) continue;
-    if (Number(url.port || (url.protocol === 'https:' ? 443 : 80)) === info.port) return url.href;
-  }
-  return null;
-}
-
 function resolveRuntimeProbeHost(info, configuredHost) {
   const recordedHost = normalizeHost(info.host);
   // Browser URLs may point to a reverse proxy. Probe the service's saved bind address.
@@ -340,7 +316,10 @@ async function main() {
   // Restrict newly created private data before creating logs or starting the server.
   fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
   rotateLogIfNeeded(logFile);
-  const logStream = fs.createWriteStream(logFile, { flags: 'a' });
+  const logStream = fs.createWriteStream(logFile, { flags: 'a', mode: 0o600 });
+  logStream.on('error', () => {
+    // ignore log write errors so supervisor never crashes on disk issues
+  });
 
   const writeLog = (chunk) => {
     try {
@@ -358,6 +337,20 @@ async function main() {
     }
   };
 
+  const closeLogStream = () =>
+    new Promise((resolve) => {
+      if (logStream.destroyed || logStream.writableEnded) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 500);
+      timer.unref();
+      logStream.end(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
   const existing = checkRuntimeAlreadyRunning(runtimeFile);
   if (existing && Number.isInteger(existing.port) && existing.port > 0 && existing.port <= 65535) {
     const probeHost = resolveRuntimeProbeHost(existing, configuredHost);
@@ -366,7 +359,7 @@ async function main() {
       existing.port,
     );
     if (reachable) {
-      const targetUrl = reusableRuntimeUrl(existing, probeHost);
+      const targetUrl = reusableRuntimeUrl(existing, process.env.LUMINA_PUBLIC_ORIGIN);
       if (opts.openOnReady && targetUrl) {
         openExternalTarget(targetUrl);
       }
@@ -377,12 +370,13 @@ async function main() {
       } else {
         logSupervisor(`自己用的一个相册 已在运行: ${targetUrl}`);
       }
-      await new Promise((r) => logStream.end(r));
+      await closeLogStream();
       return;
     }
   }
 
   let trayChild = null;
+  let buildChild = null;
   let serverChild = null;
   let shuttingDown = false;
   const installController = new AbortController();
@@ -428,21 +422,23 @@ async function main() {
     }
   };
 
+  let boundHost = configuredHost;
   const writeRuntimeFile = () => {
     if (!serverChild?.pid || !state.port) return;
+    const tmp = `${runtimeFile}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     try {
-      const tmp = `${runtimeFile}.${process.pid}.tmp`;
       fs.writeFileSync(
         tmp,
         JSON.stringify(
           {
             supervisorPid: process.pid,
             serverPid: serverChild.pid,
-            host: configuredHost,
+            host: boundHost,
             port: state.port,
             openUrl: state.openUrl,
             localUrl: state.localUrl,
             publicUrl: state.publicUrl,
+            mdnsUrl: state.mdnsUrl,
             startedAt: new Date().toISOString(),
           },
           null,
@@ -452,19 +448,64 @@ async function main() {
       );
       fs.renameSync(tmp, runtimeFile);
     } catch {
-      // ignore runtime file errors
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
     }
   };
 
   const removeRuntimeFileIfOwned = () => {
+    let fd;
+    let owned = false;
     try {
-      if (!fs.existsSync(runtimeFile)) return;
-      const info = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'));
-      if (info?.supervisorPid === process.pid) {
-        fs.rmSync(runtimeFile, { force: true });
+      fd = fs.openSync(
+        runtimeFile,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+      );
+      const st = fs.fstatSync(fd);
+      if (st.isFile() && st.size <= 16 * 1024) {
+        const info = JSON.parse(fs.readFileSync(fd, 'utf8'));
+        owned = info?.supervisorPid === process.pid;
       }
     } catch {
+      // ignore missing or non-regular runtime file
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+    if (owned) {
+      try {
+        fs.rmSync(runtimeFile, { force: true });
+      } catch {
+        // ignore removal failure
+      }
+    }
+  };
+
+  const stopTrayChild = async () => {
+    const tray = trayChild;
+    trayChild = null;
+    if (!tray || tray.exitCode !== null || tray.signalCode !== null) return;
+    try {
+      tray.stdin?.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
+    } catch {
       // ignore
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    if (tray.exitCode === null && tray.signalCode === null) {
+      try {
+        tray.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      await waitForChildExit(tray, 1500);
     }
   };
 
@@ -515,7 +556,7 @@ async function main() {
 
     if (action === 'openLogs') {
       try {
-        fs.closeSync(fs.openSync(logFile, 'a'));
+        fs.closeSync(fs.openSync(logFile, 'a', 0o600));
         openExternalTarget(logFile);
       } catch (err) {
         logSupervisor(
@@ -643,6 +684,8 @@ async function main() {
     state.error = null;
     pushState();
 
+    if (shuttingDown) return;
+
     await new Promise((resolve, reject) => {
       const proc = spawn(
         process.execPath,
@@ -653,14 +696,24 @@ async function main() {
           env: process.env,
         },
       );
+      buildChild = proc;
       let errTail = '';
       proc.stdout?.on('data', (d) => writeLog(d));
       proc.stderr?.on('data', (d) => {
         writeLog(d);
         errTail = (errTail + d.toString('utf8')).slice(-2000);
       });
-      proc.on('error', reject);
+      proc.on('error', (err) => {
+        if (buildChild === proc) buildChild = null;
+        if (shuttingDown) resolve();
+        else reject(err);
+      });
       proc.on('exit', (code) => {
+        if (buildChild === proc) buildChild = null;
+        if (shuttingDown) {
+          resolve();
+          return;
+        }
         if (code === 0) {
           buildHasRun = true;
           resolve();
@@ -728,8 +781,9 @@ async function main() {
     child.on('message', (msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'ready') {
+        boundHost = msg.host;
         const primaryUrl =
-          msg.publicUrl ?? msg.localUrl ?? msg.mdnsUrl ?? msg.lanUrl ?? null;
+          msg.publicUrl ?? msg.localUrl ?? msg.lanUrl ?? msg.tailscaleUrl ?? (msg.tlsEnabled ? msg.mdnsUrl : null);
         state.status = 'running';
         state.port = msg.port ?? requestedPort;
         state.openUrl = primaryUrl;
@@ -779,20 +833,8 @@ async function main() {
       pushState();
 
       if (!opts.managedByTray) {
-        if (trayChild) {
-          try {
-            trayChild.stdin?.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
-          } catch {
-            // ignore
-          }
-          await new Promise((r) => setTimeout(r, 150));
-          try {
-            trayChild.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
-        }
-        await new Promise((r) => logStream.end(r));
+        await stopTrayChild();
+        await closeLogStream();
         process.exit(code ?? 1);
       }
     });
@@ -839,6 +881,16 @@ async function main() {
       await runtimePreparation.catch(() => {});
     }
 
+    const activeBuild = buildChild;
+    if (activeBuild && activeBuild.exitCode === null && activeBuild.signalCode === null) {
+      try {
+        activeBuild.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      await waitForChildExit(activeBuild, 4000);
+    }
+
     const child = serverChild;
     if (child && child.exitCode === null && child.signalCode === null) {
       try {
@@ -850,22 +902,8 @@ async function main() {
     }
 
     removeRuntimeFileIfOwned();
-
-    if (trayChild) {
-      try {
-        trayChild.stdin?.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
-      } catch {
-        // ignore
-      }
-      await new Promise((r) => setTimeout(r, 150));
-      try {
-        trayChild.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }
-
-    await new Promise((r) => logStream.end(r));
+    await stopTrayChild();
+    await closeLogStream();
     process.exit(exitCode);
   };
 
@@ -892,7 +930,8 @@ async function main() {
     state.error = msg;
     pushState();
     if (!opts.managedByTray) {
-      await new Promise((r) => logStream.end(r));
+      await stopTrayChild();
+      await closeLogStream();
       process.exit(1);
     }
   }
