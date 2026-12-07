@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Album, CalendarClock, CheckCircle2, CheckSquare, Columns2, Download, FolderInput,
-  FolderPlus, Heart, HeartOff, Layers, Menu, RefreshCw, RotateCcw, Search,
+  Heart, HeartOff, Layers, Menu, RefreshCw, RotateCcw, Search,
   Share2, SlidersHorizontal, Sparkles, Star, Tag, Trash2, Upload, X,
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
@@ -11,14 +11,16 @@ import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
 import type { MediaType } from '../lib/types';
 import { DensitySelector } from './shared/DensitySelector';
+import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerContent } from './shared/SelectionPickers';
+import { SegmentedControl } from './shared/ui';
 
 const ACTION_BTN =
   'px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1';
 
-const MEDIA_OPTS: Array<{ label: string; val: MediaType | undefined }> = [
-  { label: '全部', val: undefined },
-  { label: '照片', val: 'photo' },
-  { label: '视频', val: 'video' },
+const MEDIA_OPTS: ReadonlyArray<{ id: 'all' | MediaType; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'photo', label: '照片' },
+  { id: 'video', label: '视频' },
 ];
 
 export const TopBar: React.FC = () => {
@@ -32,6 +34,7 @@ export const TopBar: React.FC = () => {
   const [activePopover, setActivePopover] = useState<'move' | 'album' | 'tag' | 'rate' | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const activeFilterCount = (nav.mediaTypeFilter ? 1 : 0) + (nav.minRating >= 4 ? 1 : 0) + (nav.screenshotsOnly ? 1 : 0);
+  const actionClusterRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!mobileFiltersOpen) return;
@@ -39,12 +42,6 @@ export const TopBar: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileFiltersOpen]);
-
-  const actionClusterRef = useRef<HTMLDivElement | null>(null);
-  const [moveMode, setMoveMode] = useState<'move' | 'copy'>('move');
-  const [tagMode, setTagMode] = useState<'add' | 'remove'>('add');
-  const [newSubName, setNewSubName] = useState('');
-  const [newTagInput, setNewTagInput] = useState('');
 
   useEffect(() => {
     if (!activePopover) return;
@@ -112,42 +109,18 @@ export const TopBar: React.FC = () => {
                   <FolderInput className="w-3.5 h-3.5" />移动到文件夹
                 </button>
                 {activePopover === 'move' && (
-                  <div className="absolute right-0 mt-1.5 w-72 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-2xl p-2.5 z-50 space-y-2">
-                    <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg text-[11px]">
-                      {(['move', 'copy'] as const).map((m) => (
-                        <button key={m} type="button" onClick={() => setMoveMode(m)} className={`flex-1 py-1 rounded-md transition-colors ${moveMode === m ? 'bg-white dark:bg-zinc-700 font-medium shadow-2xs' : 'text-zinc-500'}`}>
-                          {m === 'move' ? '移动文件（改变磁盘位置）' : '复制到目标'}
-                        </button>
-                      ))}
-                    </div>
-                    {catalog.folderTrees[0] && (
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          const name = newSubName.trim();
-                          if (!name) return;
-                          await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? catalog.folderTrees[0].libraryId, nav.activeFolder?.folderPath ?? '', name, moveMode).catch(() => {});
-                          setNewSubName('');
-                          setActivePopover(null);
-                        }}
-                        className="flex gap-1"
-                      >
-                        <input value={newSubName} onChange={(e) => setNewSubName(e.target.value)} placeholder="新建相册，如 旅行/京都" className="flex-1 text-xs px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none" />
-                        <button type="submit" className="px-2.5 py-1 rounded-lg text-xs bg-blue-600 text-white flex items-center gap-1"><FolderPlus className="w-3 h-3" /></button>
-                      </form>
-                    )}
-                    <div className="max-h-52 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800">
-                      {flatFolders.map((f) => (
-                        <button
-                          key={`${f.libraryId}::${f.folderPath}`} type="button" disabled={Boolean(f.isLockedSealed)}
-                          onClick={async () => { if (!f.isLockedSealed) { await sel.moveSelectionToFolder(f.libraryId, f.folderPath, moveMode); setActivePopover(null); } }}
-                          className="w-full text-left px-2 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded whitespace-pre truncate flex items-center justify-between disabled:opacity-40 disabled:pointer-events-none"
-                        >
-                          <span className="truncate">{f.label}{f.isLockedSealed ? '（🔒 需先解锁）' : ''}</span>
-                          {!f.isLockedSealed && <span className="text-[10px] text-zinc-400">{f.totalCount}</span>}
-                        </button>
-                      ))}
-                    </div>
+                  <div className="absolute right-0 mt-1.5 w-72 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-2xl p-2.5 z-50">
+                    <FolderTargetPickerContent
+                      variant="popover"
+                      flatFolders={flatFolders}
+                      canCreate={Boolean(catalog.folderTrees[0])}
+                      createPlaceholder="新建相册，如 旅行/京都"
+                      onSelectFolder={async (libId, fp, mode) => { await sel.moveSelectionToFolder(libId, fp, mode); setActivePopover(null); }}
+                      onCreateFolderAndMove={async (name, mode) => {
+                        await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? catalog.folderTrees[0].libraryId, nav.activeFolder?.folderPath ?? '', name, mode).catch(() => {});
+                        setActivePopover(null);
+                      }}
+                    />
                   </div>
                 )}
               </div>
@@ -160,18 +133,7 @@ export const TopBar: React.FC = () => {
                   {activePopover === 'album' && (
                     <div className="absolute right-0 mt-1.5 w-60 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-xl p-2 z-50 space-y-1">
                       <div className="text-[11px] text-zinc-400 px-2 pb-0.5">加入虚拟精选集（不移动文件）</div>
-                      <div className="max-h-48 overflow-y-auto">
-                        {flatAlbums.map((a) => (
-                          <button
-                            key={a.id} type="button"
-                            onClick={() => { void sel.handleBatchAction('addToAlbum', { albumId: a.id }); setActivePopover(null); }}
-                            className="w-full text-left px-2 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded whitespace-pre truncate flex items-center justify-between"
-                          >
-                            <span className="truncate">{a.label}</span>
-                            <span className="text-[10px] text-zinc-400">{a.count}</span>
-                          </button>
-                        ))}
-                      </div>
+                      <AlbumPickerList variant="popover" albums={flatAlbums} onSelectAlbum={(albumId) => { void sel.handleBatchAction('addToAlbum', { albumId }); setActivePopover(null); }} />
                     </div>
                   )}
                 </div>
@@ -207,16 +169,7 @@ export const TopBar: React.FC = () => {
                 {activePopover === 'rate' && (
                   <div className="absolute right-0 mt-1.5 w-44 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-xl p-2 z-50">
                     <div className="text-[11px] text-zinc-400 px-2 pb-1">批量设置星级</div>
-                    {[5, 4, 3, 2, 1, 0].map((r) => (
-                      <button
-                        key={r} type="button"
-                        onClick={() => { void sel.handleBatchAction('rate', { rating: r }); setActivePopover(null); }}
-                        className="w-full text-left px-2 py-1.5 rounded-lg text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-between"
-                      >
-                        <span>{r === 0 ? '清除评分' : `${r} 星`}</span>
-                        <span className="text-amber-500">{'★'.repeat(r)}</span>
-                      </button>
-                    ))}
+                    <RatingPicker variant="popover" onSelectRating={(rating) => { void sel.handleBatchAction('rate', { rating }); setActivePopover(null); }} />
                   </div>
                 )}
               </div>
@@ -226,45 +179,8 @@ export const TopBar: React.FC = () => {
                   <Tag className="w-3.5 h-3.5 text-emerald-500" />标签
                 </button>
                 {activePopover === 'tag' && (
-                  <div className="absolute right-0 mt-1.5 w-64 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-xl p-2 z-50 space-y-1.5">
-                    <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg text-[11px]">
-                      {(['add', 'remove'] as const).map((m) => (
-                        <button
-                          key={m} type="button" onClick={() => setTagMode(m)}
-                          className={`flex-1 py-1 rounded-md transition-colors ${tagMode === m ? `bg-white dark:bg-zinc-700 font-medium shadow-2xs ${m === 'remove' ? 'text-rose-600' : ''}` : 'text-zinc-500'}`}
-                        >
-                          {m === 'add' ? '添加标签' : '移除标签'}
-                        </button>
-                      ))}
-                    </div>
-                    {tagMode === 'add' && (
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          const p = newTagInput.trim();
-                          if (!p) return;
-                          await sel.handleBatchAction('addTag', { tagPath: p });
-                          setNewTagInput('');
-                          setActivePopover(null);
-                        }}
-                        className="flex gap-1"
-                      >
-                        <input value={newTagInput} onChange={(e) => setNewTagInput(e.target.value)} placeholder="输入如 旅行/京都..." className="flex-1 text-xs px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none" />
-                        <button type="submit" className="px-2 py-1 rounded-lg text-xs bg-emerald-600 text-white">添加</button>
-                      </form>
-                    )}
-                    <div className="max-h-48 overflow-y-auto space-y-0.5">
-                      {catalog.tags.map((t) => (
-                        <button
-                          key={t.id} type="button"
-                          onClick={() => { void sel.handleBatchAction(tagMode === 'add' ? 'addTag' : 'removeTag', { tagPath: t.path }); setActivePopover(null); }}
-                          className="w-full text-left px-2 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded truncate flex items-center justify-between"
-                        >
-                          <span>{tagMode === 'remove' ? '− ' : '+ '}#{t.path}</span>
-                          <span className="text-zinc-400">{t.itemCount}</span>
-                        </button>
-                      ))}
-                    </div>
+                  <div className="absolute right-0 mt-1.5 w-64 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-xl p-2 z-50">
+                    <TagPickerContent variant="popover" tags={catalog.tags} onApplyTag={(action, tagPath) => { void sel.handleBatchAction(action, { tagPath }); setActivePopover(null); }} />
                   </div>
                 )}
               </div>
@@ -286,24 +202,17 @@ export const TopBar: React.FC = () => {
 
   const renderFilterControls = (drawer: boolean) => (
     <>
-      <div className={`${drawer ? 'flex' : 'hidden lg:flex'} items-center gap-1 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 rounded-xl text-xs`}>
-        {MEDIA_OPTS.map((opt) => (
-          <button
-            key={opt.label} type="button" onClick={() => nav.setMediaTypeFilter(opt.val)}
-            className={`px-2.5 py-1 rounded-lg transition-colors ${
-              nav.mediaTypeFilter === opt.val ? 'bg-white dark:bg-zinc-700 font-medium shadow-xs'
-                : drawer ? 'text-zinc-600 dark:text-zinc-400' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
-            }`}
-          >
-            {opt.label}
-          </button>
-        ))}
-      </div>
+      <SegmentedControl
+        options={MEDIA_OPTS}
+        value={nav.mediaTypeFilter ?? 'all'}
+        onChange={(v) => nav.setMediaTypeFilter(v === 'all' ? undefined : v)}
+        className={`${drawer ? 'inline-flex' : 'hidden lg:inline-flex'} bg-zinc-100 dark:bg-zinc-800/80`}
+      />
       <button
         type="button" onClick={() => nav.setMinRating(nav.minRating >= 4 ? 0 : 4)}
         className={`${drawer ? 'flex' : 'hidden sm:flex'} items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
           nav.minRating >= 4 ? 'bg-amber-50 border-amber-300 text-amber-700 dark:bg-amber-500/15 dark:border-amber-500/40 dark:text-amber-300'
-            : drawer ? 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300' : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
         }`}
       >
         <Star className="w-3.5 h-3.5 fill-current" />4★+
@@ -312,7 +221,7 @@ export const TopBar: React.FC = () => {
         type="button" onClick={() => nav.setScreenshotsOnly((v) => !v)}
         className={`${drawer ? 'flex' : 'hidden xl:flex'} items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
           nav.screenshotsOnly ? 'bg-purple-50 border-purple-300 text-purple-700 dark:bg-purple-500/15 dark:border-purple-500/40 dark:text-purple-300'
-            : drawer ? 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300' : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
         }`}
       >
         截屏
@@ -350,20 +259,15 @@ export const TopBar: React.FC = () => {
       </div>
 
       <div className="flex flex-wrap items-center gap-2 flex-1 justify-end">
-        <div className="flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 rounded-xl text-[11px] shrink-0">
-          <button
-            type="button" onClick={() => nav.changeSearchMode('keyword')} title="按文件名、城市、标签、人名、OCR 文字瞬时搜索"
-            className={`px-2 py-1 rounded-lg transition-colors ${nav.searchMode === 'keyword' ? 'bg-white dark:bg-zinc-700 font-medium shadow-xs' : 'text-zinc-500 dark:text-zinc-400'}`}
-          >
-            关键词/OCR
-          </button>
-          <button
-            type="button" onClick={() => nav.changeSearchMode('semantic')} title="用自然语言描述画面内容（如 海边日落）进行 AI 语义搜图"
-            className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${nav.searchMode === 'semantic' ? 'bg-purple-600 text-white font-medium shadow-xs' : 'text-zinc-500 dark:text-zinc-400 hover:text-purple-600'}`}
-          >
-            <Sparkles className="w-3 h-3" />AI语义
-          </button>
-        </div>
+        <SegmentedControl
+          value={nav.searchMode}
+          onChange={nav.changeSearchMode}
+          className="bg-zinc-100 dark:bg-zinc-800/80 shrink-0"
+          options={[
+            { id: 'keyword', label: '关键词/OCR', title: '按文件名、城市、标签、人名、OCR 文字瞬时搜索' },
+            { id: 'semantic', label: <><Sparkles className="w-3 h-3" />AI语义</>, title: '用自然语言描述画面内容（如 海边日落）进行 AI 语义搜图', activeClassName: 'bg-purple-600 text-white font-medium shadow-xs' },
+          ]}
+        />
 
         <form
           onSubmit={(e) => { e.preventDefault(); if (nav.searchMode === 'semantic') void nav.runSemanticSearch({ query: nav.searchInput }); }}

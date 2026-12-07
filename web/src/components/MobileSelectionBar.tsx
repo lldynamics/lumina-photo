@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Album, CalendarClock, CheckCircle2, Columns2, Download, FolderInput, FolderPlus,
+  Album, CalendarClock, CheckCircle2, Columns2, Download, FolderInput,
   Heart, HeartOff, MoreHorizontal, RotateCcw, Share2, Sparkles, Star, Tag, Trash2, X,
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
@@ -9,6 +9,7 @@ import { useOverlay } from '../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
 import { loadRecentFolderKeys, resolveRecentFolders } from '../lib/mobileOrganize';
+import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerContent } from './shared/SelectionPickers';
 
 const BAR_BTN = 'flex-1 flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium active:scale-95 transition-transform';
 const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-zinc-200 dark:border-zinc-800 flex items-center gap-3 text-left font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800';
@@ -22,10 +23,6 @@ export const MobileSelectionBar: React.FC = () => {
 
   const selectedCount = selectedIds.size;
   const [sheet, setSheet] = useState<'move' | 'organize' | 'more' | null>(null);
-  const [moveMode, setMoveMode] = useState<'move' | 'copy'>('move');
-  const [newSubName, setNewSubName] = useState('');
-  const [tagMode, setTagMode] = useState<'add' | 'remove'>('add');
-  const [newTagInput, setNewTagInput] = useState('');
 
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
   const flatAlbums = useMemo(() => flattenAlbumOptions(catalog.albums), [catalog.albums]);
@@ -102,59 +99,19 @@ export const MobileSelectionBar: React.FC = () => {
 
             <div className="overflow-y-auto p-4 space-y-4 text-xs">
               {sheet === 'move' && (
-                <>
-                  <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-xl">
-                    {(['move', 'copy'] as const).map((m) => (
-                      <button key={m} type="button" onClick={() => setMoveMode(m)} className={`flex-1 py-1.5 rounded-lg font-medium transition-colors ${moveMode === m ? 'bg-white dark:bg-zinc-700 shadow-2xs' : 'text-zinc-500'}`}>
-                        {m === 'move' ? '移动文件（改目录）' : '复制到目标'}
-                      </button>
-                    ))}
-                  </div>
-                  {recentFolders.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-zinc-500">最近常用目录</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {recentFolders.map((f) => (
-                          <button
-                            key={`recent-${f.libraryId}::${f.folderPath}`} type="button"
-                            onClick={async () => { setSheet(null); await sel.moveSelectionToFolder(f.libraryId, f.folderPath, moveMode); }}
-                            className="px-3 py-1.5 rounded-full bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 text-blue-700 dark:text-blue-300 font-medium"
-                          >
-                            {f.folderPath ? f.folderPath.split('/').pop() : f.label.trim()}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {catalog.folderTrees[0] && (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const name = newSubName.trim();
-                        if (!name) return;
-                        setSheet(null);
-                        setNewSubName('');
-                        await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? catalog.folderTrees[0].libraryId, nav.activeFolder?.folderPath ?? '', name, moveMode).catch(() => {});
-                      }}
-                      className="flex gap-1.5"
-                    >
-                      <input value={newSubName} onChange={(e) => setNewSubName(e.target.value)} placeholder="新建目录，如 旅行/京都" className="flex-1 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none" />
-                      <button type="submit" className="px-3 py-2 rounded-xl bg-blue-600 text-white font-medium flex items-center gap-1"><FolderPlus className="w-3.5 h-3.5" />新建</button>
-                    </form>
-                  )}
-                  <div className="divide-y divide-zinc-100 dark:divide-zinc-800 rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-                    {flatFolders.map((f) => (
-                      <button
-                        key={`${f.libraryId}::${f.folderPath}`} type="button" disabled={Boolean(f.isLockedSealed)}
-                        onClick={async () => { if (!f.isLockedSealed) { setSheet(null); await sel.moveSelectionToFolder(f.libraryId, f.folderPath, moveMode); } }}
-                        className="w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 dark:hover:bg-zinc-800/70 flex items-center justify-between gap-2 disabled:opacity-40"
-                      >
-                        <span className="whitespace-pre truncate">{f.label}{f.isLockedSealed ? '（🔒 需先解锁）' : ''}</span>
-                        {!f.isLockedSealed && <span className="text-[11px] text-zinc-400 tabular-nums shrink-0">{f.totalCount}</span>}
-                      </button>
-                    ))}
-                  </div>
-                </>
+                <FolderTargetPickerContent
+                  variant="sheet"
+                  flatFolders={flatFolders}
+                  recentFolders={recentFolders}
+                  canCreate={Boolean(catalog.folderTrees[0])}
+                  createPlaceholder="新建目录，如 旅行/京都"
+                  createLabel="新建"
+                  onSelectFolder={async (libId, fp, mode) => { setSheet(null); await sel.moveSelectionToFolder(libId, fp, mode); }}
+                  onCreateFolderAndMove={async (name, mode) => {
+                    setSheet(null);
+                    await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? catalog.folderTrees[0].libraryId, nav.activeFolder?.folderPath ?? '', name, mode).catch(() => {});
+                  }}
+                />
               )}
 
               {sheet === 'organize' && (
@@ -170,64 +127,19 @@ export const MobileSelectionBar: React.FC = () => {
 
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Star className="w-3.5 h-3.5 text-amber-500" />批量评分</div>
-                    <div className="grid grid-cols-6 gap-1.5">
-                      {[1, 2, 3, 4, 5, 0].map((r) => (
-                        <button key={r} type="button" onClick={() => { setSheet(null); void sel.handleBatchAction('rate', { rating: r }); }} className="py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 font-medium hover:border-amber-400">
-                          {r === 0 ? '清除' : `${r}★`}
-                        </button>
-                      ))}
-                    </div>
+                    <RatingPicker variant="grid" onSelectRating={(rating) => { setSheet(null); void sel.handleBatchAction('rate', { rating }); }} />
                   </div>
 
                   {flatAlbums.length > 0 && (
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Album className="w-3.5 h-3.5 text-indigo-500" />加入虚拟精选集</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {flatAlbums.map((a) => (
-                          <button key={a.id} type="button" onClick={() => { setSheet(null); void sel.handleBatchAction('addToAlbum', { albumId: a.id }); }} className="px-3 py-1.5 rounded-full border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
-                            {a.label.trim()} ({a.count})
-                          </button>
-                        ))}
-                      </div>
+                      <AlbumPickerList variant="chips" albums={flatAlbums} onSelectAlbum={(albumId) => { setSheet(null); void sel.handleBatchAction('addToAlbum', { albumId }); }} />
                     </div>
                   )}
 
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Tag className="w-3.5 h-3.5 text-emerald-500" />批量标签</span>
-                      <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg text-[11px]">
-                        {(['add', 'remove'] as const).map((m) => (
-                          <button key={m} type="button" onClick={() => setTagMode(m)} className={`px-2 py-0.5 rounded ${tagMode === m ? `bg-white dark:bg-zinc-700 font-medium ${m === 'remove' ? 'text-rose-600' : ''}` : 'text-zinc-500'}`}>
-                            {m === 'add' ? '添加' : '移除'}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    {tagMode === 'add' && (
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          const p = newTagInput.trim();
-                          if (!p) return;
-                          setNewTagInput('');
-                          setSheet(null);
-                          await sel.handleBatchAction('addTag', { tagPath: p });
-                        }}
-                        className="flex gap-1.5"
-                      >
-                        <input value={newTagInput} onChange={(e) => setNewTagInput(e.target.value)} placeholder="输入新标签，如 旅行/海边" className="flex-1 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none" />
-                        <button type="submit" className="px-3 py-2 rounded-xl bg-emerald-600 text-white font-medium">添加</button>
-                      </form>
-                    )}
-                    {catalog.tags.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {catalog.tags.map((t) => (
-                          <button key={t.id} type="button" onClick={() => { setSheet(null); void sel.handleBatchAction(tagMode === 'add' ? 'addTag' : 'removeTag', { tagPath: t.path }); }} className="px-2.5 py-1 rounded-full border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800">
-                            {tagMode === 'remove' ? '− ' : '+ '}#{t.path}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                    <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Tag className="w-3.5 h-3.5 text-emerald-500" />批量标签</div>
+                    <TagPickerContent variant="sheet" tags={catalog.tags} onApplyTag={(action, tagPath) => { setSheet(null); void sel.handleBatchAction(action, { tagPath }); }} />
                   </div>
                 </>
               )}

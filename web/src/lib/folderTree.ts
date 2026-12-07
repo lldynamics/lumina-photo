@@ -1,5 +1,19 @@
 import type { AlbumNode, FolderAlbumNode, LibraryFolderTree } from './types';
 
+export function formatFolderKey(libraryId: number, folderPath: string): string {
+  return `${libraryId}::${folderPath}`;
+}
+
+export function parseFolderKey(
+  key: string,
+): { libraryId: number; folderPath: string } | null {
+  const sep = key.indexOf('::');
+  if (sep <= 0) return null;
+  const libraryId = Number(key.slice(0, sep));
+  if (!Number.isFinite(libraryId) || libraryId <= 0) return null;
+  return { libraryId, folderPath: key.slice(sep + 2) };
+}
+
 export interface FlatFolderOption {
   libraryId: number;
   libraryName: string;
