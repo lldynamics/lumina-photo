@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import sharp from 'sharp';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
+import { buildApp as buildProductionApp } from '../src/app.js';
 import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -22,7 +23,7 @@ import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 const remoteAddress = '192.0.2.12';
 after(() => exiftool.end());
 
-async function setup(t: TestContext, adminPasscodeEnv: string | null = null) {
+async function setup(t: TestContext, adminPasscodeEnv: string | null = null, build = buildApp) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-security-followup-'));
   const library = path.join(root, 'library');
   fs.mkdirSync(library);
@@ -32,7 +33,7 @@ async function setup(t: TestContext, adminPasscodeEnv: string | null = null) {
   initSchema(db);
   const scanner = new ScanManager(db, cfg);
   const lan = new LanDiscoveryService();
-  const app = await buildApp(cfg, db, scanner, lan);
+  const app = await build(cfg, db, scanner, lan);
   t.after(async () => {
     await scanner.stopAll();
     lan.stop();
@@ -209,4 +210,45 @@ test('original handle stays attached to the opened file and ZIP entry names are 
   const entry = new ZipEntryNames().reserve('', 'family\\photo.jpg', '.mov');
   assert.equal(entry.primary, 'family_photo.jpg');
   assert.equal(entry.motion, 'family_photo.mov');
+});
+
+test('local enrollment requires the owner file and signed-in browser access requires its origin proof', async t => {
+  const { app, cfg } = await setup(t, null, buildProductionApp);
+  const owner = fs.readFileSync(path.join(cfg.dataDir, '.owner-access'), 'utf8').trim();
+  assert.equal((await app.inject('/api/auth/status')).json().authenticated, false);
+  const payload = { passcode: owner };
+  const proxied = await app.inject({ method: 'POST', url: '/api/auth/login', headers: { 'x-forwarded-for': '127.0.0.1' }, payload });
+  assert.equal(proxied.statusCode, 400);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload });
+  assert.equal(login.statusCode, 200);
+  const cookie = sessionCookie(login.headers['set-cookie']);
+  const proof = String(login.headers['x-lumina-session-proof']);
+  assert.match(proof, /^[0-9a-f]{64}$/);
+  const status = await app.inject({ url: '/api/auth/status', headers: { cookie } });
+  assert.equal(status.json().authenticated, false);
+  const read = await app.inject({ url: '/api/system/network', headers: { cookie, 'x-lumina-session-proof': proof } });
+  assert.equal(read.statusCode, 200);
+  const mac = crypto.createHmac('sha256', proof).update('GET /api/system/network?').digest('hex');
+  assert.equal((await app.inject({ url: '/api/system/network?lumina_sig=' + mac, headers: { cookie } })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/api/system/info?lumina_sig=' + mac, headers: { cookie } })).statusCode, 401);
+  const changed = await app.inject({ method: 'POST', url: '/api/auth/passcode', headers: { cookie, 'x-lumina-session-proof': proof }, payload: { newPasscode: 'fixture-pass' } });
+  assert.equal(changed.statusCode, 200);
+  assert.equal((await app.inject({ url: '/api/system/network', headers: { cookie, 'x-lumina-session-proof': proof } })).statusCode, 401);
+});
+
+test('passcode update rechecks global library scope after hashing', { timeout: 10000 }, async t => {
+  const { app, db } = await setup(t);
+  const created = await app.inject({ method: 'POST', url: '/api/users', payload: {
+    username: 'scope-admin', role: 'admin', passcode: 'fixture-user',
+  } });
+  assert.equal(created.statusCode, 201);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', remoteAddress, payload: { username: 'scope-admin', passcode: 'fixture-user' } });
+  const gate = delayHash(t, 'scope-change');
+  const pending = app.inject({ method: 'POST', url: '/api/auth/passcode', remoteAddress,
+    headers: { cookie: sessionCookie(login.headers['set-cookie']) }, payload: { newPasscode: 'scope-change' } });
+  await gate.entered;
+  try { db.prepare('UPDATE users SET allowed_library_ids = ? WHERE id = ?').run('[]', created.json().user.id); }
+  finally { gate.release(); }
+  assert.equal((await pending).statusCode, 409);
+  assert.equal(db.prepare("SELECT value FROM app_settings WHERE key='admin_passcode_hash'").get(), undefined);
 });

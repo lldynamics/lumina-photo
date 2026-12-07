@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';

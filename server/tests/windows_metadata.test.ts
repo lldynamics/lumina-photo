@@ -49,7 +49,7 @@ test('Windows copies, rotation and cross-volume directories preserve EAs and str
   const { transferMediaFiles, moveDirectoryAndRecord } = await import('../src/media/fileTransfer.js');
   const { copyWindowsFileWithMetadata, preserveFileMetadata, verifyWindowsMetadata } = await import('../src/media/fileMetadata.js');
   const { atomicFileOps } = await import('../src/media/atomicFile.js');
-  const { rotatePhotoFile } = await import('../src/media/imagePipeline.js');
+  const { rotatePhotoFile } = await import('../src/media/photoEditor.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-windows-metadata-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const sourceDir = path.join(root, 'source'), targetDir = path.join(root, 'target');

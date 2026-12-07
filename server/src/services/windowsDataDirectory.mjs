@@ -24,7 +24,7 @@ export function assertPrivateWindowsDataDirectory(directory) {
     }
     $root = $env:LUMINA_PRIVATE_WINDOWS_DIRECTORY
     Assert-PrivateItem (Get-Item -LiteralPath $root -Force)
-    $entries = @('lumina.db','lumina.db-wal','lumina.db-shm','.admin_secret','.share_secret',
+    $entries = @('lumina.db','lumina.db-wal','lumina.db-shm','.admin_secret','.share_secret','.owner-access',
       'backups','tmp','logs','thumbs','thumbs/sm','thumbs/lg','thumbs/faces','thumbs/video-previews','ai-models')
     foreach ($relative in $entries) {
       try { $item = Get-Item -LiteralPath (Join-Path $root $relative) -Force }

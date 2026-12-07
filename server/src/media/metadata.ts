@@ -269,21 +269,15 @@ export async function extractMediaMetadata(
   ext: string,
   mediaType: MediaType,
   stat: Pick<Stats, 'mtime'>,
+  filename = path.basename(filePath),
 ): Promise<ExtractedMetadata> {
   if (mediaType === 'video') {
-    let probe = null;
-    try {
-      probe = await probeVideo(filePath);
-    } catch {
-      probe = null;
-    }
-
-    let tags: Record<string, unknown> = {};
-    try {
-      tags = (await exiftool.read(safeExifToolPath(filePath))) as unknown as Record<string, unknown>;
-    } catch {
-      tags = {};
-    }
+    const [probe, tags] = await Promise.all([
+      probeVideo(filePath).catch(() => null),
+      exiftool.read(safeExifToolPath(filePath))
+        .then((t) => t as unknown as Record<string, unknown>)
+        .catch(() => ({} as Record<string, unknown>)),
+    ]);
 
     const exifParsed =
       parseExifDate(tags.DateTimeOriginal) ??
@@ -291,7 +285,7 @@ export async function extractMediaMetadata(
       parseExifDate(tags.MediaCreateDate) ??
       (probe?.creationTime ? { date: probe.creationTime } : null);
     const filenameDate = !exifParsed
-      ? parseDateFromFilename(path.basename(filePath))
+      ? parseDateFromFilename(filename)
       : null;
 
     const chosenDate = exifParsed?.date ?? filenameDate ?? stat.mtime;
@@ -362,7 +356,7 @@ export async function extractMediaMetadata(
 
   const exifParsed = photoCaptureDate(tags);
   const filenameDate = !exifParsed
-    ? parseDateFromFilename(path.basename(filePath))
+    ? parseDateFromFilename(filename)
     : null;
 
   const chosenDate = exifParsed?.date ?? filenameDate ?? stat.mtime;

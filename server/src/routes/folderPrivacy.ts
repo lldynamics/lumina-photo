@@ -11,8 +11,6 @@ import {
   buildUnlockCookieValue,
   canonicalizeLibraryFolderPath,
   canonicalizeLibraryFolderPathById,
-  FOLDER_UNLOCK_COOKIE_NAME,
-  FOLDER_UNLOCK_TTL_SEC,
   folderPrivacyKey,
   folderUnlockCookieIsCurrent,
   getBlockingLockRule,
@@ -40,6 +38,7 @@ import {
   isLibraryAllowed,
   isSecureRequest,
 } from './auth.js';
+import { parsePositiveId, sendRouteError, writeFolderUnlockCookie } from './routeUtils.js';
 
 const unlockLimiter = new SlidingWindowRateLimiter(10, 5 * 60_000);
 const unlockIpLimiter = new SlidingWindowRateLimiter(30, 5 * 60_000);
@@ -72,23 +71,7 @@ function setUnlockCookie(
   }
   const cookieVal = buildUnlockCookieValue(unlocked, db, adminSecret, subject);
   setRequestUnlockedFolders(req, unlocked);
-  const secure = isSecureRequest(req, cfg);
-  if (!cookieVal) {
-    reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, {
-      path: '/',
-      httpOnly: true,
-      sameSite: 'lax',
-      secure,
-    });
-    return;
-  }
-  reply.setCookie(FOLDER_UNLOCK_COOKIE_NAME, cookieVal, {
-    path: '/',
-    httpOnly: true,
-    sameSite: 'lax',
-    secure,
-    maxAge: FOLDER_UNLOCK_TTL_SEC,
-  });
+  writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookieVal);
 }
 
 function buildRuleItems(
@@ -170,8 +153,8 @@ export function registerFolderPrivacyRoutes(
       return reply.code(403).send({ error: '仅管理员可设置文件夹加密或排除显示' });
     }
 
-    const libraryId = Number(req.body?.libraryId);
-    if (!Number.isInteger(libraryId) || libraryId <= 0) {
+    const libraryId = parsePositiveId(req.body?.libraryId);
+    if (!libraryId) {
       return reply.code(400).send({ error: '无效的图库 ID' });
     }
     const libRow = db
@@ -188,14 +171,14 @@ export function registerFolderPrivacyRoutes(
         : '';
     } catch (err) {
       if (err instanceof FolderOperationError) {
-        return reply.code(err.statusCode).send({ error: err.message });
+        return sendRouteError(reply, err);
       }
       return reply.code(400).send({ error: '文件夹路径不合法' });
     }
 
     const existing = getFolderPrivacyRule(db, libraryId, folderPath);
     const resolvedRulePath = existing ? existing.folderPath : folderPath;
-    let nextExcluded =
+    const nextExcluded =
       typeof req.body?.isExcluded === 'boolean'
         ? req.body.isExcluded
         : (existing?.isExcluded ?? false);
@@ -207,52 +190,52 @@ export function registerFolderPrivacyRoutes(
     const unlocked = new Set(getUnlockedFolderKeys(req));
     const key = folderPrivacyKey(libraryId, resolvedRulePath);
 
-    if (lockAction === 'set') {
+    const validateAndHashNewPasscode = async (tooShortMsg: string) => {
       const pw = String(req.body?.newPasscode ?? '').trim();
       if (pw.length < 4) {
-        return reply.code(400).send({ error: '文件夹加密密码至少需要 4 位字符' });
+        reply.code(400).send({ error: tooShortMsg });
+        return null;
       }
       if (pw.length > 128) {
-        return reply.code(400).send({ error: '密码长度不能超过 128 位' });
+        reply.code(400).send({ error: '密码长度不能超过 128 位' });
+        return null;
       }
+      return await hashSecretAsync(pw);
+    };
+
+    const verifyCurrentPasscodeIfRequired = async (invalidMsg: string): Promise<boolean> => {
+      if (!existing?.isLocked || !existing.lockPasscodeHash || req.body?.forceAdminReset) {
+        return true;
+      }
+      const ok = await verifySecretAsync(String(req.body?.currentPasscode ?? ''), existing.lockPasscodeHash);
+      if (!ok) {
+        reply.code(401).send({ error: invalidMsg });
+        return false;
+      }
+      return true;
+    };
+
+    if (lockAction === 'set') {
       if (existing?.isLocked && !req.body?.forceAdminReset) {
-        return reply
-          .code(409)
-          .send({ error: '该文件夹已设置加密，请使用修改密码或取消加密' });
+        return reply.code(409).send({ error: '该文件夹已设置加密，请使用修改密码或取消加密' });
       }
-      nextLockHash = await hashSecretAsync(pw);
+      const hashed = await validateAndHashNewPasscode('文件夹加密密码至少需要 4 位字符');
+      if (!hashed) return;
+      nextLockHash = hashed;
       nextLockUpdatedAt = nowIso;
-      // Newly locked folder starts locked immediately so user can verify lock state
       unlocked.delete(key);
     } else if (lockAction === 'change') {
       if (!existing?.isLocked || !existing.lockPasscodeHash) {
         return reply.code(400).send({ error: '该文件夹尚未启用加密' });
       }
-      if (!req.body?.forceAdminReset) {
-        const cur = String(req.body?.currentPasscode ?? '');
-        const ok = await verifySecretAsync(cur, existing.lockPasscodeHash);
-        if (!ok) {
-          return reply.code(401).send({ error: '原文件夹密码不正确' });
-        }
-      }
-      const pw = String(req.body?.newPasscode ?? '').trim();
-      if (pw.length < 4) {
-        return reply.code(400).send({ error: '新密码至少需要 4 位字符' });
-      }
-      if (pw.length > 128) {
-        return reply.code(400).send({ error: '密码长度不能超过 128 位' });
-      }
-      nextLockHash = await hashSecretAsync(pw);
+      if (!(await verifyCurrentPasscodeIfRequired('原文件夹密码不正确'))) return;
+      const hashed = await validateAndHashNewPasscode('新密码至少需要 4 位字符');
+      if (!hashed) return;
+      nextLockHash = hashed;
       nextLockUpdatedAt = nowIso;
       unlocked.delete(key);
     } else if (lockAction === 'remove') {
-      if (existing?.isLocked && existing.lockPasscodeHash && !req.body?.forceAdminReset) {
-        const cur = String(req.body?.currentPasscode ?? '');
-        const ok = await verifySecretAsync(cur, existing.lockPasscodeHash);
-        if (!ok) {
-          return reply.code(401).send({ error: '原文件夹密码不正确，无法解除加密' });
-        }
-      }
+      if (!(await verifyCurrentPasscodeIfRequired('原文件夹密码不正确，无法解除加密'))) return;
       nextLockHash = null;
       nextLockUpdatedAt = null;
       unlocked.delete(key);

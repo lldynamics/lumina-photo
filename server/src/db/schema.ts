@@ -1,4 +1,5 @@
-import { insertMediaFtsSql } from './mediaFts.js';
+import { initShortSearchIndex, insertMediaFtsSql, resetShortSearchIndex, syncMediaFtsBatch } from './mediaFts.js';
+import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber, withTransaction } from './connection.js';
 import { reverseGeocodeOffline } from '../media/geocoder.js';
@@ -82,14 +83,8 @@ export function initSchema(db: DatabaseSync): void {
       UNIQUE(library_id, rel_path)
     );
 
-    CREATE INDEX IF NOT EXISTS idx_media_timeline
-      ON media(deleted_at, month_bucket DESC, taken_at_ts DESC, id DESC, media_type);
-
     CREATE INDEX IF NOT EXISTS idx_media_taken
       ON media(deleted_at, taken_at_ts DESC, id DESC);
-
-    CREATE INDEX IF NOT EXISTS idx_media_folder
-      ON media(deleted_at, library_id, folder_path, taken_at_ts DESC);
 
     CREATE INDEX IF NOT EXISTS idx_media_trash_folder
       ON media(library_id, folder_path) WHERE deleted_at IS NOT NULL;
@@ -111,9 +106,6 @@ export function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_media_day_bucket
       ON media(deleted_at, day_bucket);
-
-    CREATE INDEX IF NOT EXISTS idx_media_thumb_ready
-      ON media(thumb_ready);
 
     CREATE INDEX IF NOT EXISTS idx_media_gps
       ON media(deleted_at, gps_lat, gps_lng);
@@ -286,6 +278,7 @@ export function initSchema(db: DatabaseSync): void {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);
       }
     };
+    addColumn('shares', 'folder_identity', 'TEXT');
     addColumn('shares', 'creator_user_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
     addColumn('media', 'missing_since', 'TEXT');
     addColumn('media', 'indexed_file_key', 'TEXT');
@@ -315,6 +308,8 @@ export function initSchema(db: DatabaseSync): void {
     db.exec(`DROP INDEX IF EXISTS idx_media_period_geom_cover;
       DROP INDEX IF EXISTS idx_media_period_timeline;
       DROP INDEX IF EXISTS idx_media_timeline;
+      DROP INDEX IF EXISTS idx_media_folder;
+      DROP INDEX IF EXISTS idx_media_thumb_ready;
       CREATE INDEX IF NOT EXISTS idx_media_library_file_key ON media(library_id, indexed_file_key)
         WHERE indexed_file_key IS NOT NULL AND deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_media_folder_period ON media
@@ -324,7 +319,15 @@ export function initSchema(db: DatabaseSync): void {
       CREATE INDEX IF NOT EXISTS idx_media_dup_cover ON media(deleted_at, quick_hash, file_size)
         WHERE quick_hash IS NOT NULL AND deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_media_storage_bytes ON media
-        (deleted_at, (file_size + COALESCE(live_photo_size, 0)) DESC, id DESC);`);
+        (deleted_at, (file_size + COALESCE(live_photo_size, 0)) DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_share_media_media ON share_media(media_id);
+      CREATE INDEX IF NOT EXISTS idx_folder_covers_media ON folder_covers(cover_media_id)
+        WHERE cover_media_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_albums_cover_media ON albums(cover_media_id)
+        WHERE cover_media_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_faces_person_conf ON media_faces(person_id, confidence DESC, id ASC);
+      CREATE INDEX IF NOT EXISTS idx_media_month_day ON media(substr(day_bucket, 6, 5), day_bucket)
+        WHERE deleted_at IS NULL;`);
     addColumn('media', 'live_split', 'INTEGER NOT NULL DEFAULT 0');
     addColumn('media', 'manual_organized', 'INTEGER NOT NULL DEFAULT 0');
     if (!db.prepare('PRAGMA table_info(media)').all().some(column => column.name === 'manual_location')) {
@@ -430,8 +433,31 @@ export function initSchema(db: DatabaseSync): void {
         error_message TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ingest_runs_watcher ON ingest_runs(watcher_id, id DESC);
+      CREATE TABLE IF NOT EXISTS catalog_folders (
+        library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+        folder_path TEXT NOT NULL,
+        PRIMARY KEY (library_id, folder_path)
+      ) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS lumina_catalog_folders_ins AFTER INSERT ON media BEGIN
+        INSERT OR IGNORE INTO catalog_folders (library_id, folder_path)
+        VALUES (NEW.library_id, NEW.folder_path);
+      END;
+      CREATE TRIGGER IF NOT EXISTS lumina_catalog_folders_upd AFTER UPDATE OF library_id, folder_path ON media
+      WHEN OLD.library_id IS NOT NEW.library_id OR OLD.folder_path IS NOT NEW.folder_path BEGIN
+        INSERT OR IGNORE INTO catalog_folders (library_id, folder_path)
+        VALUES (NEW.library_id, NEW.folder_path);
+      END;
     `);
+    if (
+      !db.prepare('SELECT 1 FROM catalog_folders LIMIT 1').get() &&
+      db.prepare('SELECT 1 FROM media LIMIT 1').get()
+    ) {
+      db.exec('INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) SELECT DISTINCT library_id, folder_path FROM media');
+    }
+    addColumn('ingest_watchers', 'source_identity', 'TEXT');
     addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');
+    initCatalogRevisions(db);
+    initShortSearchIndex(db);
   });
   backfillOfflineLocationsIfNeeded(db);
   withTransaction(db, () => migrateFtsTableIfNeeded(db));
@@ -560,14 +586,7 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
     .get() as { value: string } | undefined;
   if (ftsVer?.value === '4' && geocodedIds.length > 0) {
     try {
-      const updFts = db.prepare(
-        "UPDATE media_fts SET location_name = COALESCE((SELECT location_name FROM media WHERE id = ?), '') WHERE rowid = ?",
-      );
-      withTransaction(db, () => {
-        for (const gid of geocodedIds) {
-          updFts.run(gid, gid);
-        }
-      });
+      syncMediaFtsBatch(db, geocodedIds);
     } catch {
       // ignore if FTS table not yet created
     }
@@ -623,6 +642,8 @@ function migrateFtsTableIfNeeded(db: DatabaseSync): void {
   const nowIso = new Date().toISOString();
 
   db.exec(insertMediaFtsSql);
+  resetShortSearchIndex(db);
+  bumpSearchRevision(db);
 
   const upsertSetting = db.prepare(`
     INSERT INTO app_settings (key, value, updated_at)

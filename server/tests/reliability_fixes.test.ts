@@ -92,7 +92,7 @@ test('macOS moves, rotation backups and directory copies retain Finder metadata'
   const { default: sharp } = await import('sharp');
   const { transferMediaFiles } = await import('../src/media/fileTransfer.js');
   const { copyDirectoryWithMetadata } = await import('../src/media/fileMetadata.js');
-  const { rotatePhotoFile } = await import('../src/media/imagePipeline.js');
+  const { rotatePhotoFile } = await import('../src/media/photoEditor.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-metadata-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const srcDir = path.join(root, 'source'), dstDir = path.join(root, 'destination');
@@ -125,7 +125,7 @@ test('a metadata-copy failure leaves the original untouched during move and rota
   { skip: process.platform !== 'darwin' && process.platform !== 'linux' }, async (t) => {
   const { default: sharp } = await import('sharp');
   const { transferMediaFiles } = await import('../src/media/fileTransfer.js');
-  const { rotatePhotoFile } = await import('../src/media/imagePipeline.js');
+  const { rotatePhotoFile } = await import('../src/media/photoEditor.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-metadata-error-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const source = path.join(root, 'original.jpg');
@@ -165,7 +165,7 @@ test('a metadata-copy failure leaves the original untouched during move and rota
 test('rotation never removes a pre-existing temporary name after a collision', { skip: process.platform === 'win32' }, async (t) => {
   const { default: crypto } = await import('node:crypto');
   const { default: sharp } = await import('sharp');
-  const { rotatePhotoFile } = await import('../src/media/imagePipeline.js');
+  const { rotatePhotoFile } = await import('../src/media/photoEditor.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-rotation-collision-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const source = path.join(root, 'original.jpg');
@@ -303,7 +303,7 @@ test('Linux moves, rotation backups and directory copies retain extended attribu
   const { default: sharp } = await import('sharp');
   const { transferMediaFiles } = await import('../src/media/fileTransfer.js');
   const { copyDirectoryWithMetadata } = await import('../src/media/fileMetadata.js');
-  const { rotatePhotoFile } = await import('../src/media/imagePipeline.js');
+  const { rotatePhotoFile } = await import('../src/media/photoEditor.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-linux-metadata-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const source = path.join(root, 'source'), destination = path.join(root, 'destination');
@@ -336,7 +336,7 @@ test('backup API exposes progress and cancels without publishing a partial archi
   const { rootIdentity } = await import('../src/media/libraryRoots.js');
   const { ScanManager } = await import('../src/media/scanner.js');
   const { LanDiscoveryService } = await import('../src/services/lanDiscovery.js');
-  const { buildApp } = await import('../src/app.js');
+  const { buildApp } = await import('./fixtures/ownerApp.js');
   const { exiftool } = await import('../src/media/metadata.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-backup-api-'));
   const library = path.join(root, 'photos'); await fs.mkdir(library);
@@ -381,7 +381,7 @@ test('watch warnings respect library scope and share responses identify the QR o
   const { initSchema } = await import('../src/db/schema.js');
   const { ScanManager } = await import('../src/media/scanner.js');
   const { LanDiscoveryService } = await import('../src/services/lanDiscovery.js');
-  const { buildApp } = await import('../src/app.js');
+  const { buildApp } = await import('./fixtures/ownerApp.js');
   const { exiftool } = await import('../src/media/metadata.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-watch-scope-'));
   const cfg = createConfig({ dataDir: path.join(root, 'data'), port: 0 }); ensureDataDirs(cfg);
@@ -408,9 +408,15 @@ test('watch warnings respect library scope and share responses identify the QR o
   assert.equal(admin.json().scan.watchWarnings[0].libraryId, 1);
   const share = await app.inject({ method: 'POST', url: '/api/shares', payload: { shareType: 'folder', libraryId: 2, folderPath: '' } });
   assert.equal(share.statusCode, 201);
-  assert.equal(share.json().share.qrBaseUrl, 'http://localhost:0');
+  assert.equal(share.json().share.qrBaseUrl, 'http://127.0.0.1:0');
   assert.match(share.json().share.qrSvg, /<svg/);
-  const shares = (await app.inject('/api/shares')).json().shares;
+  assert.equal(share.headers['cache-control'], 'private, no-store');
+  const list = await app.inject('/api/shares');
+  assert.equal(list.statusCode, 200);
+  assert.equal(list.headers['cache-control'], 'private, no-store');
+  const shares = list.json().shares;
+  assert.ok(share.json().share.token);
+  assert.equal(shares[0].token, share.json().share.token);
   assert.equal(shares[0].qrBaseUrl, share.json().share.qrBaseUrl);
 });
 
@@ -440,7 +446,7 @@ test('server shutdown closes open scan-progress streams', async (t) => {
     }
     throw error;
   }
-  const request = http.get(`${address}/api/system/events`);
+  const request = http.get(`${address}/api/system/events`, { headers: { 'x-lumina-local-owner': (await fs.readFile(path.join(cfg.dataDir, '.owner-access'), 'utf8')).trim() } });
   const response = (await once(request, 'response'))[0] as import('node:http').IncomingMessage;
   assert.equal(response.statusCode, 200);
   const [chunk] = await once(response, 'data');

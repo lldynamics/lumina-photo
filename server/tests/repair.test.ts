@@ -14,9 +14,10 @@ import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
+import { dropCatalogArtifacts } from '../src/db/catalogArtifacts.mjs';
 import { initSchema } from '../src/db/schema.js';
 import { getOnThisDayMemoriesWithFallback, syncMediaFtsBatch } from '../src/db/queries.js';
 import { computeQuickHash } from '../src/media/hash.js';
@@ -600,6 +601,7 @@ describe('Originals, curation, shares and paging', () => {
     const source = path.join(root, 'prior.db');
     db.prepare('VACUUM INTO ?').run(source);
     const legacy = openDatabase(source);
+    dropCatalogArtifacts(legacy);
     legacy.exec(`DROP TRIGGER set_library_stable; DROP INDEX idx_library_stable;
       ALTER TABLE libraries DROP COLUMN stable_id; ALTER TABLE libraries DROP COLUMN root_identity;
       ALTER TABLE media DROP COLUMN missing_since; ALTER TABLE shares DROP COLUMN creator_user_id`);
@@ -759,6 +761,46 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal(db.prepare("SELECT rowid FROM media_fts WHERE media_fts MATCH 'renamed'").get()!.rowid, 43);
   });
 
+  it('rejects application storage, its ancestors, and cache aliases as library roots', async () => {
+    const cache = path.join(root, 'data', 'thumbs', 'sm');
+    const alias = path.join(root, 'cache-alias');
+    await fs.symlink(cache, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const rootPath of [cache, path.join(root, 'data'), root, alias]) {
+      const res = await app.inject({ method: 'POST', url: '/api/libraries', payload: { rootPath } });
+      assert.equal(res.statusCode, 409, res.body);
+    }
+    assert.equal(db.prepare('SELECT count(*) n FROM libraries').get()!.n, 0);
+  });
+
+  it('retires exact and nested folder shares on immediate and deferred deletion', async () => {
+    const dir = path.join(root, 'library');
+    await fs.mkdir(path.join(dir, 'Empty', 'nested'), { recursive: true });
+    await photo(path.join(dir, 'Deferred', 'nested', 'pic.jpg'));
+    const libId = await register(dir);
+    const share = async (folderPath: string) => (await post('/api/shares',
+      { shareType: 'folder', libraryId: libId, folderPath })).share.token as string;
+    const rootToken = await share('');
+    for (const folder of ['Empty', 'Deferred']) {
+      const tokens = [await share(folder), await share(folder + '/nested')];
+      await post('/api/folder-albums/delete', {
+        libraryId: libId, folderPath: folder, mode: folder === 'Empty' ? 'empty_only' : 'trash_contents',
+      });
+      if (folder === 'Deferred') {
+        const id = media(libId, 'Deferred/nested/pic.jpg');
+        await post('/api/media/purge', { confirm: true, mediaIds: [id] });
+      }
+      await fs.mkdir(path.join(dir, folder, 'nested'), { recursive: true });
+      for (const token of tokens) {
+        assert.equal(db.prepare('SELECT id FROM shares WHERE token=?').get(token), undefined);
+        assert.equal((await app.inject('/api/public/shares/' + token)).statusCode, 404);
+      }
+    }
+    assert.equal((await app.inject('/api/public/shares/' + rootToken)).statusCode, 200);
+    await fs.rename(dir, path.join(root, 'parked'));
+    await fs.mkdir(dir);
+    assert.equal((await app.inject('/api/public/shares/' + rootToken)).statusCode, 404);
+  });
+
   it('restores the entire folder after a failed database transaction and moves its cover, share and FTS together', async () => {
     const from = path.join(root, 'from'), to = path.join(root, 'to');
     await photo(path.join(from, '旅行', 'sub', 'pic.jpg'));
@@ -896,7 +938,7 @@ describe('Originals, curation, shares and paging', () => {
     await photo(path.join(a,'Album','pic.jpg'),'green');
     assert.equal((await app.inject(folderLink+'/media/'+id+'/original')).statusCode,404);
     assert.equal((await app.inject(folderLink+'/media/'+id+'/thumb/sm')).statusCode,404);
-    assert.equal((await app.inject(folderLink+'/download-zip')).statusCode,409);
+    assert.equal((await app.inject(folderLink+'/download-zip')).statusCode,404);
     db.prepare("UPDATE users SET role='admin' WHERE id=?").run(member.id);
     const account=await app.inject({ url:'/api/users', headers:{cookie:member.cookie} });
     assert.equal(account.statusCode,403);
@@ -1439,9 +1481,10 @@ describe('Originals, curation, shares and paging', () => {
     await fs.mkdir(target);
     const libraryId=await register(target);
     const readdir=fs.readdir.bind(fs);
-    const canonical=await fs.realpath(partial);
+    const directory=await fs.stat(partial, { bigint: true });
     t.mock.method(fs,'readdir',async (...args: Parameters<typeof fs.readdir>) => {
-      if (String(args[0]) === partial || String(args[0]) === canonical) throw Object.assign(new Error('unreadable'),{code:'EACCES'});
+      const current = await fs.stat(args[0], { bigint: true }).catch(() => null);
+      if (current?.dev === directory.dev && current.ino === directory.ino) throw Object.assign(new Error('unreadable'),{code:'EACCES'});
       return readdir(...args);
     });
     const preview=await post('/api/import/local/preview',{sourcePath:card});

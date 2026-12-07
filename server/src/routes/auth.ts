@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type { DatabaseSync } from 'node:sqlite';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import { FOLDER_UNLOCK_COOKIE_NAME, folderUnlockCookieIsCurrent, getUnlockSubjectKey, revokeFolderUnlocks } from '../media/folderPrivacy.js';
+import { writeFolderUnlockCookie, parsePositiveId } from './routeUtils.js';
 import {
   extractClientIp,
   hashSecretAsync,
+  getOrCreateHmacSecret,
   isLoopbackAddress,
   safeCompareHex,
   signTokenHmac,
@@ -24,6 +26,65 @@ const DUMMY_PASSCODE_HASH = `${'0'.repeat(32)}:${'0'.repeat(64)}`;
 
 const requestAuthMap = new WeakMap<FastifyRequest, AuthStatusResponse>();
 
+const ownerCredentials = new WeakMap<AppConfig, string>();
+
+interface AuthPreparedStatements {
+  getSetting?: StatementSync;
+  activeUsersCount?: StatementSync;
+  userById?: StatementSync;
+  isRevoked?: StatementSync;
+}
+
+const authStmtCache = new WeakMap<DatabaseSync, AuthPreparedStatements>();
+
+function getAuthStmts(db: DatabaseSync): AuthPreparedStatements {
+  let entry = authStmtCache.get(db);
+  if (!entry) {
+    entry = {};
+    authStmtCache.set(db, entry);
+  }
+  return entry;
+}
+
+export function initializeOwnerCredential(cfg: AppConfig): void {
+  ownerCredentials.set(cfg, getOrCreateHmacSecret(cfg, '.owner-access', true));
+}
+
+function localOwnerFingerprint(cfg: AppConfig, db: DatabaseSync, secret: string): string | null {
+  const owner = ownerCredentials.get(cfg);
+  if (!owner) return null;
+  const epoch = getSetting(db, 'local_owner_session_epoch') ?? '';
+  return signTokenHmac('local-owner:' + owner + ':' + epoch, secret);
+}
+
+function setSessionCookie(reply: FastifyReply, name: string, token: string, options: ReturnType<typeof cookieOptions>, secret: string): void {
+  reply.header('Cache-Control', 'private, no-store');
+  reply.header('x-lumina-session-proof', signTokenHmac('browser-origin:' + token, secret));
+  reply.setCookie(name, token, options);
+}
+
+// Browser cookies are host-wide. Only the gallery origin receives the independent
+// proof in the login response. Native media requests use a MAC for one GET URL.
+export function enforceSessionProof(req: FastifyRequest, secret: string): void {
+  for (const name of [USER_COOKIE_NAME, ADMIN_COOKIE_NAME]) {
+    const cookie = req.cookies[name];
+    if (!cookie) continue;
+    const key = signTokenHmac('browser-origin:' + cookie, secret);
+    const header = req.headers['x-lumina-session-proof'] ?? req.headers.authorization?.match(/^Lumina ([a-f0-9]{64})$/)?.[1];
+    if (typeof header === 'string' && safeCompareHex(header, key)) continue;
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const url = new URL(req.url, 'http://localhost');
+      const proof = url.searchParams.get('lumina_sig');
+      if (proof && req.url.split('?', 1)[0] === url.pathname) {
+        url.searchParams.delete('lumina_sig');
+        const target = url.pathname + '?' + url.searchParams.toString();
+        if (safeCompareHex(proof, signTokenHmac('GET ' + target, key))) continue;
+      }
+    }
+    delete req.cookies[name];
+  }
+}
+
 function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
@@ -36,9 +97,9 @@ function isMissingTableError(err: unknown): boolean {
 function isTokenRevoked(db: DatabaseSync, token: string): boolean {
   try {
     const tokenHash = hashSessionToken(token);
-    const row = db
-      .prepare('SELECT expires_at FROM revoked_sessions WHERE token_hash = ?')
-      .get(tokenHash) as { expires_at: number | bigint } | undefined;
+    const stmts = getAuthStmts(db);
+    stmts.isRevoked ??= db.prepare('SELECT expires_at FROM revoked_sessions WHERE token_hash = ?');
+    const row = stmts.isRevoked.get(tokenHash) as { expires_at: number | bigint } | undefined;
     if (!row) return false;
     return toNumber(row.expires_at) > Date.now();
   } catch (err) {
@@ -125,9 +186,9 @@ export function isLibraryAllowed(
 }
 
 function getSetting(db: DatabaseSync, key: string): string | null {
-  const row = db
-    .prepare('SELECT value FROM app_settings WHERE key = ?')
-    .get(key) as { value: string } | undefined;
+  const stmts = getAuthStmts(db);
+  stmts.getSetting ??= db.prepare('SELECT value FROM app_settings WHERE key = ?');
+  const row = stmts.getSetting.get(key) as { value: string } | undefined;
   return row ? row.value : null;
 }
 
@@ -220,22 +281,52 @@ function mapUserRow(row: Record<string, unknown>): FamilyUser {
   };
 }
 
-function signAdminSessionToken(
-  fingerprint: string,
+function signSignedToken(
+  prefix: string,
+  payloadObj: Record<string, unknown>,
   adminSecret: string,
 ): { token: string; exp: number } {
   const exp = Date.now() + SESSION_TTL_MS;
   const payload = Buffer.from(
     JSON.stringify({
-      r: 'admin',
-      fp: fingerprint,
+      ...payloadObj,
       exp,
       jti: crypto.randomBytes(8).toString('hex'),
     }),
     'utf8',
   ).toString('base64url');
-  const sig = signTokenHmac(`admin-v2:${payload}`, adminSecret);
+  const sig = signTokenHmac(`${prefix}:${payload}`, adminSecret);
   return { token: `${payload}.${sig}`, exp };
+}
+
+function verifySignedToken<T extends { exp?: number }>(
+  cookieVal: string | undefined,
+  prefix: string,
+  db: DatabaseSync,
+  adminSecret: string,
+): T | null {
+  if (!cookieVal || isTokenRevoked(db, cookieVal)) return null;
+  const dotIdx = cookieVal.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payload = cookieVal.slice(0, dotIdx);
+  const sig = cookieVal.slice(dotIdx + 1);
+  if (!safeCompareHex(sig, signTokenHmac(`${prefix}:${payload}`, adminSecret))) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as T;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function signAdminSessionToken(
+  fingerprint: string,
+  adminSecret: string,
+): { token: string; exp: number } {
+  return signSignedToken('admin-v2', { r: 'admin', fp: fingerprint }, adminSecret);
 }
 
 function verifyAdminSessionToken(
@@ -244,35 +335,17 @@ function verifyAdminSessionToken(
   db: DatabaseSync,
   adminSecret: string,
 ): { valid: boolean; exp?: number } {
-  if (!cookieVal || !fingerprint) return { valid: false };
-  if (isTokenRevoked(db, cookieVal)) return { valid: false };
-
-  const dotIdx = cookieVal.indexOf('.');
-  if (dotIdx > 0) {
-    const payload = cookieVal.slice(0, dotIdx);
-    const sig = cookieVal.slice(dotIdx + 1);
-    const expectedSig = signTokenHmac(`admin-v2:${payload}`, adminSecret);
-    if (!safeCompareHex(sig, expectedSig)) return { valid: false };
-    try {
-      const parsed = JSON.parse(
-        Buffer.from(payload, 'base64url').toString('utf8'),
-      ) as { r?: string; fp?: string; exp?: number };
-      if (
-        parsed.r !== 'admin' ||
-        !parsed.fp ||
-        typeof parsed.exp !== 'number' ||
-        parsed.exp <= Date.now()
-      ) {
-        return { valid: false };
-      }
-      if (!safeCompareHex(parsed.fp, fingerprint)) return { valid: false };
-      return { valid: true, exp: parsed.exp };
-    } catch {
-      return { valid: false };
-    }
+  if (!fingerprint) return { valid: false };
+  const parsed = verifySignedToken<{ r?: string; fp?: string; exp?: number }>(
+    cookieVal,
+    'admin-v2',
+    db,
+    adminSecret,
+  );
+  if (!parsed || parsed.r !== 'admin' || !parsed.fp || !safeCompareHex(parsed.fp, fingerprint)) {
+    return { valid: false };
   }
-
-  return { valid: false };
+  return { valid: true, exp: parsed.exp };
 }
 
 function signUserSessionToken(
@@ -280,23 +353,8 @@ function signUserSessionToken(
   passcodeHash: string,
   adminSecret: string,
 ): string {
-  const hashPrefix = crypto
-    .createHash('sha256')
-    .update(passcodeHash)
-    .digest('hex')
-    .slice(0, 16);
-  const exp = Date.now() + SESSION_TTL_MS;
-  const payload = Buffer.from(
-    JSON.stringify({
-      uid: userId,
-      h: hashPrefix,
-      exp,
-      jti: crypto.randomBytes(8).toString('hex'),
-    }),
-    'utf8',
-  ).toString('base64url');
-  const sig = signTokenHmac(`user:${payload}`, adminSecret);
-  return `${payload}.${sig}`;
+  const hashPrefix = crypto.createHash('sha256').update(passcodeHash).digest('hex').slice(0, 16);
+  return signSignedToken('user', { uid: userId, h: hashPrefix }, adminSecret).token;
 }
 
 function verifyUserSessionToken(
@@ -304,29 +362,17 @@ function verifyUserSessionToken(
   db: DatabaseSync,
   adminSecret: string,
 ): { user: FamilyUser; exp: number } | null {
-  if (!cookieVal) return null;
-  if (isTokenRevoked(db, cookieVal)) return null;
-  const dotIdx = cookieVal.indexOf('.');
-  if (dotIdx <= 0) return null;
-  const payload = cookieVal.slice(0, dotIdx);
-  const sig = cookieVal.slice(dotIdx + 1);
-  const expectedSig = signTokenHmac(`user:${payload}`, adminSecret);
-  if (!safeCompareHex(sig, expectedSig)) return null;
+  const parsed = verifySignedToken<{ uid?: number; h?: string; exp?: number }>(
+    cookieVal,
+    'user',
+    db,
+    adminSecret,
+  );
+  if (!parsed?.uid || !parsed.h || typeof parsed.exp !== 'number') return null;
 
-  let parsed: { uid?: number; h?: string; exp?: number };
-  try {
-    parsed = JSON.parse(
-      Buffer.from(payload, 'base64url').toString('utf8'),
-    ) as { uid?: number; h?: string; exp?: number };
-  } catch {
-    return null;
-  }
-  if (!parsed.uid || !parsed.h) return null;
-  if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null;
-
-  const row = db
-    .prepare('SELECT * FROM users WHERE id = ? AND is_active = 1')
-    .get(parsed.uid) as Record<string, unknown> | undefined;
+  const stmts = getAuthStmts(db);
+  stmts.userById ??= db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1');
+  const row = stmts.userById.get(parsed.uid) as Record<string, unknown> | undefined;
   if (!row) return null;
 
   const hashPrefix = crypto
@@ -357,9 +403,9 @@ export function evaluateAdminAuth(
 
   let hasUsers = false;
   try {
-    const cntRow = db
-      .prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_active = 1')
-      .get() as { cnt: number | bigint };
+    const stmts = getAuthStmts(db);
+    stmts.activeUsersCount ??= db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_active = 1');
+    const cntRow = stmts.activeUsersCount.get() as { cnt: number | bigint };
     hasUsers = toNumber(cntRow.cnt) > 0;
   } catch (err) {
     if (!isMissingTableError(err)) {
@@ -392,43 +438,12 @@ export function evaluateAdminAuth(
     };
   }
 
-  // 2. Check no protection configured at all
-  if (isLoopback && !hasPasscode && !hasUsers) {
+  const owner = ownerCredentials.get(cfg);
+  const ownerHeader = req.headers['x-lumina-local-owner'];
+  if (isLoopback && !requireOnLoopback && owner && typeof ownerHeader === 'string' && safeCompareHex(owner, ownerHeader)) {
     return {
-      authRequired: false,
-      authenticated: true,
-      hasPasscode: false,
-      hasUsers: false,
-      isLoopback,
-      requireOnLoopback,
-      envManaged,
-      currentUser: {
-        id: null,
-        username: 'admin',
-        displayName: '管理员',
-        role: 'admin',
-        allowedLibraryIds: null,
-      },
-    };
-  }
-
-  // 3. Classic loopback bypass unless requireOnLoopback is set
-  if (isLoopback && !requireOnLoopback) {
-    return {
-      authRequired: false,
-      authenticated: true,
-      hasPasscode,
-      hasUsers,
-      isLoopback: true,
-      requireOnLoopback: false,
-      envManaged,
-      currentUser: {
-        id: null,
-        username: 'admin',
-        displayName: '管理员',
-        role: 'admin',
-        allowedLibraryIds: null,
-      },
+      authRequired: true, authenticated: true, hasPasscode, hasUsers, isLoopback, requireOnLoopback, envManaged,
+      currentUser: { id: null, username: 'admin', displayName: '管理员', role: 'admin', allowedLibraryIds: null },
     };
   }
 
@@ -436,7 +451,7 @@ export function evaluateAdminAuth(
   const cookieVal = req.cookies?.[ADMIN_COOKIE_NAME];
   const hasValidAdminCookie = verifyAdminSessionToken(
     cookieVal,
-    fingerprint,
+    fingerprint ?? (isLoopback ? localOwnerFingerprint(cfg, db, adminSecret) : null),
     db,
     adminSecret,
   ).valid;
@@ -470,6 +485,54 @@ export function registerAuthRoutes(
   const loginLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
   const loginIpLimiter = new SlidingWindowRateLimiter(24, 5 * 60_000);
   const passcodeChangeLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
+
+  const revokePriorSessionsAndUnlocks = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    secure: boolean,
+    clearCookieNames: Array<typeof ADMIN_COOKIE_NAME | typeof USER_COOKIE_NAME>,
+    opts?: { fingerprint?: string | null; subjectOverride?: number | null; revokeUnlock?: boolean },
+  ) => {
+    const prevAdminToken = req.cookies?.[ADMIN_COOKIE_NAME];
+    const prevUserToken = req.cookies?.[USER_COOKIE_NAME];
+    const fp =
+      opts?.fingerprint !== undefined
+        ? opts.fingerprint
+        : (computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret) ??
+          localOwnerFingerprint(cfg, db, adminSecret));
+    const prevAdminSession = verifyAdminSessionToken(prevAdminToken, fp, db, adminSecret);
+    const prevUserSession = verifyUserSessionToken(prevUserToken, db, adminSecret);
+    if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME] && opts?.revokeUnlock !== false) {
+      const unlockOwner =
+        opts?.subjectOverride !== undefined
+          ? opts.subjectOverride
+          : prevUserSession?.user
+            ? prevUserSession.user.id
+            : prevAdminSession.valid
+              ? null
+              : undefined;
+      if (unlockOwner !== undefined) {
+        const subject = getUnlockSubjectKey(unlockOwner, req);
+        if (folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
+          revokeFolderUnlocks(db, subject);
+        }
+      }
+    }
+    revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
+    revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
+    for (const name of clearCookieNames) {
+      if (req.cookies?.[name] || clearCookieNames.length === 2) {
+        reply.clearCookie(name, { path: '/', secure });
+      }
+    }
+    if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME] || clearCookieNames.length === 2) {
+      if (clearCookieNames.length === 2) {
+        reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, { path: '/', secure });
+      } else {
+        writeFolderUnlockCookie(reply, secure, null);
+      }
+    }
+  };
 
   app.get('/api/auth/status', async (req) => {
     return evaluateAdminAuth(req, cfg, db, adminSecret);
@@ -529,40 +592,8 @@ export function registerAuthRoutes(
           String(currentUser.passcode_hash),
           adminSecret,
         );
-        const prevAdminToken = req.cookies?.[ADMIN_COOKIE_NAME];
-        const prevUserToken = req.cookies?.[USER_COOKIE_NAME];
-        const prevFingerprint = computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret);
-        const prevAdminSession = verifyAdminSessionToken(prevAdminToken, prevFingerprint, db, adminSecret);
-        const prevUserSession = verifyUserSessionToken(prevUserToken, db, adminSecret);
-        if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME]) {
-          if (prevUserSession?.user) {
-            const prevSubject = getUnlockSubjectKey(prevUserSession.user.id, req);
-            if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
-              revokeFolderUnlocks(db, prevSubject);
-            }
-          } else if (prevAdminSession.valid) {
-            const prevSubject = getUnlockSubjectKey(null, req);
-            if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
-              revokeFolderUnlocks(db, prevSubject);
-            }
-          }
-        }
-        revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
-        revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
-
-        reply.setCookie(USER_COOKIE_NAME, token, cOpts);
-        if (req.cookies?.[ADMIN_COOKIE_NAME]) {
-          reply.clearCookie(ADMIN_COOKIE_NAME, {
-            path: '/',
-            secure: cOpts.secure,
-          });
-        }
-        if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME]) {
-          reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, {
-            path: '/',
-            secure: cOpts.secure,
-          });
-        }
+        revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [ADMIN_COOKIE_NAME]);
+        setSessionCookie(reply, USER_COOKIE_NAME, token, cOpts, adminSecret);
 
         const base = evaluateAdminAuth(req, cfg, db, adminSecret);
         return {
@@ -585,24 +616,16 @@ export function registerAuthRoutes(
       const storedHash = getSetting(db, 'admin_passcode_hash');
       const fingerprint = computePasscodeFingerprint(cfg, storedHash, adminSecret);
 
-      if (!fingerprint) {
-        const st = evaluateAdminAuth(req, cfg, db, adminSecret);
-        if (!st.authenticated) {
-          return reply.code(400).send({
-            error:
-              '尚未设置局域网管理员口令，请切换至「家庭成员账号」登录，或先在服务器本机设置管理员口令',
-          });
-        }
-        releaseLoginAttempt();
-        releaseIpAttempt();
-        return {
-          ok: true,
-          status: st,
-        };
+      const owner = ownerCredentials.get(cfg);
+      const ownerLogin = !fingerprint && owner && evaluateAdminAuth(req, cfg, db, adminSecret).isLoopback;
+      const sessionFingerprint = fingerprint ?? (ownerLogin ? localOwnerFingerprint(cfg, db, adminSecret) : null);
+      if (!sessionFingerprint) {
+        return reply.code(400).send({ error: '请在相册主机上设置管理员口令，或使用成员账号登录' });
       }
-
       let valid = false;
-      if (cfg.adminPasscodeEnv) {
+      if (ownerLogin && owner) {
+        valid = safeCompareHex(owner, input);
+      } else if (cfg.adminPasscodeEnv) {
         const a = crypto.createHash('sha256').update(input).digest('hex');
         const b = crypto
           .createHash('sha256')
@@ -620,42 +643,13 @@ export function registerAuthRoutes(
       releaseLoginAttempt();
       releaseIpAttempt();
       const { token: adminToken } = signAdminSessionToken(
-        fingerprint,
+        sessionFingerprint,
         adminSecret,
       );
-      const prevAdminToken = req.cookies?.[ADMIN_COOKIE_NAME];
-      const prevUserToken = req.cookies?.[USER_COOKIE_NAME];
-      const prevAdminSession = verifyAdminSessionToken(prevAdminToken, fingerprint, db, adminSecret);
-      const prevUserSession = verifyUserSessionToken(prevUserToken, db, adminSecret);
-      if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME]) {
-        if (prevUserSession?.user) {
-          const prevSubject = getUnlockSubjectKey(prevUserSession.user.id, req);
-          if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
-            revokeFolderUnlocks(db, prevSubject);
-          }
-        } else if (prevAdminSession.valid) {
-          const prevSubject = getUnlockSubjectKey(null, req);
-          if (folderUnlockCookieIsCurrent(req, db, adminSecret, prevSubject)) {
-            revokeFolderUnlocks(db, prevSubject);
-          }
-        }
-      }
-      revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
-      revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
-
-      reply.setCookie(ADMIN_COOKIE_NAME, adminToken, cOpts);
-      if (req.cookies?.[USER_COOKIE_NAME]) {
-        reply.clearCookie(USER_COOKIE_NAME, {
-          path: '/',
-          secure: cOpts.secure,
-        });
-      }
-      if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME]) {
-        reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, {
-          path: '/',
-          secure: cOpts.secure,
-        });
-      }
+      revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [USER_COOKIE_NAME], {
+        fingerprint: sessionFingerprint,
+      });
+      setSessionCookie(reply, ADMIN_COOKIE_NAME, adminToken, cOpts, adminSecret);
 
       return {
         ok: true,
@@ -677,21 +671,16 @@ export function registerAuthRoutes(
   app.post('/api/auth/logout', { bodyLimit: 1024 }, async (req, reply) => {
     const secure = isSecureRequest(req, cfg);
     const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
-    const adminToken = req.cookies?.[ADMIN_COOKIE_NAME];
-    const userToken = req.cookies?.[USER_COOKIE_NAME];
-    const fingerprint = computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret);
-    const adminSession = verifyAdminSessionToken(adminToken, fingerprint, db, adminSecret);
-    const userSession = verifyUserSessionToken(userToken, db, adminSecret);
-    const subject = getUnlockSubjectKey(auth.currentUser?.id, req);
-    if (auth.authenticated && req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME] &&
-        folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
-      revokeFolderUnlocks(db, subject);
-    }
-    revokeSessionToken(db, adminToken, adminSession.exp);
-    revokeSessionToken(db, userToken, userSession?.exp);
-    reply.clearCookie(ADMIN_COOKIE_NAME, { path: '/', secure });
-    reply.clearCookie(USER_COOKIE_NAME, { path: '/', secure });
-    reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, { path: '/', secure });
+    revokePriorSessionsAndUnlocks(
+      req,
+      reply,
+      secure,
+      [ADMIN_COOKIE_NAME, USER_COOKIE_NAME],
+      {
+        subjectOverride: auth.currentUser?.id ?? null,
+        revokeUnlock: auth.authenticated,
+      },
+    );
     // Clear cookies on synthetic empty cookie view for status computation
     const base = evaluateAdminAuth(req, cfg, db, adminSecret);
     return {
@@ -718,7 +707,7 @@ export function registerAuthRoutes(
     }
 
     const curStatus = evaluateAdminAuth(req, cfg, db, adminSecret);
-    if (!curStatus.authenticated || curStatus.currentUser?.role !== 'admin') {
+    if (!curStatus.authenticated || curStatus.currentUser?.role !== 'admin' || curStatus.currentUser.allowedLibraryIds !== null) {
       return reply.code(401).send({ error: '无权修改管理员口令' });
     }
 
@@ -726,10 +715,10 @@ export function registerAuthRoutes(
     const storedHash = getSetting(db, 'admin_passcode_hash');
     if (storedHash) {
       const providedCurrent = body.currentPasscode?.trim() ?? '';
-      if (!curStatus.isLoopback && !providedCurrent) {
+      if (!providedCurrent) {
         return reply
           .code(401)
-          .send({ error: '局域网修改或关闭管理员口令需先输入当前口令验证' });
+          .send({ error: '修改或关闭管理员口令需先输入当前口令验证' });
       }
       if (providedCurrent.length > 256) {
         return reply.code(401).send({ error: '当前口令验证失败' });
@@ -754,7 +743,7 @@ export function registerAuthRoutes(
     }
     const freshStatus = evaluateAdminAuth(req, cfg, db, adminSecret);
     if (getSetting(db, 'admin_passcode_hash') !== storedHash || !freshStatus.authenticated ||
-        freshStatus.currentUser?.role !== 'admin' || freshStatus.currentUser?.id !== curStatus.currentUser?.id) {
+        freshStatus.currentUser?.role !== 'admin' || freshStatus.currentUser.allowedLibraryIds !== null || freshStatus.currentUser.id !== curStatus.currentUser?.id) {
       return reply.code(409).send({ error: '管理员权限或口令已变化，请重试' });
     }
 
@@ -771,6 +760,7 @@ export function registerAuthRoutes(
     let clearedAdminCookie = false;
 
     if (newHash !== undefined) {
+      setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
       if (newHash === null) {
         const token = req.cookies?.[ADMIN_COOKIE_NAME];
         const fingerprint = computePasscodeFingerprint(cfg, storedHash, adminSecret);
@@ -787,7 +777,7 @@ export function registerAuthRoutes(
         if (curStatus.currentUser?.id === null) {
           const fp = computePasscodeFingerprint(cfg, newHash, adminSecret)!;
           const { token: adminToken } = signAdminSessionToken(fp, adminSecret);
-          reply.setCookie(ADMIN_COOKIE_NAME, adminToken, cOpts);
+          setSessionCookie(reply, ADMIN_COOKIE_NAME, adminToken, cOpts, adminSecret);
           issuedAdminCookie = true;
         }
       }
@@ -799,7 +789,7 @@ export function registerAuthRoutes(
       const fp = computePasscodeFingerprint(cfg, storedHash, adminSecret);
       if (fp) {
         const { token: adminToken } = signAdminSessionToken(fp, adminSecret);
-        reply.setCookie(ADMIN_COOKIE_NAME, adminToken, cOpts);
+        setSessionCookie(reply, ADMIN_COOKIE_NAME, adminToken, cOpts, adminSecret);
         issuedAdminCookie = true;
       }
     }
@@ -840,6 +830,14 @@ export function registerAuthRoutes(
   });
 
   // Family member account management (admin only)
+  const requireAdmin = (req: FastifyRequest, reply: FastifyReply) => {
+    const auth = getRequestAuth(req);
+    if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
+      reply.code(403).send({ error: '需要管理员权限' });
+      return null;
+    }
+    return auth;
+  };
   const canManageUsersNow = (req: FastifyRequest) => {
     const initial = getRequestAuth(req)?.currentUser;
     const current = evaluateAdminAuth(req, cfg, db, adminSecret);
@@ -847,11 +845,23 @@ export function registerAuthRoutes(
       current.authenticated && current.currentUser?.role === 'admin' &&
       current.currentUser.id === initial.id && current.currentUser.allowedLibraryIds === null;
   };
+  const wouldLockOutAdminConsole = (excludeUserId: number): boolean => {
+    const hasPasscode =
+      computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret) !== null;
+    if (hasPasscode) return false;
+    const otherAdmins = db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND is_active = 1 AND role = 'admin' AND allowed_library_ids IS NULL",
+      )
+      .get(excludeUserId) as { cnt: number | bigint };
+    const otherUsers = db
+      .prepare('SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND is_active = 1')
+      .get(excludeUserId) as { cnt: number | bigint };
+    return toNumber(otherAdmins.cnt) === 0 && toNumber(otherUsers.cnt) > 0;
+  };
+
   app.get('/api/users', async (req, reply) => {
-    const auth = getRequestAuth(req);
-    if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
-      return reply.code(403).send({ error: '需要管理员权限' });
-    }
+    if (!requireAdmin(req, reply)) return;
     const rows = db
       .prepare('SELECT * FROM users ORDER BY created_at ASC, id ASC')
       .all() as Array<Record<string, unknown>>;
@@ -867,10 +877,7 @@ export function registerAuthRoutes(
       allowedLibraryIds?: number[] | null;
     };
   }>('/api/users', { bodyLimit: 8 * 1024 }, async (req, reply) => {
-    const auth = getRequestAuth(req);
-    if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
-      return reply.code(403).send({ error: '需要管理员权限' });
-    }
+    if (!requireAdmin(req, reply)) return;
 
     const username = String(req.body?.username ?? '').trim();
     const displayName = String(req.body?.displayName ?? '').trim() || username;
@@ -944,13 +951,11 @@ export function registerAuthRoutes(
       isActive?: boolean;
     };
   }>('/api/users/:id', { bodyLimit: 8 * 1024 }, async (req, reply) => {
-    const auth = getRequestAuth(req);
-    if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
-      return reply.code(403).send({ error: '需要管理员权限' });
-    }
+    const auth = requireAdmin(req, reply);
+    if (!auth) return;
 
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = parsePositiveId(req.params.id);
+    if (!id) {
       return reply.code(400).send({ error: '无效的成员 ID' });
     }
 
@@ -979,6 +984,9 @@ export function registerAuthRoutes(
     if (isSelf && body.role !== undefined && body.role !== 'admin') {
       return reply.code(400).send({ error: '不能将当前登录的管理员账号降级为非管理员' });
     }
+    if (isSelf && body.allowedLibraryIds !== undefined && parseAllowedLibraryIds(body.allowedLibraryIds) !== null) {
+      return reply.code(400).send({ error: '不能限制当前登录的管理员账号的图库范围' });
+    }
     const wasActiveGlobalAdmin =
       toNumber(existing.is_active) === 1 &&
       String(existing.role) === 'admin' &&
@@ -993,23 +1001,14 @@ export function registerAuthRoutes(
       body.allowedLibraryIds !== undefined
         ? parseAllowedLibraryIds(body.allowedLibraryIds)
         : parseAllowedLibraryIds(existing.allowed_library_ids);
-    if (wasActiveGlobalAdmin && (!nextActive || nextRole !== 'admin' || nextAllowed !== null)) {
-      const hasPasscode = computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret) !== null;
-      if (!hasPasscode) {
-        const otherAdmins = db
-          .prepare(
-            "SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND is_active = 1 AND role = 'admin' AND allowed_library_ids IS NULL",
-          )
-          .get(id) as { cnt: number | bigint };
-        const otherUsers = db
-          .prepare('SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND is_active = 1')
-          .get(id) as { cnt: number | bigint };
-        if (toNumber(otherAdmins.cnt) === 0 && toNumber(otherUsers.cnt) > 0) {
-          return reply.code(400).send({
-            error: '请先设置全局管理员口令或保留至少一个全局管理员账号，以免锁死管理后台',
-          });
-        }
-      }
+    if (
+      wasActiveGlobalAdmin &&
+      (!nextActive || nextRole !== 'admin' || nextAllowed !== null) &&
+      wouldLockOutAdminConsole(id)
+    ) {
+      return reply.code(400).send({
+        error: '请先设置全局管理员口令或保留至少一个全局管理员账号，以免锁死管理后台',
+      });
     }
 
     const sets: string[] = [];
@@ -1065,12 +1064,10 @@ export function registerAuthRoutes(
   app.delete<{ Params: { id: string } }>(
     '/api/users/:id',
     async (req, reply) => {
-      const auth = getRequestAuth(req);
-      if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
-        return reply.code(403).send({ error: '需要管理员权限' });
-      }
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
+      const auth = requireAdmin(req, reply);
+      if (!auth) return;
+      const id = parsePositiveId(req.params.id);
+      if (!id) {
         return reply.code(400).send({ error: '无效的成员 ID' });
       }
       if (auth.currentUser?.id === id) {
@@ -1083,25 +1080,12 @@ export function registerAuthRoutes(
         existing &&
         toNumber(existing.is_active) === 1 &&
         String(existing.role) === 'admin' &&
-        parseAllowedLibraryIds(existing.allowed_library_ids) === null
+        parseAllowedLibraryIds(existing.allowed_library_ids) === null &&
+        wouldLockOutAdminConsole(id)
       ) {
-        const hasPasscode =
-          computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret) !== null;
-        if (!hasPasscode) {
-          const otherAdmins = db
-            .prepare(
-              "SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND is_active = 1 AND role = 'admin' AND allowed_library_ids IS NULL",
-            )
-            .get(id) as { cnt: number | bigint };
-          const otherUsers = db
-            .prepare('SELECT COUNT(*) AS cnt FROM users WHERE id != ? AND is_active = 1')
-            .get(id) as { cnt: number | bigint };
-          if (toNumber(otherAdmins.cnt) === 0 && toNumber(otherUsers.cnt) > 0) {
-            return reply.code(400).send({
-              error: '请先设置全局管理员口令或保留至少一个全局管理员账号，以免锁死管理后台',
-            });
-          }
-        }
+        return reply.code(400).send({
+          error: '请先设置全局管理员口令或保留至少一个全局管理员账号，以免锁死管理后台',
+        });
       }
       db.prepare('DELETE FROM users WHERE id = ?').run(id);
       return { ok: true };

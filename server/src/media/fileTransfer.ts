@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { folderMoveJournal } from './folderMoveRecovery.js';
 import { rootAttachment } from './libraryRoots.js';
 import { copyDirectoryWithMetadata, copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
+import { captureImportEntry, type ImportSource } from './importSource.js';
 import { atomicFileOps } from './atomicFile.js';
 
 const activeStagingCounts = new Map<string, number>();
@@ -156,6 +157,14 @@ async function restoreIfUnoccupied(retained: string, original: string): Promise<
   catch { return false; }
 }
 
+export interface BoundTransferSources {
+  entries: string[];
+  stats: BigIntStats[];
+  releaseFiles(): Promise<void>;
+  source: ImportSource;
+  check(): void;
+}
+
 /** Claim both names without replacing any existing file, then record the pair before removing sources. */
 export async function transferMediaFiles<T>(
   source: string, liveSource: string | null, directory: string, filename: string,
@@ -165,6 +174,7 @@ export async function transferMediaFiles<T>(
   skipExisting = false,
   checkAccess: () => void = () => {},
   checkSourceCleanup: () => void = () => {},
+  bound?: BoundTransferSources,
 ): Promise<T> {
   checkAccess();
   const { name, ext } = path.parse(filename);
@@ -176,7 +186,7 @@ export async function transferMediaFiles<T>(
   // On POSIX, copyIntoOwnedFile computes the source SHA-256 in a single streaming pass while copying,
   // avoiding a separate pre-copy full-file read of large photos/videos without weakening verification.
   const originals: Array<{ stat: BigIntStats; hash: string | null }> =
-    process.platform === 'win32'
+    bound && process.platform !== 'win32' ? bound.stats.map(stat => ({ stat, hash: null })) : process.platform === 'win32'
       ? await Promise.all(sources.map(file => fileIdentity(file)))
       : await Promise.all(
           sources.map(async (file) => {
@@ -283,6 +293,16 @@ export async function transferMediaFiles<T>(
           throw new Error('目标文件已变化，已保留来源文件');
         }
       }
+      if (bound) {
+        await bound.releaseFiles();
+        for (const [i, src] of sources.entries()) {
+          checkSourceCleanup();
+          bound.check();
+          if (!targetIsAttached()) throw new Error('目标磁盘已断开，已停止清理来源文件');
+          await captureImportEntry(bound.source, src, bound.stats[i], created[i].hash);
+        }
+        return result;
+      }
       const verifySource = async (src: string, i: number) => {
         const current = await fs.stat(src, { bigint: true });
         if (rootAttachment(path.dirname(src)) !== sourceAttachments[i] ||
@@ -329,7 +349,7 @@ export async function transferMediaFiles<T>(
 }
 
 export async function moveDirectoryAndRecord(
-  src: string, dest: string, record: () => void, journal?: ReturnType<typeof folderMoveJournal>,
+  src: string, dest: string, record: (copiedFrom?: string) => void, journal?: ReturnType<typeof folderMoveJournal>,
   beforeCrossVolumeCopy?: () => Promise<void>,
   checkAccess: () => void = () => {},
 ) {
@@ -420,7 +440,7 @@ export async function moveDirectoryAndRecord(
       await atomicFileOps.renameNoReplace(copy, dest);
       await syncDirectory(targetParent);
       if (!targetMounted()) throw new Error('目标磁盘已断开，已保留来源目录');
-      record();
+      record(original);
       committed = true;
       if (!targetMounted()) throw new Error('目标磁盘已断开，已保留来源目录');
     } catch (failure) {

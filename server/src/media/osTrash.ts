@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import trash from 'trash';
+import type { AppConfig } from '../config.js';
+import { isCaseInsensitiveDirectory } from './folderPrivacy.js';
 import { moveDirectoryAndRecord, transferMediaFiles } from './fileTransfer.js';
 import { atomicFileOps } from './atomicFile.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
@@ -51,6 +53,34 @@ export function assertRealPathInsideRoot(rootPath: string, targetPath: string, a
     if (isInside(canonicalTarget(rootPath), canonicalTarget(targetPath), allowExactRoot)) return;
   } catch { /* An unverifiable path cannot authorize a read or write. */ }
   throw new UnsafePathError(`Unable to verify path inside library root: ${targetPath}`);
+}
+
+/** A predicate for the reserved subtrees of a historical library, or null when disjoint. */
+export function appStorageExclusion(rootPath: string, cfg: AppConfig): ((relativePath: string) => boolean) | null {
+  const root = canonicalTarget(rootPath);
+  const caseInsensitive = isCaseInsensitiveDirectory(root);
+  const fold = (p: string) => caseInsensitive ? privacyCaseFold(p) : p;
+  const prefixes = new Set<string>();
+  for (const reserved of [cfg.dataDir, cfg.thumbsSmDir, cfg.thumbsLgDir, cfg.facesCacheDir,
+    cfg.videoPreviewsDir, cfg.aiModelsDir, cfg.backupsDir, cfg.tmpDir, cfg.dbPath]) {
+    const internal = canonicalTarget(reserved);
+    const rel = path.relative(fold(root), fold(internal));
+    if (!rel) return () => true;
+    if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)) {
+      prefixes.add(rel.split(path.sep).join('/'));
+      continue;
+    }
+    const reverse = path.relative(fold(internal), fold(root));
+    if (!path.isAbsolute(reverse) && reverse !== '..' && !reverse.startsWith('..' + path.sep)) return () => true;
+  }
+  if (prefixes.size === 0) return null;
+  return rel => {
+    const candidate = fold(path.posix.normalize(rel));
+    for (const prefix of prefixes) {
+      if (candidate === prefix || candidate.startsWith(prefix + '/')) return true;
+    }
+    return false;
+  };
 }
 
 export function isPathWithinAllowedRoots(candidatePath: string, allowedRoots: string[]): boolean {
@@ -141,6 +171,13 @@ async function moveFileToDir(srcPath: string, destDir: string): Promise<void> {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
   }
+}
+
+/** The caller has already captured and verified this entry in a pinned, private staging directory. */
+export async function trashCapturedImport(file: string): Promise<void> {
+  const testDir = process.env.LUMINA_TRASH_DIR;
+  if (testDir) await moveFileToDir(file, path.resolve(testDir));
+  else await trash([file], { glob: false });
 }
 
 export async function moveFilesToOsTrash(

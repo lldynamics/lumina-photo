@@ -6,7 +6,7 @@ import { after, test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { getAlbumTree, getLibraries, getSmartAlbumsWithCounts, getStorageBreakdown, getTagsWithCounts, getTimelineSelection, syncMediaFts } from '../src/db/queries.js';
@@ -435,6 +435,9 @@ test('both backup formats keep the same snapshot when live metadata changes duri
   const snapshot = new DatabaseSync(copy, { readOnly: true });
   try {
     assert.equal(snapshot.prepare('SELECT notes FROM media').get()?.notes, 'before');
+    const derived = "SELECT name FROM sqlite_schema WHERE name = 'catalog_revisions' OR name GLOB 'media_fts_short*'";
+    assert.deepEqual(snapshot.prepare(derived).all(), []);
+    assert.ok(db.prepare(derived).all().some(row => row.name === 'media_fts_short'));
     assert.equal(JSON.parse(await fs.readFile(json, 'utf8')).curatedMedia[0].notes, 'before');
     assert.equal(db.prepare('SELECT notes FROM media').get()?.notes, 'after');
   } finally { snapshot.close(); }

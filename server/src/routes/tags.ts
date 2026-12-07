@@ -9,7 +9,8 @@ import {
 } from '../db/queries.js';
 import { normalizeTagPath } from './media.js';
 import { getAllowedLibraryIds } from './auth.js';
-import { buildPrivacySqlCondition, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { hasUnauthorizedLinkedMedia, parsePositiveId, sendRouteError } from './routeUtils.js';
 
 function tagsHaveUnauthorizedMedia(
   db: DatabaseSync,
@@ -17,15 +18,7 @@ function tagsHaveUnauthorizedMedia(
   allowed: number[] | null,
   unlockedKeys?: ReadonlySet<string>,
 ): boolean {
-  if (!tagIds.length) return false;
-  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys });
-  const violations: string[] = [];
-  const params: Array<string | number> = [JSON.stringify(tagIds)];
-  if (allowed !== null) { violations.push('m.library_id NOT IN (SELECT value FROM json_each(?))'); params.push(JSON.stringify(allowed)); }
-  if (privacy.clause) { violations.push(`NOT (${privacy.clause})`); params.push(...privacy.params); }
-  if (!violations.length) return false;
-  return Boolean(db.prepare(`SELECT 1 FROM media_tags mt JOIN media m ON m.id = mt.media_id
-    WHERE mt.tag_id IN (SELECT value FROM json_each(?)) AND (${violations.join(' OR ')}) LIMIT 1`).get(...params));
+  return hasUnauthorizedLinkedMedia(db, 'media_tags', 'tag_id', tagIds, allowed, unlockedKeys);
 }
 
 export function registerTagRoutes(
@@ -70,8 +63,8 @@ export function registerTagRoutes(
     Params: { id: string };
     Body: { path?: string; color?: string | null };
   }>('/api/tags/:id', async (req, reply) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = parsePositiveId(req.params.id);
+    if (!id) {
       return reply.code(400).send({ error: '无效的标签 ID' });
     }
     const existing = db
@@ -171,8 +164,7 @@ export function registerTagRoutes(
         }
       });
     } catch (err) {
-      const code = (err as { statusCode?: number }).statusCode ?? 500;
-      return reply.code(code).send({ error: (err as Error).message });
+      return sendRouteError(reply, err);
     }
 
     return { tags: getTagsWithCounts(db, allowed, getUnlockedFolderKeys(req)) };
@@ -181,8 +173,8 @@ export function registerTagRoutes(
   app.delete<{ Params: { id: string } }>(
     '/api/tags/:id',
     async (req, reply) => {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
+      const id = parsePositiveId(req.params.id);
+      if (!id) {
         return reply.code(400).send({ error: '无效的标签 ID' });
       }
       const existing = db

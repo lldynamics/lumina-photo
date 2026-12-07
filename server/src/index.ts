@@ -4,6 +4,7 @@ import { buildApp } from './app.js';
 import { AiManager } from './ai/aiManager.js';
 import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from './config.js';
 import { assertSqliteFts5, openDatabase } from './db/connection.js';
+import { backfillShortSearchIndex } from './db/mediaFts.js';
 import { initSchema } from './db/schema.js';
 import { exiftool } from './media/metadata.js';
 import { AutoIngestManager } from './media/autoIngest.js';
@@ -46,17 +47,21 @@ async function main() {
 
   await app.listen({ host: cfg.host, port: cfg.port });
   const addr = app.server.address();
-  const boundPort =
-    typeof addr === 'object' && addr && 'port' in addr ? addr.port : cfg.port;
+  if (!addr || typeof addr === 'string') throw new Error('无法确定服务监听地址');
+  const { port: boundPort, address: boundHost } = addr;
   const tlsEnabled = Boolean(cfg.tlsCertPath);
   if (!tlsEnabled && cfg.allowInsecureLan) {
     console.warn('警告：已显式允许非本机 HTTP，连接本身不加密；请确认网络或代理提供加密。');
   }
-  lan.startMdns(boundPort, cfg.host, tlsEnabled);
+  lan.startMdns(boundPort, boundHost, tlsEnabled);
   scanner.startWatchers();
   autoIngest.startWatchers();
   scanner.processPendingThumbnails().catch((err) => {
     console.error('[thumbs] Background resume failed:', err);
+  });
+  const shortSearchAbort = new AbortController();
+  const shortSearchBackfill = backfillShortSearchIndex(db, shortSearchAbort.signal).catch((err) => {
+    console.error('[search] Short-term index backfill failed:', err);
   });
 
   const netInfo = await lan.getNetworkInfo(boundPort, cfg.host, { tlsEnabled, publicOrigin: cfg.publicOrigin });
@@ -81,7 +86,7 @@ async function main() {
   process.send?.({
     type: 'ready',
     port: boundPort,
-    host: cfg.host,
+    host: boundHost,
     dataDir: cfg.dataDir,
     tlsEnabled,
     localUrl: netInfo.localUrl,
@@ -99,12 +104,14 @@ async function main() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    shortSearchAbort.abort();
     console.log(`\n正在关闭 自己用的一个相册 (${signal})...`);
     try {
       await app.close();
       await autoIngest.stopAll();
       await ai.stopAll();
       await scanner.stopAll();
+      await shortSearchBackfill;
       lan.stop();
       await exiftool.end();
       try {

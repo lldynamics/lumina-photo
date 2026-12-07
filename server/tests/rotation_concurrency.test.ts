@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { atomicFileOps } from '../src/media/atomicFile.js';
-import { rotatePhotoFile } from '../src/media/imagePipeline.js';
+import { rotatePhotoFile } from '../src/media/photoEditor.js';
 
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 

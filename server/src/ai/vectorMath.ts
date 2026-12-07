@@ -8,12 +8,13 @@ export function l2Normalize(vec: ArrayLike<number>): Float32Array {
   const out = new Float32Array(vec.length);
   let sumSq = 0;
   for (let i = 0; i < vec.length; i++) {
-    const v = Number(vec[i]) || 0;
+    const raw = Number(vec[i]);
+    const v = Number.isFinite(raw) ? raw : 0;
     out[i] = v;
     sumSq += v * v;
   }
   const norm = Math.sqrt(sumSq);
-  if (norm > 1e-12) {
+  if (Number.isFinite(norm) && norm > 1e-12) {
     const inv = 1 / norm;
     for (let i = 0; i < out.length; i++) {
       out[i] *= inv;
@@ -43,14 +44,16 @@ export function l2NormalizeInto(src: Float32Array, dst: Float32Array): Float32Ar
   const len = Math.min(src.length, dst.length);
   let sumSq = 0;
   for (let i = 0; i < len; i++) {
-    const v = src[i];
+    const raw = src[i];
+    const v = Number.isFinite(raw) ? raw : 0;
+    dst[i] = v;
     sumSq += v * v;
   }
   const norm = Math.sqrt(sumSq);
-  if (norm > 1e-12) {
+  if (Number.isFinite(norm) && norm > 1e-12) {
     const inv = 1 / norm;
     for (let i = 0; i < len; i++) {
-      dst[i] = src[i] * inv;
+      dst[i] *= inv;
     }
   } else {
     dst.fill(0, 0, len);
@@ -189,6 +192,7 @@ export class VectorIndex {
       AND me.media_id > ? AND me.media_id <= ? ORDER BY me.media_id LIMIT 256`);
     let after = 0;
     let done = 0;
+    let scratch: Float32Array | null = null;
     progress(0, total);
     while (after < last) {
       // Serve other requests and observe restore/shutdown between bounded reads.
@@ -202,7 +206,11 @@ export class VectorIndex {
         if (!(row.vector instanceof Uint8Array) || dim <= 0 || row.vector.byteLength !== dim * 4) continue;
         if (this.dim === 0) this.ensureCapacity(total, dim);
         if (this.dim === dim) {
-          this.upsert(after, bufferToFloat32(row.vector), toNumber(row.library_id));
+          if (!scratch || scratch.length !== dim) {
+            scratch = new Float32Array(dim);
+          }
+          l2NormalizeInto(bufferToFloat32(row.vector), scratch);
+          this.upsertNormalized(after, scratch, toNumber(row.library_id));
         }
       }
       done += rows.length;
@@ -210,9 +218,7 @@ export class VectorIndex {
     }
   }
 
-  upsert(mediaId: number, vec: Float32Array, libraryId = 0): void {
-    if (vec.length === 0) return;
-    const normalized = l2Normalize(vec);
+  private upsertNormalized(mediaId: number, normalized: Float32Array, libraryId = 0): void {
     const existingIdx = this.idToIdx.get(mediaId);
     if (existingIdx !== undefined && this.dim === normalized.length) {
       this.writeQuantizedAt(existingIdx, normalized);
@@ -226,6 +232,11 @@ export class VectorIndex {
     this.libraryIds[idx] = libraryId;
     this.writeQuantizedAt(idx, normalized);
     this.idToIdx.set(mediaId, idx);
+  }
+
+  upsert(mediaId: number, vec: Float32Array, libraryId = 0): void {
+    if (vec.length === 0) return;
+    this.upsertNormalized(mediaId, l2Normalize(vec), libraryId);
   }
 
   remove(mediaId: number): void {
@@ -246,6 +257,15 @@ export class VectorIndex {
     }
     this.mediaIds.pop();
     this.idToIdx.delete(mediaId);
+  }
+
+  updateLibraryIds(mediaIds: number[], libraryId: number): void {
+    for (const mediaId of mediaIds) {
+      const idx = this.idToIdx.get(mediaId);
+      if (idx !== undefined) {
+        this.libraryIds[idx] = libraryId;
+      }
+    }
   }
 
   countMatching(
@@ -376,7 +396,7 @@ export class VectorIndex {
         acc += q[j] * vectors[offset + j];
       }
       const dot = acc * scales[i];
-      if (dot < minScore) continue;
+      if (!Number.isFinite(dot) || dot < minScore) continue;
       if (heapSize < k) {
         heapIds[heapSize] = id;
         heapScores[heapSize] = dot;

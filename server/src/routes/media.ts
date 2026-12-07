@@ -2,16 +2,15 @@ import { periodKey, validateHistoricalDate } from '../dateEstimate.js';
 import { recheckTrashRestoreFile, trashMedia, verifyTrashRestoreFile } from '../media/trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from '../media/libraryRoots.js';
 import fs from 'node:fs';
-import fsPromises from 'node:fs/promises';
+import fsPromises, { type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
-import { ZipArchive } from 'archiver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
-  buildAllowedLibraryCondition,
+  buildScopedMediaFilter,
   getLibraryStats,
   getMediaDetail,
   resolveEditOriginal,
@@ -25,6 +24,19 @@ import {
 } from '../db/queries.js';
 import { albumHasUnauthorizedMedia } from './albums.js';
 import { getAllowedLibraryIds } from './auth.js';
+import {
+  filterIdsToAllowedLibraries,
+  isRegularFileAsync,
+  isTruthyQueryFlag,
+  parsePositiveId,
+  parsePositiveIdArray,
+  resolveOnlineMediaFile,
+  sendCheckedFileStream,
+  sendRouteError,
+  serveMediaThumbnail,
+  serveVideoOrLiveStream,
+  streamLivePhotoBundleZip,
+} from './routeUtils.js';
 import { computeFullHash } from '../media/dedup.js';
 import { refreshEditedPhotoIndex } from '../media/editedPhotoIndex.js';
 import { acquireActiveStagingPath, transferMediaFiles } from '../media/fileTransfer.js';
@@ -43,20 +55,18 @@ import {
 import { computeQuickHash, fileIdentity } from '../media/hash.js';
 import {
   deleteCachedThumbs,
-  ensureLargePreview,
-  generateSmallThumbAndHash,
-  getLargeThumbPath,
   getSmallThumbPath,
+} from '../media/imagePipeline.js';
+import {
   normalizeCropRect,
   renderTransformedPhotoCopyBuffer,
   revertPhotoToOriginal,
   rotatePhotoFile,
   transformPhotoFile,
-} from '../media/imagePipeline.js';
+} from '../media/photoEditor.js';
 import { formatBucketsFromDate } from '../media/metadata.js';
 import {
   moveFilesToOsTrash,
-  openCheckedReadFile,
   resolveSafeMediaPath,
   UnsafePathError,
 } from '../media/osTrash.js';
@@ -64,13 +74,9 @@ import type { ScanManager } from '../media/scanner.js';
 import {
   ensureVideoHoverPreview,
   getVideoHoverPreviewPath,
-  streamTranscodedVideo,
   streamVideoRange,
 } from '../media/videoPipeline.js';
-import { appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
-import {
-  encodeThumbBatchBinary,
-} from '../timelineBinary.js';
+import { encodeThumbBatchBinary } from '../timelineBinary.js';
 import type {
   BatchActionRequest,
   BatchDateRequest,
@@ -103,45 +109,6 @@ const restoreIssueMessages: Record<TrashRestoreIssue['reason'], string> = {
   changed: '原位置的文件或整理记录已变化',
   unreadable: '原文件无法读取',
 };
-
-async function isRegularFileAsync(filePath: string): Promise<boolean> {
-  try {
-    const st = await fsPromises.stat(filePath);
-    return st.isFile();
-  } catch {
-    return false;
-  }
-}
-
-function parseMediaId(raw: string): number | null {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-function filterIdsToAllowedLibraries(
-  db: DatabaseSync,
-  mediaIds: number[],
-  allowedLibraryIds: number[] | null,
-): number[] {
-  if (!Array.isArray(allowedLibraryIds) || mediaIds.length === 0) {
-    return mediaIds;
-  }
-  if (allowedLibraryIds.length === 0) return [];
-  const out: number[] = [];
-  const libPh = allowedLibraryIds.map(() => '?').join(',');
-  const CHUNK = 400;
-  for (let i = 0; i < mediaIds.length; i += CHUNK) {
-    const slice = mediaIds.slice(i, i + CHUNK);
-    const ph = slice.map(() => '?').join(',');
-    const rows = db
-      .prepare(
-        `SELECT id FROM media WHERE id IN (${ph}) AND library_id IN (${libPh})`,
-      )
-      .all(...slice, ...allowedLibraryIds) as Array<{ id: number | bigint }>;
-    for (const r of rows) out.push(toNumber(r.id));
-  }
-  return out;
-}
 
 function rememberEditedOriginal(db: DatabaseSync, id: number, libraryId: number, relPath: string,
   edit: { originalBackup: string; inputHash: string; outputHash: string }) {
@@ -191,7 +158,7 @@ export function registerMediaRoutes(
   };
 
   app.get<{ Params: { id: string } }>('/api/media/:id', async (req, reply) => {
-    const id = parseMediaId(req.params.id);
+    const id = parsePositiveId(req.params.id);
     if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
     const access = assertScopedAndUnlocked(req, reply, id);
     if (!access) return;
@@ -201,7 +168,7 @@ export function registerMediaRoutes(
   });
 
   app.post<{ Params: { id: string } }>('/api/media/:id/split-live', async (req, reply) => {
-    const id = parseMediaId(req.params.id);
+    const id = parsePositiveId(req.params.id);
     if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
     const access = assertScopedAndUnlocked(req, reply, id);
     if (!access) return;
@@ -221,6 +188,16 @@ export function registerMediaRoutes(
     const indexed = Boolean(db.prepare('SELECT 1 FROM media WHERE library_id=? AND rel_path=? AND deleted_at IS NULL').get(libraryId, livePhotoRelPath));
     return { media: getMediaDetail(db, id, access.allowed), videoIndexed: indexed };
   });
+
+  const selectBatchThumbsStmt = db.prepare(`
+    SELECT
+      m.id, m.library_id, l.root_path, l.root_identity,
+      m.mtime_ms, m.thumb_ready, m.deleted_at
+    FROM media m
+    JOIN libraries l ON l.id = m.library_id
+    WHERE m.id IN (SELECT value FROM json_each(?))
+      AND NOT EXISTS (SELECT 1 FROM trash_fingerprints t WHERE t.media_id = m.id AND t.detached = 1)
+  `);
 
   app.get<{ Querystring: { ids?: string } }>(
     '/api/media/thumbs/sm-batch',
@@ -253,20 +230,9 @@ export function registerMediaRoutes(
 
       const allowed = getAllowedLibraryIds(req);
       const unlocked = getUnlockedFolderKeys(req);
-      const ph = requestedIds.map(() => '?').join(',');
-      const rows = db
-        .prepare(
-          `
-          SELECT
-            m.id, m.library_id, l.root_path, l.root_identity,
-            m.mtime_ms, m.thumb_ready, m.deleted_at
-          FROM media m
-          JOIN libraries l ON l.id = m.library_id
-          WHERE m.id IN (${ph})
-            AND NOT EXISTS (SELECT 1 FROM trash_fingerprints t WHERE t.media_id = m.id AND t.detached = 1)
-          `,
-        )
-        .all(...requestedIds) as Array<Record<string, unknown>>;
+      const rows = selectBatchThumbsStmt.all(
+        JSON.stringify(requestedIds),
+      ) as Array<Record<string, unknown>>;
 
       interface BatchRowInfo {
         id: number;
@@ -334,15 +300,19 @@ export function registerMediaRoutes(
             return { id, mtimeMs: info.mtimeMs, status: 'pending', buf: null };
           }
           const smPath = getSmallThumbPath(cfg, id);
+          let fh: FileHandle | null = null;
           try {
-            const st = await fsPromises.stat(smPath);
+            fh = await fsPromises.open(smPath, 'r');
+            const st = await fh.stat();
             if (!st.isFile() || st.size <= 0 || st.size > MAX_BATCH_THUMB_BYTES) {
               return { id, mtimeMs: info.mtimeMs, status: 'pending', buf: null };
             }
-            const buf = await fsPromises.readFile(smPath);
+            const buf = await fh.readFile();
             return { id, mtimeMs: info.mtimeMs, status: 'ok', buf };
           } catch {
             return { id, mtimeMs: info.mtimeMs, status: 'pending', buf: null };
+          } finally {
+            await fh?.close().catch(() => {});
           }
         }),
       );
@@ -404,133 +374,52 @@ export function registerMediaRoutes(
   app.get<{ Params: { id: string } }>(
     '/api/media/:id/thumb/sm',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
+      const id = parsePositiveId(req.params.id);
       if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
       const access = assertScopedAndUnlocked(req, reply, id);
       if (!access) return;
-      const { allowed } = access;
 
-      const smPath = getSmallThumbPath(cfg, id);
-      if (!(await isRegularFileAsync(smPath)) ||
-          (!access.check.thumbReady && rootAvailable(access.check.rootPath, access.check.rootIdentity))) {
-        const info = getOnlineMediaFilePaths(db, id, allowed);
-        if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
-
-        let absPath: string;
-        try {
-          absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-        } catch (err) {
-          if (err instanceof UnsafePathError) {
-            return reply.code(403).send({ error: err.message });
-          }
-          throw err;
-        }
-        if (!(await isRegularFileAsync(absPath))) {
-          return reply.code(404).send({ error: '原文件不存在' });
-        }
-
-        const res = await generateSmallThumbAndHash(
-          cfg,
-          id,
-          absPath,
-          info.ext,
-          info.mediaType,
-          info.durationMs,
-          { libraryRoot: info.rootPath, checkAccess: () => assertCurrentAccess(req, id) },
-        );
-        db.prepare(
-          `
-          UPDATE media
-          SET thumbhash = ?, phash = COALESCE(?, phash), thumb_ready = 1,
-              width = CASE WHEN width <= 0 THEN ? ELSE width END,
-              height = CASE WHEN height <= 0 THEN ? ELSE height END
-          WHERE id = ?
-          `,
-        ).run(res.thumbhash, res.phash, res.width, res.height, id);
-      }
-
-      const stat = await fsPromises.stat(smPath);
-      assertCurrentAccess(req, id);
-      const etag = `"sm-${id}-${Math.round(stat.mtimeMs)}-${stat.size}"`;
-      if (req.headers['if-none-match'] === etag) {
-        return reply.code(304).header('ETag', etag).header('Cache-Control', 'private, no-cache').send();
-      }
-
-      reply
-        .code(200)
-        .header('Content-Type', 'image/webp')
-        .header('Content-Length', stat.size)
-        .header('ETag', etag)
-        .header('Cache-Control', 'private, no-cache');
-      return reply.send(fs.createReadStream(smPath));
+      return await serveMediaThumbnail(req, reply, {
+        cfg,
+        id,
+        size: 'sm',
+        cacheControl: 'private, no-cache',
+        enableEtag: true,
+        needsSmRegen:
+          !access.check.thumbReady &&
+          rootAvailable(access.check.rootPath, access.check.rootIdentity),
+        dbForSmUpdate: db,
+        resolveSource: () => getOnlineMediaFilePaths(db, id, access.allowed),
+        checkAccess: () => assertCurrentAccess(req, id),
+      });
     },
   );
 
   app.get<{ Params: { id: string } }>(
     '/api/media/:id/thumb/lg',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
+      const id = parsePositiveId(req.params.id);
       if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
       const access = assertScopedAndUnlocked(req, reply, id);
       if (!access) return;
 
-      const cachedLgPath = getLargeThumbPath(cfg, id);
-      let lgPath = cachedLgPath;
-      let stat = await fsPromises.stat(cachedLgPath).catch(() => null);
-      if (!stat || !stat.isFile() || stat.size <= 0) {
-        const info = getOnlineMediaFilePaths(db, id, access.allowed);
-        if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
-
-        let absPath: string;
-        try {
-          absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-        } catch (err) {
-          if (err instanceof UnsafePathError) {
-            return reply.code(403).send({ error: err.message });
-          }
-          throw err;
-        }
-        if (!(await isRegularFileAsync(absPath))) {
-          return reply.code(404).send({ error: '原文件不存在' });
-        }
-
-        lgPath = await ensureLargePreview(
-          cfg,
-          id,
-          absPath,
-          info.ext,
-          info.mediaType,
-          info.durationMs,
-          { libraryRoot: info.rootPath, checkAccess: () => assertCurrentAccess(req, id) },
-        );
-        stat = await fsPromises.stat(lgPath);
-      }
-
-      assertCurrentAccess(req, id);
-      // Use catalog mtimeMs + cache byte size so LRU utimes touches do not bust HTTP 304 ETag
-      const etag = `"lg-${id}-${Math.round(access.check.mtimeMs)}-${stat.size}"`;
-      if (req.headers['if-none-match'] === etag) {
-        const now = new Date();
-        fsPromises.utimes(lgPath, now, now).catch(() => {});
-        return reply.code(304).header('ETag', etag).header('Cache-Control', 'private, no-cache').send();
-      }
-      const now = new Date();
-      fsPromises.utimes(lgPath, now, now).catch(() => {});
-
-      reply
-        .code(200)
-        .header('Content-Type', 'image/webp')
-        .header('Content-Length', stat.size)
-        .header('ETag', etag)
-        .header('Cache-Control', 'private, no-cache');
-      return reply.send(fs.createReadStream(lgPath));
+      return await serveMediaThumbnail(req, reply, {
+        cfg,
+        id,
+        size: 'lg',
+        cacheControl: 'private, no-cache',
+        enableEtag: true,
+        mtimeMs: access.check.mtimeMs,
+        resolveSource: () => getOnlineMediaFilePaths(db, id, access.allowed),
+        checkAccess: () => assertCurrentAccess(req, id),
+      });
     },
   );
 
   app.get<{ Params: { id: string }; Querystring: { download?: string } }>(
     '/api/media/:id/original',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
+      const id = parsePositiveId(req.params.id);
       if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
       const access = assertScopedAndUnlocked(req, reply, id);
       if (!access) return;
@@ -538,36 +427,16 @@ export function registerMediaRoutes(
       const info = getOnlineMediaFilePaths(db, id, access.allowed);
       if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
 
-      let absPath: string;
-      try {
-        absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-      } catch (err) {
-        if (err instanceof UnsafePathError) {
-          return reply.code(403).send({ error: err.message });
-        }
-        throw err;
-      }
-      if (!(await isRegularFileAsync(absPath))) {
-        return reply.code(404).send({ error: '原文件不存在' });
-      }
+      const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '原文件不存在');
+      if (!absPath) return;
 
-      const { handle, stat } = await openCheckedReadFile(absPath, info.rootPath);
-      try { assertCurrentAccess(req, id); }
-      catch (err) { await handle.close(); throw err; }
-      reply
-        .code(200)
-        .header('Content-Type', info.mimeType)
-        .header('Content-Length', Number(stat.size))
-        .header('Cache-Control', 'private, no-cache');
-
-      if (req.query.download === '1' || req.query.download === 'true') {
-        reply.header(
-          'Content-Disposition',
-          `attachment; filename*=UTF-8''${encodeURIComponent(info.filename)}`,
-        );
-      }
-
-      return reply.send(handle.createReadStream());
+      return await sendCheckedFileStream(reply, absPath, {
+        contentType: info.mimeType,
+        libraryRoot: info.rootPath,
+        cacheControl: 'private, no-cache',
+        downloadFilename: isTruthyQueryFlag(req.query.download) ? info.filename : undefined,
+        checkAccess: () => assertCurrentAccess(req, id),
+      });
     },
   );
 
@@ -575,7 +444,7 @@ export function registerMediaRoutes(
     Params: { id: string };
     Querystring: { transcode?: string; start?: string };
   }>('/api/media/:id/video', async (req, reply) => {
-    const id = parseMediaId(req.params.id);
+    const id = parsePositiveId(req.params.id);
     if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
     const access = assertScopedAndUnlocked(req, reply, id);
     if (!access) return;
@@ -583,31 +452,25 @@ export function registerMediaRoutes(
     const info = getOnlineMediaFilePaths(db, id, access.allowed);
     if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
 
-    let absPath: string;
-    try {
-      absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-    } catch (err) {
-      if (err instanceof UnsafePathError) {
-        return reply.code(403).send({ error: err.message });
-      }
-      throw err;
-    }
-    if (!(await isRegularFileAsync(absPath))) {
-      return reply.code(404).send({ error: '视频文件不存在' });
-    }
+    const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '视频文件不存在');
+    if (!absPath) return;
 
-    if (req.query.transcode === '1' || req.query.transcode === 'true') {
-      const startSec = req.query.start ? Number(req.query.start) : undefined;
-      return await streamTranscodedVideo(req, reply, absPath, startSec, { libraryRoot: info.rootPath, tmpDir: cfg.tmpDir,
-        checkAccess: () => assertCurrentAccess(req, id) });
-    }
-    return streamVideoRange(req, reply, absPath, info.mimeType, 'private, no-cache', info.rootPath, () => assertCurrentAccess(req, id));
+    return await serveVideoOrLiveStream(req, reply, {
+      cfg,
+      filePath: absPath,
+      mimeType: info.mimeType,
+      cacheControl: 'private, no-cache',
+      libraryRoot: info.rootPath,
+      transcode: isTruthyQueryFlag(req.query.transcode),
+      startSec: req.query.start ? Number(req.query.start) : undefined,
+      checkAccess: () => assertCurrentAccess(req, id),
+    });
   });
 
   app.get<{ Params: { id: string } }>(
     '/api/media/:id/video-preview',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
+      const id = parsePositiveId(req.params.id);
       if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
       const access = assertScopedAndUnlocked(req, reply, id);
       if (!access) return;
@@ -622,18 +485,8 @@ export function registerMediaRoutes(
         const info = getOnlineMediaFilePaths(db, id, access.allowed);
         if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
 
-        let absPath: string;
-        try {
-          absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-        } catch (err) {
-          if (err instanceof UnsafePathError) {
-            return reply.code(403).send({ error: err.message });
-          }
-          throw err;
-        }
-        if (!(await isRegularFileAsync(absPath))) {
-          return reply.code(404).send({ error: '视频文件不存在' });
-        }
+        const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '视频文件不存在');
+        if (!absPath) return;
 
         previewPath = await ensureVideoHoverPreview(
           cfg,
@@ -664,7 +517,7 @@ export function registerMediaRoutes(
   }>(
     '/api/media/:id/live-video',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
+      const id = parsePositiveId(req.params.id);
       if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
       const access = assertScopedAndUnlocked(req, reply, id);
       if (!access) return;
@@ -674,49 +527,28 @@ export function registerMediaRoutes(
         return reply.code(404).send({ error: '该照片没有关联实况视频' });
       }
 
-      let absPath: string;
-      try {
-        absPath = resolveSafeMediaPath(info.rootPath, info.livePhotoRelPath);
-      } catch (err) {
-        if (err instanceof UnsafePathError) {
-          return reply.code(403).send({ error: err.message });
-        }
-        throw err;
-      }
-      if (!(await isRegularFileAsync(absPath))) {
-        return reply.code(404).send({ error: '实况视频文件不存在' });
-      }
+      const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.livePhotoRelPath, '实况视频文件不存在');
+      if (!absPath) return;
 
-      if (req.query.transcode === '1' || req.query.transcode === 'true') {
-        return await streamTranscodedVideo(req, reply, absPath, undefined, { libraryRoot: info.rootPath, tmpDir: cfg.tmpDir,
-          checkAccess: () => assertCurrentAccess(req, id) });
-      }
-
-      if (req.query.download === '1' || req.query.download === 'true') {
-        const { handle, stat } = await openCheckedReadFile(absPath, info.rootPath);
-        try { assertCurrentAccess(req, id); }
-        catch (err) { await handle.close(); throw err; }
-        const dlName = path.basename(info.livePhotoRelPath);
-        reply
-          .code(200)
-          .header('Content-Type', 'video/quicktime')
-          .header('Content-Length', Number(stat.size))
-          .header('Cache-Control', 'private, no-cache')
-          .header(
-            'Content-Disposition',
-            `attachment; filename*=UTF-8''${encodeURIComponent(dlName)}`,
-          );
-        return reply.send(handle.createReadStream());
-      }
-
-      return streamVideoRange(req, reply, absPath, 'video/quicktime', 'private, no-cache', info.rootPath, () => assertCurrentAccess(req, id));
+      return await serveVideoOrLiveStream(req, reply, {
+        cfg,
+        filePath: absPath,
+        mimeType: 'video/quicktime',
+        cacheControl: 'private, no-cache',
+        libraryRoot: info.rootPath,
+        transcode: isTruthyQueryFlag(req.query.transcode),
+        downloadFilename: isTruthyQueryFlag(req.query.download)
+          ? path.basename(info.livePhotoRelPath)
+          : undefined,
+        checkAccess: () => assertCurrentAccess(req, id),
+      });
     },
   );
 
   app.get<{ Params: { id: string } }>(
     '/api/media/:id/live-bundle',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
+      const id = parsePositiveId(req.params.id);
       if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
       const access = assertScopedAndUnlocked(req, reply, id);
       if (!access) return;
@@ -746,59 +578,19 @@ export function registerMediaRoutes(
         return reply.code(404).send({ error: '实况照片原图或动态视频文件不存在' });
       }
 
-      const parsedPhoto = path.parse(info.filename);
-      const liveExt = path.extname(info.livePhotoRelPath) || '.MOV';
-      const entry = new ZipEntryNames().reserve('', info.filename, liveExt);
-      const safeStem = parsedPhoto.name.replace(/[^\w\u4e00-\u9fa5.-]+/g, '_') || `IMG_${id}`;
-      const zipName = `${safeStem}_LivePhoto.zip`;
-
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Cache-Control': 'private, no-store',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
-      });
-
-      const archive = new ZipArchive({ store: true });
-      archive.on('error', (err) => reply.raw.destroy(err));
-      archive.pipe(reply.raw);
-      reply.raw.once('close', () => {
-        if (!reply.raw.writableEnded) {
-          try {
-            archive.abort();
-          } catch {
-            // ignore
+      return await streamLivePhotoBundleZip(reply, {
+        id,
+        info,
+        photoAbs,
+        photoSize: photoStat.size,
+        liveAbs,
+        liveSize: liveStat.size,
+        checkAccess: () => {
+          if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id)) {
+            throw new Error('访问权限已变化');
           }
-        }
+        },
       });
-
-      try {
-        const check = () => {
-          if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id)) throw new Error('访问权限已变化');
-        };
-        await appendZipFile(
-          archive,
-          reply.raw,
-          photoAbs,
-          entry.primary,
-          photoStat.size,
-          check,
-          info.rootPath,
-        );
-        await appendZipFile(
-          archive,
-          reply.raw,
-          liveAbs,
-          entry.motion!,
-          liveStat.size,
-          check,
-          info.rootPath,
-        );
-        await archive.finalize();
-      } catch {
-        archive.abort();
-        reply.raw.destroy();
-      }
     },
   );
 
@@ -806,7 +598,7 @@ export function registerMediaRoutes(
     Params: { id: string };
     Body: MediaMetadataPatch;
   }>('/api/media/:id', async (req, reply) => {
-    const id = parseMediaId(req.params.id);
+    const id = parsePositiveId(req.params.id);
     if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
     const access = assertScopedAndUnlocked(req, reply, id);
     if (!access) return;
@@ -902,16 +694,13 @@ export function registerMediaRoutes(
       }
 
       if (body.action === 'restore' && (body.mediaIds === 'all_trashed' || Array.isArray(body.mediaIds))) {
-        const scope = buildAllowedLibraryCondition('m.library_id', allowed);
-        const lockScope = buildPrivacySqlCondition(db, 'm', {
+        const restoreScope = buildScopedMediaFilter(db, 'm', allowed, {
           kind: 'locked_only',
           unlockedKeys: unlocked,
         });
-        const condition =
-          (scope.clause ? ' AND ' + scope.clause : '') +
-          (lockScope.clause ? ' AND ' + lockScope.clause : '');
+        const condition = restoreScope.andSql;
         const all = body.mediaIds === 'all_trashed';
-        const requested = Array.isArray(body.mediaIds) ? body.mediaIds.map(Number).filter(id => Number.isInteger(id) && id > 0) : [];
+        const requested = parsePositiveIdArray(body.mediaIds);
         if (!all && !requested.length) return reply.code(400).send({error:'没有可还原的项目'});
         const selected = filterUnlockedMediaIds(
           db,
@@ -930,7 +719,7 @@ export function registerMediaRoutes(
           LEFT JOIN trash_fingerprints t ON t.media_id=m.id
           LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
           WHERE m.deleted_at IS NOT NULL ${condition} ${filter}
-        `).all(...scope.params, ...lockScope.params, ...(all ? [] : [JSON.stringify(selected)]));
+        `).all(...restoreScope.params, ...(all ? [] : [JSON.stringify(selected)]));
         restoresInProgress++;
         try {
           const restoreIssues: TrashRestoreIssue[] = [];
@@ -999,7 +788,7 @@ export function registerMediaRoutes(
                 continue;
               }
               const { changes } = restore.run(nowIso, row.id, row.library_id, row.rel_path, row.live_photo_rel_path,
-                row.deleted_at, row.file_size, row.mtime_ms, ...scope.params, ...lockScope.params, row.root_path, row.root_identity);
+                row.deleted_at, row.file_size, row.mtime_ms, ...restoreScope.params, row.root_path, row.root_identity);
               if (changes) restoredIds.push(toNumber(row.id));
               else skip(row, 'changed');
             }
@@ -1010,7 +799,7 @@ export function registerMediaRoutes(
           });
           if (restoredIds.length) {
             invalidateFolderTreeCache();
-            ai?.reloadVectorsFromDb();
+            ai?.reloadMediaVectors(restoredIds);
           } else if (restoreIssues.length) {
             const reasons = [...new Set(restoreIssues.map(issue => restoreIssueMessages[issue.reason]))];
             return reply.code(409).send({ error: `未能恢复 ${restoreIssues.length} 项（${reasons.join('；')}）`, restoreIssues });
@@ -1025,13 +814,7 @@ export function registerMediaRoutes(
         return reply.code(400).send({ error: '请至少选择一张照片或视频' });
       }
 
-      const rawIds = Array.from(
-        new Set(
-          body.mediaIds
-            .map((x) => Number(x))
-            .filter((x) => Number.isInteger(x) && x > 0),
-        ),
-      );
+      const rawIds = parsePositiveIdArray(body.mediaIds);
       const mediaIds = filterUnlockedMediaIds(
         db,
         filterIdsToAllowedLibraries(db, rawIds, allowed),
@@ -1042,99 +825,73 @@ export function registerMediaRoutes(
       }
 
       let affected = mediaIds.length;
+      const mediaIdsJson = JSON.stringify(mediaIds);
       try {
         if (body.action === 'trash') {
           affected = await trashMedia(db, mediaIds, nowIso, id => assertCurrentAccess(req, id));
         }
         withTransaction(db, () => {
-          const CHUNK = 400;
+          const bulkUpdateMedia = (setClause: string, ...args: Array<string | number>) => {
+            db.prepare(
+              `UPDATE media SET ${setClause}, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))`,
+            ).run(...args, nowIso, mediaIdsJson);
+          };
+          const syncTagMutation = (tagId: number, mode: 'add' | 'remove') => {
+            const stmt = db.prepare(
+              mode === 'add'
+                ? 'INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)'
+                : 'DELETE FROM media_tags WHERE tag_id = ? AND media_id = ?',
+            );
+            const changed: number[] = [];
+            for (const mid of mediaIds) {
+              if (stmt.run(tagId, mid).changes) changed.push(mid);
+            }
+            syncMediaFtsBatch(db, changed);
+          };
+
           switch (body.action) {
-            case 'favorite': {
-              for (let i = 0; i < mediaIds.length; i += CHUNK) {
-                const slice = mediaIds.slice(i, i + CHUNK);
-                const ph = slice.map(() => '?').join(',');
-                db.prepare(
-                  `UPDATE media SET is_favorite = 1, updated_at = ? WHERE id IN (${ph})`,
-                ).run(nowIso, ...slice);
-              }
+            case 'favorite':
+              bulkUpdateMedia('is_favorite = 1');
               break;
-            }
-            case 'unfavorite': {
-              for (let i = 0; i < mediaIds.length; i += CHUNK) {
-                const slice = mediaIds.slice(i, i + CHUNK);
-                const ph = slice.map(() => '?').join(',');
-                db.prepare(
-                  `UPDATE media SET is_favorite = 0, updated_at = ? WHERE id IN (${ph})`,
-                ).run(nowIso, ...slice);
-              }
+            case 'unfavorite':
+              bulkUpdateMedia('is_favorite = 0');
               break;
-            }
             case 'rate': {
               const rating = Math.round(Number(body.rating ?? 0));
               if (!Number.isFinite(rating) || rating < 0 || rating > 5) {
-                throw Object.assign(new Error('评分必须在 0 到 5 之间'), {
-                  statusCode: 400,
-                });
+                throw Object.assign(new Error('评分必须在 0 到 5 之间'), { statusCode: 400 });
               }
-              for (let i = 0; i < mediaIds.length; i += CHUNK) {
-                const slice = mediaIds.slice(i, i + CHUNK);
-                const ph = slice.map(() => '?').join(',');
-                db.prepare(
-                  `UPDATE media SET rating = ?, updated_at = ? WHERE id IN (${ph})`,
-                ).run(rating, nowIso, ...slice);
-              }
+              bulkUpdateMedia('rating = ?', rating);
               break;
             }
             case 'addToAlbum': {
               const albumId = Number(body.albumId);
-              const album = db
-                .prepare('SELECT id FROM albums WHERE id = ?')
-                .get(albumId);
-              if (!album) {
-                throw Object.assign(new Error('目标相册不存在'), {
-                  statusCode: 404,
-                });
+              if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(albumId)) {
+                throw Object.assign(new Error('目标相册不存在'), { statusCode: 404 });
               }
-              if (albumHasUnauthorizedMedia(db, [albumId], allowed, getUnlockedFolderKeys(req))) {
-                throw Object.assign(
-                  new Error('无权修改包含其他未授权图库媒体的相册'),
-                  { statusCode: 403 },
-                );
+              if (albumHasUnauthorizedMedia(db, [albumId], allowed, unlocked)) {
+                throw Object.assign(new Error('无权修改包含其他未授权图库媒体的相册'), { statusCode: 403 });
               }
               const stmt = db.prepare(
                 'INSERT OR IGNORE INTO album_media (album_id, media_id, added_at) VALUES (?, ?, ?)',
               );
-              for (const mid of mediaIds) {
-                stmt.run(albumId, mid, nowIso);
-              }
-              db.prepare('UPDATE albums SET updated_at = ? WHERE id = ?').run(
-                nowIso,
-                albumId,
-              );
+              for (const mid of mediaIds) stmt.run(albumId, mid, nowIso);
+              db.prepare('UPDATE albums SET updated_at = ? WHERE id = ?').run(nowIso, albumId);
               break;
             }
             case 'removeFromAlbum': {
               const albumId = Number(body.albumId);
-              if (albumHasUnauthorizedMedia(db, [albumId], allowed, getUnlockedFolderKeys(req))) {
-                throw Object.assign(
-                  new Error('无权修改包含其他未授权图库媒体的相册'),
-                  { statusCode: 403 },
-                );
+              if (albumHasUnauthorizedMedia(db, [albumId], allowed, unlocked)) {
+                throw Object.assign(new Error('无权修改包含其他未授权图库媒体的相册'), { statusCode: 403 });
               }
-              const stmt = db.prepare(
-                'DELETE FROM album_media WHERE album_id = ? AND media_id = ?',
-              );
-              for (const mid of mediaIds) {
-                stmt.run(albumId, mid);
-              }
+              const stmt = db.prepare('DELETE FROM album_media WHERE album_id = ? AND media_id = ?');
+              for (const mid of mediaIds) stmt.run(albumId, mid);
               break;
             }
             case 'addTag': {
               const tagPath = normalizeTagPath(body.tagPath ?? '');
               if (!tagPath) {
-                throw Object.assign(new Error('标签名称不能为空'), {
-                  statusCode: 400,
-                });
+                throw Object.assign(new Error('标签名称不能为空'), { statusCode: 400 });
               }
               let tagRow = db
                 .prepare('SELECT id FROM tags WHERE path = ?')
@@ -1145,15 +902,7 @@ export function registerMediaRoutes(
                   .run(tagPath, nowIso);
                 tagRow = { id: ins.lastInsertRowid };
               }
-              const tagId = toNumber(tagRow.id);
-              const stmt = db.prepare(
-                'INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)',
-              );
-              const changed: number[] = [];
-              for (const mid of mediaIds) {
-                if (stmt.run(tagId, mid).changes) changed.push(mid);
-              }
-              syncMediaFtsBatch(db, changed);
+              syncTagMutation(toNumber(tagRow.id), 'add');
               break;
             }
             case 'removeTag': {
@@ -1161,51 +910,25 @@ export function registerMediaRoutes(
               const tagRow = db
                 .prepare('SELECT id FROM tags WHERE path = ?')
                 .get(tagPath) as { id: number | bigint } | undefined;
-              if (tagRow) {
-                const tagId = toNumber(tagRow.id);
-                const stmt = db.prepare(
-                  'DELETE FROM media_tags WHERE tag_id = ? AND media_id = ?',
-                );
-                const changed: number[] = [];
-                for (const mid of mediaIds) {
-                  if (stmt.run(tagId, mid).changes) changed.push(mid);
-                }
-                syncMediaFtsBatch(db, changed);
-              }
+              if (tagRow) syncTagMutation(toNumber(tagRow.id), 'remove');
               break;
             }
-            case 'markOrganized': {
-              for (let i = 0; i < mediaIds.length; i += CHUNK) {
-                const slice = mediaIds.slice(i, i + CHUNK);
-                const ph = slice.map(() => '?').join(',');
-                db.prepare(
-                  `UPDATE media SET manual_organized = 1, updated_at = ? WHERE id IN (${ph})`,
-                ).run(nowIso, ...slice);
-              }
+            case 'markOrganized':
+              bulkUpdateMedia('manual_organized = 1');
               break;
-            }
-            case 'unmarkOrganized': {
-              for (let i = 0; i < mediaIds.length; i += CHUNK) {
-                const slice = mediaIds.slice(i, i + CHUNK);
-                const ph = slice.map(() => '?').join(',');
-                db.prepare(
-                  `UPDATE media SET manual_organized = 0, updated_at = ? WHERE id IN (${ph})`,
-                ).run(nowIso, ...slice);
-              }
+            case 'unmarkOrganized':
+              bulkUpdateMedia('manual_organized = 0');
               break;
-            }
-            case 'trash': break;
+            case 'trash':
+              break;
             default:
-              throw Object.assign(new Error('不支持的批量操作'), {
-                statusCode: 400,
-              });
+              throw Object.assign(new Error('不支持的批量操作'), { statusCode: 400 });
           }
 
           recomputeOrganizedFlag(db, mediaIds);
         });
       } catch (err) {
-        const statusCode = (err as { statusCode?: number }).statusCode ?? 500;
-        return reply.code(statusCode).send({ error: (err as Error).message });
+        return sendRouteError(reply, err);
       }
 
       if (body.action === 'trash') {
@@ -1252,13 +975,7 @@ export function registerMediaRoutes(
     } else if (Array.isArray(body.mediaIds) && body.mediaIds.length > 0) {
       const ids = filterUnlockedMediaIds(
         db,
-        Array.from(
-          new Set(
-            body.mediaIds
-              .map((x) => Number(x))
-              .filter((x) => Number.isInteger(x) && x > 0),
-          ),
-        ),
+        parsePositiveIdArray(body.mediaIds),
         unlocked,
       );
       if (ids.length === 0) {
@@ -1413,13 +1130,7 @@ export function registerMediaRoutes(
         return reply.code(400).send({ error: '请至少选择一张照片或视频' });
       }
 
-      const rawIds = Array.from(
-        new Set(
-          body.mediaIds
-            .map((x) => Number(x))
-            .filter((x) => Number.isInteger(x) && x > 0),
-        ),
-      );
+      const rawIds = parsePositiveIdArray(body.mediaIds);
       const mediaIds = filterUnlockedMediaIds(
         db,
         filterIdsToAllowedLibraries(db, rawIds, getAllowedLibraryIds(req)),
@@ -1440,10 +1151,7 @@ export function registerMediaRoutes(
       }
       if (mode === 'offset') {
         const offsetMin = Number(body.offsetMinutes);
-        if (
-          !Number.isFinite(offsetMin) ||
-          Math.abs(offsetMin) > 52560000
-        ) {
+        if (!Number.isFinite(offsetMin) || Math.abs(offsetMin) > 52560000) {
           return reply.code(400).send({ error: '无效的时间偏移量' });
         }
       }
@@ -1462,72 +1170,49 @@ export function registerMediaRoutes(
 
       const incSec = Math.max(0, Math.min(86400, Number(body.incrementSeconds) || 0));
       const nowIso = new Date().toISOString();
+      const mediaIdsJson = JSON.stringify(mediaIds);
 
       withTransaction(db, () => {
-        const CHUNK = 400;
-        const rows: Array<{ id: number; takenAtTs: number; locationName: string | null }> = [];
-        for (let i = 0; i < mediaIds.length; i += CHUNK) {
-          const slice = mediaIds.slice(i, i + CHUNK);
-          const ph = slice.map(() => '?').join(',');
-          const fetched = db
+        if (mode === 'offset' || (mode === 'set' && baseSetDate)) {
+          const rows = db
             .prepare(
-              `SELECT id, taken_at_ts, location_name FROM media WHERE id IN (${ph}) ORDER BY taken_at_ts ASC, id ASC`,
+              `SELECT id, taken_at_ts FROM media WHERE id IN (SELECT value FROM json_each(?)) ORDER BY taken_at_ts ASC, id ASC`,
             )
-            .all(...slice) as Array<{ id: number | bigint; taken_at_ts: number | bigint; location_name: string | null }>;
-          for (const r of fetched) {
-            rows.push({
-              id: toNumber(r.id),
-              takenAtTs: toNumber(r.taken_at_ts),
-              locationName: r.location_name,
-            });
-          }
-        }
-        rows.sort((a, b) => a.takenAtTs - b.takenAtTs || a.id - b.id);
-
-        if (mode === 'offset') {
-          const deltaMs = Math.round(Number(body.offsetMinutes) * 60_000);
+            .all(mediaIdsJson) as Array<{ id: number | bigint; taken_at_ts: number | bigint }>;
           const upd = db.prepare(`
             UPDATE media
             SET taken_at = ?, taken_at_ts = ?, month_bucket = ?, day_bucket = ?, time_source = 'manual', updated_at = ?
             WHERE id = ?
           `);
-          for (const r of rows) {
-            const b = formatBucketsFromDate(new Date(r.takenAtTs + deltaMs));
-            upd.run(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, nowIso, r.id);
-          }
-        } else if (mode === 'set' && baseSetDate) {
-          const upd = db.prepare(`
-            UPDATE media
-            SET taken_at = ?, taken_at_ts = ?, month_bucket = ?, day_bucket = ?, time_source = 'manual', updated_at = ?
-            WHERE id = ?
-          `);
-          const baseTs = baseSetDate.getTime();
+          const deltaMs = mode === 'offset' ? Math.round(Number(body.offsetMinutes) * 60_000) : 0;
+          const baseTs = baseSetDate?.getTime() ?? 0;
           rows.forEach((r, idx) => {
-            const b = formatBucketsFromDate(
-              new Date(baseTs + idx * incSec * 1000),
-            );
-            upd.run(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, nowIso, r.id);
+            const targetTs = mode === 'offset' ? toNumber(r.taken_at_ts) + deltaMs : baseTs + idx * incSec * 1000;
+            const b = formatBucketsFromDate(new Date(targetTs));
+            upd.run(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, nowIso, toNumber(r.id));
           });
         }
 
         const historical = historicalDateUpdate(body, mode === 'set');
         if (historical.sets.length) {
           db.prepare(`UPDATE media SET ${historical.sets.join(', ')}, updated_at=?
-            WHERE id IN (SELECT value FROM json_each(?))`).run(...historical.params, nowIso, JSON.stringify(mediaIds));
+            WHERE id IN (SELECT value FROM json_each(?))`).run(...historical.params, nowIso, mediaIdsJson);
         }
         if (body.locationName !== undefined) {
           const loc =
             body.locationName === null
               ? null
               : String(body.locationName).trim() || null;
-          const updLoc = db.prepare(
-            'UPDATE media SET location_name = ?, manual_location = 1, updated_at = ? WHERE id = ?',
-          );
-          const changed: number[] = [];
-          for (const r of rows) {
-            updLoc.run(loc, nowIso, r.id);
-            if (r.locationName !== loc) changed.push(r.id);
-          }
+          const changed = (
+            db
+              .prepare(
+                `SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND location_name IS NOT ?`,
+              )
+              .all(mediaIdsJson, loc) as Array<{ id: number | bigint }>
+          ).map((r) => toNumber(r.id));
+          db.prepare(
+            `UPDATE media SET location_name = ?, manual_location = 1, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))`,
+          ).run(loc, nowIso, mediaIdsJson);
           syncMediaFtsBatch(db, changed);
         }
       });
@@ -1538,96 +1223,120 @@ export function registerMediaRoutes(
 
   const inFlightMediaTransforms = new Set<number>();
 
+  const loadEditablePhoto = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    opts: {
+      deletedMsg: string;
+      nonPhotoMsg: string;
+      missingMsg: string;
+      disallowLiveMsg?: string;
+    },
+  ) => {
+    const id = parsePositiveId( (req.params as { id: string }).id );
+    if (!id) {
+      reply.code(400).send({ error: '无效的媒体 ID' });
+      return null;
+    }
+    const access = assertScopedAndUnlocked(req, reply, id);
+    if (!access) return null;
+
+    const { allowed } = access;
+    const info = getOnlineMediaFilePaths(db, id, allowed);
+    if (!info) {
+      reply.code(404).send({ error: '未找到媒体记录' });
+      return null;
+    }
+    if (info.deletedAt !== null) {
+      reply.code(409).send({ error: opts.deletedMsg });
+      return null;
+    }
+    if (info.mediaType !== 'photo') {
+      reply.code(400).send({ error: opts.nonPhotoMsg });
+      return null;
+    }
+    if (opts.disallowLiveMsg && info.livePhotoRelPath) {
+      reply.code(409).send({ error: opts.disallowLiveMsg });
+      return null;
+    }
+    if (inFlightMediaTransforms.has(id)) {
+      reply.code(409).send({ error: '该照片正在处理中，请稍候' });
+      return null;
+    }
+
+    let absPath: string;
+    try {
+      absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
+    } catch (err) {
+      if (err instanceof UnsafePathError) {
+        reply.code(403).send({ error: err.message });
+        return null;
+      }
+      throw err;
+    }
+    if (!fs.existsSync(absPath)) {
+      reply.code(404).send({ error: opts.missingMsg });
+      return null;
+    }
+    return { id, allowed, info, absPath };
+  };
+
+  const runInPlacePhotoEdit = async <T>(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    id: number,
+    info: NonNullable<ReturnType<typeof getOnlineMediaFilePaths>>,
+    stagingTargets: string[],
+    fn: () => Promise<T>,
+  ) => {
+    const releases = stagingTargets.map((target) => acquireActiveStagingPath(target));
+    inFlightMediaTransforms.add(id);
+    try {
+      return await scanner.withWatchSuppressed([info.libraryId], async () => {
+        assertCurrentAccess(req, id);
+        return await fn();
+      });
+    } catch (err) {
+      return sendRouteError(reply, err);
+    } finally {
+      inFlightMediaTransforms.delete(id);
+      for (let i = releases.length - 1; i >= 0; i--) releases[i]();
+    }
+  };
+
   app.post<{ Params: { id: string }; Body: { angle?: number } }>(
     '/api/media/:id/rotate',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
-      if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
-      const access = assertScopedAndUnlocked(req, reply, id);
-      if (!access) return;
-
-      const rawAngle = req.body?.angle ?? 90;
-      const angle = Number(rawAngle);
+      const target = loadEditablePhoto(req, reply, {
+        deletedMsg: '请先将照片从回收站还原后再执行旋转',
+        nonPhotoMsg: '仅支持旋转照片文件',
+        missingMsg: '原文件不存在',
+        disallowLiveMsg: '实况照片需保留静态与视频的配对方向，暂不支持原地旋转（可在裁剪面板选择「另存为新照片」）',
+      });
+      if (!target) return;
+      const angle = Number(req.body?.angle ?? 90);
       if (angle !== 90 && angle !== 180 && angle !== 270) {
         return reply.code(400).send({ error: '旋转角度必须为 90、180 或 270' });
       }
-
-      const { allowed } = access;
-      const info = getOnlineMediaFilePaths(db, id, allowed);
-      if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
-      if (info.deletedAt !== null) {
-        return reply.code(409).send({ error: '请先将照片从回收站还原后再执行旋转' });
-      }
-      if (info.mediaType !== 'photo') {
-        return reply.code(400).send({ error: '仅支持旋转照片文件' });
-      }
-
-      if (info.livePhotoRelPath) {
-        return reply.code(409).send({ error: '实况照片需保留静态与视频的配对方向，暂不支持原地旋转（可在裁剪面板选择「另存为新照片」）' });
-      }
-
-      if (inFlightMediaTransforms.has(id)) {
-        return reply.code(409).send({ error: '该照片正在处理中，请稍候' });
-      }
-
-      let absPath: string;
-      try {
-        absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-      } catch (err) {
-        if (err instanceof UnsafePathError) {
-          return reply.code(403).send({ error: err.message });
-        }
-        throw err;
-      }
-      if (!fs.existsSync(absPath)) {
-        return reply.code(404).send({ error: '原文件不存在' });
-      }
-
-      const releaseEditPath = acquireActiveStagingPath(path.dirname(absPath));
-      inFlightMediaTransforms.add(id);
-      try {
-        const result = await scanner.withWatchSuppressed(
-          [info.libraryId],
-          async () => {
-            assertCurrentAccess(req, id);
-            const rot = await rotatePhotoFile(
-              absPath,
-              info.ext,
-              angle as 90 | 180 | 270,
-            );
-            rememberEditedOriginal(db, id, info.libraryId, info.relPath, rot);
-            await refreshEditedPhotoIndex(db, cfg, {
-              media: info,
-              absPath,
-              edit: { ...rot, orientation: 1, fullHash: rot.outputHash },
-            }, ai);
-
-            return { media: getMediaDetail(db, id, allowed)!, originalBackup: rot.originalBackup };
-          },
-        );
-
-        return { ...result, rotatedAngle: angle };
-      } catch (err) {
-        const statusCode = (err as { statusCode?: number }).statusCode ?? 500;
-        return reply.code(statusCode).send({ error: (err as Error).message });
-      } finally {
-        inFlightMediaTransforms.delete(id);
-        releaseEditPath();
-      }
+      const { id, allowed, info, absPath } = target;
+      return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath)], async () => {
+        const rot = await rotatePhotoFile(absPath, info.ext, angle as 90 | 180 | 270);
+        rememberEditedOriginal(db, id, info.libraryId, info.relPath, rot);
+        await refreshEditedPhotoIndex(db, cfg, {
+          media: info,
+          absPath,
+          edit: { ...rot, orientation: 1, fullHash: rot.outputHash },
+        }, ai);
+        return { media: getMediaDetail(db, id, allowed)!, originalBackup: rot.originalBackup, rotatedAngle: angle };
+      });
     },
   );
 
   app.post<{ Params: { id: string }; Body: PhotoTransformRequest }>(
     '/api/media/:id/transform',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
-      if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
-      const access = assertScopedAndUnlocked(req, reply, id);
-      if (!access) return;
-
       const body = req.body ?? {};
-      const rawAngle = body.rotate ?? 0;
-      const rotate = Number(rawAngle);
+      const rotate = Number(body.rotate ?? 0);
       if (rotate !== 0 && rotate !== 90 && rotate !== 180 && rotate !== 270) {
         return reply.code(400).send({ error: '旋转角度必须为 0、90、180 或 270' });
       }
@@ -1637,251 +1346,179 @@ export function registerMediaRoutes(
       try {
         crop = normalizeCropRect(body.crop);
       } catch (err) {
-        const sc = (err as { statusCode?: number }).statusCode ?? 400;
-        return reply.code(sc).send({ error: (err as Error).message });
+        return sendRouteError(reply, err);
       }
       if (rotate === 0 && !flipH && !flipV && !crop) {
         return reply.code(400).send({ error: '请先选择裁剪区域、旋转或翻转调整' });
       }
 
-      const { allowed } = access;
-      const info = getOnlineMediaFilePaths(db, id, allowed);
-      if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
-      if (info.deletedAt !== null) {
-        return reply.code(409).send({ error: '请先从回收站还原该照片后再编辑' });
-      }
-      if (info.mediaType !== 'photo') {
-        return reply.code(400).send({ error: '仅支持对照片执行裁剪与翻转' });
-      }
+      const saveMode: 'replace' | 'copy' = body.saveMode === 'copy' ? 'copy' : 'replace';
+      const target = loadEditablePhoto(req, reply, {
+        deletedMsg: '请先从回收站还原该照片后再编辑',
+        nonPhotoMsg: '仅支持对照片执行裁剪与翻转',
+        missingMsg: '原文件不存在',
+        disallowLiveMsg: saveMode === 'replace'
+          ? '实况照片原地改写会破坏动态视频配对，请选择「另存为新照片」保存裁剪结果'
+          : undefined,
+      });
+      if (!target) return;
+      const { id, allowed, info, absPath } = target;
+      const transformOpts = { rotate: rotate as 0 | 90 | 180 | 270, flipH, flipV, crop };
 
-      const saveMode: 'replace' | 'copy' =
-        body.saveMode === 'copy' ? 'copy' : 'replace';
-      if (saveMode === 'replace' && info.livePhotoRelPath) {
-        return reply.code(409).send({
-          error: '实况照片原地改写会破坏动态视频配对，请选择「另存为新照片」保存裁剪结果',
+      if (saveMode === 'replace') {
+        return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath)], async () => {
+          const edited = await transformPhotoFile(absPath, info.ext, transformOpts);
+          rememberEditedOriginal(db, id, info.libraryId, info.relPath, edited);
+          await refreshEditedPhotoIndex(db, cfg, {
+            media: info,
+            absPath,
+            edit: { ...edited, orientation: 1, fullHash: edited.outputHash },
+            faceTransform: transformOpts,
+          }, ai);
+          return {
+            ok: true,
+            saveMode: 'replace' as const,
+            originalBackup: edited.originalBackup,
+            media: getMediaDetail(db, id, allowed)!,
+          };
         });
       }
 
-      if (inFlightMediaTransforms.has(id)) {
-        return reply.code(409).send({ error: '该照片正在处理中，请稍候' });
-      }
-
-      let absPath: string;
-      try {
-        absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-      } catch (err) {
-        if (err instanceof UnsafePathError) {
-          return reply.code(403).send({ error: err.message });
-        }
-        throw err;
-      }
-      if (!fs.existsSync(absPath)) {
-        return reply.code(404).send({ error: '原文件不存在' });
-      }
-
-      const transformOpts = {
-        rotate: rotate as 0 | 90 | 180 | 270,
-        flipH,
-        flipV,
-        crop,
-      };
-
-      const releaseEditPath = saveMode === 'replace' ? acquireActiveStagingPath(path.dirname(absPath)) : null;
       inFlightMediaTransforms.add(id);
       try {
-        if (saveMode === 'copy') {
-          const rowFull = db
-            .prepare('SELECT * FROM media WHERE id = ?')
-            .get(id) as Record<string, unknown>;
-          const folderPath = String(rowFull.folder_path ?? '');
-          if (
-            getBlockingLockForFolder(
-              db,
-              info.libraryId,
-              folderPath,
-              getUnlockedFolderKeys(req),
-            )
-          ) {
-            return reply.code(403).send({
-              error: '所在文件夹已加密锁定，请先解锁后再另存副本',
-              folderLocked: true,
-            });
-          }
-
-          const rendered = await renderTransformedPhotoCopyBuffer(
-            cfg,
-            absPath,
-            info.ext,
-            transformOpts,
-            { libraryRoot: info.rootPath, checkAccess: () => assertCurrentAccess(req, id) },
-          );
-          const tmpStageDir = await fsPromises.mkdtemp(
-            path.join(cfg.tmpDir, 'transform-copy-'),
-          );
-          const parsedOrig = path.parse(info.filename);
-          const desiredName = `${parsedOrig.name}_edited.${rendered.outExt}`;
-          const tmpSourceFile = path.join(tmpStageDir, desiredName);
-          try {
-            await fsPromises.writeFile(tmpSourceFile, rendered.buffer);
-            const destDir = path.dirname(absPath);
-            const reserved = retainedFileLookup(db, new Set());
-            const copyResult = await scanner.withWatchSuppressed(
-              [info.libraryId],
-              async () => {
-                return await transferMediaFiles(
-                  tmpSourceFile,
-                  null,
-                  destDir,
-                  desiredName,
-                  'copy',
-                  async (finalFilename, _liveName, verifiedHashes) => {
-                    const destAbs = path.join(destDir, finalFilename);
-                    const destStat = await fsPromises.stat(destAbs);
-                    const nextRelPath = folderPath
-                      ? `${folderPath}/${finalFilename}`
-                      : finalFilename;
-                    const [quickHash, fullHash] = await Promise.all([
-                      computeQuickHash(destAbs, destStat.size),
-                      Promise.resolve(
-                        verifiedHashes[0] || computeFullHash(destAbs),
-                      ),
-                    ]);
-                    const resolvedFullHash = await fullHash;
-                    const nowIso = new Date().toISOString();
-
-                    assertCurrentAccess(req, id);
-                    let createdId = 0;
-                    withTransaction(db, () => {
-                      const ins = db
-                        .prepare(
-                          `
-                          INSERT INTO media (
-                            library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
-                            file_size, mtime_ms, quick_hash, full_hash, taken_at, taken_at_ts, month_bucket, day_bucket,
-                            time_source, width, height, orientation, duration_ms, thumb_ready,
-                            live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
-                            focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
-                            gps_lat, gps_lng, location_name, is_screenshot, is_favorite, rating, notes, is_organized,
-                            created_at, updated_at
-                          ) VALUES (
-                            ?, ?, ?, ?, ?, 'photo', ?,
-                            ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, 1, NULL, 0,
-                            NULL, NULL, ?, ?, ?,
-                            ?, ?, ?, ?, NULL, NULL,
-                            ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?
-                          )
-                          `,
-                        )
-                        .run(
-                          info.libraryId,
-                          nextRelPath,
-                          folderPath,
-                          finalFilename,
-                          rendered.outExt,
-                          rendered.mimeType,
-                          destStat.size,
-                          Math.round(destStat.mtimeMs),
-                          quickHash,
-                          resolvedFullHash,
-                          String(rowFull.taken_at),
-                          toNumber(rowFull.taken_at_ts),
-                          String(rowFull.month_bucket),
-                          String(rowFull.day_bucket),
-                          String(rowFull.time_source),
-                          rendered.width,
-                          rendered.height,
-                          rowFull.camera_make === null ? null : String(rowFull.camera_make),
-                          rowFull.camera_model === null ? null : String(rowFull.camera_model),
-                          rowFull.lens_model === null ? null : String(rowFull.lens_model),
-                          rowFull.focal_length === null ? null : String(rowFull.focal_length),
-                          rowFull.aperture === null ? null : String(rowFull.aperture),
-                          rowFull.shutter_speed === null ? null : String(rowFull.shutter_speed),
-                          rowFull.iso === null ? null : toNumber(rowFull.iso),
-                          rowFull.gps_lat === null ? null : Number(rowFull.gps_lat),
-                          rowFull.gps_lng === null ? null : Number(rowFull.gps_lng),
-                          rowFull.location_name === null ? null : String(rowFull.location_name),
-                          toNumber(rowFull.is_screenshot),
-                          toNumber(rowFull.is_favorite),
-                          toNumber(rowFull.rating),
-                          rowFull.notes === null ? null : String(rowFull.notes),
-                          toNumber(rowFull.is_organized),
-                          nowIso,
-                          nowIso,
-                        );
-                      createdId = toNumber(ins.lastInsertRowid);
-                      db.prepare(`UPDATE media SET manual_location=?, estimated_period=?, estimate_basis=?, scan_date=? WHERE id=?`)
-                        .run(toNumber(rowFull.manual_location), rowFull.estimated_period as string | null, rowFull.estimate_basis as string | null, rowFull.scan_date as string | null, createdId);
-                      const tagRows = db
-                        .prepare('SELECT tag_id FROM media_tags WHERE media_id = ?')
-                        .all(id) as Array<{ tag_id: number | bigint }>;
-                      const insTag = db.prepare(
-                        'INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)',
-                      );
-                      for (const tr of tagRows) {
-                        insTag.run(toNumber(tr.tag_id), createdId);
-                      }
-                      clearDeletedFoldersForActiveWrite(db, info.libraryId, folderPath);
-                      recomputeOrganizedFlag(db, [createdId]);
-                      syncMediaFts(db, createdId);
-                    });
-
-                    return createdId;
-                  },
-                  reserved,
-                );
-              },
-            );
-
-            invalidateFolderTreeCache(info.rootPath);
-            return {
-              ok: true,
-              saveMode: 'copy' as const,
-              createdMediaId: copyResult,
-              media: getMediaDetail(db, copyResult, allowed)!,
-            };
-          } finally {
-            await fsPromises
-              .rm(tmpStageDir, { recursive: true, force: true })
-              .catch(() => {});
-          }
+        const rowFull = db.prepare('SELECT * FROM media WHERE id = ?').get(id) as Record<string, unknown>;
+        const folderPath = String(rowFull.folder_path ?? '');
+        if (getBlockingLockForFolder(db, info.libraryId, folderPath, getUnlockedFolderKeys(req))) {
+          return reply.code(403).send({
+            error: '所在文件夹已加密锁定，请先解锁后再另存副本',
+            folderLocked: true,
+          });
         }
 
-        // saveMode === 'replace'
-        const result = await scanner.withWatchSuppressed(
-          [info.libraryId],
-          async () => {
-            assertCurrentAccess(req, id);
-            const edited = await transformPhotoFile(
-              absPath,
-              info.ext,
-              transformOpts,
-            );
-            rememberEditedOriginal(db, id, info.libraryId, info.relPath, edited);
-            await refreshEditedPhotoIndex(db, cfg, {
-              media: info,
-              absPath,
-              edit: { ...edited, orientation: 1, fullHash: edited.outputHash },
-              faceTransform: transformOpts,
-            }, ai);
-
-            return {
-              ok: true,
-              saveMode: 'replace' as const,
-              originalBackup: edited.originalBackup,
-              media: getMediaDetail(db, id, allowed)!,
-            };
-          },
+        const rendered = await renderTransformedPhotoCopyBuffer(
+          cfg,
+          absPath,
+          info.ext,
+          transformOpts,
+          { libraryRoot: info.rootPath, checkAccess: () => assertCurrentAccess(req, id) },
         );
+        const tmpStageDir = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'transform-copy-'));
+        const desiredName = `${path.parse(info.filename).name}_edited.${rendered.outExt}`;
+        const tmpSourceFile = path.join(tmpStageDir, desiredName);
+        try {
+          await fsPromises.writeFile(tmpSourceFile, rendered.buffer);
+          const destDir = path.dirname(absPath);
+          const reserved = retainedFileLookup(db, new Set());
+          const copyResult = await scanner.withWatchSuppressed([info.libraryId], async () =>
+            transferMediaFiles(
+              tmpSourceFile,
+              null,
+              destDir,
+              desiredName,
+              'copy',
+              async (finalFilename, _liveName, verifiedHashes) => {
+                const destAbs = path.join(destDir, finalFilename);
+                const destStat = await fsPromises.stat(destAbs);
+                const nextRelPath = folderPath ? `${folderPath}/${finalFilename}` : finalFilename;
+                const [quickHash, resolvedFullHash] = await Promise.all([
+                  computeQuickHash(destAbs, destStat.size),
+                  verifiedHashes[0] ? Promise.resolve(verifiedHashes[0]) : computeFullHash(destAbs),
+                ]);
+                const nowIso = new Date().toISOString();
 
-        return result;
+                assertCurrentAccess(req, id);
+                let createdId = 0;
+                withTransaction(db, () => {
+                  const ins = db
+                    .prepare(
+                      `
+                      INSERT INTO media (
+                        library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
+                        file_size, mtime_ms, quick_hash, full_hash, taken_at, taken_at_ts, month_bucket, day_bucket,
+                        time_source, width, height, orientation, duration_ms, thumb_ready,
+                        live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
+                        focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
+                        gps_lat, gps_lng, location_name, is_screenshot, is_favorite, rating, notes, is_organized,
+                        manual_location, estimated_period, estimate_basis, scan_date, created_at, updated_at
+                      ) VALUES (
+                        ?, ?, ?, ?, ?, 'photo', ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, 1, NULL, 0,
+                        NULL, NULL, ?, ?, ?,
+                        ?, ?, ?, ?, NULL, NULL,
+                        ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?
+                      )
+                      `,
+                    )
+                    .run(
+                      info.libraryId,
+                      nextRelPath,
+                      folderPath,
+                      finalFilename,
+                      rendered.outExt,
+                      rendered.mimeType,
+                      destStat.size,
+                      Math.round(destStat.mtimeMs),
+                      quickHash,
+                      resolvedFullHash,
+                      String(rowFull.taken_at),
+                      toNumber(rowFull.taken_at_ts),
+                      String(rowFull.month_bucket),
+                      String(rowFull.day_bucket),
+                      String(rowFull.time_source),
+                      rendered.width,
+                      rendered.height,
+                      rowFull.camera_make == null ? null : String(rowFull.camera_make),
+                      rowFull.camera_model == null ? null : String(rowFull.camera_model),
+                      rowFull.lens_model == null ? null : String(rowFull.lens_model),
+                      rowFull.focal_length == null ? null : String(rowFull.focal_length),
+                      rowFull.aperture == null ? null : String(rowFull.aperture),
+                      rowFull.shutter_speed == null ? null : String(rowFull.shutter_speed),
+                      rowFull.iso == null ? null : toNumber(rowFull.iso),
+                      rowFull.gps_lat == null ? null : Number(rowFull.gps_lat),
+                      rowFull.gps_lng == null ? null : Number(rowFull.gps_lng),
+                      rowFull.location_name == null ? null : String(rowFull.location_name),
+                      toNumber(rowFull.is_screenshot),
+                      toNumber(rowFull.is_favorite),
+                      toNumber(rowFull.rating),
+                      rowFull.notes == null ? null : String(rowFull.notes),
+                      toNumber(rowFull.is_organized),
+                      toNumber(rowFull.manual_location),
+                      rowFull.estimated_period as string | null,
+                      rowFull.estimate_basis as string | null,
+                      rowFull.scan_date as string | null,
+                      nowIso,
+                      nowIso,
+                    );
+                  createdId = toNumber(ins.lastInsertRowid);
+                  db.prepare(
+                    'INSERT OR IGNORE INTO media_tags (tag_id, media_id) SELECT tag_id, ? FROM media_tags WHERE media_id = ?',
+                  ).run(createdId, id);
+                  clearDeletedFoldersForActiveWrite(db, info.libraryId, folderPath);
+                  recomputeOrganizedFlag(db, [createdId]);
+                  syncMediaFts(db, createdId);
+                });
+                return createdId;
+              },
+              reserved,
+            ),
+          );
+
+          invalidateFolderTreeCache(info.rootPath);
+          return {
+            ok: true,
+            saveMode: 'copy' as const,
+            createdMediaId: copyResult,
+            media: getMediaDetail(db, copyResult, allowed)!,
+          };
+        } finally {
+          await fsPromises.rm(tmpStageDir, { recursive: true, force: true }).catch(() => {});
+        }
       } catch (err) {
-        const statusCode = (err as { statusCode?: number }).statusCode ?? 500;
-        return reply.code(statusCode).send({ error: (err as Error).message });
+        return sendRouteError(reply, err);
       } finally {
         inFlightMediaTransforms.delete(id);
-        releaseEditPath?.();
       }
     },
   );
@@ -1889,37 +1526,13 @@ export function registerMediaRoutes(
   app.post<{ Params: { id: string } }>(
     '/api/media/:id/revert-original',
     async (req, reply) => {
-      const id = parseMediaId(req.params.id);
-      if (!id) return reply.code(400).send({ error: '无效的媒体 ID' });
-      const access = assertScopedAndUnlocked(req, reply, id);
-      if (!access) return;
-
-      const { allowed } = access;
-      const info = getOnlineMediaFilePaths(db, id, allowed);
-      if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
-      if (info.deletedAt !== null) {
-        return reply.code(409).send({ error: '请先从回收站还原该照片后再恢复原图' });
-      }
-      if (info.mediaType !== 'photo') {
-        return reply.code(400).send({ error: '仅支持对照片恢复原图备份' });
-      }
-
-      if (inFlightMediaTransforms.has(id)) {
-        return reply.code(409).send({ error: '该照片正在处理中，请稍候' });
-      }
-
-      let absPath: string;
-      try {
-        absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-      } catch (err) {
-        if (err instanceof UnsafePathError) {
-          return reply.code(403).send({ error: err.message });
-        }
-        throw err;
-      }
-      if (!fs.existsSync(absPath)) {
-        return reply.code(404).send({ error: '当前照片文件不存在' });
-      }
+      const target = loadEditablePhoto(req, reply, {
+        deletedMsg: '请先从回收站还原该照片后再恢复原图',
+        nonPhotoMsg: '仅支持对照片恢复原图备份',
+        missingMsg: '当前照片文件不存在',
+      });
+      if (!target) return;
+      const { id, allowed, info, absPath } = target;
 
       const original = resolveEditOriginal(db, id, info.rootPath, info.relPath);
       if (!original) return reply.code(404).send({ error: '没有可验证归属的原片备份' });
@@ -1930,35 +1543,23 @@ export function registerMediaRoutes(
       )) {
         return reply.code(403).send({ error: '原片备份位于无权访问或未解锁的文件夹' });
       }
-      const releaseEditPath = acquireActiveStagingPath(path.dirname(absPath));
-      const releaseBackup = acquireActiveStagingPath(original.backupFile);
-      inFlightMediaTransforms.add(id);
-      try {
-        const reverted = await scanner.withWatchSuppressed(
-          [info.libraryId],
-          async () => {
-            assertCurrentAccess(req, id);
-            const rev = await revertPhotoToOriginal(absPath, info.ext, original);
-            db.prepare('DELETE FROM edit_originals WHERE media_id = ?').run(id);
-            await refreshEditedPhotoIndex(db, cfg, {
-              media: info,
-              absPath,
-              edit: { ...rev, fullHash: original.originalHash },
-            }, ai);
-
-            return getMediaDetail(db, id, allowed)!;
-          },
-        );
-
-        return { ok: true, media: reverted };
-      } catch (err) {
-        const statusCode = (err as { statusCode?: number }).statusCode ?? 500;
-        return reply.code(statusCode).send({ error: (err as Error).message });
-      } finally {
-        inFlightMediaTransforms.delete(id);
-        releaseBackup();
-        releaseEditPath();
-      }
+      return await runInPlacePhotoEdit(
+        req,
+        reply,
+        id,
+        info,
+        [path.dirname(absPath), original.backupFile],
+        async () => {
+          const rev = await revertPhotoToOriginal(absPath, info.ext, original);
+          db.prepare('DELETE FROM edit_originals WHERE media_id = ?').run(id);
+          await refreshEditedPhotoIndex(db, cfg, {
+            media: info,
+            absPath,
+            edit: { ...rev, fullHash: original.originalHash },
+          }, ai);
+          return { ok: true, media: getMediaDetail(db, id, allowed)! };
+        },
+      );
     },
   );
 }

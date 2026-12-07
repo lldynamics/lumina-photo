@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
 import { safeCompareHex, signTokenHmac } from '../services/cryptoAuth.js';
-import { normalizeFolderPath } from './folderAlbums.js';
+import { normalizeFolderPath } from './folderPath.js';
 
 export const FOLDER_UNLOCK_COOKIE_NAME = 'lumina_folder_unlocks';
 export const FOLDER_UNLOCK_TTL_SEC = 4 * 3600;
@@ -24,7 +24,19 @@ export interface FolderPrivacyRule {
 }
 
 const caseSensitivityCache = new Map<string, { value: boolean; expiresAt: number }>();
+const CASE_PROBE_TTL_MS = 60_000;
 const CASE_PROBE_FALLBACK_TTL_MS = 5_000;
+const CASE_CACHE_MAX_ENTRIES = 2048;
+
+function setCaseSensitivityCache(key: string, value: boolean, ttlMs: number): void {
+  if (caseSensitivityCache.has(key)) {
+    caseSensitivityCache.delete(key);
+  } else if (caseSensitivityCache.size >= CASE_CACHE_MAX_ENTRIES) {
+    const oldest = caseSensitivityCache.keys().next().value;
+    if (oldest !== undefined) caseSensitivityCache.delete(oldest);
+  }
+  caseSensitivityCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
 
 export class FolderPrivacyUnavailableError extends Error {
   readonly statusCode = 503;
@@ -53,13 +65,13 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
   const resolved = path.resolve(dirPath);
   const now = Date.now();
   const cached = caseSensitivityCache.get(resolved);
-  if (cached !== undefined && (cached.expiresAt === 0 || cached.expiresAt > now)) {
+  if (cached !== undefined && cached.expiresAt > now) {
     return cached.value;
   }
 
   try {
     if (!fs.existsSync(resolved)) {
-      caseSensitivityCache.set(resolved, { value: defaultValue, expiresAt: now + CASE_PROBE_FALLBACK_TTL_MS });
+      setCaseSensitivityCache(resolved, defaultValue, CASE_PROBE_FALLBACK_TTL_MS);
       return defaultValue;
     }
     const rootStat = fs.lstatSync(resolved);
@@ -77,7 +89,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
           const insensitive = Boolean(
             altStat && origStat.dev === altStat.dev && origStat.ino === altStat.ino,
           );
-          caseSensitivityCache.set(resolved, { value: insensitive, expiresAt: 0 });
+          setCaseSensitivityCache(resolved, insensitive, CASE_PROBE_TTL_MS);
           return insensitive;
         }
       }
@@ -104,7 +116,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
           const insensitive = Boolean(
             altStat && curStat.dev === altStat.dev && curStat.ino === altStat.ino,
           );
-          caseSensitivityCache.set(resolved, { value: insensitive, expiresAt: 0 });
+          setCaseSensitivityCache(resolved, insensitive, CASE_PROBE_TTL_MS);
           return insensitive;
         }
       }
@@ -113,7 +125,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
   } catch {
     // ignore probe errors
   }
-  caseSensitivityCache.set(resolved, { value: defaultValue, expiresAt: now + CASE_PROBE_FALLBACK_TTL_MS });
+  setCaseSensitivityCache(resolved, defaultValue, CASE_PROBE_FALLBACK_TTL_MS);
   return defaultValue;
 }
 
@@ -713,34 +725,22 @@ export type PrivacySqlMode =
     }
   | { kind: 'all_locked' };
 
-export function buildPrivacySqlCondition(
-  db: DatabaseSync,
-  tableAlias: string,
-  mode: PrivacySqlMode,
+function matchesFolderRulePrefix(ruleSet: ReadonlySet<string>, candidatePath: string): boolean {
+  if (!candidatePath) return false;
+  if (ruleSet.has(candidatePath)) return true;
+  let pos = 0;
+  while ((pos = candidatePath.indexOf('/', pos)) !== -1) {
+    if (ruleSet.has(candidatePath.slice(0, pos))) return true;
+    pos++;
+  }
+  return false;
+}
+
+function buildLegacyPrivacySqlCondition(
+  prefix: string,
+  suppressed: FolderPrivacyRule[],
 ): { clause: string; params: Array<string | number> } {
-  const rules = listFolderPrivacyRules(db);
-  if (rules.length === 0) return { clause: '', params: [] };
-
-  const unlockedSet =
-    'unlockedKeys' in mode && mode.unlockedKeys
-      ? mode.unlockedKeys instanceof Set
-        ? mode.unlockedKeys
-        : new Set(mode.unlockedKeys)
-      : new Set<string>();
-
-  const suppressed = rules.filter((rule) => {
-    if (mode.kind === 'all_locked') return rule.isLocked;
-    const sealed = rule.isLocked && !unlockedSet.has(folderPrivacyKey(rule.libraryId, rule.folderPath));
-    if (mode.kind === 'locked_only') return sealed;
-    if (mode.kind === 'global') return sealed || rule.isExcluded;
-    return sealed || ((rule.isExcluded || rule.isLocked) &&
-      !isPathCoveredByRule(mode.targetLibraryId, mode.targetFolderPath, rule));
-  });
-
-  if (suppressed.length === 0) return { clause: '', params: [] };
-
-  const prefix = tableAlias ? `${tableAlias}.` : '';
-  // Keep common small scopes inlined. Large rule sets must fit SQLite's expression-depth limit.
+  // Fallback for synthetic DBs lacking catalog_folders.
   if (suppressed.length > 32) {
     const folderColumn = `${prefix}folder_path`;
     const paths: string[] = [];
@@ -787,6 +787,137 @@ export function buildPrivacySqlCondition(
         `NOT (${prefix}library_id = ? AND (${prefix}folder_path = ? OR instr(${prefix}folder_path, ?) = 1))`,
       );
       params.push(r.libraryId, r.folderPath, `${r.folderPath}/`);
+    }
+  }
+
+  return {
+    clause: parts.join(' AND '),
+    params,
+  };
+}
+
+export function buildPrivacySqlCondition(
+  db: DatabaseSync,
+  tableAlias: string,
+  mode: PrivacySqlMode,
+): { clause: string; params: Array<string | number> } {
+  const rules = listFolderPrivacyRules(db);
+  if (rules.length === 0) return { clause: '', params: [] };
+
+  const unlockedSet =
+    'unlockedKeys' in mode && mode.unlockedKeys
+      ? mode.unlockedKeys instanceof Set
+        ? mode.unlockedKeys
+        : new Set(mode.unlockedKeys)
+      : new Set<string>();
+
+  const suppressed = rules.filter((rule) => {
+    if (mode.kind === 'all_locked') return rule.isLocked;
+    const sealed = rule.isLocked && !unlockedSet.has(folderPrivacyKey(rule.libraryId, rule.folderPath));
+    if (mode.kind === 'locked_only') return sealed;
+    if (mode.kind === 'global') return sealed || rule.isExcluded;
+    return sealed || ((rule.isExcluded || rule.isLocked) &&
+      !isPathCoveredByRule(mode.targetLibraryId, mode.targetFolderPath, rule));
+  });
+
+  if (suppressed.length === 0) return { clause: '', params: [] };
+
+  const prefix = tableAlias ? `${tableAlias}.` : '';
+  const blockedLibraries = new Set<number>();
+  const exactRulesByLib = new Map<number, Set<string>>();
+  const foldedRulesByLib = new Map<number, Set<string>>();
+
+  for (const r of suppressed) {
+    if (r.folderPath === '') {
+      blockedLibraries.add(r.libraryId);
+    }
+  }
+  for (const r of suppressed) {
+    if (r.folderPath === '' || blockedLibraries.has(r.libraryId)) continue;
+    if (r.caseInsensitive) {
+      let set = foldedRulesByLib.get(r.libraryId);
+      if (!set) {
+        set = new Set<string>();
+        foldedRulesByLib.set(r.libraryId, set);
+      }
+      set.add(privacyCaseFold(r.folderPath));
+    } else {
+      let set = exactRulesByLib.get(r.libraryId);
+      if (!set) {
+        set = new Set<string>();
+        exactRulesByLib.set(r.libraryId, set);
+      }
+      set.add(r.folderPath);
+    }
+  }
+
+  const affectedLibIds = Array.from(new Set([...exactRulesByLib.keys(), ...foldedRulesByLib.keys()]));
+  const blockedFoldersByLib = new Map<number, string[]>();
+
+  if (affectedLibIds.length > 0) {
+    let folderRows: Array<{ library_id: number | bigint; folder_path: string }> | null = null;
+    try {
+      folderRows = db
+        .prepare(
+          'SELECT library_id, folder_path FROM catalog_folders WHERE library_id IN (SELECT value FROM json_each(?))',
+        )
+        .all(JSON.stringify(affectedLibIds)) as Array<{ library_id: number | bigint; folder_path: string }>;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('no such table')) throw new FolderPrivacyUnavailableError(err);
+      folderRows = null;
+    }
+
+    if (folderRows === null) {
+      return buildLegacyPrivacySqlCondition(prefix, suppressed);
+    }
+
+    for (const row of folderRows) {
+      const libId = toNumber(row.library_id);
+      const fp = String(row.folder_path ?? '');
+      if (!fp) continue;
+      const exactSet = exactRulesByLib.get(libId);
+      const foldedSet = foldedRulesByLib.get(libId);
+      const matched =
+        (exactSet !== undefined && matchesFolderRulePrefix(exactSet, fp)) ||
+        (foldedSet !== undefined && matchesFolderRulePrefix(foldedSet, privacyCaseFold(fp)));
+      if (matched) {
+        let list = blockedFoldersByLib.get(libId);
+        if (!list) {
+          list = [];
+          blockedFoldersByLib.set(libId, list);
+        }
+        list.push(fp);
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (blockedLibraries.size === 1) {
+    const [onlyLib] = blockedLibraries;
+    parts.push(`(${prefix}library_id != ?)`);
+    params.push(onlyLib);
+  } else if (blockedLibraries.size > 1 && blockedLibraries.size <= 32) {
+    const libs = Array.from(blockedLibraries);
+    parts.push(`(${prefix}library_id NOT IN (${libs.map(() => '?').join(',')}))`);
+    params.push(...libs);
+  } else if (blockedLibraries.size > 32) {
+    parts.push(`(${prefix}library_id NOT IN (SELECT value FROM json_each(?)))`);
+    params.push(JSON.stringify(Array.from(blockedLibraries)));
+  }
+
+  for (const [libId, folders] of blockedFoldersByLib.entries()) {
+    if (folders.length === 1) {
+      parts.push(`NOT (${prefix}library_id = ? AND ${prefix}folder_path = ?)`);
+      params.push(libId, folders[0]);
+    } else if (folders.length <= 32) {
+      parts.push(`NOT (${prefix}library_id = ? AND ${prefix}folder_path IN (${folders.map(() => '?').join(',')}))`);
+      params.push(libId, ...folders);
+    } else {
+      parts.push(`NOT (${prefix}library_id = ? AND ${prefix}folder_path IN (SELECT value FROM json_each(?)))`);
+      params.push(libId, JSON.stringify(folders));
     }
   }
 

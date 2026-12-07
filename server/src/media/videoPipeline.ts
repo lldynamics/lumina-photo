@@ -484,21 +484,36 @@ async function cachePrivateVideo(cfg: AppConfig, source: string, reply: FastifyR
       try {
         controller.signal.throwIfAborted();
         access.checkAccess?.();
-        await new Promise<void>((resolve, reject) => {
-          const child = spawn(FFMPEG_BIN, [
-            '-nostdin', '-v', 'error', '-i', input.file, '-map', '0:V:0', '-map', '0:a:0?',
-            '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
-            '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast',
-            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', temp,
-          ], { stdio: ['ignore', 'ignore', 'ignore', ...(input.fd === undefined ? [] : [input.fd])],
-            timeout: 60 * 60_000, signal: controller.signal, killSignal: 'SIGKILL' });
-          let failure: Error | undefined;
-          child.once('error', error => { failure = error; });
-          child.once('close', code => {
-            if (failure || code !== 0) reject(failure ?? new Error('视频转换失败'));
-            else resolve();
+        const runFfmpeg = (videoCodecArgs: string[]) =>
+          new Promise<void>((resolve, reject) => {
+            const child = spawn(FFMPEG_BIN, [
+              '-nostdin', '-v', 'error', '-i', input.file, '-map', '0:V:0', '-map', '0:a:0?',
+              '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
+              '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', ...videoCodecArgs,
+              '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', temp,
+            ], { stdio: ['ignore', 'ignore', 'ignore', ...(input.fd === undefined ? [] : [input.fd])],
+              timeout: 60 * 60_000, signal: controller.signal, killSignal: 'SIGKILL' });
+            let failure: Error | undefined;
+            child.once('error', error => { failure = error; });
+            child.once('close', code => {
+              if (failure || code !== 0) reject(failure ?? new Error('视频转换失败'));
+              else resolve();
+            });
           });
-        });
+
+        const useVt = await supportsVideoToolbox(controller.signal);
+        controller.signal.throwIfAborted();
+        if (useVt) {
+          try {
+            await runFfmpeg(['-c:v', 'h264_videotoolbox', '-q:v', '62']);
+          } catch {
+            controller.signal.throwIfAborted();
+            await fsPromises.rm(temp, { force: true }).catch(() => {});
+            await runFfmpeg(['-c:v', 'libx264', '-preset', 'veryfast']);
+          }
+        } else {
+          await runFfmpeg(['-c:v', 'libx264', '-preset', 'veryfast']);
+        }
       } finally {
         await input.remove();
       }
@@ -515,36 +530,68 @@ async function cachePrivateVideo(cfg: AppConfig, source: string, reply: FastifyR
 }
 
 const previewInFlight = new Map<number, Promise<string>>();
+const hoverPruneInFlight = new Map<string, Promise<void>>();
+const HOVER_PRUNE_CONCURRENCY = 32;
 let lastHoverPreviewPruneAt = 0;
 
 async function pruneHoverPreviewCache(cfg: AppConfig): Promise<void> {
-  const maxBytes = Math.min(
-    512 * 1024 * 1024,
-    Math.max(64 * 1024 * 1024, Math.floor(cfg.lgCacheMaxBytes / 4)),
-  );
-  const entries = await fsPromises
-    .readdir(cfg.videoPreviewsDir, { withFileTypes: true })
-    .catch(() => []);
-  const files: Array<{ filePath: string; size: number; mtimeMs: number }> = [];
-  let totalBytes = 0;
-  for (const ent of entries) {
-    if (!ent.isFile() || !ent.name.endsWith('.mp4') || ent.name.includes('.tmp.')) {
-      continue;
+  const dirKey = path.resolve(cfg.videoPreviewsDir);
+  const existing = hoverPruneInFlight.get(dirKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const maxBytes = Math.min(
+      512 * 1024 * 1024,
+      Math.max(64 * 1024 * 1024, Math.floor(cfg.lgCacheMaxBytes / 4)),
+    );
+    const entries = await fsPromises
+      .readdir(dirKey, { withFileTypes: true })
+      .catch(() => []);
+    const candidates: string[] = [];
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith('.mp4') || ent.name.includes('.tmp.')) {
+        continue;
+      }
+      candidates.push(path.join(dirKey, ent.name));
     }
-    const full = path.join(cfg.videoPreviewsDir, ent.name);
-    const st = await fsPromises.stat(full).catch(() => null);
-    if (!st) continue;
-    totalBytes += st.size;
-    files.push({ filePath: full, size: st.size, mtimeMs: st.mtimeMs });
-  }
-  if (totalBytes <= maxBytes) return;
-  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  const targetBytes = Math.floor(maxBytes * 0.8);
-  for (const f of files) {
-    if (totalBytes <= targetBytes) break;
-    await fsPromises.rm(f.filePath, { force: true }).catch(() => {});
-    totalBytes -= f.size;
-  }
+
+    const files: Array<{ filePath: string; size: number; mtimeMs: number }> = [];
+    let totalBytes = 0;
+    for (let head = 0; head < candidates.length; head += HOVER_PRUNE_CONCURRENCY) {
+      const batch = candidates.slice(head, head + HOVER_PRUNE_CONCURRENCY);
+      const stats = await Promise.all(
+        batch.map((full) => fsPromises.stat(full).catch(() => null)),
+      );
+      for (let i = 0; i < batch.length; i++) {
+        const st = stats[i];
+        if (st && st.isFile()) {
+          totalBytes += st.size;
+          files.push({ filePath: batch[i], size: st.size, mtimeMs: st.mtimeMs });
+        }
+      }
+    }
+    if (totalBytes <= maxBytes) return;
+
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const targetBytes = Math.floor(maxBytes * 0.8);
+    const toRemove: string[] = [];
+    for (const f of files) {
+      if (totalBytes <= targetBytes) break;
+      toRemove.push(f.filePath);
+      totalBytes -= f.size;
+    }
+    for (let head = 0; head < toRemove.length; head += HOVER_PRUNE_CONCURRENCY) {
+      const batch = toRemove.slice(head, head + HOVER_PRUNE_CONCURRENCY);
+      await Promise.all(batch.map((p) => fsPromises.rm(p, { force: true }).catch(() => {})));
+    }
+  })().finally(() => {
+    if (hoverPruneInFlight.get(dirKey) === task) {
+      hoverPruneInFlight.delete(dirKey);
+    }
+  });
+
+  hoverPruneInFlight.set(dirKey, task);
+  return task;
 }
 
 export function getVideoHoverPreviewPath(cfg: AppConfig, mediaId: number): string {
@@ -650,8 +697,9 @@ export async function ensureVideoHoverPreview(
 }
 
 let hwEncoderPromise: Promise<boolean> | null = null;
-function supportsVideoToolbox(): Promise<boolean> {
-  if (process.platform !== 'darwin') return Promise.resolve(false);
+async function supportsVideoToolbox(signal?: AbortSignal): Promise<boolean> {
+  if (process.platform !== 'darwin') return false;
+  signal?.throwIfAborted();
   if (!hwEncoderPromise) {
     // An encoder can be listed even when the current session cannot open it.
     hwEncoderPromise = execFileAsync(FFMPEG_BIN, [
@@ -659,16 +707,30 @@ function supportsVideoToolbox(): Promise<boolean> {
       '-frames:v', '1', '-c:v', 'h264_videotoolbox', '-f', 'null', '-',
     ], {
       timeout: 5000,
+      killSignal: 'SIGKILL',
     })
       .then(() => true)
-      .catch((err: { killed?: boolean; signal?: string | null }) => {
-        if (err?.killed || err?.signal) {
+      .catch((err: { killed?: boolean; signal?: string | null; name?: string }) => {
+        if (err?.killed || err?.signal || err?.name === 'AbortError') {
           hwEncoderPromise = null;
         }
         return false;
       });
   }
-  return hwEncoderPromise;
+  if (!signal) return hwEncoderPromise;
+
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      hwEncoderPromise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason ?? new Error('请求已关闭'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 const MAX_ACTIVE_TRANSCODES = 2;
@@ -707,9 +769,10 @@ export async function streamTranscodedVideo(
   reply.raw.once('close', cancelPreparation);
   let useVt: boolean;
   try {
+    if (req.raw.aborted || reply.raw.destroyed) throw new Error('请求已关闭');
     access.checkAccess?.();
     opened = await openCheckedReadFile(filePath, access.libraryRoot);
-    useVt = await supportsVideoToolbox();
+    useVt = await supportsVideoToolbox(preparation.signal);
     access.checkAccess?.();
     input = await seekableVideoInput(opened, access.tmpDir ?? os.tmpdir(), preparation.signal, access.checkAccess);
     access.checkAccess?.();

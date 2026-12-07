@@ -9,7 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { cosineSimilarity, l2Normalize, VectorIndex } from '../src/ai/vectorMath.js';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { getBucketPage } from '../src/db/queries.js';
@@ -202,7 +202,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
         method: 'POST',
         url: '/api/auth/passcode',
         headers: { cookie: aliceCookie },
-        payload: { newPasscode: 'root-pass-5678', requireOnLoopback: true },
+        payload: { currentPasscode: 'root-pass-1234', newPasscode: 'root-pass-5678', requireOnLoopback: true },
       });
       assert.equal(changeRoot.statusCode, 200);
       assert.equal(

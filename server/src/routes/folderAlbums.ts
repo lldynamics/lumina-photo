@@ -13,16 +13,14 @@ import {
   renameFolderAlbum,
   setFolderAlbumCover,
 } from '../media/folderAlbums.js';
+import type { AiManager } from '../ai/aiManager.js';
 import type { ScanManager } from '../media/scanner.js';
 import {
-  FolderPrivacyUnavailableError,
   buildUnlockCookieValue,
   canonicalizeLibraryFolderPathById,
   filterUnlockedMediaIds,
-  FOLDER_UNLOCK_COOKIE_NAME,
   folderUnlockCookieIsCurrent,
   revokeFolderUnlocks,
-  FOLDER_UNLOCK_TTL_SEC,
   getBlockingLockForFolder,
   getUnlockedFolderKeys,
   getUnlockSubjectKey,
@@ -38,17 +36,12 @@ import {
   isLibraryAllowed,
   isSecureRequest,
 } from './auth.js';
-
-function handleError(
-  err: unknown,
-  reply: { code: (c: number) => { send: (b: unknown) => unknown } },
-) {
-  if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
-    return reply.code(err.statusCode).send({ error: err.message });
-  }
-  const msg = err instanceof Error ? err.message : '操作失败';
-  return reply.code(500).send({ error: msg });
-}
+import {
+  filterIdsToAllowedLibraries,
+  parsePositiveIdArray,
+  sendRouteError,
+  writeFolderUnlockCookie,
+} from './routeUtils.js';
 
 async function getScopedTrees(db: DatabaseSync, req: FastifyRequest) {
   const allowed = getAllowedLibraryIds(req);
@@ -82,23 +75,7 @@ function syncRelocatedUnlockCookie(
   setRequestUnlockedFolders(req, keys);
   revokeFolderUnlocks(db, subjectKey);
   const cookieVal = buildUnlockCookieValue(keys, db, adminSecret, subjectKey);
-  const secure = isSecureRequest(req, cfg);
-  if (!cookieVal) {
-    reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, {
-      path: '/',
-      httpOnly: true,
-      sameSite: 'lax',
-      secure,
-    });
-  } else {
-    reply.setCookie(FOLDER_UNLOCK_COOKIE_NAME, cookieVal, {
-      path: '/',
-      httpOnly: true,
-      sameSite: 'lax',
-      secure,
-      maxAge: FOLDER_UNLOCK_TTL_SEC,
-    });
-  }
+  writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookieVal);
 }
 
 export function registerFolderAlbumRoutes(
@@ -111,6 +88,7 @@ export function registerFolderAlbumRoutes(
   mediaAccessStillCurrent?: (req: FastifyRequest, id: number) => boolean,
   readCurrentUnlocks = getUnlockedFolderKeys,
   sessionStillCurrent?: (req: FastifyRequest) => boolean,
+  aiManager?: AiManager,
 ): void {
   const assertFolderAccess = (req: FastifyRequest, libraryId: number, folderPath: string, wholeTree = false) => {
     const unlocked = readCurrentUnlocks(req);
@@ -156,7 +134,7 @@ export function registerFolderAlbumRoutes(
       const libraries = await getScopedTrees(db, req);
       return reply.code(201).send({ ...res, libraries });
     } catch (err) {
-      return handleError(err, reply);
+      return sendRouteError(reply, err);
     }
   });
 
@@ -210,7 +188,7 @@ export function registerFolderAlbumRoutes(
       const libraries = await getScopedTrees(db, req);
       return { ...res, libraries };
     } catch (err) {
-      return handleError(err, reply);
+      return sendRouteError(reply, err);
     }
   });
 
@@ -261,6 +239,7 @@ export function registerFolderAlbumRoutes(
           folderLocked: true,
         });
       }
+      let movedFolderMediaIds: number[] = [];
       const res = await moveFolderAlbum(
         db,
         scanner,
@@ -272,7 +251,13 @@ export function registerFolderAlbumRoutes(
           assertFolderAccess(req, libraryId, source, true);
           assertFolderAccess(req, targetLibraryId, target, true);
         },
+        (ids) => {
+          movedFolderMediaIds = ids;
+        },
       );
+      if (res && res.libraryId !== libraryId && movedFolderMediaIds.length > 0) {
+        aiManager?.updateMediaLibraryIds(movedFolderMediaIds, res.libraryId);
+      }
       syncRelocatedUnlockCookie(
         reply,
         req,
@@ -287,7 +272,7 @@ export function registerFolderAlbumRoutes(
       const libraries = await getScopedTrees(db, req);
       return { ...res, libraries };
     } catch (err) {
-      return handleError(err, reply);
+      return sendRouteError(reply, err);
     }
   });
 
@@ -343,7 +328,7 @@ export function registerFolderAlbumRoutes(
       const libraries = await getScopedTrees(db, req);
       return { ok: true, libraries };
     } catch (err) {
-      return handleError(err, reply);
+      return sendRouteError(reply, err);
     }
   });
 
@@ -387,6 +372,7 @@ export function registerFolderAlbumRoutes(
         {
           protectRetained: getRequestAuth(req)?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null,
           assertAccess: () => assertFolderAccess(req, libraryId, folderPath, true),
+          onTrashedIds: (ids) => aiManager?.removeMediaVectors(ids),
         },
       );
       const libraries = await getScopedTrees(db, req);
@@ -396,7 +382,7 @@ export function registerFolderAlbumRoutes(
         stats: getLibraryStats(db, getAllowedLibraryIds(req), unlocked),
       };
     } catch (err) {
-      return handleError(err, reply);
+      return sendRouteError(reply, err);
     }
   });
 
@@ -434,11 +420,7 @@ export function registerFolderAlbumRoutes(
           folderLocked: true,
         });
       }
-      const rawIds = Array.isArray(req.body?.mediaIds)
-        ? req.body.mediaIds
-            .map(Number)
-            .filter((x) => Number.isInteger(x) && x > 0)
-        : [];
+      const rawIds = parsePositiveIdArray(req.body?.mediaIds);
       const allowed = getAllowedLibraryIds(req);
       let mediaIds = filterUnlockedMediaIds(db, rawIds, unlocked);
       if (rawIds.length > 0 && mediaIds.length === 0) {
@@ -448,15 +430,7 @@ export function registerFolderAlbumRoutes(
         });
       }
       if (allowed !== null && mediaIds.length > 0) {
-        if (allowed.length === 0) {
-          return reply.code(403).send({ error: '无权操作所选照片' });
-        }
-        const rows = db
-          .prepare(
-            `SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND library_id IN (SELECT value FROM json_each(?))`,
-          )
-          .all(JSON.stringify(mediaIds), JSON.stringify(allowed)) as Array<{ id: number | bigint }>;
-        mediaIds = rows.map((r) => toNumber(r.id));
+        mediaIds = filterIdsToAllowedLibraries(db, mediaIds, allowed);
         if (mediaIds.length === 0) {
           return reply.code(403).send({ error: '无权操作所选照片' });
         }
@@ -478,6 +452,16 @@ export function registerFolderAlbumRoutes(
           }
         },
       );
+      if (mode === 'move' && result.movedCount > 0 && aiManager) {
+        const movedRows = db
+          .prepare(
+            'SELECT id FROM media WHERE library_id = ? AND id IN (SELECT value FROM json_each(?))',
+          )
+          .all(targetLibraryId, JSON.stringify(mediaIds)) as Array<{ id: number | bigint }>;
+        if (movedRows.length > 0) {
+          aiManager.updateMediaLibraryIds(movedRows.map((r) => toNumber(r.id)), targetLibraryId);
+        }
+      }
       const libraries = await getScopedTrees(db, req);
       return {
         ...result,
@@ -485,7 +469,7 @@ export function registerFolderAlbumRoutes(
         stats: getLibraryStats(db, allowed, unlocked),
       };
     } catch (err) {
-      return handleError(err, reply);
+      return sendRouteError(reply, err);
     }
   });
 }

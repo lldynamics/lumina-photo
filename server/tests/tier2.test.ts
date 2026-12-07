@@ -10,7 +10,7 @@ import { AiManager } from '../src/ai/aiManager.js';
 import type { SemanticEmbeddingEngine } from '../src/ai/clipEngine.js';
 import { serializeFaceEmbedding } from '../src/ai/faceEngine.js';
 import { l2Normalize } from '../src/ai/vectorMath.js';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';

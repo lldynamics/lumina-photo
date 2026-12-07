@@ -10,7 +10,7 @@ import { privacyCaseFold } from '../db/privacyCaseFold.js';
 import { getLibraries, reconcilePeopleIntegrity } from '../db/queries.js';
 import { invalidateFolderTreeCache } from '../media/folderAlbums.js';
 import { deleteCachedThumbs } from '../media/imagePipeline.js';
-import { isPathWithinAllowedRoots } from '../media/osTrash.js';
+import { appStorageExclusion, isPathWithinAllowedRoots } from '../media/osTrash.js';
 import { getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
 import {
   assertNotOverlappingIngestWatchers,
@@ -80,6 +80,9 @@ export function registerLibraryRoutes(
       const canonicalRoot = fs.realpathSync.native(rootPath);
       if (!isPathWithinAllowedRoots(canonicalRoot, cfg.allowedRoots)) {
         return reply.code(403).send({ error: '该目录的实际位置不在允许访问的根目录内' });
+      }
+      if (appStorageExclusion(canonicalRoot, cfg)) {
+        return reply.code(409).send({ error: '图库目录不能与应用数据或缓存目录重叠' });
       }
       const roots = db.prepare('SELECT root_path FROM libraries').all();
       const contains = (parent: string, child: string, ci: boolean) => {

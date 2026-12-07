@@ -1,5 +1,5 @@
 import { snapshotPrimaryHash } from '../db/restoreIdentity.js';
-import { COMPLETE_QUICK_HASH_MAX_BYTES, isAppleDoubleFile } from './hash.js';
+import { COMPLETE_QUICK_HASH_MAX_BYTES, fileMtimeMs, fileRevision, isAppleDoubleFile } from './hash.js';
 import { folderMoveJournal } from './folderMoveRecovery.js';
 import { trashMedia } from './trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from './libraryRoots.js';
@@ -38,28 +38,34 @@ import {
   resolveSafeMediaPath,
   UnsafePathError,
 } from './osTrash.js';
+import { FolderOperationError, normalizeFolderPath } from './folderPath.js';
 import type { ScanManager } from './scanner.js';
 
-export class FolderOperationError extends Error {
-  statusCode: number;
-  constructor(message: string, statusCode = 400) {
-    super(message);
-    this.statusCode = statusCode;
-  }
-}
+export { FolderOperationError, normalizeFolderPath };
 
 const FOLDER_CACHE_TTL_MS = 30_000;
+const DISK_WALK_CONCURRENCY = 8;
+const DIR_SIZE_STAT_CONCURRENCY = 32;
+let diskFoldersCacheGen = 0;
 const diskFoldersCache = new Map<
   string,
   { folders: string[]; expiresAt: number }
 >();
+const diskFoldersInFlight = new Map<
+  string,
+  { gen: number; promise: Promise<string[]> }
+>();
 
 export function invalidateFolderTreeCache(rootPath?: string): void {
+  diskFoldersCacheGen += 1;
   if (!rootPath) {
     diskFoldersCache.clear();
+    diskFoldersInFlight.clear();
     return;
   }
-  diskFoldersCache.delete(path.resolve(rootPath));
+  const resolved = path.resolve(rootPath);
+  diskFoldersCache.delete(resolved);
+  diskFoldersInFlight.delete(resolved);
 }
 
 export function sanitizeFolderSegment(name: string): string {
@@ -77,21 +83,6 @@ export function sanitizeFolderSegment(name: string): string {
     );
   }
   return trimmed;
-}
-
-export function normalizeFolderPath(raw: string): string {
-  if (raw.includes('\0')) throw new FolderOperationError('文件夹路径包含空字符', 400);
-  const clean = (process.platform === 'win32' ? raw.replace(/\\/g, '/') : raw)
-    .replace(/\/+/g, '/')
-    .replace(/^\/+|\/+$/g, '');
-  if (!clean) return '';
-  const parts = clean.split('/');
-  for (const p of parts) {
-    if (!p || p === '.' || p === '..' || p.startsWith('.')) {
-      throw new FolderOperationError(`文件夹路径包含非法段: ${p}`, 400);
-    }
-  }
-  return parts.join('/');
 }
 
 export function resolveSafeFolderDir(
@@ -135,29 +126,77 @@ async function collectDiskFolders(rootPath: string): Promise<string[]> {
     return cached.folders;
   }
 
-  const folders: string[] = [];
-  if (!fs.existsSync(rootResolved)) return folders;
+  const startGen = diskFoldersCacheGen;
+  const existing = diskFoldersInFlight.get(rootResolved);
+  if (existing && existing.gen === startGen) {
+    return existing.promise;
+  }
 
-  const walk = async (absDir: string, relDir: string, depth: number) => {
-    if (depth > 24) return;
-    const dirents = await fsPromises
-      .readdir(absDir, { withFileTypes: true })
-      .catch(() => []);
-    for (const d of dirents) {
-      if (d.isSymbolicLink() || !d.isDirectory()) continue;
-      if (d.name.startsWith('.') || isIgnoredEntryName(d.name)) continue;
-      const nextRel = relDir ? `${relDir}/${d.name}` : d.name;
-      folders.push(nextRel);
-      await walk(path.join(absDir, d.name), nextRel, depth + 1);
+  const walkPromise = (async (): Promise<string[]> => {
+    const folders: string[] = [];
+    if (!fs.existsSync(rootResolved)) return folders;
+
+    const queue: Array<{ absDir: string; relDir: string; depth: number }> = [
+      { absDir: rootResolved, relDir: '', depth: 0 },
+    ];
+    let head = 0;
+    let activeWorkers = 0;
+
+    await new Promise<void>((resolve) => {
+      const pump = () => {
+        while (activeWorkers < DISK_WALK_CONCURRENCY && head < queue.length) {
+          const item = queue[head++];
+          if (item.depth > 24) continue;
+          activeWorkers++;
+          void fsPromises
+            .readdir(item.absDir, { withFileTypes: true })
+            .catch(() => [])
+            .then((dirents) => {
+              for (const d of dirents) {
+                if (d.isSymbolicLink() || !d.isDirectory()) continue;
+                if (d.name.startsWith('.') || isIgnoredEntryName(d.name)) continue;
+                const nextRel = item.relDir ? `${item.relDir}/${d.name}` : d.name;
+                folders.push(nextRel);
+                if (item.depth + 1 <= 24) {
+                  queue.push({
+                    absDir: path.join(item.absDir, d.name),
+                    relDir: nextRel,
+                    depth: item.depth + 1,
+                  });
+                }
+              }
+            })
+            .finally(() => {
+              activeWorkers--;
+              pump();
+            });
+        }
+        if (head >= queue.length && activeWorkers === 0) {
+          resolve();
+        }
+      };
+      pump();
+    });
+
+    folders.sort();
+    if (diskFoldersCacheGen === startGen) {
+      diskFoldersCache.set(rootResolved, {
+        folders,
+        expiresAt: Date.now() + FOLDER_CACHE_TTL_MS,
+      });
     }
-  };
+    return folders;
+  })();
 
-  await walk(rootResolved, '', 0);
-  diskFoldersCache.set(rootResolved, {
-    folders,
-    expiresAt: Date.now() + FOLDER_CACHE_TTL_MS,
-  });
-  return folders;
+  const flight = { gen: startGen, promise: walkPromise };
+  diskFoldersInFlight.set(rootResolved, flight);
+  try {
+    return await walkPromise;
+  } finally {
+    if (diskFoldersInFlight.get(rootResolved) === flight) {
+      diskFoldersInFlight.delete(rootResolved);
+    }
+  }
 }
 
 export async function buildFolderAlbumTrees(
@@ -167,12 +206,18 @@ export async function buildFolderAlbumTrees(
 ): Promise<LibraryFolderTree[]> {
   const selectLibraries = db.prepare('SELECT id, name, root_path FROM libraries ORDER BY created_at ASC, id ASC');
   const allowed = allowedLibraryIds === null ? null : new Set(allowedLibraryIds);
-  const diskFoldersByRoot = new Map<string, string[]>();
+  const rootsToWalk: string[] = [];
   for (const library of selectLibraries.all()) {
     if (allowed && !allowed.has(toNumber(library.id))) continue;
-    const root = String(library.root_path);
-    diskFoldersByRoot.set(root, await collectDiskFolders(root));
+    rootsToWalk.push(String(library.root_path));
   }
+  const uniqueRoots = [...new Set(rootsToWalk)];
+  const walkedLists = await Promise.all(
+    uniqueRoots.map((root) => collectDiskFolders(root)),
+  );
+  const diskFoldersByRoot = new Map<string, string[]>(
+    uniqueRoots.map((root, idx) => [root, walkedLists[idx]]),
+  );
 
   // Resolve current policy after yielding to the disk walker, then assemble the catalog view synchronously.
   const unlockedKeys = typeof unlocks === 'function' ? unlocks() : unlocks;
@@ -489,6 +534,9 @@ export function setFolderAlbumCover(
   ) {
     throw new FolderOperationError('无权使用该照片作为目录封面', 403);
   }
+  if (toNumber(mediaRow.library_id) !== libraryId) {
+    throw new FolderOperationError('封面照片必须属于当前图库目录', 400);
+  }
   db.prepare(
     `
     INSERT INTO folder_covers (library_id, folder_path, cover_media_id, updated_at)
@@ -566,6 +614,7 @@ export async function createFolderAlbum(
     parentPath ? `${parentPath}/${relSubPath}` : relSubPath,
   );
   const absPath = resolveSafeFolderDir(lib.rootPath, folderPath);
+  scanner.assertFolderOutsideAppStorage(absPath);
 
   assertDestination(folderPath);
   if (fs.existsSync(absPath)) {
@@ -615,6 +664,7 @@ export async function moveFolderAlbum(
   db: DatabaseSync, scanner: ScanManager, libraryId: number, folderPathRaw: string,
   targetLibraryId: number, targetParentPathRaw: string,
   checkAccess?: (source: string, target: string) => void,
+  onMovedIds?: (ids: number[]) => void,
 ): Promise<{ libraryId: number; folderPath: string }> {
   const srcLib = getLibraryRow(db, libraryId);
   const dstLib = getLibraryRow(db, targetLibraryId);
@@ -626,13 +676,14 @@ export async function moveFolderAlbum(
   const target = parent
     ? `${parent}/${path.posix.basename(source)}`
     : path.posix.basename(source);
-  await relocateFolder(db, scanner, libraryId, source, targetLibraryId, target, checkAccess);
+  await relocateFolder(db, scanner, libraryId, source, targetLibraryId, target, checkAccess, onMovedIds);
   return { libraryId: targetLibraryId, folderPath: target };
 }
 
 async function relocateFolder(
   db: DatabaseSync, scanner: ScanManager, sourceId: number, sourceRaw: string, targetId: number, target: string,
   checkAccess?: (source: string, target: string) => void,
+  onMovedIds?: (ids: number[]) => void,
 ) {
   const from = getLibraryRow(db, sourceId), to = getLibraryRow(db, targetId);
   const source = canonicalizeLibraryFolderPath(from.rootPath, sourceRaw);
@@ -640,6 +691,8 @@ async function relocateFolder(
   assertAccess();
   if (sourceId === targetId && source === target) return;
   const src = resolveSafeFolderDir(from.rootPath, source), dest = resolveSafeFolderDir(to.rootPath, target);
+  scanner.assertFolderOutsideAppStorage(src);
+  scanner.assertFolderOutsideAppStorage(dest);
   const srcStat = fs.lstatSync(src, { throwIfNoEntry: false });
   if (!srcStat?.isDirectory()) throw new FolderOperationError('源相册文件夹不存在', 404);
   const destStat = fs.lstatSync(dest, { throwIfNoEntry: false });
@@ -694,7 +747,7 @@ async function relocateFolder(
         quickHash: String(row.quick_hash), mtime: toNumber(row.mtime_ms), hash });
     }
   };
-  await scanner.withWatchSuppressed([sourceId, targetId], () => moveDirectoryAndRecord(src, dest, () => {
+  await scanner.withWatchSuppressed([sourceId, targetId], () => moveDirectoryAndRecord(src, dest, (copiedFrom) => {
     withTransaction(db, () => {
       assertAccess();
       checkTarget();
@@ -724,6 +777,20 @@ async function relocateFolder(
         WHERE library_id=? AND ${srcMatchCond}`).run(targetId,target,source,now,sourceId,source,source);
       db.prepare(`UPDATE folder_privacy SET library_id=?, folder_path=? || substr(folder_path,length(?)+1), updated_at=?
         WHERE library_id=? AND ${srcMatchCond}`).run(targetId,target,source,now,sourceId,source,source);
+      if (copiedFrom) {
+        // Cross-volume moves create new inodes. Only transfer a grant when its
+        // saved identity matches the original parked by the move journal.
+        const shares = db.prepare(`SELECT id, folder_path, folder_identity FROM shares
+          WHERE share_type='folder' AND library_id=? AND ${srcMatchCond}`).all(sourceId, source, source);
+        const update = db.prepare('UPDATE shares SET folder_identity=? WHERE id=?');
+        for (const share of shares) {
+          const nested = String(share.folder_path).slice(source.length).replace(/^\//, '');
+          const oldIdentity = sharedFolderIdentity(copiedFrom, nested);
+          const newIdentity = oldIdentity && oldIdentity === share.folder_identity
+            ? sharedFolderIdentity(dest, nested) : null;
+          update.run(newIdentity, share.id);
+        }
+      }
       db.prepare(`UPDATE shares SET library_id=?, folder_path=? || substr(folder_path,length(?)+1)
         WHERE share_type='folder' AND library_id=? AND ${srcMatchCond}`).run(targetId,target,source,sourceId,source,source);
       db.prepare(`UPDATE deleted_folders SET library_id=?, folder_path=? || substr(folder_path,length(?)+1)
@@ -738,6 +805,7 @@ async function relocateFolder(
       }
       syncMediaFtsBatch(db, ids);
       journal.commit();
+      onMovedIds?.(ids);
     });
   }, journal, captureSourceHashes, assertAccess)).catch(error => {
     if (error.code === 'EEXIST') throw new FolderOperationError('目标文件夹已存在', 409);
@@ -835,13 +903,30 @@ async function hasAnyRealFiles(dirPath: string, protectRetained = false): Promis
   return false;
 }
 
+export function sharedFolderIdentity(root: string, folder: string): string | null {
+  try {
+    const target = folder ? resolveSafeMediaPath(root, folder) : root;
+    const stat = fs.lstatSync(target, { bigint: true });
+    return stat.isDirectory() && stat.ino !== 0n ? `v1:${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function retireFolderShares(db: DatabaseSync, libraryId: number, folder: string, root: string) {
+  const fold = isCaseInsensitiveDirectory(root) ? 'lumina_privacy_fold' : '';
+  db.prepare(`DELETE FROM shares WHERE share_type='folder' AND library_id=?
+    AND (${fold}(folder_path)=${fold}(?) OR instr(${fold}(folder_path), ${fold}(?))=1)`)
+    .run(libraryId, folder, folder + '/');
+}
+
 export async function deleteFolderAlbum(
   db: DatabaseSync,
   scanner: ScanManager,
   libraryId: number,
   folderPathRaw: string,
   mode: 'empty_only' | 'trash_contents',
-  options: { protectRetained?: boolean; assertAccess?: () => void } = {},
+  options: { protectRetained?: boolean; assertAccess?: () => void; onTrashedIds?: (ids: number[]) => void } = {},
 ): Promise<{ trashedMediaCount: number; removedDir: boolean }> {
   const lib = getLibraryRow(db, libraryId);
   const folderPath = normalizeFolderPath(folderPathRaw);
@@ -850,6 +935,8 @@ export async function deleteFolderAlbum(
   }
 
   options.assertAccess?.();
+  const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
+  scanner.assertFolderOutsideAppStorage(absDir);
   const active = db.prepare(`SELECT id FROM media WHERE deleted_at IS NULL AND library_id = ?
     AND (folder_path = ? OR instr(folder_path, ?) = 1)`).all(libraryId, folderPath, folderPath + '/');
   const activeCount = active.length;
@@ -862,8 +949,11 @@ export async function deleteFolderAlbum(
   }
 
   const nowIso = new Date().toISOString();
-  const trashedMediaCount = await trashMedia(db, active.map(row => toNumber(row.id)), nowIso, options.assertAccess);
-  const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
+  const activeIds = active.map(row => toNumber(row.id));
+  const trashedMediaCount = await trashMedia(db, activeIds, nowIso, options.assertAccess);
+  if (trashedMediaCount > 0) {
+    options.onTrashedIds?.(activeIds);
+  }
   const containsEditOriginal = createOriginalDirectoryGuard(db);
   let removedDir = false;
   let stillHasFiles = false;
@@ -889,6 +979,7 @@ export async function deleteFolderAlbum(
 
   options.assertAccess?.();
   if (removedDir) {
+    retireFolderShares(db, libraryId, folderPath, lib.rootPath);
     db.prepare(
       `DELETE FROM folder_privacy WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
     ).run(libraryId, folderPath, `${folderPath}/`);
@@ -977,6 +1068,7 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
       continue;
     }
     const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
+    scanner.assertFolderOutsideAppStorage(absDir);
     let gone = !fs.existsSync(absDir);
     if (!gone) {
       await scanner.withWatchSuppressed([libraryId], async () => {
@@ -992,6 +1084,7 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
       });
     }
     if (gone) {
+      retireFolderShares(db, libraryId, folderPath, lib.rootPath);
       db.prepare(
         `DELETE FROM deleted_folders WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
       ).run(libraryId, folderPath, `${folderPath}/`);
@@ -1006,19 +1099,39 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
   }
 }
 
-async function computeDirectoryBytes(dirPath: string): Promise<number> {
+export async function computeDirectorySize(dirPath: string): Promise<number> {
   let total = 0;
-  const entries = await fsPromises
-    .readdir(dirPath, { withFileTypes: true })
-    .catch(() => []);
-  for (const e of entries) {
-    const full = path.join(dirPath, e.name);
-    if (e.isSymbolicLink()) continue;
-    if (e.isDirectory()) {
-      total += await computeDirectoryBytes(full);
-    } else if (e.isFile()) {
-      const st = await fsPromises.stat(full).catch(() => null);
-      if (st) total += st.size;
+  const dirQueue: string[] = [dirPath];
+  const fileQueue: string[] = [];
+
+  for (let head = 0; head < dirQueue.length; ) {
+    const batch = dirQueue.slice(head, head + DISK_WALK_CONCURRENCY);
+    head += batch.length;
+    const listings = await Promise.all(
+      batch.map(async (dir) => ({
+        dir,
+        entries: await fsPromises
+          .readdir(dir, { withFileTypes: true })
+          .catch(() => []),
+      })),
+    );
+    for (const { dir, entries } of listings) {
+      for (const e of entries) {
+        if (e.isSymbolicLink()) continue;
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) dirQueue.push(full);
+        else if (e.isFile()) fileQueue.push(full);
+      }
+    }
+  }
+
+  for (let head = 0; head < fileQueue.length; head += DIR_SIZE_STAT_CONCURRENCY) {
+    const batch = fileQueue.slice(head, head + DIR_SIZE_STAT_CONCURRENCY);
+    const stats = await Promise.all(
+      batch.map((f) => fsPromises.stat(f).catch(() => null)),
+    );
+    for (const st of stats) {
+      if (st?.isFile()) total += st.size;
     }
   }
   return total;
@@ -1079,7 +1192,7 @@ export async function scanRetainedBackupsInLibraries(
     if (isPathActiveInTransfer(absPath) || containsEditOriginal(absPath)) return;
     const stat = await fsPromises.lstat(absPath, { bigint: true }).catch(() => null);
     if (!stat?.isDirectory() || (minAgeMs > 0 && Number(stat.mtimeMs) > cutoff)) return;
-    const bytes = await computeDirectoryBytes(absPath);
+    const bytes = await computeDirectorySize(absPath);
     if (bytes > 0) {
       dirs.push({ libraryId, folderPath, rootPath, rootIdentity, absPath, bytes, stat });
       retainedBytes += bytes;
@@ -1255,14 +1368,14 @@ export async function moveOrCopyMediaToFolder(
   const updateMovedStmt = db.prepare(`
     UPDATE media
     SET library_id = ?, folder_path = ?, rel_path = ?, filename = ?,
-        mtime_ms = ?, full_hash = ?, indexed_file_key = ?, live_photo_rel_path = ?, missing_since = NULL, updated_at = ?
+        mtime_ms = ?, full_hash = ?, indexed_file_key = ?, indexed_file_revision = ?, live_photo_rel_path = ?, missing_since = NULL, updated_at = ?
     WHERE id = ? AND library_id = ? AND rel_path = ? AND deleted_at IS NULL
   `);
 
   const insertCopyStmt = db.prepare(`
     INSERT INTO media (
       library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
-      file_size, mtime_ms, quick_hash, full_hash, phash, taken_at, taken_at_ts, month_bucket, day_bucket,
+      file_size, mtime_ms, quick_hash, full_hash, indexed_file_key, indexed_file_revision, phash, taken_at, taken_at_ts, month_bucket, day_bucket,
       time_source, width, height, orientation, duration_ms, thumb_ready,
       live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
       focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
@@ -1270,7 +1383,7 @@ export async function moveOrCopyMediaToFolder(
       created_at, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, 0,
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
@@ -1353,7 +1466,9 @@ export async function moveOrCopyMediaToFolder(
             : null;
 
           if (mode === 'move') {
-            const destStat = await fsPromises.stat(destAbs);
+            const destStat = await fsPromises.stat(destAbs, { bigint: true });
+            const destRevision = fileRevision(destStat);
+            const destMtimeMs = Math.round(fileMtimeMs(destStat));
             const liveStat =
               liveDestAbs && fs.existsSync(liveDestAbs)
                 ? await fsPromises.stat(liveDestAbs)
@@ -1366,9 +1481,10 @@ export async function moveOrCopyMediaToFolder(
                 targetFolderPath,
                 nextRelPath,
                 primaryFilename,
-                Math.round(destStat.mtimeMs),
-                indexedHash ? verifiedHashes[0] : null,
+                destMtimeMs,
+                verifiedHashes[0] || (indexedHash ? String(indexedHash) : null),
                 `${destStat.dev}:${destStat.ino}`,
+                destRevision,
                 nextLiveRelPath,
                 nowIso,
                 id, srcLibId, srcRel,
@@ -1383,7 +1499,11 @@ export async function moveOrCopyMediaToFolder(
               syncMediaFts(db, id);
             });
           } else {
-            const destStat = await fsPromises.stat(destAbs);
+            const destStat = await fsPromises.stat(destAbs, { bigint: true });
+            const destFileSize = Number(destStat.size);
+            const destMtimeMs = Math.round(fileMtimeMs(destStat));
+            const destFileKey = `${destStat.dev}:${destStat.ino}`;
+            const destRevision = fileRevision(destStat);
             const liveStat =
               liveDestAbs && fs.existsSync(liveDestAbs)
                 ? await fsPromises.stat(liveDestAbs)
@@ -1392,7 +1512,7 @@ export async function moveOrCopyMediaToFolder(
             const quickHash =
               row.quick_hash !== null
                 ? String(row.quick_hash)
-                : await computeQuickHash(destAbs, destStat.size);
+                : await computeQuickHash(destAbs, destFileSize);
             const fullHash =
               row.full_hash !== null
                 ? String(row.full_hash)
@@ -1411,10 +1531,12 @@ export async function moveOrCopyMediaToFolder(
                 ext,
                 row.media_type as string,
                 classified?.mimeType ?? String(row.mime_type),
-                destStat.size,
-                Math.round(destStat.mtimeMs),
+                destFileSize,
+                destMtimeMs,
                 quickHash,
                 fullHash,
+                destFileKey,
+                destRevision,
                 row.phash === null ? null : String(row.phash),
                 String(row.taken_at),
                 toNumber(row.taken_at_ts),

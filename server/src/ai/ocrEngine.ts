@@ -149,7 +149,13 @@ export class TesseractOcrEngine implements OcrEngine {
         // Reset worker on timeout or WASM failure so subsequent photos recover cleanly
         if (this.worker === worker) {
           this.worker = null;
-          void worker.terminate().catch(() => undefined);
+          await Promise.race([
+            worker.terminate().catch(() => undefined),
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 2000);
+              t.unref();
+            }),
+          ]);
         }
         throw err;
       } finally {

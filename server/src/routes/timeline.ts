@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import { parsePeriodKey } from '../dateEstimate.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
+import { catalogRevision, type CatalogDomain } from '../db/catalogRevisions.js';
 import {
-  buildAllowedLibraryCondition,
+  buildScopedMediaFilter,
   getBucketPage,
   getLocationsSummary,
   getMediaItemsByIds,
@@ -27,7 +28,6 @@ import {
   scanRetainedBackupsInLibraries,
 } from '../media/folderAlbums.js';
 import {
-  buildPrivacySqlCondition,
   filterUnlockedMediaIds,
   getBlockingLockForFolder,
   getUnlockedFolderKeyList,
@@ -144,9 +144,7 @@ export function registerTimelineRoutes(
   let duplicateScanCompletedAt = 0;
   let similarScanRunning = false;
   let similarScanCompletedAt = 0;
-  const dbRevisionStmt = db.prepare(
-    'SELECT total_changes() AS writes, data_version AS revision FROM pragma_data_version',
-  );
+  const skeletonEpoch = crypto.randomUUID();
   const skeletonCache = new Map<string, Buffer>();
   const MAX_SKELETON_CACHE = 4;
   function scopedFilter(req: FastifyRequest<{ Querystring: TimelineQuery }>) {
@@ -240,10 +238,15 @@ export function registerTimelineRoutes(
         maxItems = parsed;
       }
 
-      const dbRev = dbRevisionStmt.get() as { writes: number | bigint; revision: number | bigint };
+      const dependencies: CatalogDomain[] = ['media', 'privacy'];
+      if (filter.albumId !== undefined) dependencies.push('albums');
+      if (filter.tagPath) dependencies.push('tags');
+      if (filter.personId !== undefined) dependencies.push('people');
+      if (filter.search) dependencies.push('search');
       const cacheKeySource = JSON.stringify({
-        w: String(dbRev.writes),
-        r: String(dbRev.revision),
+        epoch: skeletonEpoch,
+        revision: catalogRevision(db, dependencies),
+        recentCutoff: filter.recentDays ? Math.floor(Date.now() / 60_000) : undefined,
         g: rawGroupBy,
         m: maxItems,
         f: filter,
@@ -252,6 +255,9 @@ export function registerTimelineRoutes(
       const rawInm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
       const normalizedInm = rawInm.startsWith('W/') ? rawInm.slice(2) : rawInm;
       if (normalizedInm === etag) {
+        if (sessionStillCurrent && !sessionStillCurrent(req)) {
+          return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+        }
         return reply.code(304).header('ETag', etag).send();
       }
 
@@ -355,13 +361,23 @@ export function registerTimelineRoutes(
 
       const limit = Number(req.query.limit ?? 128);
       const offset = Number(req.query.offset ?? 0);
-      const parts = req.query.cursor?.split(':').map(Number);
-      if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0 ||
-          (parts && (parts.length !== 2 || !parts.every(Number.isSafeInteger) || parts[1] <= 0 || offset !== 0))) {
+      const rawCursor = req.query.cursor;
+      let parts: [number, number] | undefined;
+      if (rawCursor !== undefined) {
+        if (!/^-?\d+:\d+$/.test(rawCursor)) {
+          return reply.code(400).send({ error: '时间线分页参数无效' });
+        }
+        const parsed = rawCursor.split(':').map(Number);
+        if (parsed.length !== 2 || !parsed.every(Number.isSafeInteger) || parsed[1] <= 0 || offset !== 0) {
+          return reply.code(400).send({ error: '时间线分页参数无效' });
+        }
+        parts = parsed as [number, number];
+      }
+      if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
         return reply.code(400).send({ error: '时间线分页参数无效' });
       }
       return getBucketPage(db, req.params.bucket, filter, {
-        limit: Math.min(limit, 512), offset, cursor: parts as [number, number] | undefined,
+        limit: Math.min(limit, 512), offset, cursor: parts,
         previous: req.query.direction === 'prev', idsOnly: req.query.idsOnly === '1',
       });
     },
@@ -424,18 +440,11 @@ export function registerTimelineRoutes(
         if (sessionStillCurrent && !sessionStillCurrent(req)) {
           return reply.code(403).send({ error: '访问权限已变化' });
         }
-        const libCond = buildAllowedLibraryCondition('library_id', allowed);
-        const privCond = buildPrivacySqlCondition(db, '', { kind: 'global' });
-        const libSql = [
-          libCond.clause ? `AND ${libCond.clause}` : '',
-          privCond.clause ? `AND ${privCond.clause}` : '',
-        ]
-          .filter(Boolean)
-          .join(' ');
+        const scope = buildScopedMediaFilter(db, '', allowed);
         const counts = db.prepare(`SELECT COUNT(*) AS total,
           COUNT(CASE WHEN LENGTH(phash)=16 AND phash NOT GLOB '*[^0-9A-Fa-f]*' THEN 1 END) AS eligible
-          FROM media WHERE deleted_at IS NULL AND media_type='photo' ${libSql}`)
-          .get(...libCond.params, ...privCond.params)!;
+          FROM media WHERE deleted_at IS NULL AND media_type='photo' ${scope.andSql}`)
+          .get(...scope.params)!;
         const eligible = toNumber(counts.eligible);
         return { groups, missingPhashCount: toNumber(counts.total) - eligible,
           coverage: { eligible, candidates: Math.min(eligible, SIMILAR_CANDIDATE_LIMIT),

@@ -11,7 +11,6 @@ import { toNumber } from '../db/connection.js';
 import { getLibraryStats } from '../db/queries.js';
 import { FolderOperationError } from '../media/folderAlbums.js';
 import {
-  FolderPrivacyUnavailableError,
   canonicalizeLibraryFolderPathById,
   getBlockingLockForFolder,
   getUnlockedFolderKeys,
@@ -29,6 +28,7 @@ import {
   getRequestAuth,
   isLibraryAllowed,
 } from './auth.js';
+import { parsePositiveId, sendRouteError } from './routeUtils.js';
 
 function sanitizeUploadFilename(raw: string): string {
   const base = path.basename(raw.replace(/\\/g, '/')).trim();
@@ -76,10 +76,11 @@ export function registerImportRoutes(
     req: FastifyRequest,
     rawLibraryId: number | null,
     targetFolderPath: string,
+    opts?: { checkExists?: boolean; lockedMsg?: string },
   ): { libraryId: number; folderPath: string } => {
     const allowed = getAllowedLibraryIds(req);
-    let resolvedLibId = rawLibraryId;
-    if (!resolvedLibId || !Number.isInteger(resolvedLibId) || resolvedLibId <= 0) {
+    let resolvedLibId = parsePositiveId(rawLibraryId);
+    if (!resolvedLibId) {
       const allLibs = db
         .prepare('SELECT id FROM libraries ORDER BY id ASC')
         .all() as Array<{ id: number | bigint }>;
@@ -90,8 +91,13 @@ export function registerImportRoutes(
         throw new FolderOperationError('尚未添加允许上传的图库目录', 400);
       }
       resolvedLibId = toNumber(firstLib.id);
-    } else if (!isLibraryAllowed(req, resolvedLibId)) {
-      throw new FolderOperationError('无权上传照片到该图库目录', 403);
+    } else {
+      if (!isLibraryAllowed(req, resolvedLibId)) {
+        throw new FolderOperationError('无权上传照片到该图库目录', 403);
+      }
+      if (opts?.checkExists && !db.prepare('SELECT id FROM libraries WHERE id = ?').get(resolvedLibId)) {
+        throw new FolderOperationError('目标图库不存在', 404);
+      }
     }
     const canonicalFolder = targetFolderPath
       ? canonicalizeLibraryFolderPathById(db, resolvedLibId, targetFolderPath)
@@ -104,7 +110,10 @@ export function registerImportRoutes(
         getUnlockedFolderKeys(req),
       )
     ) {
-      throw new FolderOperationError('目标文件夹已加密，请先解锁后再导入照片', 403);
+      throw new FolderOperationError(
+        opts?.lockedMsg ?? '目标文件夹已加密，请先解锁后再导入照片',
+        403,
+      );
     }
     return { libraryId: resolvedLibId, folderPath: canonicalFolder };
   };
@@ -233,17 +242,12 @@ export function registerImportRoutes(
       if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
       return resultWithStats(req, result);
     } catch (err) {
-      if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
-        return reply.code(err.statusCode).send({ error: err.message });
-      }
-      return reply
-        .code(500)
-        .send({ error: (err as Error).message || '导入失败' });
+      return sendRouteError(reply, err, '导入失败');
     } finally {
+      activeMultipart--;
       if (stagingCreated) {
         await fsPromises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
       }
-      activeMultipart--;
     }
   });
 
@@ -264,10 +268,7 @@ export function registerImportRoutes(
         if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '导入权限已变化' });
         return { ...preview, duplicates: visibleDuplicates(req, preview.duplicates) };
       } catch (err) {
-        if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
-          return reply.code(err.statusCode).send({ error: err.message });
-        }
-        return reply.code(500).send({ error: (err as Error).message });
+        return sendRouteError(reply, err);
       }
     },
   );
@@ -330,10 +331,7 @@ export function registerImportRoutes(
       if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) return reply.code(403).send({ error: '导入权限已变化' });
       return resultWithStats(req, result);
     } catch (err) {
-      if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
-        return reply.code(err.statusCode).send({ error: err.message });
-      }
-      return reply.code(500).send({ error: (err as Error).message });
+      return sendRouteError(reply, err);
     }
   });
 
@@ -541,49 +539,22 @@ export function registerImportRoutes(
         !chunkHashes.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)))) {
       return reply.code(400).send({ error: '分片内容校验清单无效' });
     }
-    const allowed = getAllowedLibraryIds(req);
-    let libraryId = Number(body.libraryId);
-    if (!Number.isInteger(libraryId) || libraryId <= 0) {
-      const allLibs = db
-        .prepare('SELECT id FROM libraries ORDER BY id ASC')
-        .all() as Array<{ id: number | bigint }>;
-      const firstLib = allLibs.find((l) =>
-        allowed ? allowed.includes(toNumber(l.id)) : true,
+    let libraryId: number;
+    let targetFolderPath: string;
+    try {
+      const target = resolveAndAuthorizeTarget(
+        req,
+        body.libraryId ?? null,
+        String(body.targetFolderPath ?? '').trim(),
+        { checkExists: true, lockedMsg: '目标文件夹已加密，请先解锁后再上传导入' },
       );
-      if (!firstLib) {
-        return reply
-          .code(400)
-          .send({ error: '尚未添加允许上传的图库目录' });
+      libraryId = target.libraryId;
+      targetFolderPath = target.folderPath;
+    } catch (err) {
+      if (err instanceof FolderOperationError && err.statusCode === 403 && err.message.includes('加密')) {
+        return reply.code(403).send({ error: err.message, folderLocked: true });
       }
-      libraryId = toNumber(firstLib.id);
-    } else {
-      if (!isLibraryAllowed(req, libraryId)) {
-        return reply.code(403).send({ error: '无权上传照片到该图库目录' });
-      }
-      const exists = db
-        .prepare('SELECT id FROM libraries WHERE id = ?')
-        .get(libraryId);
-      if (!exists) {
-        return reply.code(404).send({ error: '目标图库不存在' });
-      }
-    }
-
-    const rawFolder = String(body.targetFolderPath ?? '').trim();
-    const targetFolderPath = rawFolder
-      ? canonicalizeLibraryFolderPathById(db, libraryId, rawFolder)
-      : '';
-    if (
-      getBlockingLockForFolder(
-        db,
-        libraryId,
-        targetFolderPath,
-        getUnlockedFolderKeys(req),
-      )
-    ) {
-      return reply.code(403).send({
-        error: '目标文件夹已加密，请先解锁后再上传导入',
-        folderLocked: true,
-      });
+      return sendRouteError(reply, err);
     }
     const mtimeMs = Number(body.mtimeMs || 0);
     const organizeByMonth = body.organizeByMonth === true;
@@ -850,18 +821,13 @@ export function registerImportRoutes(
         if (!importTargetStillCurrent(req, meta.libraryId, canonicalTargetFolder)) return reply.code(403).send({ error: '导入权限已变化' });
         return resultWithStats(req, result);
       } catch (err) {
-        if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
-          reply.code(err.statusCode);
-          return { error: err.message };
-        }
-        reply.code(500);
-        return { error: (err as Error).message || '分片合并导入失败' };
+        return sendRouteError(reply, err, '分片合并导入失败');
       } finally {
+        for (const part of sessions) completing.delete(part.uploadId);
+        pendingAssemblyBytes -= assemblyBytes;
         await fsPromises
           .rm(stagingDir, { recursive: true, force: true })
           .catch(() => {});
-        for (const part of sessions) completing.delete(part.uploadId);
-        pendingAssemblyBytes -= assemblyBytes;
       }
     },
   );

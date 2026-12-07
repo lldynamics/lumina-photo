@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -125,7 +125,7 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     const netRes = await app.inject({ method: 'GET', url: '/api/system/network' });
     assert.equal(netRes.statusCode, 200);
     const netBody = netRes.json();
-    assert.ok(netBody.localUrl.startsWith('http://localhost:'));
+    assert.ok(netBody.localUrl.startsWith('http://127.0.0.1:'));
 
     const browseRes = await app.inject({
       method: 'GET',

@@ -12,12 +12,13 @@ import { reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
 import type { ScanProgressEvent } from '../types.js';
 import {
   clearDeletedFoldersForActiveWrite,
+  FolderOperationError,
   invalidateFolderTreeCache,
 } from './folderAlbums.js';
 import { FolderPrivacyUnavailableError, isPathCoveredByRule, listFolderPrivacyRules } from './folderPrivacy.js';
 import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFile } from './formats.js';
 import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
-import { resolveSafeMediaPath } from './osTrash.js';
+import { appStorageExclusion, resolveSafeMediaPath } from './osTrash.js';
 import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
 import {
   computeThumbDHash,
@@ -141,6 +142,7 @@ export class ScanManager extends EventEmitter {
   private suppressedUntil = new Map<number, number>();
   private activeSuppressions = new Map<number, number>();
   private scanQueue: Promise<void> = Promise.resolve();
+  private storageReady?: Promise<void>;
   private thumbnailJob?: Promise<void>;
   private thumbRequested = false;
   private lastEmitTs = 0;
@@ -167,6 +169,58 @@ export class ScanManager extends EventEmitter {
     super();
     this.db = db;
     this.cfg = cfg;
+  }
+
+  initializeStoragePolicy(): Promise<void> {
+    if (this.storageReady) return this.storageReady;
+    const { db, cfg } = this;
+    const excluded = new Map<number, (rel: string) => boolean>();
+    for (const lib of db.prepare('SELECT id, root_path FROM libraries').all()) {
+      const omit = appStorageExclusion(String(lib.root_path), cfg);
+      if (omit) excluded.set(toNumber(lib.id), omit);
+    }
+    this.storageReady = excluded.size ? this.protectLegacyStorage(excluded) : Promise.resolve();
+    return this.storageReady;
+  }
+
+  assertFolderOutsideAppStorage(folder: string): void {
+    if (appStorageExclusion(folder, this.cfg)) {
+      throw new FolderOperationError('不能移动、删除或覆盖应用数据目录', 403);
+    }
+  }
+
+  private async protectLegacyStorage(excluded: Map<number, (rel: string) => boolean>): Promise<void> {
+    const db = this.db;
+    db.function('lumina_reserved_media_path', (id, rel) =>
+      Number(typeof rel === 'string' && Boolean(excluded.get(toNumber(id))?.(rel))));
+    const removed = new Map<number, number[]>();
+    const faceIds = db.prepare('SELECT id FROM media_faces WHERE media_id=?');
+    const deleteFts = db.prepare('DELETE FROM media_fts WHERE rowid=?');
+    const deleteRow = db.prepare('DELETE FROM media WHERE id=?');
+    withTransaction(db, () => {
+      // Cover direct catalog writers as well as the scanner. TEMP triggers apply only
+      // to this running configuration and are never exported in a user's backup.
+      for (const [name, operation] of [['insert', 'INSERT'], ['update', 'UPDATE OF library_id,rel_path,live_photo_rel_path']]) {
+        db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS lumina_reserved_${name} BEFORE ${operation} ON main.media
+          WHEN lumina_reserved_media_path(NEW.library_id, NEW.rel_path)
+            OR lumina_reserved_media_path(NEW.library_id, NEW.live_photo_rel_path)
+          BEGIN SELECT RAISE(ABORT,'应用数据目录不能作为照片来源'); END`);
+      }
+      for (const library of excluded.keys()) {
+        const rows = db.prepare(`SELECT id FROM media WHERE library_id=?
+          AND lumina_reserved_media_path(library_id,rel_path)`).all(library);
+        for (const row of rows) {
+          const id = toNumber(row.id);
+          removed.set(id, faceIds.all(id).map(f => toNumber(f.id)));
+          deleteFts.run(id);
+          deleteRow.run(id);
+        }
+        db.prepare(`UPDATE media SET live_photo_rel_path=NULL, live_photo_size=NULL
+          WHERE library_id=? AND lumina_reserved_media_path(library_id,live_photo_rel_path)`).run(library);
+      }
+      if (removed.size) reconcilePeopleIntegrity(db);
+    });
+    await mapWithConcurrency([...removed], 4, ([id, faces]) => deleteCachedThumbs(this.cfg, id, faces));
   }
 
   private isContextPrivate(
@@ -354,7 +408,9 @@ export class ScanManager extends EventEmitter {
     try {
       let paths = new Set<string>();
       let fullScan = false;
+      const reserved = appStorageExclusion(rootPath, this.cfg);
       const scheduleRescan = (file?: string) => {
+        if (file && reserved?.(toPosixRel(path.relative(rootPath, path.resolve(rootPath, file))))) return;
         if (this.isWatchSuppressed(libraryId)) return;
         const existing = this.rescanTimers.get(libraryId);
         if (existing) clearTimeout(existing);
@@ -396,7 +452,8 @@ export class ScanManager extends EventEmitter {
       }
       const watcher = watch(rootPath, {
         ignoreInitial: true,
-        ignored: file => file !== rootPath && isIgnoredEntryName(path.basename(file)),
+        ignored: file => file !== rootPath && (isIgnoredEntryName(path.basename(file)) ||
+          Boolean(reserved?.(toPosixRel(path.relative(rootPath, file))))),
         awaitWriteFinish: { stabilityThreshold: 1200, pollInterval: 250 },
       });
       watcher.on('add', scheduleRescan);
@@ -461,6 +518,7 @@ export class ScanManager extends EventEmitter {
   }
 
   private async watchScope(libraryId: number, rootPath: string, paths: string[]): Promise<WatchScope | undefined> {
+    const reserved = appStorageExclusion(rootPath, this.cfg);
     const realRoot = await fsPromises.realpath(rootPath);
     const elsewhere = this.db.prepare(`SELECT 1 FROM media WHERE library_id=? AND indexed_file_key=?
       AND rel_path<>? AND deleted_at IS NULL LIMIT 1`);
@@ -470,6 +528,7 @@ export class ScanManager extends EventEmitter {
     let scope: WatchScope | undefined;
     for (const file of paths) {
       const rel = toPosixRel(path.relative(rootPath, file));
+      if (reserved?.(rel)) continue;
       const parts = rel.split('/');
       if (!rel || parts.some(isSubdirIgnored) || path.isAbsolute(rel)) return;
       const realFile = await fsPromises.realpath(file).catch(() => null);
@@ -506,10 +565,11 @@ export class ScanManager extends EventEmitter {
     const legacyMoves: string[] = [];
     const journaled = this.db.prepare('SELECT 1 FROM folder_move_journal WHERE staging=?');
     const rootResolved = path.resolve(rootPath);
+    const reserved = appStorageExclusion(rootPath, this.cfg);
     let rootFailed = false;
 
     const walk = async (absDir: string, relDir: string) => {
-      if (this.stopping) return;
+      if (this.stopping || reserved?.(relDir)) return;
       let dirents: fs.Dirent[];
       try {
         dirents = await fsPromises.readdir(absDir, { withFileTypes: true });
@@ -524,9 +584,10 @@ export class ScanManager extends EventEmitter {
       }
 
       const fileDirents: Array<{ name: string; classified: ClassifiedFile }> = [];
+      const subdirs: Array<{ abs: string; rel: string }> = [];
       for (const d of dirents) {
         if (this.stopping) return;
-        if (d.isSymbolicLink()) continue;
+        if (d.isSymbolicLink() || reserved?.(relDir ? relDir + '/' + d.name : d.name)) continue;
         if (d.isDirectory()) {
           if (scope) continue;
           const nextAbs = path.join(absDir, d.name);
@@ -539,7 +600,7 @@ export class ScanManager extends EventEmitter {
             }
             continue;
           }
-          await walk(nextAbs, nextRel);
+          subdirs.push({ abs: nextAbs, rel: nextRel });
         } else if (d.isFile()) {
           if (scope && !scope.stems.has(mediaStem(d.name))) continue;
           const classified = classifyFile(d.name);
@@ -548,6 +609,10 @@ export class ScanManager extends EventEmitter {
         }
       }
       if (this.stopping) return;
+      if (subdirs.length > 0) {
+        await mapWithConcurrency(subdirs, 4, async (sub) => walk(sub.abs, sub.rel));
+        if (this.stopping) return;
+      }
       if (fileDirents.length > 0) {
         const list = byDir.get(relDir) ?? [];
         await mapWithConcurrency(fileDirents, 16, async ({ name, classified }) => {
@@ -643,6 +708,7 @@ export class ScanManager extends EventEmitter {
     libraryId: number,
     opts?: ScanOptions,
   ): Promise<void> {
+    await this.initializeStoragePolicy();
     await recoverFolderMoves(this.db, libraryId);
     const lib = this.db
       .prepare('SELECT id, name, root_path FROM libraries WHERE id = ?')
@@ -847,6 +913,46 @@ export class ScanManager extends EventEmitter {
       AND NOT EXISTS (SELECT 1 FROM media_ai_state WHERE media_id=m.id AND ocr_text IS NOT NULL)
       AND NOT EXISTS (SELECT 1 FROM media p WHERE p.library_id=m.library_id AND p.live_photo_rel_path=m.rel_path)`);
     const canAbsorbMovie = (id: number) => Boolean(standaloneMovie.get(id));
+    const updateExistingMetaStmt = this.db.prepare(
+      'UPDATE media SET indexed_file_key=?, indexed_file_revision=?, mtime_ms=?, live_photo_rel_path=?, live_photo_size=?, updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL',
+    );
+    const deleteLiveFpStmt = this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?');
+    const pendingMetaUpdates: Array<{
+      fileKey: string;
+      revision: string;
+      mtimeMs: number;
+      livePhotoRelPath: string | null;
+      livePhotoSize: number | null;
+      id: number;
+      relPath: string;
+      prevUpdatedAt: string;
+      clearLiveFp: boolean;
+    }> = [];
+    const flushMetaUpdates = () => {
+      if (pendingMetaUpdates.length === 0 || !stillMounted()) return;
+      const nowIso = new Date().toISOString();
+      withTransaction(this.db, () => {
+        for (const u of pendingMetaUpdates) {
+          const res = updateExistingMetaStmt.run(
+            u.fileKey,
+            u.revision,
+            u.mtimeMs,
+            u.livePhotoRelPath,
+            u.livePhotoSize,
+            nowIso,
+            u.id,
+            libraryId,
+            u.relPath,
+            u.prevUpdatedAt,
+          );
+          if (u.clearLiveFp && toNumber(res.changes) > 0) {
+            deleteLiveFpStmt.run(u.id);
+          }
+        }
+      });
+      this.state.updatedFiles += pendingMetaUpdates.length;
+      pendingMetaUpdates.length = 0;
+    };
     for (const filesInDir of byDir.values()) {
       const paired = await this.pairLivePhotos(filesInDir, existingMap, pendingPairs, canAbsorbMovie);
       const independentMovies = new Set(paired.filter(file => file.classified.mediaType === 'video').map(file => file.relPath));
@@ -909,12 +1015,20 @@ export class ScanManager extends EventEmitter {
               }
               if (prev.legacyDateCheck) legacyDates.push({ id: prev.id, file: f });
               if (prev.fileRevision !== revision || prev.fileKey !== fileKey || prev.livePhotoRelPath !== f.livePhotoRelPath || prev.livePhotoSize !== f.livePhotoSize || prev.mtimeMs !== mtimeMs) {
-                this.db.prepare('UPDATE media SET indexed_file_key=?, indexed_file_revision=?, mtime_ms=?, live_photo_rel_path=?, live_photo_size=?, updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL')
-                  .run(fileKey, revision, mtimeMs, f.livePhotoRelPath, f.livePhotoSize, new Date().toISOString(), prev.id, libraryId, f.relPath, prev.updatedAt);
-                if (!f.livePhotoRelPath) {
-                  this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(prev.id);
+                pendingMetaUpdates.push({
+                  fileKey,
+                  revision,
+                  mtimeMs,
+                  livePhotoRelPath: f.livePhotoRelPath,
+                  livePhotoSize: f.livePhotoSize,
+                  id: prev.id,
+                  relPath: f.relPath,
+                  prevUpdatedAt: prev.updatedAt,
+                  clearLiveFp: !f.livePhotoRelPath,
+                });
+                if (pendingMetaUpdates.length >= 200) {
+                  flushMetaUpdates();
                 }
-                this.state.updatedFiles++;
               }
               continue;
             }
@@ -929,6 +1043,7 @@ export class ScanManager extends EventEmitter {
       this.emitProgress(false);
     }
 
+    flushMetaUpdates();
     if (!stillMounted()) return;
     if (legacyDates.length) {
       const fixDate = this.db.prepare(`UPDATE media SET taken_at=?, taken_at_ts=?, month_bucket=?, day_bucket=?,
@@ -1488,6 +1603,40 @@ export class ScanManager extends EventEmitter {
         `);
 
         const skippedOfflineLibraryIds = new Set<number>();
+        const THUMB_DB_FLUSH_SIZE = 16;
+        type PendingThumbWrite =
+          | {
+              kind: 'ready';
+              thumbhash: string;
+              phash: string | null;
+              width: number;
+              height: number;
+              params: readonly [number, number, string, number | bigint, number | bigint, string | null];
+            }
+          | {
+              kind: 'attempted';
+              params: readonly [number, number, string, number | bigint, number | bigint, string | null];
+            };
+        const pendingWrites: PendingThumbWrite[] = [];
+        const flushWrites = () => {
+          const batch = pendingWrites.splice(0);
+          if (batch.length === 0) return;
+          withTransaction(this.db, () => {
+            for (const entry of batch) {
+              if (entry.kind === 'ready') {
+                updateReadyStmt.run(
+                  entry.thumbhash,
+                  entry.phash,
+                  entry.width,
+                  entry.height,
+                  ...entry.params,
+                );
+              } else {
+                markAttemptedStmt.run(...entry.params);
+              }
+            }
+          });
+        };
 
         while (!this.stopping) {
           const pending = selectPending.all(JSON.stringify([...skippedOfflineLibraryIds]), BATCH_SIZE) as Array<{
@@ -1553,21 +1702,28 @@ export class ScanManager extends EventEmitter {
                   row.media_type,
                   row.duration_ms === null ? null : toNumber(row.duration_ms),
                 );
-                updateReadyStmt.run(
-                  res.thumbhash,
-                  res.phash,
-                  res.width,
-                  res.height,
-                  ...revisionParams,
-                );
+                pendingWrites.push({
+                  kind: 'ready',
+                  thumbhash: res.thumbhash,
+                  phash: res.phash,
+                  width: res.width,
+                  height: res.height,
+                  params: revisionParams,
+                });
               } catch (err) {
                 console.warn(
                   `[thumbs] Failed thumbnail for media ${mediaId} (${row.rel_path}):`,
                   (err as Error).message,
                 );
-                if (rootAvailable(row.root_path, row.root_identity)) markAttemptedStmt.run(...revisionParams);
-                else skippedOfflineLibraryIds.add(rowLibId);
+                if (rootAvailable(row.root_path, row.root_identity)) {
+                  pendingWrites.push({ kind: 'attempted', params: revisionParams });
+                } else {
+                  skippedOfflineLibraryIds.add(rowLibId);
+                }
               } finally {
+                if (pendingWrites.length >= THUMB_DB_FLUSH_SIZE) {
+                  flushWrites();
+                }
                 if (isPriv) {
                   this.activePrivateWorkerCount = Math.max(
                     0,
@@ -1580,11 +1736,17 @@ export class ScanManager extends EventEmitter {
             }
           });
 
-          await Promise.all(workers);
+          try {
+            await Promise.all(workers);
+          } finally {
+            flushWrites();
+          }
         }
 
-        await this.backfillMissingPhashes();
-      } while (this.thumbRequested);
+        if (!this.stopping) {
+          await this.backfillMissingPhashes();
+        }
+      } while (this.thumbRequested && !this.stopping);
     } finally {
       this.state = {
         ...this.state,

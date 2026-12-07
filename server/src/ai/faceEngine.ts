@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { toNumber, withTransaction } from '../db/connection.js';
-import { syncMediaFtsBatch } from '../db/queries.js';
+import { repairPeopleCovers, syncMediaFtsBatch } from '../db/queries.js';
 import {
   bufferToFloat32,
   dotProduct,
@@ -251,22 +251,21 @@ export class HumanWasmFaceEngine implements FaceDetectionEngine {
   }
 
   async dispose(): Promise<void> {
-    try {
-      await this.queue.catch(() => undefined);
-    } catch {
-      // ignore
-    }
-    const human = this.human as {
-      tf?: { disposeVariables?: () => void };
-      models?: { reset?: () => void };
-    } | null;
-    this.human = null;
-    try {
-      human?.models?.reset?.();
-      human?.tf?.disposeVariables?.();
-    } catch {
-      // ignore TFJS disposal errors
-    }
+    const task = this.queue.then(async () => {
+      const human = this.human as {
+        tf?: { disposeVariables?: () => void };
+        models?: { reset?: () => void };
+      } | null;
+      this.human = null;
+      try {
+        human?.models?.reset?.();
+        human?.tf?.disposeVariables?.();
+      } catch {
+        // ignore TFJS disposal errors
+      }
+    });
+    this.queue = task.catch(() => undefined);
+    return task;
   }
 }
 
@@ -356,16 +355,174 @@ export function clusterFaces(
   let newPeople = 0;
   const ftsTouchMediaIds = new Set<number>();
 
+  // Phase 1: Read candidates and run O(F x P) vector clustering purely in memory
+  // so SQLite write transactions are never held open across heavy CPU computation.
+  const unassigned = db
+    .prepare(
+      opts.reclusterUnnamed
+        ? `
+          SELECT mf.id, mf.media_id, mf.embedding
+          FROM media_faces mf
+          JOIN media m ON m.id = mf.media_id
+          WHERE m.deleted_at IS NULL
+            AND (
+              mf.person_id IS NULL
+              OR mf.person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = '')
+            )
+          ORDER BY mf.confidence DESC, mf.id ASC
+          `
+        : `
+          SELECT mf.id, mf.media_id, mf.embedding
+          FROM media_faces mf
+          JOIN media m ON m.id = mf.media_id
+          WHERE mf.person_id IS NULL AND m.deleted_at IS NULL
+          ORDER BY mf.confidence DESC, mf.id ASC
+          `,
+    )
+    .all() as Array<{
+    id: number | bigint;
+    media_id: number | bigint;
+    embedding: Uint8Array;
+  }>;
+
+  if (unassigned.length === 0 && !opts.reclusterUnnamed) {
+    return { assignedFaces: 0, newPeople: 0 };
+  }
+
+  const workingCentroids = new Map<number, PersonCentroid>();
+  if (!opts.reclusterUnnamed && opts.centroidCache?.loaded) {
+    for (const [pid, c] of opts.centroidCache.centroids.entries()) {
+      const sumVec = new Float32Array(c.sumVec.length);
+      sumVec.set(c.sumVec);
+      const centroid = new Float32Array(c.centroid.length);
+      centroid.set(c.centroid);
+      workingCentroids.set(pid, {
+        personId: pid,
+        name: c.name,
+        sumVec,
+        count: c.count,
+        centroid,
+      });
+    }
+  } else {
+    const existingRows = db
+      .prepare(
+        opts.reclusterUnnamed
+          ? `
+            SELECT p.id AS person_id, p.name AS person_name, mf.embedding
+            FROM people p
+            LEFT JOIN media_faces mf ON mf.person_id = p.id
+            WHERE p.name IS NOT NULL AND TRIM(p.name) != ''
+            ORDER BY p.id ASC
+            `
+          : `
+            SELECT p.id AS person_id, p.name AS person_name, mf.embedding
+            FROM people p
+            LEFT JOIN media_faces mf ON mf.person_id = p.id
+            ORDER BY p.id ASC
+            `,
+      )
+      .all() as Array<{
+      person_id: number | bigint;
+      person_name: string | null;
+      embedding: Uint8Array | null;
+    }>;
+
+    for (const row of existingRows) {
+      const pid = toNumber(row.person_id);
+      const pname = row.person_name === null ? null : String(row.person_name);
+      if (!row.embedding) continue;
+      const vec = bufferToFloat32(row.embedding);
+      if (vec.length === 0) continue;
+      let c = workingCentroids.get(pid);
+      if (!c) {
+        c = {
+          personId: pid,
+          name: pname,
+          sumVec: new Float32Array(vec.length),
+          count: 0,
+          centroid: new Float32Array(vec.length),
+        };
+        workingCentroids.set(pid, c);
+      }
+      if (vec.length === c.sumVec.length) {
+        for (let i = 0; i < vec.length; i++) c.sumVec[i] += vec[i];
+        c.count++;
+      }
+    }
+
+    for (const c of workingCentroids.values()) {
+      c.centroid = l2Normalize(c.sumVec);
+    }
+  }
+
+  let nextTempId = -1;
+  const newPeopleDefs: Array<{ tempId: number; coverFaceId: number }> = [];
+  const faceAssignments: Array<{
+    faceId: number;
+    mediaId: number;
+    targetId: number;
+    named: boolean;
+  }> = [];
+
+  for (const row of unassigned) {
+    const faceId = toNumber(row.id);
+    const mediaId = toNumber(row.media_id);
+    const vec = l2Normalize(bufferToFloat32(row.embedding));
+    if (vec.length === 0) continue;
+
+    let best: PersonCentroid | null = null;
+    let bestScore = threshold;
+
+    for (const c of workingCentroids.values()) {
+      if (c.centroid.length !== vec.length) continue;
+      const sim = dotProduct(vec, c.centroid);
+      if (sim >= bestScore) {
+        bestScore = sim;
+        best = c;
+      }
+    }
+
+    if (best) {
+      for (let i = 0; i < vec.length; i++) best.sumVec[i] += vec[i];
+      best.count++;
+      l2NormalizeInto(best.sumVec, best.centroid);
+      faceAssignments.push({
+        faceId,
+        mediaId,
+        targetId: best.personId,
+        named: Boolean(best.name && best.name.trim()),
+      });
+    } else {
+      const tempId = nextTempId--;
+      const sumVec = new Float32Array(vec.length);
+      sumVec.set(vec);
+      const centroid = new Float32Array(vec.length);
+      centroid.set(vec);
+      workingCentroids.set(tempId, {
+        personId: tempId,
+        name: null,
+        sumVec,
+        count: 1,
+        centroid,
+      });
+      newPeopleDefs.push({ tempId, coverFaceId: faceId });
+      faceAssignments.push({
+        faceId,
+        mediaId,
+        targetId: tempId,
+        named: false,
+      });
+    }
+  }
+
+  // Phase 2: Persist assignments inside a tight write transaction.
+  const tempToRealId = new Map<number, number>();
   withTransaction(db, () => {
     const nowIso = new Date().toISOString();
-
     const touchedPersonIds = new Set<number>();
 
     if (opts.reclusterUnnamed) {
-      if (opts.centroidCache) {
-        opts.centroidCache.loaded = false;
-        opts.centroidCache.centroids.clear();
-      }
       // Use subqueries instead of an unchunked IN (?, ?, ...) list so >32,766 unnamed people never crash SQLite
       db.exec(`
         UPDATE media_faces
@@ -373,78 +530,6 @@ export function clusterFaces(
         WHERE person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = '');
         DELETE FROM people WHERE name IS NULL OR TRIM(name) = '';
       `);
-    }
-
-    const unassigned = db
-      .prepare(
-        `
-        SELECT mf.id, mf.media_id, mf.embedding
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        WHERE mf.person_id IS NULL AND m.deleted_at IS NULL
-        ORDER BY mf.confidence DESC, mf.id ASC
-        `,
-      )
-      .all() as Array<{
-      id: number | bigint;
-      media_id: number | bigint;
-      embedding: Uint8Array;
-    }>;
-
-    if (unassigned.length === 0 && !opts.reclusterUnnamed) {
-      return;
-    }
-
-    let centroids: Map<number, PersonCentroid>;
-    if (opts.centroidCache?.loaded) {
-      centroids = opts.centroidCache.centroids;
-    } else {
-      const existingRows = db
-        .prepare(
-          `
-          SELECT p.id AS person_id, p.name AS person_name, mf.embedding
-          FROM people p
-          LEFT JOIN media_faces mf ON mf.person_id = p.id
-          ORDER BY p.id ASC
-          `,
-        )
-        .all() as Array<{
-        person_id: number | bigint;
-        person_name: string | null;
-        embedding: Uint8Array | null;
-      }>;
-
-      centroids = opts.centroidCache?.centroids ?? new Map<number, PersonCentroid>();
-      centroids.clear();
-      for (const row of existingRows) {
-        const pid = toNumber(row.person_id);
-        const pname = row.person_name === null ? null : String(row.person_name);
-        if (!row.embedding) continue;
-        const vec = bufferToFloat32(row.embedding);
-        if (vec.length === 0) continue;
-        let c = centroids.get(pid);
-        if (!c) {
-          c = {
-            personId: pid,
-            name: pname,
-            sumVec: new Float32Array(vec.length),
-            count: 0,
-            centroid: new Float32Array(vec.length),
-          };
-          centroids.set(pid, c);
-        }
-        if (vec.length === c.sumVec.length) {
-          for (let i = 0; i < vec.length; i++) c.sumVec[i] += vec[i];
-          c.count++;
-        }
-      }
-
-      for (const c of centroids.values()) {
-        c.centroid = l2Normalize(c.sumVec);
-      }
-      if (opts.centroidCache) {
-        opts.centroidCache.loaded = true;
-      }
     }
 
     const updFace = db.prepare(
@@ -457,51 +542,25 @@ export function clusterFaces(
       `,
     );
 
-    for (const row of unassigned) {
-      const faceId = toNumber(row.id);
-      const mediaId = toNumber(row.media_id);
-      const vec = l2Normalize(bufferToFloat32(row.embedding));
-      if (vec.length === 0) continue;
+    for (const def of newPeopleDefs) {
+      const res = insPerson.run(def.coverFaceId, nowIso, nowIso);
+      tempToRealId.set(def.tempId, toNumber(res.lastInsertRowid));
+      newPeople++;
+    }
 
-      let best: PersonCentroid | null = null;
-      let bestScore = threshold;
-
-      for (const c of centroids.values()) {
-        if (c.centroid.length !== vec.length) continue;
-        const sim = dotProduct(vec, c.centroid);
-        if (sim >= bestScore) {
-          bestScore = sim;
-          best = c;
+    for (const assign of faceAssignments) {
+      const realPid = assign.targetId < 0 ? tempToRealId.get(assign.targetId) : assign.targetId;
+      if (realPid === undefined) continue;
+      const upd = updFace.run(realPid, assign.faceId);
+      if (toNumber(upd.changes) > 0) {
+        assignedFaces++;
+        if (assign.targetId > 0) {
+          touchedPersonIds.add(realPid);
+        }
+        if (assign.named) {
+          ftsTouchMediaIds.add(assign.mediaId);
         }
       }
-
-      if (best) {
-        updFace.run(best.personId, faceId);
-        for (let i = 0; i < vec.length; i++) best.sumVec[i] += vec[i];
-        best.count++;
-        l2NormalizeInto(best.sumVec, best.centroid);
-        touchedPersonIds.add(best.personId);
-        if (best.name && best.name.trim()) {
-          ftsTouchMediaIds.add(mediaId);
-        }
-      } else {
-        const res = insPerson.run(faceId, nowIso, nowIso);
-        const newPid = toNumber(res.lastInsertRowid);
-        updFace.run(newPid, faceId);
-        const sumVec = new Float32Array(vec.length);
-        sumVec.set(vec);
-        const centroid = new Float32Array(vec.length);
-        centroid.set(vec);
-        centroids.set(newPid, {
-          personId: newPid,
-          name: null,
-          sumVec,
-          count: 1,
-          centroid,
-        });
-        newPeople++;
-      }
-      assignedFaces++;
     }
 
     if (opts.reclusterUnnamed) {
@@ -514,57 +573,22 @@ export function clusterFaces(
           );
       `);
       // Ensure every active person has a valid cover_face_id
-      db.prepare(`
-        UPDATE people
-        SET cover_face_id = (
-          SELECT mf.id
-          FROM media_faces mf
-          JOIN media m ON m.id = mf.media_id
-          WHERE mf.person_id = people.id AND m.deleted_at IS NULL
-          ORDER BY mf.confidence DESC, mf.id ASC
-          LIMIT 1
-        ),
-        updated_at = ?
-        WHERE cover_face_id IS NULL
-           OR NOT EXISTS (
-             SELECT 1
-             FROM media_faces mf
-             JOIN media m ON m.id = mf.media_id
-             WHERE mf.id = people.cover_face_id
-               AND mf.person_id = people.id
-               AND m.deleted_at IS NULL
-           )
-      `).run(nowIso);
+      repairPeopleCovers(db, { nowIso });
     } else if (touchedPersonIds.size > 0) {
-      const fixCover = db.prepare(`
-        UPDATE people
-        SET cover_face_id = (
-          SELECT mf.id
-          FROM media_faces mf
-          JOIN media m ON m.id = mf.media_id
-          WHERE mf.person_id = people.id AND m.deleted_at IS NULL
-          ORDER BY mf.confidence DESC, mf.id ASC
-          LIMIT 1
-        ),
-        updated_at = ?
-        WHERE id = ?
-          AND (
-            cover_face_id IS NULL
-            OR NOT EXISTS (
-              SELECT 1
-              FROM media_faces mf
-              JOIN media m ON m.id = mf.media_id
-              WHERE mf.id = people.cover_face_id
-                AND mf.person_id = people.id
-                AND m.deleted_at IS NULL
-            )
-          )
-      `);
-      for (const pid of touchedPersonIds) {
-        fixCover.run(nowIso, pid);
-      }
+      repairPeopleCovers(db, { nowIso, personIds: touchedPersonIds });
     }
   });
+
+  if (opts.centroidCache) {
+    opts.centroidCache.centroids.clear();
+    for (const [key, centroid] of workingCentroids.entries()) {
+      const realPid = key < 0 ? tempToRealId.get(key) : key;
+      if (realPid === undefined || realPid <= 0) continue;
+      centroid.personId = realPid;
+      opts.centroidCache.centroids.set(realPid, centroid);
+    }
+    opts.centroidCache.loaded = true;
+  }
 
   if (ftsTouchMediaIds.size > 0) {
     syncMediaFtsBatch(db, Array.from(ftsTouchMediaIds));

@@ -5,6 +5,7 @@ import { AiPermissionError, type AiManager } from '../ai/aiManager.js';
 import { FolderPrivacyUnavailableError, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import type { AiTaskKey } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
+import { isTruthyQueryFlag, openSseStream, parsePositiveId, parsePositiveIdArray } from './routeUtils.js';
 
 function isValidTaskTarget(raw: unknown): raw is AiTaskKey | 'all' {
   return raw === 'clip' || raw === 'face' || raw === 'ocr' || raw === 'all';
@@ -109,60 +110,32 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
   );
 
   app.get('/api/ai/events', async (req, reply) => {
-    const owner = getRequestAuth(req)?.currentUser?.id ?? null;
-    if (aiEventStreams.size >= 32 || [...aiEventStreams.values()].filter(id => id === owner).length >= 4) {
-      return reply.code(429).send({ error: 'AI 状态连接数已达上限' });
-    }
     const role = getRequestAuth(req)?.currentUser?.role ?? 'admin';
     const allowed = getAllowedLibraryIds(req);
     const hideCacheDir = role !== 'admin' || allowed !== null;
     const initial = ai.getStatus(allowed);
-    reply.hijack();
-    const res = reply.raw;
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      ...(req.raw.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
-      'X-Accel-Buffering': 'no',
+    let unsubscribe = () => {};
+
+    const sse = openSseStream(req, reply, {
+      streams: aiEventStreams,
+      owner: getRequestAuth(req)?.currentUser?.id ?? null,
+      limitError: 'AI 状态连接数已达上限',
+      sessionStillCurrent,
+      heartbeatMs: 15_000,
+      heartbeatPayload: ': keepalive\n\n',
+      extraHeaders: { 'X-Accel-Buffering': 'no' },
+      onClose: () => unsubscribe(),
     });
-    aiEventStreams.set(res, owner);
+    if (!sse) return;
 
     const sanitizeStatus = (s: ReturnType<typeof ai.getStatus>) =>
       hideCacheDir
         ? { ...s, clipModel: { ...s.clipModel, cacheDir: '' } }
         : s;
 
-    const writeEvent = (event: string, data: unknown) => {
-      if (res.destroyed || res.writableEnded) return;
-      try {
-        if (!sessionStillCurrent(req)) {
-          res.end('event: access-changed\ndata: {}\n\n');
-        } else if (!res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) {
-          res.destroy();
-        }
-      } catch {
-        res.destroy();
-      }
-    };
-
-    writeEvent('status', sanitizeStatus(initial));
-
-    const unsubscribe = ai.onStatusChange((status) => {
-      writeEvent('status', sanitizeStatus(allowed ? ai.getStatus(allowed) : status));
-    });
-
-    const heartbeat = setInterval(() => {
-      if (!sessionStillCurrent(req)) return res.end('event: access-changed\ndata: {}\n\n');
-      if (!res.destroyed && !res.writableEnded) {
-        res.write(': keepalive\n\n');
-      }
-    }, 15_000);
-    heartbeat.unref();
-
-    res.on('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      aiEventStreams.delete(res);
+    sse.sendEvent('status', sanitizeStatus(initial));
+    unsubscribe = ai.onStatusChange((status) => {
+      sse.sendEvent('status', sanitizeStatus(allowed ? ai.getStatus(allowed) : status));
     });
   });
 
@@ -212,8 +185,8 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
     '/api/ai/similar-visual/:id',
     async (req, reply) => {
-      const mediaId = Number(req.params.id);
-      if (!Number.isInteger(mediaId) || mediaId <= 0) {
+      const mediaId = parsePositiveId(req.params.id);
+      if (!mediaId) {
         return reply.code(400).send({ error: '无效的媒体 ID' });
       }
       const limit = Number(req.query.limit || 30);
@@ -256,8 +229,7 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
   app.get<{ Querystring: { includeHidden?: string } }>(
     '/api/people',
     async (req) => {
-      const includeHidden =
-        req.query.includeHidden === '1' || req.query.includeHidden === 'true';
+      const includeHidden = isTruthyQueryFlag(req.query.includeHidden);
       return {
         people: ai.getPeople(includeHidden, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
       };
@@ -268,8 +240,8 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
     Params: { id: string };
     Body: { name?: string | null; coverFaceId?: number; isHidden?: boolean };
   }>('/api/people/:id', async (req, reply) => {
-    const personId = Number(req.params.id);
-    if (!Number.isInteger(personId) || personId <= 0) {
+    const personId = parsePositiveId(req.params.id);
+    if (!personId) {
       return reply.code(400).send({ error: '无效的人物 ID' });
     }
     try {
@@ -294,11 +266,9 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
   app.post<{ Body: { sourcePersonIds?: number[]; targetPersonId?: number } }>(
     '/api/people/merge',
     async (req, reply) => {
-      const targetPersonId = Number(req.body?.targetPersonId);
-      const sourcePersonIds = Array.isArray(req.body?.sourcePersonIds)
-        ? req.body!.sourcePersonIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
-        : [];
-      if (!Number.isInteger(targetPersonId) || targetPersonId <= 0 || sourcePersonIds.length === 0) {
+      const targetPersonId = parsePositiveId(req.body?.targetPersonId);
+      const sourcePersonIds = parsePositiveIdArray(req.body?.sourcePersonIds);
+      if (!targetPersonId || sourcePersonIds.length === 0) {
         return reply.code(400).send({ error: '请提供有效的源人物与目标人物 ID' });
       }
       const allowed = getAllowedLibraryIds(req);
@@ -335,8 +305,8 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
   app.get<{ Params: { faceId: string } }>(
     '/api/faces/:faceId/thumb',
     async (req, reply) => {
-      const faceId = Number(req.params.faceId);
-      if (!Number.isInteger(faceId) || faceId <= 0) {
+      const faceId = parsePositiveId(req.params.faceId);
+      if (!faceId) {
         return reply.code(400).send({ error: '无效的人脸 ID' });
       }
       try {
@@ -370,8 +340,8 @@ export function registerAiRoutes(app: FastifyInstance, ai: AiManager,
     Params: { faceId: string };
     Body: { personId?: number | null; newPersonName?: string };
   }>('/api/faces/:faceId/reassign', async (req, reply) => {
-    const faceId = Number(req.params.faceId);
-    if (!Number.isInteger(faceId) || faceId <= 0) {
+    const faceId = parsePositiveId(req.params.faceId);
+    if (!faceId) {
       return reply.code(400).send({ error: '无效的人脸 ID' });
     }
     const allowed = getAllowedLibraryIds(req);

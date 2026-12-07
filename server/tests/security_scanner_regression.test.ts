@@ -54,3 +54,35 @@ test('external moves do not reindex protected files outside their privacy bounda
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('legacy parent libraries exclude reserved previews during startup, full scans and watcher updates', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-legacy-cache-'));
+  const cfg = createConfig({ dataDir: path.join(root, 'application-data'), port: 0 });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const lib = Number(db.prepare('INSERT INTO libraries(name,root_path,root_identity,created_at) VALUES(?,?,?,?)')
+    .run('legacy', root, rootIdentity(root), 'now').lastInsertRowid);
+  const thumbnail = path.join(cfg.thumbsSmDir, 'private-preview.webp');
+  const bytes = await sharp({ create: { width: 10, height: 10, channels: 3, background: '#345678' } }).webp().toBuffer();
+  fs.writeFileSync(thumbnail, bytes);
+  fs.writeFileSync(path.join(root, 'ordinary.webp'), bytes);
+  const rel = path.relative(root, thumbnail).split(path.sep).join('/');
+  const seed = db.prepare(`INSERT INTO media(library_id,rel_path,folder_path,filename,ext,media_type,mime_type,
+    file_size,mtime_ms,taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at)
+    VALUES(?,?,?,'private-preview.webp','webp','photo','image/webp',10,1,'now',1,'2026-01','2026-01-01','now','now')`);
+  seed.run(lib, rel, path.posix.dirname(rel));
+  // An unplugged sibling library must not prevent startup or lose its catalog.
+  const offline = path.join(root, '..', path.basename(root) + '-unplugged', 'photos');
+  db.prepare('INSERT INTO libraries(name,root_path,created_at) VALUES(?,?,?)').run('offline', offline, 'now');
+  const scanner = new ScanManager(db, cfg);
+  await scanner.initializeStoragePolicy();
+  t.after(async () => { await scanner.stopAll(); db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const rows = () => db.prepare('SELECT rel_path FROM media ORDER BY id').all().map(r => String(r.rel_path));
+  assert.deepEqual(rows(), []);
+  assert.throws(() => seed.run(lib, rel, path.posix.dirname(rel)), /应用数据/);
+  await scanner.queueLibraryScan(lib);
+  await scanner.queueLibraryScan(lib, { changedPaths: [thumbnail] });
+  assert.deepEqual(rows(), ['ordinary.webp']);
+  assert.deepEqual(fs.readFileSync(thumbnail), bytes);
+});

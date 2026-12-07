@@ -10,7 +10,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -324,7 +324,7 @@ describe('Auto-Ingest Watch Folders & Manual Mark-Organized API', () => {
     });
     assert.equal(trashDupRes.statusCode, 200);
     assert.equal(trashDupRes.json().duplicateCount, 1);
-    assert.equal(trashDupRes.json().trashedDuplicateCount, 1);
+    assert.equal(trashDupRes.json().trashedDuplicateCount, 1, JSON.stringify(trashDupRes.json().errors));
     // Run history captured initial import + keep-dup + trash-dup (3 runs)
     assert.equal(trashDupRes.json().watcher.recentRuns.length, 3);
     assert.equal(trashDupRes.json().watcher.recentRuns[0].trashedDuplicateCount, 1);

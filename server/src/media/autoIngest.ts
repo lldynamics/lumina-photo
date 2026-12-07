@@ -24,12 +24,13 @@ import {
   isCaseInsensitiveDirectory,
 } from './folderPrivacy.js';
 import { classifyFile } from './formats.js';
+import { captureImportEntry, ImportSource } from './importSource.js';
 import { fileIdentity } from './hash.js';
 import {
   assertNotOverlappingRegisteredLibraries,
   executeLocalImport,
 } from './importer.js';
-import { rootAvailable } from './libraryRoots.js';
+import { rootAvailable, rootIdentity } from './libraryRoots.js';
 import { isPathWithinAllowedRoots } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
 
@@ -88,12 +89,12 @@ export function assertNotOverlappingIngestWatchers(
 }
 
 async function detectActiveTransfers(
-  rootDir: string,
+  source: ImportSource,
   minFileAgeMs: number,
   ignoreStaleTemp = false,
 ): Promise<string | null> {
   const now = Date.now();
-  const walk = async (dir: string, depth: number): Promise<string | null> => {
+  const walk = async (dir: string, rel: string, depth: number): Promise<string | null> => {
     if (depth > 10) return null;
     const entries = await fsPromises
       .readdir(dir, { withFileTypes: true })
@@ -103,7 +104,7 @@ async function detectActiveTransfers(
       const full = path.join(dir, entry.name);
       if (isActiveTransferEntry(entry.name)) {
         if (ignoreStaleTemp) {
-          const st = await fsPromises.stat(full).catch(() => null);
+          const st = await fsPromises.lstat(full).catch(() => null);
           if (st && now - st.mtimeMs >= STALE_TEMP_FILE_MS) {
             continue;
           }
@@ -112,10 +113,12 @@ async function detectActiveTransfers(
       }
       if (entry.name.startsWith('.')) continue;
       if (entry.isDirectory()) {
-        const hit = await walk(full, depth + 1);
+        const child = rel ? rel + '/' + entry.name : entry.name;
+        source.rememberDirectory(child, await fsPromises.lstat(full, { bigint: true }));
+        const hit = await source.withDirectory(child, pinned => walk(pinned, child, depth + 1));
         if (hit) return hit;
       } else if (entry.isFile() && minFileAgeMs > 0 && classifyFile(entry.name)) {
-        const st = await fsPromises.stat(full).catch(() => null);
+        const st = await fsPromises.lstat(full).catch(() => null);
         if (st && now - st.mtimeMs < minFileAgeMs) {
           return `文件仍在写入 (${entry.name})，等待写完后入库`;
         }
@@ -123,98 +126,43 @@ async function detectActiveTransfers(
     }
     return null;
   };
-  return walk(rootDir, 0);
+  return source.withDirectory('', pinned => walk(pinned, '', 0));
 }
 
-async function listRetainedOriginalDirs(rootDir: string): Promise<Set<string>> {
-  const found = new Set<string>();
-  const walk = async (dir: string, depth: number): Promise<void> => {
+async function cleanIngestDirectories(db: DatabaseSync, source: ImportSource, prune: boolean) {
+  const hasHash = db.prepare(`
+    SELECT 1 FROM media WHERE full_hash = ? AND deleted_at IS NULL
+    UNION ALL
+    SELECT 1 FROM live_fingerprints lf JOIN media m ON m.id = lf.media_id
+    WHERE lf.motion_hash = ? AND m.deleted_at IS NULL LIMIT 1`);
+  async function walk(dir: string, relative: string, depth: number): Promise<void> {
     if (depth > 10) return;
-    const entries = await fsPromises
-      .readdir(dir, { withFileTypes: true })
-      .catch(() => []);
-    for (const entry of entries) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.name.startsWith('.lumina-retained-original-')) {
-        found.add(path.resolve(full));
-      } else if (!entry.name.startsWith('.')) {
-        await walk(full, depth + 1);
-      }
-    }
-  };
-  await walk(path.resolve(rootDir), 0);
-  return found;
-}
-
-async function cleanupVerifiedRetainedOriginals(
-  db: DatabaseSync,
-  rootDir: string,
-): Promise<void> {
-  const current = await listRetainedOriginalDirs(rootDir);
-  const hasPrimaryHash = db.prepare(
-    'SELECT 1 FROM media WHERE full_hash = ? AND deleted_at IS NULL LIMIT 1',
-  );
-  const hasMotionHash = db.prepare(
-    'SELECT 1 FROM live_fingerprints lf JOIN media m ON m.id = lf.media_id WHERE lf.motion_hash = ? AND m.deleted_at IS NULL LIMIT 1',
-  );
-
-  for (const dir of current) {
-    const entries = await fsPromises
-      .readdir(dir, { withFileTypes: true })
-      .catch(() => null);
-    if (!entries || entries.length === 0) {
-      await fsPromises.rm(dir, { recursive: true, force: true }).catch(() => {});
-      continue;
-    }
-    let allVerified = true;
-    for (const entry of entries) {
-      if (!entry.isFile()) {
-        allVerified = false;
-        break;
-      }
-      const { hash } = await fileIdentity(path.join(dir, entry.name)).catch(
-        () => ({ hash: '' }),
-      );
-      if (!hash || (!hasPrimaryHash.get(hash) && !hasMotionHash.get(hash))) {
-        allVerified = false;
-        break;
-      }
-    }
-    if (allVerified) {
-      await fsPromises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    for (const entry of await fsPromises.readdir(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const retained = entry.name.startsWith('.lumina-retained-original-');
+      if (!retained && entry.name.startsWith('.')) continue;
+      const name = path.join(dir, entry.name);
+      const child = relative ? relative + '/' + entry.name : entry.name;
+      const expected = await fsPromises.lstat(name, { bigint: true });
+      source.rememberDirectory(child, expected);
+      await source.withDirectory(child, async pinned => {
+        if (!retained) return walk(pinned, child, depth + 1);
+        for (const original of await fsPromises.readdir(pinned, { withFileTypes: true })) {
+          if (!original.isFile()) continue;
+          const file = path.join(pinned, original.name);
+          const st = await fsPromises.lstat(file, { bigint: true });
+          const pin = await source.pin(file, st);
+          let hash: string;
+          try { hash = (await fileIdentity(pin.path)).hash; } finally { await pin.close(); }
+          if (hasHash.get(hash, hash)) {
+            await captureImportEntry(source, file, st, hash, captured => fsPromises.unlink(captured));
+          }
+        }
+      });
+      if (retained || prune) await fsPromises.rmdir(name).catch(() => {});
     }
   }
-}
-
-async function pruneEmptySubdirs(rootDir: string): Promise<void> {
-  const rootResolved = path.resolve(rootDir);
-  const walk = async (dir: string, isRoot: boolean): Promise<boolean> => {
-    const entries = await fsPromises
-      .readdir(dir, { withFileTypes: true })
-      .catch(() => null);
-    if (!entries) return false;
-    let remaining = 0;
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.startsWith('.')) {
-        const removed = await walk(full, false);
-        if (!removed) remaining++;
-      } else {
-        remaining++;
-      }
-    }
-    if (!isRoot && remaining === 0 && path.resolve(dir) !== rootResolved) {
-      try {
-        await fsPromises.rmdir(dir);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  };
-  await walk(rootResolved, true);
+  await source.withDirectory('', dir => walk(dir, '', 0));
 }
 
 export interface AutoIngestEvent {
@@ -546,14 +494,15 @@ export class AutoIngestManager extends EventEmitter {
       .prepare(
         `
         INSERT INTO ingest_watchers (
-          name, source_path, target_library_id, target_folder_path,
+          name, source_path, source_identity, target_library_id, target_folder_path,
           structure_mode, duplicate_action, auto_index_ai, enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
         name,
         canonicalSource,
+        rootIdentity(canonicalSource),
         targetLibraryId,
         canonicalFolder,
         structureMode,
@@ -835,9 +784,20 @@ export class AutoIngestManager extends EventEmitter {
 
     const runPromise = (async (): Promise<IngestRunResult> => {
       const nowIso = new Date().toISOString();
+      let source: ImportSource | undefined;
       try {
+        source = new ImportSource(sourcePath);
+        const identity = await source.withDirectory('', pinned => Promise.resolve(rootIdentity(pinned)));
+        if (sourcePath !== source.root || !identity || (row.source_identity && row.source_identity !== identity) ||
+            !isPathWithinAllowedRoots(source.root, this.cfg.allowedRoots)) {
+          throw new FolderOperationError('收件箱来源已变化，请重新选择目录', 409);
+        }
+        assertNotOverlappingRegisteredLibraries(this.db, source.root, '自动收件箱目录');
+        if (!row.source_identity) {
+          this.db.prepare('UPDATE ingest_watchers SET source_identity = ? WHERE id = ? AND source_identity IS NULL').run(identity, id);
+        }
         const deferredReason = await detectActiveTransfers(
-          sourcePath,
+          source,
           opts.ignoreMinAge ? 0 : this.minFileAgeMs,
           Boolean(opts.ignoreMinAge) || (this.deferAttempts.get(id) ?? 0) >= 2,
         );
@@ -883,6 +843,7 @@ export class AutoIngestManager extends EventEmitter {
 
         const result = await executeLocalImport(this.db, this.cfg, this.scanner, {
           sourcePath,
+          source,
           targetLibraryId,
           targetFolderPath,
           structureMode,
@@ -893,10 +854,7 @@ export class AutoIngestManager extends EventEmitter {
 
         const trashedDuplicateCount = result.trashedDuplicateCount ?? 0;
         if (result.importedCount > 0 || result.totalScanned > 0) {
-          await cleanupVerifiedRetainedOriginals(this.db, sourcePath);
-        }
-        if (result.importedCount > 0 || trashedDuplicateCount > 0) {
-          await pruneEmptySubdirs(sourcePath);
+          await cleanIngestDirectories(this.db, source, result.importedCount > 0 || trashedDuplicateCount > 0);
         }
 
         const summaryParts: string[] = [];
@@ -1010,6 +968,7 @@ export class AutoIngestManager extends EventEmitter {
         }
         throw err;
       } finally {
+        await source?.close();
         this.runningWatchers.delete(id);
         this.runningPromises.delete(id);
         if (this.rerunNeeded.has(id) && !this.closed) {

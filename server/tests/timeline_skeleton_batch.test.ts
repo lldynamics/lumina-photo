@@ -6,7 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { getTimelineSkeleton } from '../src/db/queries.js';
@@ -267,7 +267,7 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
       headers: { cookie: viewerCookie },
     });
     assert.equal(itemsRes.statusCode, 200);
-    assert.equal(itemsRes.headers['cache-control'], 'private, no-cache');
+    assert.equal(itemsRes.headers['cache-control'], 'private, no-store');
     const items = itemsRes.json().items as Array<{ id: number }>;
     assert.deepEqual(
       items.map((i) => i.id),

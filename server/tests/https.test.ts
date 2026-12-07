@@ -49,6 +49,16 @@ async function createPrivateWindowsTestDirectory(directory: string) {
   });
 }
 
+test('discovery uses the literal listener address for desktop navigation', async () => {
+  for (const [bind, expected] of [
+    ['192.0.2.7', '192.0.2.7'], ['127.0.0.2', '127.0.0.2'], ['::1', '[::1]'],
+    ['0.0.0.0', '127.0.0.1'], ['::', '[::1]'],
+  ]) {
+    const info = await new LanDiscoveryService().getNetworkInfo(3840, bind);
+    assert.equal(info.localUrl, `http://${expected}:3840`);
+  }
+});
+
 test('HTTPS configuration rejects incomplete pairs and invalid public origins', () => {
   assert.throws(() => createConfig({ tlsCertPath: '/test/cert', tlsKeyPath: null, publicOrigin: null }), /同时配置/);
   for (const origin of ['http://example.test', 'https://user:pass@example.test', 'https://example.test/path']) {
@@ -160,10 +170,10 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
     origin: `http://localhost:${port}`, host: `localhost:${port}`,
   } }, body);
   assert.equal(crossScheme.status, 403);
-  const net = await request({ path: '/api/system/network', headers: { cookie: String(login.headers['set-cookie']?.[0]).split(';')[0] } });
+  const net = await request({ path: '/api/system/network', headers: { cookie: String(login.headers['set-cookie']?.[0]).split(';')[0], 'x-lumina-session-proof': String(login.headers['x-lumina-session-proof']) } });
   const network = JSON.parse(net.body);
   assert.equal(network.tlsEnabled, true);
-  assert.equal(network.localUrl, `https://localhost:${port}`);
+  assert.equal(network.localUrl, `https://127.0.0.1:${port}`);
   assert.equal(network.publicUrl, `https://localhost:${port}`);
   assert.match(network.publicQrSvg, /<svg/);
   const osModule = (await import('node:os')).default;
@@ -181,6 +191,7 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   const created = await request({ path: '/api/shares', method: 'POST', headers: {
     'content-type': 'application/json', 'content-length': Buffer.byteLength(shareBody),
     cookie: String(login.headers['set-cookie']?.[0]).split(';')[0],
+    'x-lumina-session-proof': String(login.headers['x-lumina-session-proof']),
   } }, shareBody);
   assert.equal(created.status, 201);
   const share = JSON.parse(created.body).share;

@@ -1,10 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
-import { ZipArchive } from 'archiver';
 import QRCode from 'qrcode';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
@@ -15,9 +13,8 @@ import {
   mapMediaRow,
   MEDIA_ITEM_SELECT,
 } from '../db/queries.js';
-import { once } from 'node:events';
 import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
-import { normalizeFolderPath } from '../media/folderAlbums.js';
+import { normalizeFolderPath, sharedFolderIdentity } from '../media/folderAlbums.js';
 import {
   buildPrivacySqlCondition,
   canonicalizeLibraryFolderPathById,
@@ -25,18 +22,9 @@ import {
   getUnlockedFolderKeys,
   isFolderTreeLockedForMutation,
 } from '../media/folderPrivacy.js';
-import {
-  ensureLargePreview,
-  generateSmallThumbAndHash,
-  getSmallThumbPath,
-  renderPrivacyStrippedPhotoBuffer,
-} from '../media/imagePipeline.js';
-import { openCheckedReadFile, resolveSafeMediaPath } from '../media/osTrash.js';
-import {
-  ensurePrivateVideo,
-  streamTranscodedVideo,
-  streamVideoRange,
-} from '../media/videoPipeline.js';
+import { renderPrivacyStrippedPhotoBuffer } from '../media/imagePipeline.js';
+import { resolveSafeMediaPath } from '../media/osTrash.js';
+import { ensurePrivateVideo } from '../media/videoPipeline.js';
 import {
   extractClientIp,
   getOrCreateHmacSecret,
@@ -50,15 +38,19 @@ import {
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
 import type { MediaItem, ShareItem } from '../types.js';
 import { getRequestAuth, parseAllowedLibraryIds, getAllowedLibraryIds, isLibraryAllowed, isSecureRequest } from './auth.js';
-
-async function isRegularFileAsync(filePath: string): Promise<boolean> {
-  try {
-    const st = await fsPromises.stat(filePath);
-    return st.isFile();
-  } catch {
-    return false;
-  }
-}
+import {
+  filterIdsToAllowedLibraries,
+  isRegularFileAsync,
+  isTruthyQueryFlag,
+  openHijackedZipStream,
+  parsePositiveId,
+  parsePositiveIdArray,
+  resolveOnlineMediaFile,
+  sendCheckedFileStream,
+  serveMediaThumbnail,
+  serveVideoOrLiveStream,
+  streamLivePhotoBundleZip,
+} from './routeUtils.js';
 
 const SHARE_UNLOCK_TTL_SEC = 7 * 24 * 3600;
 const SHARE_UNLOCK_TTL_MS = SHARE_UNLOCK_TTL_SEC * 1000;
@@ -248,6 +240,15 @@ function loadValidShare(
     return null;
   }
 
+  if (row.share_type === 'folder') {
+    const lib = db.prepare('SELECT root_path FROM libraries WHERE id=?').get(toNumber(row.library_id));
+    if (!lib || !row.folder_identity ||
+        sharedFolderIdentity(String(lib.root_path), String(row.folder_path ?? '')) !== row.folder_identity) {
+      reply?.code(404).send({ error: '分享文件夹已变更，请重新创建链接' });
+      return null;
+    }
+  }
+
   const expiresAt = row.expires_at === null ? null : String(row.expires_at);
   if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) {
     reply?.code(410).send({ error: '该分享链接已过期' });
@@ -304,6 +305,27 @@ export function registerShareRoutes(
   const activeArchives = new Map<FastifyReply, { shareId: number; ip: string }>();
   const shareQrCache = new Map<string, string>();
 
+  const getBaseShareUrl = async () => {
+    const net = await lan.getNetworkInfo(cfg.port, cfg.host, {
+      tlsEnabled: Boolean(cfg.tlsCertPath),
+      publicOrigin: cfg.publicOrigin,
+      includeQr: false,
+    });
+    return net.publicUrl ?? net.lanAddresses[0]?.url ?? net.localUrl;
+  };
+
+  const getShareQrSvg = async (baseUrl: string | null | undefined, sharePath: string) => {
+    if (!baseUrl) return undefined;
+    const qrKey = `${baseUrl}${sharePath}`;
+    let qrSvg = shareQrCache.get(qrKey);
+    if (!qrSvg) {
+      qrSvg = await QRCode.toString(qrKey, { type: 'svg', margin: 1, width: 180 });
+      if (shareQrCache.size > 256) shareQrCache.clear();
+      shareQrCache.set(qrKey, qrSvg);
+    }
+    return qrSvg;
+  };
+
   app.get('/api/shares', async (req) => {
     const allowed = getAllowedLibraryIds(req);
     const user = getRequestAuth(req)?.currentUser;
@@ -313,8 +335,7 @@ export function registerShareRoutes(
       : db.prepare('SELECT * FROM shares WHERE creator_user_id = ? ORDER BY created_at DESC, id DESC').all(user?.id ?? -1);
 
     const rows = ownedRows.filter(row => withinManagementScope(db, row, allowed));
-    const net = await lan.getNetworkInfo(cfg.port, cfg.host, { tlsEnabled: Boolean(cfg.tlsCertPath), publicOrigin: cfg.publicOrigin });
-    const baseUrl = net.publicUrl ?? net.lanAddresses[0]?.url ?? net.localUrl;
+    const baseUrl = await getBaseShareUrl();
 
     const shares: ShareItem[] = await Promise.all(
       rows.map(async (r) => {
@@ -327,29 +348,13 @@ export function registerShareRoutes(
           album_id: r.album_id === null ? null : toNumber(r.album_id),
           library_id: r.library_id === null ? null : toNumber(r.library_id),
           folder_path: r.folder_path === null ? null : String(r.folder_path),
-          passcode_hash:
-            r.passcode_hash === null ? null : String(r.passcode_hash),
+          passcode_hash: r.passcode_hash === null ? null : String(r.passcode_hash),
           allow_download: toNumber(r.allow_download),
           strip_exif: toNumber(r.strip_exif),
           expires_at: r.expires_at === null ? null : String(r.expires_at),
           created_at: String(r.created_at),
         };
-        const itemCount = countShareItems(db, shareObj);
         const sharePath = `/s/${shareObj.token}`;
-        const qrKey = baseUrl ? `${baseUrl}${sharePath}` : '';
-        let qrSvg: string | undefined;
-        if (qrKey) {
-          qrSvg = shareQrCache.get(qrKey);
-          if (!qrSvg) {
-            qrSvg = await QRCode.toString(qrKey, {
-              type: 'svg',
-              margin: 1,
-              width: 180,
-            });
-            if (shareQrCache.size > 256) shareQrCache.clear();
-            shareQrCache.set(qrKey, qrSvg);
-          }
-        }
         return {
           id: shareObj.id,
           token: shareObj.token,
@@ -363,9 +368,9 @@ export function registerShareRoutes(
           stripExif: shareObj.strip_exif === 1,
           expiresAt: shareObj.expires_at,
           createdAt: shareObj.created_at,
-          itemCount,
+          itemCount: countShareItems(db, shareObj),
           sharePath,
-          qrSvg,
+          qrSvg: await getShareQrSvg(baseUrl, sharePath),
           qrBaseUrl: baseUrl ?? undefined,
         };
       }),
@@ -406,6 +411,7 @@ export function registerShareRoutes(
     let albumId: number | null = null;
     let libraryId: number | null = null;
     let folderPath: string | null = null;
+    let folderIdentity: string | null = null;
     let selectionIds: number[] = [];
 
     const allowed = getAllowedLibraryIds(req);
@@ -426,12 +432,14 @@ export function registerShareRoutes(
         return reply.code(403).send({ error: '无权分享该图库目录' });
       }
       const lib = db
-        .prepare('SELECT id FROM libraries WHERE id = ?')
+        .prepare('SELECT id,root_path FROM libraries WHERE id = ?')
         .get(libraryId);
       if (!lib) return reply.code(404).send({ error: '图库目录不存在' });
       folderPath = body.folderPath
         ? canonicalizeLibraryFolderPathById(db, libraryId, body.folderPath)
         : '';
+      folderIdentity = sharedFolderIdentity(String(lib.root_path), folderPath);
+      if (!folderIdentity) return reply.code(404).send({ error: '分享文件夹不存在或不可用' });
       // Never allow creating public share links targeting encrypted folders
       if (isFolderTreeLockedForMutation(db, libraryId, folderPath, new Set())) {
         return reply.code(403).send({
@@ -440,15 +448,7 @@ export function registerShareRoutes(
         });
       }
     } else {
-      const rawIds = Array.isArray(body.mediaIds)
-        ? Array.from(
-            new Set(
-              body.mediaIds
-                .map(Number)
-                .filter((x) => Number.isInteger(x) && x > 0),
-            ),
-          )
-        : [];
+      const rawIds = parsePositiveIdArray(body.mediaIds);
       const unlocked = getUnlockedFolderKeys(req);
       // Reject sharing media located inside any encrypted folder (even if unlocked in local session,
       // public share links cannot serve locked folders!)
@@ -460,19 +460,10 @@ export function registerShareRoutes(
         });
       }
       void unlocked;
-      if (allowed !== null && nonLockedIds.length > 0) {
-        if (allowed.length === 0) {
-          return reply.code(403).send({ error: '无权分享所选照片' });
-        }
-        const allowedRows = db
-          .prepare(
-            `SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND library_id IN (SELECT value FROM json_each(?))`,
-          )
-          .all(JSON.stringify(nonLockedIds), JSON.stringify(allowed)) as Array<{ id: number | bigint }>;
-        selectionIds = allowedRows.map((r) => toNumber(r.id));
-      } else {
-        selectionIds = nonLockedIds;
+      if (allowed !== null && allowed.length === 0 && nonLockedIds.length > 0) {
+        return reply.code(403).send({ error: '无权分享所选照片' });
       }
+      selectionIds = filterIdsToAllowedLibraries(db, nonLockedIds, allowed);
       if (selectionIds.length === 0) {
         return reply
           .code(400)
@@ -496,10 +487,10 @@ export function registerShareRoutes(
         .prepare(
           `
           INSERT INTO shares (
-            token, title, share_type, album_id, library_id, folder_path,
+            token, title, share_type, album_id, library_id, folder_path, folder_identity,
             passcode_hash, allow_download, strip_exif, expires_at, created_at, creator_user_id
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `,
         )
         .run(
@@ -509,6 +500,7 @@ export function registerShareRoutes(
           albumId,
           libraryId,
           folderPath,
+          folderIdentity,
           passcodeHash,
           allowDownload,
           stripExif,
@@ -525,14 +517,9 @@ export function registerShareRoutes(
       }
     });
 
-    const net = await lan.getNetworkInfo(cfg.port, cfg.host, { tlsEnabled: Boolean(cfg.tlsCertPath), publicOrigin: cfg.publicOrigin });
-    const baseUrl = net.publicUrl ?? net.lanAddresses[0]?.url ?? net.localUrl;
+    const baseUrl = await getBaseShareUrl();
     const sharePath = `/s/${token}`;
-    const qrSvg = baseUrl ? await QRCode.toString(`${baseUrl}${sharePath}`, {
-      type: 'svg',
-      margin: 1,
-      width: 180,
-    }) : undefined;
+    const qrSvg = await getShareQrSvg(baseUrl, sharePath);
     const count = countShareItems(db, {
       id: shareId,
       share_type: body.shareType,
@@ -590,7 +577,7 @@ export function registerShareRoutes(
     const version = db.prepare('SELECT total_changes() AS writes, data_version AS revision FROM pragma_data_version').get()!;
     const key = String(version.writes) + '/' + String(version.revision);
     const previous = accessCache.get(original);
-    const current = previous?.key === key ? previous.share : loadValidShare(db, original.token);
+    const current = original.share_type !== 'folder' && previous?.key === key ? previous.share : loadValidShare(db, original.token);
     if (current && previous?.key !== key) accessCache.set(original, { key, share: current });
     if (!current || (current.expires_at && Date.parse(current.expires_at) <= Date.now()) || current.strip_exif !== original.strip_exif || current.allow_download !== original.allow_download ||
         !isShareUnlocked(req, current, shareSecret) || !isMediaInShare(db, current, id) || !getOnlineMediaFilePaths(db, id)) {
@@ -720,66 +707,23 @@ export function registerShareRoutes(
   app.get<{ Params: { token: string; mediaId: string; size: string } }>(
     '/api/public/shares/:token/media/:mediaId/thumb/:size',
     async (req, reply) => {
-      const mediaId = Number(req.params.mediaId);
-      if (!Number.isInteger(mediaId) || mediaId <= 0) {
+      const mediaId = parsePositiveId(req.params.mediaId);
+      if (!mediaId) {
         return reply.code(400).send({ error: '无效的媒体 ID' });
       }
-      const share = assertShareMediaAccess(
-        req,
-        reply,
-        req.params.token,
-        mediaId,
-      );
+      const share = assertShareMediaAccess(req, reply, req.params.token, mediaId);
       if (!share) return;
 
-      const info = getOnlineMediaFilePaths(db, mediaId);
-      if (!info) return reply.code(404).send({ error: '媒体不存在' });
-
-      const absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-      if (!(await isRegularFileAsync(absPath))) {
-        return reply.code(404).send({ error: '原文件不存在' });
-      }
-
-      if (req.params.size === 'lg') {
-        const lgPath = await ensureLargePreview(
-          cfg,
-          mediaId,
-          absPath,
-          info.ext,
-          info.mediaType,
-          info.durationMs,
-          { libraryRoot: info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) },
-        );
-        const stat = await fsPromises.stat(lgPath);
-        checkCurrentAccess(req, share, mediaId);
-        reply
-          .code(200)
-          .header('Content-Type', 'image/webp')
-          .header('Content-Length', stat.size)
-          .header('Cache-Control', 'private, no-store');
-        return reply.send(fs.createReadStream(lgPath));
-      }
-
-      const smPath = getSmallThumbPath(cfg, mediaId);
-      if (!(await isRegularFileAsync(smPath))) {
-        await generateSmallThumbAndHash(
-          cfg,
-          mediaId,
-          absPath,
-          info.ext,
-          info.mediaType,
-          info.durationMs,
-          { libraryRoot: info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) },
-        );
-      }
-      const stat = await fsPromises.stat(smPath);
-      checkCurrentAccess(req, share, mediaId);
-      reply
-        .code(200)
-        .header('Content-Type', 'image/webp')
-        .header('Content-Length', stat.size)
-        .header('Cache-Control', 'private, no-store');
-      return reply.send(fs.createReadStream(smPath));
+      return await serveMediaThumbnail(req, reply, {
+        cfg,
+        id: mediaId,
+        size: req.params.size === 'lg' ? 'lg' : 'sm',
+        cacheControl: 'private, no-store',
+        enableEtag: false,
+        requireOnlineOriginal: true,
+        resolveSource: () => getOnlineMediaFilePaths(db, mediaId),
+        checkAccess: () => checkCurrentAccess(req, share, mediaId),
+      });
     },
   );
 
@@ -790,12 +734,7 @@ export function registerShareRoutes(
     '/api/public/shares/:token/media/:mediaId/original',
     async (req, reply) => {
       const mediaId = Number(req.params.mediaId);
-      const share = assertShareMediaAccess(
-        req,
-        reply,
-        req.params.token,
-        mediaId,
-      );
+      const share = assertShareMediaAccess(req, reply, req.params.token, mediaId);
       if (!share) return;
 
       if (share.allow_download !== 1) {
@@ -805,10 +744,10 @@ export function registerShareRoutes(
       const info = getOnlineMediaFilePaths(db, mediaId);
       if (!info) return reply.code(404).send({ error: '媒体不存在' });
 
-      const absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-      if (!(await isRegularFileAsync(absPath))) {
-        return reply.code(404).send({ error: '原文件不存在' });
-      }
+      const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '原文件不存在');
+      if (!absPath) return;
+
+      const isDownload = isTruthyQueryFlag(req.query.download);
 
       // Privacy mode: strip GPS & camera EXIF metadata when downloading shared photos
       if (share.strip_exif === 1 && info.mediaType === 'photo') {
@@ -825,7 +764,7 @@ export function registerShareRoutes(
           .code(200)
           .header('Content-Type', stripped.mimeType)
           .header('Content-Length', stripped.buffer.length);
-        if (req.query.download === '1' || req.query.download === 'true') {
+        if (isDownload) {
           reply.header(
             'Content-Disposition',
             `attachment; filename*=UTF-8''${encodeURIComponent(dlName)}`,
@@ -834,25 +773,17 @@ export function registerShareRoutes(
         return reply.send(stripped.buffer);
       }
 
-      const output = info.mediaType === 'video' ? await videoOutput(req, reply, share, info, absPath, info.mimeType)
-        : { file: absPath, mime: info.mimeType, converted: false };
-      const filename = output.converted ? path.parse(info.filename).name + '.mp4' : info.filename;
-      const { handle, stat } = await openCheckedReadFile(output.file, output.converted ? undefined : info.rootPath);
-      try { checkCurrentAccess(req, share, mediaId); }
-      catch (err) { await handle.close(); throw err; }
-      reply
-        .code(200)
-        .header('Content-Type', output.mime)
-        .header('Content-Length', Number(stat.size));
-
-      if (req.query.download === '1' || req.query.download === 'true') {
-        reply.header(
-          'Content-Disposition',
-          `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
-        );
-      }
-
-      return reply.send(handle.createReadStream());
+      const output =
+        info.mediaType === 'video'
+          ? await videoOutput(req, reply, share, info, absPath, info.mimeType)
+          : { file: absPath, mime: info.mimeType, converted: false };
+      const filename = output.converted ? `${path.parse(info.filename).name}.mp4` : info.filename;
+      return await sendCheckedFileStream(reply, output.file, {
+        contentType: output.mime,
+        libraryRoot: output.converted ? undefined : info.rootPath,
+        downloadFilename: isDownload ? filename : undefined,
+        checkAccess: () => checkCurrentAccess(req, share, mediaId),
+      });
     },
   );
 
@@ -861,32 +792,27 @@ export function registerShareRoutes(
     Querystring: { transcode?: string; start?: string };
   }>('/api/public/shares/:token/media/:mediaId/video', async (req, reply) => {
     const mediaId = Number(req.params.mediaId);
-    const share = assertShareMediaAccess(
-      req,
-      reply,
-      req.params.token,
-      mediaId,
-    );
+    const share = assertShareMediaAccess(req, reply, req.params.token, mediaId);
     if (!share) return;
 
     const info = getOnlineMediaFilePaths(db, mediaId);
     if (!info || info.mediaType !== 'video') return reply.code(404).send({ error: '媒体不存在' });
 
-    const absPath = resolveSafeMediaPath(info.rootPath, info.relPath);
-    if (!(await isRegularFileAsync(absPath))) {
-      return reply.code(404).send({ error: '视频文件不存在' });
-    }
+    const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '视频文件不存在');
+    if (!absPath) return;
 
     const output = await videoOutput(req, reply, share, info, absPath, info.mimeType);
     checkCurrentAccess(req, share, mediaId);
-    if (req.query.transcode === '1' || req.query.transcode === 'true') {
-      const startSec = req.query.start ? Number(req.query.start) : undefined;
-      return await streamTranscodedVideo(req, reply, output.file, startSec, { tmpDir: cfg.tmpDir,
-        libraryRoot: output.converted ? undefined : info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) });
-    }
-
-    return streamVideoRange(req, reply, output.file, output.mime, 'private, no-store',
-      output.converted ? undefined : info.rootPath, () => checkCurrentAccess(req, share, mediaId));
+    return await serveVideoOrLiveStream(req, reply, {
+      cfg,
+      filePath: output.file,
+      mimeType: output.mime,
+      cacheControl: 'private, no-store',
+      libraryRoot: output.converted ? undefined : info.rootPath,
+      transcode: isTruthyQueryFlag(req.query.transcode),
+      startSec: req.query.start ? Number(req.query.start) : undefined,
+      checkAccess: () => checkCurrentAccess(req, share, mediaId),
+    });
   });
 
   app.get<{
@@ -896,16 +822,10 @@ export function registerShareRoutes(
     '/api/public/shares/:token/media/:mediaId/live-video',
     async (req, reply) => {
       const mediaId = Number(req.params.mediaId);
-      const share = assertShareMediaAccess(
-        req,
-        reply,
-        req.params.token,
-        mediaId,
-      );
+      const share = assertShareMediaAccess(req, reply, req.params.token, mediaId);
       if (!share) return;
 
-      const isDownload =
-        req.query.download === '1' || req.query.download === 'true';
+      const isDownload = isTruthyQueryFlag(req.query.download);
       if (isDownload && share.allow_download !== 1) {
         return reply.code(403).send({ error: '分享者未开放下载权限' });
       }
@@ -915,43 +835,24 @@ export function registerShareRoutes(
         return reply.code(404).send({ error: '该照片没有关联实况视频' });
       }
 
-      const absPath = resolveSafeMediaPath(
-        info.rootPath,
-        info.livePhotoRelPath,
-      );
-      if (!(await isRegularFileAsync(absPath))) {
-        return reply.code(404).send({ error: '实况视频文件不存在' });
-      }
+      const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.livePhotoRelPath, '实况视频文件不存在');
+      if (!absPath) return;
 
       const output = await videoOutput(req, reply, share, info, absPath, 'video/quicktime');
       checkCurrentAccess(req, share, mediaId);
-
-      if (req.query.transcode === '1' || req.query.transcode === 'true') {
-        return await streamTranscodedVideo(req, reply, output.file, undefined, { tmpDir: cfg.tmpDir,
-          libraryRoot: output.converted ? undefined : info.rootPath, checkAccess: () => checkCurrentAccess(req, share, mediaId) });
-      }
-
-      if (isDownload) {
-        const { handle, stat } = await openCheckedReadFile(output.file, output.converted ? undefined : info.rootPath);
-        try { checkCurrentAccess(req, share, mediaId); }
-        catch (err) { await handle.close(); throw err; }
-        const dlName = output.converted
-          ? `${path.parse(info.filename).name}.mp4`
-          : path.basename(info.livePhotoRelPath);
-        reply
-          .code(200)
-          .header('Content-Type', output.mime)
-          .header('Content-Length', Number(stat.size))
-          .header('Cache-Control', 'private, no-store')
-          .header(
-            'Content-Disposition',
-            `attachment; filename*=UTF-8''${encodeURIComponent(dlName)}`,
-          );
-        return reply.send(handle.createReadStream());
-      }
-
-      return streamVideoRange(req, reply, output.file, output.mime, 'private, no-store',
-        output.converted ? undefined : info.rootPath, () => checkCurrentAccess(req, share, mediaId));
+      const dlName = output.converted
+        ? `${path.parse(info.filename).name}.mp4`
+        : path.basename(info.livePhotoRelPath);
+      return await serveVideoOrLiveStream(req, reply, {
+        cfg,
+        filePath: output.file,
+        mimeType: output.mime,
+        cacheControl: 'private, no-store',
+        libraryRoot: output.converted ? undefined : info.rootPath,
+        transcode: isTruthyQueryFlag(req.query.transcode),
+        downloadFilename: isDownload ? dlName : undefined,
+        checkAccess: () => checkCurrentAccess(req, share, mediaId),
+      });
     },
   );
 
@@ -959,12 +860,7 @@ export function registerShareRoutes(
     '/api/public/shares/:token/media/:mediaId/live-bundle',
     async (req, reply) => {
       const mediaId = Number(req.params.mediaId);
-      const share = assertShareMediaAccess(
-        req,
-        reply,
-        req.params.token,
-        mediaId,
-      );
+      const share = assertShareMediaAccess(req, reply, req.params.token, mediaId);
       if (!share) return;
 
       if (share.allow_download !== 1) {
@@ -986,11 +882,9 @@ export function registerShareRoutes(
         return reply.code(404).send({ error: '实况照片原图或动态视频文件不存在' });
       }
 
-      const privateOutput = share.strip_exif === 1;
-      const parsedPhoto = path.parse(info.filename);
-      let photoSource: string | Buffer = photoAbs;
-      let photoExt = parsedPhoto.ext;
-      if (privateOutput) {
+      let photoSource: Buffer | undefined;
+      let photoExt: string | undefined;
+      if (share.strip_exif === 1) {
         const stripped = await renderPrivacyStrippedPhotoBuffer(
           cfg,
           photoAbs,
@@ -1002,61 +896,19 @@ export function registerShareRoutes(
         photoExt = stripped.downloadExt;
       }
       const liveOut = await videoOutput(req, reply, share, info, liveAbs, 'video/quicktime');
-      const liveExt = liveOut.converted
-        ? '.mp4'
-        : path.extname(info.livePhotoRelPath) || '.MOV';
-      const entry = new ZipEntryNames().reserve('', `${parsedPhoto.name}${photoExt}`, liveExt);
-      checkCurrentAccess(req, share, mediaId);
-
-      const safeStem =
-        parsedPhoto.name.replace(/[^\w\u4e00-\u9fa5.-]+/g, '_') ||
-        `IMG_${mediaId}`;
-      const zipName = `${safeStem}_LivePhoto.zip`;
-
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Cache-Control': 'private, no-store',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+      return await streamLivePhotoBundleZip(reply, {
+        id: mediaId,
+        info,
+        photoAbs,
+        photoSize: photoStat.size,
+        liveAbs,
+        liveSize: liveStat.size,
+        photoSource,
+        photoExt,
+        liveSourcePath: liveOut.file,
+        liveConverted: liveOut.converted,
+        checkAccess: () => checkCurrentAccess(req, share, mediaId),
       });
-
-      const archive = new ZipArchive({ store: true });
-      archive.on('error', (error) => reply.raw.destroy(error));
-      archive.pipe(reply.raw);
-      reply.raw.once('close', () => {
-        if (!reply.raw.writableFinished) archive.abort();
-      });
-
-      try {
-        const check = () => checkCurrentAccess(req, share, mediaId);
-        check();
-        if (Buffer.isBuffer(photoSource)) {
-          await appendZipBuffer(archive, reply.raw, photoSource, entry.primary);
-        } else {
-          await appendZipFile(
-            archive,
-            reply.raw,
-            photoSource,
-            entry.primary,
-            photoStat.size,
-            check,
-            info.rootPath,
-          );
-        }
-        await appendZipFile(
-          archive,
-          reply.raw,
-          liveOut.file,
-          entry.motion!,
-          liveOut.converted ? null : liveStat.size,
-          check,
-          liveOut.converted ? undefined : info.rootPath,
-        );
-        await archive.finalize();
-      } catch {
-        archive.abort();
-        reply.raw.destroy();
-      }
     },
   );
 
@@ -1082,10 +934,6 @@ export function registerShareRoutes(
       ) {
         return reply.code(429).send({ error: '分享打包任务已达上限，请稍后重试' });
       }
-      activeArchives.set(reply, { shareId: share.id, ip: clientIp });
-      const release = () => { activeArchives.delete(reply); };
-      reply.raw.once('close', release);
-      reply.raw.once('finish', release);
 
       const { where, params } = sharePredicate(db, share);
       const items = db.prepare(`SELECT m.id, m.library_id FROM media m WHERE ${where}
@@ -1098,37 +946,28 @@ export function registerShareRoutes(
       if (Array.from(firstByLibrary.values()).some(id => !getOnlineMediaFilePaths(db, id))) {
         return reply.code(409).send({ error: '部分图库原磁盘未连接' });
       }
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Cache-Control': 'private, no-store',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`,
-      });
 
-      const archive = new ZipArchive({ store: true });
-      archive.on('error', (error) => reply.raw.destroy(error));
-      archive.pipe(reply.raw);
-      const cancellation = new AbortController();
-      reply.raw.once('close', () => {
-        cancellation.abort();
-        if (!reply.raw.writableFinished) archive.abort();
+      activeArchives.set(reply, { shareId: share.id, ip: clientIp });
+      const release = () => { activeArchives.delete(reply); };
+      reply.raw.once('finish', release);
+      const { archive, signal, cleanup, abortAndDestroy } = openHijackedZipStream(reply, safeName, {
+        onClose: release,
       });
 
       const names = new ZipEntryNames();
       const skippedWarnings: string[] = [];
       try {
         for (const item of items) {
-          if (cancellation.signal.aborted || reply.raw.destroyed) break;
+          if (signal.aborted || reply.raw.destroyed) break;
           const check = () => {
-            cancellation.signal.throwIfAborted();
+            signal.throwIfAborted();
             checkCurrentAccess(req, share, item.id);
           };
           try {
             check();
           } catch {
             // Share revoked/locked/expired mid-download: abort stream immediately
-            archive.abort();
-            reply.raw.destroy();
+            abortAndDestroy();
             return;
           }
           try {
@@ -1166,11 +1005,7 @@ export function registerShareRoutes(
             const entry = names.reserve('', filename, motionExt);
             check();
             if (Buffer.isBuffer(source)) {
-              const written = once(archive, 'entry', {
-                signal: cancellation.signal,
-              });
-              archive.append(source, { name: entry.primary });
-              await written;
+              await appendZipBuffer(archive, reply.raw, source, entry.primary);
             } else {
               await appendZipFile(
                 archive,
@@ -1213,21 +1048,20 @@ export function registerShareRoutes(
                   out.converted ? undefined : info.rootPath,
                 );
               } catch (liveErr) {
-                if (cancellation.signal.aborted || liveErr instanceof ShareAccessRevokedError) throw liveErr;
+                if (signal.aborted || liveErr instanceof ShareAccessRevokedError) throw liveErr;
                 skippedWarnings.push(`#${item.id}: 实况视频缺失或跳过`);
               }
             }
           } catch (itemErr) {
-            if (cancellation.signal.aborted || itemErr instanceof ShareAccessRevokedError) {
-              archive.abort();
-              reply.raw.destroy();
+            if (signal.aborted || itemErr instanceof ShareAccessRevokedError) {
+              abortAndDestroy();
               return;
             }
             skippedWarnings.push(`#${item.id}: 项目读取失败`);
           }
         }
 
-        if (!cancellation.signal.aborted && !reply.raw.destroyed) {
+        if (!signal.aborted && !reply.raw.destroyed) {
           if (skippedWarnings.length > 0) {
             archive.append(`${skippedWarnings.join('\n')}\n`, {
               name: '_export_warnings.txt',
@@ -1236,9 +1070,10 @@ export function registerShareRoutes(
           await archive.finalize();
         }
       } catch {
-        archive.abort();
-        reply.raw.destroy();
+        abortAndDestroy();
         return;
+      } finally {
+        cleanup();
       }
     },
   );

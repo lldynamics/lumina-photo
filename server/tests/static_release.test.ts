@@ -50,8 +50,10 @@ test('a running server serves assets from the current web build and returns 404 
     const page = await app.inject(url);
     assert.equal(page.statusCode, 200);
     assert.match(page.body, /index-current\.js/);
-    assert.equal(page.headers['cache-control'], 'no-cache');
+    assert.equal(page.headers['cache-control'], url.startsWith('/s/') ? 'private, no-store' : 'no-cache');
   }
+  assert.equal((await app.inject('/api/auth/status')).headers['cache-control'], 'private, no-store');
+  assert.equal((await app.inject('/api/shares')).headers['cache-control'], 'private, no-store');
   const after = await app.inject('/assets/index-current.js');
   assert.equal(after.statusCode, 200);
   assert.match(String(after.headers['content-type']), /javascript/);
@@ -63,7 +65,7 @@ test('a running server serves assets from the current web build and returns 404 
   assert.equal((await app.inject('/manifest.webmanifest')).statusCode, 200);
 
   for (const url of ['/assets/index-previous.js', '/assets/.internal', '/not-a-route', '/s/token/extra', '/api/missing', '/missing.js']) {
-    const missing = await app.inject(url);
+    const missing = await app.inject({ url, headers: { 'x-lumina-local-owner': (await fs.readFile(path.join(cfg.dataDir, '.owner-access'), 'utf8')).trim() } });
     assert.equal(missing.statusCode, 404, url);
     assert.doesNotMatch(missing.body, /index-current\.js|internal/);
   }

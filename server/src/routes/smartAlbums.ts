@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
 import {
+  getDescendantAlbumIds,
   getSmartAlbumsWithCounts,
   isSmartAlbumFilterVisible,
   sanitizeMediaFilterParams,
@@ -19,6 +20,13 @@ export function registerSmartAlbumRoutes(
   const parseStoredFilter = (raw: string) => {
     try { return sanitizeMediaFilterParams(JSON.parse(raw)); }
     catch { return {}; }
+  };
+  const hasInvalidFolderPath = (raw: unknown): boolean => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const fp = (raw as Record<string, unknown>).folderPath;
+    if (typeof fp !== 'string' || fp === '') return false;
+    const clean = fp.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '').trim();
+    return !clean || clean.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'));
   };
 
   app.get('/api/smart-albums', async (req) => {
@@ -38,6 +46,9 @@ export function registerSmartAlbumRoutes(
       }
       const allowed = getAllowedLibraryIds(req);
       const icon = String(req.body?.icon ?? 'sparkles').trim() || 'sparkles';
+      if (hasInvalidFolderPath(req.body?.filter)) {
+        return reply.code(400).send({ error: '无效的文件夹路径' });
+      }
       const filter = sanitizeMediaFilterParams(req.body?.filter);
       if (allowed !== null) {
         if (filter.libraryId === undefined && allowed.length === 1) {
@@ -51,11 +62,13 @@ export function registerSmartAlbumRoutes(
             .code(403)
             .send({ error: '受限成员创建智能相册必须指定已授权图库范围' });
         }
-        if (
-          filter.albumId !== undefined &&
-          albumHasUnauthorizedMedia(db, [filter.albumId], allowed, getUnlockedFolderKeys(req))
-        ) {
-          return reply.code(403).send({ error: '无权引用包含未授权图库媒体的相册' });
+      }
+      if (filter.albumId !== undefined) {
+        const albumScope = filter.includeSubAlbums === false
+          ? [filter.albumId]
+          : getDescendantAlbumIds(db, filter.albumId);
+        if (albumHasUnauthorizedMedia(db, albumScope, allowed, getUnlockedFolderKeys(req))) {
+          return reply.code(403).send({ error: '无权引用包含未授权图库或已加密文件夹媒体的相册' });
         }
       }
       if (!filterVisible(req, filter)) {
@@ -123,6 +136,9 @@ export function registerSmartAlbumRoutes(
       params.push(String(body.icon).trim() || 'sparkles');
     }
     if (body.filter !== undefined) {
+      if (hasInvalidFolderPath(body.filter)) {
+        return reply.code(400).send({ error: '无效的文件夹路径' });
+      }
       const sanitized = sanitizeMediaFilterParams(body.filter);
       if (
         allowed !== null &&
@@ -133,12 +149,13 @@ export function registerSmartAlbumRoutes(
           .code(403)
           .send({ error: '无权将智能相册范围设为未授权图库或全局' });
       }
-      if (
-        allowed !== null &&
-        sanitized.albumId !== undefined &&
-        albumHasUnauthorizedMedia(db, [sanitized.albumId], allowed, getUnlockedFolderKeys(req))
-      ) {
-        return reply.code(403).send({ error: '无权引用包含未授权图库媒体的相册' });
+      if (sanitized.albumId !== undefined) {
+        const albumScope = sanitized.includeSubAlbums === false
+          ? [sanitized.albumId]
+          : getDescendantAlbumIds(db, sanitized.albumId);
+        if (albumHasUnauthorizedMedia(db, albumScope, allowed, getUnlockedFolderKeys(req))) {
+          return reply.code(403).send({ error: '无权引用包含未授权图库或已加密文件夹媒体的相册' });
+        }
       }
       if (!filterVisible(req, sanitized)) {
         return reply.code(403).send({ error: '无权引用未解锁的文件夹' });

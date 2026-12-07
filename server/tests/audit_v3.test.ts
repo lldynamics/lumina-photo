@@ -12,7 +12,7 @@ import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
 import { Siglip2Engine } from '../src/ai/clipEngine.js';
 import { generateFaceThumb } from '../src/ai/faceEngine.js';
-import { buildApp } from '../src/app.js';
+import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -210,6 +210,9 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
     assert.equal(spoofedOrigin.statusCode, 403);
 
     // 2. Private Cache-Control on authenticated media thumbnails
+    const detail = await app.inject({ url: `/api/media/${photo1Id}` });
+    assert.equal(detail.statusCode, 200);
+    assert.equal(detail.headers['cache-control'], 'private, no-store');
     const smRes = await app.inject({
       method: 'GET',
       url: `/api/media/${photo1Id}/thumb/sm`,

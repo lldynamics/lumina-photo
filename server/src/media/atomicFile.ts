@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -9,6 +9,32 @@ ObjC.bindFunction('__error', ['int *', []]);
 if ($.renamex_np($.getenv('LUMINA_ATOMIC_SOURCE'), $.getenv('LUMINA_ATOMIC_DEST'),
     Number(ObjC.unwrap($.getenv('LUMINA_ATOMIC_FLAGS')))) !== 0) {
   $.exit(Math.min(125, $.__error()[0]));
+}
+`;
+
+const darwinWorker = String.raw`
+ObjC.import('Foundation');
+ObjC.import('stdlib');
+ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']]);
+ObjC.bindFunction('__error', ['int *', []]);
+const stdin = $.NSFileHandle.fileHandleWithStandardInput;
+const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
+let buf = '';
+while (true) {
+  const chunk = stdin.availableData;
+  if (!chunk || chunk.length === 0) break;
+  buf += ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunk, $.NSASCIIStringEncoding));
+  let nl;
+  while ((nl = buf.indexOf('\n')) !== -1) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const req = JSON.parse(line);
+    const rc = $.renamex_np(req.src, req.dst, Number(req.flags));
+    const err = rc === 0 ? 0 : Math.min(125, $.__error()[0]);
+    const out = JSON.stringify({ id: req.id, errno: err }) + '\n';
+    stdout.writeData($(out).dataUsingEncoding($.NSUTF8StringEncoding));
+  }
 }
 `;
 
@@ -25,6 +51,26 @@ rc = rename(-100, os.fsencode(os.environ['LUMINA_ATOMIC_SOURCE']), -100,
             os.fsencode(os.environ['LUMINA_ATOMIC_DEST']), int(os.environ['LUMINA_ATOMIC_FLAGS']))
 if rc != 0:
     sys.exit(min(125, ctypes.get_errno()))
+`;
+
+const linuxWorker = String.raw`
+import ctypes, json, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+try:
+    rename = libc.renameat2
+except AttributeError:
+    sys.exit(125)
+rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+rename.restype = ctypes.c_int
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rc = rename(-100, os.fsencode(req['src']), -100, os.fsencode(req['dst']), int(req['flags']))
+    err = 0 if rc == 0 else min(125, ctypes.get_errno())
+    sys.stdout.write(json.dumps({'id': req['id'], 'errno': err}) + '\n')
+    sys.stdout.flush()
 `;
 
 const windowsRename = String.raw`
@@ -69,6 +115,234 @@ if (-not [LuminaAtomicReplace]::ReplaceFileW($env:LUMINA_ATOMIC_DEST, $env:LUMIN
 }
 `;
 
+const windowsWorker = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LuminaAtomicOps {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  public static extern bool MoveFileExW(string source, string destination, uint flags);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  public static extern bool ReplaceFileW(string replaced, string replacement, string backup,
+    uint flags, IntPtr exclude, IntPtr reserved);
+}
+'@
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $req = $line | ConvertFrom-Json
+  $err = 0
+  if ($req.op -eq 'replace') {
+    if (-not [LuminaAtomicOps]::ReplaceFileW($req.dst, $req.src, $req.backup, 0, [IntPtr]::Zero, [IntPtr]::Zero)) {
+      $err = 125
+    }
+  } else {
+    if (-not [LuminaAtomicOps]::MoveFileExW($req.src, $req.dst, 0)) {
+      $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+      $err = if ($code -eq 80 -or $code -eq 183) { 17 } elseif ($code -eq 17) { 18 } elseif ($code -eq 2 -or $code -eq 3) { 2 } elseif ($code -eq 5 -or $code -eq 32) { 13 } else { 125 }
+    }
+  }
+  [Console]::Out.WriteLine((@{id=$req.id;errno=$err} | ConvertTo-Json -Compress))
+  [Console]::Out.Flush()
+}
+`;
+
+function mapErrnoError(code: number, stderr = ''): Error {
+  const errorCode = code === 17 ? 'EEXIST' : code === 18 ? 'EXDEV' :
+    code === 2 ? 'ENOENT' : code === 13 ? 'EACCES' : 'ENOTSUP';
+  return Object.assign(
+    new Error(`文件系统无法安全提交操作${stderr.trim() ? ': ' + stderr.trim() : ''}`),
+    { code: errorCode },
+  );
+}
+
+function toAsciiJsonLine(payload: Record<string, unknown>): string {
+  return (
+    JSON.stringify(payload).replace(/[^\x20-\x7e]/g, (ch) =>
+      '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'),
+    ) + '\n'
+  );
+}
+
+interface AtomicWorkerRequest {
+  op: 'rename' | 'replace';
+  src: string;
+  dst: string;
+  flags?: number;
+  backup?: string;
+}
+
+class PersistentAtomicWorker {
+  private child: ChildProcess | null = null;
+  private nextId = 1;
+  private stdoutBuf = '';
+  private stderrBuf = '';
+  private idleTimer: NodeJS.Timeout | null = null;
+  private everSucceeded = false;
+  private exitHookRegistered = false;
+  private pending = new Map<
+    number,
+    { resolve: () => void; reject: (err: Error) => void }
+  >();
+
+  private setChildRefs(active: boolean): void {
+    const c = this.child;
+    if (!c) return;
+    const toggle = (obj: unknown) => {
+      const target = obj as { ref?: () => void; unref?: () => void } | null | undefined;
+      if (active) target?.ref?.();
+      else target?.unref?.();
+    };
+    toggle(c);
+    toggle(c.stdin);
+    toggle(c.stdout);
+    toggle(c.stderr);
+  }
+
+  private scheduleIdleShutdown(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (!this.child || this.pending.size > 0) return;
+    this.setChildRefs(false);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.pending.size === 0) {
+        this.dispose();
+      }
+    }, 10_000);
+    this.idleTimer.unref();
+  }
+
+  private dispose(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const c = this.child;
+    this.child = null;
+    this.stdoutBuf = '';
+    if (c) {
+      try { c.stdin?.destroy(); } catch { /* ignore */ }
+      try { c.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }
+
+  private spawnWorker(): ChildProcess {
+    let executable: string;
+    let args: string[];
+    if (process.platform === 'darwin') {
+      executable = '/usr/bin/osascript';
+      args = ['-l', 'JavaScript', '-e', darwinWorker];
+    } else if (process.platform === 'linux') {
+      executable = 'python3';
+      args = ['-u', '-c', linuxWorker];
+    } else if (process.platform === 'win32') {
+      executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsWorker, 'utf16le').toString('base64')];
+    } else {
+      throw new Error('当前系统不支持原子文件系统操作');
+    }
+
+    if (!this.exitHookRegistered) {
+      this.exitHookRegistered = true;
+      process.once('exit', () => this.dispose());
+    }
+
+    this.stdoutBuf = '';
+    this.stderrBuf = '';
+    const child = spawn(executable, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (this.stderrBuf.length < 4096) this.stderrBuf += chunk.toString();
+    });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      this.stdoutBuf += chunk.toString('utf8');
+      let nl: number;
+      while ((nl = this.stdoutBuf.indexOf('\n')) !== -1) {
+        const line = this.stdoutBuf.slice(0, nl).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg: { id?: number; errno?: number } | null = null;
+        try {
+          msg = JSON.parse(line) as { id?: number; errno?: number };
+        } catch {
+          continue;
+        }
+        if (typeof msg?.id !== 'number') continue;
+        const entry = this.pending.get(msg.id);
+        if (!entry) continue;
+        this.pending.delete(msg.id);
+        this.everSucceeded = true;
+        const errNo = Number(msg.errno ?? 0);
+        if (errNo === 0) entry.resolve();
+        else entry.reject(mapErrnoError(errNo, this.stderrBuf));
+        if (this.pending.size === 0) this.scheduleIdleShutdown();
+      }
+    });
+
+    const failAll = (reason?: Error) => {
+      if (this.child === child) {
+        this.child = null;
+      }
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      const err = reason ?? mapErrnoError(125, this.stderrBuf);
+      for (const entry of this.pending.values()) {
+        entry.reject(err);
+      }
+      this.pending.clear();
+    };
+    child.once('error', failAll);
+    child.once('close', () => failAll());
+    return child;
+  }
+
+  async exec(req: AtomicWorkerRequest): Promise<boolean> {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const child =
+      this.child && !this.child.killed && this.child.exitCode === null
+        ? this.child
+        : this.spawnWorker();
+    const id = this.nextId++;
+    this.setChildRefs(true);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.pending.set(id, { resolve, reject });
+        child.stdin?.write(toAsciiJsonLine({ id, ...req }), (err) => {
+          if (err && this.pending.delete(id)) {
+            if (this.pending.size === 0) this.scheduleIdleShutdown();
+            reject(err);
+          }
+        });
+      });
+      return true;
+    } catch (err) {
+      if (!this.everSucceeded) {
+        // Fallback to one-shot invocation if the persistent worker could not bootstrap
+        throw Object.assign(new Error('persistent-worker-bootstrap-failed', { cause: err }), {
+          __fallbackOneShot: true,
+        });
+      }
+      throw err;
+    }
+  }
+}
+
+const atomicWorker = new PersistentAtomicWorker();
+
 async function run(executable: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, args, { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -77,15 +351,22 @@ async function run(executable: string, args: string[], env: NodeJS.ProcessEnv): 
     child.once('error', reject);
     child.once('close', code => {
       if (code === 0) return resolve();
-      const errorCode = code === 17 ? 'EEXIST' : code === 18 ? 'EXDEV' :
-        code === 2 ? 'ENOENT' : code === 13 ? 'EACCES' : 'ENOTSUP';
-      reject(Object.assign(new Error(`文件系统无法安全提交操作${stderr.trim() ? ': ' + stderr.trim() : ''}`), { code: errorCode }));
+      reject(mapErrnoError(code ?? 125, stderr));
     });
   });
 }
 
 /** Rename without replacing any entry, including a concurrently created name. */
 export async function renameNoReplace(source: string, destination: string): Promise<void> {
+  const flags = process.platform === 'darwin' ? 4 : process.platform === 'linux' ? 1 : 0;
+  if (process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32') {
+    try {
+      await atomicWorker.exec({ op: 'rename', src: source, dst: destination, flags });
+      return;
+    } catch (err) {
+      if (!(err as { __fallbackOneShot?: boolean })?.__fallbackOneShot) throw err;
+    }
+  }
   const env = { ...process.env, LUMINA_ATOMIC_SOURCE: source, LUMINA_ATOMIC_DEST: destination };
   if (process.platform === 'darwin') {
     await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', darwinRename], { ...env, LUMINA_ATOMIC_FLAGS: '4' });
@@ -119,6 +400,14 @@ export async function assertAtomicExchangeSupported(filePath: string): Promise<v
 /** Atomically exchange two names; neither existing entry is discarded. */
 export async function exchangeFiles(first: string, second: string): Promise<void> {
   await assertAtomicExchangeSupported(first);
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    try {
+      await atomicWorker.exec({ op: 'rename', src: first, dst: second, flags: 2 });
+      return;
+    } catch (err) {
+      if (!(err as { __fallbackOneShot?: boolean })?.__fallbackOneShot) throw err;
+    }
+  }
   const env = { ...process.env, LUMINA_ATOMIC_SOURCE: first, LUMINA_ATOMIC_DEST: second, LUMINA_ATOMIC_FLAGS: '2' };
   if (process.platform === 'darwin') await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', darwinRename], env);
   else if (process.platform === 'linux') await run('python3', ['-c', linuxRename], env);
@@ -128,6 +417,12 @@ export async function exchangeFiles(first: string, second: string): Promise<void
 /** Replace a Windows file while retaining the displaced file in the backup path. */
 export async function replaceWindowsFile(replacement: string, destination: string, backup: string): Promise<void> {
   if (process.platform !== 'win32') throw new Error('仅 Windows 可使用此替换方式');
+  try {
+    await atomicWorker.exec({ op: 'replace', src: replacement, dst: destination, backup });
+    return;
+  } catch (err) {
+    if (!(err as { __fallbackOneShot?: boolean })?.__fallbackOneShot) throw err;
+  }
   const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   await run(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsReplace, 'utf16le').toString('base64')],
     { ...process.env, LUMINA_ATOMIC_SOURCE: replacement, LUMINA_ATOMIC_DEST: destination, LUMINA_ATOMIC_BACKUP: backup });

@@ -19,12 +19,15 @@ import { AutoIngestManager } from './media/autoIngest.js';
 import type { ScanManager } from './media/scanner.js';
 import {
   getOrCreateHmacSecret,
+  SECURITY_RESPONSE_HEADERS,
 } from './services/cryptoAuth.js';
 import type { LanDiscoveryService } from './services/lanDiscovery.js';
 import { registerAiRoutes } from './routes/ai.js';
 import { registerAlbumRoutes } from './routes/albums.js';
 import {
   configureAdminCredential,
+  initializeOwnerCredential,
+  enforceSessionProof,
   evaluateAdminAuth,
   getRequestAuth,
   requestProtocol,
@@ -145,6 +148,7 @@ export async function buildApp(
   // Validate again at the server boundary so programmatic callers cannot silently
   // fall back to plaintext by passing a partial or modified TLS configuration.
   createConfig(cfg);
+  await scanner.initializeStoragePolicy();
   const https = cfg.tlsCertPath && cfg.tlsKeyPath
     ? { cert: fs.readFileSync(cfg.tlsCertPath), key: fs.readFileSync(cfg.tlsKeyPath), minVersion: 'TLSv1.2' as const }
     : undefined;
@@ -184,10 +188,15 @@ export async function buildApp(
       : Fastify(baseServerOptions)
   ) as unknown as FastifyInstance;
   app.addHook('onSend', async (req, reply, payload) => {
-    reply.header('X-Frame-Options', 'DENY');
-    reply.header('X-Content-Type-Options', 'nosniff');
-    reply.header('Referrer-Policy', 'no-referrer');
-    reply.header('Content-Security-Policy', "frame-ancestors 'none'");
+    const route = req.routeOptions.url ?? req.url.split('?')[0];
+    if (route.startsWith('/api/') && (
+      !reply.hasHeader('Cache-Control') || String(reply.getHeader('content-type')).includes('application/json')
+    )) {
+      reply.header('Cache-Control', 'private, no-store');
+    }
+    for (const [header, value] of Object.entries(SECURITY_RESPONSE_HEADERS)) {
+      reply.header(header, value);
+    }
 
     if (
       req.method === 'HEAD' ||
@@ -284,10 +293,29 @@ export async function buildApp(
   });
 
   const adminSecret = getOrCreateHmacSecret(cfg, '.admin_secret');
+  initializeOwnerCredential(cfg);
+
+  const dbRevisionStmt = db.prepare(
+    'SELECT total_changes() AS writes, data_version AS revision FROM pragma_data_version',
+  );
+  const getDbRevision = (): string => {
+    const row = dbRevisionStmt.get() as { writes: number | bigint; revision: number | bigint };
+    return `${row.writes}/${row.revision}`;
+  };
+  interface CachedAccessSnapshot {
+    rev: string;
+    auth: AuthStatusResponse;
+    sameAsInitial: boolean;
+    unlocked: Set<string>;
+    rules: FolderPrivacyRule[] | null;
+    hasLocks: boolean;
+  }
+  const accessSnapshotCache = new WeakMap<FastifyRequest, CachedAccessSnapshot>();
 
   app.addHook('onRequest', async (req, reply) => {
     const urlPath = req.routeOptions.url ?? req.url.split('?')[0];
     if (!urlPath.startsWith('/api/')) return;
+    enforceSessionProof(req, adminSecret);
 
     // Browser navigations and subresources can omit Origin entirely.
     if (req.headers['sec-fetch-site'] === 'cross-site' && !req.headers.origin &&
@@ -333,6 +361,7 @@ export async function buildApp(
     }
 
     // 3. Enforce admin authentication when configured
+    const rev = getDbRevision();
     const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
     setRequestAuth(req, auth);
     if (!auth.authenticated) {
@@ -341,15 +370,23 @@ export async function buildApp(
         authRequired: true,
       });
     }
-    setRequestUnlockedFolders(
+    const unlocked = parseUnlockedFolderKeys(
       req,
-      parseUnlockedFolderKeys(
-        req,
-        db,
-        adminSecret,
-        getUnlockSubjectKey(auth.currentUser?.id, req),
-      ),
+      db,
+      adminSecret,
+      getUnlockSubjectKey(auth.currentUser?.id, req),
     );
+    setRequestUnlockedFolders(req, unlocked);
+    if (getDbRevision() === rev) {
+      accessSnapshotCache.set(req, {
+        rev,
+        auth,
+        sameAsInitial: true,
+        unlocked,
+        rules: null,
+        hasLocks: false,
+      });
+    }
 
     // 4. Enforce family role permissions (viewer = read-only + ZIP export, member = no host filesystem or admin operations)
     const role = auth.currentUser?.role ?? 'admin';
@@ -406,30 +443,21 @@ export async function buildApp(
 
   registerAuthRoutes(app, cfg, db, adminSecret);
   registerBackupRoutes(app, cfg, db, aiManager, scanner);
-  const dbRevisionStmt = db.prepare(
-    'SELECT total_changes() AS writes, data_version AS revision FROM pragma_data_version',
-  );
-  const getDbRevision = (): string => {
-    const row = dbRevisionStmt.get() as { writes: number | bigint; revision: number | bigint };
-    return `${row.writes}/${row.revision}`;
-  };
-  interface CachedAccessSnapshot {
-    rev: string;
-    auth: AuthStatusResponse;
-    sameAsInitial: boolean;
-    unlocked: Set<string>;
-    rules: FolderPrivacyRule[];
-    hasLocks: boolean;
-  }
-  const accessSnapshotCache = new WeakMap<FastifyRequest, CachedAccessSnapshot>();
-  const getCurrentAccessSnapshot = (req: FastifyRequest): CachedAccessSnapshot => {
+  const getCurrentAccessSnapshot = (req: FastifyRequest, loadRules = true): CachedAccessSnapshot & { rules: FolderPrivacyRule[] } => {
     const rev = getDbRevision();
     const cached = accessSnapshotCache.get(req);
-    if (cached && cached.rev === rev) return cached;
+    if (cached && cached.rev === rev) {
+      if (loadRules && cached.rules === null) {
+        const rules = cached.sameAsInitial ? listFolderPrivacyRules(db) : [];
+        cached.rules = rules;
+        cached.hasLocks = rules.some((r) => r.isLocked);
+      }
+      return cached as CachedAccessSnapshot & { rules: FolderPrivacyRule[] };
+    }
     const initial = getRequestAuth(req);
     const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
     const sameAsInitial = auth.authenticated && JSON.stringify(auth) === JSON.stringify(initial);
-    const rules = listFolderPrivacyRules(db);
+    const rules = loadRules && sameAsInitial ? listFolderPrivacyRules(db) : [];
     const unlocked = sameAsInitial
       ? parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req))
       : new Set<string>();
@@ -438,14 +466,14 @@ export async function buildApp(
       auth,
       sameAsInitial,
       unlocked,
-      rules,
+      rules: loadRules ? rules : null,
       hasLocks: rules.some((r) => r.isLocked),
     };
     accessSnapshotCache.set(req, snap);
-    return snap;
+    return snap as CachedAccessSnapshot & { rules: FolderPrivacyRule[] };
   };
-  const sessionStillCurrent = (req: FastifyRequest) => getCurrentAccessSnapshot(req).sameAsInitial;
-  const readCurrentUnlocks = (req: FastifyRequest) => getCurrentAccessSnapshot(req).unlocked;
+  const sessionStillCurrent = (req: FastifyRequest) => getCurrentAccessSnapshot(req, false).sameAsInitial;
+  const readCurrentUnlocks = (req: FastifyRequest) => getCurrentAccessSnapshot(req, false).unlocked;
   const selectSingleMediaScopeStmt = db.prepare(
     'SELECT library_id, folder_path FROM media WHERE id = ? AND (? OR deleted_at IS NULL)',
   );
@@ -510,7 +538,7 @@ export async function buildApp(
   registerSystemRoutes(app, cfg, db, scanner, lan, sessionStillCurrent, autoIngestManager);
   registerLibraryRoutes(app, cfg, db, scanner, aiManager, sessionStillCurrent, autoIngestManager);
   registerIngestRoutes(app, autoIngestManager);
-  registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, sessionStillCurrent);
+  registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, sessionStillCurrent, aiManager);
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
   registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
   registerExportRoutes(app, cfg, db, sessionStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
@@ -549,7 +577,7 @@ export async function buildApp(
 
   for (const page of ['/', '/index.html', '/s/:token', '/s/:token/']) {
     app.get(page, (_req, reply) => {
-      reply.header('Cache-Control', 'no-cache');
+      reply.header('Cache-Control', page.startsWith('/s/') ? 'private, no-store' : 'no-cache');
       if (fs.existsSync(path.join(cfg.webDistDir, 'index.html'))) {
         return reply.sendFile('index.html', { cacheControl: false });
       }

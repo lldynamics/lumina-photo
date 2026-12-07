@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
@@ -7,12 +7,17 @@ import {
   recomputeOrganizedFlag,
 } from '../db/queries.js';
 import {
-  buildPrivacySqlCondition,
   filterUnlockedMediaIds,
   getUnlockedFolderKeys,
   isMediaIdLockedForRequest,
 } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds } from './auth.js';
+import {
+  filterIdsToAllowedLibraries,
+  hasUnauthorizedLinkedMedia,
+  parsePositiveId,
+  parsePositiveIdArray,
+} from './routeUtils.js';
 
 function wouldCreateCycle(
   db: DatabaseSync,
@@ -31,27 +36,45 @@ export function albumHasUnauthorizedMedia(
   allowed: number[] | null,
   unlockedKeys?: ReadonlySet<string>,
 ): boolean {
-  if (!albumIds.length) return false;
-  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys });
-  const violations: string[] = [];
-  const params: Array<string | number> = [JSON.stringify(albumIds)];
-  if (allowed !== null) {
-    violations.push('m.library_id NOT IN (SELECT value FROM json_each(?))');
-    params.push(JSON.stringify(allowed));
-  }
-  if (privacy.clause) {
-    violations.push(`NOT (${privacy.clause})`);
-    params.push(...privacy.params);
-  }
-  if (!violations.length) return false;
-  return Boolean(db.prepare(`SELECT 1 FROM album_media am JOIN media m ON m.id = am.media_id
-    WHERE am.album_id IN (SELECT value FROM json_each(?)) AND (${violations.join(' OR ')}) LIMIT 1`).get(...params));
+  return hasUnauthorizedLinkedMedia(db, 'album_media', 'album_id', albumIds, allowed, unlockedKeys);
 }
 
 export function registerAlbumRoutes(
   app: FastifyInstance,
   db: DatabaseSync,
 ): void {
+  const resolveAlbumMutationIds = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    albumId: number,
+    rawInput: unknown,
+  ) => {
+    const rawIds = parsePositiveIdArray(rawInput);
+    if (rawIds.length === 0) {
+      reply.code(400).send({ error: '请提供有效的照片列表' });
+      return null;
+    }
+    const allowed = getAllowedLibraryIds(req);
+    const unlocked = getUnlockedFolderKeys(req);
+    if (albumHasUnauthorizedMedia(db, [albumId], allowed, unlocked)) {
+      reply.code(403).send({ error: '该相册包含无权访问图库的照片，仅管理员可修改' });
+      return null;
+    }
+    const unlockedIds = filterUnlockedMediaIds(db, rawIds, unlocked);
+    if (unlockedIds.length === 0) {
+      reply.code(403).send({
+        error: '所选照片位于已加密文件夹中，请先解锁',
+        folderLocked: true,
+      });
+      return null;
+    }
+    const mediaIds = filterIdsToAllowedLibraries(db, unlockedIds, allowed);
+    if (mediaIds.length === 0) {
+      reply.code(403).send({ error: '无权操作所选照片' });
+      return null;
+    }
+    return { allowed, unlocked, mediaIds };
+  };
   app.get('/api/albums', async (req) => {
     return { albums: getAlbumTree(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)) };
   });
@@ -112,8 +135,8 @@ export function registerAlbumRoutes(
       coverMediaId?: number | null;
     };
   }>('/api/albums/:id', async (req, reply) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = parsePositiveId(req.params.id);
+    if (!id) {
       return reply.code(400).send({ error: '无效的相册 ID' });
     }
     const existing = db.prepare('SELECT id, parent_id FROM albums WHERE id = ?').get(id);
@@ -214,8 +237,8 @@ export function registerAlbumRoutes(
   app.delete<{ Params: { id: string } }>(
     '/api/albums/:id',
     async (req, reply) => {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
+      const id = parsePositiveId(req.params.id);
+      if (!id) {
         return reply.code(400).send({ error: '无效的相册 ID' });
       }
       const existing = db.prepare('SELECT id FROM albums WHERE id = ?').get(id);
@@ -255,42 +278,9 @@ export function registerAlbumRoutes(
         .get(albumId);
       if (!album) return reply.code(404).send({ error: '相册不存在' });
 
-      const rawIds = Array.isArray(req.body?.mediaIds)
-        ? req.body.mediaIds
-            .map(Number)
-            .filter((x) => Number.isInteger(x) && x > 0)
-        : [];
-      const allowed = getAllowedLibraryIds(req);
-      if (albumHasUnauthorizedMedia(db, [albumId], allowed, getUnlockedFolderKeys(req))) {
-        return reply
-          .code(403)
-          .send({ error: '该相册包含无权访问图库的照片，仅管理员可修改' });
-      }
-      const unlocked = getUnlockedFolderKeys(req);
-      let mediaIds = filterUnlockedMediaIds(db, rawIds, unlocked);
-      if (rawIds.length > 0 && mediaIds.length === 0) {
-        return reply.code(403).send({
-          error: '所选照片位于已加密文件夹中，请先解锁',
-          folderLocked: true,
-        });
-      }
-      if (allowed !== null && mediaIds.length > 0) {
-        if (allowed.length === 0) {
-          return reply.code(403).send({ error: '无权操作所选照片' });
-        }
-        const rows = db
-          .prepare(
-            `SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND library_id IN (SELECT value FROM json_each(?))`,
-          )
-          .all(JSON.stringify(mediaIds), JSON.stringify(allowed)) as Array<{ id: number | bigint }>;
-        mediaIds = rows.map((r) => toNumber(r.id));
-        if (mediaIds.length === 0) {
-          return reply.code(403).send({ error: '无权操作所选照片' });
-        }
-      }
-      if (mediaIds.length === 0) {
-        return reply.code(400).send({ error: '请提供有效的照片列表' });
-      }
+      const resolved = resolveAlbumMutationIds(req, reply, albumId, req.body?.mediaIds);
+      if (!resolved) return;
+      const { allowed, unlocked, mediaIds } = resolved;
 
       const nowIso = new Date().toISOString();
       withTransaction(db, () => {
@@ -305,7 +295,7 @@ export function registerAlbumRoutes(
         recomputeOrganizedFlag(db, mediaIds);
       });
 
-      return { ok: true, albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)) };
+      return { ok: true, albums: getAlbumTree(db, allowed, unlocked) };
     },
   );
 
@@ -313,45 +303,9 @@ export function registerAlbumRoutes(
     '/api/albums/:id/media',
     async (req, reply) => {
       const albumId = Number(req.params.id);
-      const rawIds = Array.isArray(req.body?.mediaIds)
-        ? req.body.mediaIds
-            .map(Number)
-            .filter((x) => Number.isInteger(x) && x > 0)
-        : [];
-      if (rawIds.length === 0) {
-        return reply.code(400).send({ error: '请提供有效的照片列表' });
-      }
-
-      const allowed = getAllowedLibraryIds(req);
-      if (albumHasUnauthorizedMedia(db, [albumId], allowed, getUnlockedFolderKeys(req))) {
-        return reply
-          .code(403)
-          .send({ error: '该相册包含无权访问图库的照片，仅管理员可修改' });
-      }
-      const unlocked = getUnlockedFolderKeys(req);
-      let mediaIds = filterUnlockedMediaIds(db, rawIds, unlocked);
-      if (mediaIds.length === 0) {
-        return reply.code(403).send({
-          error: '所选照片位于已加密文件夹中，请先解锁',
-          folderLocked: true,
-        });
-      }
-      if (allowed !== null) {
-        if (allowed.length === 0) {
-          return reply.code(403).send({ error: '无权操作所选照片' });
-        }
-        const rows = db
-          .prepare(
-            `SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND library_id IN (SELECT value FROM json_each(?))`,
-          )
-          .all(JSON.stringify(mediaIds), JSON.stringify(allowed)) as Array<{
-          id: number | bigint;
-        }>;
-        mediaIds = rows.map((r) => toNumber(r.id));
-        if (mediaIds.length === 0) {
-          return reply.code(403).send({ error: '无权操作所选照片' });
-        }
-      }
+      const resolved = resolveAlbumMutationIds(req, reply, albumId, req.body?.mediaIds);
+      if (!resolved) return;
+      const { allowed, unlocked, mediaIds } = resolved;
 
       withTransaction(db, () => {
         const stmt = db.prepare(
@@ -361,7 +315,7 @@ export function registerAlbumRoutes(
         recomputeOrganizedFlag(db, mediaIds);
       });
 
-      return { ok: true, albums: getAlbumTree(db, allowed, getUnlockedFolderKeys(req)) };
+      return { ok: true, albums: getAlbumTree(db, allowed, unlocked) };
     },
   );
 }

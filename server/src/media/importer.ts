@@ -1,5 +1,6 @@
 import { rootAttachment, rootAvailable, retainedFileLookup } from './libraryRoots.js';
-import { transferMediaFiles } from './fileTransfer.js';
+import { captureImportEntry, ImportSource, type ImportPin } from './importSource.js';
+import { transferMediaFiles, type BoundTransferSources } from './fileTransfer.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -31,22 +32,53 @@ import {
 import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFile } from './formats.js';
 import { computeQuickHash, fileIdentity, fileRevision } from './hash.js';
 import { extractMediaMetadata, isLikelyLivePhotoPair } from './metadata.js';
-import { isPathWithinAllowedRoots, moveFilesToOsTrash } from './osTrash.js';
+import { isPathWithinAllowedRoots, trashCapturedImport } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
+
+const DISCOVER_STAT_CONCURRENCY = 16;
+
+interface UnitFileStat {
+  size: number;
+  mtimeMs: number;
+  mtime: Date;
+}
+
+function toUnitStat(st: fs.BigIntStats): UnitFileStat {
+  return { size: Number(st.size), mtimeMs: Number(st.mtimeMs), mtime: st.mtime };
+}
 
 interface StagedMediaUnit {
   absPath: string;
   relPath: string;
   filename: string;
   classified: ClassifiedFile;
-  stat: fs.Stats;
+  stat: UnitFileStat;
   liveAbsPath: string | null;
   liveExt: string | null;
   liveSize: number | null;
+  identity?: fs.BigIntStats;
+  liveIdentity?: fs.BigIntStats;
+  bound?: BoundTransferSources;
+}
+
+async function bindUnit(source: ImportSource, unit: StagedMediaUnit) {
+  const parent = path.posix.dirname(unit.relPath);
+  const directory = await source.openDirectory(parent === '.' ? '' : parent);
+  const names = [unit.filename, ...(unit.liveAbsPath ? [path.basename(unit.liveAbsPath)] : [])];
+  const entries = names.map(name => path.join(directory.path, name));
+  const pins: ImportPin[] = [];
+  const releaseFiles = async () => { for (const pin of pins.splice(0)) await pin.close(); };
+  const close = async () => { try { await releaseFiles(); } finally { await directory.close(); } };
+  try {
+    pins.push(await source.pin(entries[0], unit.identity!));
+    if (unit.liveIdentity) pins.push(await source.pin(entries[1], unit.liveIdentity));
+    const bound = { entries, stats: pins.map(pin => pin.identity), releaseFiles, source, check: directory.check };
+    return { unit: { ...unit, stat: toUnitStat(pins[0].identity), liveSize: pins[1] ? Number(pins[1].identity.size) : null, absPath: pins[0].path, liveAbsPath: pins[1]?.path ?? null, bound }, close };
+  } catch (error) { await close(); throw error; }
 }
 
 async function discoverUnitsInDirectory(
-  rootDir: string,
+  rootDir: string, source?: ImportSource,
 ): Promise<{ units: StagedMediaUnit[]; unsupportedCount: number; unsupportedFiles: string[]; errors: string[] }> {
   const rootResolved = path.resolve(rootDir);
   const byDir = new Map<
@@ -57,7 +89,8 @@ async function discoverUnitsInDirectory(
       filename: string;
       stemLower: string;
       classified: ClassifiedFile;
-      stat: fs.Stats;
+      stat: UnitFileStat;
+      identity?: fs.BigIntStats;
     }>
   >();
   let unsupportedCount = 0;
@@ -71,6 +104,12 @@ async function discoverUnitsInDirectory(
         errors.push(`${relDir || '.'}/ — 无法读取目录 (${err.code ?? err.message})`);
         return [];
       });
+    const fileCandidates: Array<{
+      name: string;
+      relPath: string;
+      absFile: string;
+      classified: ClassifiedFile;
+    }> = [];
     for (const d of entries) {
       const relPath = relDir ? `${relDir}/${d.name}` : d.name;
       const skip = () => {
@@ -85,39 +124,75 @@ async function discoverUnitsInDirectory(
       }
       if (d.isDirectory()) {
         const nextRel = relDir ? `${relDir}/${d.name}` : d.name;
-        await walk(path.join(absDir, d.name), nextRel);
+        try {
+          if (source) {
+            source.rememberDirectory(nextRel, await fsPromises.lstat(path.join(absDir, d.name), { bigint: true }));
+            await source.withDirectory(nextRel, pinned => walk(pinned, nextRel));
+          } else await walk(path.join(absDir, d.name), nextRel);
+        } catch (error) { errors.push(`${nextRel} — ${(error as Error).message}`); }
       } else if (d.isFile()) {
         const classified = classifyFile(d.name);
         if (!classified) {
           skip();
           continue;
         }
-        const absFile = path.join(absDir, d.name);
-        const stat = await fsPromises.stat(absFile).catch((err: NodeJS.ErrnoException) => {
-          errors.push(`${relPath} — 无法读取文件 (${err.code ?? err.message})`);
-          return null;
+        fileCandidates.push({
+          name: d.name,
+          relPath,
+          absFile: path.join(absDir, d.name),
+          classified,
         });
-        if (!stat || !stat.isFile()) continue;
+      }
+    }
 
-        const ext = path.extname(d.name);
-        const stemLower = d.name
-          .slice(0, d.name.length - ext.length)
+    for (let head = 0; head < fileCandidates.length; head += DISCOVER_STAT_CONCURRENCY) {
+      const batch = fileCandidates.slice(head, head + DISCOVER_STAT_CONCURRENCY);
+      const settled = await Promise.all(
+        batch.map(async (fc) => {
+          try {
+            const bigStat = await fsPromises.lstat(fc.absFile, { bigint: true });
+            return { fc, bigStat, err: null as NodeJS.ErrnoException | null };
+          } catch (err) {
+            return { fc, bigStat: null, err: err as NodeJS.ErrnoException };
+          }
+        }),
+      );
+      for (const { fc, bigStat, err } of settled) {
+        if (err || !bigStat) {
+          if (source) {
+            errors.push(`${fc.relPath} — 来源身份不安全或已变化`);
+          } else if (err) {
+            errors.push(`${fc.relPath} — 无法读取文件 (${err.code ?? err.message})`);
+          }
+          continue;
+        }
+        if (source && (!bigStat.isFile() || bigStat.nlink !== 1n)) {
+          errors.push(`${fc.relPath} — 来源身份不安全或已变化`);
+          continue;
+        }
+        if (!bigStat.isFile()) continue;
+
+        const ext = path.extname(fc.name);
+        const stemLower = fc.name
+          .slice(0, fc.name.length - ext.length)
           .toLowerCase();
         const list = byDir.get(relDir) ?? [];
         list.push({
-          absPath: absFile,
-          relPath,
-          filename: d.name,
+          absPath: path.join(rootResolved, fc.relPath),
+          identity: source ? bigStat : undefined,
+          relPath: fc.relPath,
+          filename: fc.name,
           stemLower,
-          classified,
-          stat,
+          classified: fc.classified,
+          stat: toUnitStat(bigStat),
         });
         byDir.set(relDir, list);
       }
     }
   };
 
-  await walk(rootResolved, '');
+  if (source) await source.withDirectory('', dir => walk(dir, ''));
+  else await walk(rootResolved, '');
 
   const units: StagedMediaUnit[] = [];
   for (const filesInDir of byDir.values()) {
@@ -135,26 +210,32 @@ async function discoverUnitsInDirectory(
       if (!pair) continue;
       const { photo, mov } = pair;
 
-      if (await isLikelyLivePhotoPair(photo.absPath, mov.absPath)) {
+      const pairUnit: StagedMediaUnit = {
+        identity: photo.identity, liveIdentity: mov.identity,
+        absPath: photo.absPath,
+        relPath: photo.relPath,
+        filename: photo.filename,
+        classified: photo.classified,
+        stat: photo.stat,
+        liveAbsPath: mov.absPath,
+        liveExt: path.extname(mov.filename),
+        liveSize: mov.stat.size,
+      };
+      const bound = source ? await bindUnit(source, pairUnit) : null;
+      let paired: boolean;
+      try { paired = await isLikelyLivePhotoPair(bound?.unit.absPath ?? photo.absPath, bound?.unit.liveAbsPath ?? mov.absPath); }
+      finally { await bound?.close(); }
+      if (paired) {
         consumed.add(mov.relPath);
         consumed.add(photo.relPath);
-        units.push({
-          absPath: photo.absPath,
-          relPath: photo.relPath,
-          filename: photo.filename,
-          classified: photo.classified,
-          stat: photo.stat,
-          liveAbsPath: mov.absPath,
-          liveExt: path.extname(mov.filename),
-          liveSize: mov.stat.size,
-        });
+        units.push(pairUnit);
       }
     }
 
     for (const f of filesInDir) {
       if (consumed.has(f.relPath)) continue;
       units.push({
-        absPath: f.absPath,
+        absPath: f.absPath, identity: f.identity,
         relPath: f.relPath,
         filename: f.filename,
         classified: f.classified,
@@ -329,7 +410,7 @@ async function storeImportedUnit(
   const dir = resolveSafeFolderDir(root, folder);
   await fsPromises.mkdir(dir, { recursive: true });
   verifyVolumes();
-  return transferMediaFiles(unit.absPath, unit.liveAbsPath, dir, unit.filename, mode, async (name, liveName, verifiedHashes) => {
+  return transferMediaFiles(unit.bound?.entries[0] ?? unit.absPath, unit.bound?.entries[1] ?? unit.liveAbsPath, dir, unit.filename, mode, async (name, liveName, verifiedHashes) => {
     verifyVolumes();
     const destPath = path.join(dir, name);
     const stat = await fsPromises.stat(destPath);
@@ -341,6 +422,7 @@ async function storeImportedUnit(
     const bigStat = await fsPromises.lstat(destPath, { bigint: true }).catch(() => null);
     const liveStat = liveName ? await fsPromises.stat(path.join(dir, liveName)).catch(() => null) : null;
     verifyVolumes();
+    unit.bound?.check();
     const bytes = stat.size + (unit.liveSize ?? 0);
     withTransaction(db, () => {
       const newId = insertNewMediaRow(db, libraryId, folder, path.posix.join(folder, name), name, unit.classified, stat,
@@ -354,7 +436,7 @@ async function storeImportedUnit(
       didRecord?.(bytes);
     });
     return bytes;
-  }, retainedFileLookup(db, new Set()), false, verifyVolumes, verifyVolumes);
+  }, retainedFileLookup(db, new Set()), false, verifyVolumes, verifyVolumes, unit.bound);
 }
 
 export async function importStagedUploads(
@@ -520,7 +602,10 @@ export async function previewLocalImport(
   }
   assertNotOverlappingRegisteredLibraries(db, sourcePath, '本地导入来源目录');
 
-  const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(sourcePath);
+  await using source = new ImportSource(sourcePath);
+  if (!isPathWithinAllowedRoots(source.root, allowedRoots)) throw new FolderOperationError('来源目录已变化', 403);
+  assertNotOverlappingRegisteredLibraries(db, source.root, '本地导入来源目录');
+  const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(sourcePath, source);
 
   const seenInSource = new Map<
     string,
@@ -538,25 +623,60 @@ export async function previewLocalImport(
   let newFilesBytes = 0;
   let duplicateBytes = 0;
 
-  for (const unit of units) {
-    const dedup = await findDuplicateInLibrary(
-      db,
-      unit.absPath,
-      unit.stat.size,
-      undefined,
-      unit.liveAbsPath,
-      undefined,
-      unlockedFolderKeys,
-    )
-      .catch((err: Error) => {
-        if (err instanceof FolderPrivacyUnavailableError) throw err;
-        errors.push(`${unit.relPath} — ${err.message}`);
-        return null;
-      });
-    if (!dedup) continue;
+  const sizeCounts = new Map<string, number>();
+  for (const discovered of units) {
+    const sig = `${discovered.stat.size}:${discovered.liveAbsPath ? 1 : 0}`;
+    sizeCounts.set(sig, (sizeCounts.get(sig) ?? 0) + 1);
+  }
+
+  type PreviewUnitResult =
+    | { ok: true; unit: StagedMediaUnit; dedup: Awaited<ReturnType<typeof findDuplicateInLibrary>> }
+    | { ok: false; error: string };
+  const results = new Array<PreviewUnitResult>(units.length);
+  let nextUnitIdx = 0;
+  const workerCount = Math.min(4, units.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextUnitIdx < units.length) {
+        const idx = nextUnitIdx++;
+        const discovered = units[idx];
+        const pinned = await bindUnit(source, discovered);
+        try {
+          const unit = pinned.unit;
+          const sig = `${unit.stat.size}:${unit.liveAbsPath ? 1 : 0}`;
+          const uniqueInBatch = (sizeCounts.get(sig) ?? 0) <= 1;
+          try {
+            const dedup = await findDuplicateInLibrary(
+              db,
+              unit.absPath,
+              unit.stat.size,
+              undefined,
+              unit.liveAbsPath,
+              undefined,
+              unlockedFolderKeys,
+              { skipFullHashIfNoCandidates: uniqueInBatch },
+            );
+            results[idx] = { ok: true, unit, dedup };
+          } catch (err) {
+            if (err instanceof FolderPrivacyUnavailableError) throw err;
+            results[idx] = { ok: false, error: `${unit.relPath} — ${(err as Error).message}` };
+          }
+        } finally {
+          await pinned.close();
+        }
+      }
+    }),
+  );
+
+  for (const entry of results) {
+    if (!entry.ok) {
+      errors.push(entry.error);
+      continue;
+    }
+    const { unit, dedup } = entry;
     let match = dedup.match;
 
-    if (!match) {
+    if (!match && dedup.contentKey) {
       const localMatch = seenInSource.get(dedup.contentKey);
       if (localMatch) {
         match = {
@@ -619,6 +739,7 @@ export async function executeLocalImport(
   scanner: ScanManager,
   opts: {
     sourcePath: string;
+    source?: ImportSource;
     targetLibraryId: number;
     targetFolderPath: string;
     structureMode: 'flat' | 'preserve' | 'by_month';
@@ -683,7 +804,11 @@ export async function executeLocalImport(
       throw new Error('导入磁盘已断开或已更换');
     }
   };
-  const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(sourcePath);
+  await using ownedSource = opts.source ? undefined : new ImportSource(sourcePath);
+  const source = opts.source ?? ownedSource!;
+  if (!isPathWithinAllowedRoots(source.root, cfg.allowedRoots)) throw new FolderOperationError('来源目录已变化', 403);
+  assertNotOverlappingRegisteredLibraries(db, source.root, '本地导入来源目录');
+  const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(sourcePath, source);
 
   if (opts.transferMode === 'move' && errors.length) {
     throw new FolderOperationError('来源目录读取不完整，已保留来源文件。' + errors.join('、'), 409);
@@ -691,7 +816,8 @@ export async function executeLocalImport(
 
   const duplicates: ImportDuplicateInfo[] = [];
   const duplicateTrashUnits: Array<{
-    files: Array<{ absPath: string; expectedHash: string }>;
+    unit: StagedMediaUnit;
+    hashes: string[];
     existingMediaId: number;
   }> = [];
   let importedCount = 0;
@@ -699,9 +825,12 @@ export async function executeLocalImport(
   let trashedDuplicateCount = 0;
 
   await scanner.withWatchSuppressed([opts.targetLibraryId], async () => {
-    for (const unit of units) {
+    for (const discovered of units) {
+      let pinned: Awaited<ReturnType<typeof bindUnit>> | undefined;
       let release: (() => void) | undefined;
       try {
+        pinned = await bindUnit(source, discovered);
+        const unit = pinned.unit;
         const quickHash = await computeQuickHash(unit.absPath, unit.stat.size);
         release = await acquireImport(db, quickHash);
         const dedup = await findDuplicateInLibrary(
@@ -731,16 +860,7 @@ export async function executeLocalImport(
             opts.transferMode === 'move' &&
             duplicateMatch.id > 0
           ) {
-            const parts: Array<{ absPath: string; expectedHash: string }> = [
-              { absPath: unit.absPath, expectedHash: dedup.fullHash },
-            ];
-            if (unit.liveAbsPath) {
-              const motionHash = contentKey.split(':')[1];
-              if (motionHash) {
-                parts.push({ absPath: unit.liveAbsPath, expectedHash: motionHash });
-              }
-            }
-            duplicateTrashUnits.push({ files: parts, existingMediaId: duplicateMatch.id });
+            duplicateTrashUnits.push({ unit: discovered, hashes: contentKey.split(':'), existingMediaId: duplicateMatch.id });
           }
           continue;
         }
@@ -750,6 +870,7 @@ export async function executeLocalImport(
           unit.classified.ext,
           unit.classified.mediaType,
           unit.stat,
+          unit.filename,
         );
 
         let destFolder = baseTargetFolder;
@@ -790,53 +911,35 @@ export async function executeLocalImport(
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError ||
             (err instanceof FolderOperationError && err.statusCode === 403)) throw err;
-        errors.push(`${unit.relPath} — ${(err as Error).message}`);
-      } finally { release?.(); }
+        errors.push(`${discovered.relPath} — ${(err as Error).message}`);
+      } finally { release?.(); await pinned?.close(); }
     }
 
     if (duplicateTrashUnits.length > 0) {
-      const expectedByReal = new Map<string, { hash: string; existingMediaId: number }>();
-      const pathsToTrash: string[] = [];
-      for (const du of duplicateTrashUnits) {
-        for (const f of du.files) {
-          try {
-            const real = await fsPromises.realpath(f.absPath);
-            if (!expectedByReal.has(real)) {
-              expectedByReal.set(real, { hash: f.expectedHash, existingMediaId: du.existingMediaId });
-              pathsToTrash.push(f.absPath);
-            }
-          } catch {
-            // File may already be gone
-          }
-        }
-      }
       const checkExistingDupStmt = db.prepare(
         `SELECT l.root_path, l.root_identity
          FROM media m JOIN libraries l ON l.id = m.library_id
          WHERE m.id = ? AND m.deleted_at IS NULL`,
       );
-      if (pathsToTrash.length > 0) {
-        const trashRes = await moveFilesToOsTrash(pathsToTrash, [sourcePath], async (file) => {
-          verifyVolumes();
-          const real = await fsPromises.realpath(file);
-          const expected = expectedByReal.get(real);
-          if (!expected || (await fileIdentity(file)).hash !== expected.hash) {
-            throw new Error('重复文件在移入废纸篓前发生变化，已保留');
+      for (const du of duplicateTrashUnits) {
+        let pinned: Awaited<ReturnType<typeof bindUnit>> | undefined;
+        try {
+          pinned = await bindUnit(source, du.unit);
+          const bound = pinned.unit.bound;
+          await bound.releaseFiles();
+          for (const [i, entry] of bound.entries.entries()) {
+            verifyVolumes();
+            bound.check();
+            const dupLib = checkExistingDupStmt.get(du.existingMediaId) as
+              | { root_path: string; root_identity: string | null } | undefined;
+            if (!dupLib || !rootAvailable(dupLib.root_path, dupLib.root_identity)) {
+              throw new Error('已匹配重复项所在图库当前不可用，已保留收件箱原文件');
+            }
+            await captureImportEntry(source, entry, bound.stats[i], du.hashes[i], trashCapturedImport);
           }
-          const dupLib = checkExistingDupStmt.get(expected.existingMediaId) as
-            | { root_path: string; root_identity: string | null }
-            | undefined;
-          if (!dupLib || !rootAvailable(dupLib.root_path, dupLib.root_identity)) {
-            throw new Error('已匹配重复项所在图库当前不可用，已保留收件箱原文件');
-          }
-        });
-        errors.push(...trashRes.errors);
-        const trashedSet = new Set(trashRes.trashed);
-        for (const du of duplicateTrashUnits) {
-          if (du.files.every((f) => trashedSet.has(path.resolve(f.absPath)))) {
-            trashedDuplicateCount++;
-          }
-        }
+          trashedDuplicateCount++;
+        } catch (error) { errors.push(`${du.unit.relPath} — ${(error as Error).message}`); }
+        finally { await pinned?.close(); }
       }
     }
   });

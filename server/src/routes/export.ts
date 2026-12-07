@@ -1,18 +1,18 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
-import { ZipArchive } from 'archiver';
 import type { AppConfig } from '../config.js';
 import { toNumber } from '../db/connection.js';
 import {
-  buildAllowedLibraryCondition,
+  buildScopedMediaFilter,
   buildWhereClause,
+  sanitizeMediaFilterParams,
 } from '../db/queries.js';
 import { getRequestAuth, getAllowedLibraryIds } from './auth.js';
+import { openHijackedZipStream, parsePositiveIdArray } from './routeUtils.js';
 import { rootAttachment, rootAvailable } from '../media/libraryRoots.js';
 import { transferMediaFiles } from '../media/fileTransfer.js';
 import {
@@ -28,6 +28,7 @@ import {
 } from '../media/folderPrivacy.js';
 import { renderJpegExportBuffer } from '../media/imagePipeline.js';
 import {
+  appStorageExclusion,
   isPathWithinAllowedRoots,
   resolveSafeMediaPath,
 } from '../media/osTrash.js';
@@ -35,6 +36,7 @@ import type {
   ExportQuality,
   ExportRequest,
   LocalExportResult,
+  MediaFilterParams,
   MediaType,
 } from '../types.js';
 
@@ -52,51 +54,36 @@ interface ExportMediaRow {
   liveSize: number | null;
 }
 
+const EXPORT_MEDIA_SELECT = `
+  SELECT m.id, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.ext, m.media_type, m.live_photo_rel_path, m.file_size, m.live_photo_size
+  FROM media m
+  JOIN libraries l ON l.id = m.library_id
+`;
+
 function resolveExportMediaList(
   db: DatabaseSync,
   req: ExportRequest,
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
 ): ExportMediaRow[] {
+  const queryExportRows = (whereSql: string, params: Array<string | number>) =>
+    db
+      .prepare(`${EXPORT_MEDIA_SELECT} ${whereSql} ORDER BY m.taken_at_ts DESC, m.id DESC`)
+      .all(...params) as Array<Record<string, unknown>>;
+
   let rows: Array<Record<string, unknown>> = [];
-  const libCond = buildAllowedLibraryCondition(
-    'm.library_id',
-    allowedLibraryIds,
-  );
-  const lockCond = buildPrivacySqlCondition(db, 'm', {
+  const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, {
     kind: 'locked_only',
     unlockedKeys,
   });
-  const libSql = [
-    libCond.clause ? `AND ${libCond.clause}` : '',
-    lockCond.clause ? `AND ${lockCond.clause}` : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
-  const scopeParams = [...libCond.params, ...lockCond.params];
 
   if (req.scope === 'selection') {
-    const ids = Array.isArray(req.mediaIds)
-      ? Array.from(
-          new Set(
-            req.mediaIds
-              .map(Number)
-              .filter((x) => Number.isInteger(x) && x > 0),
-          ),
-        )
-      : [];
+    const ids = parsePositiveIdArray(req.mediaIds);
     if (ids.length === 0) return [];
-    rows = db
-      .prepare(
-        `
-        SELECT m.id, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.ext, m.media_type, m.live_photo_rel_path, m.file_size, m.live_photo_size
-        FROM media m
-        JOIN libraries l ON l.id = m.library_id
-        WHERE m.deleted_at IS NULL AND m.id IN (SELECT value FROM json_each(?)) ${libSql}
-        ORDER BY m.taken_at_ts DESC, m.id DESC
-        `,
-      )
-      .all(JSON.stringify(ids), ...scopeParams) as Array<Record<string, unknown>>;
+    rows = queryExportRows(
+      `WHERE m.deleted_at IS NULL AND m.id IN (SELECT value FROM json_each(?)) ${scope.andSql}`,
+      [JSON.stringify(ids), ...scope.params],
+    );
   } else if (req.scope === 'folder') {
     const libraryId = Number(req.libraryId);
     if (!Number.isInteger(libraryId) || libraryId <= 0) return [];
@@ -117,47 +104,42 @@ function resolveExportMediaList(
     const folderPrivSql = folderPriv.clause ? `AND ${folderPriv.clause}` : '';
 
     if (!cleanFolder && includeSub) {
-      rows = db
-        .prepare(
-          `
-          SELECT m.id, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.ext, m.media_type, m.live_photo_rel_path, m.file_size, m.live_photo_size
-          FROM media m
-          JOIN libraries l ON l.id = m.library_id
-          WHERE m.deleted_at IS NULL AND m.library_id = ? ${folderPrivSql}
-          ORDER BY m.taken_at_ts DESC, m.id DESC
-          `,
-        )
-        .all(libraryId, ...folderPriv.params) as Array<Record<string, unknown>>;
+      rows = queryExportRows(
+        `WHERE m.deleted_at IS NULL AND m.library_id = ? ${folderPrivSql}`,
+        [libraryId, ...folderPriv.params],
+      );
     } else if (includeSub) {
-
-      rows = db
-        .prepare(
-          `
-          SELECT m.id, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.ext, m.media_type, m.live_photo_rel_path, m.file_size, m.live_photo_size
-          FROM media m
-          JOIN libraries l ON l.id = m.library_id
-          WHERE m.deleted_at IS NULL AND m.library_id = ?
-            AND (m.folder_path = ? OR instr(m.folder_path, ?) = 1) ${folderPrivSql}
-          ORDER BY m.taken_at_ts DESC, m.id DESC
-          `,
-        )
-        .all(libraryId, cleanFolder, `${cleanFolder}/`, ...folderPriv.params) as Array<Record<string, unknown>>;
+      rows = queryExportRows(
+        `WHERE m.deleted_at IS NULL AND m.library_id = ? AND (m.folder_path = ? OR instr(m.folder_path, ?) = 1) ${folderPrivSql}`,
+        [libraryId, cleanFolder, `${cleanFolder}/`, ...folderPriv.params],
+      );
     } else {
-      rows = db
-        .prepare(
-          `
-          SELECT m.id, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.ext, m.media_type, m.live_photo_rel_path, m.file_size, m.live_photo_size
-          FROM media m
-          JOIN libraries l ON l.id = m.library_id
-          WHERE m.deleted_at IS NULL AND m.library_id = ? AND m.folder_path = ? ${folderPrivSql}
-          ORDER BY m.taken_at_ts DESC, m.id DESC
-          `,
-        )
-        .all(libraryId, cleanFolder, ...folderPriv.params) as Array<Record<string, unknown>>;
+      rows = queryExportRows(
+        `WHERE m.deleted_at IS NULL AND m.library_id = ? AND m.folder_path = ? ${folderPrivSql}`,
+        [libraryId, cleanFolder, ...folderPriv.params],
+      );
     }
   } else {
-    const filter = {
-      ...(req.filter ?? {}),
+    const rawFilter = req.filter && typeof req.filter === 'object' ? req.filter : undefined;
+    const sanitized = sanitizeMediaFilterParams(rawFilter);
+    const filter: MediaFilterParams = {
+      ...sanitized,
+      ...(rawFilter?.trashedOnly === true ? { trashedOnly: true } : {}),
+      ...(typeof rawFilter?.minLat === 'number' &&
+      Number.isFinite(rawFilter.minLat) &&
+      typeof rawFilter?.maxLat === 'number' &&
+      Number.isFinite(rawFilter.maxLat) &&
+      typeof rawFilter?.minLng === 'number' &&
+      Number.isFinite(rawFilter.minLng) &&
+      typeof rawFilter?.maxLng === 'number' &&
+      Number.isFinite(rawFilter.maxLng)
+        ? {
+            minLat: rawFilter.minLat,
+            maxLat: rawFilter.maxLat,
+            minLng: rawFilter.minLng,
+            maxLng: rawFilter.maxLng,
+          }
+        : {}),
       unlockedFolderKeys: Array.isArray(unlockedKeys)
         ? unlockedKeys
         : unlockedKeys
@@ -168,17 +150,7 @@ function resolveExportMediaList(
       filter.allowedLibraryIds = allowedLibraryIds;
     }
     const where = buildWhereClause(db, filter);
-    rows = db
-      .prepare(
-        `
-        SELECT m.id, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.ext, m.media_type, m.live_photo_rel_path, m.file_size, m.live_photo_size
-        FROM media m
-        JOIN libraries l ON l.id = m.library_id
-        ${where.sql}
-        ORDER BY m.taken_at_ts DESC, m.id DESC
-        `,
-      )
-      .all(...where.params) as Array<Record<string, unknown>>;
+    rows = queryExportRows(where.sql, where.params as Array<string | number>);
   }
 
   if (req.expectedCount !== undefined && req.expectedCount !== rows.length) {
@@ -241,7 +213,7 @@ async function verifyExportFile(root: string, rel: string, expectedSize: number 
   if (!stat.isFile() || (expectedSize !== null && stat.size !== expectedSize)) {
     throw new Error('文件大小或类型已改变');
   }
-  await fsPromises.access(file, fs.constants.R_OK);
+  await fsPromises.access(file, fsPromises.constants.R_OK);
   return file;
 }
 
@@ -275,7 +247,7 @@ export function registerExportRoutes(
   cfg: AppConfig,
   db: DatabaseSync,
   sessionStillCurrent: (req: FastifyRequest) => boolean,
-  mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
+  mediaAccessStillCurrent: (req: FastifyRequest, id: number, includeDeleted?: boolean) => boolean,
   readCurrentUnlocks: (req: FastifyRequest) => ReadonlySet<string>,
 ): void {
   class ExportAccessChanged extends Error {}
@@ -395,39 +367,18 @@ export function registerExportRoutes(
         return reply.code(429).send({ error: '导出下载正在进行，请稍后重试' });
       }
       activeDownloads.add(req.params.jobId);
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Cache-Control': 'private, no-store',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeZip)}`,
-      });
-
-      const archive = new ZipArchive({ store: true });
-      let clientAborted = false;
-      const onDisconnect = () => {
-        if (!reply.raw.writableEnded) {
-          clientAborted = true;
-          try {
-            archive.abort();
-          } catch {
-            // ignore
-          }
-        }
-      };
-      reply.raw.on('close', onDisconnect);
-
-      archive.on('error', (error: Error) => reply.raw.destroy(error));
-      archive.pipe(reply.raw);
+      const { archive, signal, cleanup, abortAndDestroy } = openHijackedZipStream(reply, safeZip);
 
       const names = new ZipEntryNames();
       const skippedReasons = selectionWarnings(job.req, items.length);
       const expected = items.length + unavailableSelections(job.req, items.length) + items.filter(item => job.req.includeLiveVideo && item.livePhotoRelPath).length;
       let written = 0;
+      const includeDeleted = Boolean(job.req.scope === 'filter' && job.req.filter?.trashedOnly);
       try {
         for (const item of items) {
-          if (clientAborted || reply.raw.destroyed) break;
+          if (signal.aborted || reply.raw.destroyed) break;
           const check = () => {
-            if (!mediaAccessStillCurrent(req, item.id)) throw new ExportAccessChanged('访问权限已变化');
+            if (!mediaAccessStillCurrent(req, item.id, includeDeleted)) throw new ExportAccessChanged('访问权限已变化');
           };
           try {
             check();
@@ -444,7 +395,7 @@ export function registerExportRoutes(
               job.req.quality ?? 'original',
               check,
             );
-            if (clientAborted || reply.raw.destroyed) break;
+            if (signal.aborted || reply.raw.destroyed) break;
             check();
             const motionExt = job.req.includeLiveVideo && item.livePhotoRelPath ? path.extname(item.livePhotoRelPath) : undefined;
             const entry = names.reserve(relDir, rendered.exportFilename, motionExt);
@@ -472,8 +423,7 @@ export function registerExportRoutes(
             }
           } catch (err) {
             if (err instanceof ExportAccessChanged) {
-              archive.abort();
-              reply.raw.destroy();
+              abortAndDestroy();
               return;
             }
             skippedReasons.push(
@@ -482,7 +432,7 @@ export function registerExportRoutes(
           }
         }
 
-        if (!clientAborted && !reply.raw.destroyed) {
+        if (!signal.aborted && !reply.raw.destroyed) {
           if (skippedReasons.length > 0) {
             archive.append(
               `预计 ${expected} 个文件，已写入 ${written} 个。以下项目未完整导出：\n${skippedReasons.join('\n')}\n`,
@@ -492,7 +442,7 @@ export function registerExportRoutes(
           await archive.finalize();
         }
       } finally {
-        reply.raw.off('close', onDisconnect);
+        cleanup();
         activeDownloads.delete(req.params.jobId);
       }
     },
@@ -535,6 +485,11 @@ export function registerExportRoutes(
           .code(403)
           .send({ error: '该导出目标目录不在允许访问的根目录白名单内' }) as unknown as LocalExportResult;
       }
+      if (appStorageExclusion(destRoot, cfg)) {
+        return reply
+          .code(409)
+          .send({ error: '本地导出目标目录不能与应用数据或缓存目录重叠' }) as unknown as LocalExportResult;
+      }
       try {
         assertNotOverlappingRegisteredLibraries(db, destRoot, '本地导出目标目录');
       } catch (err) {
@@ -567,9 +522,10 @@ export function registerExportRoutes(
       let totalBytes = 0;
       const errors = selectionWarnings(body, items.length);
 
+      const includeDeleted = Boolean(body.scope === 'filter' && body.filter?.trashedOnly);
       for (const item of items) {
         const checkAccess = () => {
-          if (!mediaAccessStillCurrent(req, item.id)) throw new ExportAccessChanged('访问权限已变化，已停止导出');
+          if (!mediaAccessStillCurrent(req, item.id, includeDeleted)) throw new ExportAccessChanged('访问权限已变化，已停止导出');
         };
         try {
           checkAccess();

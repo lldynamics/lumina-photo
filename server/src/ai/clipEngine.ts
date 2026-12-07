@@ -117,7 +117,8 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     let visionCached = this.visionModel !== null;
     let textCached = this.textModel !== null;
 
-    const walk = (dir: string) => {
+    const walk = (dir: string, depth = 0) => {
+      if (depth > 8) return;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -125,9 +126,10 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
         return;
       }
       for (const ent of entries) {
+        if (ent.isSymbolicLink()) continue;
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) {
-          walk(full);
+          walk(full, depth + 1);
         } else if (ent.isFile()) {
           try {
             const st = fs.statSync(full);

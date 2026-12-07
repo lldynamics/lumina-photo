@@ -5,11 +5,19 @@ import type { AppConfig } from '../config.js';
 
 export const MAX_SECRET_LENGTH = 256;
 
-export function getOrCreateHmacSecret(cfg: AppConfig, filename: string): string {
+export function getOrCreateHmacSecret(cfg: AppConfig, filename: string, required = false): string {
   const secretPath = path.join(cfg.dataDir, filename);
   try {
     if (fs.existsSync(secretPath)) {
+      if (required) {
+        const st = fs.lstatSync(secretPath);
+        if (!st.isFile() || st.nlink !== 1 || (process.platform !== 'win32' &&
+            (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0))) {
+          throw new Error('本机管理员凭据必须是仅当前用户可读的普通文件');
+        }
+      }
       const content = fs.readFileSync(secretPath, 'utf8').trim();
+      if (required && !/^[0-9a-f]{64}$/.test(content)) throw new Error('本机管理员凭据格式不正确');
       if (content.length >= 32) {
         if (process.platform !== 'win32') {
           try {
@@ -40,6 +48,7 @@ export function getOrCreateHmacSecret(cfg: AppConfig, filename: string): string 
     }
     return generated;
   } catch (err) {
+    if (required) throw new Error('无法读写本机管理员凭据文件', { cause: err });
     console.error(`[auth] Failed to persist HMAC secret (${filename}), falling back to ephemeral secret:`, err);
     return crypto.randomBytes(32).toString('hex');
   }
@@ -83,7 +92,9 @@ export function signTokenHmac(payload: string, secret: string): string {
 
 export function safeCompareHex(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
 export function isLoopbackAddress(ip: string | undefined): boolean {
@@ -217,3 +228,10 @@ export class SlidingWindowRateLimiter {
     }
   }
 }
+
+export const SECURITY_RESPONSE_HEADERS: Record<string, string> = {
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "frame-ancestors 'none'",
+};

@@ -5,6 +5,7 @@ import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
   buildAllowedLibraryCondition,
+  buildScopedMediaFilter,
   mapMediaRow,
   MEDIA_ITEM_SELECT,
   syncMediaFts,
@@ -42,12 +43,20 @@ import {
 import {
   clusterFaces,
   createFaceCentroidCache,
-  generateFaceThumb,
   HumanWasmFaceEngine,
   serializeFaceEmbedding,
   type FaceDetectionEngine,
 } from './faceEngine.js';
 import { TesseractOcrEngine, type OcrEngine } from './ocrEngine.js';
+import {
+  AiPermissionError,
+  ensureFaceThumb,
+  getFaceMediaId,
+  getPeople,
+  mergePeople,
+  reassignFace,
+  updatePerson,
+} from './peopleService.js';
 import {
   bufferToFloat32,
   cosineSimilarity,
@@ -55,19 +64,12 @@ import {
   VectorIndex,
 } from './vectorMath.js';
 
+export { AiPermissionError } from './peopleService.js';
+
 export interface AiManagerOverrides {
   clipEngine?: SemanticEmbeddingEngine;
   faceEngine?: FaceDetectionEngine;
   ocrEngine?: OcrEngine;
-}
-
-export class AiPermissionError extends Error {
-  readonly statusCode: number;
-  constructor(message: string, statusCode: number) {
-    super(message);
-    this.name = 'AiPermissionError';
-    this.statusCode = statusCode;
-  }
 }
 
 interface InternalTaskState {
@@ -213,7 +215,25 @@ export class AiManager {
 
   private faceCentroidCache = createFaceCentroidCache();
   private hiddenIndexedCache: { rev: string; ids: Set<number> } | null = null;
+  private statusCountsCache: {
+    rev: string;
+    byScope: Map<
+      string,
+      {
+        photos: number;
+        clipDone: number;
+        faceDone: number;
+        ocrTotal: number;
+        ocrDone: number;
+        ocrWithText: number;
+        faces: number;
+        people: number;
+      }
+    >;
+  } | null = null;
+  private inFlightFaceThumbs = new Map<number, Promise<string | null>>();
   private idleDisposeTimer: NodeJS.Timeout | null = null;
+  private activeQueries = 0;
   private static readonly IDLE_MODEL_TTL_MS = 10 * 60_000;
 
   private invalidateFaceCentroidCache(): void {
@@ -234,7 +254,8 @@ export class AiManager {
         this.tasks.clip.running ||
         this.tasks.face.running ||
         this.tasks.ocr.running ||
-        this.clipDownloadState.downloading
+        this.clipDownloadState.downloading ||
+        this.activeQueries > 0
       ) {
         this.touchModelActivity();
         return;
@@ -353,6 +374,40 @@ export class AiManager {
     }
     this.invalidateFaceCentroidCache();
     this.hiddenIndexedCache = null;
+    this.statusCountsCache = null;
+  }
+
+  updateMediaLibraryIds(mediaIds: number[], libraryId: number): void {
+    if (mediaIds.length === 0) return;
+    this.vectorIndex.updateLibraryIds(mediaIds, libraryId);
+    this.hiddenIndexedCache = null;
+  }
+
+  reloadMediaVectors(mediaIds: number[]): void {
+    if (mediaIds.length === 0) return;
+    this.invalidateFaceCentroidCache();
+    this.hiddenIndexedCache = null;
+    if (!this.vectorsReady && !this.vectorLoad) return;
+    const rows = this.db
+      .prepare(
+        `
+        SELECT me.media_id, me.dim, me.vector, m.library_id
+        FROM media_embeddings me
+        JOIN media m ON m.id = me.media_id
+        WHERE me.model = ? AND m.deleted_at IS NULL AND me.media_id IN (SELECT value FROM json_each(?))
+        `,
+      )
+      .all(this.clipEngine.modelId, JSON.stringify(mediaIds)) as Array<{
+      media_id: number | bigint;
+      dim: number | bigint;
+      vector: Uint8Array;
+      library_id: number | bigint;
+    }>;
+    for (const row of rows) {
+      const dim = toNumber(row.dim);
+      if (!(row.vector instanceof Uint8Array) || dim <= 0 || row.vector.byteLength !== dim * 4) continue;
+      this.vectorIndex.upsert(toNumber(row.media_id), bufferToFloat32(row.vector), toNumber(row.library_id));
+    }
   }
 
   reloadVectorsFromDb(): void {
@@ -364,6 +419,7 @@ export class AiManager {
     this.vectorLoadProgress = null;
     this.invalidateFaceCentroidCache();
     this.hiddenIndexedCache = null;
+    this.statusCountsCache = null;
   }
 
   private async ensureVectorIndex(): Promise<void> {
@@ -392,44 +448,70 @@ export class AiManager {
   }
 
   getStatus(allowedLibraryIds?: number[] | null): AiStatusResponse {
-    const libCond = buildAllowedLibraryCondition(
-      'm.library_id',
-      allowedLibraryIds,
-    );
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
-    const libSql = [
-      libCond.clause ? `AND ${libCond.clause}` : '',
-      privCond.clause ? `AND ${privCond.clause}` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const scopeParams = [...libCond.params, ...privCond.params];
+    // Always verify folder privacy policy availability first (fail-closed 503 if unreadable)
     const privacyRules = listFolderPrivacyRules(this.db);
+    const rev = this.getDbRevision();
+    const scopeKey = `${this.ocrScope}:${
+      Array.isArray(allowedLibraryIds)
+        ? [...allowedLibraryIds].sort((a, b) => a - b).join(',')
+        : 'all'
+    }`;
 
-    const photo = "m.media_type = 'photo'";
-    const ocrEligible = this.ocrScope === 'screenshots' ? `${photo} AND m.is_screenshot = 1` : photo;
-    const totals = this.db.prepare(`
-      SELECT
-        COUNT(*) FILTER (WHERE ${photo}) AS photos,
-        COUNT(*) FILTER (WHERE ${photo} AND ai.clip_done = 1) AS clip_done,
-        COUNT(*) FILTER (WHERE ${photo} AND ai.face_done = 1) AS face_done,
-        COUNT(*) FILTER (WHERE ${ocrEligible}) AS ocr_total,
-        COUNT(*) FILTER (WHERE ${ocrEligible} AND ai.ocr_done = 1) AS ocr_done,
-        COUNT(*) FILTER (WHERE TRIM(ai.ocr_text) != '') AS ocr_with_text
-      FROM media m
-      LEFT JOIN media_ai_state ai ON ai.media_id = m.id
-      WHERE m.deleted_at IS NULL ${libSql}
-      `).get(...scopeParams)!;
+    let counts =
+      this.statusCountsCache?.rev === rev
+        ? this.statusCountsCache.byScope.get(scopeKey)
+        : undefined;
 
-    const faces = this.db.prepare(`
-      SELECT COUNT(*) AS faces, COUNT(DISTINCT p.id) FILTER (WHERE p.is_hidden = 0) AS people
-      FROM media_faces mf
-      JOIN media m ON m.id = mf.media_id
-      LEFT JOIN people p ON p.id = mf.person_id
-      WHERE m.deleted_at IS NULL ${libSql}
-      `).get(...scopeParams)!;
+    if (!counts) {
+      const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
+      const libSql = scope.andSql;
+      const scopeParams = scope.params;
 
-    const totalPhotos = toNumber(totals.photos);
+      const photo = "m.media_type = 'photo'";
+      const ocrEligible = this.ocrScope === 'screenshots' ? `${photo} AND m.is_screenshot = 1` : photo;
+      const totals = this.db.prepare(`
+        SELECT
+          COUNT(*) FILTER (WHERE ${photo}) AS photos,
+          COUNT(*) FILTER (WHERE ${photo} AND ai.clip_done = 1) AS clip_done,
+          COUNT(*) FILTER (WHERE ${photo} AND ai.face_done = 1) AS face_done,
+          COUNT(*) FILTER (WHERE ${ocrEligible}) AS ocr_total,
+          COUNT(*) FILTER (WHERE ${ocrEligible} AND ai.ocr_done = 1) AS ocr_done,
+          COUNT(*) FILTER (WHERE TRIM(ai.ocr_text) != '') AS ocr_with_text
+        FROM media m
+        LEFT JOIN media_ai_state ai ON ai.media_id = m.id
+        WHERE m.deleted_at IS NULL ${libSql}
+        `).get(...scopeParams)!;
+
+      const faces = this.db.prepare(`
+        SELECT COUNT(*) AS faces, COUNT(DISTINCT p.id) FILTER (WHERE p.is_hidden = 0) AS people
+        FROM media_faces mf
+        JOIN media m ON m.id = mf.media_id
+        LEFT JOIN people p ON p.id = mf.person_id
+        WHERE m.deleted_at IS NULL ${libSql}
+        `).get(...scopeParams)!;
+
+      counts = {
+        photos: toNumber(totals.photos),
+        clipDone: toNumber(totals.clip_done),
+        faceDone: toNumber(totals.face_done),
+        ocrTotal: toNumber(totals.ocr_total),
+        ocrDone: toNumber(totals.ocr_done),
+        ocrWithText: toNumber(totals.ocr_with_text),
+        faces: toNumber(faces.faces),
+        people: toNumber(faces.people),
+      };
+
+      if (this.statusCountsCache?.rev !== rev) {
+        this.statusCountsCache = { rev, byScope: new Map() };
+      }
+      if (!this.statusCountsCache.byScope.has(scopeKey) && this.statusCountsCache.byScope.size >= 32) {
+        const oldest = this.statusCountsCache.byScope.keys().next().value;
+        if (oldest !== undefined) this.statusCountsCache.byScope.delete(oldest);
+      }
+      this.statusCountsCache.byScope.set(scopeKey, counts);
+    }
+
+    const totalPhotos = counts.photos;
 
     const buildTask = (
       key: AiTaskKey,
@@ -500,13 +582,13 @@ export class AiManager {
       },
       totalPhotos,
       tasks: {
-        clip: buildTask('clip', toNumber(totals.clip_done), totalPhotos, this.clipEngine.isLoaded()),
-        face: buildTask('face', toNumber(totals.face_done), totalPhotos, this.faceEngine.isLoaded()),
-        ocr: buildTask('ocr', toNumber(totals.ocr_done), toNumber(totals.ocr_total), this.ocrEngine.isLoaded()),
+        clip: buildTask('clip', counts.clipDone, totalPhotos, this.clipEngine.isLoaded()),
+        face: buildTask('face', counts.faceDone, totalPhotos, this.faceEngine.isLoaded()),
+        ocr: buildTask('ocr', counts.ocrDone, counts.ocrTotal, this.ocrEngine.isLoaded()),
       },
-      peopleCount: toNumber(faces.people),
-      facesCount: toNumber(faces.faces),
-      ocrWithTextCount: toNumber(totals.ocr_with_text),
+      peopleCount: counts.people,
+      facesCount: counts.faces,
+      ocrWithTextCount: counts.ocrWithText,
     };
   }
 
@@ -1000,7 +1082,7 @@ export class AiManager {
     let after: Pick<PendingAiMedia, 'id' | 'takenAtTs'> | null = null;
 
     while (!st.stopRequested && !this.stoppedAll) {
-      let batch = this.fetchPendingBatch(key, after, offlineLibraryIds);
+      let batch = this.fetchPendingBatch(key, after, offlineLibraryIds, deferredIds);
       if (batch.length === 0 && after) {
         // An import or edit can add pending work before the cursor during this pass.
         batch = this.fetchPendingBatch(key, null, offlineLibraryIds, deferredIds);
@@ -1106,28 +1188,18 @@ export class AiManager {
     allowModelLoad = true,
   ): Promise<SemanticSearchResponse> {
     const clean = query.trim();
-    const libCond = buildAllowedLibraryCondition(
-      'm.library_id',
-      allowedLibraryIds,
-    );
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
-    const libSql = [
-      libCond.clause ? `AND ${libCond.clause}` : '',
-      privCond.clause ? `AND ${privCond.clause}` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
 
     const totalRow = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM media m WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${libSql}`,
+        `SELECT COUNT(*) AS cnt FROM media m WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${scope.andSql}`,
       )
-      .get(...libCond.params, ...privCond.params) as { cnt: number | bigint };
+      .get(...scope.params) as { cnt: number | bigint };
     const totalPhotos = toNumber(totalRow.cnt);
 
     if (!clean) {
       const count = this.db.prepare(`SELECT COUNT(*) AS cnt FROM media_embeddings me JOIN media m ON m.id=me.media_id
-        WHERE me.model=? AND m.deleted_at IS NULL ${libSql}`).get(this.clipEngine.modelId, ...libCond.params, ...privCond.params);
+        WHERE me.model=? AND m.deleted_at IS NULL ${scope.andSql}`).get(this.clipEngine.modelId, ...scope.params);
       const indexedCount = toNumber(count?.cnt);
       return {
         query: '',
@@ -1140,40 +1212,45 @@ export class AiManager {
     }
 
     const t0 = performance.now();
-    await this.ensureVectorIndex();
-    const queryVec = await this.clipEngine.embedText(clean, (pct, msg) => {
-      this.tasks.clip.downloadProgress = pct;
-      this.tasks.clip.downloadMessage = msg;
-      this.emitStatus();
-    }, { allowLoad: allowModelLoad });
-    this.tasks.clip.downloadProgress = null;
-    this.tasks.clip.downloadMessage = null;
+    this.activeQueries++;
+    try {
+      await this.ensureVectorIndex();
+      const queryVec = await this.clipEngine.embedText(clean, (pct, msg) => {
+        this.tasks.clip.downloadProgress = pct;
+        this.tasks.clip.downloadMessage = msg;
+        this.emitStatus();
+      }, { allowLoad: allowModelLoad });
+      this.tasks.clip.downloadProgress = null;
+      this.tasks.clip.downloadMessage = null;
 
-    await this.ensureVectorIndex();
-    this.touchModelActivity();
-    const allowedLibsSet = Array.isArray(allowedLibraryIds)
-      ? new Set(allowedLibraryIds)
-      : null;
-    const deniedMediaIds = this.getHiddenIndexedMediaIds();
-    const clampedLimit = Math.min(200, Math.max(1, limit));
-    const hits = this.vectorIndex.search(
-      queryVec,
-      clampedLimit * 2,
-      0.05,
-      undefined,
-      null,
-      { allowedLibraryIds: allowedLibsSet, deniedMediaIds },
-    );
-    const items = this.hydrateHits(hits, clampedLimit, allowedLibraryIds);
+      await this.ensureVectorIndex();
+      this.touchModelActivity();
+      const allowedLibsSet = Array.isArray(allowedLibraryIds)
+        ? new Set(allowedLibraryIds)
+        : null;
+      const deniedMediaIds = this.getHiddenIndexedMediaIds();
+      const clampedLimit = Math.min(200, Math.max(1, limit));
+      const hits = this.vectorIndex.search(
+        queryVec,
+        clampedLimit * 2,
+        0.05,
+        undefined,
+        null,
+        { allowedLibraryIds: allowedLibsSet, deniedMediaIds },
+      );
+      const items = this.hydrateHits(hits, clampedLimit, allowedLibraryIds);
 
-    return {
-      query: clean,
-      model: this.clipEngine.modelId,
-      indexedCount: this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds),
-      totalPhotos,
-      elapsedMs: Number((performance.now() - t0).toFixed(2)),
-      items,
-    };
+      return {
+        query: clean,
+        model: this.clipEngine.modelId,
+        indexedCount: this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds),
+        totalPhotos,
+        elapsedMs: Number((performance.now() - t0).toFixed(2)),
+        items,
+      };
+    } finally {
+      this.activeQueries--;
+    }
   }
 
   isClipLoaded(kind: 'vision' | 'text'): boolean {
@@ -1194,11 +1271,8 @@ export class AiManager {
       'm.library_id',
       allowedLibraryIds,
     );
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
+    const globalScope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
     const libSql = libCond.clause ? `AND ${libCond.clause}` : '';
-    const globalSql = [libSql, privCond.clause ? `AND ${privCond.clause}` : '']
-      .filter(Boolean)
-      .join(' ');
 
     // Ensure caller is allowed to inspect the source media item
     const selectSource = this.db.prepare(`
@@ -1215,88 +1289,93 @@ export class AiManager {
 
     const totalRow = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM media m WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${globalSql}`,
+        `SELECT COUNT(*) AS cnt FROM media m WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${globalScope.andSql}`,
       )
-      .get(...libCond.params, ...privCond.params) as { cnt: number | bigint };
+      .get(...globalScope.params) as { cnt: number | bigint };
     const totalPhotos = toNumber(totalRow.cnt);
 
     const t0 = performance.now();
-    await this.ensureVectorIndex();
-    let vec = this.vectorIndex.getVector(mediaId);
-    if (!vec) {
-      const row = this.db
-        .prepare(
-          'SELECT model, vector FROM media_embeddings WHERE media_id = ?',
-        )
-        .get(mediaId) as { model: string; vector: Uint8Array } | undefined;
-      if (row && row.model === this.clipEngine.modelId) {
-        vec = bufferToFloat32(row.vector);
-        this.vectorIndex.upsert(mediaId, vec, toNumber(sourceCheck.library_id));
-      }
-    }
-
-    if (!vec && allowEmbedding) {
-      const source = await this.resolveAnalysisImageSource(
-        {
-          id: toNumber(sourceCheck.id),
-          rootPath: String(sourceCheck.root_path),
-          rootIdentity: sourceCheck.root_identity == null ? null : String(sourceCheck.root_identity),
-          relPath: String(sourceCheck.rel_path),
-          ext: String(sourceCheck.ext),
-        },
-        true,
-      );
-      if (source && !source.offline) {
-        try {
-          vec = await this.clipEngine.embedImage(source.filePath);
-          this.markClipDone(mediaId, vec, expected);
-        } finally {
-          await source.cleanup().catch(() => {});
+    this.activeQueries++;
+    try {
+      await this.ensureVectorIndex();
+      let vec = this.vectorIndex.getVector(mediaId);
+      if (!vec) {
+        const row = this.db
+          .prepare(
+            'SELECT model, vector FROM media_embeddings WHERE media_id = ?',
+          )
+          .get(mediaId) as { model: string; vector: Uint8Array } | undefined;
+        if (row && row.model === this.clipEngine.modelId) {
+          vec = bufferToFloat32(row.vector);
+          this.vectorIndex.upsert(mediaId, vec, toNumber(sourceCheck.library_id));
         }
       }
-    }
 
-    await this.ensureVectorIndex();
-    this.touchModelActivity();
-    const currentSource = selectSource.get(mediaId, ...libCond.params);
-    if (!currentSource || !mediaRevisionMatches(currentSource, expected) ||
-        isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
-    const allowedLibsSet = Array.isArray(allowedLibraryIds)
-      ? new Set(allowedLibraryIds)
-      : null;
-    const deniedMediaIds = this.getHiddenIndexedMediaIds();
-    const indexedCount = this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds);
+      if (!vec && allowEmbedding) {
+        const source = await this.resolveAnalysisImageSource(
+          {
+            id: toNumber(sourceCheck.id),
+            rootPath: String(sourceCheck.root_path),
+            rootIdentity: sourceCheck.root_identity == null ? null : String(sourceCheck.root_identity),
+            relPath: String(sourceCheck.rel_path),
+            ext: String(sourceCheck.ext),
+          },
+          true,
+        );
+        if (source && !source.offline) {
+          try {
+            vec = await this.clipEngine.embedImage(source.filePath);
+            this.markClipDone(mediaId, vec, expected);
+          } finally {
+            await source.cleanup().catch(() => {});
+          }
+        }
+      }
 
-    if (!vec || vec.length === 0) {
+      await this.ensureVectorIndex();
+      this.touchModelActivity();
+      const currentSource = selectSource.get(mediaId, ...libCond.params);
+      if (!currentSource || !mediaRevisionMatches(currentSource, expected) ||
+          isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
+      const allowedLibsSet = Array.isArray(allowedLibraryIds)
+        ? new Set(allowedLibraryIds)
+        : null;
+      const deniedMediaIds = this.getHiddenIndexedMediaIds();
+      const indexedCount = this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds);
+
+      if (!vec || vec.length === 0) {
+        return {
+          query: `#${mediaId}`,
+          model: this.clipEngine.modelId,
+          indexedCount,
+          totalPhotos,
+          elapsedMs: Number((performance.now() - t0).toFixed(2)),
+          items: [],
+        };
+      }
+
+      const clampedLimit = Math.min(200, Math.max(1, limit));
+      const hits = this.vectorIndex.search(
+        vec,
+        clampedLimit * 2,
+        0.1,
+        mediaId,
+        null,
+        { allowedLibraryIds: allowedLibsSet, deniedMediaIds },
+      );
+      const items = this.hydrateHits(hits, clampedLimit, allowedLibraryIds);
+
       return {
-        query: `#${mediaId}`,
+        query: `similar:${mediaId}`,
         model: this.clipEngine.modelId,
         indexedCount,
         totalPhotos,
         elapsedMs: Number((performance.now() - t0).toFixed(2)),
-        items: [],
+        items,
       };
+    } finally {
+      this.activeQueries--;
     }
-
-    const clampedLimit = Math.min(200, Math.max(1, limit));
-    const hits = this.vectorIndex.search(
-      vec,
-      clampedLimit * 2,
-      0.1,
-      mediaId,
-      null,
-      { allowedLibraryIds: allowedLibsSet, deniedMediaIds },
-    );
-    const items = this.hydrateHits(hits, clampedLimit, allowedLibraryIds);
-
-    return {
-      query: `similar:${mediaId}`,
-      model: this.clipEngine.modelId,
-      indexedCount,
-      totalPhotos,
-      elapsedMs: Number((performance.now() - t0).toFixed(2)),
-      items,
-    };
   }
 
   private hydrateHits(
@@ -1305,35 +1384,24 @@ export class AiManager {
     allowedLibraryIds?: number[] | null,
   ): SemanticSearchItem[] {
     if (hits.length === 0) return [];
-    const libCond = buildAllowedLibraryCondition(
-      'm.library_id',
-      allowedLibraryIds,
-    );
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
-    const libSql = [
-      libCond.clause ? `AND ${libCond.clause}` : '',
-      privCond.clause ? `AND ${privCond.clause}` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
 
     const slice = hits.slice(
       0,
-      Array.isArray(allowedLibraryIds) || privCond.clause
+      scope.hasScope
         ? Math.max(limit * 6, 300)
         : limit * 2,
     );
     const ids = slice.map((h) => h.mediaId);
-    const ph = ids.map(() => '?').join(',');
     const rows = this.db
       .prepare(
         `
         SELECT ${MEDIA_ITEM_SELECT}
         FROM media m
-        WHERE m.id IN (${ph}) AND m.deleted_at IS NULL ${libSql}
+        WHERE m.id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL ${scope.andSql}
         `,
       )
-      .all(...ids, ...libCond.params, ...privCond.params) as Array<
+      .all(JSON.stringify(ids), ...scope.params) as Array<
       Record<string, unknown>
     >;
 
@@ -1358,145 +1426,9 @@ export class AiManager {
     includeHidden = false,
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
+    onlyPersonId?: number,
   ): PersonSummary[] {
-    const hiddenClause = includeHidden ? '' : 'AND p.is_hidden = 0';
-    const libCond = buildAllowedLibraryCondition(
-      'm.library_id',
-      allowedLibraryIds,
-    );
-    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global', unlockedKeys });
-    const libSql = [
-      libCond.clause ? `AND ${libCond.clause}` : '',
-      privCond.clause ? `AND ${privCond.clause}` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const scopeParams = [...libCond.params, ...privCond.params];
-
-    const rows = this.db
-      .prepare(
-        `
-        SELECT
-          p.id,
-          p.name,
-          p.cover_face_id,
-          p.is_hidden,
-          COUNT(mf.id) AS face_count,
-          COUNT(DISTINCT mf.media_id) AS media_count,
-          MAX(m.taken_at) AS latest_taken_at
-        FROM people p
-        JOIN media_faces mf ON mf.person_id = p.id
-        JOIN media m ON m.id = mf.media_id AND m.deleted_at IS NULL
-        WHERE 1 = 1 ${hiddenClause} ${libSql}
-        GROUP BY p.id
-        ORDER BY
-          CASE WHEN p.name IS NOT NULL AND TRIM(p.name) != '' THEN 0 ELSE 1 END ASC,
-          media_count DESC,
-          p.id ASC
-        `,
-      )
-      .all(...scopeParams) as Array<Record<string, unknown>>;
-
-    const sampleStmt = this.db.prepare(
-      `
-      SELECT mf.id
-      FROM media_faces mf
-      JOIN media m ON m.id = mf.media_id
-      WHERE mf.person_id = ? AND m.deleted_at IS NULL ${libSql}
-      ORDER BY mf.confidence DESC, mf.id ASC
-      LIMIT 4
-      `,
-    );
-    const validCoverStmt = this.db.prepare(
-      `
-      SELECT 1
-      FROM media_faces mf
-      JOIN media m ON m.id = mf.media_id
-      WHERE mf.id = ? AND mf.person_id = ? AND m.deleted_at IS NULL ${libSql}
-      LIMIT 1
-      `,
-    );
-
-    return rows.map((r) => {
-      const id = toNumber(r.id);
-      const name = r.name === null ? null : String(r.name).trim() || null;
-      const samples = sampleStmt.all(id, ...scopeParams) as Array<{
-        id: number | bigint;
-      }>;
-      const sampleIds = samples.map((s) => toNumber(s.id));
-      const rawCover =
-        r.cover_face_id === null ? null : toNumber(r.cover_face_id);
-      const isCoverVisible =
-        rawCover !== null &&
-        (sampleIds.includes(rawCover) ||
-          Boolean(validCoverStmt.get(rawCover, id, ...scopeParams)));
-      const coverFaceId = isCoverVisible
-        ? rawCover
-        : (sampleIds[0] ?? null);
-
-      return {
-        id,
-        name,
-        displayName: name ?? `未命名人物 #${id}`,
-        coverFaceId,
-        faceCount: toNumber(r.face_count),
-        mediaCount: toNumber(r.media_count),
-        isHidden: toNumber(r.is_hidden) === 1,
-        sampleFaceIds: sampleIds,
-        latestTakenAt:
-          r.latest_taken_at === null ? null : String(r.latest_taken_at),
-      };
-    });
-  }
-
-  private assertPersonMutable(
-    personId: number,
-    allowedLibraryIds?: number[] | null,
-    unlockedKeys?: ReadonlySet<string>,
-  ): void {
-    const existing = this.db
-      .prepare('SELECT id FROM people WHERE id = ?')
-      .get(personId);
-    if (!existing) {
-      throw new AiPermissionError('人物不存在', 404);
-    }
-    const allowedJson = JSON.stringify(allowedLibraryIds ?? []);
-    const visibleRow = !Array.isArray(allowedLibraryIds) || this.db
-      .prepare(
-        `
-        SELECT 1
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        WHERE mf.person_id = ?
-          AND m.deleted_at IS NULL
-          AND m.library_id IN (SELECT value FROM json_each(?))
-        LIMIT 1
-        `,
-      )
-      .get(personId, allowedJson);
-    if (!visibleRow) {
-      throw new AiPermissionError('人物不存在', 404);
-    }
-
-    const privacy = buildPrivacySqlCondition(this.db, 'm', { kind: 'locked_only', unlockedKeys });
-    const violations: string[] = [];
-    const params: Array<string | number> = [personId];
-    if (Array.isArray(allowedLibraryIds)) {
-      violations.push('m.library_id NOT IN (SELECT value FROM json_each(?))');
-      params.push(allowedJson);
-    }
-    if (privacy.clause) {
-      violations.push(`NOT (${privacy.clause})`);
-      params.push(...privacy.params);
-    }
-    const forbiddenRow = violations.length && this.db.prepare(`SELECT 1 FROM media_faces mf
-      JOIN media m ON m.id = mf.media_id WHERE mf.person_id = ? AND (${violations.join(' OR ')}) LIMIT 1`).get(...params);
-    if (forbiddenRow) {
-      throw new AiPermissionError(
-        '该人物关联了无权访问图库的照片，仅管理员可修改或合并',
-        403,
-      );
-    }
+    return getPeople(this.db, includeHidden, allowedLibraryIds, unlockedKeys, onlyPersonId);
   }
 
   updatePerson(
@@ -1505,73 +1437,10 @@ export class AiManager {
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
   ): PersonSummary | null {
-    this.assertPersonMutable(personId, allowedLibraryIds, unlockedKeys);
-
-    const sets: string[] = [];
-    const params: Array<string | number | null> = [];
-    let nameChanged = false;
-
-    if (patch.name !== undefined) {
-      const cleanName =
-        patch.name === null ? null : String(patch.name).trim() || null;
-      sets.push('name = ?');
-      params.push(cleanName);
-      nameChanged = true;
-    }
-
-    if (patch.coverFaceId !== undefined) {
-      const validFace = this.db
-        .prepare(
-          `
-          SELECT mf.id, m.library_id
-          FROM media_faces mf
-          JOIN media m ON m.id = mf.media_id
-          WHERE mf.id = ? AND mf.person_id = ? AND m.deleted_at IS NULL
-          `,
-        )
-        .get(patch.coverFaceId, personId) as
-        | { id: number | bigint; library_id: number | bigint }
-        | undefined;
-      if (
-        validFace &&
-        (!Array.isArray(allowedLibraryIds) ||
-          allowedLibraryIds.includes(toNumber(validFace.library_id)))
-      ) {
-        sets.push('cover_face_id = ?');
-        params.push(patch.coverFaceId);
-      }
-    }
-
-    if (typeof patch.isHidden === 'boolean') {
-      sets.push('is_hidden = ?');
-      params.push(patch.isHidden ? 1 : 0);
-    }
-
-    if (sets.length > 0) {
-      sets.push('updated_at = ?');
-      params.push(new Date().toISOString());
-      params.push(personId);
-      this.db
-        .prepare(`UPDATE people SET ${sets.join(', ')} WHERE id = ?`)
-        .run(...params);
-    }
-
-    if (nameChanged) {
-      const mediaRows = this.db
-        .prepare('SELECT DISTINCT media_id FROM media_faces WHERE person_id = ?')
-        .all(personId) as Array<{ media_id: number | bigint }>;
-      syncMediaFtsBatch(
-        this.db,
-        mediaRows.map((m) => toNumber(m.media_id)),
-      );
-    }
-
+    const res = updatePerson(this.db, personId, patch, allowedLibraryIds, unlockedKeys);
     this.invalidateFaceCentroidCache();
     this.emitStatus();
-    return (
-      this.getPeople(true, allowedLibraryIds, unlockedKeys).find((p) => p.id === personId) ??
-      null
-    );
+    return res;
   }
 
   mergePeople(
@@ -1580,49 +1449,10 @@ export class AiManager {
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
   ): boolean {
-    this.assertPersonMutable(targetPersonId, allowedLibraryIds, unlockedKeys);
-
-    const sources = Array.from(
-      new Set(sourcePersonIds.filter((id) => id > 0 && id !== targetPersonId)),
-    );
-    if (sources.length === 0) return true;
-    for (const sid of sources) {
-      this.assertPersonMutable(sid, allowedLibraryIds, unlockedKeys);
-    }
-
-    const affectedMedia = new Set<number>();
-    withTransaction(this.db, () => {
-      const allIds = [targetPersonId, ...sources];
-      const ph = allIds.map(() => '?').join(',');
-      const mediaRows = this.db
-        .prepare(
-          `SELECT DISTINCT media_id FROM media_faces WHERE person_id IN (${ph})`,
-        )
-        .all(...allIds) as Array<{ media_id: number | bigint }>;
-      for (const r of mediaRows) affectedMedia.add(toNumber(r.media_id));
-
-      const srcPh = sources.map(() => '?').join(',');
-      this.db
-        .prepare(
-          `UPDATE media_faces SET person_id = ? WHERE person_id IN (${srcPh})`,
-        )
-        .run(targetPersonId, ...sources);
-      this.db
-        .prepare(`DELETE FROM people WHERE id IN (${srcPh})`)
-        .run(...sources);
-
-      const nowIso = new Date().toISOString();
-      this.db
-        .prepare('UPDATE people SET updated_at = ? WHERE id = ?')
-        .run(nowIso, targetPersonId);
-    });
-
-    if (affectedMedia.size > 0) {
-      syncMediaFtsBatch(this.db, Array.from(affectedMedia));
-    }
+    const res = mergePeople(this.db, sourcePersonIds, targetPersonId, allowedLibraryIds, unlockedKeys);
     this.invalidateFaceCentroidCache();
     this.emitStatus();
-    return true;
+    return res;
   }
 
   reassignFace(
@@ -1632,87 +1462,11 @@ export class AiManager {
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
   ): { personId: number; mediaId: number } | null {
-    const face = this.db
-      .prepare(
-        `
-        SELECT mf.id, mf.media_id, mf.person_id, m.library_id
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        WHERE mf.id = ? AND m.deleted_at IS NULL
-        `,
-      )
-      .get(faceId) as
-      | {
-          id: number | bigint;
-          media_id: number | bigint;
-          person_id: number | bigint | null;
-          library_id: number | bigint;
-        }
-      | undefined;
-    if (!face) return null;
-
-    if (
-      Array.isArray(allowedLibraryIds) &&
-      !allowedLibraryIds.includes(toNumber(face.library_id))
-    ) {
-      throw new AiPermissionError('未找到人脸记录', 404);
-    }
-
-    const mediaId = toNumber(face.media_id);
-    if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) {
-      throw new AiPermissionError('该照片位于已加密文件夹中，请先解锁', 403);
-    }
-
-    if (targetPersonId && targetPersonId > 0) {
-      this.assertPersonMutable(targetPersonId, allowedLibraryIds, unlockedKeys);
-    }
-    const oldPersonId = face.person_id === null ? null : toNumber(face.person_id);
-    if (oldPersonId && oldPersonId !== targetPersonId) this.assertPersonMutable(oldPersonId, allowedLibraryIds, unlockedKeys);
-    let finalPersonId = 0;
-
-    withTransaction(this.db, () => {
-      const nowIso = new Date().toISOString();
-      if (targetPersonId && targetPersonId > 0) {
-        finalPersonId = targetPersonId;
-      } else {
-        const cleanName = newPersonName ? newPersonName.trim() || null : null;
-        const ins = this.db
-          .prepare(
-            `
-            INSERT INTO people (name, cover_face_id, is_hidden, created_at, updated_at)
-            VALUES (?, ?, 0, ?, ?)
-            `,
-          )
-          .run(cleanName, faceId, nowIso, nowIso);
-        finalPersonId = toNumber(ins.lastInsertRowid);
-      }
-
-      this.db
-        .prepare('UPDATE media_faces SET person_id = ? WHERE id = ?')
-        .run(finalPersonId, faceId);
-
-      if (oldPersonId && oldPersonId !== finalPersonId) {
-        const remaining = this.db
-          .prepare(
-            'SELECT id FROM media_faces WHERE person_id = ? ORDER BY confidence DESC, id ASC LIMIT 1',
-          )
-          .get(oldPersonId) as { id: number | bigint } | undefined;
-        if (!remaining) {
-          this.db.prepare('DELETE FROM people WHERE id = ?').run(oldPersonId);
-        } else {
-          this.db
-            .prepare(
-              'UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ? AND cover_face_id = ?',
-            )
-            .run(toNumber(remaining.id), nowIso, oldPersonId, faceId);
-        }
-      }
-    });
-
-    syncMediaFts(this.db, mediaId);
+    const res = reassignFace(this.db, faceId, targetPersonId, newPersonName, allowedLibraryIds, unlockedKeys);
+    if (!res) return null;
     this.invalidateFaceCentroidCache();
     this.emitStatus();
-    return { personId: finalPersonId, mediaId };
+    return res;
   }
 
   reclusterUnnamedFaces(threshold?: number): {
@@ -1730,8 +1484,7 @@ export class AiManager {
   }
 
   getFaceMediaId(faceId: number): number | null {
-    const row = this.db.prepare('SELECT media_id FROM media_faces WHERE id = ?').get(faceId);
-    return row ? toNumber(row.media_id) : null;
+    return getFaceMediaId(this.db, faceId);
   }
 
   async ensureFaceThumb(
@@ -1739,68 +1492,22 @@ export class AiManager {
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
   ): Promise<string | null> {
-    const row = this.db
-      .prepare(
-        `
-        SELECT mf.id, mf.media_id, mf.box_x, mf.box_y, mf.box_w, mf.box_h,
-               m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext
-        FROM media_faces mf
-        JOIN media m ON m.id = mf.media_id
-        JOIN libraries l ON l.id = m.library_id
-        WHERE mf.id = ? AND m.deleted_at IS NULL
-        `,
-      )
-      .get(faceId) as Record<string, unknown> | undefined;
-
-    if (!row) return null;
-    if (
-      Array.isArray(allowedLibraryIds) &&
-      !allowedLibraryIds.includes(toNumber(row.library_id))
-    ) {
-      return null;
-    }
-    if (isMediaIdLockedForRequest(this.db, toNumber(row.media_id), unlockedKeys)) {
-      return null;
-    }
-
-    const outPath = path.join(this.cfg.facesCacheDir, `${faceId}.webp`);
-    if (fs.existsSync(outPath)) return outPath;
-
-    const mediaId = toNumber(row.media_id);
-    const source = await this.resolveAnalysisImageSource(
-      {
-        id: mediaId,
-        rootPath: String(row.root_path),
-        rootIdentity: row.root_identity == null ? null : String(row.root_identity),
-        relPath: String(row.rel_path),
-        ext: String(row.ext),
-      },
-      false,
-      true,
+    return ensureFaceThumb(
+      this.db,
+      this.cfg.facesCacheDir,
+      this.inFlightFaceThumbs,
+      (row, preferThumb, allowSm) => this.resolveAnalysisImageSource(row, preferThumb, allowSm),
+      faceId,
+      allowedLibraryIds,
+      unlockedKeys,
     );
-    if (!source || source.offline) return null;
-
-    try {
-      await generateFaceThumb(
-        source.filePath,
-        {
-          boxX: Number(row.box_x),
-          boxY: Number(row.box_y),
-          boxW: Number(row.box_w),
-          boxH: Number(row.box_h),
-        },
-        outPath,
-      );
-    } finally {
-      await source.cleanup().catch(() => {});
-    }
-    return outPath;
   }
 
   async stopAll(): Promise<void> {
     this.stoppedAll = true;
     this.invalidateFaceCentroidCache();
     this.hiddenIndexedCache = null;
+    this.inFlightFaceThumbs.clear();
     if (this.idleDisposeTimer) {
       clearTimeout(this.idleDisposeTimer);
       this.idleDisposeTimer = null;

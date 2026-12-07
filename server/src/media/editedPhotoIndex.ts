@@ -8,9 +8,11 @@ import { computeQuickHash, fileRevision } from './hash.js';
 import {
   deleteCachedThumbs,
   generateSmallThumbAndHash,
+} from './imagePipeline.js';
+import {
   transformFaceBoxes,
   type PhotoTransformOptions,
-} from './imagePipeline.js';
+} from './photoEditor.js';
 
 interface EditedPhotoIndexUpdate {
   media: { id: number; ext: string; durationMs: number | null };

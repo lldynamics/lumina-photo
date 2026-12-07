@@ -1,5 +1,5 @@
 import { atomicFileOps } from '../src/media/atomicFile.js';
-import { rotatePhotoFile } from '../src/media/imagePipeline.js';
+import { rotatePhotoFile } from '../src/media/photoEditor.js';
 
 const exchange = atomicFileOps.exchangeFiles;
 atomicFileOps.exchangeFiles = async (candidate, original) => {

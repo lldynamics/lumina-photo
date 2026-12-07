@@ -1,3 +1,4 @@
+import { browserAddressForListener } from './listenerAddress.mjs';
 import os from 'node:os';
 import { X509Certificate } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -29,6 +30,7 @@ function localOnly(host: string): boolean {
 }
 
 export class LanDiscoveryService {
+  private listener: { host: string; port: number } | null = null;
   private bonjour: Bonjour | null = null;
   private service: Service | null = null;
   private mdnsStarted = false;
@@ -46,7 +48,8 @@ export class LanDiscoveryService {
   }
 
   startMdns(port: number, host = '127.0.0.1', tlsEnabled = false): void {
-    if (this.bonjour || localOnly(host)) return;
+    this.listener = { host, port };
+    if (this.bonjour || host !== '0.0.0.0') return;
     if (!this.supportsHost(os.hostname().replace(/\.local$/i, '') + '.local', tlsEnabled)) return;
     try {
       this.bonjour = new Bonjour();
@@ -54,6 +57,7 @@ export class LanDiscoveryService {
         name: '自己用的一个相册',
         type: tlsEnabled ? 'https' : 'http',
         port,
+        disableIPv6: true,
         txt: { app: 'lumina-photo' },
       });
       this.service.on('error', () => {
@@ -78,7 +82,11 @@ export class LanDiscoveryService {
     this.mdnsStarted = false;
   }
 
-  async getNetworkInfo(port: number, host = '127.0.0.1', options: { tlsEnabled?: boolean; publicOrigin?: string | null } = {}): Promise<NetworkInfo> {
+  async getNetworkInfo(port: number, host = '127.0.0.1', options: { tlsEnabled?: boolean; publicOrigin?: string | null; includeQr?: boolean } = {}): Promise<NetworkInfo> {
+    const includeQr = options.includeQr !== false;
+    host = this.listener?.host ?? host;
+    port = this.listener?.port ?? port;
+    const browserHost = browserAddressForListener(host);
     const scheme = options.tlsEnabled ? 'https' : 'http';
     const ifaces = localOnly(host) ? {} : os.networkInterfaces();
     const candidates: Array<{ interfaceName: string; ip: string }> = [];
@@ -88,8 +96,11 @@ export class LanDiscoveryService {
     for (const [name, addrs] of Object.entries(ifaces)) {
       if (!addrs) continue;
       for (const addr of addrs) {
-        if (host !== '0.0.0.0' && host !== '::' && host !== addr.address) continue;
-        if (addr.family === 'IPv4' && !addr.internal && !seen.has(addr.address)) {
+        const wildcard = addr.family === 'IPv4' ? '0.0.0.0' : '::';
+        if (host !== wildcard && host !== addr.address) continue;
+        // Link-local IPv6 needs an interface zone, which browsers cannot use in a URL.
+        if (addr.family === 'IPv6' && (addr.scopeid || addr.address.includes('%'))) continue;
+        if (!addr.internal && !seen.has(addr.address)) {
           seen.add(addr.address);
           if (isTailscaleIp(addr.address)) {
             if (!tailscaleCandidate) {
@@ -106,12 +117,14 @@ export class LanDiscoveryService {
 
     const lanAddresses: LanAddressInfo[] = await Promise.all(
       candidates.filter(c => this.supportsHost(c.ip, Boolean(options.tlsEnabled))).map(async (c) => {
-        const url = `${scheme}://${c.ip}:${port}`;
-        const qrSvg = await QRCode.toString(url, {
-          type: 'svg',
-          margin: 1,
-          width: 180,
-        });
+        const url = `${scheme}://${isIP(c.ip) === 6 ? `[${c.ip}]` : c.ip}:${port}`;
+        const qrSvg = includeQr
+          ? await QRCode.toString(url, {
+              type: 'svg',
+              margin: 1,
+              width: 180,
+            })
+          : '';
         return {
           interfaceName: c.interfaceName,
           ip: c.ip,
@@ -124,11 +137,13 @@ export class LanDiscoveryService {
     let tailscaleAddress: LanAddressInfo | null = null;
     if (tailscaleCandidate && this.supportsHost(tailscaleCandidate.ip, Boolean(options.tlsEnabled))) {
       const url = `${scheme}://${tailscaleCandidate.ip}:${port}`;
-      const qrSvg = await QRCode.toString(url, {
-        type: 'svg',
-        margin: 1,
-        width: 180,
-      });
+      const qrSvg = includeQr
+        ? await QRCode.toString(url, {
+            type: 'svg',
+            margin: 1,
+            width: 180,
+          })
+        : '';
       tailscaleAddress = {
         interfaceName: tailscaleCandidate.interfaceName,
         ip: tailscaleCandidate.ip,
@@ -141,13 +156,14 @@ export class LanDiscoveryService {
     const mdnsUrl =
       this.mdnsStarted && hostname ? `${scheme}://${hostname}.local:${port}` : null;
     const publicUrl = options.publicOrigin ?? null;
-    const publicQrSvg = publicUrl ? await QRCode.toString(publicUrl, { type: 'svg', margin: 1, width: 180 }) : null;
+    const publicQrSvg = includeQr && publicUrl ? await QRCode.toString(publicUrl, { type: 'svg', margin: 1, width: 180 }) : null;
 
     return {
       port,
       hostname,
       mdnsUrl,
-      localUrl: this.supportsHost('localhost', Boolean(options.tlsEnabled)) ? `${scheme}://localhost:${port}` : null,
+      localUrl: browserHost && this.supportsHost(browserHost, Boolean(options.tlsEnabled))
+        ? `${scheme}://${isIP(browserHost) === 6 ? `[${browserHost}]` : browserHost}:${port}` : null,
       tlsEnabled: Boolean(options.tlsEnabled),
       publicUrl,
       publicQrSvg,

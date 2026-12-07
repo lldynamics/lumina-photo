@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { workerData } from 'node:worker_threads';
+import { dropCatalogArtifacts } from './catalogArtifacts.mjs';
 
 const { source, snapshot, metadata, version } = workerData;
 if (source) {
@@ -15,9 +16,9 @@ if (source) {
 
 const db = new DatabaseSync(snapshot);
 try {
+  db.exec('PRAGMA foreign_keys=ON; BEGIN;');
+  dropCatalogArtifacts(db);
   db.exec(`
-    PRAGMA foreign_keys=ON;
-    BEGIN;
     DELETE FROM media_embeddings;
     DELETE FROM import_receipts;
     DELETE FROM folder_move_journal;

@@ -19,6 +19,7 @@ import type {
   ScanProgressEvent,
 } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
+import { openSseStream } from './routeUtils.js';
 
 function sanitizeScanState(
   state: ScanProgressEvent,
@@ -276,33 +277,12 @@ export function registerSystemRoutes(
   );
 
   app.get('/api/system/events', (req, reply) => {
-    const owner = getRequestAuth(req)?.currentUser?.id ?? null;
-    if (eventStreams.size >= 32 || [...eventStreams.values()].filter(id => id === owner).length >= 4) {
-      return reply.code(429).send({ error: '扫描状态连接数已达上限' });
-    }
     const allowed = getAllowedLibraryIds(req);
     const isGlobalAdmin = getRequestAuth(req)?.currentUser?.role === 'admin' && allowed === null;
     const initial = scanner.getState();
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      ...(req.raw.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
-    });
-    eventStreams.set(reply.raw, owner);
 
-    const sendEvent = (record: string) => {
-      if (reply.raw.destroyed || reply.raw.writableEnded) return;
-      try {
-        if (!sessionStillCurrent(req)) {
-          reply.raw.end('event: access-changed\ndata: {}\n\n');
-        } else if (!reply.raw.write(record)) {
-          reply.raw.destroy();
-        }
-      } catch {
-        reply.raw.destroy();
-      }
-    };
+    let sendRaw = (_record: string) => {};
+    let sendEvent = (_event: string, _data: unknown) => {};
 
     const onProgress = (ev: ScanProgressEvent) => {
       if (reply.raw.destroyed || reply.raw.writableEnded) return;
@@ -310,7 +290,7 @@ export function registerSystemRoutes(
         const privacy = listFolderPrivacyRules(db);
         const state = sanitizeScanState(ev, allowed, scanner.getCurrentFileLibraryId(),
           privacy.some(rule => rule.isLocked), isGlobalAdmin && privacy.length === 0);
-        sendEvent(`event: progress\ndata: ${JSON.stringify(state)}\n\n`);
+        sendEvent('progress', state);
       } catch {
         reply.raw.destroy();
       }
@@ -324,22 +304,28 @@ export function registerSystemRoutes(
       } catch {
         return;
       }
-      sendEvent(
-        `event: ingest\ndata: ${JSON.stringify({
-          watcherId: isGlobalAdmin ? ev.watcherId : 0,
-          importedCount: hasLocked ? 0 : ev.importedCount,
-        })}\n\n`,
-      );
+      sendEvent('ingest', {
+        watcherId: isGlobalAdmin ? ev.watcherId : 0,
+        importedCount: hasLocked ? 0 : ev.importedCount,
+      });
     };
-    const keepAlive = setInterval(() => sendEvent(': ping\n\n'), 20000);
-    keepAlive.unref();
 
-    reply.raw.once('close', () => {
-      clearInterval(keepAlive);
-      scanner.off('progress', onProgress);
-      autoIngest?.off('ingested', onIngested);
-      eventStreams.delete(reply.raw);
+    const sse = openSseStream(req, reply, {
+      streams: eventStreams,
+      owner: getRequestAuth(req)?.currentUser?.id ?? null,
+      limitError: '扫描状态连接数已达上限',
+      sessionStillCurrent,
+      heartbeatMs: 20_000,
+      heartbeatPayload: ': ping\n\n',
+      onClose: () => {
+        scanner.off('progress', onProgress);
+        autoIngest?.off('ingested', onIngested);
+      },
     });
+    if (!sse) return;
+    ({ sendRaw, sendEvent } = sse);
+    void sendRaw;
+
     scanner.on('progress', onProgress);
     autoIngest?.on('ingested', onIngested);
     onProgress(initial);
