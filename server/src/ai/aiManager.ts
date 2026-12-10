@@ -11,7 +11,7 @@ import {
   syncMediaFts,
 } from '../db/queries.js';
 import { HEIC_EXTS, RAW_EXTS } from '../media/formats.js';
-import { decodeToSharpSource, getLargeThumbPath, getSmallThumbPath } from '../media/imagePipeline.js';
+import { ensureLargePreview, getLargeThumbPath, getSmallThumbPath } from '../media/imagePipeline.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import {
   buildPrivacySqlCondition,
@@ -572,13 +572,13 @@ export class AiManager {
     }
 
     const noop = async () => {};
-    const decodeOriginal = async (maxDim: number) => {
+    const decodeOriginal = async () => {
       if (!absPath) return null;
       const extLower = row.ext.toLowerCase();
       if (HEIC_EXTS.has(extLower) || RAW_EXTS.has(extLower)) {
-        return fs.existsSync(lgThumb)
-          ? { filePath: lgThumb, cleanup: noop }
-          : decodeToSharpSource(this.cfg, absPath, extLower, 'photo', null, maxDim);
+        const filePath = await ensureLargePreview(this.cfg, row.id, absPath, extLower, 'photo', null,
+          { libraryRoot: row.rootPath, checkAccess: noop });
+        return { filePath, cleanup: noop };
       }
       return { filePath: absPath, cleanup: noop };
     };
@@ -586,9 +586,9 @@ export class AiManager {
     if (preferThumb) {
       if (fs.existsSync(smThumb)) return { filePath: smThumb, cleanup: noop };
       if (fs.existsSync(lgThumb)) return { filePath: lgThumb, cleanup: noop };
-      return rootOnline ? decodeOriginal(400) : { offline: true };
+      return rootOnline ? decodeOriginal() : { offline: true };
     }
-    if (absPath) return decodeOriginal(1800);
+    if (absPath) return decodeOriginal();
     if (fs.existsSync(lgThumb)) return { filePath: lgThumb, cleanup: noop };
     if (!rootOnline) return allowSmFallbackWhenOffline && fs.existsSync(smThumb) ? { filePath: smThumb, cleanup: noop } : { offline: true };
     return fs.existsSync(smThumb) ? { filePath: smThumb, cleanup: noop } : null;

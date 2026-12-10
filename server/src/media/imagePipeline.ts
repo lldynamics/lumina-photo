@@ -74,7 +74,6 @@ export interface SmallThumbResult {
 
 const smallInFlight = new Map<number, Promise<SmallThumbResult>>();
 const largeInFlight = new Map<number, Promise<string>>();
-let cachedSharpHeicSupport: boolean | null = null;
 let lastEvictAt = 0;
 
 function isSharpHeicUnsupportedError(err: unknown): boolean {
@@ -101,25 +100,38 @@ const tempFileResult = (filePath: string) => ({
   cleanup: async () => { await fs.unlink(filePath).catch(() => {}); },
 });
 
+async function convertWithSips(inputPath: string, output: string, maxDim: number) {
+  const { stdout } = await execFileAsync('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', inputPath], { timeout: 10000 });
+  const width = Number(/^\s*pixelWidth:\s*(\d+)\s*$/m.exec(stdout)?.[1]);
+  const height = Number(/^\s*pixelHeight:\s*(\d+)\s*$/m.exec(stdout)?.[1]);
+  // sips -Z also enlarges small originals.
+  const resize = width > maxDim || height > maxDim ? ['-Z', String(maxDim)] : [];
+  await execFileAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', ...resize, inputPath, '--out', output], { timeout: 30000 });
+}
+
 async function convertHeicFallback(
   cfg: AppConfig,
   inputPath: string,
   maxDim: number,
 ): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
-  const tmpJpg = await makeTempFile(cfg, 'jpg');
+  // HEIF collections can make heif-convert write several numbered files.
+  const dir = await fs.mkdtemp(path.join(cfg.tmpDir, 'heic-'));
+  const tmpJpg = path.join(dir, 'preview.jpg');
+  const cleanup = () => fs.rm(dir, { recursive: true, force: true });
   try {
     if (process.platform === 'darwin') {
-      await execFileAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', '-Z', String(maxDim), inputPath, '--out', tmpJpg], { timeout: 25000 });
-      return tempFileResult(tmpJpg);
+      await convertWithSips(inputPath, tmpJpg, maxDim);
+    } else {
+      try {
+        await execFileAsync('heif-convert', ['-q', '90', inputPath, tmpJpg], { timeout: 25000 });
+        if (!(await fileExistsNonEmpty(tmpJpg))) throw new Error('HEIF 未输出单张预览');
+      } catch {
+        await execFileAsync(FFMPEG_BIN, ['-y', '-i', inputPath, '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
+      }
     }
-    try {
-      await execFileAsync('heif-convert', ['-q', '90', inputPath, tmpJpg], { timeout: 25000 });
-    } catch {
-      await execFileAsync(FFMPEG_BIN, ['-y', '-i', inputPath, '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
-    }
-    return tempFileResult(tmpJpg);
+    return { filePath: tmpJpg, cleanup };
   } catch (err) {
-    await fs.unlink(tmpJpg).catch(() => {});
+    await cleanup();
     throw err;
   }
 }
@@ -194,7 +206,7 @@ export async function decodeToSharpSource(
   }
 
   if (HEIC_EXTS.has(ext)) {
-    return !forceHeicFallback && cachedSharpHeicSupport !== false
+    return !forceHeicFallback
       ? { filePath: inputPath, cleanup: async () => {} }
       : convertHeicFallback(cfg, inputPath, maxDim);
   }
@@ -212,7 +224,7 @@ export async function decodeToSharpSource(
     }
     if (process.platform === 'darwin') {
       try {
-        await execFileAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', '-Z', String(maxDim), inputPath, '--out', tmpJpg], { timeout: 30000 });
+        await convertWithSips(inputPath, tmpJpg, maxDim);
         return tempFileResult(tmpJpg);
       } catch (err) {
         await fs.unlink(tmpJpg).catch(() => {});
@@ -220,6 +232,17 @@ export async function decodeToSharpSource(
       }
     }
     await fs.unlink(tmpJpg).catch(() => {});
+    if (process.platform === 'linux') {
+      const tiff = await makeTempFile(cfg, 'tiff');
+      try {
+        await execFileAsync('dcraw_emu', ['-w', '-T', '-Z', tiff, inputPath], { timeout: 30000 });
+        if (!(await fileExistsNonEmpty(tiff))) throw new Error('LibRaw 未生成预览');
+        return tempFileResult(tiff);
+      } catch (error) {
+        await fs.unlink(tiff).catch(() => {});
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
     throw new Error(`Unable to extract preview from RAW file: ${inputPath}`);
   }
 
@@ -266,16 +289,12 @@ async function acquirePreviewSlot(): Promise<() => void> {
 }
 
 async function runWithHeicFallback<T>(ext: string, run: (forceHeicFallback: boolean) => Promise<T>): Promise<T> {
-  if (HEIC_EXTS.has(ext) && cachedSharpHeicSupport === null) {
-    try {
-      return await run(false);
-    } catch (primaryErr) {
-      const res = await run(true);
-      if (isSharpHeicUnsupportedError(primaryErr)) cachedSharpHeicSupport = false;
-      return res;
-    }
+  try {
+    return await run(false);
+  } catch (error) {
+    if (!HEIC_EXTS.has(ext) || !isSharpHeicUnsupportedError(error)) throw error;
+    return run(true);
   }
-  return run(false);
 }
 
 async function runDedupedPreviewJob<T>(
@@ -336,7 +355,6 @@ export async function generateSmallThumbAndHash(
         .webp({ quality: 78 })
         .toBuffer({ resolveWithObject: true });
 
-      if (HEIC_EXTS.has(ext) && !forceHeicFallback) cachedSharpHeicSupport = true;
       tmpOut = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       await fs.writeFile(tmpOut, webpBuf);
       await fs.rename(tmpOut, outPath);
@@ -406,7 +424,6 @@ export async function ensureLargePreview(
         .webp({ quality: 84 })
         .toFile(tmpOut);
 
-      if (HEIC_EXTS.has(ext) && !forceHeicFallback) cachedSharpHeicSupport = true;
       await fs.rename(tmpOut, outPath);
       tmpOut = null;
 
@@ -446,23 +463,29 @@ export async function deleteCachedThumbs(cfg: AppConfig, mediaId: number, faceId
   ]);
 }
 
-async function withFullResolutionPhoto<T>(
+export async function withFullResolutionPhoto<T>(
   cfg: AppConfig,
   inputPath: string,
   ext: string,
   maxDim: number,
   access: PreviewAccess | undefined,
-  fn: (pipeline: Sharp) => Promise<T>,
+  fn: (pipeline: Sharp, file: string, orientation?: number) => Promise<T>,
 ): Promise<T> {
   const release = reserveFullResolutionJob();
-  let source: Awaited<ReturnType<typeof decodeToSharpSource>> | undefined;
   try {
-    source = await decodeToSharpSource(cfg, inputPath, ext, 'photo', null, maxDim, false, access);
-    const pipeline = sharp(source.filePath, { failOn: 'none', limitInputPixels: MAX_EDIT_PIXELS });
-    checkEditDimensions(await pipeline.metadata());
-    return await fn(pipeline.rotate());
+    return await runWithHeicFallback(ext, async force => {
+      const source = await decodeToSharpSource(cfg, inputPath, ext, 'photo', null, maxDim, force, access);
+      try {
+        const pipeline = sharp(source.filePath, { failOn: HEIC_EXTS.has(ext) ? 'error' : 'none', limitInputPixels: MAX_EDIT_PIXELS });
+        const metadata = await pipeline.metadata();
+        checkEditDimensions(metadata);
+        return await fn(pipeline.rotate(), source.filePath, metadata.orientation);
+      } finally {
+        await source.cleanup();
+      }
+    });
   } finally {
-    try { await source?.cleanup(); } finally { release(); }
+    release();
   }
 }
 

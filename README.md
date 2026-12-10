@@ -97,6 +97,12 @@ cd lumina-photo
 - **Linux 桌面**：自动检测系统托盘组件（支持 `AyatanaAppIndicator3` / `AppIndicator3` / GTK StatusIcon / PyQt6 / PyQt5），点击托盘同样支持打开相册、复制地址、开关「开机自动启动」、查看日志与安全退出；也可运行 `npm run desktop:install` 注册系统应用菜单快捷方式 `lumina-photo.desktop`。无图形界面的服务器或 NAS 会自动以纯后台无托盘模式静默启动。
 - **纯无头模式启动**：`npm run start:headless`（或设置 `LUMINA_NO_TRAY=1`）。
 
+### NAS 容器版
+
+NAS 和 Mac 共用服务端及网页。运行 `npm run package:nas` 会在 `dist/nas/` 生成带 SHA-256 清单的程序更新包。已有容器可将包内的 `server/dist` 和 `web/dist` 分别只读挂载到对应的应用目录，保留原有图库、应用数据、证书和账号配置。更新包需要与源码锁文件相符的 Linux 依赖镜像；服务端依赖有变动时需一并更新镜像。
+
+Linux 镜像需要 GNU coreutils（含 `/bin/cp`、`/usr/bin/stat`）、Python 3 ctypes、Perl、FFmpeg 和 FFprobe。HEIC 解码可使用 libheif 的 `heif-convert` 和 HEVC 解码插件。无内嵌 JPEG 的相机 RAW 可通过 LibRaw 的 `dcraw_emu` 生成预览。相册在 Container Station 中管理启动、重启和日志。网页分享使用容器配置的 HTTPS 访问地址，接收设备需要能访问该地址并信任证书。
+
 ### Windows 命令行启动
 
 在项目目录打开命令提示符，运行 `npm run install:all`，再运行 `npm start`。服务启动后打开终端显示的本机地址。

@@ -177,6 +177,8 @@ describe('Frontend Core Utilities', () => {
     assert.equal(isLoopbackHost('127.0.0.1'), true);
     assert.equal(isLoopbackHost('127.0.1.1'), true);
     assert.equal(isLoopbackHost('[::1]'), true);
+    assert.equal(isLoopbackHost('lumina-photo-nas.LOCALHOST.'), true);
+    assert.equal(isLoopbackHost('localhost.example'), false);
     assert.equal(isLoopbackHost('192.168.1.50'), false);
 
     assert.equal(chooseShareBaseUrl('https://photos.example', lan), 'https://photos.example');
@@ -195,6 +197,11 @@ describe('Frontend Core Utilities', () => {
     );
     assert.equal(chooseShareBaseUrl('http://100.70.1.2:3840', lan), 'http://100.70.1.2:3840');
     assert.equal(chooseShareBaseUrl('http://localhost:3840', lan), lan);
+    const nasViewer = 'http://lumina-photo-nas.localhost:54840';
+    const nasHttps = 'https://192.168.1.9:53840';
+    assert.equal(chooseShareBaseUrl(nasViewer, null, nasHttps), nasHttps);
+    assert.equal(chooseShareBaseUrl(nasViewer, nasHttps), nasHttps);
+    assert.equal(isUnencryptedRemoteUrl(nasViewer), false);
     assert.equal(chooseShareBaseUrl('http://[::1]:3840', null), 'http://[::1]:3840');
     assert.equal(shareQrMatchesLink('https://photos.example', lan), false);
     assert.equal(shareQrMatchesLink(lan, lan), true);

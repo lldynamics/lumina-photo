@@ -1,5 +1,6 @@
 export function isLoopbackHost(hostname: string): boolean {
-  return /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(hostname);
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  return host === 'localhost' || host.endsWith('.localhost') || /^(127(?:\.\d{1,3}){3}|\[::1\])$/.test(host);
 }
 
 /** Keep the address used by a remote visitor, especially an HTTPS proxy or VPN. */

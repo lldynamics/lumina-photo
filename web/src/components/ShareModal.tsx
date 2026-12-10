@@ -3,6 +3,7 @@ import { AlertTriangle, Check, Copy, Link2, Lock, Share2, ShieldCheck, Trash2 } 
 import { useAsyncAction, useCopyText } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { svgToDataUrl } from '../lib/format';
+import { getUserPermissions } from '../lib/permissions';
 import {
   chooseShareBaseUrl, isLoopbackHost, isUnencryptedRemoteUrl, shareQrMatchesLink,
 } from '../lib/shareUrl';
@@ -36,15 +37,16 @@ export const ShareModal: React.FC<{
   const act = useAsyncAction('生成分享链接失败');
   const { copiedKey, copy } = useCopyText();
 
+  const { isGlobalAdmin } = getUserPermissions(authStatus);
   const loadExisting = useCallback(async () => {
     const [sharesRes, netRes] = await Promise.all([
       api.getShares().catch(() => ({ shares: [] })),
-      api.getNetworkInfo().catch(() => null),
+      isGlobalAdmin ? api.getNetworkInfo().catch(() => null) : null,
     ]);
     setShares(sharesRes.shares);
     setLanBaseUrl(netRes?.lanAddresses[0]?.url ?? netRes?.localUrl ?? null);
     setPublicOrigin(netRes?.publicUrl ?? null);
-  }, []);
+  }, [isGlobalAdmin]);
 
   useEffect(() => {
     if (!open) return;
@@ -57,8 +59,10 @@ export const ShareModal: React.FC<{
 
   if (!open) return null;
 
-  const shareBaseUrl = chooseShareBaseUrl(window.location.origin, lanBaseUrl, publicOrigin);
-  const fullShareUrl = (sharePath: string) => `${shareBaseUrl}${sharePath}`;
+  const baseFor = (share?: ShareItem | null) =>
+    chooseShareBaseUrl(window.location.origin, share?.qrBaseUrl ?? lanBaseUrl, publicOrigin);
+  const shareBaseUrl = baseFor(createdShare ?? shares[0]);
+  const fullShareUrl = (share: ShareItem) => `${baseFor(share)}${share.sharePath}`;
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,11 +126,11 @@ export const ShareModal: React.FC<{
               <p className="text-xs text-zinc-500">当前没有与分享地址一致的二维码。可复制下面的链接，或配置与证书匹配的 HTTPS 访问地址。</p>
             )}
             <div className="text-xs font-mono break-all bg-white dark:bg-zinc-900 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 w-full">
-              {fullShareUrl(createdShare.sharePath)}
+              {fullShareUrl(createdShare)}
             </div>
             <div className="flex items-center gap-2 w-full">
               <button
-                type="button" onClick={() => void copy(fullShareUrl(createdShare.sharePath), 'created')}
+                type="button" onClick={() => void copy(fullShareUrl(createdShare), 'created')}
                 className="flex-1 py-2 rounded-xl text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 flex items-center justify-center gap-1.5"
               >
                 {copiedKey === 'created' ? <><Check className="w-3.5 h-3.5" />已复制分享链接</> : <><Copy className="w-3.5 h-3.5" />复制分享链接</>}
@@ -185,7 +189,7 @@ export const ShareModal: React.FC<{
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    <button type="button" onClick={() => void copy(fullShareUrl(s.sharePath), `share-${s.id}`)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800" title="复制链接">
+                    <button type="button" onClick={() => void copy(fullShareUrl(s), `share-${s.id}`)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800" title="复制链接">
                       {copiedKey === `share-${s.id}` ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Link2 className="w-3.5 h-3.5" />}
                     </button>
                     <button

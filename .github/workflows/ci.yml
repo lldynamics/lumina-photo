@@ -5,6 +5,13 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     strategy:
@@ -63,6 +70,14 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Verify desktop tray assets & launchers
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            npm run build:desktop
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            python3 -m py_compile desktop/linux/lumina-tray.py
+          fi
+
   windows-metadata:
     runs-on: windows-latest
     steps:
@@ -71,10 +86,19 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: server/package-lock.json
-      - name: Install server dependencies
-        working-directory: server
-        run: npm ci
+          cache-dependency-path: |
+            server/package-lock.json
+            web/package-lock.json
+      - name: Verify Node.js SQLite FTS5
+        run: node scripts/check-runtime.mjs
+      - name: Install server & web dependencies
+        run: npm --prefix server ci && npm --prefix web ci
+      - name: Typecheck server & web
+        run: npm run typecheck
+      - name: Run web tests
+        run: npm run test:web
       - name: Verify Windows streams and HTTPS
         working-directory: server
-        run: node --import tsx --test tests/windows_metadata.test.ts tests/https.test.ts
+        run: node --import tsx --test tests/windows_metadata.test.ts tests/https.test.ts tests/runtime_validation.test.ts
+      - name: Build production bundle
+        run: npm run build

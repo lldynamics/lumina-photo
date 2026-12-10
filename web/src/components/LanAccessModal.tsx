@@ -94,7 +94,7 @@ export const LanAccessModal: React.FC<{
                 : '后端的 HTTP 直连没有传输加密，口令和照片可能被读取。请启用 HTTPS，或仅监听本机并通过可信 HTTPS 代理或 Tailscale 访问。'}
             </Notice>
 
-            {info.lanAddresses.length === 0 ? (
+            {info.lanAddresses.length === 0 ? !info.publicUrl && !info.mdnsUrl && (
               <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 text-xs text-zinc-500 text-center">
                 当前没有可用的局域网直连地址。请先配置管理员口令与 HTTPS，并确认访问地址包含在证书中。
                 {info.localUrl && <> 本机地址为 {info.localUrl}</>}

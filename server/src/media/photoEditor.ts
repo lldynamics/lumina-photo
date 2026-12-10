@@ -9,10 +9,11 @@ import { assertAtomicExchangeSupported, atomicFileOps } from './atomicFile.js';
 import { copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
 import { acquireActiveStagingPath } from './fileTransfer.js';
 import { syncDirectory } from './hash.js';
+import { HEIC_EXTS } from './formats.js';
 import {
   checkEditDimensions,
   checkEditInputSize,
-  decodeToSharpSource,
+  withFullResolutionPhoto,
   readEditInput,
   reserveFullResolutionJob,
   type PreviewAccess,
@@ -121,7 +122,7 @@ async function applySharpTransformStages(
   inputSource: Buffer | string,
   srcOrientation: number | undefined,
   opts: PhotoTransformOptions,
-  failOn: 'warning' | 'none' = 'warning',
+  failOn: 'warning' | 'error' | 'none' = 'warning',
 ): Promise<Sharp> {
   const angle = opts.rotate ?? 0;
   const flipH = Boolean(opts.flipH);
@@ -179,22 +180,15 @@ export async function renderTransformedPhotoCopyBuffer(
   access?: PreviewAccess,
 ): Promise<{ buffer: Buffer; outExt: string; mimeType: string; width: number; height: number }> {
   const lowerExt = ext.toLowerCase();
-  const release = reserveFullResolutionJob();
-  let source: Awaited<ReturnType<typeof decodeToSharpSource>> | undefined;
-  try {
-    if (!access) checkEditInputSize((await fs.stat(absPath)).size);
-    source = await decodeToSharpSource(cfg, absPath, lowerExt, 'photo', null, 8192, false, access && { ...access, fullResolution: true });
-    const srcMeta = await sharp(source.filePath, { failOn: 'none' }).metadata();
-    checkEditDimensions(srcMeta);
-    const pipeline = await applySharpTransformStages(source.filePath, srcMeta.orientation, opts, 'none');
+  if (!access) checkEditInputSize((await fs.stat(absPath)).size);
+  return withFullResolutionPhoto(cfg, absPath, lowerExt, 8192, access && { ...access, fullResolution: true }, async (_pipeline, file, orientation) => {
+    const pipeline = await applySharpTransformStages(file, orientation, opts, HEIC_EXTS.has(lowerExt) ? 'error' : 'none');
     const outExt = lowerExt === 'png' ? 'png' : lowerExt === 'webp' ? 'webp' : 'jpg';
     const mimeType = outExt === 'png' ? 'image/png' : outExt === 'webp' ? 'image/webp' : 'image/jpeg';
     const buffer = await encodeSharpToExt(pipeline, outExt);
     const outMeta = await sharp(buffer).metadata();
     return { buffer, outExt, mimeType, width: outMeta.width ?? 0, height: outMeta.height ?? 0 };
-  } finally {
-    try { await source?.cleanup(); } finally { release(); }
-  }
+  });
 }
 
 export async function transformPhotoFile(

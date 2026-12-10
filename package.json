@@ -12,6 +12,7 @@
     "build": "node scripts/build.mjs",
     "build:desktop": "node scripts/build-desktop.mjs",
     "package:macos": "node scripts/package-macos.mjs",
+    "package:nas": "node scripts/build.mjs --if-needed && python3 scripts/package-nas.py",
     "desktop:install": "node scripts/install-desktop.mjs",
     "start": "node scripts/start.mjs",
     "start:headless": "node scripts/start.mjs --no-tray",

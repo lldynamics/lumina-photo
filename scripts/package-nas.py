@@ -1,0 +1,41 @@
+"""Package the compiled web and server trees for a matching Linux runtime image."""
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zipfile import ZIP_DEFLATED, ZipFile
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    files = {}
+    for project, entry in (("server", "index.js"), ("web", "index.html")):
+        dist = root / project / "dist"
+        if not (dist / entry).is_file():
+            raise SystemExit(f"缺少构建入口 {dist / entry}")
+        for file in sorted(dist.rglob("*")):
+            name = file.relative_to(dist)
+            if file.is_symlink():
+                raise SystemExit(f"构建目录包含符号链接 {file}")
+            if file.is_file() and file.suffix != ".map" and not any(p.startswith(".") for p in name.parts):
+                files[file.relative_to(root).as_posix()] = file.read_bytes()
+
+    manifest = "".join(f"{sha256(data).hexdigest()}  {name}\n" for name, data in files.items())
+    release = "Lumina-Release-" + sha256(manifest.encode()).hexdigest()[:16]
+    output = root / "dist" / "nas"
+    output.mkdir(parents=True, exist_ok=True)
+    archive = output / f"{release}.zip"
+    with NamedTemporaryFile(dir=output, suffix=".zip", delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        with ZipFile(staged, "w", ZIP_DEFLATED) as bundle:
+            for name, data in files.items():
+                bundle.writestr(f"{release}/{name}", data)
+            bundle.writestr(f"{release}/SHA256SUMS.txt", manifest)
+        staged.replace(archive)
+    finally:
+        staged.unlink(missing_ok=True)
+    print(archive)
+
+
+if __name__ == "__main__":
+    main()
