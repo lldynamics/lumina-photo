@@ -77,6 +77,9 @@ const largeInFlight = new Map<number, Promise<string>>();
 let lastEvictAt = 0;
 
 function isSharpHeicUnsupportedError(err: unknown): boolean {
+  // Concurrent libvips HEIC decodes can lose the detailed decoder message.
+  // Limit this fallback to Sharp's generic error, not filesystem failures.
+  if (err instanceof Error && err.message === 'Unknown error' && !('code' in err)) return true;
   return /heif|heic|no decode|not supported|unsupported|compression format|decoder|plugin/i.test(
     err instanceof Error ? err.message : String(err ?? ''),
   );

@@ -13,6 +13,17 @@
   }
 }
 
+/* iOS Safari keeps its focus zoom after login, clipping the next screen.
+   Keep text entry at the native size without disabling pinch zoom. */
+@supports (-webkit-touch-callout: none) {
+  input:not([type]),
+  input:is([type="text"], [type="password"], [type="search"], [type="email"], [type="number"], [type="tel"], [type="url"]),
+  textarea,
+  select {
+    font-size: max(16px, 1rem);
+  }
+}
+
 /* Subtle custom scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
