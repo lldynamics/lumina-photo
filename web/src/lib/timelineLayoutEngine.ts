@@ -486,6 +486,10 @@ export function estimateFallbackPageBodyHeight(
   return estRows * rowHeight + Math.max(0, estRows - 1) * gap;
 }
 
+export function timelineGroupKey(item: Pick<MediaItem, 'dayBucket' | 'monthBucket' | 'estimatedDate'>, groupBy: 'month' | 'day') {
+  return groupBy === 'day' && !item.estimatedDate ? item.dayBucket : item.monthBucket;
+}
+
 /**
  * Builds an in-memory skeleton directly from static items (e.g. PublicShareView).
  */
@@ -500,10 +504,7 @@ export function buildStaticSkeleton(
   const itemsById = new Map<number, MediaItem>();
   for (const item of staticItems) {
     itemsById.set(item.id, item);
-    const key =
-      groupBy === 'day' && !item.estimatedDate
-        ? item.dayBucket
-        : item.monthBucket;
+    const key = timelineGroupKey(item, groupBy);
     const list = groups.get(key) ?? [];
     list.push(item);
     groups.set(key, list);

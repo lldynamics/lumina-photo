@@ -26,14 +26,14 @@ export function registerLibraryRoutes(
   sessionStillCurrent?: (req: FastifyRequest) => boolean,
   autoIngest?: AutoIngestManager,
 ): void {
-  const manualScans = new Map<number, boolean>();
-  function queueManualScan(req: FastifyRequest, libraryId: number, forcePrune = false) {
+  const manualScans = new Map<number, { forcePrune: boolean; verifyIndex: boolean }>();
+  function queueManualScan(req: FastifyRequest, libraryId: number, forcePrune = false, verifyIndex = false) {
     const existing = manualScans.get(libraryId);
-    if (existing !== undefined) return existing || !forcePrune;
-    manualScans.set(libraryId, forcePrune);
+    if (existing) return (existing.forcePrune || !forcePrune) && (existing.verifyIndex || !verifyIndex);
+    manualScans.set(libraryId, { forcePrune, verifyIndex });
     void scanner
       .queueLibraryScan(libraryId, {
-        forcePrune,
+        forcePrune, verifyIndex,
         beforeScan: () => (!sessionStillCurrent || sessionStillCurrent(req)) && isLibraryAllowed(req, libraryId),
       })
       .catch((error) => {
@@ -146,14 +146,16 @@ export function registerLibraryRoutes(
     return { ok: true, removedCount: mediaIds.length };
   });
 
-  app.post<{ Params: { id: string }; Querystring: { forcePrune?: string } }>('/api/libraries/:id/scan', async (req, reply) => {
+  app.post<{ Params: { id: string }; Querystring: { forcePrune?: string; verifyIndex?: string } }>('/api/libraries/:id/scan', async (req, reply) => {
     const id = requirePositiveId(req.params.id, reply, '无效的图库 ID');
     if (!id) return;
     if (!isLibraryAllowed(req, id)) return reply.code(403).send({ error: '无权扫描该图库目录' });
     if (!db.prepare('SELECT id FROM libraries WHERE id = ?').get(id)) return reply.code(404).send({ error: '图库不存在' });
     const forcePrune = isTruthyQueryFlag(req.query.forcePrune);
     if (forcePrune && !isGlobalAdmin(req)) return reply.code(403).send({ error: '清理缺失索引需要管理员权限' });
-    if (!queueManualScan(req, id, forcePrune)) return reply.code(409).send({ error: '该图库正在扫描，请在完成后重试清理' });
+    const verifyIndex = isTruthyQueryFlag(req.query.verifyIndex);
+    if (verifyIndex && !isGlobalAdmin(req)) return reply.code(403).send({ error: '核验索引需要管理员权限' });
+    if (!queueManualScan(req, id, forcePrune, verifyIndex)) return reply.code(409).send({ error: '该图库正在扫描，请在完成后重试' });
     return { ok: true };
   });
 

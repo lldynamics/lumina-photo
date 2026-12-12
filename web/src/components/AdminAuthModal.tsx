@@ -74,7 +74,8 @@ export const AdminLoginGate: React.FC<{
             {memberMode && (
               <input type="text" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="成员用户名（如 mom）" className={`${INPUT_CLS} text-sm py-2.5 px-3.5`} />
             )}
-            <input
+            <label className="block text-xs font-medium" htmlFor="album-passcode">{memberMode ? '成员访问口令' : '管理员口令 / PIN'}</label>
+            <input id="album-passcode"
               type="password" autoFocus={!memberMode} value={passcode} onChange={(e) => setPasscode(e.target.value)}
               placeholder={memberMode ? '输入成员访问口令...' : '输入管理员口令 / PIN...'}
               className={`${INPUT_CLS} text-sm py-2.5 px-3.5`}

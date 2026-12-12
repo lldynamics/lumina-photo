@@ -128,7 +128,16 @@ export function getTimelineSkeleton(
     totalCount += 1;
   };
 
-  if (groupBy === 'month') {
+  // Node 24 can skip creating a property map for every media item.
+  // Older runtimes keep the original named-column iteration.
+  if (groupBy === 'month' && typeof stmt.setReturnArrays === 'function') {
+    stmt.setReturnArrays(true);
+    const rows = stmt.iterate(...where.params) as unknown as Iterable<[string, number | null, string, number, number, number]>;
+    for (const [key, id, kind, time, width, height] of rows) {
+      if (typeof id !== 'number' || totalCount === limit) return summarize();
+      appendItem(key, id, kind === 'video', time, clampAspectRatio(width, height));
+    }
+  } else if (groupBy === 'month') {
     for (const row of stmt.iterate(...where.params)) {
       if (typeof row.id !== 'number' || totalCount === limit) return summarize();
       appendItem(String(row.bucket), row.id, row.media_type === 'video', toNumber(row.taken_at_ts), clampAspectRatio(toNumber(row.width, 0), toNumber(row.height, 0)));
@@ -151,15 +160,26 @@ export function getTimelineSkeleton(
       lastDayKey = '';
     };
 
-    for (const row of stmt.iterate(...where.params)) {
-      if (typeof row.id !== 'number' || totalCount + monthBuf.length === limit) return summarize();
-      const monthKey = String(row.bucket);
+    const appendDay = (monthKey: string, dayKey: string, id: number, isVideo: boolean, takenAtTs: number, ar: number) => {
       if (activeMonth !== null && monthKey !== activeMonth) flushMonthBuf();
       activeMonth = monthKey;
-      const dayKey = String(row.day_group);
       if (lastDayKey !== '' && dayKey > lastDayKey) monthHasInversion = true;
       lastDayKey = dayKey;
-      monthBuf.push({ dayKey, id: row.id, isVideo: row.media_type === 'video', takenAtTs: toNumber(row.taken_at_ts), ar: clampAspectRatio(toNumber(row.width, 0), toNumber(row.height, 0)) });
+      monthBuf.push({ dayKey, id, isVideo, takenAtTs, ar });
+    };
+    if (typeof stmt.setReturnArrays === 'function') {
+      stmt.setReturnArrays(true);
+      const rows = stmt.iterate(...where.params) as unknown as Iterable<[string, string, number | null, string, number, number, number]>;
+      for (const [month, day, id, kind, time, width, height] of rows) {
+        if (typeof id !== 'number' || totalCount + monthBuf.length === limit) return summarize();
+        appendDay(month, day, id, kind === 'video', time, clampAspectRatio(width, height));
+      }
+    } else {
+      for (const row of stmt.iterate(...where.params)) {
+        if (typeof row.id !== 'number' || totalCount + monthBuf.length === limit) return summarize();
+        appendDay(String(row.bucket), String(row.day_group), row.id, row.media_type === 'video', toNumber(row.taken_at_ts),
+          clampAspectRatio(toNumber(row.width), toNumber(row.height)));
+      }
     }
     flushMonthBuf();
   }

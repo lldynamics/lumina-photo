@@ -1,3 +1,4 @@
+import { EXPORT_SELECTION_LIMIT } from '../exportSelection.js';
 import crypto from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -44,7 +45,7 @@ function validateExportRequest(body: ExportRequest | undefined, reply: FastifyRe
     reply.code(400).send({ error: '无效的导出范围' });
     return false;
   }
-  if ((body.mediaIds && (!Array.isArray(body.mediaIds) || body.mediaIds.length > 100_000)) || Buffer.byteLength(JSON.stringify(body)) > 2_000_000) {
+  if ((body.mediaIds && (!Array.isArray(body.mediaIds) || body.mediaIds.length > EXPORT_SELECTION_LIMIT)) || Buffer.byteLength(JSON.stringify(body)) > 2_000_000) {
     reply.code(413).send({ error: '导出请求过大，请缩小选择范围' });
     return false;
   }

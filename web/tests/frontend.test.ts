@@ -1,3 +1,5 @@
+import { selectionBatch } from '../../server/src/exportSelection.ts';
+import { timelineGroupKey } from '../src/lib/timelineLayoutEngine.ts';
 import { intersectToolbarFilter } from '../src/lib/timelineFilter.ts';
 import { createHash, createHmac } from 'node:crypto';
 import { galleryFetch, galleryReadUrl } from '../src/lib/gallerySession.ts';
@@ -409,4 +411,20 @@ it('keeps the browser proof out of media URLs and private API redirects', async 
   } finally {
     await galleryFetch('/api/auth/logout', { method: 'POST' });
   }
+});
+
+it('uses the same timeline key for exact days and estimated periods in a mixed list', () => {
+  const exact = { dayBucket: '2026-01-05', monthBucket: '2026-01', estimatedDate: null };
+  const estimated = { ...exact, monthBucket: '1980-1989', estimatedDate: { startYear: 1980, endYear: 1989, season: null, basis: null } };
+  assert.equal(timelineGroupKey(exact, 'day'), exact.dayBucket);
+  assert.equal(timelineGroupKey(exact, 'month'), exact.monthBucket);
+  assert.equal(timelineGroupKey(estimated, 'day'), estimated.monthBucket);
+});
+
+it('exports an oversized selection in stable non-overlapping batches without losing a partial tail', () => {
+  const ids = Array.from({ length: 200_001 }, (_, index) => 500_000 - index);
+  const batches = [0, 1, 2].map(page => selectionBatch(ids, page));
+  assert.deepEqual(batches.map(b => b.ids.length), [100_000, 100_000, 1]);
+  assert.deepEqual(batches.flatMap(b => b.ids), ids);
+  assert.equal(selectionBatch(ids.slice(0, 100_000), 0).count, 1);
 });

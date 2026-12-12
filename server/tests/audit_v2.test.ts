@@ -605,7 +605,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
     ).json();
     assert.equal(ftsPersonHits.totalCount, 1);
 
-    // 4. Rotating photo1 invalidates stale face bounding boxes & resets face_done / clip_done
+    // 4. Pure rotation maps face boxes and preserves names while invalidating CLIP
     const rotRes = await app.inject({
       method: 'POST',
       url: `/api/media/${photo1Id}/rotate`,
@@ -613,11 +613,15 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
     });
     assert.equal(rotRes.statusCode, 200);
     const detailAfterRot = rotRes.json().media as MediaDetail;
-    assert.equal(detailAfterRot.faces?.length ?? 0, 0);
+    assert.equal(detailAfterRot.faces?.[0]?.personName, '外婆');
+    const box = db.prepare('SELECT box_x,box_y FROM media_faces WHERE media_id=?').get(photo1Id)!;
+    assert.ok(Math.abs(Number(box.box_x) - 0.53) < 1e-6);
+    assert.equal(box.box_y, 0.26);
+    assert.equal((await app.inject('/api/timeline/buckets?search=' + encodeURIComponent('外婆'))).json().totalCount, 1);
     const aiStateAfterRot = db
       .prepare('SELECT face_done, clip_done FROM media_ai_state WHERE media_id = ?')
       .get(photo1Id) as { face_done: number; clip_done: number };
-    assert.equal(aiStateAfterRot.face_done, 0);
+    assert.equal(aiStateAfterRot.face_done, 1);
     assert.equal(aiStateAfterRot.clip_done, 0);
 
     // 5. cleanStaleTempFiles keeps 1-hour-old resumable chunk sessions (<24h) while pruning 1-hour-old regular tmp files

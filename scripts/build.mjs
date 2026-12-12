@@ -83,11 +83,14 @@ function resolveNpmCli() {
 function build() {
   recoverBuild();
   const sources = fingerprint(inputs);
+  const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+  const revision = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' });
+  const commit = revision.status === 0 ? revision.stdout.trim() : null;
   const destinations = projects.map(project => project + '/dist');
   if (process.argv.includes('--if-needed')) {
     try {
       const previous = JSON.parse(fs.readFileSync(path.join(destinations[0], stampName), 'utf8'));
-      if (previous.sources === sources && previous.outputs === fingerprint(destinations)) return;
+      if (previous.commit === commit && previous.sources === sources && previous.outputs === fingerprint(destinations)) return;
     } catch { /* Missing or incomplete output needs a fresh build. */ }
   }
   const npmCli = resolveNpmCli();
@@ -109,7 +112,14 @@ function build() {
     fs.accessSync(path.join(stages[0], 'index.js'));
     fs.accessSync(path.join(stages[1], 'index.html'));
     if (fingerprint(inputs) !== sources) throw new Error('源码在构建期间发生变化，请重新构建');
-    fs.writeFileSync(path.join(stages[0], stampName), JSON.stringify({ sources, outputs: fingerprint(stages, destinations) }));
+    const buildInfo = {
+      version, commit, sources,
+      node: JSON.parse(fs.readFileSync('package.json', 'utf8')).engines.node,
+      serverLockSha256: createHash('sha256').update(fs.readFileSync('server/package-lock.json')).digest('hex'),
+      linuxMediaTools: ['ffmpeg', 'ffprobe', 'heif-convert', 'dcraw_emu'],
+    };
+    fs.writeFileSync(path.join(stages[0], 'build-info.json'), JSON.stringify(buildInfo, null, 2) + '\n');
+    fs.writeFileSync(path.join(stages[0], stampName), JSON.stringify({ sources, commit, outputs: fingerprint(stages, destinations) }));
     savePhase('publishing', stages, previous);
     for (const [index, dest] of destinations.entries()) {
       if (previous[index]) fs.renameSync(dest, stages[index] + '-previous');

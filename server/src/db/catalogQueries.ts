@@ -183,8 +183,10 @@ export function getLibraries(db: DatabaseSync, unlockedKeys?: ReadonlySet<string
   const rows = db
     .prepare(
       `SELECT l.*, COUNT(m.missing_since) AS missing_count, COUNT(m.id) AS item_count,
+              COUNT(e.media_id) AS original_count,
               COALESCE(SUM(m.file_size + COALESCE(m.live_photo_size, 0)), 0) AS total_bytes
        FROM libraries l LEFT JOIN media m ON m.library_id = l.id AND m.deleted_at IS NULL ${visible}
+       LEFT JOIN edit_originals e ON e.media_id=m.id
        GROUP BY l.id ORDER BY l.created_at ASC`,
     )
     .all(...privacy.params) as Array<Record<string, unknown>>;
@@ -194,6 +196,7 @@ export function getLibraries(db: DatabaseSync, unlockedKeys?: ReadonlySet<string
     name: String(r.name),
     rootPath: String(r.root_path),
     missingCount: toNumber(r.missing_count),
+    originalCount: toNumber(r.original_count),
     isOnline: rootAvailable(String(r.root_path), r.root_identity),
     isReadonly: toNumber(r.is_readonly) === 1,
     lastScanAt: optStr(r.last_scan_at),

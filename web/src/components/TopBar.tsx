@@ -206,7 +206,7 @@ export const TopBar: React.FC = () => {
         options={MEDIA_OPTS}
         value={nav.mediaTypeFilter ?? 'all'}
         onChange={(v) => nav.setMediaTypeFilter(v === 'all' ? undefined : v)}
-        className={`${drawer ? 'inline-flex' : 'hidden lg:inline-flex'} bg-zinc-100 dark:bg-zinc-800/80`}
+        className={`${drawer ? 'inline-flex' : 'max-lg:hidden!'} bg-zinc-100 dark:bg-zinc-800/80`}
       />
       <button
         type="button" onClick={() => nav.setMinRating(nav.minRating >= 4 ? 0 : 4)}
@@ -258,11 +258,11 @@ export const TopBar: React.FC = () => {
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 flex-1 justify-end">
+      <div className="flex flex-wrap items-center gap-2 flex-1 max-sm:basis-full justify-end">
         <SegmentedControl
           value={nav.searchMode}
           onChange={nav.changeSearchMode}
-          className="bg-zinc-100 dark:bg-zinc-800/80 shrink-0"
+          className="bg-zinc-100 dark:bg-zinc-800/80 shrink-0 max-sm:order-1"
           options={[
             { id: 'keyword', label: '关键词/OCR', title: '按文件名、城市、标签、人名、OCR 文字瞬时搜索' },
             { id: 'semantic', label: <><Sparkles className="w-3 h-3" />AI语义</>, title: '用自然语言描述画面内容（如 海边日落）进行 AI 语义搜图', activeClassName: 'bg-purple-600 text-white font-medium shadow-xs' },
@@ -271,7 +271,7 @@ export const TopBar: React.FC = () => {
 
         <form
           onSubmit={(e) => { e.preventDefault(); if (nav.searchMode === 'semantic') void nav.runSemanticSearch({ query: nav.searchInput }); }}
-          className="flex items-center gap-1.5 w-full sm:w-64 lg:w-72 px-2.5 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-transparent focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-zinc-900 transition-colors"
+          className="flex items-center gap-1.5 min-w-0 flex-1 max-sm:basis-[calc(100%-7rem)] sm:flex-none sm:w-64 lg:w-72 px-2.5 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-transparent focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-zinc-900 transition-colors"
         >
           <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0 pointer-events-none" />
           <input
@@ -301,11 +301,11 @@ export const TopBar: React.FC = () => {
           </button>
         )}
 
-        <DensitySelector density={nav.density} onChange={nav.setDensity} className="hidden sm:flex" />
+        <DensitySelector density={nav.density} onChange={nav.setDensity} className="max-sm:hidden!" />
 
         <button
           type="button" onClick={() => setMobileFiltersOpen((v) => !v)} aria-expanded={mobileFiltersOpen} aria-label="展开或收起筛选与视图选项"
-          className={`xl:hidden flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+          className={`xl:hidden max-sm:order-1 flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
             mobileFiltersOpen || activeFilterCount > 0
               ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
               : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
@@ -320,9 +320,9 @@ export const TopBar: React.FC = () => {
             <Upload className="w-3.5 h-3.5" />导入
           </button>
         )}
-        <button type="button" onClick={ov.openExportForCurrentView} title="导出当前视图" className="hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
+        {nav.totalCount > 0 && <button type="button" onClick={ov.openExportForCurrentView} title="导出当前视图" className="hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
           <Download className="w-3.5 h-3.5" />导出
-        </button>
+        </button>}
         {catalog.canEdit && (
           <button type="button" onClick={catalog.scanAll} title="增量扫描新增照片" className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
             <RefreshCw className="w-4 h-4" />

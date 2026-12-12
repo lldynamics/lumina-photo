@@ -327,7 +327,7 @@ export function registerTimelineRoutes(
       });
       if (!isGlobalAdmin(req)) return base;
       const retained = await scanRetainedBackupsInLibraries(db, null, 0, getUnlockedFolderKeys(req));
-      return { ...base, retainedBytes: retained.retainedBytes, retainedDirCount: retained.retainedDirCount };
+      return { ...base, retainedBytes: retained.retainedBytes, retainedDirCount: retained.retainedDirCount, unverifiedOriginals: retained.unverifiedOriginals };
     },
   );
 

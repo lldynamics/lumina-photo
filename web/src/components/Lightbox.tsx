@@ -55,6 +55,7 @@ import type {
   TagItem,
 } from '../lib/types';
 import { LightboxCropOverlay } from './LightboxCropOverlay';
+import { LightboxActions } from './lightbox/LightboxActions';
 import { LightboxFaceOverlay } from './lightbox/LightboxFaceOverlay';
 import { LightboxInfoDrawer } from './lightbox/LightboxInfoDrawer';
 import { LightboxShortcutsOverlay } from './lightbox/LightboxShortcutsOverlay';
@@ -613,13 +614,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
       className="fixed inset-0 z-50 text-white flex select-none"
     >
       <div className="relative flex-1 flex flex-col min-w-0">
-        <div className="flex items-center justify-between px-4 py-3 bg-gradient-to-b from-black/75 to-transparent z-20">
+        <div className="relative flex items-center justify-between gap-2 px-3 py-2 lg:px-4 lg:py-3 bg-gradient-to-b from-black/75 to-transparent z-20">
           <div className="flex items-center gap-3 min-w-0">
-            <button type="button" onClick={onClose} className={ICON_BTN} title="关闭 (Esc)">
+            <button type="button" onClick={onClose} className={`${ICON_BTN} shrink-0 max-lg:w-11 max-lg:h-11 grid place-items-center`} aria-label="关闭照片" title="关闭 (Esc)">
               <X className="w-5 h-5" />
             </button>
             <div className="min-w-0">
-              <div className="text-sm font-medium truncate">{currentItem.filename}</div>
+              <div className="text-sm font-medium truncate" title={currentItem.filename}>{currentItem.filename}</div>
               <div className="text-[11px] text-zinc-400 truncate">
                 {formatCaptureDate(detail ?? currentItem)}
                 {(detail?.locationName ?? currentItem.locationName) && ` · ${detail?.locationName ?? currentItem.locationName}`}
@@ -629,7 +630,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <LightboxActions key={currentItem.id}>
             {currentItem.mediaType === 'photo' && (
               <>
                 {currentItem.hasLivePhoto && (
@@ -701,7 +702,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       type="button"
                       disabled={editBusy}
                       onClick={() => { setSlideshowPlaying(false); setPlayingLive(false); setCropModeOpen((v) => !v); }}
-                      className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors disabled:opacity-40 ${
+                      className={`px-2.5 py-1.5 rounded-full text-xs font-medium hidden md:flex items-center gap-1 transition-colors disabled:opacity-40 ${
                         cropModeOpen ? 'bg-sky-600 text-white' : 'bg-white/10 hover:bg-white/20 text-white'
                       }`}
                       title="裁剪、翻转与画幅比例 (C)"
@@ -718,7 +719,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                         title="无损恢复至首次旋转/裁剪前的最初原图"
                       >
                         <History className="w-3.5 h-3.5" />
-                        <span className="hidden lg:inline">还原原图</span>
+                        <span>还原原图</span>
                       </button>
                     )}
                   </>
@@ -734,10 +735,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
             {!shareToken && !readOnly && (
               <>
-                <button type="button" onClick={() => void applySingleUpdate({ isFavorite: !isFav })} className={ICON_BTN} title="收藏 (F)">
+                <button type="button" onClick={() => void applySingleUpdate({ isFavorite: !isFav })} className={`hidden md:block ${ICON_BTN}`} title="收藏 (F)">
                   <Heart className={`w-4 h-4 ${isFav ? 'text-rose-500 fill-rose-500' : 'text-white'}`} />
                 </button>
-                <button type="button" onClick={() => void applyBatch('trash')} className="p-2 rounded-full bg-white/10 hover:bg-rose-600 transition-colors" title="移入回收站 (X)">
+                <button type="button" onClick={() => void applyBatch('trash')} className="hidden md:block p-2 rounded-full bg-white/10 hover:bg-rose-600 transition-colors" title="移入回收站 (X)">
                   <Trash2 className="w-4 h-4" />
                 </button>
               </>
@@ -794,14 +795,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors text-white ${
                     liveDownloadOpen ? 'bg-white/25' : 'bg-white/10 hover:bg-white/20'
                   }`}
-                  title="下载实况照片（支持打包原图+视频套装）"
+                  aria-expanded={liveDownloadOpen} title="下载实况照片（支持打包原图+视频套装）"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">下载实况</span>
                   <ChevronDown className="w-3 h-3 opacity-80" />
                 </button>
                 {liveDownloadOpen && (
-                  <div className="absolute right-0 mt-2 w-64 rounded-xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl p-1.5 z-40 text-xs text-zinc-200">
+                  <div className="absolute right-0 max-lg:fixed max-lg:inset-x-4 max-lg:top-40 max-lg:w-auto mt-2 w-64 rounded-xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl p-1.5 z-40 text-xs text-zinc-200">
                     <a
                       href={mediaLiveBundleUrl(currentItem.id, shareToken)}
                       onClick={() => setLiveDownloadOpen(false)}
@@ -857,13 +858,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
               <button
                 type="button"
                 onClick={() => setInfoOpen((v) => !v)}
-                className={`p-2 rounded-full transition-colors ${infoOpen ? 'bg-blue-600 text-white' : 'bg-white/10 hover:bg-white/20'}`}
+                className={`${readOnly ? '' : 'hidden md:block'} p-2 rounded-full transition-colors ${infoOpen ? 'bg-blue-600 text-white' : 'bg-white/10 hover:bg-white/20'}`}
                 title="照片信息与整理 (I)"
               >
                 <Info className="w-4 h-4" />
               </button>
             )}
-          </div>
+          </LightboxActions>
         </div>
 
         {slideshowPlaying && currentItem.mediaType === 'photo' && !playingLive && (
@@ -1144,7 +1145,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
         {!shareToken && (
           <div className="px-4 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 max-[460px]:mx-auto">
               {!readOnly ? (
                 STARS.map((star) => (
                   <button
@@ -1169,7 +1170,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             </div>
 
             {!readOnly && (
-              <div className="flex md:hidden items-center gap-1.5">
+              <div className="flex md:hidden items-center justify-between w-full min-[460px]:w-auto gap-1.5">
                 {[
                   { show: true, label: isFav ? '取消收藏' : '收藏', cls: isFav ? 'bg-rose-500/25 text-rose-400' : 'bg-white/10 text-zinc-200', icon: <Heart className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />, onClick: () => void applySingleUpdate({ isFavorite: !isFav }) },
                   { show: true, label: isOrg ? '移回待整理' : '标记已整理', cls: isOrg ? 'bg-emerald-500/25 text-emerald-400' : 'bg-white/10 text-zinc-200', icon: <CheckCircle2 className="w-4 h-4" />, onClick: () => void applySingleUpdate({ isOrganized: !isOrg }) },
@@ -1177,7 +1178,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   { show: true, label: '整理与相册目录', cls: 'bg-white/10 text-zinc-200', icon: <FolderOpen className="w-4 h-4" />, onClick: () => setInfoOpen(true) },
                   { show: true, label: '移入回收站', cls: 'bg-rose-600/25 text-rose-400', icon: <Trash2 className="w-4 h-4" />, onClick: () => void applyBatch('trash') },
                 ].filter((b) => b.show).map((b) => (
-                  <button key={b.label} type="button" onClick={b.onClick} aria-label={b.label} className={`p-2 rounded-full transition-colors ${b.cls}`}>
+                  <button key={b.label} type="button" onClick={b.onClick} aria-label={b.label} className={`p-3.5 rounded-full transition-colors ${b.cls}`}>
                     {b.icon}
                   </button>
                 ))}

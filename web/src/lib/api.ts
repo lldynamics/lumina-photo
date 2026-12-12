@@ -135,6 +135,7 @@ export const api = {
   getLibraries: (signal?: AbortSignal) => apiGet<{ libraries: Library[] }>('/api/libraries', signal),
   addLibrary: (rootPath: string, name?: string) => apiPost<{ library: Library }>('/api/libraries', { rootPath, name }),
   deleteLibrary: (id: number) => apiDelete<{ ok: boolean }>(`/api/libraries/${id}`),
+  verifyLibraryIndex: (id: number) => apiPost<{ ok: boolean }>(`/api/libraries/${id}/scan?verifyIndex=1`),
   scanLibrary: (id: number, forcePrune = false) => apiPost<{ ok: boolean }>(`/api/libraries/${id}/scan${forcePrune ? '?forcePrune=1' : ''}`),
   scanAll: () => apiPost<{ ok: boolean }>('/api/libraries/scan-all'),
 
@@ -148,8 +149,8 @@ export const api = {
     decodeThumbBatchBinary(await apiGetBinary(`/api/media/thumbs/sm-batch?ids=${ids.join(',')}`, signal)),
   getBucketMedia: (bucket: string, filter: MediaFilterParams, signal?: AbortSignal, page: { offset?: number; cursor?: string; direction?: 'prev' | 'next' } = {}) =>
     apiGet<{ bucket: string; items: MediaItem[]; nextCursor: string | null }>(`/api/timeline/bucket/${encodeURIComponent(bucket)}${appendQuery(filter, page)}`, signal),
-  getTimelineSelection: (filter: MediaFilterParams, range?: [string, string], signal?: AbortSignal) =>
-    apiGet<{ buckets: Array<{ bucket: string; ids: number[] }> }>(`/api/timeline/selection${appendQuery(filter, range ? { firstBucket: range[0], lastBucket: range[1] } : {})}`, signal),
+  getTimelineSelection: (filter: MediaFilterParams, range?: [string, string], signal?: AbortSignal, groupBy: 'month' | 'day' = 'month') =>
+    apiGet<{ buckets: Array<{ bucket: string; ids: number[] }> }>(`/api/timeline/selection${appendQuery(filter, { groupBy, firstBucket: range?.[0], lastBucket: range?.[1] })}`, signal),
   getDuplicates: (signal?: AbortSignal) => apiGet<{ groups: DuplicateGroup[] }>('/api/timeline/duplicates', signal),
   getSimilar: (maxDistance = 8, signal?: AbortSignal) =>
     apiGet<{ groups: SimilarGroup[]; missingPhashCount: number; coverage: SimilarSearchCoverage }>(`/api/timeline/similar?maxDistance=${maxDistance}`, signal),
@@ -279,10 +280,13 @@ export const api = {
   cancelBackup: () => apiPost<{ ok: boolean }>('/api/backup/cancel', {}),
   createBackup: () => apiPost<{ backup: BackupArchiveItem; summary: BackupSummaryResponse }>('/api/backup/create', {}),
   deleteBackup: (filename: string) => apiDelete<{ ok: boolean; summary: BackupSummaryResponse }>(`/api/backup/${encodeURIComponent(filename)}`),
-  restoreBackupByFilename: (filename: string) => apiPost<BackupRestoreResult>('/api/backup/restore', { filename, confirm: true }),
-  restoreBackupFromFile: async (file: File) => {
+  restoreBackupByFilename: (filename: string, preview = false, splitPeople = false) =>
+    apiPost<BackupRestoreResult>('/api/backup/restore', { filename, confirm: !preview, preview, splitPeople }),
+  restoreBackupFromFile: async (file: File, preview = false, splitPeople = false) => {
     const fd = new FormData();
-    fd.append('confirm', '1'); fd.append('file', file, file.name);
+    fd.append(preview ? 'preview' : 'confirm', '1');
+    if (splitPeople) fd.append('splitPeople', '1');
+    fd.append('file', file, file.name);
     return handleResponse<BackupRestoreResult>(await galleryFetch('/api/backup/restore', { method: 'POST', body: fd, credentials: 'same-origin' }));
   },
 

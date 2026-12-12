@@ -582,6 +582,10 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
     });
     assert.equal(runRes.statusCode, 200);
     assert.equal(runRes.json().importedCount, 1);
+    // The next case requires a quiescent catalog. Finish the previous import's
+    // background writes before taking a snapshot, without retrying a failed merge.
+    await autoIngest.stopAll();
+    await scanner.processPendingThumbnails();
     assert.equal(
       fs.existsSync(path.join(libDir, 'ImportRenamed', 'fresh_arrival.jpg')),
       true,
@@ -634,7 +638,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
       url: '/api/backup/restore',
       payload: { filename: 'case-conflict-restore.zip', confirm: true },
     });
-    assert.equal(restoreRes.statusCode, 200);
+    assert.equal(restoreRes.statusCode, 200, restoreRes.body);
 
     // Must still be able to unlock Vault without hitting 503 duplicate-rule conflict!
     const unlockAfterRestore = await app.inject({

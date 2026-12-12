@@ -111,12 +111,12 @@ export const Sidebar: React.FC = () => {
             <Upload className="w-3.5 h-3.5" />导入照片(查重)
           </button>
         )}
-        <button
+        {nav.totalCount > 0 && <button
           type="button" onClick={() => { ov.openExportForCurrentView(); onCloseMobile(); }}
-          className={`${catalog.canEdit ? 'px-3' : 'flex-1 justify-center'} py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center gap-1 transition-colors`}
+          className={`sm:hidden ${catalog.canEdit ? 'px-3' : 'flex-1 justify-center'} py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center gap-1 transition-colors`}
         >
           <Download className="w-3.5 h-3.5" />导出
-        </button>
+        </button>}
       </div>
 
       <div className="flex-1 overflow-y-auto px-3 py-3 space-y-5">

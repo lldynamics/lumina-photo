@@ -55,7 +55,7 @@ import {
   getUnlockedFolderKeys,
   isMediaIdLockedForRequest,
 } from '../media/folderPrivacy.js';
-import { computeQuickHash, fileIdentity } from '../media/hash.js';
+import { computeQuickHash, fileIdentity, fileRevision } from '../media/hash.js';
 import { deleteCachedThumbs, getSmallThumbPath } from '../media/imagePipeline.js';
 import {
   normalizeCropRect,
@@ -106,18 +106,27 @@ function rememberEditedOriginal(
   db: DatabaseSync,
   id: number,
   libraryId: number,
+  root: string,
   relPath: string,
   edit: { originalBackup: string; inputHash: string; outputHash: string },
 ) {
   const backup = path.posix.join(path.posix.dirname(relPath), edit.originalBackup.split(path.sep).join('/'));
-  db.prepare(
+  const master = db.prepare(
     `INSERT INTO edit_originals (media_id, backup_library_id, backup_rel_path, original_sha256, edited_sha256) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(media_id) DO UPDATE SET
        backup_library_id = CASE WHEN edited_sha256 = ? THEN backup_library_id ELSE excluded.backup_library_id END,
        backup_rel_path = CASE WHEN edited_sha256 = ? THEN backup_rel_path ELSE excluded.backup_rel_path END,
        original_sha256 = CASE WHEN edited_sha256 = ? THEN original_sha256 ELSE excluded.original_sha256 END,
-       edited_sha256 = excluded.edited_sha256`,
-  ).run(id, libraryId, backup, edit.inputHash, edit.outputHash, edit.inputHash, edit.inputHash, edit.inputHash);
+       edited_sha256 = excluded.edited_sha256 RETURNING backup_rel_path, backup_library_id`,
+  ).get(id, libraryId, backup, edit.inputHash, edit.outputHash, edit.inputHash, edit.inputHash, edit.inputHash);
+  // Only a successful subsequent edit can prove that its own snapshot is intermediate.
+  if (master && (master.backup_rel_path !== backup || master.backup_library_id !== libraryId)) {
+    const dir = path.posix.dirname(backup);
+    const stat = fs.lstatSync(path.join(root, dir), { bigint: true, throwIfNoEntry: false });
+    if (stat?.isDirectory()) {
+      db.prepare('INSERT OR REPLACE INTO superseded_edits VALUES (?, ?, ?)').run(libraryId, dir, fileRevision(stat));
+    }
+  }
 }
 
 export function registerMediaRoutes(
@@ -1018,8 +1027,8 @@ export function registerMediaRoutes(
     const { id, allowed, info, absPath } = target;
     return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath)], async () => {
       const rot = await rotatePhotoFile(absPath, info.ext, angle as 90 | 180 | 270);
-      rememberEditedOriginal(db, id, info.libraryId, info.relPath, rot);
-      await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rot, orientation: 1, fullHash: rot.outputHash } }, ai);
+      rememberEditedOriginal(db, id, info.libraryId, info.rootPath, info.relPath, rot);
+      await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rot, orientation: 1, fullHash: rot.outputHash }, faceTransform: { rotate: angle } }, ai);
       return { media: getMediaDetail(db, id, allowed)!, originalBackup: rot.originalBackup, rotatedAngle: angle };
     });
   });
@@ -1051,7 +1060,7 @@ export function registerMediaRoutes(
     if (saveMode === 'replace') {
       return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath)], async () => {
         const edited = await transformPhotoFile(absPath, info.ext, transformOpts);
-        rememberEditedOriginal(db, id, info.libraryId, info.relPath, edited);
+        rememberEditedOriginal(db, id, info.libraryId, info.rootPath, info.relPath, edited);
         await refreshEditedPhotoIndex(
           db, cfg,
           { media: info, absPath, edit: { ...edited, orientation: 1, fullHash: edited.outputHash }, faceTransform: transformOpts },

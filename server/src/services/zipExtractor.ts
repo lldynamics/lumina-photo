@@ -1,12 +1,16 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { Transform } from 'node:stream';
+import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 
 const MAX_ZIP_CD_BYTES = 64 * 1024 * 1024;
 const MAX_RESTORE_ENTRY_BYTES = 2 * 1024 * 1024 * 1024;
+
+export function restorableSize(bytes: number) {
+  return Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= MAX_RESTORE_ENTRY_BYTES;
+}
 
 function createZipValidationTransform(maxBytes: number, expectedSize: number, expectedCrc: number): Transform {
   let written = 0;
@@ -29,7 +33,7 @@ function createZipValidationTransform(maxBytes: number, expectedSize: number, ex
 }
 
 /** Pure-Node ZIP central directory parser + Deflate/Store extractor for a single entry. */
-export async function extractZipEntryToFile(zipPath: string, targetName: string, destPath: string): Promise<boolean> {
+export async function extractZipEntryToFile(zipPath: string, targetName: string, destPath: string | null, signal?: AbortSignal): Promise<boolean> {
   const fh = await fsPromises.open(zipPath, 'r');
   try {
     const fileSize = (await fh.stat()).size;
@@ -108,7 +112,7 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
       if (entryName === targetName || path.posix.basename(entryName) === targetName) {
         if (found) throw new Error('ZIP 中存在多个同名数据库条目');
         if ((flags & 1) !== 0) throw new Error('不支持加密的 ZIP 条目');
-        if (!Number.isSafeInteger(compSize) || !Number.isSafeInteger(uncompSize) || !Number.isSafeInteger(localHeaderOffset) || uncompSize > MAX_RESTORE_ENTRY_BYTES) {
+        if (!Number.isSafeInteger(compSize) || !restorableSize(uncompSize) || !Number.isSafeInteger(localHeaderOffset)) {
           throw new Error('ZIP 条目大小或偏移无效');
         }
         found = { method: compMethod, compSize, uncompSize, crc, flags, name: entryName, localOffset: localHeaderOffset };
@@ -138,19 +142,21 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
 
     if (found.compSize === 0) {
       if (found.uncompSize !== 0 || found.crc !== 0) throw new Error('ZIP 空条目校验失败');
-      await fsPromises.writeFile(destPath, Buffer.alloc(0));
+      if (destPath) await fsPromises.writeFile(destPath, Buffer.alloc(0));
       return true;
     }
 
     const srcStream = fs.createReadStream(zipPath, { fd: fh.fd, autoClose: false, start: dataStart, end: dataEnd - 1 });
-    const outStream = fs.createWriteStream(destPath);
+    const outStream = destPath ? fs.createWriteStream(destPath) : new Writable({
+      write(_chunk, _encoding, done) { done(); },
+    });
     try {
       const validator = createZipValidationTransform(MAX_RESTORE_ENTRY_BYTES, found.uncompSize, found.crc);
-      if (found.method === 0) await pipeline(srcStream, validator, outStream);
-      else await pipeline(srcStream, zlib.createInflateRaw(), validator, outStream);
+      if (found.method === 0) await pipeline(srcStream, validator, outStream, { signal });
+      else await pipeline(srcStream, zlib.createInflateRaw(), validator, outStream, { signal });
       return true;
     } catch (error) {
-      await fsPromises.rm(destPath, { force: true }).catch(() => {});
+      if (destPath) await fsPromises.rm(destPath, { force: true }).catch(() => {});
       throw error;
     }
   } finally {

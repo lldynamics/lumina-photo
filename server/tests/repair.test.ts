@@ -1016,6 +1016,21 @@ describe('Originals, curation, shares and paging', () => {
       assert.deepEqual(db.prepare('SELECT p.name FROM people p JOIN media_faces f ON p.id=f.person_id WHERE f.media_id=? ORDER BY p.name')
         .all(id).map(row => row.name), ['Alice', 'Bob']);
     }
+    const [a, b] = db.prepare('SELECT id FROM people ORDER BY name').all().map(p => Number(p.id));
+    await post('/api/people/merge', { sourcePersonIds: [b], targetPersonId: a });
+    const payload = { filename: archive, confirm: true };
+    const preview = await post('/api/backup/restore', { filename: archive, preview: true });
+    assert.equal(preview.personConflicts, 1);
+    assert.equal(preview.safetyBackupFilename, '');
+    const keep = await post('/api/backup/restore', payload);
+    assert.equal(keep.skippedFaces, 2);
+    assert.equal(keep.matchedFaces, 2);
+    assert.equal(keep.preservedFaces, 2);
+    assert.equal(db.prepare('SELECT COUNT(DISTINCT person_id) n FROM media_faces').get()?.n, 1);
+    const split = await post('/api/backup/restore', { ...payload, splitPeople: true });
+    assert.equal(split.restoredFaces, 2);
+    assert.equal(split.preservedFaces, 0);
+    assert.deepEqual(db.prepare('SELECT name FROM people ORDER BY name').all().map(p => p.name), ['Alice', 'Bob']);
   });
 
   it('keeps prior AI curation pending when a reindex cannot read the photo', async () => {

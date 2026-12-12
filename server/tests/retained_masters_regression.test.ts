@@ -141,24 +141,142 @@ test('storage cleanup rechecks master registrations after enumerating candidate 
   const id = Number(db.prepare('SELECT id FROM media WHERE library_id=?').get(libraryId)?.id);
   const edit = await post(`/api/media/${id}/rotate`, { angle: 90 });
   const record = db.prepare('SELECT * FROM edit_originals WHERE media_id=?').get(id)!;
-  db.prepare('DELETE FROM edit_originals WHERE media_id=?').run(id);
+  const second = await post(`/api/media/${id}/rotate`, { angle: 90 });
+  const updated = db.prepare('SELECT * FROM edit_originals WHERE media_id=?').get(id)!;
 
   const withoutWatch = scanner.withWatchSuppressed.bind(scanner);
   const interposed = t.mock.method(
     scanner,
     'withWatchSuppressed',
     (...args: Parameters<typeof scanner.withWatchSuppressed>) => {
-      db.prepare('INSERT INTO edit_originals VALUES (?, ?, ?, ?, ?)').run(
-        record.media_id, record.backup_library_id, record.backup_rel_path, record.original_sha256, record.edited_sha256,
-      );
+      db.prepare('UPDATE edit_originals SET backup_rel_path=? WHERE media_id=?').run(second.originalBackup, id);
       return withoutWatch(...args);
     },
   );
   const result = await post('/api/timeline/storage/clean-retained');
   interposed.mock.restore();
+  db.prepare('UPDATE edit_originals SET backup_rel_path=? WHERE media_id=?').run(record.backup_rel_path, id);
+  assert.equal(updated.backup_rel_path, record.backup_rel_path);
   assert.equal(result.cleanedCount, 0);
   assert.equal(result.errors.length, 1);
   assert.deepEqual(await fs.readFile(path.join(library, edit.originalBackup)), original);
   await post(`/api/media/${id}/revert-original`);
   assert.deepEqual(await fs.readFile(path.join(library, 'photo.jpg')), original);
+});
+
+test('unverified originals survive detach, verified backup relinks the master after a new scan', async t => {
+  const { root, db, app, register, post } = await fixture(t);
+  const library = path.join(root, 'library');
+  const file = path.join(library, 'photo.jpg');
+  const before = await createPhoto(file);
+  const lib = await register(library);
+  const photo = () => Number(db.prepare('SELECT id FROM media').get()!.id);
+  await post(`/api/media/${photo()}/rotate`, { angle: 90 });
+  const { filename } = (await post('/api/backup/create')).backup;
+  assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${lib}` })).statusCode, 200);
+  await register(library);
+  const storage = (await app.inject('/api/timeline/storage')).json();
+  assert.equal(storage.retainedDirCount, 0);
+  assert.equal(storage.unverifiedOriginals.length, 1);
+  assert.equal((await post('/api/timeline/storage/clean-retained')).cleanedCount, 0);
+  const result = await post('/api/backup/restore', { filename, confirm: true });
+  assert.equal(result.restoredOriginals, 1);
+  assert.equal((await app.inject('/api/timeline/storage')).json().unverifiedOriginals.length, 0);
+  await post(`/api/media/${photo()}/revert-original`);
+  assert.deepEqual(await fs.readFile(file), before);
+});
+
+test('an accepted concurrent change aborts the merge and survives', async t => {
+  const { root, db, app, register, post } = await fixture(t);
+  const library = path.join(root, 'library');
+  await createPhoto(path.join(library, 'photo.jpg'));
+  await register(library);
+  const id = Number(db.prepare('SELECT id FROM media').get()!.id);
+  const { filename } = (await post('/api/backup/create')).backup;
+  const rename = fs.rename;
+  const hook = t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+    await rename(...args);
+    if (path.basename(String(args[1])).startsWith('pre-restore-')) {
+      const saved = await app.inject({ method: 'PATCH', url: `/api/media/${id}`, payload: { notes: 'during merge' } });
+      assert.equal(saved.statusCode, 200);
+    }
+  });
+  const response = await app.inject({ method: 'POST', url: '/api/backup/restore', payload: { filename, confirm: true } });
+  hook.mock.restore();
+  assert.equal(response.statusCode, 409, response.body);
+  assert.equal(db.prepare('SELECT notes FROM media').get()!.notes, 'during merge');
+  assert.equal((await post('/api/backup/restore', { filename, confirm: true })).ok, true);
+});
+
+test('copy refuses an externally replaced file until scan updates the indexed revision', async t => {
+  const { root, db, register, post, scanner } = await fixture(t);
+  const library = path.join(root, 'library');
+  const file = path.join(library, 'photo.jpg');
+  await createPhoto(file);
+  await fs.mkdir(path.join(library, 'dest'));
+  const lib = await register(library);
+  await scanner.processPendingThumbnails();
+  const copy = () => post('/api/media/move-to-folder', {
+    mediaIds: [Number(db.prepare('SELECT id FROM media WHERE rel_path=?').get('photo.jpg')!.id)],
+    targetLibraryId: lib, targetFolderPath: 'dest', mode: 'copy',
+  });
+  await sharp({ create: { width: 64, height: 72, channels: 3, background: 'blue' } }).jpeg().toFile(file);
+  const denied = await copy();
+  assert.equal(denied.copiedCount, 0);
+  assert.match(denied.errors[0], /重新扫描/);
+  assert.deepEqual(await fs.readdir(path.join(library, 'dest')), []);
+  await scanner.queueLibraryScan(lib);
+  assert.equal((await copy()).copiedCount, 1);
+  await scanner.queueLibraryScan(lib);
+  const pair = () => db.prepare('SELECT COUNT(*) n FROM media WHERE width=64 AND height=72 GROUP BY quick_hash').get()?.n;
+  assert.equal(pair(), 2);
+  db.prepare("UPDATE media SET quick_hash='stale', width=123, notes='keep' WHERE folder_path='dest'").run();
+  assert.equal(pair(), 1);
+  await post(`/api/libraries/${lib}/scan?verifyIndex=1`);
+  await scanner.queueLibraryScan(lib);
+  assert.equal(pair(), 2);
+  assert.equal(db.prepare("SELECT notes FROM media WHERE folder_path='dest'").get()?.notes, 'keep');
+});
+
+test('a changed master stays unbound after preview, merge and cleanup', async t => {
+  const { root, db, app, register, post } = await fixture(t);
+  const library = path.join(root, 'library');
+  await createPhoto(path.join(library, 'photo.jpg'));
+  const lib = await register(library);
+  const id = db.prepare('SELECT id FROM media').get()!.id;
+  const edit = await post(`/api/media/${id}/rotate`, { angle: 180 });
+  const master = path.join(library, edit.originalBackup);
+  const { filename } = (await post('/api/backup/create')).backup;
+  await app.inject({ method: 'DELETE', url: `/api/libraries/${lib}` });
+  await fs.writeFile(master, 'changed by another application');
+  await register(library);
+  for (const preview of [true, false]) {
+    const result = await post('/api/backup/restore', { filename, preview, confirm: !preview });
+    assert.equal(result.skippedOriginals, 1);
+    assert.equal(result.restoredOriginals, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM edit_originals').get()!.n, 0);
+  }
+  assert.equal((await post('/api/timeline/storage/clean-retained')).cleanedCount, 0);
+  assert.equal(await fs.readFile(master, 'utf8'), 'changed by another application');
+});
+
+test('all quick rotation angles map a named face and an inverse rotation restores its box', async t => {
+  const { root, db, register, post } = await fixture(t);
+  const library = path.join(root, 'library');
+  await createPhoto(path.join(library, 'photo.jpg'));
+  await register(library);
+  const id = db.prepare('SELECT id FROM media').get()!.id;
+  const person = db.prepare("INSERT INTO people(name,created_at,updated_at) VALUES('Alice','now','now')").run().lastInsertRowid;
+  db.prepare("INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at) VALUES (?,?,0.1,0.25,0.3,0.2,1,?,'now')")
+    .run(id, person, Buffer.alloc(512));
+  for (const [angle, x, y] of [[90, 0.55, 0.1], [180, 0.6, 0.55], [270, 0.25, 0.6]]) {
+    for (const [turn, left, top] of [[angle, x, y], [360 - angle, 0.1, 0.25]]) {
+      const result = await post(`/api/media/${id}/rotate`, { angle: turn });
+      assert.equal(result.media.faces[0].personName, 'Alice');
+      const box = db.prepare('SELECT box_x,box_y,person_id FROM media_faces WHERE media_id=?').get(id)!;
+      assert.equal(box.person_id, person);
+      assert.ok(Math.abs(Number(box.box_x) - left) < 1e-6);
+      assert.ok(Math.abs(Number(box.box_y) - top) < 1e-6);
+    }
+  }
 });

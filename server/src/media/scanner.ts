@@ -79,6 +79,7 @@ interface ExistingMediaSummary {
 
 interface ScanOptions {
   forcePrune?: boolean;
+  verifyIndex?: boolean;
   beforeScan?: () => boolean | Promise<boolean>;
   changedPaths?: string[];
 }
@@ -891,6 +892,13 @@ export class ScanManager extends EventEmitter {
       );
     };
 
+    // Older copies can have the destination's current revision but the source's
+    // stale hash and dimensions. Repair these without invalidating named faces.
+    const repairIndex = opts?.verifyIndex ? this.db.prepare(`
+      UPDATE media SET quick_hash=?, full_hash=NULL, width=COALESCE(?,width),
+        height=COALESCE(?,height), orientation=COALESCE(?,orientation), updated_at=?
+      WHERE id=? AND library_id=? AND rel_path=? AND indexed_file_revision=?
+        AND updated_at=? AND deleted_at IS NULL`) : null;
     const legacyDates: Array<{ id: number; file: DiscoveredFile }> = [];
     const seenRelPaths = new Set<string>();
     const changedMotions: PairedDiscoveredFile[] = [];
@@ -1008,6 +1016,20 @@ export class ScanManager extends EventEmitter {
               if (!current?.isFile() || fileRevision(current) !== revision) continue;
             }
             if (samePrimary) {
+              if (repairIndex && prev.fileRevision === revision) {
+                const actual = await computeQuickHash(f.absPath, prev.fileSize).catch(() => null);
+                if (actual && actual !== prev.quickHash) {
+                  const meta = await extractMediaMetadata(f.absPath, f.classified.ext, f.classified.mediaType, f.stat).catch(() => null);
+                  const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
+                  if (!meta || !current?.isFile() || fileRevision(current) !== revision || !stillMounted()) continue;
+                  const now = new Date().toISOString();
+                  if (repairIndex.run(actual, meta.width, meta.height, meta.orientation, now,
+                      prev.id, libraryId, f.relPath, revision, prev.updatedAt).changes) {
+                    prev.updatedAt = now;
+                    this.state.updatedFiles++;
+                  }
+                }
+              }
               // Keep the relationship during a partial scan. Only confirmed cleanup can drop an absent motion file.
               if (!prev.liveSplit && prev.livePhotoRelPath && !f.livePhotoRelPath && !independentMovies.has(prev.livePhotoRelPath) && (!opts?.forcePrune || reconnect || failedDirs.length)) {
                 f.livePhotoRelPath = prev.livePhotoRelPath;

@@ -22,7 +22,7 @@ try {
     DELETE FROM media_embeddings;
     DELETE FROM import_receipts;
     DELETE FROM folder_move_journal;
-    DELETE FROM edit_originals;
+    DELETE FROM superseded_edits;
     DELETE FROM users;
     DELETE FROM shares;
     DELETE FROM revoked_sessions;

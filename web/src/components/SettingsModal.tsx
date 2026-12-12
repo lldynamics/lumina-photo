@@ -77,7 +77,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenFolderPrivacy, onJumpToFolder, onFolderTreesUpdated, onAuthUpdated,
   onLogout, onRestored, onNotify,
 }) => {
+  const selectedTab = React.useRef<HTMLButtonElement>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  useEffect(() => {
+    if (!open) return;
+    const reveal = () => selectedTab.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    reveal();
+    window.addEventListener('resize', reveal);
+    return () => window.removeEventListener('resize', reveal);
+  }, [activeTab, open]);
   const [customTileDraft, setCustomTileDraft] = useState(preferences.mapCustomTileUrl);
   const [customTileError, setCustomTileError] = useState<string | null>(null);
 
@@ -113,7 +121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       badge: authStatus?.hasPasscode || authStatus?.hasUsers ? <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" /> : null,
     },
     { id: 'lan', label: '局域网与扫码', subtitle: '手机直连与远程访问', icon: <Wifi className="w-4 h-4 text-sky-500" /> },
-    { id: 'backup', label: '备份与合并', subtitle: '整理数据快照与回滚', icon: <DatabaseBackup className="w-4 h-4 text-teal-500" />, adminOnly: true },
+    { id: 'backup', label: '备份与合并', subtitle: '整理数据快照与合并', icon: <DatabaseBackup className="w-4 h-4 text-teal-500" />, adminOnly: true },
     { id: 'appearance', label: '外观与偏好', subtitle: '主题 / 地图底图 / 幻灯片', icon: <Palette className="w-4 h-4 text-purple-500" /> },
   ];
   const navItems = allNavItems.filter((item) => !item.adminOnly || isAdmin);
@@ -155,7 +163,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <nav className="flex sm:flex-col gap-1 p-2 overflow-x-auto sm:overflow-y-auto">
             {navItems.map((item) => (
               <button
-                key={item.id} type="button" onClick={() => setActiveTab(item.id)}
+                key={item.id} ref={activeTab === item.id ? selectedTab : undefined}
+                aria-current={activeTab === item.id ? 'page' : undefined} type="button" onClick={() => setActiveTab(item.id)}
                 className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left transition-colors shrink-0 sm:shrink sm:w-full ${
                   activeTab === item.id
                     ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-2xs border border-zinc-200/80 dark:border-zinc-700/80'

@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import type { ScanManager } from '../media/scanner.js';
-import { createBackupArchive, getBackupSummary, restoreFromBackupZipFile, SAFE_BACKUP_NAME_RE } from '../services/backupService.js';
+import { MergeConflict, createBackupArchive, getBackupSummary, restoreFromBackupZipFile, SAFE_BACKUP_NAME_RE } from '../services/backupService.js';
 import type { BackupProgress } from '../types.js';
 import { isTruthyQueryFlag } from './routeUtils.js';
 
@@ -77,6 +77,7 @@ export function registerBackupRoutes(
   });
 
   app.delete<{ Params: { filename: string } }>('/api/backup/:filename', async (req, reply) => {
+    if (restoreInProgress) return reply.code(409).send({ error: '合并期间无法删除备份' });
     const fullPath = resolveLocalBackupPath(req.params.filename, reply);
     if (!fullPath) return;
     await fsPromises.rm(fullPath, { force: true });
@@ -90,6 +91,8 @@ export function registerBackupRoutes(
     try {
       let targetZipPath: string | null = null;
       let confirmed = false;
+      let preview = false;
+      let splitPeople = false;
 
       if (req.isMultipart()) {
         await fsPromises.mkdir(cfg.tmpDir, { recursive: true });
@@ -103,6 +106,8 @@ export function registerBackupRoutes(
         let fileCount = 0;
         for await (const part of req.parts()) {
           if (part.type === 'field') {
+            if (part.fieldname === 'preview') preview = isTruthyQueryFlag(String(part.value));
+            if (part.fieldname === 'splitPeople') splitPeople = isTruthyQueryFlag(String(part.value));
             if (part.fieldname === 'confirm') confirmed = isTruthyQueryFlag(String(part.value ?? '').trim());
           } else {
             fileCount++;
@@ -117,22 +122,24 @@ export function registerBackupRoutes(
           }
         }
       } else {
-        const body = (req.body ?? {}) as { filename?: string; confirm?: boolean };
+        const body = (req.body ?? {}) as { filename?: string; confirm?: boolean; preview?: boolean; splitPeople?: boolean };
         confirmed = body.confirm === true;
+        preview = body.preview === true;
+        splitPeople = body.splitPeople === true;
         if (body.filename) {
           targetZipPath = resolveLocalBackupPath(body.filename, reply, true);
           if (!targetZipPath) return;
         }
       }
 
-      if (!confirmed) return reply.code(400).send({ error: '恢复元数据需要传入 confirm: true 二次确认' });
+      if (!preview && !confirmed) return reply.code(400).send({ error: '恢复元数据需要传入 confirm: true 二次确认' });
       const zipStat = targetZipPath ? await fsPromises.stat(targetZipPath).catch(() => null) : null;
       if (!targetZipPath || !zipStat || zipStat.size === 0) {
         return reply.code(400).send({ error: '请提供有效的 .zip 备份文件或选择本地备份' });
       }
-      return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai, scanner);
+      return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai, scanner, { preview, splitPeople });
     } catch (err) {
-      return reply.code(400).send({ error: (err as Error).message || '恢复备份失败' });
+      return reply.code(err instanceof MergeConflict ? 409 : 400).send({ error: (err as Error).message || '恢复备份失败' });
     } finally {
       restoreInProgress = false;
       if (uploadedTmpZip) await fsPromises.rm(uploadedTmpZip, { force: true }).catch(() => {});

@@ -1,0 +1,193 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { toNumber } from '../db/connection.js';
+
+type RowRecord = Record<string, unknown>;
+
+function isFiniteEmbedding(raw: unknown): raw is Uint8Array {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < 4 || raw.byteLength % 4 !== 0 || raw.byteLength > 8192) {
+    return false;
+  }
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  for (let off = 0; off < raw.byteLength; off += 4) {
+    if (!Number.isFinite(view.getFloat32(off, true))) return false;
+  }
+  return true;
+}
+
+export function planPeople(db: DatabaseSync, faces: RowRecord[], media: Map<number, number>) {
+  const matches = new Map<RowRecord, { id: number | bigint; person_id: number | bigint | null }>();
+  const matchedFaceIds = new Set<number>();
+  const owners = new Map<number, Set<number>>();
+  const selLiveFaces = db.prepare('SELECT id, person_id, box_x, box_y, box_w, box_h FROM media_faces WHERE media_id = ?');
+  for (const bf of faces) {
+    const liveMediaId = media.get(toNumber(bf.media_id));
+    const oldPid = toNumber(bf.person_id);
+    if (!liveMediaId || !oldPid) continue;
+    const bx = Number(bf.box_x), by = Number(bf.box_y), bw = Number(bf.box_w), bh = Number(bf.box_h);
+    const bCx = bx + bw / 2;
+    const bCy = by + bh / 2;
+    const liveFaces = selLiveFaces.all(liveMediaId) as Array<{
+      id: number | bigint;
+      person_id: number | bigint | null;
+      box_x: number;
+      box_y: number;
+      box_w: number;
+      box_h: number;
+    }>;
+
+    let matchedLiveFace: (typeof liveFaces)[number] | null = null;
+    let bestDist = 0.12;
+    for (const lf of liveFaces) {
+      if (matchedFaceIds.has(toNumber(lf.id))) continue;
+      const dist = Math.hypot(bCx - (Number(lf.box_x) + Number(lf.box_w) / 2), bCy - (Number(lf.box_y) + Number(lf.box_h) / 2));
+      if (dist <= bestDist) {
+        bestDist = dist;
+        matchedLiveFace = lf;
+      }
+    }
+
+    if (!matchedLiveFace) continue;
+    matchedFaceIds.add(toNumber(matchedLiveFace.id));
+    matches.set(bf, matchedLiveFace);
+    const pid = toNumber(matchedLiveFace.person_id);
+    if (!pid) continue;
+    const group = owners.get(pid) ?? new Set<number>();
+    group.add(oldPid);
+    owners.set(pid, group);
+  }
+  const conflicts = new Set<number>();
+  const conflictingPeople = new Set<number>();
+  for (const [live, group] of owners) {
+    if (group.size < 2) continue;
+    conflicts.add(live);
+    for (const old of group) conflictingPeople.add(old);
+  }
+  return { matches, conflicts, conflictingPeople };
+}
+
+export function restorePeopleAndFaces(
+  db: DatabaseSync,
+  backupPeople: RowRecord[],
+  backupFaces: RowRecord[],
+  oldToLiveMediaId: Map<number, number>,
+  nowIso: string,
+  touchedMediaIds: Set<number>,
+  plan: ReturnType<typeof planPeople>,
+  splitPeople = false,
+) {
+  const oldPersonToLivePerson = new Map<number, number>();
+  let restoredPeople = 0;
+  let restoredFaces = 0;
+  if (backupPeople.length === 0 || backupFaces.length === 0) {
+    return { oldPersonToLivePerson, restoredPeople, restoredFaces };
+  }
+
+  const backupPersonById = new Map<number, { name: string | null; isHidden: number }>();
+  for (const p of backupPeople) {
+    backupPersonById.set(toNumber(p.id), {
+      name: p.name === null ? null : String(p.name).trim() || null,
+      isHidden: toNumber(p.is_hidden),
+    });
+  }
+
+  const insPerson = db.prepare('INSERT INTO people (name, cover_face_id, is_hidden, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)');
+  const updPerson = db.prepare('UPDATE people SET name = COALESCE(?, name), is_hidden = ?, updated_at = ? WHERE id = ?');
+  const updFacePerson = db.prepare('UPDATE media_faces SET person_id = ? WHERE id = ?');
+  const insFace = db.prepare(
+    'INSERT INTO media_faces (media_id, person_id, box_x, box_y, box_w, box_h, confidence, embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  const updPersonCover = db.prepare('UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?) WHERE id = ?');
+
+  const updatedLivePeople = new Set<number>();
+  const restoredFaceMedia = new Set<number>();
+  const incompleteFaceMedia = new Set<number>();
+
+  const getOrCreatePerson = (oldPid: number, meta: { name: string | null; isHidden: number }, existingPid: number | bigint | null) => {
+    let targetLivePid = oldPersonToLivePerson.get(oldPid) ?? null;
+    if (!targetLivePid && existingPid !== null) {
+      targetLivePid = toNumber(existingPid);
+      oldPersonToLivePerson.set(oldPid, targetLivePid);
+    }
+    if (!targetLivePid) {
+      targetLivePid = toNumber(insPerson.run(meta.name, meta.isHidden, nowIso, nowIso).lastInsertRowid);
+      oldPersonToLivePerson.set(oldPid, targetLivePid);
+    }
+    return targetLivePid;
+  };
+
+  for (const bf of backupFaces) {
+    const liveMediaId = oldToLiveMediaId.get(toNumber(bf.media_id));
+    if (!liveMediaId) continue;
+    const oldPid = bf.person_id === null ? null : toNumber(bf.person_id);
+    if (!oldPid) continue;
+    const bpMeta = backupPersonById.get(oldPid);
+    if (!bpMeta) {
+      incompleteFaceMedia.add(liveMediaId);
+      continue;
+    }
+
+    const bx = Number(bf.box_x);
+    const by = Number(bf.box_y);
+    const bw = Number(bf.box_w);
+    const bh = Number(bf.box_h);
+    const matchedLiveFace = plan.matches.get(bf);
+    const split = plan.conflictingPeople.has(oldPid);
+    if (split && !splitPeople) {
+      incompleteFaceMedia.add(liveMediaId);
+      continue;
+    }
+    let targetLivePid: number;
+    if (matchedLiveFace) {
+      targetLivePid = getOrCreatePerson(oldPid, bpMeta, split ? null : matchedLiveFace.person_id);
+      updFacePerson.run(targetLivePid, toNumber(matchedLiveFace.id));
+    } else if (
+      isFiniteEmbedding(bf.embedding) &&
+      Number.isFinite(bx) &&
+      Number.isFinite(by) &&
+      Number.isFinite(bw) &&
+      Number.isFinite(bh) &&
+      bw > 0 &&
+      bh > 0 &&
+      bx >= -0.5 &&
+      by >= -0.5 &&
+      bx <= 1.5 &&
+      by <= 1.5
+    ) {
+      targetLivePid = getOrCreatePerson(oldPid, bpMeta, null);
+      const faceIns = insFace.run(
+        liveMediaId,
+        targetLivePid,
+        Math.max(0, Math.min(1, bx)),
+        Math.max(0, Math.min(1, by)),
+        Math.max(0.01, Math.min(1, bw)),
+        Math.max(0.01, Math.min(1, bh)),
+        Number.isFinite(Number(bf.confidence)) ? Number(bf.confidence) : 0.9,
+        bf.embedding,
+        nowIso,
+      );
+      const newFaceId = toNumber(faceIns.lastInsertRowid);
+      updPersonCover.run(newFaceId, targetLivePid);
+    } else {
+      incompleteFaceMedia.add(liveMediaId);
+      continue;
+    }
+
+    restoredFaces++;
+    restoredFaceMedia.add(liveMediaId);
+    if (!updatedLivePeople.has(targetLivePid)) {
+      updPerson.run(bpMeta.name, bpMeta.isHidden, nowIso, targetLivePid);
+      updatedLivePeople.add(targetLivePid);
+      restoredPeople++;
+    }
+    if (bpMeta.name) touchedMediaIds.add(liveMediaId);
+  }
+
+  const markFacesDone = db.prepare(`
+    INSERT INTO media_ai_state (media_id, face_done, updated_at) VALUES (?, 1, ?)
+    ON CONFLICT(media_id) DO UPDATE SET face_done=1, updated_at=excluded.updated_at
+  `);
+  for (const mediaId of restoredFaceMedia) {
+    if (!incompleteFaceMedia.has(mediaId)) markFacesDone.run(mediaId, nowIso);
+  }
+  return { oldPersonToLivePerson, restoredPeople, restoredFaces };
+}

@@ -7,7 +7,13 @@ import { finished } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ZipArchive } from 'archiver';
+import { restorableSize } from '../src/services/zipExtractor.js';
 import { extractZipEntryToFile } from '../src/routes/backup.js';
+
+test('backup publication and restore agree on the uncompressed entry limit', () => {
+  assert.equal(restorableSize(2 ** 31), true);
+  assert.equal(restorableSize(2 ** 31 + 1), false);
+});
 
 async function makeZip(zip: string, entries: Array<{ name: string; data: Buffer }>, store: boolean) {
   const out = createWriteStream(zip);
@@ -31,6 +37,7 @@ test('backup ZIP extraction verifies content, length and unambiguous entry ident
 
   for (const store of [true, false]) {
     await makeZip(zip, [{ name: 'lumina.db', data: original }], store);
+    assert.equal(await extractZipEntryToFile(zip, 'lumina.db', null), true);
     assert.equal(await extractZipEntryToFile(zip, 'lumina.db', dest), true);
     assert.deepEqual(await fs.readFile(dest), original);
   }
@@ -58,6 +65,7 @@ test('backup ZIP extraction verifies content, length and unambiguous entry ident
   assert.notEqual(offset, -1);
   Buffer.from('backup-notes-BBB-unique').copy(damaged, offset);
   await fs.writeFile(zip, damaged);
+  await assert.rejects(extractZipEntryToFile(zip, 'lumina.db', null), /CRC/);
   await assert.rejects(extractZipEntryToFile(zip, 'lumina.db', dest), /CRC/);
   await assert.rejects(fs.access(dest));
 

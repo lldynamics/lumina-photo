@@ -177,6 +177,7 @@ export async function decodeToSharpSource(
   maxDim: number,
   forceHeicFallback = false,
   access?: PreviewAccess,
+  fullResolution = access?.fullResolution ?? false,
 ): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
   if (mediaType === 'video') {
     const tmpPoster = await makeTempFile(cfg, 'jpg');
@@ -192,7 +193,7 @@ export async function decodeToSharpSource(
   if (access) {
     const staged = await stageCheckedPhoto(cfg, inputPath, ext, access);
     try {
-      const decoded = await decodeToSharpSource(cfg, staged.saved, ext, mediaType, durationMs, maxDim, forceHeicFallback);
+      const decoded = await decodeToSharpSource(cfg, staged.saved, ext, mediaType, durationMs, maxDim, forceHeicFallback, undefined, fullResolution);
       return {
         filePath: decoded.filePath,
         cleanup: async () => {
@@ -213,7 +214,9 @@ export async function decodeToSharpSource(
 
   if (RAW_EXTS.has(ext)) {
     const tmpJpg = await makeTempFile(cfg, 'jpg');
-    for (const extract of [
+    // Embedded previews are useful for the grid, but may be a fraction
+    // of the sensor resolution. Never silently use them for editing.
+    for (const extract of fullResolution ? [] : [
       () => exiftool.extractPreview(safeExifToolPath(inputPath), safeExifToolPath(tmpJpg)),
       () => exiftool.extractJpgFromRaw(safeExifToolPath(inputPath), safeExifToolPath(tmpJpg)),
     ]) {
@@ -224,7 +227,16 @@ export async function decodeToSharpSource(
     }
     if (process.platform === 'darwin') {
       try {
-        await convertWithSips(inputPath, tmpJpg, maxDim);
+        await convertWithSips(inputPath, tmpJpg, fullResolution ? Infinity : maxDim);
+        if (fullResolution) {
+          const metadata = await sharp(tmpJpg, { limitInputPixels: MAX_EDIT_PIXELS }).metadata();
+          const tags = await exiftool.read(safeExifToolPath(inputPath));
+          const width = Number(tags.ExifImageWidth ?? tags.ImageWidth);
+          const height = Number(tags.ExifImageHeight ?? tags.ImageHeight);
+          if (width > 0 && height > 0 && metadata.width * metadata.height < width * height) {
+            throw new Error('RAW 解码结果小于原图，请下载原文件或使用完整的 RAW 解码器');
+          }
+        }
         return tempFileResult(tmpJpg);
       } catch (err) {
         await fs.unlink(tmpJpg).catch(() => {});
@@ -243,6 +255,7 @@ export async function decodeToSharpSource(
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
+    if (fullResolution) throw new Error('当前主机缺少全尺寸 RAW 解码器，请下载原文件或安装 LibRaw');
     throw new Error(`Unable to extract preview from RAW file: ${inputPath}`);
   }
 
@@ -474,7 +487,7 @@ export async function withFullResolutionPhoto<T>(
   const release = reserveFullResolutionJob();
   try {
     return await runWithHeicFallback(ext, async force => {
-      const source = await decodeToSharpSource(cfg, inputPath, ext, 'photo', null, maxDim, force, access);
+      const source = await decodeToSharpSource(cfg, inputPath, ext, 'photo', null, maxDim, force, access, true);
       try {
         const pipeline = sharp(source.filePath, { failOn: HEIC_EXTS.has(ext) ? 'error' : 'none', limitInputPixels: MAX_EDIT_PIXELS });
         const metadata = await pipeline.metadata();

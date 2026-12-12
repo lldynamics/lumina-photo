@@ -66,8 +66,8 @@ function useNavigationController() {
   const savedAnchorsByEntryRef = useRef<Map<number, ViewportAnchor>>(new Map());
   const [restoredAnchor, setRestoredAnchor] = useState<ViewportAnchor | null>(null);
   const timelineBucketsRef = useRef<{
-    buckets: TimelineBucket[]; filter: MediaFilterParams; prefetching: Set<string>;
-  }>({ buckets: [], filter: {}, prefetching: new Set() });
+    buckets: TimelineBucket[]; groupBy: 'month' | 'day'; filter: MediaFilterParams; prefetching: Set<string>;
+  }>({ buckets: [], groupBy: 'month', filter: {}, prefetching: new Set() });
   const viewExportRef = useRef<Pick<ExportTarget, 'scope' | 'mediaIds' | 'filter'> | null>(null);
 
   const latestRef = useRef({ catalog, nav, searchInput, semantic });
@@ -104,8 +104,8 @@ function useNavigationController() {
           if (oldest !== undefined) map.delete(oldest);
         }
       },
-      rememberTimeline: (buckets: TimelineBucket[], filter: MediaFilterParams) => {
-        timelineBucketsRef.current = { buckets, filter, prefetching: new Set() };
+      rememberTimeline: (buckets: TimelineBucket[], filter: MediaFilterParams, groupBy: 'month' | 'day') => {
+        timelineBucketsRef.current = { buckets, filter, groupBy, prefetching: new Set() };
       },
       rememberExportIds: (ids: number[] | null) => {
         viewExportRef.current = ids ? { scope: 'selection', mediaIds: [...new Set(ids)] } : null;
@@ -155,7 +155,7 @@ function useNavigationController() {
         savedAnchorsByEntryRef.current.clear();
         setRestoredAnchor(null);
         viewExportRef.current = null;
-        timelineBucketsRef.current = { buckets: [], filter: {}, prefetching: new Set() };
+        timelineBucketsRef.current = { buckets: [], groupBy: 'month', filter: {}, prefetching: new Set() };
         latestRef.current.semantic.reset();
         if (fullReset) {
           setNav(INITIAL_NAV);

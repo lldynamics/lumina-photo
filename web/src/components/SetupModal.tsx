@@ -50,7 +50,7 @@ export const SetupModal: React.FC<{
             <div className="text-xs font-semibold text-zinc-500">已挂载的图库目录</div>
             <div className="space-y-2">
               {libraries.map((lib) => (
-                <div key={lib.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-800/40">
+                <div key={lib.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-800/40">
                   <div className="min-w-0">
                     <div className="text-sm font-medium truncate flex items-center gap-2">
                       <span>{lib.name}</span>
@@ -76,13 +76,20 @@ export const SetupModal: React.FC<{
                         清理缺失索引
                       </button>
                     )}
+                    <button type="button" disabled={act.busy || lib.isOnline === false}
+                      className="text-xs text-blue-600 disabled:opacity-50"
+                      onClick={() => {
+                        if (confirm(`核验「${lib.name}」的快速摘要并修正不一致的副本尺寸？会额外读取每个文件，大图库可能耗时较长。`)) {
+                          void act.run(async () => { await api.verifyLibraryIndex(lib.id); onChanged(); }, '触发索引核验失败');
+                        }
+                      }}>核验索引</button>
                     <button type="button" title="增量扫描" onClick={() => void act.run(async () => { await api.scanLibrary(lib.id); onChanged(); }, '触发扫描失败')} className="p-2 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300">
                       <RefreshCw className="w-4 h-4" />
                     </button>
                     <button
                       type="button" title="仅移除索引（不删硬盘文件）"
                       onClick={() => {
-                        if (confirm(`确认移除图库「${lib.name}」的索引吗？（磁盘上的原文件不会被删除）`)) {
+                        if (confirm(`确认移除图库「${lib.name}」？可见的 ${lib.itemCount} 条索引中有 ${lib.originalCount ?? 0} 条编辑母版关联。移除会清除该图库的整理记录和关联，磁盘文件保留。请先备份整理数据及原片。`)) {
                           void act.run(async () => { await api.deleteLibrary(lib.id); onChanged(); }, '移除图库失败');
                         }
                       }}

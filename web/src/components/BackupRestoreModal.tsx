@@ -16,13 +16,14 @@ export const BackupRestoreModal: React.FC<{
   embedded?: boolean;
 }> = ({ open, onClose, onRestored, onNotify, embedded = false }) => {
   const [summary, setSummary] = useState<BackupSummaryResponse | null>(null);
-  const [coverage, setCoverage] = useState<{ identified: number; unverified: number } | null>(null);
+  const [coverage, setCoverage] = useState<{ indexedCount?: number; identified: number; unverified: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [restoringTarget, setRestoringTarget] = useState<string | null>(null);
-  const [confirmTarget, setConfirmTarget] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ source: File | string; result: BackupRestoreResult } | null>(null);
+  const [splitPeople, setSplitPeople] = useState(false);
   const [restoreResult, setRestoreResult] = useState<BackupRestoreResult | null>(null);
   const act = useAsyncAction('操作失败');
   const fileRef = useRef<HTMLInputElement>(null);
@@ -37,7 +38,7 @@ export const BackupRestoreModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
-    setRestoreResult(null); setCoverage(null); setConfirmTarget(null);
+    setRestoreResult(null); setCoverage(null); setPending(null);
     void loadSummary();
   }, [open, loadSummary]);
 
@@ -62,7 +63,7 @@ export const BackupRestoreModal: React.FC<{
     setCreating(true); setCoverage(null); act.clearError();
     try {
       const res = await api.createBackup();
-      setSummary(res.summary); setCoverage(res.backup.identityCoverage ?? null);
+      setSummary(res.summary); setCoverage(res.backup.identityCoverage ? { ...res.backup.identityCoverage, indexedCount: res.backup.indexedCount } : null);
       onNotify(`已创建备份 ${res.backup.filename}`);
     } catch (err) {
       if ((err as Error).message === '已取消备份') onNotify('已取消整理数据备份');
@@ -70,11 +71,25 @@ export const BackupRestoreModal: React.FC<{
     } finally { setCreating(false); setBackupProgress(null); setCancelling(false); }
   };
 
-  const applyRestore = async (target: string, fn: () => Promise<BackupRestoreResult>, msg: string) => {
-    setRestoringTarget(target); act.clearError();
+  const merge = async (source: File | string, preview: boolean) => {
+    const target = typeof source === 'string' ? source : source.name;
+    setRestoringTarget(target);
+    act.clearError();
+    setRestoreResult(null);
+    if (preview) { setPending(null); setSplitPeople(false); }
     try {
-      setRestoreResult(await fn()); setConfirmTarget(null); onRestored();
-      await loadSummary(); onNotify(msg);
+      const result = typeof source === 'string'
+        ? await api.restoreBackupByFilename(source, preview, !preview && splitPeople)
+        : await api.restoreBackupFromFile(source, preview, !preview && splitPeople);
+      if (preview) {
+        setPending({ source, result });
+      } else {
+        setRestoreResult(result);
+        setPending(null);
+        onRestored();
+        await loadSummary();
+        onNotify('已合并元数据并保存合并前快照');
+      }
     } catch (err) { act.setError((err as Error).message); }
     finally { setRestoringTarget(null); }
   };
@@ -112,20 +127,18 @@ export const BackupRestoreModal: React.FC<{
             <div className="font-semibold text-emerald-900 dark:text-emerald-100">创建全量元数据快照 (.zip)</div>
             <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">此备份只包含整理数据，不包含任何原始照片或视频。请另行备份原文件，并将此快照下载到独立位置。</div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <input
               ref={fileRef} type="file" accept=".zip" className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0]; e.target.value = '';
-                if (f && window.confirm(`确认合并备份「${f.name}」中的整理数据吗？匹配照片的评分、备注等会按备份更新，标签和精选集成员关系会追加。`)) {
-                  void applyRestore('upload', () => api.restoreBackupFromFile(f), '已合并上传备份中的元数据');
-                }
+                if (f) void merge(f, true);
               }}
             />
-            <button type="button" disabled={restoringTarget !== null} onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5 font-medium">
-              <Upload className="w-3.5 h-3.5 text-blue-500" />上传 .zip 合并
+            <button type="button" disabled={restoringTarget !== null || creating} onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5 font-medium">
+              <Upload className="w-3.5 h-3.5 text-blue-500" />上传 .zip 预览
             </button>
-            <button type="button" disabled={creating || backupProgress?.active} onClick={() => void handleCreate()} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1.5 disabled:opacity-50">
+            <button type="button" disabled={creating || !!restoringTarget || backupProgress?.active} onClick={() => void handleCreate()} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1.5 disabled:opacity-50">
               <Plus className="w-3.5 h-3.5" />{creating || backupProgress?.active ? '正在创建整理数据备份...' : '创建整理数据备份'}
             </button>
             {(creating || backupProgress?.active) && (
@@ -148,13 +161,26 @@ export const BackupRestoreModal: React.FC<{
           合并会按备份更新匹配照片的评分、备注等字段，并追加标签和精选集成员关系。系统会先保存当前整理数据的快照，再次导入快照时也按同样规则合并。
         </p>
 
-        {coverage && <p role="status">本次备份中，{coverage.identified} 条媒体记录已有可用于恢复的内容指纹，{coverage.unverified} 条无法确认身份。恢复时还会核对目标原片。</p>}
+        {restoringTarget && <p role="status">正在核对「{restoringTarget}」…</p>}
+        {pending && (
+          <section className="rounded-xl border border-amber-400 p-4 space-y-2 break-words" aria-label="合并预览">
+            <h3 className="font-semibold">合并预览 · {typeof pending.source === 'string' ? pending.source : pending.source.name}</h3>
+            <p>匹配 {pending.result.restoredMediaMeta} 条，未找到 {pending.result.missingMedia} 条，多重匹配 {pending.result.ambiguousMedia} 条。可恢复 {pending.result.restoredOriginals} 条母版关联，跳过 {pending.result.skippedOriginals} 条。</p>
+            <p>将覆盖匹配项的评分、收藏、备注等，追加标签和精选集成员。确认后重新核验文件并保存合并前快照。</p>
+            {!!pending.result.personConflicts && (
+              <label className="block"><input type="checkbox" checked={splitPeople} onChange={e => setSplitPeople(e.target.checked)} /> 将 {pending.result.personConflicts} 组冲突人物按备份拆分。默认保留 {pending.result.preservedFaces} 张人脸的当前归属。</label>
+            )}
+            <button type="button" disabled={!!restoringTarget || creating} onClick={() => void merge(pending.source, false)} className="rounded-lg px-3 py-2 text-white bg-amber-700">确认合并</button>
+            <button type="button" disabled={!!restoringTarget} onClick={() => setPending(null)} className="px-3 py-2">取消</button>
+          </section>
+        )}
+        {coverage && <p role="status">本次备份共 {coverage.indexedCount ?? '—'} 条索引，其中 {coverage.identified + coverage.unverified} 条整理或实况记录需要单独核验指纹，已确认 {coverage.identified} 条，无法确认 {coverage.unverified} 条。其余索引不计入此统计。</p>}
 
         {restoreResult && (
           <Notice tone="info">
             <div className="font-semibold flex items-center gap-1.5"><CheckCircle2 className="w-4 h-4 text-blue-500" />元数据已合并</div>
             <div>
-              已合并 {restoreResult.restoredMediaMeta} 条照片整理记录、{restoreResult.restoredAlbums} 个精选集、{restoreResult.restoredTags} 个标签、{restoreResult.restoredSmartAlbums} 条智能相册。已恢复 {restoreResult.restoredFaces} 项人脸归属，跳过 {restoreResult.skippedFaces} 项。
+              已合并 {restoreResult.restoredMediaMeta} 条照片整理记录、{restoreResult.restoredAlbums} 个精选集、{restoreResult.restoredTags} 个标签、{restoreResult.restoredSmartAlbums} 条智能相册。匹配到 {restoreResult.matchedFaces} 张已有的人脸。已恢复 {restoreResult.restoredPeople} 位人物、{restoreResult.restoredFaces} 项人脸归属，跳过 {restoreResult.skippedFaces} 项（其中 {restoreResult.preservedFaces} 项保留当前归属），检测到 {restoreResult.personConflicts} 组人物冲突。恢复 {restoreResult.restoredOriginals} 条母版关联，跳过 {restoreResult.skippedOriginals} 条。
               {restoreResult.albumConflicts > 0 && `有 ${restoreResult.albumConflicts} 个旧相册因名称冲突或父相册无法确定而跳过。`}
               跳过 {restoreResult.missingMedia} 条未匹配记录、{restoreResult.ambiguousMedia} 条有多个匹配的记录。
             </div>
@@ -182,21 +208,17 @@ export const BackupRestoreModal: React.FC<{
                     <a href={galleryReadUrl(b.downloadUrl)} download={b.filename} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1">
                       <Download className="w-3 h-3 text-indigo-500" />下载
                     </a>
-                    {confirmTarget === b.filename ? (
-                      <div className="flex items-center gap-1">
-                        <button type="button" disabled={restoringTarget !== null} onClick={() => void applyRestore(b.filename, () => api.restoreBackupByFilename(b.filename), '已合并元数据并保存合并前快照')} className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-medium">
-                          {restoringTarget === b.filename ? '合并中...' : '确认合并'}
-                        </button>
-                        <button type="button" onClick={() => setConfirmTarget(null)} className="px-2 py-1 rounded-lg text-zinc-500">取消</button>
-                      </div>
-                    ) : (
-                      <button type="button" onClick={() => setConfirmTarget(b.filename)} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-amber-50 dark:hover:bg-amber-950/30 flex items-center gap-1 text-amber-700 dark:text-amber-300">
-                        <ArchiveRestore className="w-3 h-3" />合并
-                      </button>
-                    )}
+                    <button type="button" disabled={!!restoringTarget || creating} onClick={() => void merge(b.filename, true)} className="px-2.5 py-1 rounded-lg border border-amber-300 flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                      <ArchiveRestore className="w-3 h-3" />预览合并
+                    </button>
                     <button
                       type="button" title="删除此备份文件"
-                      onClick={() => void act.run(async () => setSummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败')}
+                      disabled={!!restoringTarget || pending?.source === b.filename || act.busy}
+                      onClick={() => {
+                        const recent = summary.backups.find(entry => entry.filename.startsWith('pre-restore-')) === b;
+                        if (!window.confirm(`永久删除备份「${b.filename}」？\n${formatFullDateTime(b.createdAt)}${recent ? ' · 这是最近的合并前快照' : ''}\n删除后无法撤销。`)) return;
+                        void act.run(async () => setSummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败');
+                      }}
                       className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                     >
                       <Trash2 className="w-3.5 h-3.5" />

@@ -13,6 +13,7 @@ import type { TimelineGranularity } from '../lib/preferences';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import {
   buildIdIndexMap,
+  timelineGroupKey,
   buildStaticSkeleton,
   buildTimelineGeometryLayout,
   captureViewportAnchor,
@@ -82,7 +83,7 @@ export interface VirtualTimelineProps {
   onClearSelection?: () => void;
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
-  onBucketsLoaded?: (buckets: TimelineBucket[], filter: MediaFilterParams) => void;
+  onBucketsLoaded?: (buckets: TimelineBucket[], filter: MediaFilterParams, groupBy: 'month' | 'day') => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
   onTotalCountChange?: (total: number) => void;
   initialAnchor?: ViewportAnchor | null;
@@ -224,8 +225,9 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const staleFallbackKeysRef = useRef<Set<string>>(new Set());
   const prevFallbackHeightsRef = useRef<Array<{ key: string; top: number; height: number }>>([]);
   const fallbackMonthSelectionsRef = useRef(new Map<string, number[]>());
+  const firstThumb = useRef<{ start: number; ready: boolean } | null>(null);
   const selectionRequestRef = useRef<AbortController | null>(null);
-  const lastAnchorMonthRef = useRef<string | null>(null);
+  const lastAnchorBucketRef = useRef<string | null>(null);
 
   const inFlightMetaIdsRef = useRef<Set<number>>(new Set());
   const activeMetaFlightsRef = useRef<Set<ActiveMetaFlight>>(new Set());
@@ -470,7 +472,10 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     }
 
     if (inlineMutation.type === 'remove') {
-      const removedMediaType = itemsByIdRef.current.get(inlineMutation.id)?.mediaType;
+      const removed = itemsByIdRef.current.get(inlineMutation.id) ??
+        [...fallbackPagesMapRef.current.values()].find(rows => rows.some(r => r.id === inlineMutation.id))
+          ?.find(r => r.id === inlineMutation.id);
+      const removedMediaType = removed?.mediaType;
       sharedSmallThumbCache.invalidateMedia(inlineMutation.id);
       setItemsById((prev) => {
         if (!prev.has(inlineMutation.id)) return prev;
@@ -486,18 +491,15 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             type: 'remove', id: inlineMutation.id, mediaType: removedMediaType,
           });
         }
-        const resolvedMonth =
-          inlineMutation.monthBucket ??
-          [...fallbackPagesMapRef.current.values()].find((rows) => rows.some((r) => r.id === inlineMutation.id))
-            ?.find((r) => r.id === inlineMutation.id)?.monthBucket;
-        if (!resolvedMonth) return prev;
+        const resolvedBucket = removed ? timelineGroupKey(removed, apiGroupBy) : inlineMutation.monthBucket;
+        if (!resolvedBucket) return prev;
         return {
           ...prev,
           header: {
             ...prev.header,
             totalCount: Math.max(0, prev.header.totalCount - 1),
             buckets: prev.header.buckets
-              .map((b) => (b.bucket === resolvedMonth ? { ...b, count: Math.max(0, b.count - 1) } : b))
+              .map((b) => (b.bucket === resolvedBucket ? { ...b, count: Math.max(0, b.count - 1) } : b))
               .filter((b) => b.count > 0),
           },
         };
@@ -517,7 +519,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     fallbackMonthSelectionsRef.current.clear();
     selectionRequestRef.current?.abort();
     fetchGenRef.current += 1;
-    lastAnchorMonthRef.current = null;
+    lastAnchorBucketRef.current = null;
     filterAbortRef.current?.abort();
     filterAbortRef.current = new AbortController();
     abortAllMetaFlights();
@@ -530,7 +532,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       setLoadingIndex(false);
       setIndexError(false);
       onTotalCountChange?.(built.skeleton.header.totalCount);
-      onBucketsLoaded?.(built.skeleton.header.buckets, filterRef.current);
+      onBucketsLoaded?.(built.skeleton.header.buckets, filterRef.current, apiGroupBy);
       return;
     }
 
@@ -560,14 +562,18 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
     const { signal } = filterAbortRef.current;
     const activeFilter = filterRef.current;
+    const timing = { start: performance.now(), ready: false };
+    firstThumb.current = timing;
 
     api
       .getTimelineSkeleton(activeFilter, signal, apiGroupBy)
       .then((res) => {
         if (signal.aborted) return;
+        timing.ready = true;
+        if (!res.header.totalCount) firstThumb.current = null;
         setSkeleton(res);
         onTotalCountChange?.(res.header.totalCount);
-        onBucketsLoaded?.(res.header.buckets, activeFilter);
+        onBucketsLoaded?.(res.header.buckets, activeFilter, apiGroupBy);
         setLoadingIndex(false);
 
         if (isFilterChanged) {
@@ -914,7 +920,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       const res = await api.getTimelineSelection(
         filterRef.current,
         months ? [months[0], months[months.length - 1]] : undefined,
-        signal,
+        signal, apiGroupBy,
       );
       if (signal.aborted) return;
       for (const page of res.buckets) {
@@ -928,7 +934,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     } finally {
       if (selectionRequestRef.current === controller) selectionRequestRef.current = null;
     }
-  }, []);
+  }, [apiGroupBy]);
 
   useEffect(() => {
     if (!keyboardSelectionEnabled || shareToken) return;
@@ -990,24 +996,25 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         return;
       }
       const loaded = orderedLoadedItemsRef.current;
-      const targetMonth = loaded.find((it) => it.id === id)?.monthBucket ?? null;
-      if (shiftKey && !staticItems && targetMonth) {
-        const anchorMonth = lastAnchorMonthRef.current;
-        const aIdx = anchorMonth ? buckets.findIndex((b) => b.bucket === anchorMonth) : -1;
-        const bIdx = buckets.findIndex((b) => b.bucket === targetMonth);
+      const target = loaded.find(it => it.id === id);
+      const targetBucket = target ? timelineGroupKey(target, apiGroupBy) : null;
+      if (shiftKey && !staticItems && targetBucket) {
+        const anchorBucket = lastAnchorBucketRef.current;
+        const aIdx = anchorBucket ? buckets.findIndex((b) => b.bucket === anchorBucket) : -1;
+        const bIdx = buckets.findIndex((b) => b.bucket === targetBucket);
         const range =
           aIdx !== -1 && bIdx !== -1
             ? buckets.slice(Math.min(aIdx, bIdx), Math.max(aIdx, bIdx) + 1).map((b) => b.bucket)
-            : [targetMonth];
-        lastAnchorMonthRef.current = targetMonth;
+            : [targetBucket];
+        lastAnchorBucketRef.current = targetBucket;
         void collectFallbackSelection(range, (ids) => onToggleSelect(id, true, ids));
         return;
       }
-      if (targetMonth) lastAnchorMonthRef.current = targetMonth;
+      if (targetBucket) lastAnchorBucketRef.current = targetBucket;
       selectionRequestRef.current?.abort();
       onToggleSelect(id, shiftKey, loaded.map((it) => it.id));
     },
-    [isFullSkeletonMode, skeleton, onToggleSelect, staticItems, buckets, collectFallbackSelection],
+    [isFullSkeletonMode, skeleton, onToggleSelect, staticItems, buckets, collectFallbackSelection, apiGroupBy],
   );
 
   const handleOpenTile = useCallback((item: MediaItem) => onOpenLightbox(item, getContiguousLoadedRun(item)), [onOpenLightbox, getContiguousLoadedRun]);
@@ -1240,6 +1247,17 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
       <div
         ref={scrollRef}
+        onLoadCapture={event => {
+          const timing = firstThumb.current;
+          const image = event.target;
+          if (!timing?.ready || !(image instanceof HTMLImageElement) || !image.hasAttribute('data-timeline-thumb')) return;
+          const bounds = image.getBoundingClientRect();
+          const view = event.currentTarget.getBoundingClientRect();
+          if (bounds.bottom <= view.top || bounds.top >= view.bottom) return;
+          firstThumb.current = null;
+          performance.clearMeasures('lumina.timeline.firstVisibleThumbnail');
+          performance.measure('lumina.timeline.firstVisibleThumbnail', { start: timing.start });
+        }}
         onMouseDown={isYearView ? undefined : handleMouseDownMarquee}
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-4 sm:px-6 pb-28 md:pb-16 select-none"

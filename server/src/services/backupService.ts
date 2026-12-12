@@ -1,3 +1,4 @@
+import { planPeople, restorePeopleAndFaces } from './restorePeople.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -28,7 +29,8 @@ import { extractMediaMetadata } from '../media/metadata.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
 import type { ScanManager } from '../media/scanner.js';
 import type { BackupArchiveItem, BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../types.js';
-import { extractZipEntryToFile } from './zipExtractor.js';
+import { planOriginalRestore } from './restoreOriginals.js';
+import { extractZipEntryToFile, restorableSize } from './zipExtractor.js';
 
 export const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]+\.zip$/;
 type RowRecord = Record<string, unknown>;
@@ -163,7 +165,9 @@ export async function createBackupArchive(
     await prepareBackupSnapshot(db, tmpSnapDb, metadata, cfg.version, options.signal);
     const snapConn = new DatabaseSync(tmpSnapDb);
     let identityCoverage;
+    let indexedCount: number;
     try {
+      indexedCount = toNumber(snapConn.prepare('SELECT COUNT(*) AS n FROM media WHERE deleted_at IS NULL').get()?.n);
       identityCoverage = await snapshotFingerprints(snapConn, {
         signal: options.signal,
         onProgress: (done, total) => progress('fingerprinting', done, total),
@@ -172,9 +176,15 @@ export async function createBackupArchive(
       snapConn.close();
     }
 
+    for (const file of [tmpSnapDb, metadata]) {
+      if (!restorableSize((await fsPromises.stat(file)).size)) {
+        throw new Error('备份条目超过可恢复的 2 GiB 上限，未生成归档');
+      }
+    }
     const manifest = {
       app: 'Lumina Photo',
       identityCoverage,
+      indexedCount,
       version: cfg.version,
       createdAt: new Date().toISOString(),
       files: ['lumina.db', 'metadata-export.json'],
@@ -212,6 +222,10 @@ export async function createBackupArchive(
         else void archive.finalize().catch(fail);
       });
       options.signal?.throwIfAborted();
+      if (!await extractZipEntryToFile(zipTmpPath, 'lumina.db', null, options.signal)) {
+        throw new Error('备份自检缺少数据库，未生成归档');
+      }
+      options.signal?.throwIfAborted();
       await fsPromises.rename(zipTmpPath, zipOutPath);
     } catch (err) {
       await fsPromises.rm(zipTmpPath, { force: true }).catch(() => {});
@@ -222,6 +236,7 @@ export async function createBackupArchive(
     return {
       filename: zipFilename,
       identityCoverage,
+      indexedCount,
       sizeBytes: st.size,
       createdAt: st.mtime.toISOString(),
       downloadUrl: `/api/backup/download/${encodeURIComponent(zipFilename)}`,
@@ -274,17 +289,6 @@ function resolveTargetByStableOrUniqueName(
     return { conflict: true };
   }
   return { conflict: false, existing: matches[0] };
-}
-
-function isFiniteEmbedding(raw: unknown): raw is Uint8Array {
-  if (!(raw instanceof Uint8Array) || raw.byteLength < 4 || raw.byteLength % 4 !== 0 || raw.byteLength > 8192) {
-    return false;
-  }
-  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  for (let off = 0; off < raw.byteLength; off += 4) {
-    if (!Number.isFinite(view.getFloat32(off, true))) return false;
-  }
-  return true;
 }
 
 async function prepareLiveSplitPlans(
@@ -624,151 +628,6 @@ function restoreFolderCoversAndExclusions(
   }
 }
 
-function restorePeopleAndFaces(
-  db: DatabaseSync,
-  backupPeople: RowRecord[],
-  backupFaces: RowRecord[],
-  oldToLiveMediaId: Map<number, number>,
-  nowIso: string,
-  touchedMediaIds: Set<number>,
-) {
-  const oldPersonToLivePerson = new Map<number, number>();
-  let restoredPeople = 0;
-  let restoredFaces = 0;
-  if (backupPeople.length === 0 || backupFaces.length === 0) {
-    return { oldPersonToLivePerson, restoredPeople, restoredFaces };
-  }
-
-  const backupPersonById = new Map<number, { name: string | null; isHidden: number }>();
-  for (const p of backupPeople) {
-    backupPersonById.set(toNumber(p.id), {
-      name: p.name === null ? null : String(p.name).trim() || null,
-      isHidden: toNumber(p.is_hidden),
-    });
-  }
-
-  const selLiveFaces = db.prepare('SELECT id, person_id, box_x, box_y, box_w, box_h FROM media_faces WHERE media_id = ?');
-  const insPerson = db.prepare('INSERT INTO people (name, cover_face_id, is_hidden, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)');
-  const updPerson = db.prepare('UPDATE people SET name = COALESCE(?, name), is_hidden = ?, updated_at = ? WHERE id = ?');
-  const updFacePerson = db.prepare('UPDATE media_faces SET person_id = ? WHERE id = ?');
-  const insFace = db.prepare(
-    'INSERT INTO media_faces (media_id, person_id, box_x, box_y, box_w, box_h, confidence, embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  );
-  const updPersonCover = db.prepare('UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?) WHERE id = ?');
-
-  const updatedLivePeople = new Set<number>();
-  const restoredFaceMedia = new Set<number>();
-  const incompleteFaceMedia = new Set<number>();
-  const matchedFaceIds = new Set<number>();
-
-  const getOrCreatePerson = (oldPid: number, meta: { name: string | null; isHidden: number }, existingPid: number | bigint | null) => {
-    let targetLivePid = oldPersonToLivePerson.get(oldPid) ?? null;
-    if (!targetLivePid && existingPid !== null) {
-      targetLivePid = toNumber(existingPid);
-      oldPersonToLivePerson.set(oldPid, targetLivePid);
-    }
-    if (!targetLivePid) {
-      targetLivePid = toNumber(insPerson.run(meta.name, meta.isHidden, nowIso, nowIso).lastInsertRowid);
-      oldPersonToLivePerson.set(oldPid, targetLivePid);
-    }
-    return targetLivePid;
-  };
-
-  for (const bf of backupFaces) {
-    const liveMediaId = oldToLiveMediaId.get(toNumber(bf.media_id));
-    if (!liveMediaId) continue;
-    const oldPid = bf.person_id === null ? null : toNumber(bf.person_id);
-    if (!oldPid) continue;
-    const bpMeta = backupPersonById.get(oldPid);
-    if (!bpMeta) {
-      incompleteFaceMedia.add(liveMediaId);
-      continue;
-    }
-
-    const bx = Number(bf.box_x);
-    const by = Number(bf.box_y);
-    const bw = Number(bf.box_w);
-    const bh = Number(bf.box_h);
-    const bCx = bx + bw / 2;
-    const bCy = by + bh / 2;
-    const liveFaces = selLiveFaces.all(liveMediaId) as Array<{
-      id: number | bigint;
-      person_id: number | bigint | null;
-      box_x: number;
-      box_y: number;
-      box_w: number;
-      box_h: number;
-    }>;
-
-    let matchedLiveFace: (typeof liveFaces)[number] | null = null;
-    let bestDist = 0.12;
-    for (const lf of liveFaces) {
-      if (matchedFaceIds.has(toNumber(lf.id))) continue;
-      const dist = Math.hypot(bCx - (Number(lf.box_x) + Number(lf.box_w) / 2), bCy - (Number(lf.box_y) + Number(lf.box_h) / 2));
-      if (dist <= bestDist) {
-        bestDist = dist;
-        matchedLiveFace = lf;
-      }
-    }
-
-    let targetLivePid: number;
-    if (matchedLiveFace) {
-      matchedFaceIds.add(toNumber(matchedLiveFace.id));
-      targetLivePid = getOrCreatePerson(oldPid, bpMeta, matchedLiveFace.person_id);
-      updFacePerson.run(targetLivePid, toNumber(matchedLiveFace.id));
-    } else if (
-      isFiniteEmbedding(bf.embedding) &&
-      Number.isFinite(bx) &&
-      Number.isFinite(by) &&
-      Number.isFinite(bw) &&
-      Number.isFinite(bh) &&
-      bw > 0 &&
-      bh > 0 &&
-      bx >= -0.5 &&
-      by >= -0.5 &&
-      bx <= 1.5 &&
-      by <= 1.5
-    ) {
-      targetLivePid = getOrCreatePerson(oldPid, bpMeta, null);
-      const faceIns = insFace.run(
-        liveMediaId,
-        targetLivePid,
-        Math.max(0, Math.min(1, bx)),
-        Math.max(0, Math.min(1, by)),
-        Math.max(0.01, Math.min(1, bw)),
-        Math.max(0.01, Math.min(1, bh)),
-        Number.isFinite(Number(bf.confidence)) ? Number(bf.confidence) : 0.9,
-        bf.embedding,
-        nowIso,
-      );
-      const newFaceId = toNumber(faceIns.lastInsertRowid);
-      matchedFaceIds.add(newFaceId);
-      updPersonCover.run(newFaceId, targetLivePid);
-    } else {
-      incompleteFaceMedia.add(liveMediaId);
-      continue;
-    }
-
-    restoredFaces++;
-    restoredFaceMedia.add(liveMediaId);
-    if (!updatedLivePeople.has(targetLivePid)) {
-      updPerson.run(bpMeta.name, bpMeta.isHidden, nowIso, targetLivePid);
-      updatedLivePeople.add(targetLivePid);
-      restoredPeople++;
-    }
-    if (bpMeta.name) touchedMediaIds.add(liveMediaId);
-  }
-
-  const markFacesDone = db.prepare(`
-    INSERT INTO media_ai_state (media_id, face_done, updated_at) VALUES (?, 1, ?)
-    ON CONFLICT(media_id) DO UPDATE SET face_done=1, updated_at=excluded.updated_at
-  `);
-  for (const mediaId of restoredFaceMedia) {
-    if (!incompleteFaceMedia.has(mediaId)) markFacesDone.run(mediaId, nowIso);
-  }
-  return { oldPersonToLivePerson, restoredPeople, restoredFaces };
-}
-
 function restoreSmartAlbums(
   db: DatabaseSync,
   backupSmartAlbums: RowRecord[],
@@ -839,12 +698,15 @@ function restoreSmartAlbums(
   return { restoredSmartAlbums, conflicts };
 }
 
+export class MergeConflict extends Error {}
+
 export async function restoreFromBackupZipFile(
   cfg: AppConfig,
   db: DatabaseSync,
   zipPath: string,
   ai?: AiManager,
   scanner?: ScanManager,
+  options: { preview?: boolean; splitPeople?: boolean } = {},
 ): Promise<BackupRestoreResult> {
   const tmpDbPath = path.join(cfg.tmpDir, `restore-${crypto.randomUUID()}.db`);
   await fsPromises.mkdir(cfg.tmpDir, { recursive: true });
@@ -873,8 +735,11 @@ export async function restoreFromBackupZipFile(
     }
 
     // Stop background AI tasks before mutating catalog/people/faces during restore
-    if (ai) await ai.stopAll();
-    const safetyBackup = await createBackupArchive(cfg, db, 'pre-restore');
+    if (ai && !options.preview) await ai.stopAll();
+    // Separate commits and writes made through this connection both matter.
+    const revision = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version");
+    const before = revision.get()!;
+    const safetyBackup = options.preview ? null : await createBackupArchive(cfg, db, 'pre-restore');
 
     const hasFingerprints = tables.includes('backup_fingerprints');
     const hasIndexedMotion = hasFingerprints && tables.includes('live_fingerprints');
@@ -929,6 +794,9 @@ export async function restoreFromBackupZipFile(
       plannedMotions,
     );
 
+    const originals = await planOriginalRestore(db,
+      readOptionalTable(backupDb, tables, 'edit_originals', 'SELECT * FROM edit_originals'), oldToLiveMediaId, libraryMap);
+    const peoplePlan = planPeople(db, backupFaces, oldToLiveMediaId);
     let restoredMediaMeta = 0;
     let restoredAlbums = 0;
     let albumConflicts = 0;
@@ -938,7 +806,13 @@ export async function restoreFromBackupZipFile(
     let restoredFaces = 0;
     const touchedMediaIds = new Set<number>();
 
-    withTransaction(db, () => {
+    if (!options.preview) withTransaction(db, () => {
+      const now = revision.get()!;
+      if (before.local !== now.local || before.external !== now.external) {
+        throw new MergeConflict('合并期间图库发生变化，已停止合并并保留最新修改。请等待扫描和编辑结束后重试。');
+      }
+      const bind = db.prepare('INSERT INTO edit_originals VALUES (?, ?, ?, ?, ?)');
+      for (const plan of originals.plans) bind.run(...plan);
       applyLiveSplitPlans(db, splitPlans, oldToLiveMediaId, touchedMediaIds);
       const nowIso = new Date().toISOString();
       restoredMediaMeta = restoreMediaMetadata(db, backupMedia, oldToLiveMediaId, hasHistoricalDates, nowIso, touchedMediaIds);
@@ -965,7 +839,7 @@ export async function restoreFromBackupZipFile(
         if (ocrText) touchedMediaIds.add(liveMediaId);
       }
 
-      const peopleRes = restorePeopleAndFaces(db, backupPeople, backupFaces, oldToLiveMediaId, nowIso, touchedMediaIds);
+      const peopleRes = restorePeopleAndFaces(db, backupPeople, backupFaces, oldToLiveMediaId, nowIso, touchedMediaIds, peoplePlan, options.splitPeople);
       restoredPeople = peopleRes.restoredPeople;
       restoredFaces = peopleRes.restoredFaces;
 
@@ -986,13 +860,21 @@ export async function restoreFromBackupZipFile(
       reconcilePeopleIntegrity(db);
     });
 
-    invalidateFolderTreeCache();
-    ai?.reloadVectorsFromDb();
-    if (splitPlans.size) void scanner?.processPendingThumbnails().catch(() => {});
+    if (!options.preview) {
+      invalidateFolderTreeCache();
+      ai?.reloadVectorsFromDb();
+      if (splitPlans.size) void scanner?.processPendingThumbnails().catch(() => {});
+    }
 
     return {
       ok: true,
-      restoredMediaMeta,
+      restoredMediaMeta: options.preview ? oldToLiveMediaId.size : restoredMediaMeta,
+      restoredOriginals: originals.plans.length,
+      skippedOriginals: originals.skipped,
+      personConflicts: peoplePlan.conflicts.size,
+      matchedFaces: peoplePlan.matches.size,
+      preservedFaces: options.splitPeople ? 0 : Array.from(peoplePlan.matches.keys())
+        .filter(face => peoplePlan.conflictingPeople.has(toNumber(face.person_id))).length,
       missingMedia: missing,
       ambiguousMedia: ambiguous,
       restoredAlbums,
@@ -1002,7 +884,7 @@ export async function restoreFromBackupZipFile(
       restoredPeople,
       restoredFaces,
       skippedFaces: backupFaces.filter((face) => face.person_id !== null).length - restoredFaces,
-      safetyBackupFilename: safetyBackup.filename,
+      safetyBackupFilename: safetyBackup?.filename ?? '',
     };
   } finally {
     try { backupDb?.close(); } catch { /* ignore */ }

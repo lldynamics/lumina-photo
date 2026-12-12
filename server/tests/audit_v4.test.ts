@@ -786,7 +786,7 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
     assert.equal(restoredFp.is_excluded, 1);
     assert.equal(restoredFp.lock_passcode_hash, null);
 
-    // 4. Rotating photo clears faces & reconciles orphan people so backup summary people count = 0
+    // 4. Rotating the only photo for a person preserves that person
     await app.inject({
       method: 'POST',
       url: `/api/media/${pubId}/rotate`,
@@ -795,6 +795,6 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
     const summary = (
       await app.inject({ method: 'GET', url: '/api/backup/summary' })
     ).json();
-    assert.equal(summary.counts.people, 0);
+    assert.equal(summary.counts.people, 1);
   });
 });

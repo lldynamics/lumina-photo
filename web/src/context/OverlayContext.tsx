@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { timelineGroupKey } from '../lib/timelineLayoutEngine';
 import type { ExportTarget } from '../components/ExportModal';
 import type { FolderPrivacyTarget } from '../components/FolderPrivacyModal';
 import type { SettingsTab } from '../components/SettingsModal';
@@ -149,12 +150,12 @@ function useOverlayController() {
         triggerRevealFromLightbox(closingId);
       },
       handleLightboxNearBoundary: (direction: 'prev' | 'next') => {
-        const { buckets, filter, prefetching } = latestRef.current.nav.timelineBucketsRef.current;
+        const { buckets, filter, groupBy, prefetching } = latestRef.current.nav.timelineBucketsRef.current;
         const items = lightboxItemsRef.current;
         if (!buckets.length || !items.length) return;
         const edgeItem = direction === 'prev' ? items[0] : items[items.length - 1];
         if (!edgeItem) return;
-        const edgeBucketKey = /^\d{4}-\d{2}-\d{2}$/.test(buckets[0].bucket) ? edgeItem.dayBucket : edgeItem.monthBucket;
+        const edgeBucketKey = timelineGroupKey(edgeItem, groupBy);
         const curBucketIdx = buckets.findIndex((b) => b.bucket === edgeBucketKey);
         if (curBucketIdx === -1) return;
         const context = latestRef.current.nav.timelineBucketsRef.current;

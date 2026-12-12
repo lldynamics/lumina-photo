@@ -67,6 +67,10 @@ export function initSchema(db: DatabaseSync): void {
       sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_albums_parent ON albums(parent_id, sort_order, id);
+    CREATE TABLE IF NOT EXISTS superseded_edits (
+      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+      rel_dir TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(library_id, rel_dir)
+    );
     CREATE TABLE IF NOT EXISTS edit_originals (
       media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
       backup_library_id INTEGER NOT NULL, backup_rel_path TEXT NOT NULL, original_sha256 TEXT NOT NULL, edited_sha256 TEXT NOT NULL

@@ -202,7 +202,6 @@ export function buildWhereClause(
     let useShortIndex: boolean | undefined;
     const trigramPhrases: string[] = [];
     const indexedShortTokens: string[] = [];
-    const indexedShortLikes: string[] = [];
     const unindexedLikes: string[] = [];
 
     for (const term of terms) {
@@ -214,7 +213,6 @@ export function buildWhereClause(
         const like = `%${escapeLike(term)}%`;
         if (token && useShortIndex) {
           indexedShortTokens.push(token);
-          indexedShortLikes.push(like);
         } else {
           unindexedLikes.push(like);
         }
@@ -226,11 +224,11 @@ export function buildWhereClause(
       params.push(trigramPhrases.join(' '));
     }
     if (indexedShortTokens.length > 0) {
-      clauses.push(
-        `m.id IN (SELECT f.rowid FROM media_fts_short CROSS JOIN media_fts f ON f.rowid = media_fts_short.rowid WHERE media_fts_short MATCH ? AND ${indexedShortLikes.map(() => `(${searchLikePredicates})`).join(' AND ')})`,
-      );
+      // These tokens encode the exact code point(s), with ASCII folding only.
+      // They cannot straddle fields. Re-reading every matching FTS document
+      // with LIKE makes a frequent one-character query proportional to OCR size.
+      clauses.push('m.id IN (SELECT rowid FROM media_fts_short WHERE media_fts_short MATCH ?)');
       params.push(indexedShortTokens.join(' '));
-      for (const like of indexedShortLikes) params.push(...searchColumns.map(() => like));
     }
     if (unindexedLikes.length > 0) {
       clauses.push(`m.id IN (SELECT f.rowid FROM media_fts f WHERE ${unindexedLikes.map(() => `(${searchLikePredicates})`).join(' AND ')})`);

@@ -37,6 +37,7 @@ export interface Library {
   isReadonly: boolean;
   isOnline?: boolean;
   missingCount?: number;
+  originalCount?: number;
   lastScanAt: string | null;
   createdAt: string;
   itemCount: number;
@@ -666,6 +667,7 @@ export interface StorageBreakdownResponse {
   trashCount: number;
   retainedBytes?: number;
   retainedDirCount?: number;
+  unverifiedOriginals?: string[];
   byLibrary: Array<{
     libraryId: number;
     name: string;
@@ -774,6 +776,7 @@ export interface ChunkedUploadInitResponse {
 }
 
 export interface BackupArchiveItem {
+  indexedCount?: number;
   identityCoverage?: { identified: number; unverified: number };
   filename: string;
   sizeBytes: number;
@@ -815,6 +818,11 @@ export interface BackupSummaryResponse {
 export interface BackupRestoreResult {
   ok: boolean;
   restoredMediaMeta: number;
+  restoredOriginals: number;
+  skippedOriginals: number;
+  personConflicts: number;
+  matchedFaces: number;
+  preservedFaces: number;
   missingMedia: number;
   ambiguousMedia: number;
   restoredAlbums: number;

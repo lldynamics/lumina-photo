@@ -20,7 +20,6 @@ import type {
   LibraryFolderTree,
   MoveToFolderResult,
 } from '../types.js';
-import { computeFullHash } from './dedup.js';
 import {
   canonicalizeLibraryFolderPath,
   folderAncestors,
@@ -892,7 +891,8 @@ async function hasAnyRealFiles(dirPath: string, protectRetained = false): Promis
     }
     if (e.isDirectory()) {
       if (isLuminaInternalHiddenDir(e.name)) {
-        if (protectRetained) return true;
+        // An unregistered master must also survive deleting an otherwise empty folder.
+        if (protectRetained || (e.name === '.lumina-originals' && (await fsPromises.readdir(full)).length)) return true;
         continue;
       }
       if (await hasAnyRealFiles(full, protectRetained)) return true;
@@ -1156,6 +1156,13 @@ function isCleanableRetainedDir(name: string): boolean {
   return CLEANABLE_RETAINED_DIR_PREFIXES.some((p) => name.startsWith(p));
 }
 
+function knownRetainedDirectory(db: DatabaseSync, library: number, root: string, dir: string, stat: fs.BigIntStats) {
+  if (path.basename(path.dirname(dir)) !== '.lumina-originals') return true;
+  const rel = path.relative(root, dir).split(path.sep).join('/');
+  return !!db.prepare('SELECT 1 FROM superseded_edits WHERE library_id=? AND rel_dir=? AND revision=?')
+    .get(library, rel, fileRevision(stat));
+}
+
 export async function scanRetainedBackupsInLibraries(
   db: DatabaseSync,
   allowedLibraryIds?: number[] | null,
@@ -1164,10 +1171,11 @@ export async function scanRetainedBackupsInLibraries(
 ): Promise<{
   retainedBytes: number;
   retainedDirCount: number;
+  unverifiedOriginals: string[];
   dirs: RetainedBackupDirInfo[];
 }> {
   if (allowedLibraryIds !== null && allowedLibraryIds !== undefined) {
-    return { retainedBytes: 0, retainedDirCount: 0, dirs: [] };
+    return { retainedBytes: 0, retainedDirCount: 0, dirs: [], unverifiedOriginals: [] };
   }
   const privacyRules = listFolderPrivacyRules(db);
   const libs = db
@@ -1178,6 +1186,7 @@ export async function scanRetainedBackupsInLibraries(
     root_identity: string | null;
   }>;
   const dirs: RetainedBackupDirInfo[] = [];
+  const unverifiedOriginals: string[] = [];
   let retainedBytes = 0;
   const cutoff = Date.now() - minAgeMs;
   const containsEditOriginal = createOriginalDirectoryGuard(db);
@@ -1192,6 +1201,10 @@ export async function scanRetainedBackupsInLibraries(
     if (isPathActiveInTransfer(absPath) || containsEditOriginal(absPath)) return;
     const stat = await fsPromises.lstat(absPath, { bigint: true }).catch(() => null);
     if (!stat?.isDirectory() || (minAgeMs > 0 && Number(stat.mtimeMs) > cutoff)) return;
+    if (!knownRetainedDirectory(db, libraryId, rootPath, absPath, stat)) {
+      unverifiedOriginals.push(absPath);
+      return;
+    }
     const bytes = await computeDirectorySize(absPath);
     if (bytes > 0) {
       dirs.push({ libraryId, folderPath, rootPath, rootIdentity, absPath, bytes, stat });
@@ -1250,6 +1263,7 @@ export async function scanRetainedBackupsInLibraries(
   return {
     retainedBytes,
     retainedDirCount: dirs.length,
+    unverifiedOriginals,
     dirs,
   };
 }
@@ -1287,6 +1301,7 @@ export async function cleanRetainedBackupsInLibraries(
           !rootAvailable(info.rootPath, info.rootIdentity) ||
           isPathActiveInTransfer(file) ||
           containsEditOriginal(file) ||
+          !knownRetainedDirectory(db, info.libraryId, info.rootPath, file, current) ||
           !current.isDirectory() ||
           current.dev !== info.stat.dev ||
           current.ino !== info.stat.ino ||
@@ -1303,7 +1318,12 @@ export async function cleanRetainedBackupsInLibraries(
   const trashedSet = new Set(res.trashed);
   let freedBytes = 0;
   for (const d of scanned.dirs) {
-    if (trashedSet.has(d.absPath)) freedBytes += d.bytes;
+    if (!trashedSet.has(d.absPath)) continue;
+    freedBytes += d.bytes;
+    if (path.basename(path.dirname(d.absPath)) === '.lumina-originals') {
+      db.prepare('DELETE FROM superseded_edits WHERE library_id=? AND rel_dir=? AND revision=?')
+        .run(d.libraryId, path.relative(d.rootPath, d.absPath).split(path.sep).join('/'), fileRevision(d.stat));
+    }
   }
   invalidateFolderTreeCache();
   return {
@@ -1418,12 +1438,15 @@ export async function moveOrCopyMediaToFolder(
         if (mode === 'move' && [srcAbs, liveSrcAbs].some(file => file && referencedElsewhere(fs.realpathSync(file)))) {
           throw new Error('原文件仍由其他索引引用，可复制到目标文件夹');
         }
-        const indexedHash = mode === 'move' ? await snapshotPrimaryHash(row) : row.full_hash;
+        const indexedHash = await snapshotPrimaryHash(row);
+        if (mode === 'copy' && !indexedHash) throw new Error('原片内容已变化，请重新扫描');
+        const motionHash = liveSrcAbs && db.prepare('SELECT motion_hash FROM live_fingerprints WHERE media_id=?').get(id)?.motion_hash;
         await transferMediaFiles(srcAbs, liveSrcAbs, destDir, srcFilename, mode, async (primaryFilename, liveFilename, verifiedHashes) => {
           if (!rootAvailable(dstLib.rootPath, dstLib.rootIdentity) || !rootAvailable(srcRoot, row.root_identity)) {
             throw new Error('图库磁盘已更换');
           }
           if (indexedHash && indexedHash !== verifiedHashes[0]) throw new Error('原片内容已变化，请重新扫描');
+          if (motionHash && verifiedHashes[1] !== motionHash) throw new Error('实况视频内容已变化，请重新扫描');
           const destAbs = path.join(destDir, primaryFilename);
           const nextRelPath = targetFolderPath
             ? `${targetFolderPath}/${primaryFilename}`
@@ -1482,14 +1505,8 @@ export async function moveOrCopyMediaToFolder(
                 ? await fsPromises.stat(liveDestAbs)
                 : null;
             const liveSize = liveStat ? liveStat.size : null;
-            const quickHash =
-              row.quick_hash !== null
-                ? String(row.quick_hash)
-                : await computeQuickHash(destAbs, destFileSize);
-            const fullHash =
-              row.full_hash !== null
-                ? String(row.full_hash)
-                : await computeFullHash(destAbs);
+            const quickHash = await computeQuickHash(destAbs, destFileSize);
+            const fullHash = verifiedHashes[0];
             const classified = classifyFile(primaryFilename);
             const nowIso = new Date().toISOString();
 

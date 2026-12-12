@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import sharp from 'sharp';
 import { createConfig, ensureDataDirs } from '../src/config.js';
-import { renderJpegExportBuffer, renderPrivacyStrippedPhotoBuffer } from '../src/media/imagePipeline.js';
+import { decodeToSharpSource, renderJpegExportBuffer, renderPrivacyStrippedPhotoBuffer } from '../src/media/imagePipeline.js';
 import { exiftool } from '../src/media/metadata.js';
 import { renderTransformedPhotoCopyBuffer } from '../src/media/photoEditor.js';
 
@@ -41,3 +41,35 @@ for (const [ext, width, height] of [['heic', 96, 64], ['dng', 128, 96]] as const
     assert.deepEqual(await fs.readdir(cfg.tmpDir), []);
   });
 }
+
+test('RAW preview extraction is reserved for thumbnails even when a tiny JPEG is available', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-raw-preview-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const cfg = createConfig({ dataDir: path.join(root, 'data') });
+  ensureDataDirs(cfg);
+  const input = path.join(root, 'photo.dng');
+  await fs.copyFile(new URL('./fixtures/synthetic.dng', import.meta.url), input);
+  const preview = await sharp({ create: { width: 16, height: 12, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const extract = t.mock.method(exiftool, 'extractPreview', async (_source: string, output: string) => {
+    await fs.writeFile(output, preview);
+  });
+  const thumb = await decodeToSharpSource(cfg, input, 'dng', 'photo', null, 400);
+  try {
+    assert.deepEqual(await fs.readFile(thumb.filePath), preview);
+  } finally {
+    await thumb.cleanup();
+  }
+  assert.equal(extract.mock.callCount(), 1);
+  const exportResult = await renderJpegExportBuffer(cfg, input, 'dng', 1800, 90, root, () => {})
+    .catch((err: unknown) => {
+      // Unsupported synthetic DNG or missing native decoder must fail explicitly.
+      assert.match(String(err), /sips|RAW|LibRaw|dcraw_emu/i);
+      return null;
+    });
+  if (exportResult) {
+    const meta = await sharp(exportResult).metadata();
+    assert.deepEqual([meta.width, meta.height], [128, 96]);
+  }
+  assert.equal(extract.mock.callCount(), 1);
+  assert.deepEqual(await fs.readdir(cfg.tmpDir), []);
+});

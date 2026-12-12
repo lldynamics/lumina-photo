@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { selectionBatch } from '../../../server/src/exportSelection';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Download, FolderOutput, Package } from 'lucide-react';
 import { useAsyncAction, useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
@@ -33,6 +34,9 @@ export const ExportModal: React.FC<{
   onClose: () => void;
   isAdmin?: boolean;
 }> = ({ open, target, onClose, isAdmin = true }) => {
+  const [batchIndex, setBatchIndex] = useState(0);
+  const batch = useMemo(() => target?.scope === 'selection' && target.mediaIds
+    ? selectionBatch(target.mediaIds, batchIndex) : null, [target, batchIndex]);
   const [tab, setTab] = useState<'zip' | 'local'>('zip');
   const [quality, setQuality] = useState<ExportQuality>('original');
   const [preserveFolders, setPreserveFolders] = useState(true);
@@ -47,6 +51,7 @@ export const ExportModal: React.FC<{
 
   useEffect(() => {
     if (!open || !target) return;
+    setBatchIndex(0);
     setZipName(target.defaultZipName || '自己用的一个相册导出');
     act.clearError(); setLocalResult(null); setSubfolderName('');
     if (!isAdmin) setTab('zip');
@@ -56,23 +61,26 @@ export const ExportModal: React.FC<{
 
   if (!open || !target) return null;
 
+  const multiple = batch && batch.count > 1;
+  const archiveName = (zipName.trim() || '自己用的一个相册导出') + (multiple ? `-${batch.index + 1}-of-${batch.count}` : '');
+  const mediaIds = batch?.ids ?? target.mediaIds;
   const buildRequest = (extra: Partial<ExportRequest> = {}): ExportRequest => ({
-    scope: target.scope, expectedCount: target.mediaIds?.length ?? target.expectedCount,
-    mediaIds: target.mediaIds, libraryId: target.libraryId, folderPath: target.folderPath,
+    scope: target.scope, expectedCount: mediaIds?.length ?? target.expectedCount,
+    mediaIds, libraryId: target.libraryId, folderPath: target.folderPath,
     includeSubfolders: target.includeSubfolders, filter: target.filter,
     quality, preserveFolders, includeLiveVideo, ...extra,
   });
 
   const handleDownloadZip = () => void act.run(async () => {
-    const res = await api.prepareZipExport(buildRequest({ zipName: zipName.trim() || '自己用的一个相册导出' }));
+    const res = await api.prepareZipExport(buildRequest({ zipName: archiveName }));
     const a = document.createElement('a');
     a.href = galleryReadUrl(res.downloadUrl);
-    a.download = `${zipName.trim() || 'export'}.zip`;
+    a.download = `${archiveName}.zip`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     if (res.warnings?.length) act.setError('以下项目无法完整导出。' + res.warnings.join('、'));
-    else onClose();
+    else if (!multiple) onClose();
   });
 
   const handleLocalExport = () => {
@@ -91,6 +99,18 @@ export const ExportModal: React.FC<{
       subtitle={<span className="block truncate max-w-sm">范围：{target.label}</span>}
       icon={<FolderOutput className="w-5 h-5 text-indigo-500" />} maxWidthClass="max-w-xl"
     >
+      {multiple && (
+        <label className="block mx-5 mt-3 text-sm">
+          分批导出，每次只处理所选批次
+          <select className={INPUT_CLS} disabled={act.busy} value={batch.index}
+            onChange={event => { setBatchIndex(Number(event.target.value)); setLocalResult(null); act.clearError(); }}>
+            {Array.from({ length: batch.count }, (_, index) => (
+              <option key={index} value={index}>第 {index + 1} / {batch.count} 批</option>
+            ))}
+          </select>
+          <span className="text-xs">本批为已选列表第 {batch.offset + 1} 至 {batch.offset + batch.ids.length} 项，请依次导出各批。</span>
+        </label>
+      )}
       <UnderlineTabs
         value={tab}
         onChange={setTab}
@@ -133,7 +153,7 @@ export const ExportModal: React.FC<{
             <Field label="压缩包文件名">
               <div className="flex items-center gap-1.5">
                 <input value={zipName} onChange={(e) => setZipName(e.target.value)} className={`${INPUT_CLS} flex-1`} />
-                <span className="text-zinc-400">.zip</span>
+                <span className="text-zinc-400">{multiple && `-${batch.index + 1}-of-${batch.count}`}.zip</span>
               </div>
             </Field>
             <Notice tone="error">{act.error}</Notice>

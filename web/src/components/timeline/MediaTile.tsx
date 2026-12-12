@@ -205,6 +205,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             <img
               src={cachedBlobUrl}
               alt={item.filename}
+              data-timeline-thumb=""
               decoding="async"
               onError={() => sharedSmallThumbCache.invalidateMedia(item.id)}
               className="w-full h-full object-cover group-hover:brightness-95"
@@ -214,6 +215,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
               ref={handleDirectImgRef}
               src={directUrl}
               alt={item.filename}
+              data-timeline-thumb=""
               decoding="async"
               onLoad={() => {
                 sharedSmallThumbCache.markDirectUrlLoaded(directUrl);
