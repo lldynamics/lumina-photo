@@ -8,7 +8,8 @@ import Fastify from 'fastify';
 import { openDatabase, withTransaction } from '../src/db/connection.js';
 import { backfillShortSearchIndex, shortSearchReady } from '../src/db/mediaFts.js';
 import {
-  getBucketPage, getSmartAlbumsWithCounts, getTimelineBuckets, getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
+  getBucketMedia, getBucketPage, getMediaItemsByIds, getSmartAlbumsWithCounts, getTimelineBuckets,
+  getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
 } from '../src/db/queries.js';
 import { SkeletonReader } from '../src/db/skeletonReader.js';
 import { initSchema } from '../src/db/schema.js';
@@ -271,6 +272,77 @@ test('standalone pages reuse a single indexed lookup and preserve scoped order i
   const reverse = getBucketPage(db, '2025-06-12', filter, { ...opts, idsOnly: true, previous: true });
   assert.deepEqual(reverse.ids, expected.slice(-128));
   if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+});
+
+test('bucket pages and monthly counts preserve mixed media fields with and without SQLite array rows', t => {
+  const { db, add } = fixture(t);
+  add(1, 'photo.jpg');
+  add(2, 'clip.mov', '', 2);
+  db.exec(`UPDATE media SET media_type='video', width=1080, height=1920, duration_ms=1523,
+    thumbhash='hash', thumb_ready=1, missing_since='2025-07-01', live_photo_rel_path='movie.mov',
+    rating=4, is_screenshot=1, is_favorite=1, file_size=10001, mtime_ms=777, location_name='Tokyo' WHERE id=2`);
+  const expected = getMediaItemsByIds(db, [2, 1]);
+  const counts = (filter: MediaFilterParams) => {
+    const { count, photoCount, videoCount } = getTimelineBuckets(db, filter).buckets[0];
+    return [count, photoCount, videoCount];
+  };
+  assert.deepEqual(counts({}), [2, 1, 1]);
+  assert.deepEqual(counts({ allowedLibraryIds: [2] }), [1, 0, 1]);
+  assert.deepEqual(counts({ mediaType: 'photo' }), [1, 1, 0]);
+  const check = () => {
+    assert.deepEqual(getBucketMedia(db, '2025-06'), expected);
+    const opts = { limit: 1, offset: 0, previous: false, idsOnly: false };
+    const page = getBucketPage(db, '2025-06', {}, opts);
+    assert.deepEqual(page.items, expected.slice(0, 1));
+    assert.equal(page.nextCursor, getBucketPage(db, '2025-06', {}, { ...opts, idsOnly: true }).nextCursor);
+    assert.deepEqual(getBucketPage(db, '2025-06', {}, { ...opts, offset: 1 }).items, expected.slice(1));
+  };
+  check();
+  const prepare = db.prepare.bind(db);
+  t.mock.method(db, 'prepare', (sql: string) => {
+    const stmt = prepare(sql);
+    Object.defineProperty(stmt, 'setReturnArrays', { value: undefined });
+    return stmt;
+  });
+  check();
+});
+
+test('adjacent pages seek only within the same ordered search, scope and revision', async t => {
+  const { db } = await largeSearchFixture(t);
+  db.exec('UPDATE media SET taken_at_ts = 12345');
+  const prepare = db.prepare.bind(db);
+  let seeks = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('(m.taken_at_ts, m.id)')) seeks++;
+    return prepare(sql);
+  });
+  const read = (offset: number, filter: MediaFilterParams = {}, previous = false, idsOnly = false) => {
+    const scoped = { search: '旅行', ...filter };
+    const ids = getTimelineSelection(db, scoped).buckets[0].ids;
+    const page = getBucketPage(db, '2025-06', scoped, { limit: 20, offset, previous, idsOnly });
+    const start = previous ? ids.length - offset - 20 : offset;
+    const expected = ids.slice(start, start + 20);
+    assert.deepEqual(page.ids ?? page.items!.map(item => item.id), expected);
+    assert.equal(page.nextCursor, '12345:' + (previous ? expected[0] : expected.at(-1)));
+  };
+  read(0);
+  read(20, {}, false, true);
+  read(40, {}, true);
+  read(60, {}, true);
+  if (typeof db.aggregate === 'function') assert.equal(seeks, 2);
+  read(80, { allowedLibraryIds: [2] }, true);
+  read(100, { allowedLibraryIds: [1] }, true);
+  read(0);
+  db.prepare('INSERT INTO folder_privacy (library_id, folder_path, is_excluded, updated_at) VALUES (1, ?, 1, ?)').run('vault', date);
+  read(20);
+  db.exec('UPDATE media SET taken_at_ts=22222 WHERE id=300001');
+  read(40);
+  db.exec(`INSERT INTO albums (id, name, created_at, updated_at) VALUES (1, 'test', 'now', 'now');
+           INSERT INTO album_media SELECT 1, id, 'now' FROM media`);
+  read(0, { albumId: 1 });
+  db.exec('DELETE FROM album_media WHERE media_id=300001');
+  read(20, { albumId: 1 });
+  if (typeof db.aggregate === 'function') assert.equal(seeks, 2);
 });
 
 test('dense FTS ranges preserve a missing ID and revert to exact row checks for multiple holes', async t => {

@@ -37,8 +37,7 @@ function readTimelineBuckets(db: DatabaseSync, where: WhereSpec, groupBy: Timeli
   const month = timelineBucketSql('month');
   using query = timelineStatement(db,
     `SELECT ${timelineBucketSql(groupBy)} AS bucket, COUNT(*) AS count,
-            SUM(CASE WHEN m.media_type = 'photo' THEN 1 ELSE 0 END) AS photo_count,
-            SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
+            COUNT(*) FILTER (WHERE m.media_type = 'photo') AS photo_count,
             MAX(m.taken_at_ts) AS latest_ts, MIN(m.taken_at_ts) AS earliest_ts,
             SUM(CASE WHEN m.width > 0 AND m.height > 0
               THEN MIN(${TIMELINE_MAX_ASPECT_RATIO}, MAX(${TIMELINE_MIN_ASPECT_RATIO}, CAST(m.width AS REAL) / m.height))
@@ -52,11 +51,14 @@ function readTimelineBuckets(db: DatabaseSync, where: WhereSpec, groupBy: Timeli
   let totalCount = 0;
   const buckets: TimelineBucket[] = [];
   for (const row of rows) {
+    // media_type is NOT NULL and constrained to photo or video by the schema.
+    const count = toNumber(row.count);
+    const photoCount = toNumber(row.photo_count);
     const bucket = {
       bucket: String(row.bucket),
-      count: toNumber(row.count),
-      photoCount: toNumber(row.photo_count),
-      videoCount: toNumber(row.video_count),
+      count,
+      photoCount,
+      videoCount: count - photoCount,
       latestTakenAtTs: toNumber(row.latest_ts),
       earliestTakenAtTs: toNumber(row.earliest_ts),
       sumAspectRatio: Number(row.sum_ar ?? 0),
@@ -273,11 +275,39 @@ export function getTimelineSelection(
   return { buckets };
 }
 
+// Reading 24 named SQLite properties per item dominates short pages. Only use
+// array mode for the exact MEDIA_ITEM_SELECT projection, in its column order.
+function readMediaItems(stmt: StatementSync, params: SQLInputValue[]): MediaItem[] {
+  if (typeof stmt.setReturnArrays !== 'function') return stmt.all(...params).map(mapMediaRow);
+  stmt.setReturnArrays(true);
+  const rows = stmt.all(...params) as unknown as unknown[][];
+  return rows.map(([
+    id, library_id, filename, media_type, width, height, duration_ms, taken_at, taken_at_ts,
+    month_bucket, estimated_period, day_bucket, thumbhash, thumb_ready, missing_since, live_photo_rel_path,
+    is_favorite, rating, is_organized, is_screenshot, file_size, mtime_ms, location_name, deleted_at,
+  ]) => mapMediaRow({
+    id, library_id, filename, media_type, width, height, duration_ms, taken_at, taken_at_ts,
+    month_bucket, estimated_period, day_bucket, thumbhash, thumb_ready, missing_since, live_photo_rel_path,
+    is_favorite, rating, is_organized, is_screenshot, file_size, mtime_ms, location_name, deleted_at,
+  }));
+}
+
 export function getBucketMedia(db: DatabaseSync, bucket: string, filter: MediaFilterParams = {}): MediaItem[] {
   const period = timelineBucketSql(DAY_BUCKET_KEY_RE.test(bucket) ? 'day' : 'month');
   const where = buildWhereClause(db, filter, [`${period} = ?`], [bucket]);
-  return (db.prepare(`SELECT ${MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts DESC, m.id DESC`).all(...where.params) as Array<Record<string, unknown>>).map(mapMediaRow);
+  using query = timelineStatement(db,
+    `SELECT ${MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts DESC, m.id DESC`,
+  );
+  return readMediaItems(query.stmt, where.params);
 }
+
+// A sequential offset request can seek from the previous page's last row.
+// Keep just one boundary per revision-bound match set, never the page itself.
+const pageBoundaries = new WeakMap<TimelineMatchData, {
+  key: string;
+  offset: number;
+  cursor: [number, number];
+}>();
 
 export function getBucketPage(
   db: DatabaseSync,
@@ -288,25 +318,41 @@ export function getBucketPage(
   const period = timelineBucketSql(DAY_BUCKET_KEY_RE.test(bucket) ? 'day' : 'month');
   const clauses = [`${period} = ?`];
   const params: SQLInputValue[] = [bucket];
-  if (options.cursor) {
-    clauses.push(`(m.taken_at_ts, m.id) ${options.previous ? '>' : '<'} (?, ?)`);
-    params.push(...options.cursor);
-  }
   const scoped = buildWhereClause(db, filter, clauses, params);
-  const where = timelineMatches(db, scoped)?.where ?? scoped;
+  const match = timelineMatches(db, scoped);
+  const where = match?.where ?? scoped;
+  // Only media/search changes invalidate the match set. Membership in other
+  // tables can change independently. Rebuild scope and privacy on every call.
+  const seek = !options.cursor && filter.albumId === undefined && !filter.tagPath && filter.personId === undefined
+    ? match?.data : undefined;
+  const key = seek ? JSON.stringify([scoped.sql, scoped.params, options.previous]) : '';
+  const boundary = seek && pageBoundaries.get(seek);
+  const adjacent = boundary && boundary.key === key && boundary.offset === options.offset;
+  const cursor = adjacent ? boundary.cursor : options.cursor;
+  if (cursor) {
+    where.sql += ` AND (m.taken_at_ts, m.id) ${options.previous ? '>' : '<'} (?, ?)`;
+    where.params.push(...cursor);
+  }
   const order = options.previous ? 'ASC' : 'DESC';
   using query = timelineStatement(db,
-    `SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts ${order}, m.id ${order} LIMIT ? OFFSET ?`,
+    `SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts AS takenAtTs' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts ${order}, m.id ${order} LIMIT ? OFFSET ?`,
   );
-  const rows = query.stmt.all(...where.params, options.limit + 1, options.offset);
+  const bindings = [...where.params, options.limit + 1, adjacent ? 0 : options.offset];
+  const items = options.idsOnly ? undefined : readMediaItems(query.stmt, bindings);
+  const rows = items ?? query.stmt.all(...bindings);
   const hasMore = rows.length > options.limit;
   if (hasMore) rows.pop();
   const last = rows.at(-1);
-  const nextCursor = hasMore && last ? `${last.taken_at_ts}:${last.id}` : null;
+  const nextCursor = hasMore && last ? `${last.takenAtTs}:${last.id}` : null;
+  if (seek && key.length <= 4096 && hasMore && last) {
+    pageBoundaries.set(seek, {
+      key, offset: options.offset + rows.length, cursor: [toNumber(last.takenAtTs), toNumber(last.id)],
+    });
+  }
   if (options.previous) rows.reverse();
-  return options.idsOnly
-    ? { bucket, ids: rows.map((row) => toNumber(row.id)), nextCursor }
-    : { bucket, items: rows.map(mapMediaRow), nextCursor };
+  return items
+    ? { bucket, items, nextCursor }
+    : { bucket, ids: rows.map((row) => toNumber(row.id)), nextCursor };
 }
 
 function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], allowedLibraryIds?: number[] | null): MemoryYearGroup[] {
