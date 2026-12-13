@@ -273,7 +273,7 @@ test('standalone pages reuse a single indexed lookup and preserve scoped order i
   if (typeof db.aggregate === 'function') assert.equal(builds, 1);
 });
 
-test('a dense FTS sample only takes the range shortcut when every ID matches', async t => {
+test('dense FTS ranges preserve a missing ID and revert to exact row checks for multiple holes', async t => {
   const { db, add } = fixture(t);
   const ids = Array.from({ length: 5000 }, (_, i) => 300001 + i);
   withTransaction(db, () => {
@@ -302,5 +302,40 @@ test('a dense FTS sample only takes the range shortcut when every ID matches', a
   assert.equal(changed.length, visible.length - 1);
   assert.deepEqual(getBucketPage(db, '2025-06', filter, options).ids, changed.slice(0, 128));
   assert.deepEqual([...getTimelineSkeleton(db, filter).ids], changed);
+  assert.equal(builds, 0);
+
+  db.prepare("UPDATE media SET filename='other.jpg' WHERE id=302502").run();
+  syncMediaFtsBatch(db, [302502]);
+  assert.deepEqual([...getTimelineSkeleton(db, filter).ids], changed.filter(id => id !== 302502));
   if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+});
+
+test('alternating searches reuse two bounded entries and recheck visibility and index revisions', async t => {
+  const { db, add } = await largeSearchFixture(t);
+  const prepare = db.prepare.bind(db);
+  let builds = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('lumina_matches(')) builds++;
+    return prepare(sql);
+  });
+  const read = (search: string, library: number) => {
+    const filter = { search, allowedLibraryIds: [library] };
+    const expected = getTimelineSelection(db, filter).buckets.flatMap(b => b.ids);
+    assert.deepEqual([...getTimelineSkeleton(db, filter).ids], expected);
+  };
+  read('旅', 1);
+  read('旅行', 2);
+  read('旅', 2);
+  read('行', 1);
+  read('旅', 1);
+  read('旅行', 1);
+  if (typeof db.aggregate === 'function') assert.equal(builds, 4);
+
+  // Only one of these two arrays fits in the byte budget after a sparse insert.
+  add(1_500_000, '旅行.jpg');
+  syncMediaFtsBatch(db, [1_500_000]);
+  read('旅', 1);
+  read('旅行', 1);
+  read('旅', 1);
+  if (typeof db.aggregate === 'function') assert.equal(builds, 7);
 });
