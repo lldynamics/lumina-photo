@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { parsePeriodKey } from '../dateEstimate.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
+import { SkeletonReader } from '../db/skeletonReader.js';
 import { catalogRevision, type CatalogDomain } from '../db/catalogRevisions.js';
 import {
   buildScopedMediaFilter,
@@ -93,13 +94,15 @@ export function registerTimelineRoutes(
   app: FastifyInstance,
   db: DatabaseSync,
   scanner?: ScanManager,
-  sessionStillCurrent?: (req: FastifyRequest) => boolean,
+  sessionStillCurrent?: (req: FastifyRequest, unlockedAtDispatch?: string[]) => boolean,
   folderAccessStillCurrent?: (req: FastifyRequest, libraryId: number, folderPath: string) => boolean,
 ): void {
   const dupGate = { running: false, completedAt: 0 };
   const simGate = { running: false, completedAt: 0 };
   const skeletonEpoch = crypto.randomUUID();
   const skeletonCache = new Map<string, Buffer>();
+  const reader = new SkeletonReader(db);
+  app.addHook('onClose', () => reader.close());
   const MAX_SKELETON_CACHE = 4;
 
   function scopedFilter(req: FastifyRequest<{ Querystring: TimelineQuery }>) {
@@ -187,15 +190,18 @@ export function registerTimelineRoutes(
     if (filter.tagPath) dependencies.push('tags');
     if (filter.personId !== undefined) dependencies.push('people');
     if (filter.search) dependencies.push('search');
-    const cacheKeySource = JSON.stringify({
-      epoch: skeletonEpoch,
-      revision: catalogRevision(db, dependencies),
-      recentCutoff: filter.recentDays ? Math.floor(Date.now() / 60_000) : undefined,
-      g: rawGroupBy,
-      m: maxItems,
-      f: filter,
-    });
-    const etag = `"skel-${crypto.createHash('sha1').update(cacheKeySource).digest('hex').slice(0, 20)}"`;
+    const currentTag = () => {
+      const source = JSON.stringify({
+        epoch: skeletonEpoch,
+        revision: catalogRevision(db, dependencies),
+        recentCutoff: filter.recentDays ? Math.floor(Date.now() / 60_000) : undefined,
+        g: rawGroupBy,
+        m: maxItems,
+        f: filter,
+      });
+      return `"skel-${crypto.createHash('sha1').update(source).digest('hex').slice(0, 20)}"`;
+    };
+    let etag = currentTag();
     const rawInm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
     const normalizedInm = rawInm.startsWith('W/') ? rawInm.slice(2) : rawInm;
     if (normalizedInm === etag) {
@@ -204,21 +210,35 @@ export function registerTimelineRoutes(
     }
 
     let payloadBuf = skeletonCache.get(etag);
+    // A scan may commit between dispatch and delivery. Retry once off-thread,
+    // then read synchronously to guarantee progress even during continuous writes.
+    for (let attempt = 0; !payloadBuf && attempt < 2; attempt++) {
+      const job = reader.read(etag, filter, maxItems, rawGroupBy);
+      if (!job) break;
+      scanner?.prioritizeTimelineRead(job);
+      const result = await job;
+      if (sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+      const latest = currentTag();
+      if (latest === etag) {
+        payloadBuf = result ?? undefined;
+        break;
+      }
+      if (scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已加密，请先输入密码解锁', folderLocked: true });
+      etag = latest;
+      payloadBuf = skeletonCache.get(etag);
+    }
     if (!payloadBuf) {
       const skeleton = getTimelineSkeleton(db, filter, maxItems, rawGroupBy);
-      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
       const bytes = encodeTimelineSkeletonBinary(skeleton.header, skeleton.ids, skeleton.ratios);
       payloadBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      if (skeletonCache.size >= MAX_SKELETON_CACHE) {
-        const oldest = skeletonCache.keys().next().value;
-        if (oldest) skeletonCache.delete(oldest);
-      }
-      skeletonCache.set(etag, payloadBuf);
-    } else {
-      skeletonCache.delete(etag);
-      skeletonCache.set(etag, payloadBuf);
-      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
     }
+    if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+    skeletonCache.delete(etag);
+    if (skeletonCache.size >= MAX_SKELETON_CACHE) {
+      const oldest = skeletonCache.keys().next().value;
+      if (oldest) skeletonCache.delete(oldest);
+    }
+    skeletonCache.set(etag, payloadBuf);
 
     return reply.code(200).header('ETag', etag).type('application/octet-stream').send(payloadBuf);
   });

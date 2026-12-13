@@ -102,3 +102,37 @@ for (const forcePrune of [false, true]) {
     else assert.ok(missing?.missing_since);
   });
 }
+
+test('a deep scan shares its directory concurrency limit across all levels', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-scan-depth-'));
+  const config = createConfig({ dataDir: path.join(root, 'data'), port: 0 });
+  ensureDataDirs(config);
+  const db = openDatabase(config.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db, config);
+  t.after(async () => {
+    await scanner.stopAll();
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const gallery = path.join(root, 'gallery');
+  for (let i = 0; i < 64; i++) {
+    const dir = path.join(gallery, String(i % 4), String(i % 16), String(i));
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'test.jpg'), 'stat only');
+  }
+  let active = 0;
+  let peak = 0;
+  const readdir = fs.readdir.bind(fs);
+  t.mock.method(fs, 'readdir', async (...args: Parameters<typeof fs.readdir>) => {
+    peak = Math.max(peak, ++active);
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return await readdir(...args);
+    } finally { active--; }
+  });
+  const walker = scanner as unknown as { walkLibrary(dir: string): Promise<{ byDir: Map<string, unknown[]> }> };
+  const result = await walker.walkLibrary(gallery);
+  assert.equal(result.byDir.size, 64);
+  assert.equal(peak, 4);
+});

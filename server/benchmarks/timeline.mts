@@ -2,13 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openDatabase, withTransaction } from '../src/db/connection.js';
+import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { syncMediaFtsBatch, backfillShortSearchIndex, shortSearchReady } from '../src/db/mediaFts.js';
+import { seedCatalog, size } from './catalog.mjs';
 import { getTimelineBuckets, getTimelineSkeleton } from '../src/db/timelineQueries.js';
 import { encodeTimelineSkeletonBinary } from '../src/timelineBinary.js';
 
-const size = 100_000;
 const root = mkdtempSync(path.join(tmpdir(), 'lumina-timeline-'));
 const db = openDatabase(path.join(root, 'bench.db'));
 
@@ -25,25 +24,7 @@ function measure(name: string, run: () => void) {
 
 try {
   initSchema(db);
-  const iso = '2026-12-01T00:00:00Z';
-  db.prepare('INSERT INTO libraries (name,root_path,created_at) VALUES (?,?,?)').run('Bench', root, iso);
-  const insert = db.prepare(`INSERT INTO media (library_id, rel_path, folder_path, filename, ext,
-    media_type, mime_type, file_size, mtime_ms, taken_at, taken_at_ts, month_bucket, day_bucket,
-    width, height, created_at, updated_at)
-    VALUES (1, ?, ?, ?, 'jpg','photo','image/jpeg',3000000,1000, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  withTransaction(db, () => {
-    for (let i = 0; i < size; i++) {
-      const stamp = Date.UTC(2016 + i % 10, Math.floor(i / 10) % 12, 1 + Math.floor(i / 120) % 28, i % 24, i % 60, i % 60);
-      const date = new Date(stamp).toISOString();
-      const name = (i < 10 ? '京都' : '旅行') + '_' + i + '.jpg';
-      const month = date.slice(0, 7);
-      insert.run(month + '/' + name, month, name, date, stamp, month, date.slice(0, 10),
-        i % 3 ? 4000 : 3000, i % 3 ? 3000 : 4000, iso, iso);
-    }
-  });
-  syncMediaFtsBatch(db, Array.from({ length: size }, (_, i) => i + 1));
-  await backfillShortSearchIndex(db);
-  assert(shortSearchReady(db));
+  await seedCatalog(db, root);
   measure('monthly buckets', () => {
     const result = getTimelineBuckets(db);
     assert.equal(result.totalCount, size);

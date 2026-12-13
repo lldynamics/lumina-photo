@@ -79,7 +79,32 @@ export function getTimelineSkeleton(
   maxItems = SKELETON_MAX_ITEMS,
   groupBy: TimelineGroupBy = 'month',
 ): TimelineSkeletonData {
-  const where = buildWhereClause(db, filter);
+  return readTimelineSkeleton(db, buildWhereClause(db, filter), maxItems, groupBy);
+}
+
+// For a broad size range SQLite otherwise walks the file-size index and sorts
+// the entire result. Probe at most 65 entries in idx_media_filesize, then let
+// the timeline index supply the order when few live rows fall outside the range.
+// The probe and read must share a snapshot. Trashed items use the normal filter.
+export function applyTimelineSizeBounds(
+  db: DatabaseSync, where: WhereSpec, size: Pick<MediaFilterParams, 'minFileSizeBytes' | 'maxFileSizeBytes'>,
+): void {
+  for (const [bound, include, exclude] of [
+    [size.minFileSizeBytes, '>=', '<'], [size.maxFileSizeBytes, '<=', '>'],
+  ] as const) {
+    if (!bound || bound <= 0) continue;
+    const outside = `SELECT id FROM media WHERE deleted_at IS NULL AND file_size ${exclude} ?`;
+    const count = toNumber(db.prepare(`SELECT COUNT(*) AS n FROM (${outside} LIMIT 65)`).get(bound)!.n);
+    if (count === 0) continue;
+    where.sql += count <= 64 ? ` AND m.id NOT IN (${outside})` : ` AND m.file_size ${include} ?`;
+    where.params.push(bound);
+  }
+}
+
+export function readTimelineSkeleton(
+  db: DatabaseSync, where: WhereSpec, maxItems: number, groupBy: TimelineGroupBy,
+  scratch?: { ids?: Uint32Array; ratios?: Uint16Array },
+): TimelineSkeletonData {
   const limit = Math.max(0, Math.min(SKELETON_MAX_ITEMS, Math.trunc(maxItems))) || 0;
   const summarize = (): TimelineSkeletonData => {
     const summary = readTimelineBuckets(db, where, groupBy);
@@ -99,8 +124,8 @@ export function getTimelineSkeleton(
   const buckets: TimelineBucket[] = [];
   let current: TimelineBucket | null = null;
   let totalCount = 0;
-  let ids = new Uint32Array(Math.min(limit, 2048));
-  let ratios = new Uint16Array(ids.length);
+  let ids = scratch?.ids ?? new Uint32Array(Math.min(limit, 2048));
+  let ratios = scratch?.ratios ?? new Uint16Array(ids.length);
 
   const appendItem = (bucketKey: string, id: number, isVideo: boolean, takenAtTs: number, ar: number) => {
     if (!current || current.bucket !== bucketKey) {
@@ -184,6 +209,7 @@ export function getTimelineSkeleton(
     flushMonthBuf();
   }
 
+  if (scratch) { scratch.ids = ids; scratch.ratios = ratios; }
   return { header: { version: 1, mode: 'full', groupBy, totalCount, buckets }, ids: ids.subarray(0, totalCount), ratios: ratios.subarray(0, totalCount) };
 }
 

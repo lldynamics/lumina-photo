@@ -157,11 +157,16 @@ npm run package:macos -- /path/to/node-distribution  # 从干净提交生成 App
 npm run desktop:install # 将桌面应用快捷方式安装到 ~/Applications 或 ~/.local/share/applications
 npm test               # 运行全部服务端与前端自动化测试（在本机回归通过后才推送，保持 GitHub Actions 禁用）
 npm run benchmark:timeline # 临时生成 10 万条索引，串行测量分桶、编码和中文搜索的中位数及 P95
+npm run benchmark:contention # 在临时图库并发运行照片扫描、缩略图生成、时间线搜索和条目查询
 npm run test:server    # 仅运行服务端单元、性能与安全回归测试
 npm run test:web       # 仅运行前端核心工具单元测试
 npm start              # 启动生产服务并自动显示系统菜单栏 / 托盘图标
 npm run start:headless # 以纯命令行无托盘模式启动
 ```
+
+混合负载测试在 10 万条合成记录中搜索「旅行」，同时扫描 256 张生成的 JPEG。默认发起 24 轮搜索，每轮两个请求共享一个新的缓存键。设置环境变量 `BENCH_ROUNDS` 可延长搜索阶段。每轮都会核对完整的二进制结果，结束时检查缩略图数量。跨版本比较时还应核对输出的 `sha256`。
+
+输出中的 `coldMs` 包含首次查询的启动开销，`searchPair` 统计同一轮两个搜索全部完成的耗时，`probe` 从每次定时器预定触发时刻计到单条照片信息返回，包含事件循环排队时间。`scanMs` 包含缩略图生成，`peakMiB` 为采样到的进程常驻内存峰值。测试使用进程内请求，不计网络传输和界面渲染。
 
 ---
 

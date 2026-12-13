@@ -9,7 +9,9 @@ import sharp from 'sharp';
 import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
-import { getTimelineSkeleton } from '../src/db/queries.js';
+import type { MediaFilterParams } from '../src/types.js';
+import { getTimelineSkeleton, syncMediaFtsBatch } from '../src/db/queries.js';
+import { SkeletonReader } from '../src/db/skeletonReader.js';
 import { initSchema } from '../src/db/schema.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
@@ -491,6 +493,94 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
       benchDb.close();
       await fsPromises.rm(benchDir, { recursive: true, force: true });
     }
+  });
+
+  it('preserves exact size bounds, scope and binary output across repeated worker reads', async () => {
+    const dir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-size-plan-'));
+    const catalog = openDatabase(path.join(dir, 'catalog.db'));
+    const reader = new SkeletonReader(catalog);
+    try {
+      initSchema(catalog);
+      catalog.exec(`
+        INSERT INTO libraries (id, name, root_path, created_at) VALUES (1,'a','/a','now'), (2,'b','/b','now');
+        INSERT INTO folder_privacy (library_id, folder_path, lock_passcode_hash, updated_at)
+          VALUES (1,'private','fixture','now');
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<2100)
+        INSERT INTO media (id,library_id,rel_path,folder_path,filename,ext,media_type,mime_type,
+          file_size,mtime_ms,taken_at,taken_at_ts,month_bucket,day_bucket,width,height,created_at,updated_at)
+        SELECT 20000+n, CASE WHEN n=70 THEN 2 ELSE 1 END, n||'.jpg', CASE WHEN n=71 THEN 'private' ELSE '' END,
+          '旅行'||n||'.jpg','jpg','photo','image/jpeg',n,1,'2026-01-01',n,'2026-01','2026-01-01',
+          80+n%50,100,'now','now' FROM seq;
+      `);
+      syncMediaFtsBatch(catalog, Array.from({ length: 2100 }, (_, i) => 20001 + i));
+      let sequence = 0;
+      const compare = async (filter: MediaFilterParams, limit = 300_000, group: 'month' | 'day' = 'month') => {
+        const expected = getTimelineSkeleton(catalog, filter, limit, group);
+        const bytes = await reader.read(String(++sequence), filter, limit, group);
+        assert.ok(bytes);
+        assert.deepEqual(bytes, Buffer.from(encodeTimelineSkeletonBinary(expected.header, expected.ids, expected.ratios)));
+        return bytes;
+      };
+      const large = await compare({ minFileSizeBytes: 1, maxFileSizeBytes: 2100 });
+      const saved = Buffer.from(large);
+      const scoped = { allowedLibraryIds: [1], search: '旅行' };
+      // Exercise both sides of the 64-row exclusion threshold, inclusivity and an empty intersection.
+      for (const excluded of [0, 1, 64, 65]) {
+        await compare({ ...scoped, minFileSizeBytes: 1 + excluded, maxFileSizeBytes: 2100 - excluded });
+      }
+      await compare({ ...scoped, minFileSizeBytes: 100, maxFileSizeBytes: 100 }, 1, 'day');
+      await compare({ ...scoped, minFileSizeBytes: 100, maxFileSizeBytes: 99 });
+      await compare({ ...scoped, minFileSizeBytes: 2 }, 10, 'day');
+      catalog.exec("UPDATE media SET deleted_at='now' WHERE file_size IN (1,2,3)");
+      await compare({ trashedOnly: true, minFileSizeBytes: 2, maxFileSizeBytes: 2 });
+      await compare({ minFileSizeBytes: 4 });
+      assert.deepEqual(large, saved, 'later reads must not change earlier cached responses');
+    } finally {
+      await reader.close();
+      catalog.close();
+      await fsPromises.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('coalesces large-catalog reads, isolates viewers and drops stale results during a write', async t => {
+    // A sparse ID crosses the reader threshold without another 100k-row fixture.
+    db.prepare(`INSERT INTO media (id, library_id, rel_path, folder_path, filename, ext, media_type, mime_type,
+      file_size, mtime_ms, taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at)
+      SELECT 20000, library_id, 'secret/other.jpg', folder_path, 'other.jpg', ext, media_type, mime_type,
+      file_size, mtime_ms, taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at FROM media WHERE id=?`).run(lockedId);
+    t.after(() => {
+      db.exec('DELETE FROM media WHERE id=20000');
+      db.prepare('UPDATE media SET is_favorite=0 WHERE id=?').run(publicId);
+    });
+    const read = t.mock.method(SkeletonReader.prototype, 'read');
+    const request = (cookie: string, query = '', etag?: string) => app.inject({
+      url: '/api/timeline/skeleton' + query, headers: { cookie, ...(etag ? { 'if-none-match': etag } : {}) },
+    });
+    const [first, second, viewer] = await Promise.all([request(adminCookie), request(adminCookie), request(viewerCookie)]);
+    const jobs = read.mock.calls.map(call => call.result);
+    assert.equal(jobs.length, 3);
+    assert.ok(await jobs[0], 'worker must return bytes without a synchronous fallback');
+    assert.equal(jobs[0], jobs[1]);
+    assert.notEqual(jobs[0], jobs[2]);
+    assert.deepEqual(first.rawPayload, second.rawPayload);
+    assert.deepEqual(new Set(decodeTimelineSkeletonBinary(rawToArrayBuffer(first.rawPayload)).ids), new Set([publicId, lib2IdMedia]));
+    assert.deepEqual([...decodeTimelineSkeletonBinary(rawToArrayBuffer(viewer.rawPayload)).ids], [publicId]);
+    assert.equal((await request(viewerCookie, '', String(viewer.headers.etag))).statusCode, 304);
+    const overflow = await request(adminCookie, '?groupBy=day&maxItems=1');
+    assert.equal(decodeTimelineSkeletonBinary(rawToArrayBuffer(overflow.rawPayload)).header.mode, 'fallback');
+
+    read.mock.restore();
+    const dispatch = SkeletonReader.prototype.read;
+    t.mock.method(SkeletonReader.prototype, 'read', function (this: SkeletonReader, ...args: Parameters<typeof dispatch>) {
+      const job = dispatch.apply(this, args);
+      return job?.then(bytes => {
+        db.prepare('UPDATE media SET is_favorite=1 WHERE id=?').run(publicId);
+        return bytes;
+      }) ?? null;
+    });
+    const changed = await request(viewerCookie, '?favorite=1');
+    assert.deepEqual([...decodeTimelineSkeletonBinary(rawToArrayBuffer(changed.rawPayload)).ids], [publicId]);
+    assert.equal((await request(viewerCookie, '?favorite=1', String(changed.headers.etag))).statusCode, 304);
   });
 
   it('supports GET /api/timeline/skeleton?groupBy=day and rejects invalid groupBy', async () => {

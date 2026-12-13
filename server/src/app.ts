@@ -369,7 +369,13 @@ export async function buildApp(
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
   registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
   registerExportRoutes(app, cfg, db, sessionStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
-  registerTimelineRoutes(app, db, scanner, sessionStillCurrent, importTargetStillCurrent);
+  registerTimelineRoutes(app, db, scanner, (req, unlockedAtDispatch) => {
+    if (!unlockedAtDispatch) return sessionStillCurrent(req);
+    // A queued read can outlive a session or folder unlock even without any writes.
+    accessSnapshotCache.delete(req);
+    const current = getCurrentAccessSnapshot(req, false);
+    return current.sameAsInitial && unlockedAtDispatch.every(key => current.unlocked.has(key));
+  }, importTargetStillCurrent);
   registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds);
   registerAlbumRoutes(app, db);
   registerSmartAlbumRoutes(app, db);

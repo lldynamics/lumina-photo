@@ -145,6 +145,7 @@ export class ScanManager extends EventEmitter {
   private scanQueue: Promise<void> = Promise.resolve();
   private storageReady?: Promise<void>;
   private thumbnailJob?: Promise<void>;
+  private timelineRead?: Promise<unknown>;
   private thumbRequested = false;
   private lastEmitTs = 0;
   private phashBackfillCursor = 0;
@@ -315,6 +316,27 @@ export class ScanManager extends EventEmitter {
       this.emit('progress', this.getState());
     } catch (error) {
       if (!(error instanceof FolderPrivacyUnavailableError)) throw error;
+    }
+  }
+
+  prioritizeTimelineRead(read: Promise<unknown>): void {
+    if (this.timelineRead) return;
+    this.timelineRead = read;
+    const clear = () => { this.timelineRead = undefined; };
+    void read.then(clear, clear);
+  }
+
+  private async yieldToTimelineRead(read: Promise<unknown>): Promise<void> {
+    // Give one in-flight snapshot time to finish before invalidating it. Never
+    // hold a transaction while waiting or let queued searches starve the scan.
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        read.catch(() => undefined),
+        new Promise<void>(done => { timeout = setTimeout(done, 200); }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -569,6 +591,9 @@ export class ScanManager extends EventEmitter {
     const reserved = appStorageExclusion(rootPath, this.cfg);
     let rootFailed = false;
 
+    // Share the same four directory slots across the whole tree. Recursive
+    // per-directory pools otherwise multiply the number of outstanding stats.
+    const dirs = [{ abs: scope ? path.join(rootResolved, scope.folder) : rootResolved, rel: scope?.folder ?? '' }];
     const walk = async (absDir: string, relDir: string) => {
       if (this.stopping || reserved?.(relDir)) return;
       let dirents: fs.Dirent[];
@@ -585,7 +610,6 @@ export class ScanManager extends EventEmitter {
       }
 
       const fileDirents: Array<{ name: string; classified: ClassifiedFile }> = [];
-      const subdirs: Array<{ abs: string; rel: string }> = [];
       for (const d of dirents) {
         if (this.stopping) return;
         if (d.isSymbolicLink() || reserved?.(relDir ? relDir + '/' + d.name : d.name)) continue;
@@ -601,7 +625,7 @@ export class ScanManager extends EventEmitter {
             }
             continue;
           }
-          subdirs.push({ abs: nextAbs, rel: nextRel });
+          dirs.push({ abs: nextAbs, rel: nextRel });
         } else if (d.isFile()) {
           if (scope && !scope.stems.has(mediaStem(d.name))) continue;
           const classified = classifyFile(d.name);
@@ -610,10 +634,6 @@ export class ScanManager extends EventEmitter {
         }
       }
       if (this.stopping) return;
-      if (subdirs.length > 0) {
-        await mapWithConcurrency(subdirs, 4, async (sub) => walk(sub.abs, sub.rel));
-        if (this.stopping) return;
-      }
       if (fileDirents.length > 0) {
         const list = byDir.get(relDir) ?? [];
         await mapWithConcurrency(fileDirents, 16, async ({ name, classified }) => {
@@ -640,8 +660,9 @@ export class ScanManager extends EventEmitter {
       }
     };
 
-    if (scope) await walk(path.join(rootResolved, scope.folder), scope.folder);
-    else await walk(rootResolved, '');
+    while (dirs.length && !this.stopping) {
+      await Promise.all(dirs.splice(-4).map(dir => walk(dir.abs, dir.rel)));
+    }
     return { byDir, failedDirs, rootFailed, legacyMoves };
   }
 
@@ -871,6 +892,7 @@ export class ScanManager extends EventEmitter {
     }
 
     const { byDir, failedDirs, rootFailed, legacyMoves } = scopedWalk ?? await this.walkLibrary(rootPath);
+    if (this.stopping) return;
     if (rootFailed) {
       console.warn(
         `[scanner] Root directory read failed (offline/permission), aborting scan safely: ${rootPath}`,
@@ -1291,6 +1313,8 @@ export class ScanManager extends EventEmitter {
         },
       );
 
+      if (this.timelineRead) await this.yieldToTimelineRead(this.timelineRead);
+      if (this.stopping) return;
       const nowIso = new Date().toISOString();
       const updatedExistingIds: number[] = [];
       const insertedIds: number[] = [];
@@ -1537,11 +1561,13 @@ export class ScanManager extends EventEmitter {
     try {
       do {
         this.thumbRequested = false;
+        // SQLite may prefer a deleted_at index and walk the entire gallery
+        // to find the last few pending thumbnails (including the final empty page).
         const countRow = this.db
           .prepare(
             `
             SELECT COUNT(*) AS cnt
-            FROM media m
+            FROM media m INDEXED BY idx_media_pending_thumbs
             WHERE m.thumb_ready = 0 AND m.deleted_at IS NULL AND m.missing_since IS NULL
             `,
           )
@@ -1580,7 +1606,7 @@ export class ScanManager extends EventEmitter {
         const selectPending = this.db.prepare(`
           SELECT m.id, m.library_id, m.folder_path, l.root_path, l.root_identity, m.rel_path, m.filename,
                  m.ext, m.media_type, m.duration_ms, m.mtime_ms, m.file_size, m.indexed_file_revision
-          FROM media m JOIN libraries l ON l.id = m.library_id
+          FROM media m INDEXED BY idx_media_pending_thumbs JOIN libraries l ON l.id = m.library_id
           WHERE m.thumb_ready = 0 AND m.deleted_at IS NULL AND m.missing_since IS NULL
             AND m.library_id NOT IN (SELECT value FROM json_each(?))
           ORDER BY m.taken_at_ts DESC, m.id DESC

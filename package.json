@@ -19,6 +19,7 @@
     "dev:server": "npm --prefix server run dev",
     "dev:web": "npm --prefix web run dev",
     "typecheck": "npm --prefix server exec -- tsc -p server/tsconfig.json --noEmit && npm --prefix server exec -- tsc -p server/tsconfig.test.json --noEmit && npm --prefix web exec -- tsc -p web/tsconfig.json --noEmit && npm --prefix web exec -- tsc -p web/tsconfig.test.json --noEmit",
+    "benchmark:contention": "cd server && node --import tsx benchmarks/contention.mts",
     "benchmark:timeline": "cd server && node --import tsx benchmarks/timeline.mts",
     "test:server": "npm --prefix server test",
     "test:web": "npm --prefix server exec -- tsx --test web/tests/*.test.ts",
