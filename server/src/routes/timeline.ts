@@ -3,6 +3,7 @@ import { parsePeriodKey } from '../dateEstimate.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { SkeletonReader } from '../db/skeletonReader.js';
+import { clearTimelineMatches } from '../db/timelineMatches.js';
 import { catalogRevision, type CatalogDomain } from '../db/catalogRevisions.js';
 import {
   buildScopedMediaFilter,
@@ -102,10 +103,25 @@ export function registerTimelineRoutes(
   const skeletonEpoch = crypto.randomUUID();
   const skeletonCache = new Map<string, Buffer>();
   const reader = new SkeletonReader(db);
-  app.addHook('onClose', () => reader.close());
+  let cacheIdle: NodeJS.Timeout | undefined;
+  function releaseCaches() {
+    cacheIdle = undefined;
+    skeletonCache.clear();
+    clearTimelineMatches(db);
+  }
+  function touchCaches() {
+    if (cacheIdle) cacheIdle.refresh();
+    else cacheIdle = setTimeout(releaseCaches, 60_000).unref();
+  }
+  app.addHook('onClose', async () => {
+    clearTimeout(cacheIdle);
+    releaseCaches();
+    await reader.close();
+  });
   const MAX_SKELETON_CACHE = 4;
 
   function scopedFilter(req: FastifyRequest<{ Querystring: TimelineQuery }>) {
+    touchCaches();
     const filter = parseTimelineFilter(req.query);
     const allowed = getAllowedLibraryIds(req);
     if (allowed !== null) filter.allowedLibraryIds = allowed;
@@ -239,6 +255,7 @@ export function registerTimelineRoutes(
       if (oldest) skeletonCache.delete(oldest);
     }
     skeletonCache.set(etag, payloadBuf);
+    touchCaches();
 
     return reply.code(200).header('ETag', etag).type('application/octet-stream').send(payloadBuf);
   });

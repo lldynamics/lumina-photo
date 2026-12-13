@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { buildPrivacySqlCondition } from '../media/folderPrivacy.js';
 import {
   clampAspectRatio,
@@ -24,24 +24,30 @@ import { buildAllowedLibraryCondition, buildWhereClause, mapMediaRow, MEDIA_ITEM
 
 const timelineBucketSql = (groupBy: TimelineGroupBy) => `COALESCE(m.estimated_period, m.${groupBy === 'day' ? 'day_bucket' : 'month_bucket'})`;
 
+// SQLite retains the bound match BLOB until the statement is finalized.
+// Older Node releases without StatementSync.close still use normal GC.
+function timelineStatement(db: DatabaseSync, sql: string) {
+  const stmt = db.prepare(sql) as StatementSync & { close?: () => void };
+  return { stmt, [Symbol.dispose]() { stmt.close?.(); } };
+}
+
 function readTimelineBuckets(db: DatabaseSync, where: WhereSpec, groupBy: TimelineGroupBy): TimelineBucketsResponse {
   // Keep the same month sections as the full skeleton, including older day keys.
   const byDay = groupBy === 'day';
   const month = timelineBucketSql('month');
-  const rows = db
-    .prepare(
-      `SELECT ${timelineBucketSql(groupBy)} AS bucket, COUNT(*) AS count,
-              SUM(CASE WHEN m.media_type = 'photo' THEN 1 ELSE 0 END) AS photo_count,
-              SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
-              MAX(m.taken_at_ts) AS latest_ts, MIN(m.taken_at_ts) AS earliest_ts,
-              SUM(CASE WHEN m.width > 0 AND m.height > 0
-                THEN MIN(${TIMELINE_MAX_ASPECT_RATIO}, MAX(${TIMELINE_MIN_ASPECT_RATIO}, CAST(m.width AS REAL) / m.height))
-                ELSE ${TIMELINE_DEFAULT_ASPECT_RATIO} END) AS sum_ar
-       FROM media m ${where.sql}
-       GROUP BY ${byDay ? `${month}, ` : ''}bucket
-       ORDER BY ${byDay ? `${month} DESC, ` : ''}bucket DESC`,
-    )
-    .all(...where.params) as Array<Record<string, unknown>>;
+  using query = timelineStatement(db,
+    `SELECT ${timelineBucketSql(groupBy)} AS bucket, COUNT(*) AS count,
+            SUM(CASE WHEN m.media_type = 'photo' THEN 1 ELSE 0 END) AS photo_count,
+            SUM(CASE WHEN m.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
+            MAX(m.taken_at_ts) AS latest_ts, MIN(m.taken_at_ts) AS earliest_ts,
+            SUM(CASE WHEN m.width > 0 AND m.height > 0
+              THEN MIN(${TIMELINE_MAX_ASPECT_RATIO}, MAX(${TIMELINE_MIN_ASPECT_RATIO}, CAST(m.width AS REAL) / m.height))
+              ELSE ${TIMELINE_DEFAULT_ASPECT_RATIO} END) AS sum_ar
+     FROM media m ${where.sql}
+     GROUP BY ${byDay ? `${month}, ` : ''}bucket
+     ORDER BY ${byDay ? `${month} DESC, ` : ''}bucket DESC`,
+  );
+  const rows = query.stmt.all(...where.params) as Array<Record<string, unknown>>;
 
   let totalCount = 0;
   const buckets: TimelineBucket[] = [];
@@ -130,12 +136,13 @@ export function readTimelineSkeleton(
     if (!catalogFits && db.prepare(`SELECT 1 FROM media m ${where.sql} LIMIT 1 OFFSET ?`).get(...where.params, limit)) return summarize();
   }
 
-  const stmt = db.prepare(
+  using query = timelineStatement(db,
     `SELECT ${timelineBucketSql('month')} AS bucket, ${groupBy === 'day' ? `${timelineBucketSql('day')} AS day_group,` : ''}
             CASE WHEN m.id BETWEEN 1 AND 4294967295 THEN m.id END AS id, m.media_type, m.taken_at_ts, m.width, m.height
      FROM media m ${where.sql} ORDER BY bucket DESC, m.taken_at_ts DESC, m.id DESC`,
   );
 
+  const { stmt } = query;
   const buckets: TimelineBucket[] = [];
   let current: TimelineBucket | null = null;
   let totalCount = 0;
@@ -288,9 +295,10 @@ export function getBucketPage(
   const scoped = buildWhereClause(db, filter, clauses, params);
   const where = timelineMatches(db, scoped)?.where ?? scoped;
   const order = options.previous ? 'ASC' : 'DESC';
-  const rows = db
-    .prepare(`SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts ${order}, m.id ${order} LIMIT ? OFFSET ?`)
-    .all(...where.params, options.limit + 1, options.offset);
+  using query = timelineStatement(db,
+    `SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts ${order}, m.id ${order} LIMIT ? OFFSET ?`,
+  );
+  const rows = query.stmt.all(...where.params, options.limit + 1, options.offset);
   const hasMore = rows.length > options.limit;
   if (hasMore) rows.pop();
   const last = rows.at(-1);

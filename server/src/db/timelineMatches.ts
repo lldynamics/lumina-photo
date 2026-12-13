@@ -17,6 +17,10 @@ interface CachedMatch {
 }
 const recent = new WeakMap<DatabaseSync, CachedMatch[]>();
 
+export function clearTimelineMatches(db: DatabaseSync): void {
+  recent.delete(db);
+}
+
 // Keep the previous search when switching terms, within the original byte
 // budget. The key includes the catalog revision, never the viewer's results.
 function remember(db: DatabaseSync, entry: CachedMatch) {

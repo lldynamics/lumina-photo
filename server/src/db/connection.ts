@@ -35,8 +35,9 @@ function connect(dbPath: string, readOnly: boolean): DatabaseSync {
   db.function('lumina_privacy_fold', { deterministic: true }, (value) =>
     typeof value === 'string' ? privacyCaseFold(value) : null,
   );
-  // The background reader streams results once. Let the OS share file pages
-  // with the writer instead of mapping the same database into the process twice.
+  // Keep the main connection's file mapping comparable to its page cache.
+  // Schema checks can otherwise fault hundreds of MiB into RSS on startup.
+  // The background reader only streams results and needs no mapping.
   db.exec(`
     ${readOnly ? 'PRAGMA query_only = ON;' : 'PRAGMA journal_mode = WAL;'}
     PRAGMA synchronous = NORMAL;
@@ -44,7 +45,7 @@ function connect(dbPath: string, readOnly: boolean): DatabaseSync {
     PRAGMA busy_timeout = 5000;
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = ${readOnly ? -2048 : -32000};
-    PRAGMA mmap_size = ${readOnly ? 0 : 268435456};
+    PRAGMA mmap_size = ${readOnly ? 0 : 32 * 1024 * 1024};
   `);
   return db;
 }

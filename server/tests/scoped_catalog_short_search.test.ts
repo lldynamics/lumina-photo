@@ -339,3 +339,56 @@ test('alternating searches reuse two bounded entries and recheck visibility and 
   read('旅', 1);
   if (typeof db.aggregate === 'function') assert.equal(builds, 7);
 });
+
+test('idle timeline releases both caches without changing the response or validator', async t => {
+  const { db } = await largeSearchFixture(t);
+  const app = Fastify();
+  registerTimelineRoutes(app, db);
+  t.after(() => app.close());
+  await app.ready();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prepare = db.prepare.bind(db);
+  let builds = 0, summaries = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('AS photo_count')) summaries++;
+    return prepare(sql);
+  });
+  const url = '/api/timeline/skeleton?maxItems=1&search=' + encodeURIComponent('旅行');
+  const first = await app.inject(url);
+  assert.equal(first.statusCode, 200);
+  assert.equal(summaries, 1);
+  assert.deepEqual((await app.inject(url)).rawPayload, first.rawPayload);
+  assert.equal(summaries, 1);
+  t.mock.timers.tick(60_001);
+  const afterIdle = await app.inject(url);
+  assert.deepEqual(afterIdle.rawPayload, first.rawPayload);
+  assert.equal(afterIdle.headers.etag, first.headers.etag);
+  assert.equal(summaries, 2);
+  if (typeof db.aggregate === 'function') assert.equal(builds, 2);
+});
+
+test('timeline statements release bound flags on success and on query failure', async t => {
+  const { db } = await largeSearchFixture(t);
+  const prepare = db.prepare.bind(db);
+  let opened = 0, closed = 0, fail = false;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    const stmt = prepare(sql) as ReturnType<typeof prepare> & { close?: () => void };
+    if (!sql.includes('FROM media m WHERE') || !sql.includes('m.taken_at_ts')) return stmt;
+    opened++;
+    const close = stmt.close?.bind(stmt);
+    stmt.close = () => { closed++; close?.(); };
+    if (fail) t.mock.method(stmt, 'all', () => { throw new Error('page failure'); });
+    return stmt;
+  });
+  const filter = { search: '旅行' };
+  const read = () => getBucketPage(db, '2025-06', filter, { limit: 128, offset: 0, idsOnly: true, previous: false });
+  assert.equal(getTimelineBuckets(db, filter).totalCount, 2160);
+  assert.equal(getTimelineSkeleton(db, filter).ids.length, 2160);
+  assert.equal(read().ids!.length, 128);
+  assert.equal(opened, 3);
+  assert.equal(closed, opened);
+  fail = true;
+  assert.throws(read, /page failure/);
+  assert.equal(closed, opened);
+});
