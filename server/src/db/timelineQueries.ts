@@ -18,6 +18,7 @@ import type {
   TimelineGroupBy,
   TimelineSkeletonData,
 } from '../types.js';
+import { timelineMatches, type TimelineMatchData } from './timelineMatches.js';
 import { toNumber } from './connection.js';
 import { buildAllowedLibraryCondition, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
 
@@ -70,8 +71,10 @@ function readTimelineBuckets(db: DatabaseSync, where: WhereSpec, groupBy: Timeli
   return { totalCount, buckets };
 }
 
-export const getTimelineBuckets = (db: DatabaseSync, filter: MediaFilterParams = {}): TimelineBucketsResponse =>
-  readTimelineBuckets(db, buildWhereClause(db, filter), 'month');
+export function getTimelineBuckets(db: DatabaseSync, filter: MediaFilterParams = {}): TimelineBucketsResponse {
+  const scoped = buildWhereClause(db, filter);
+  return readTimelineBuckets(db, timelineMatches(db, scoped)?.where ?? scoped, 'month');
+}
 
 export function getTimelineSkeleton(
   db: DatabaseSync,
@@ -103,17 +106,29 @@ export function applyTimelineSizeBounds(
 
 export function readTimelineSkeleton(
   db: DatabaseSync, where: WhereSpec, maxItems: number, groupBy: TimelineGroupBy,
-  scratch?: { ids?: Uint32Array; ratios?: Uint16Array },
+  scratch?: { ids?: Uint32Array; ratios?: Uint16Array; matches?: TimelineMatchData },
 ): TimelineSkeletonData {
   const limit = Math.max(0, Math.min(SKELETON_MAX_ITEMS, Math.trunc(maxItems))) || 0;
+  const candidates = timelineMatches(db, where);
+  if (scratch) scratch.matches = candidates?.data;
+  if (candidates) where = candidates.where;
   const summarize = (): TimelineSkeletonData => {
     const summary = readTimelineBuckets(db, where, groupBy);
     return { header: { version: 1, mode: summary.totalCount ? 'fallback' : 'full', groupBy, ...summary }, ids: new Uint32Array(0), ratios: new Uint16Array(0) };
   };
   if (limit === 0) return summarize();
 
-  const catalogFits = db.prepare('SELECT (SELECT MIN(id) FROM media) > 0 AND (SELECT MAX(id) FROM media) <= ? AS fits').get(limit)?.fits === 1;
-  if (!catalogFits && db.prepare(`SELECT 1 FROM media m ${where.sql} LIMIT 1 OFFSET ?`).get(...where.params, limit)) return summarize();
+  // A candidate count is an upper bound only. Always count visible rows
+  // before switching modes, including deleted, library and folder predicates.
+  if (candidates) {
+    if (candidates.data.count > limit) {
+      const summary = summarize();
+      if (summary.header.totalCount > limit) return summary;
+    }
+  } else {
+    const catalogFits = db.prepare('SELECT (SELECT MIN(id) FROM media) > 0 AND (SELECT MAX(id) FROM media) <= ? AS fits').get(limit)?.fits === 1;
+    if (!catalogFits && db.prepare(`SELECT 1 FROM media m ${where.sql} LIMIT 1 OFFSET ?`).get(...where.params, limit)) return summarize();
+  }
 
   const stmt = db.prepare(
     `SELECT ${timelineBucketSql('month')} AS bucket, ${groupBy === 'day' ? `${timelineBucketSql('day')} AS day_group,` : ''}
@@ -270,7 +285,8 @@ export function getBucketPage(
     clauses.push(`(m.taken_at_ts, m.id) ${options.previous ? '>' : '<'} (?, ?)`);
     params.push(...options.cursor);
   }
-  const where = buildWhereClause(db, filter, clauses, params);
+  const scoped = buildWhereClause(db, filter, clauses, params);
+  const where = timelineMatches(db, scoped)?.where ?? scoped;
   const order = options.previous ? 'ASC' : 'DESC';
   const rows = db
     .prepare(`SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts ${order}, m.id ${order} LIMIT ? OFFSET ?`)

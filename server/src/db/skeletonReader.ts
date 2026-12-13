@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import type { MediaFilterParams, TimelineGroupBy } from '../types.js';
+import { prepareMatchReceiver, type TimelineMatchData } from './timelineMatches.js';
 import { buildWhereClause } from './queryFilters.js';
 
 // A single reader per app bounds CPU and SQLite page-cache use. Small galleries
@@ -10,6 +11,7 @@ export class SkeletonReader {
   private disabled = false;
   private idle?: NodeJS.Timeout;
   private readonly pending = new Map<string, {
+    receive?: (data: TimelineMatchData) => void;
     promise: Promise<Buffer | null>;
     resolve: (value: Buffer | null) => void;
   }>();
@@ -33,8 +35,10 @@ export class SkeletonReader {
         workerData: { path, source: import.meta.url.endsWith('.ts') },
       });
       this.worker = worker;
-      worker.on('message', ({ key, bytes }: { key: string; bytes: Uint8Array }) => {
-        this.pending.get(key)?.resolve(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      worker.on('message', ({ key, bytes, matches }: { key: string; bytes: Uint8Array; matches?: TimelineMatchData }) => {
+        const job = this.pending.get(key);
+        if (matches && !this.disabled) job?.receive?.(matches);
+        job?.resolve(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
         this.pending.delete(key);
         if (!this.pending.size) {
           worker.unref();
@@ -63,12 +67,13 @@ export class SkeletonReader {
     const where = buildWhereClause(this.db, size
       ? { ...filter, minFileSizeBytes: undefined, maxFileSizeBytes: undefined }
       : filter);
+    const receive = prepareMatchReceiver(this.db, where);
     let resolve!: (value: Buffer | null) => void;
     const promise = new Promise<Buffer | null>(done => { resolve = done; });
     clearTimeout(this.idle);
     this.worker.ref();
-    this.worker.postMessage({ key, where, size, maxItems, groupBy });
-    this.pending.set(key, { promise, resolve });
+    this.worker.postMessage({ key, where, size, maxItems, groupBy, wantMatches: !!receive });
+    this.pending.set(key, { promise, resolve, receive });
     return promise;
   }
 

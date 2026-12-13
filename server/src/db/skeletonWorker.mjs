@@ -12,14 +12,16 @@ const db = openCatalogReader(workerData.path);
 
 // Each message is encoded into a separate transferable buffer before the next read.
 const scratch = {};
-parentPort.on('message', ({ key, where, size, maxItems, groupBy }) => {
+parentPort.on('message', ({ key, where, size, maxItems, groupBy, wantMatches }) => {
   // Keep the overflow probe, aggregates and rows on one WAL snapshot.
   db.exec('BEGIN');
   try {
     if (size) applyTimelineSizeBounds(db, where, size);
     const result = readTimelineSkeleton(db, where, maxItems, groupBy, scratch);
     const bytes = encodeTimelineSkeletonBinary(result.header, result.ids, result.ratios);
-    parentPort.postMessage({ key, bytes }, [bytes.buffer]);
+    // Copy only for paged responses. The worker retains its own cached array.
+    const matches = wantMatches && result.header.mode === 'fallback' ? scratch.matches : undefined;
+    parentPort.postMessage({ key, bytes, matches }, [bytes.buffer]);
   } finally {
     db.exec('ROLLBACK');
   }

@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { openDatabase, withTransaction } from '../src/db/connection.js';
 import { backfillShortSearchIndex, shortSearchReady } from '../src/db/mediaFts.js';
-import { getSmartAlbumsWithCounts, getTimelineSelection, syncMediaFtsBatch } from '../src/db/queries.js';
+import {
+  getBucketPage, getSmartAlbumsWithCounts, getTimelineBuckets, getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
+} from '../src/db/queries.js';
+import { SkeletonReader } from '../src/db/skeletonReader.js';
 import { initSchema } from '../src/db/schema.js';
 import { folderPrivacyKey } from '../src/media/folderPrivacy.js';
 import { registerTimelineRoutes } from '../src/routes/timeline.js';
@@ -12,8 +18,8 @@ import type { MediaFilterParams } from '../src/types.js';
 
 const date = '2025-06-12T08:00:00.000Z';
 
-function fixture(t: TestContext) {
-  const db = openDatabase(':memory:');
+function fixture(t: TestContext, file = ':memory:') {
+  const db = openDatabase(file);
   t.after(() => db.close());
   initSchema(db);
   const lib = db.prepare('INSERT INTO libraries (id, name, root_path, created_at) VALUES (?, ?, ?, ?)');
@@ -132,4 +138,169 @@ test('smart counts and scoped timeline validators survive unrelated writes and i
   db.prepare('INSERT INTO folder_privacy (library_id, folder_path, is_excluded, updated_at) VALUES (2, ?, 1, ?)')
     .run('', date);
   assert.equal((await request(changed.headers.etag as string)).statusCode, 200);
+});
+
+async function largeSearchFixture(t: TestContext, file?: string) {
+  const { db, add } = fixture(t, file);
+  const ids = Array.from({ length: 2400 }, (_, i) => 300001 + i);
+  withTransaction(db, () => {
+    for (const id of ids) {
+      add(id, id % 10 === 0 ? 'other.jpg' : '旅行-trip.jpg', id % 11 === 0 ? 'vault' : '', id % 13 === 0 ? 2 : 1);
+    }
+    syncMediaFtsBatch(db, ids);
+  });
+  await backfillShortSearchIndex(db);
+  return { db, add };
+}
+
+test('large indexed searches share candidates across pages but always reapply scope and exact limits', async t => {
+  const { db } = await largeSearchFixture(t);
+  const prepare = db.prepare.bind(db);
+  let builds = 0;
+  let probes = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('LIMIT 1 OFFSET ?')) probes++;
+    return prepare(sql);
+  });
+  const search = '旅行';
+  const all = getTimelineBuckets(db, { search });
+  assert.equal(all.totalCount, 2160);
+  db.prepare('INSERT INTO folder_privacy (library_id, folder_path, lock_passcode_hash, updated_at) VALUES (1, ?, ?, ?)')
+    .run('vault', 'fixture-lock', date);
+  const filter = { search, allowedLibraryIds: [1], minFileSizeBytes: 50 };
+  const expected = getTimelineSelection(db, filter).buckets[0].ids;
+  assert(expected.length < all.totalCount && expected.length > 1000);
+  const full = getTimelineSkeleton(db, filter, expected.length);
+  assert.deepEqual([...full.ids], expected);
+  const summary = getTimelineSkeleton(db, filter, expected.length - 1);
+  assert.equal(summary.header.mode, 'fallback');
+  assert.equal(summary.header.totalCount, expected.length);
+  assert.equal(summary.ids.length, 0);
+  const options = { limit: 37, offset: 0, previous: false, idsOnly: true };
+  const first = getBucketPage(db, '2025-06', filter, options);
+  assert.deepEqual(first.ids, expected.slice(0, 37));
+  const cursor = first.nextCursor!.split(':').map(Number) as [number, number];
+  assert.deepEqual(getBucketPage(db, '2025-06', filter, { ...options, cursor }).ids, expected.slice(37, 74));
+  assert.deepEqual(getBucketPage(db, '2025-06', filter, { ...options, offset: 37 }).ids, expected.slice(37, 74));
+  assert.deepEqual(getBucketPage(db, '2025-06', { search, allowedLibraryIds: [] }, options).ids, []);
+  if (typeof db.aggregate === 'function') {
+    assert.equal(builds, 1);
+    assert.equal(probes, 0);
+  }
+  for (const term of ['trip', '旅行 trip', '旅行 _', '行']) {
+    const scoped = { ...filter, search: term };
+    const reference = getTimelineSelection(db, scoped).buckets.flatMap(b => b.ids);
+    assert.deepEqual([...getTimelineSkeleton(db, scoped).ids], reference);
+  }
+});
+
+test('large timeline searches respect FTS edits, rollback, deletion and IDs beyond the flag budget', async t => {
+  const { db, add } = await largeSearchFixture(t);
+  const count = () => getTimelineBuckets(db, { search: '旅行' }).totalCount;
+  const rename = (id: number) => {
+    db.prepare("UPDATE media SET filename='other.jpg' WHERE id=?").run(id);
+    syncMediaFtsBatch(db, [id]);
+  };
+  assert.equal(count(), 2160);
+  db.exec('BEGIN');
+  rename(300001);
+  rename(300002);
+  assert.equal(count(), 2158);
+  db.exec('ROLLBACK');
+  assert.equal(count(), 2160);
+  rename(300003);
+  assert.equal(count(), 2159);
+  db.exec('DELETE FROM media WHERE id=300004');
+  assert.equal(count(), 2158);
+  add(3_000_000, '旅行.jpg');
+  syncMediaFtsBatch(db, [3_000_000]);
+  assert.equal(count(), 2159);
+  assert.equal(getTimelineSkeleton(db, { search: '旅行' }).ids[0], 3_000_000);
+});
+
+test('the first page reuses worker matches only for an unchanged catalog', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'lumina-search-page-'));
+  const { db } = await largeSearchFixture(t, path.join(dir, 'catalog.db'));
+  const reader = new SkeletonReader(db);
+  t.after(async () => {
+    await reader.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const prepare = db.prepare.bind(db);
+  let builds = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('lumina_matches(')) builds++;
+    return prepare(sql);
+  });
+  const page = (search: string) => getBucketPage(db, '2025-06', { search, allowedLibraryIds: [1] },
+    { limit: 20, offset: 0, previous: false, idsOnly: true }).ids;
+  assert.ok(await reader.read('unchanged', { search: '旅行' }, 10, 'month'));
+  const original = page('旅行')!;
+  assert.deepEqual(original, getTimelineSelection(db, { search: '旅行', allowedLibraryIds: [1] }).buckets[0].ids.slice(0, 20));
+  assert.equal(builds, 0);
+
+  const pending = reader.read('changed', { search: '旅' }, 10, 'month');
+  db.prepare("UPDATE media SET filename='other.jpg' WHERE id=?").run(original[0]);
+  syncMediaFtsBatch(db, [original[0]]);
+  assert.ok(await pending);
+  assert.deepEqual(page('旅')!.slice(0, 19), original.slice(1));
+  if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+});
+
+test('standalone pages reuse a single indexed lookup and preserve scoped order in both directions', async t => {
+  const { db } = await largeSearchFixture(t);
+  db.prepare('INSERT INTO folder_privacy (library_id, folder_path, lock_passcode_hash, updated_at) VALUES (1, ?, ?, ?)')
+    .run('vault', 'fixture-lock', date);
+  const prepare = db.prepare.bind(db);
+  let builds = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('lumina_matches(')) builds++;
+    return prepare(sql);
+  });
+  const filter = { allowedLibraryIds: [1], minFileSizeBytes: 50, search: '旅行' };
+  const opts = { limit: 128, offset: 0, previous: false, idsOnly: false };
+  const expected = getTimelineSelection(db, filter).buckets[0].ids;
+  assert.ok(expected.length > 384);
+  for (const offset of [0, 128, 256, expected.length - 128]) {
+    const page = getBucketPage(db, '2025-06', filter, { ...opts, offset });
+    const ids = expected.slice(offset, offset + 128);
+    assert.deepEqual(page.items!.map(item => item.id), ids);
+    assert.equal(page.nextCursor, offset + 128 < expected.length ? `${Date.parse(date) + ids[127]}:${ids[127]}` : null);
+  }
+  const reverse = getBucketPage(db, '2025-06-12', filter, { ...opts, idsOnly: true, previous: true });
+  assert.deepEqual(reverse.ids, expected.slice(-128));
+  if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+});
+
+test('a dense FTS sample only takes the range shortcut when every ID matches', async t => {
+  const { db, add } = fixture(t);
+  const ids = Array.from({ length: 5000 }, (_, i) => 300001 + i);
+  withTransaction(db, () => {
+    add(300000, 'other.jpg');
+    for (const id of ids) add(id, '旅行-trip.jpg', '', id % 11 ? 1 : 2);
+    syncMediaFtsBatch(db, [300000, ...ids]);
+  });
+  await backfillShortSearchIndex(db);
+  const prepare = db.prepare.bind(db);
+  let builds = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('lumina_matches(')) builds++;
+    return prepare(sql);
+  });
+  const filter = { search: '旅行', allowedLibraryIds: [1] };
+  const options = { limit: 128, offset: 0, previous: false, idsOnly: true };
+  const visible = ids.filter(id => id % 11).reverse();
+  assert.deepEqual(getBucketPage(db, '2025-06', filter, options).ids, visible.slice(0, 128));
+  assert.deepEqual([...getTimelineSkeleton(db, filter).ids], visible);
+  assert.equal(builds, 0);
+
+  // A hole outside both 2048-row samples must not be silently filled.
+  db.prepare("UPDATE media SET filename='other.jpg' WHERE id=302501").run();
+  syncMediaFtsBatch(db, [302501]);
+  const changed = visible.filter(id => id !== 302501);
+  assert.equal(changed.length, visible.length - 1);
+  assert.deepEqual(getBucketPage(db, '2025-06', filter, options).ids, changed.slice(0, 128));
+  assert.deepEqual([...getTimelineSkeleton(db, filter).ids], changed);
+  if (typeof db.aggregate === 'function') assert.equal(builds, 1);
 });

@@ -82,7 +82,14 @@ export function getDescendantAlbumIds(db: DatabaseSync, rootAlbumId: number): nu
   return rows.map((r) => toNumber(r.id));
 }
 
+export const indexedSearchSource = {
+  media_fts: 'FROM media_fts WHERE media_fts MATCH ?',
+  media_fts_short: 'FROM media_fts_short WHERE media_fts_short MATCH ?',
+};
+
 export interface WhereSpec {
+  // Only a single indexed MATCH can be replaced independently of the other predicates.
+  match?: { table: keyof typeof indexedSearchSource; param: number };
   sql: string;
   params: SQLInputValue[];
 }
@@ -196,6 +203,7 @@ export function buildWhereClause(
     addJoinFilter(clauses, params, useDrivingSubquery, 'media_faces', 'mf', 'person_id', [filter.personId]);
   }
 
+  let match: WhereSpec['match'];
   if (filter.search) {
     const terms = Array.from(new Set(filter.search.trim().slice(0, 200).split(/\s+/).filter(Boolean))).slice(0, 10);
     const useTrigram = isFtsTrigramEnabled();
@@ -219,17 +227,17 @@ export function buildWhereClause(
       }
     }
 
-    if (trigramPhrases.length > 0) {
-      clauses.push('m.id IN (SELECT rowid FROM media_fts WHERE media_fts MATCH ?)');
-      params.push(trigramPhrases.join(' '));
-    }
-    if (indexedShortTokens.length > 0) {
-      // These tokens encode the exact code point(s), with ASCII folding only.
-      // They cannot straddle fields. Re-reading every matching FTS document
-      // with LIKE makes a frequent one-character query proportional to OCR size.
-      clauses.push('m.id IN (SELECT rowid FROM media_fts_short WHERE media_fts_short MATCH ?)');
-      params.push(indexedShortTokens.join(' '));
-    }
+    const addMatch = (table: keyof typeof indexedSearchSource, tokens: string[]) => {
+      if (!tokens.length) return;
+      if (!unindexedLikes.length && !(trigramPhrases.length && indexedShortTokens.length)) {
+        match = { table, param: params.length };
+      }
+      clauses.push(`m.id IN (SELECT rowid ${indexedSearchSource[table]})`);
+      params.push(tokens.join(' '));
+    };
+    addMatch('media_fts', trigramPhrases);
+    // Short tokens encode exact code points without crossing field boundaries.
+    addMatch('media_fts_short', indexedShortTokens);
     if (unindexedLikes.length > 0) {
       clauses.push(`m.id IN (SELECT f.rowid FROM media_fts f WHERE ${unindexedLikes.map(() => `(${searchLikePredicates})`).join(' AND ')})`);
       for (const like of unindexedLikes) params.push(...searchColumns.map(() => like));
@@ -257,7 +265,7 @@ export function buildWhereClause(
 
   clauses.push(...extraClauses);
   params.push(...extraParams);
-  return { sql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
+  return { sql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params, match };
 }
 
 export function mapMediaRow(row: Record<string, unknown>): MediaItem {
