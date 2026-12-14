@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -72,6 +74,13 @@ test('old FTS data stays searchable during resumable backfill, with the same sho
   assert.deepEqual(before[7], [7, 5, 1]);
   assert.deepEqual(before[10], []);
   assert.deepEqual(before[11], [2]);
+
+  await backfillShortSearchIndex(db, undefined, async () => {
+    assert.equal(db.isTransaction, false);
+    return false;
+  });
+  assert.equal(db.prepare('SELECT cursor FROM media_fts_short_state').get()?.cursor, null);
+  assert(!shortSearchReady(db));
 
   const abort = new AbortController();
   const partial = backfillShortSearchIndex(db, abort.signal);
@@ -160,7 +169,7 @@ test('large indexed searches share candidates across pages but always reapply sc
   let builds = 0;
   let probes = 0;
   t.mock.method(db, 'prepare', (sql: string) => {
-    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('group_concat(rowid) AS ids')) builds++;
     if (sql.includes('LIMIT 1 OFFSET ?')) probes++;
     return prepare(sql);
   });
@@ -185,10 +194,8 @@ test('large indexed searches share candidates across pages but always reapply sc
   assert.deepEqual(getBucketPage(db, '2025-06', filter, { ...options, cursor }).ids, expected.slice(37, 74));
   assert.deepEqual(getBucketPage(db, '2025-06', filter, { ...options, offset: 37 }).ids, expected.slice(37, 74));
   assert.deepEqual(getBucketPage(db, '2025-06', { search, allowedLibraryIds: [] }, options).ids, []);
-  if (typeof db.aggregate === 'function') {
-    assert.equal(builds, 1);
-    assert.equal(probes, 0);
-  }
+  assert.equal(builds, 1);
+  assert.equal(probes, 0);
   for (const term of ['trip', '旅行 trip', '旅行 _', '行']) {
     const scoped = { ...filter, search: term };
     const reference = getTimelineSelection(db, scoped).buckets.flatMap(b => b.ids);
@@ -231,7 +238,7 @@ test('the first page reuses worker matches only for an unchanged catalog', async
   const prepare = db.prepare.bind(db);
   let builds = 0;
   t.mock.method(db, 'prepare', (sql: string) => {
-    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('group_concat(rowid) AS ids')) builds++;
     return prepare(sql);
   });
   const page = (search: string) => getBucketPage(db, '2025-06', { search, allowedLibraryIds: [1] },
@@ -246,7 +253,7 @@ test('the first page reuses worker matches only for an unchanged catalog', async
   syncMediaFtsBatch(db, [original[0]]);
   assert.ok(await pending);
   assert.deepEqual(page('旅')!.slice(0, 19), original.slice(1));
-  if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+  assert.equal(builds, 1);
 });
 
 test('standalone pages reuse a single indexed lookup and preserve scoped order in both directions', async t => {
@@ -256,7 +263,7 @@ test('standalone pages reuse a single indexed lookup and preserve scoped order i
   const prepare = db.prepare.bind(db);
   let builds = 0;
   t.mock.method(db, 'prepare', (sql: string) => {
-    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('group_concat(rowid) AS ids')) builds++;
     return prepare(sql);
   });
   const filter = { allowedLibraryIds: [1], minFileSizeBytes: 50, search: '旅行' };
@@ -271,7 +278,7 @@ test('standalone pages reuse a single indexed lookup and preserve scoped order i
   }
   const reverse = getBucketPage(db, '2025-06-12', filter, { ...opts, idsOnly: true, previous: true });
   assert.deepEqual(reverse.ids, expected.slice(-128));
-  if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+  assert.equal(builds, 1);
 });
 
 test('bucket pages and monthly counts preserve mixed media fields with and without SQLite array rows', t => {
@@ -329,7 +336,7 @@ test('adjacent pages seek only within the same ordered search, scope and revisio
   read(20, {}, false, true);
   read(40, {}, true);
   read(60, {}, true);
-  if (typeof db.aggregate === 'function') assert.equal(seeks, 2);
+  assert.equal(seeks, 2);
   read(80, { allowedLibraryIds: [2] }, true);
   read(100, { allowedLibraryIds: [1] }, true);
   read(0);
@@ -342,7 +349,7 @@ test('adjacent pages seek only within the same ordered search, scope and revisio
   read(0, { albumId: 1 });
   db.exec('DELETE FROM album_media WHERE media_id=300001');
   read(20, { albumId: 1 });
-  if (typeof db.aggregate === 'function') assert.equal(seeks, 2);
+  assert.equal(seeks, 2);
 });
 
 test('dense FTS ranges preserve a missing ID and revert to exact row checks for multiple holes', async t => {
@@ -357,7 +364,7 @@ test('dense FTS ranges preserve a missing ID and revert to exact row checks for 
   const prepare = db.prepare.bind(db);
   let builds = 0;
   t.mock.method(db, 'prepare', (sql: string) => {
-    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('group_concat(rowid) AS ids')) builds++;
     return prepare(sql);
   });
   const filter = { search: '旅行', allowedLibraryIds: [1] };
@@ -379,7 +386,7 @@ test('dense FTS ranges preserve a missing ID and revert to exact row checks for 
   db.prepare("UPDATE media SET filename='other.jpg' WHERE id=302502").run();
   syncMediaFtsBatch(db, [302502]);
   assert.deepEqual([...getTimelineSkeleton(db, filter).ids], changed.filter(id => id !== 302502));
-  if (typeof db.aggregate === 'function') assert.equal(builds, 1);
+  assert.equal(builds, 1);
 });
 
 test('alternating searches reuse two bounded entries and recheck visibility and index revisions', async t => {
@@ -387,7 +394,7 @@ test('alternating searches reuse two bounded entries and recheck visibility and 
   const prepare = db.prepare.bind(db);
   let builds = 0;
   t.mock.method(db, 'prepare', (sql: string) => {
-    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('group_concat(rowid) AS ids')) builds++;
     return prepare(sql);
   });
   const read = (search: string, library: number) => {
@@ -401,7 +408,7 @@ test('alternating searches reuse two bounded entries and recheck visibility and 
   read('行', 1);
   read('旅', 1);
   read('旅行', 1);
-  if (typeof db.aggregate === 'function') assert.equal(builds, 4);
+  assert.equal(builds, 4);
 
   // Only one of these two arrays fits in the byte budget after a sparse insert.
   add(1_500_000, '旅行.jpg');
@@ -409,7 +416,7 @@ test('alternating searches reuse two bounded entries and recheck visibility and 
   read('旅', 1);
   read('旅行', 1);
   read('旅', 1);
-  if (typeof db.aggregate === 'function') assert.equal(builds, 7);
+  assert.equal(builds, 7);
 });
 
 test('idle timeline releases both caches without changing the response or validator', async t => {
@@ -422,7 +429,7 @@ test('idle timeline releases both caches without changing the response or valida
   const prepare = db.prepare.bind(db);
   let builds = 0, summaries = 0;
   t.mock.method(db, 'prepare', (sql: string) => {
-    if (sql.includes('lumina_matches(')) builds++;
+    if (sql.includes('group_concat(rowid) AS ids')) builds++;
     if (sql.includes('AS photo_count')) summaries++;
     return prepare(sql);
   });
@@ -437,7 +444,7 @@ test('idle timeline releases both caches without changing the response or valida
   assert.deepEqual(afterIdle.rawPayload, first.rawPayload);
   assert.equal(afterIdle.headers.etag, first.headers.etag);
   assert.equal(summaries, 2);
-  if (typeof db.aggregate === 'function') assert.equal(builds, 2);
+  assert.equal(builds, 2);
 });
 
 test('timeline statements release bound flags on success and on query failure', async t => {
@@ -463,4 +470,68 @@ test('timeline statements release bound flags on success and on query failure', 
   fail = true;
   assert.throws(read, /page failure/);
   assert.equal(closed, opened);
+});
+
+test('sparse candidates cross range boundaries and failed reads release only their own snapshot', async t => {
+  const { db, add } = fixture(t);
+  const base = 300001;
+  const ids = [...Array.from({ length: 2100 }, (_, i) => base + i * 2),
+    base + 65535, base + 65536, base + 65536 * 3, 2 ** 21];
+  withTransaction(db, () => {
+    for (const id of ids) add(id, '旅行.jpg', '', id === base + 65536 * 3 ? 2 : 1);
+    syncMediaFtsBatch(db, ids);
+  });
+  await backfillShortSearchIndex(db);
+  const filter = { search: '旅行', allowedLibraryIds: [1] };
+  const expected = getTimelineSelection(db, filter).buckets[0].ids;
+  const prepare = db.prepare.bind(db);
+  let fail = true;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    const stmt = prepare(sql);
+    if (fail && sql.includes('group_concat(rowid) AS ids')) {
+      const get = stmt.get.bind(stmt);
+      let reads = 0;
+      t.mock.method(stmt, 'get', (...args: Parameters<typeof get>) => {
+        if (++reads === 2) throw new Error('range failure');
+        return get(...args);
+      });
+    }
+    return stmt;
+  });
+  assert.throws(() => getTimelineSkeleton(db, filter), /range failure/);
+  assert.equal(db.isTransaction, false);
+  withTransaction(db, () => {
+    assert.throws(() => getTimelineSkeleton(db, filter), /range failure/);
+    assert.equal(db.isTransaction, true);
+  });
+  fail = false;
+  assert.deepEqual([...getTimelineSkeleton(db, filter).ids], expected);
+});
+
+test('a short startup lock is tolerated before switching to WAL', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lumina-startup-'));
+  const file = path.join(root, 'catalog.db');
+  const locker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(workerData);
+    db.exec('CREATE TABLE fixture (id INTEGER); BEGIN EXCLUSIVE; INSERT INTO fixture VALUES (1)');
+    parentPort.postMessage('locked');
+    setTimeout(() => {
+      db.exec('COMMIT');
+      db.close();
+    }, 150);
+  `, { eval: true, workerData: file });
+  t.after(async () => {
+    await locker.terminate();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(locker, 'message');
+  const db = openDatabase(file);
+  try {
+    assert.equal(db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
+    assert.equal(db.prepare('SELECT id FROM fixture').get()?.id, 1);
+  } finally {
+    db.close();
+  }
 });

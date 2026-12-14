@@ -3,6 +3,7 @@ import type { ServerResponse } from 'node:http';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AiPermissionError, type AiManager } from '../ai/aiManager.js';
 import { FolderPrivacyUnavailableError, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { isSpaceError } from '../services/diskSpace.js';
 import type { AiTaskKey } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { isTruthyQueryFlag, openSseStream, parsePositiveIdArray, requirePositiveId } from './routeUtils.js';
@@ -188,7 +189,7 @@ export function registerAiRoutes(
       }
       return reply.code(200).header('Content-Type', 'image/webp').header('Cache-Control', 'private, no-cache').send(buf);
     } catch (err) {
-      if (err instanceof FolderPrivacyUnavailableError) throw err;
+      if (err instanceof FolderPrivacyUnavailableError || isSpaceError(err)) throw err;
       req.log.error({ err, faceId }, 'Face thumbnail generation failed');
       return reply.code(500).send({ error: '无法生成人脸缩略图' });
     }

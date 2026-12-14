@@ -1,4 +1,5 @@
 import { planPeople, restorePeopleAndFaces } from './restorePeople.js';
+import { requireFreeSpace } from './diskSpace.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -153,6 +154,9 @@ export async function createBackupArchive(
   progress('preparing');
   await fsPromises.mkdir(cfg.backupsDir, { recursive: true });
   await fsPromises.mkdir(cfg.tmpDir, { recursive: true });
+  const pages = toNumber(db.prepare('PRAGMA page_count').get()?.page_count);
+  const pageSize = toNumber(db.prepare('PRAGMA page_size').get()?.page_size);
+  await requireFreeSpace(cfg.tmpDir, pages * pageSize);
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
   const zipFilename = `${prefix}-${stamp}-${crypto.randomUUID().slice(0, 6)}.zip`;
@@ -193,6 +197,7 @@ export async function createBackupArchive(
     const zipTmpPath = path.join(cfg.backupsDir, `.${zipFilename}.${crypto.randomUUID()}.tmp`);
     options.signal?.throwIfAborted();
     progress('packing');
+    await requireFreeSpace(cfg.backupsDir, (await fsPromises.stat(tmpSnapDb)).size + (await fsPromises.stat(metadata)).size);
     try {
       await new Promise<void>((resolve, reject) => {
         const output = fs.createWriteStream(zipTmpPath, { flags: 'wx', mode: 0o600 });

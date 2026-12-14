@@ -10,7 +10,6 @@ export interface TimelineMatchData {
   flags: Uint8Array;
   count: number;
 }
-const registered = new WeakSet<DatabaseSync>();
 interface CachedMatch {
   key: string;
   data: TimelineMatchData;
@@ -44,7 +43,7 @@ export function prepareMatchReceiver(db: DatabaseSync, where: WhereSpec) {
 }
 
 export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
-  if (!where.match || typeof db.aggregate !== 'function') return;
+  if (!where.match) return;
   const { table, param } = where.match;
   const query = where.params[param];
   if (typeof query !== 'string') return;
@@ -62,7 +61,15 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
   if (entries?.[1]?.key === key) entries.reverse();
   let data = entries?.[0].key === key ? entries[0].data : undefined;
   if (!data) {
-    data = readMatches(db, source, query);
+    // Keep the endpoint probes and every range on one snapshot. Never end
+    // the caller's transaction (including the skeleton worker's WAL read).
+    const ownSnapshot = !db.isTransaction;
+    if (ownSnapshot) db.exec('BEGIN');
+    try {
+      data = readMatches(db, source, query);
+    } finally {
+      if (ownSnapshot) db.exec('ROLLBACK');
+    }
     if (!data) return;
     if (reusable) remember(db, { key, data });
   }
@@ -73,61 +80,58 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
   return { data, where: { sql, params } };
 }
 
-// FTS rowids are unique integers. Use the samples only to decide whether
-// to check the whole range. They never determine membership.
+// Ordered samples give exact outer bounds. Only use the dense fast path
+// after checking the full count, including any gaps between the samples.
 function readMatches(db: DatabaseSync, source: string, query: string): TimelineMatchData | undefined {
   const sample = (order: 'ASC' | 'DESC') => db.prepare(`
-    SELECT COUNT(*) AS n, CAST(MAX(rowid) - MIN(rowid) AS REAL) AS span
+    SELECT COUNT(*) AS n, CAST(MIN(rowid) AS REAL) AS lo, CAST(MAX(rowid) AS REAL) AS hi
     FROM (SELECT rowid ${source} ORDER BY rowid ${order} LIMIT 2048)
   `).get(query)!;
-  // Reject rare terms and scattered hits before paying for a full count.
   const head = sample('ASC');
   if (head.n !== 2048) return;
-  if (Number(head.span) <= 2048 && Number(sample('DESC').span) <= 2048) {
-    // Compute the sum only for one missing ID. All reads must share a
-    // snapshot, including on a connection without an explicit transaction.
-    const row = db.prepare(`WITH bounds AS MATERIALIZED (
-        SELECT COUNT(*) AS n,
-          (SELECT CAST(rowid AS REAL) ${source} ORDER BY rowid ASC LIMIT 1) AS lo,
-          (SELECT CAST(rowid AS REAL) ${source} ORDER BY rowid DESC LIMIT 1) AS hi
-        ${source}
-      )
-      SELECT *, CASE WHEN hi - lo = n THEN (SELECT TOTAL(rowid) ${source}) END AS id_sum
-      FROM bounds`).get(query, query, query, query)!;
-    const lo = Number(row.lo), hi = Number(row.hi);
-    if (lo < 1 || hi > MAX_BYTES) return;
+  const tail = sample('DESC');
+  const lo = Number(head.lo), hi = Number(tail.hi);
+  if (lo < 1 || hi > MAX_BYTES) return;
+
+  if (Number(head.hi) - lo <= 2048 && hi - Number(tail.lo) <= 2048) {
     const length = hi - lo + 1;
-    const count = Number(row.n);
+    const count = Number(db.prepare(`SELECT COUNT(*) AS n ${source}`).get(query)!.n);
     if (length === count || length === count + 1) {
       const flags = new Uint8Array(hi).fill(1, lo - 1);
       if (length !== count) {
         // At most 2^21 positive IDs, so both sums are exact in a double.
-        const missing = (lo + hi) * length / 2 - Number(row.id_sum);
+        const sum = db.prepare(`SELECT TOTAL(rowid) AS n ${source}`).get(query)!.n;
+        const missing = (lo + hi) * length / 2 - Number(sum);
         flags[missing - 1] = 0;
       }
       return { flags, count };
     }
   }
 
-  if (!registered.has(db)) {
-    db.aggregate<Uint8Array | null>('lumina_matches', {
-      start: () => new Uint8Array(0),
-      step(flags, id) {
-        if (!flags || typeof id !== 'number' || id < 1 || id > MAX_BYTES) return null;
-        if (id > flags.length) {
-          const next = new Uint8Array(Math.min(MAX_BYTES, Math.max(id, flags.length * 2, 1024)));
-          next.set(flags);
-          flags = next;
-        }
+  // Batch the SQLite/JS boundary instead of calling a JS aggregate for every
+  // hit. Unique positive rowids use at most 7 digits and one separator, so
+  // each string is bounded by 512 KiB. BigInt binds integer bounds to FTS5.
+  const flags = new Uint8Array(hi);
+  const batch = 65_536;
+  const matches = db.prepare(`SELECT group_concat(rowid) AS ids ${source} AND rowid BETWEEN ? AND ?`);
+  let count = 0;
+  for (let start = lo; start <= hi; start += batch) {
+    const ids = matches.get(query, BigInt(start), BigInt(Math.min(hi, start + batch - 1)))!.ids;
+    if (typeof ids !== 'string') continue;
+    // Parse directly into the bitmap without allocating an array of strings.
+    let id = 0;
+    for (let i = 0; i < ids.length; i++) {
+      const ch = ids.charCodeAt(i);
+      if (ch === 44) {
         flags[id - 1] = 1;
-        return flags;
-      },
-    });
-    registered.add(db);
+        count++;
+        id = 0;
+      } else {
+        id = id * 10 + ch - 48;
+      }
+    }
+    flags[id - 1] = 1;
+    count++;
   }
-  const row = db.prepare(`SELECT COUNT(*) AS n,
-    lumina_matches(CAST(rowid AS REAL)) AS flags
-    ${source}`).get(query)!;
-  if (!(row.flags instanceof Uint8Array)) return;
-  return { flags: row.flags, count: Number(row.n) };
+  return { flags, count };
 }

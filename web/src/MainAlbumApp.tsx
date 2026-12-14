@@ -17,11 +17,27 @@ const MobileBottomBar = () => {
   return selectedIds.size > 0 ? <MobileSelectionBar /> : <MobileNav />;
 };
 
+const DiskWarning = () => {
+  const { diskLevel } = useCatalog();
+  if (diskLevel !== 'warning' && diskLevel !== 'blocked') return null;
+  const blocked = diskLevel === 'blocked';
+  return (
+    <div role={blocked ? 'alert' : 'status'} className={`shrink-0 px-4 py-2 text-sm ${blocked
+      ? 'bg-red-100 text-red-950 dark:bg-red-950 dark:text-red-100'
+      : 'bg-amber-100 text-amber-950 dark:bg-amber-950 dark:text-amber-100'}`}>
+      {blocked
+        ? '服务器磁盘空间不足，写入已暂停。请释放空间至至少 1.25 GiB，恢复后重试未完成的操作。'
+        : '服务器磁盘可用空间不足 2 GiB。请及时释放空间，低于 1 GiB 将暂停写入。'}
+    </div>
+  );
+};
+
 const AppShell = () => (
   <div className="h-screen flex bg-white dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100 overflow-hidden">
     <Sidebar />
     <main className="flex-1 flex flex-col min-w-0 h-full">
       <TopBar />
+      <DiskWarning />
       <AppMainContent />
     </main>
     <MobileBottomBar />

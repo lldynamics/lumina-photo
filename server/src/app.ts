@@ -54,6 +54,7 @@ import { registerTagRoutes } from './routes/tags.js';
 import { registerTimelineRoutes } from './routes/timeline.js';
 import { getOrCreateHmacSecret, SECURITY_RESPONSE_HEADERS } from './services/cryptoAuth.js';
 import type { LanDiscoveryService } from './services/lanDiscovery.js';
+import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from './services/diskSpace.js';
 import type { AuthStatusResponse } from './types.js';
 
 const brotliCompressAsync = promisify(zlib.brotliCompress);
@@ -77,6 +78,11 @@ const MEMBER_FORBIDDEN_EXACT = new Set([
 ]);
 const MEMBER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/', '/api/ai/models/'];
 const PUBLIC_API_EXACT = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout']);
+const LOW_SPACE_EXCEPTIONS = new Set([
+  'POST /api/backup/cancel', 'DELETE /api/backup/:filename', 'POST /api/ai/stop',
+  'DELETE /api/ai/models/clip/cache', 'POST /api/timeline/storage/clean-retained',
+  'POST /api/folder-privacy/lock', 'POST /api/folder-privacy/unlock', 'POST /api/export/prepare',
+]);
 
 function isCompressibleResponse(url: string, contentTypeHeader: unknown): boolean {
   const ct = String(contentTypeHeader ?? '').split(';')[0].trim().toLowerCase();
@@ -147,7 +153,10 @@ export async function buildApp(
     }
   }
 
+  const original = cfg;
   cfg = await configureAdminCredential(cfg, db);
+  const space = diskSpace(cfg, original);
+  await space.check(true);
   for (const libraryId of await recoverFolderMoves(db)) await scanner.queueLibraryScan(libraryId);
   const aiManager = ai ?? new AiManager(db, cfg);
   const autoIngestManager = autoIngest ?? new AutoIngestManager(db, cfg, scanner, { ai: aiManager });
@@ -203,6 +212,11 @@ export async function buildApp(
   });
 
   app.setErrorHandler((error, _req, reply) => {
+    if (isDiskFull(error)) {
+      space.reportFull();
+      return reply.code(507).send({ error: DISK_MESSAGE });
+    }
+    if (isSpaceError(error) && error instanceof Error) return reply.code(507).send({ error: error.message });
     if (
       error instanceof AiPermissionError ||
       error instanceof FolderPrivacyUnavailableError ||
@@ -265,6 +279,9 @@ export async function buildApp(
       return;
     }
 
+    const write = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+      !LOW_SPACE_EXCEPTIONS.has(`${req.method} ${urlPath}`);
+    const blocked = write && await space.check(true) === 'blocked';
     const rev = getDbRevision();
     const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
     setRequestAuth(req, auth);
@@ -297,6 +314,7 @@ export async function buildApp(
         return reply.code(403).send({ error: '需要管理员权限才能执行此操作' });
       }
     }
+    if (blocked) return reply.code(507).send({ error: DISK_MESSAGE });
   });
 
   const onScannerRemoved = (ids: number[]) => aiManager.removeMediaVectors(ids);
@@ -394,7 +412,9 @@ export async function buildApp(
   });
   registerAiRoutes(app, aiManager, sessionStillCurrent, mediaAccessStillCurrent, filterStillAccessibleMediaIds);
 
+  const stopMonitoring = space.monitor();
   app.addHook('onClose', async () => {
+    stopMonitoring();
     scanner.off('mediaRemoved', onScannerRemoved);
     await autoIngestManager.stopAll();
     await aiManager.stopAll();

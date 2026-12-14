@@ -8,6 +8,7 @@ import type {
   AiStatusResponse,
   AlbumNode,
   AuthStatusResponse,
+  DiskLevel,
   Library,
   LibraryFolderTree,
   LibraryStats,
@@ -44,6 +45,8 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const [memories, setMemories] = useState<MemoryYearGroup[]>([]);
   const [memoriesFallback, setMemoriesFallback] = useState(false);
   const [scan, setScan] = useState<ScanProgressEvent>(IDLE_SCAN);
+  const [diskLevel, setDiskLevel] = useState<DiskLevel>('unknown');
+  const diskEvent = useRef(0);
   const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
 
   const [requests] = useState(() => new ResourceRefresh<CatalogResource>());
@@ -83,6 +86,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setMemories([]);
     setMemoriesFallback(false);
     setScan(IDLE_SCAN);
+    setDiskLevel('unknown');
     setAiStatus(null);
   }, [requests]);
 
@@ -116,8 +120,10 @@ export function useLibraryRealtime(onDataReload: () => void) {
     switch (resource) {
       case 'stats': {
         const scanAtStart = scanEvent.current;
+        const diskAtStart = diskEvent.current;
         return requests.load(resource, api.getSystemInfo, value => {
           setStats(value.stats);
+          if (diskEvent.current === diskAtStart) setDiskLevel(value.diskLevel);
           if (scanEvent.current === scanAtStart) setScan(value.scan);
         }, onRefreshError);
       }
@@ -181,6 +187,16 @@ export function useLibraryRealtime(onDataReload: () => void) {
     };
     es.onerror = () => onStreamError(es, () => closedByCleanup);
     es.addEventListener('access-changed', onAccessChanged);
+    es.addEventListener('disk', ev => {
+      if (closedByCleanup) return;
+      try {
+        const level = JSON.parse(ev.data);
+        if (level === 'ok' || level === 'warning' || level === 'blocked' || level === 'unknown') {
+          diskEvent.current++;
+          setDiskLevel(level);
+        }
+      } catch { /* Ignore malformed events. */ }
+    });
     es.addEventListener('ingest', () => {
       refreshCatalog('files');
     });
@@ -262,6 +278,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setTags,
     memories,
     memoriesFallback,
+    diskLevel,
     scan,
     aiStatus,
     setAiStatus,

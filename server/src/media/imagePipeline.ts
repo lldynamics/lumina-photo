@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import sharp, { type Sharp } from 'sharp';
 import { rgbaToThumbHash } from 'thumbhash';
+import { DISK_RESERVE } from '../services/diskSpace.js';
 import type { AppConfig } from '../config.js';
 import type { MediaType } from '../types.js';
 import { safeExifToolPath } from './exifTool.js';
@@ -153,7 +154,9 @@ async function stageCheckedPhoto(cfg: AppConfig, file: string, ext: string, acce
     if (access.fullResolution) checkEditInputSize(size);
     if (!Number.isSafeInteger(size) || size <= 0) throw new Error('照片尺寸无效');
     const space = await fs.statfs(cfg.tmpDir, { bigint: true });
-    if (space.bavail * space.bsize < stat.size) throw new Error('可用空间不足，无法准备照片输入');
+    if (space.bavail * space.bsize < stat.size + BigInt(DISK_RESERVE)) {
+      throw Object.assign(new Error('可用空间不足，无法准备照片输入'), { statusCode: 507 });
+    }
     staging = await fs.mkdtemp(path.join(cfg.tmpDir, 'share-photo-'));
     const saved = path.join(staging, /^[a-z0-9]{1,8}$/i.test(ext) ? `source.${ext}` : 'source');
     await pump(

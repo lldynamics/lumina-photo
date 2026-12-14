@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { watch } from 'chokidar';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from '../services/diskSpace.js';
 import { insertMediaRecord, reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
 import type { ScanProgressEvent } from '../types.js';
 import {
@@ -166,11 +167,25 @@ export class ScanManager extends EventEmitter {
     currentFile: null,
   };
   private stopping = false;
+  private readonly deferredScans = new Set<number>();
+  private deferredThumbs = false;
+  private readonly unsubscribeSpace: () => void;
 
   constructor(db: DatabaseSync, cfg: AppConfig) {
     super();
     this.db = db;
     this.cfg = cfg;
+    this.unsubscribeSpace = diskSpace(cfg).subscribe(level => {
+      if (level !== 'ok' && level !== 'warning') return;
+      // Re-discover current files instead of resuming a stale walk or replaying
+      // a user's beforeScan action or force-prune request.
+      for (const id of this.deferredScans) void this.queueLibraryScan(id).catch(() => {});
+      this.deferredScans.clear();
+      if (this.deferredThumbs) {
+        this.deferredThumbs = false;
+        void this.processPendingThumbnails().catch(err => console.error('[thumbs] Resume failed:', err));
+      }
+    });
   }
 
   initializeStoragePolicy(): Promise<void> {
@@ -345,10 +360,18 @@ export class ScanManager extends EventEmitter {
     opts?: ScanOptions,
   ): Promise<void> {
     const task = this.scanQueue.then(async () => {
+      if (await diskSpace(this.cfg).check() === 'blocked') {
+        this.deferredScans.add(libraryId);
+        return;
+      }
       if (opts?.beforeScan && !await opts.beforeScan()) return;
       return this.runLibraryScan(libraryId, opts);
     });
     this.scanQueue = task.catch((err) => {
+      if (isDiskFull(err)) {
+        diskSpace(this.cfg).reportFull();
+        this.deferredScans.add(libraryId);
+      }
       this.state = { ...this.state, status: 'idle', currentFile: null, message: '扫描未完成，请稍后重试' };
       this.currentFileContext = null;
       this.emitProgress(true);
@@ -523,6 +546,8 @@ export class ScanManager extends EventEmitter {
 
   async stopAll(): Promise<void> {
     this.stopping = true;
+    this.unsubscribeSpace();
+    this.deferredScans.clear();
     clearInterval(this.mountTimer);
     this.mountTimer = undefined;
     this.watchedRoots.clear();
@@ -748,6 +773,12 @@ export class ScanManager extends EventEmitter {
     const identity = rootIdentity(rootPath);
     if (!identity) return;
     const stillMounted = () => {
+      if (diskSpace(this.cfg).blocked) {
+        this.deferredScans.add(libraryId);
+        this.state = { ...this.state, status: 'idle', currentFile: null, message: DISK_MESSAGE };
+        this.emitProgress(true);
+        return false;
+      }
       if (rootAvailable(rootPath, identity)) return true;
       this.state = { ...this.state, status: 'idle', currentFile: null, message: '扫描期间磁盘已断开，已停止更新索引' };
       this.emitProgress(true);
@@ -892,7 +923,7 @@ export class ScanManager extends EventEmitter {
     }
 
     const { byDir, failedDirs, rootFailed, legacyMoves } = scopedWalk ?? await this.walkLibrary(rootPath);
-    if (this.stopping) return;
+    if (this.stopping || !stillMounted()) return;
     if (rootFailed) {
       console.warn(
         `[scanner] Root directory read failed (offline/permission), aborting scan safely: ${rootPath}`,
@@ -1271,6 +1302,7 @@ export class ScanManager extends EventEmitter {
     const workerPoolSize = Math.min(8, Math.max(2, this.cfg.scanConcurrency * 2));
 
     for (let i = 0; i < needFullExtract.length; i += BATCH_SIZE) {
+      if (!stillMounted()) return;
       const slice = needFullExtract.slice(i, i + BATCH_SIZE);
       const extracted = await mapWithConcurrency(
         slice,
@@ -1558,8 +1590,13 @@ export class ScanManager extends EventEmitter {
 
   private async generatePendingThumbnails(): Promise<void> {
     const BATCH_SIZE = 200;
+    const space = diskSpace(this.cfg);
     try {
       do {
+        if (await space.check() === 'blocked') {
+          this.deferredThumbs = true;
+          return;
+        }
         this.thumbRequested = false;
         // SQLite may prefer a deleted_at index and walk the entire gallery
         // to find the last few pending thumbnails (including the final empty page).
@@ -1630,6 +1667,7 @@ export class ScanManager extends EventEmitter {
             };
         const pendingWrites: PendingThumbWrite[] = [];
         const flushWrites = () => {
+          if (space.blocked) return;
           const batch = pendingWrites.splice(0);
           if (batch.length === 0) return;
           withTransaction(this.db, () => {
@@ -1649,7 +1687,7 @@ export class ScanManager extends EventEmitter {
           });
         };
 
-        while (!this.stopping) {
+        while (!this.stopping && !space.blocked) {
           const pending = selectPending.all(JSON.stringify([...skippedOfflineLibraryIds]), BATCH_SIZE) as Array<{
             id: number | bigint;
             library_id: number | bigint;
@@ -1672,7 +1710,7 @@ export class ScanManager extends EventEmitter {
           let cursor = 0;
           const workerCount = Math.min(this.cfg.scanConcurrency, pending.length);
           const workers = Array.from({ length: workerCount }, async () => {
-            while (cursor < pending.length && !this.stopping) {
+            while (cursor < pending.length && !this.stopping && !space.blocked) {
               const idx = cursor++;
               const row = pending[idx];
               const mediaId = toNumber(row.id);
@@ -1722,6 +1760,10 @@ export class ScanManager extends EventEmitter {
                   params: revisionParams,
                 });
               } catch (err) {
+                if (isSpaceError(err)) {
+                  space.reportFull();
+                  return;
+                }
                 console.warn(
                   `[thumbs] Failed thumbnail for media ${mediaId} (${row.rel_path}):`,
                   (err as Error).message,
@@ -1754,11 +1796,15 @@ export class ScanManager extends EventEmitter {
           }
         }
 
-        if (!this.stopping) {
+        if (!this.stopping && !space.blocked) {
           await this.backfillMissingPhashes();
         }
       } while (this.thumbRequested && !this.stopping);
+    } catch (err) {
+      if (!isDiskFull(err)) throw err;
+      space.reportFull();
     } finally {
+      if (space.blocked) this.deferredThumbs = true;
       this.state = {
         ...this.state,
         status: 'idle',
@@ -1792,7 +1838,7 @@ export class ScanManager extends EventEmitter {
     const update = this.db.prepare(`UPDATE media SET phash = ? WHERE id = ? AND mtime_ms = ? AND file_size = ?
       AND indexed_file_revision IS ? AND thumb_ready = 1 AND phash IS NULL AND deleted_at IS NULL`);
 
-    while (processed < MAX_PER_PASS && !this.stopping) {
+    while (processed < MAX_PER_PASS && !this.stopping && !diskSpace(this.cfg).blocked) {
       let missing = selectStmt.all(this.phashBackfillCursor, PAGE_SIZE);
 
       if (missing.length === 0) {

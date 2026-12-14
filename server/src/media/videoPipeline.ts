@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import ffprobeStatic from 'ffprobe-static';
+import { diskSpace, DISK_MESSAGE, DISK_RESERVE } from '../services/diskSpace.js';
 import type { AppConfig } from '../config.js';
 import { exiftool, safeExifToolPath } from './exifTool.js';
 import { fileRevision } from './hash.js';
@@ -431,7 +432,7 @@ async function seekableVideoInput(
   const size = Number(opened.stat.size);
   if (!Number.isSafeInteger(size) || size <= 0) throw new Error('视频尺寸无效');
   const space = await fsPromises.statfs(tmpDir, { bigint: true });
-  if (space.bavail * space.bsize < opened.stat.size) {
+  if (space.bavail * space.bsize < opened.stat.size + BigInt(DISK_RESERVE)) {
     throw Object.assign(new Error('可用空间不足，无法准备视频输入'), { statusCode: 507 });
   }
   const directory = await fsPromises.mkdtemp(path.join(tmpDir, 'video-source-'));
@@ -488,6 +489,7 @@ async function cachePrivateVideo(
     await fsPromises.utimes(dest, new Date(), new Date());
     return dest;
   }
+  if (await diskSpace(cfg).check() === 'blocked') throw Object.assign(new Error(DISK_MESSAGE), { statusCode: 507 });
   const pending = privateVideoJobs.get(dest);
   if (pending) return pending;
   if (privateVideoJobs.size >= 2) throw Object.assign(new Error('正在准备其他视频，请稍后重试'), { statusCode: 503 });

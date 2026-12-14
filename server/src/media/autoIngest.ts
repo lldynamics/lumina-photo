@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { watch } from 'chokidar';
 import type { AppConfig } from '../config.js';
+import { diskSpace, isDiskFull } from '../services/diskSpace.js';
 import type { AiManager } from '../ai/aiManager.js';
 import { toNumber } from '../db/connection.js';
 import type {
@@ -735,12 +736,26 @@ export class AutoIngestManager extends EventEmitter {
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       this.debounceTimers.delete(id);
-      void this.runWatcherNow(id, { isAutoTrigger: true }).catch((err) => {
+      void this.runWhenReady(id).catch((err) => {
         console.error(`[auto-ingest] Auto run failed for watcher ${id}:`, err);
       });
     }, delayMs);
     timer.unref();
     this.debounceTimers.set(id, timer);
+  }
+
+  private async runWhenReady(id: number) {
+    const blocked = await diskSpace(this.cfg).check() === 'blocked';
+    if (this.closed || !this.getWatcherRow(id)?.enabled) return;
+    if (blocked) return this.scheduleWatcherRun(id, 10_000);
+    try {
+      await this.runWatcherNow(id, { isAutoTrigger: true });
+    } catch (err) {
+      if (diskSpace(this.cfg).blocked) return this.scheduleWatcherRun(id, 10_000);
+      // The library may be on a different volume from the database.
+      if ((err as { statusCode?: number })?.statusCode === 507) return this.scheduleWatcherRun(id, 60_000);
+      throw err;
+    }
   }
 
   async runWatcherNow(
@@ -945,6 +960,8 @@ export class AutoIngestManager extends EventEmitter {
           errors: result.errors,
         };
       } catch (err) {
+        if (isDiskFull(err)) diskSpace(this.cfg).reportFull();
+        if (diskSpace(this.cfg).blocked) throw err;
         const msg = (err as Error).message || '自动入库失败';
         const errIso = new Date().toISOString();
         try {

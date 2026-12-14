@@ -38,15 +38,21 @@ function connect(dbPath: string, readOnly: boolean): DatabaseSync {
   // Keep the main connection's file mapping comparable to its page cache.
   // Schema checks can otherwise fault hundreds of MiB into RSS on startup.
   // The background reader only streams results and needs no mapping.
-  db.exec(`
-    ${readOnly ? 'PRAGMA query_only = ON;' : 'PRAGMA journal_mode = WAL;'}
-    PRAGMA synchronous = NORMAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-    PRAGMA temp_store = MEMORY;
-    PRAGMA cache_size = ${readOnly ? -2048 : -32000};
-    PRAGMA mmap_size = ${readOnly ? 0 : 32 * 1024 * 1024};
-  `);
+  try {
+    // Opening the WAL can itself contend with another reader recovering it.
+    db.exec(`
+      PRAGMA busy_timeout = 5000;
+      ${readOnly ? 'PRAGMA query_only = ON;' : 'PRAGMA journal_mode = WAL;'}
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = ${readOnly ? -2048 : -32000};
+      PRAGMA mmap_size = ${readOnly ? 0 : 32 * 1024 * 1024};
+    `);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   return db;
 }
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
+import { diskSpace, DISK_MESSAGE, isDiskFull } from '../services/diskSpace.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
   buildAllowedLibraryCondition,
@@ -865,6 +866,7 @@ export class AiManager {
 
   private async runLoop(key: AiTaskKey): Promise<void> {
     const st = this.tasks[key];
+    const space = diskSpace(this.cfg);
     let unprocessedFacesSinceCluster = 0;
     const deferredIds = new Set<number>();
     const offlineLibraryIds = new Set<number>();
@@ -877,7 +879,7 @@ export class AiManager {
       after = batch[batch.length - 1];
 
       for (const item of batch) {
-        if (st.stopRequested || this.stoppedAll) break;
+        if (!await space.wait(() => st.stopRequested || this.stoppedAll)) break;
         if (offlineLibraryIds.has(item.libraryId) || deferredIds.has(item.id)) continue;
         st.currentFile = item.filename;
         st.currentFileLibraryId = item.libraryId;
@@ -888,6 +890,10 @@ export class AiManager {
         try {
           source = await this.resolveAnalysisImageSource(item, key === 'clip');
         } catch (err) {
+          if (isDiskFull(err)) {
+            space.reportFull();
+            continue;
+          }
           st.lastError = (err as Error).message || String(err);
           console.warn(`[ai:${key}] source failed:`, st.lastError);
         }
@@ -926,6 +932,10 @@ export class AiManager {
             this.markOcrDone(item.id, await this.ocrEngine.extractText(source.filePath), item);
           }
         } catch (err) {
+          if (isDiskFull(err)) {
+            space.reportFull();
+            continue;
+          }
           const msg = (err as Error).message || String(err);
           st.lastError = msg;
           console.warn(`[ai:${key}] processing failed:`, msg);
@@ -948,7 +958,7 @@ export class AiManager {
       }
     }
 
-    if (key === 'face' && unprocessedFacesSinceCluster > 0) {
+    if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked) {
       clusterFaces(this.db, { centroidCache: this.faceCentroidCache });
     }
     this.touchModelActivity();
@@ -1199,7 +1209,10 @@ export class AiManager {
       this.db,
       this.cfg.facesCacheDir,
       this.inFlightFaceThumbs,
-      (row, preferThumb, allowSm) => this.resolveAnalysisImageSource(row, preferThumb, allowSm),
+      async (row, preferThumb, allowSm) => {
+        if (await diskSpace(this.cfg).check() === 'blocked') throw Object.assign(new Error(DISK_MESSAGE), { statusCode: 507 });
+        return this.resolveAnalysisImageSource(row, preferThumb, allowSm);
+      },
       faceId,
       allowedLibraryIds,
       unlockedKeys,

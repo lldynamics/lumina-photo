@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import { diskSpace, DISK_MESSAGE, isDiskFull } from '../services/diskSpace.js';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -119,6 +120,7 @@ export function sendRouteError(
   err: unknown,
   fallbackMessage = '操作失败',
 ): FastifyReply {
+  if (isDiskFull(err)) throw err; // The application error handler also pauses background writes.
   if (err instanceof FolderOperationError || err instanceof FolderPrivacyUnavailableError) {
     return reply.code(err.statusCode).send({ error: err.message });
   }
@@ -285,6 +287,7 @@ export async function serveMediaThumbnail(
     thumbPath = getLargeThumbPath(opts.cfg, opts.id);
     stat = await fsPromises.stat(thumbPath).catch(() => null);
     if (!stat || !stat.isFile() || stat.size <= 0) {
+      if (await diskSpace(opts.cfg).check() === 'blocked') return reply.code(507).send({ error: DISK_MESSAGE });
       verified ??= await resolveVerifiedSource();
       if (!verified) return;
       thumbPath = await ensureLargePreview(
@@ -296,6 +299,7 @@ export async function serveMediaThumbnail(
   } else {
     thumbPath = getSmallThumbPath(opts.cfg, opts.id);
     if (!(await isRegularFileAsync(thumbPath)) || opts.needsSmRegen) {
+      if (await diskSpace(opts.cfg).check() === 'blocked') return reply.code(507).send({ error: DISK_MESSAGE });
       verified ??= await resolveVerifiedSource();
       if (!verified) return;
       const res = await generateSmallThumbAndHash(

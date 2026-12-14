@@ -9,6 +9,7 @@ import { insertMediaRecord } from '../db/queries.js';
 import type { ImportDuplicateInfo, ImportResult, LocalImportPreview, MediaType } from '../types.js';
 import { findDuplicateInLibrary } from './dedup.js';
 import { transferMediaFiles, type BoundTransferSources } from './fileTransfer.js';
+import { diskSpace, DISK_MESSAGE, isSpaceError } from '../services/diskSpace.js';
 import { clearDeletedFoldersForActiveWrite, FolderOperationError, invalidateFolderTreeCache, normalizeFolderPath, resolveSafeFolderDir } from './folderAlbums.js';
 import { canonicalizeLibraryFolderPath, FolderPrivacyUnavailableError, getBlockingLockForFolder, isCaseInsensitiveDirectory } from './folderPrivacy.js';
 import { classifyFile, isIgnoredEntryName, livePairCandidates, type ClassifiedFile } from './formats.js';
@@ -426,6 +427,7 @@ export async function importStagedUploads(
 
   await scanner.withWatchSuppressed([opts.libraryId], async () => {
     for (const unit of units) {
+      if (await diskSpace(cfg).check() === 'blocked') throw new FolderOperationError(DISK_MESSAGE, 507);
       let release: (() => void) | undefined;
       try {
         opts.assertTargetAllowed?.(baseTargetFolder);
@@ -466,16 +468,17 @@ export async function importStagedUploads(
         importedCount++;
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError || (err instanceof FolderOperationError && err.statusCode === 403)) throw err;
+        if (isSpaceError(err)) throw err;
         errors.push(`${unit.relPath} — ${(err as Error).message}`);
       } finally {
         release?.();
       }
     }
+  }).finally(() => {
+    // Earlier units may have committed before space ran out.
+    invalidateFolderTreeCache(libRow.root_path);
+    if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
   });
-
-  invalidateFolderTreeCache(libRow.root_path);
-  if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
-  void cfg;
   return { totalScanned: units.length, importedCount, duplicateCount: duplicates.length, skippedUnsupported: unsupportedCount, unsupportedFiles, errorCount: errors.length, importedBytes, duplicates, errors };
 }
 
@@ -607,6 +610,7 @@ export async function executeLocalImport(
 
   await scanner.withWatchSuppressed([opts.targetLibraryId], async () => {
     for (const discovered of units) {
+      if (await diskSpace(cfg).check() === 'blocked') throw new FolderOperationError(DISK_MESSAGE, 507);
       let pinned: Awaited<ReturnType<typeof bindUnit>> | undefined;
       let release: (() => void) | undefined;
       try {
@@ -641,6 +645,7 @@ export async function executeLocalImport(
         importedCount++;
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError || (err instanceof FolderOperationError && err.statusCode === 403)) throw err;
+        if (isSpaceError(err)) throw err;
         errors.push(`${discovered.relPath} — ${(err as Error).message}`);
       } finally {
         release?.();
@@ -653,6 +658,7 @@ export async function executeLocalImport(
         'SELECT l.root_path, l.root_identity FROM media m JOIN libraries l ON l.id = m.library_id WHERE m.id = ? AND m.deleted_at IS NULL',
       );
       for (const du of duplicateTrashUnits) {
+        if (await diskSpace(cfg).check() === 'blocked') throw new FolderOperationError(DISK_MESSAGE, 507);
         let pinned: Awaited<ReturnType<typeof bindUnit>> | undefined;
         try {
           pinned = await bindUnit(source, du.unit);
@@ -669,15 +675,17 @@ export async function executeLocalImport(
           }
           trashedDuplicateCount++;
         } catch (error) {
+          if (isSpaceError(error)) throw error;
           errors.push(`${du.unit.relPath} — ${(error as Error).message}`);
         } finally {
           await pinned?.close();
         }
       }
     }
+  }).finally(() => {
+    // Earlier units may have committed before space ran out.
+    invalidateFolderTreeCache(libRow.root_path);
+    if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
   });
-
-  invalidateFolderTreeCache(libRow.root_path);
-  if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
   return { totalScanned: units.length, importedCount, duplicateCount: duplicates.length, trashedDuplicateCount, skippedUnsupported: unsupportedCount, unsupportedFiles, errorCount: errors.length, importedBytes, duplicates, errors };
 }

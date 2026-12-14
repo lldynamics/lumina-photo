@@ -367,7 +367,10 @@ export interface LibraryStats {
   totalBytes: number;
 }
 
+export type DiskLevel = 'ok' | 'warning' | 'blocked' | 'unknown';
+
 export interface SystemInfo {
+  diskLevel: DiskLevel;
   version: string;
   platform: string;
   arch: string;

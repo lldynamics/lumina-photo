@@ -9,6 +9,7 @@ import { rootAttachment } from './libraryRoots.js';
 import { copyDirectoryWithMetadata, copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
 import { captureImportEntry, type ImportSource } from './importSource.js';
 import { atomicFileOps } from './atomicFile.js';
+import { requireFreeSpace } from '../services/diskSpace.js';
 
 const activeStagingCounts = new Map<string, number>();
 
@@ -196,6 +197,7 @@ export async function transferMediaFiles<T>(
           }),
         );
   const before = originals.map(original => original.stat);
+  await requireFreeSpace(directory, before.reduce((total, stat) => total + Number(stat.size), 0));
   for (let suffix = 0; ; suffix++) {
     const stem = suffix ? `${name} (${suffix})` : name;
     const names = [stem + ext];

@@ -159,11 +159,12 @@ function syncShortRows(db: DatabaseSync, ids: readonly number[]): void {
   writeShortRows(db, rows);
 }
 
-export async function backfillShortSearchIndex(db: DatabaseSync, signal?: AbortSignal): Promise<void> {
+export async function backfillShortSearchIndex(db: DatabaseSync, signal?: AbortSignal, waitForSpace?: () => Promise<boolean>): Promise<void> {
   while (!signal?.aborted) {
     await setImmediate();
     if (signal?.aborted) return;
     if (shortSearchReady(db)) return;
+    if (waitForSpace && !await waitForSpace()) return;
     const done = withTransaction(db, () => {
       const { cursor } = shortSearchState(db);
       const read = db.prepare(`SELECT rowid, ${shortFields} FROM media_fts

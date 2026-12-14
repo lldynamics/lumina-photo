@@ -10,6 +10,7 @@ import { exiftool } from './media/metadata.js';
 import { AutoIngestManager } from './media/autoIngest.js';
 import { ScanManager } from './media/scanner.js';
 import { LanDiscoveryService } from './services/lanDiscovery.js';
+import { diskSpace, isDiskFull } from './services/diskSpace.js';
 
 function lockDataDirectory(dir: string): DatabaseSync {
   // Keep one SQLite write transaction open on a separate database for the life of the server.
@@ -60,9 +61,22 @@ async function main() {
     console.error('[thumbs] Background resume failed:', err);
   });
   const shortSearchAbort = new AbortController();
-  const shortSearchBackfill = backfillShortSearchIndex(db, shortSearchAbort.signal).catch((err) => {
+  const shortSearchBackfill = resumeSearchIndex().catch((err) => {
     console.error('[search] Short-term index backfill failed:', err);
   });
+  async function resumeSearchIndex() {
+    const space = diskSpace(cfg);
+    const stopped = () => shortSearchAbort.signal.aborted;
+    while (!stopped()) {
+      try {
+        await backfillShortSearchIndex(db, shortSearchAbort.signal, () => space.wait(stopped));
+        return;
+      } catch (err) {
+        if (!isDiskFull(err)) throw err;
+        space.reportFull();
+      }
+    }
+  }
 
   const netInfo = await lan.getNetworkInfo(boundPort, cfg.host, { tlsEnabled, publicOrigin: cfg.publicOrigin });
 

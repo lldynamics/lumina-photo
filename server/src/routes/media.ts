@@ -68,6 +68,7 @@ import { formatBucketsFromDate } from '../media/metadata.js';
 import { moveFilesToOsTrash, resolveSafeMediaPath, UnsafePathError } from '../media/osTrash.js';
 import type { ScanManager } from '../media/scanner.js';
 import { ensureVideoHoverPreview, getVideoHoverPreviewPath, streamVideoRange } from '../media/videoPipeline.js';
+import { diskSpace, DISK_MESSAGE } from '../services/diskSpace.js';
 import { encodeThumbBatchBinary } from '../timelineBinary.js';
 import type {
   BatchActionRequest,
@@ -377,6 +378,7 @@ export function registerMediaRoutes(
     let previewPath = getVideoHoverPreviewPath(cfg, id);
     const cachedStat = await fsPromises.stat(previewPath).catch(() => null);
     if (!cachedStat || !cachedStat.isFile() || cachedStat.size <= 0) {
+      if (await diskSpace(cfg).check() === 'blocked') return reply.code(507).send({ error: DISK_MESSAGE });
       const info = getOnlineMediaFilePaths(db, id, allowed);
       if (!info) return reply.code(404).send({ error: '未找到媒体记录' });
       const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '视频文件不存在');

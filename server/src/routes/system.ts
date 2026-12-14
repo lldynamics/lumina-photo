@@ -13,6 +13,7 @@ import { isPathWithinAllowedRoots } from '../media/osTrash.js';
 import { LEGACY_MOVE_RECOVERY_MESSAGE, type ScanManager } from '../media/scanner.js';
 import type { AutoIngestEvent, AutoIngestManager } from '../media/autoIngest.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
+import { diskSpace } from '../services/diskSpace.js';
 import type { DirBrowseEntry, DirBrowseResponse, ScanProgressEvent } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { openSseStream } from './routeUtils.js';
@@ -138,10 +139,12 @@ export function registerSystemRoutes(
   });
 
   app.get('/api/system/info', async (req) => {
+    const diskLevel = await diskSpace(cfg).check();
     const allowed = getAllowedLibraryIds(req);
     const globalAdmin = isGlobalAdmin(req);
     const privacy = listFolderPrivacyRules(db);
     return {
+      diskLevel,
       version: cfg.version,
       platform: process.platform,
       arch: process.arch,
@@ -206,6 +209,7 @@ export function registerSystemRoutes(
       sendEvent('ingest', { watcherId: globalAdmin ? ev.watcherId : 0, importedCount: hasLocked ? 0 : ev.importedCount });
     };
 
+    let unsubscribe: (() => void) | undefined;
     const sse = openSseStream(req, reply, {
       streams: eventStreams,
       owner: getRequestAuth(req)?.currentUser?.id ?? null,
@@ -214,6 +218,7 @@ export function registerSystemRoutes(
       heartbeatMs: 20_000,
       heartbeatPayload: ': ping\n\n',
       onClose: () => {
+        unsubscribe?.();
         scanner.off('progress', onProgress);
         autoIngest?.off('ingested', onIngested);
       },
@@ -224,6 +229,7 @@ export function registerSystemRoutes(
     scanner.on('progress', onProgress);
     autoIngest?.on('ingested', onIngested);
     onProgress(initial);
+    unsubscribe = diskSpace(cfg).subscribe(level => sendEvent('disk', level));
   });
 }
 
