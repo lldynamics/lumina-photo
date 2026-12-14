@@ -6,10 +6,9 @@ import { indexedSearchSource, type WhereSpec } from './queryFilters.js';
 // A single byte per candidate ID gives SQLite an O(1) BLOB lookup in timeline
 // order. Bound the high-water mark even for sparse, imported row IDs.
 const MAX_BYTES = 2 * 1024 * 1024;
-export interface TimelineMatchData {
-  flags: Uint8Array;
-  count: number;
-}
+export type TimelineMatchData =
+  | { count: number; flags: Uint8Array }
+  | { count: number; lo: number; hi: number; missing?: number };
 interface CachedMatch {
   key: string;
   data: TimelineMatchData;
@@ -24,7 +23,8 @@ export function clearTimelineMatches(db: DatabaseSync): void {
 // budget. The key includes the catalog revision, never the viewer's results.
 function remember(db: DatabaseSync, entry: CachedMatch) {
   const previous = recent.get(db)?.find(item => item.key !== entry.key);
-  const fits = previous && previous.data.flags.byteLength + entry.data.flags.byteLength <= MAX_BYTES;
+  const bytes = (data: TimelineMatchData) => 'flags' in data ? data.flags.byteLength : 0;
+  const fits = previous && bytes(previous.data) + bytes(entry.data) <= MAX_BYTES;
   recent.set(db, fits ? [entry, previous] : [entry]);
 }
 
@@ -74,14 +74,25 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
     if (reusable) remember(db, { key, data });
   }
   const params = where.params.slice();
-  params[param] = data.flags;
-  // Keep ALL other conditions, especially scope, privacy and cursor clauses.
-  const sql = where.sql.replace(clause, "(m.id > 0 AND substr(?, m.id, 1) = X'01')");
+  // Keep all other bindings in order, especially scope, privacy and cursor clauses.
+  let predicate: string;
+  if ('flags' in data) {
+    params[param] = data.flags;
+    predicate = "(m.id > 0 AND substr(?, m.id, 1) = X'01')";
+  } else {
+    params.splice(param, 1, data.lo, data.hi);
+    predicate = 'm.id BETWEEN ? AND ?';
+    if (data.missing !== undefined) {
+      params.splice(param + 2, 0, data.missing);
+      predicate += ' AND m.id <> ?';
+    }
+  }
+  const sql = where.sql.replace(clause, predicate);
   return { data, where: { sql, params } };
 }
 
 // Ordered samples give exact outer bounds. Only use the dense fast path
-// after checking the full count, including any gaps between the samples.
+// after proving the exact number of hits, including gaps between samples.
 function readMatches(db: DatabaseSync, source: string, query: string): TimelineMatchData | undefined {
   const sample = (order: 'ASC' | 'DESC') => db.prepare(`
     SELECT COUNT(*) AS n, CAST(MIN(rowid) AS REAL) AS lo, CAST(MAX(rowid) AS REAL) AS hi
@@ -95,16 +106,15 @@ function readMatches(db: DatabaseSync, source: string, query: string): TimelineM
 
   if (Number(head.hi) - lo <= 2048 && hi - Number(tail.lo) <= 2048) {
     const length = hi - lo + 1;
-    const count = Number(db.prepare(`SELECT COUNT(*) AS n ${source}`).get(query)!.n);
-    if (length === count || length === count + 1) {
-      const flags = new Uint8Array(hi).fill(1, lo - 1);
-      if (length !== count) {
-        // At most 2^21 positive IDs, so both sums are exact in a double.
-        const sum = db.prepare(`SELECT TOTAL(rowid) AS n ${source}`).get(query)!.n;
-        const missing = (lo + hi) * length / 2 - Number(sum);
-        flags[missing - 1] = 0;
-      }
-      return { flags, count };
+    // There can be at most length distinct FTS rowids in this interval.
+    // Skip to the final two positions to distinguish zero, one or more gaps.
+    const last = db.prepare(`SELECT 1 ${source} LIMIT 2 OFFSET ?`).all(query, length - 2);
+    if (last.length === 2) return { lo, hi, count: length };
+    if (last.length === 1) {
+      // At most 2^21 positive IDs, so both sums are exact in a double.
+      const sum = db.prepare(`SELECT TOTAL(rowid) AS n ${source}`).get(query)!.n;
+      const missing = (lo + hi) * length / 2 - Number(sum);
+      return { lo, hi, missing, count: length - 1 };
     }
   }
 

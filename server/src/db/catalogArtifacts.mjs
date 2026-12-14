@@ -7,6 +7,7 @@ export function dropCatalogArtifacts(db) {
     db.exec(`DROP TRIGGER "${quoted}"`);
   }
   db.exec(`
+    DROP INDEX IF EXISTS idx_media_pending_geocode;
     DROP TABLE IF EXISTS catalog_revisions;
     DROP TABLE IF EXISTS catalog_folders;
     DROP TABLE IF EXISTS media_fts_short;

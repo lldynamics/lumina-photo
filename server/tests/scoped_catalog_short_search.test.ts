@@ -535,3 +535,82 @@ test('a short startup lock is tolerated before switching to WAL', async t => {
     db.close();
   }
 });
+
+test('startup seeks pending GPS rows after migration and preserves manual locations and the backfill cursor', t => {
+  const { db, add } = fixture(t);
+  for (let id = 1; id <= 6; id++) add(id, 'photo.jpg');
+  db.exec(`
+    UPDATE media SET gps_lat=31.2304, gps_lng=121.4737;
+    UPDATE media SET manual_location=1 WHERE id=2;
+    UPDATE media SET location_name='custom' WHERE id=3;
+    UPDATE media SET gps_lng=NULL WHERE id=4;
+    UPDATE media SET deleted_at='removed' WHERE id=5;
+    INSERT OR REPLACE INTO app_settings (key,value,updated_at) VALUES ('offline_geocode_cursor','1','now');
+    DROP INDEX IF EXISTS idx_media_pending_geocode;
+  `);
+  const prepare = db.prepare.bind(db);
+  let probes = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.startsWith('SELECT id, gps_lat, gps_lng FROM media')) {
+      const plan = prepare('EXPLAIN QUERY PLAN ' + sql).all(1);
+      assert(plan.some(row => String(row.detail).includes('idx_media_pending_geocode')));
+      assert(!plan.some(row => String(row.detail).includes('TEMP B-TREE')));
+      probes++;
+    }
+    return prepare(sql);
+  });
+  initSchema(db);
+  assert.deepEqual(db.prepare('SELECT location_name FROM media ORDER BY id').all().map(r => r.location_name),
+    [null, null, 'custom', null, '中国 · 上海', '中国 · 上海']);
+  assert.equal(db.prepare("SELECT value FROM app_settings WHERE key='offline_geocode_cursor'").get()?.value, '6');
+  assert.deepEqual(getTimelineSelection(db, { search: '上海' }).buckets.flatMap(bucket => bucket.ids), [6]);
+  initSchema(db);
+  assert.equal(probes, 2);
+  assert.equal(db.prepare('SELECT location_name FROM media WHERE id=1').get()?.location_name, null);
+});
+
+test('dense matches use compact bounds across the worker, including a single gap and scoped cursor reads', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lumina-dense-'));
+  const { db, add } = fixture(t, path.join(root, 'catalog.db'));
+  const ids = Array.from({ length: 5000 }, (_, i) => 300001 + i);
+  withTransaction(db, () => {
+    add(ids[0] - 1, 'none.jpg');
+    for (const id of ids) add(id, '旅行-trip.jpg', id % 19 === 0 ? 'vault' : '', id % 13 === 0 ? 2 : 1);
+    add(ids.at(-1)! + 1, 'none.jpg');
+    syncMediaFtsBatch(db, [ids[0] - 1, ...ids, ids.at(-1)! + 1]);
+    db.prepare('INSERT INTO folder_privacy (library_id, folder_path, lock_passcode_hash, updated_at) VALUES (1, ?, ?, ?)')
+      .run('vault', 'fixture', date);
+  });
+  await backfillShortSearchIndex(db);
+  const reader = new SkeletonReader(db);
+  t.after(async () => {
+    await reader.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const prepare = db.prepare.bind(db);
+  let rangeQueries = 0, rebuilt = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('m.id BETWEEN ? AND ?')) rangeQueries++;
+    if (sql.includes('LIMIT 2 OFFSET ?')) rebuilt++;
+    return prepare(sql);
+  });
+  for (const missing of [false, true]) {
+    if (missing) {
+      db.exec("UPDATE media SET filename='none.jpg' WHERE id=302501");
+      syncMediaFtsBatch(db, [302501]);
+    }
+    for (const search of ['旅行', 'trip']) {
+      const filter = { search, minFileSizeBytes: 50, allowedLibraryIds: [1] };
+      const expected = ids.filter(id => id % 13 && id % 19 && (!missing || id !== 302501)).reverse();
+      assert.ok(await reader.read(search + missing, filter, 10, 'month'));
+      const opts = { limit: 128, offset: 2048, previous: false, idsOnly: true };
+      const page = getBucketPage(db, '2025-06', filter, opts);
+      assert.deepEqual(page.ids, expected.slice(2048, 2176));
+      const cursor = page.nextCursor!.split(':').map(Number) as [number, number];
+      assert.deepEqual(getBucketPage(db, '2025-06', filter, { ...opts, offset: 0, cursor }).ids, expected.slice(2176, 2304));
+      assert.deepEqual([...getTimelineSkeleton(db, filter).ids], expected);
+    }
+  }
+  assert(rangeQueries >= 12);
+  assert.equal(rebuilt, 0);
+});

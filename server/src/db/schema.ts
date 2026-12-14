@@ -4,6 +4,7 @@ import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js'
 import { toNumber, withTransaction } from './connection.js';
 import { initShortSearchIndex, insertMediaFtsSql, resetShortSearchIndex, syncMediaFtsBatch } from './mediaFts.js';
 
+const pendingGeocode = 'gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0';
 let ftsTrigramEnabled = true;
 export const isFtsTrigramEnabled = () => ftsTrigramEnabled;
 
@@ -183,6 +184,11 @@ export function initSchema(db: DatabaseSync): void {
       db.exec('ALTER TABLE media ADD COLUMN manual_location INTEGER NOT NULL DEFAULT 0; UPDATE media SET manual_location = 1 WHERE location_name IS NOT NULL');
     }
 
+    // A current catalog normally has no pending locations. Avoid reading the
+    // entire media table at every startup, including deleted rows with GPS.
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_media_pending_geocode ON media(id)
+      WHERE ${pendingGeocode}`);
+
     for (const table of ['albums', 'smart_albums']) {
       addColumn(table, 'stable_id', 'TEXT');
       if (table === 'smart_albums') {
@@ -311,7 +317,7 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
   const startId = cursorRow ? Math.max(0, Number(cursorRow.value) || 0) : 0;
   const missingGps = db
     .prepare(
-      'SELECT id, gps_lat, gps_lng FROM media WHERE id > ? AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0 ORDER BY id ASC LIMIT 5000',
+      `SELECT id, gps_lat, gps_lng FROM media WHERE id > ? AND ${pendingGeocode} ORDER BY id ASC LIMIT 5000`,
     )
     .all(startId) as Array<{ id: number | bigint; gps_lat: number; gps_lng: number }>;
 
