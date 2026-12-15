@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { timelineGroupKey } from '../lib/timelineLayoutEngine';
 import type { ExportTarget } from '../components/ExportModal';
 import type { FolderPrivacyTarget } from '../components/FolderPrivacyModal';
@@ -13,8 +13,11 @@ import {
   type AppShareTarget,
 } from '../lib/buildContextMenu';
 import { findFolderNode } from '../lib/folderTree';
+import type { FileDrop } from '../lib/fileDrop';
 import { formatBytes } from '../lib/format';
+import { clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
+import { clearAllUploadReceipts } from '../lib/uploadEngine';
 import type {
   ActiveFolderSelection, LibraryFolderTree, MediaFilterParams, MediaItem, SmartAlbum,
 } from '../lib/types';
@@ -36,7 +39,9 @@ function useOverlayController() {
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [folderPrivacyTarget, setFolderPrivacyTarget] = useState<FolderPrivacyTarget | null>(null);
-  const [importModal, setImportModal] = useState<{ defaultTarget: ActiveFolderSelection | null } | null>(null);
+  const [importModal, setImportModal] = useState<{
+    defaultTarget: ActiveFolderSelection | null; drop?: FileDrop; files?: File[];
+  } | null>(null);
   const [triageOpen, setTriageOpen] = useState(false);
   const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
   const [shareTarget, setShareTarget] = useState<AppShareTarget | null>(null);
@@ -47,6 +52,7 @@ function useOverlayController() {
     editing: SmartAlbum | null; initialFilter?: MediaFilterParams;
   } | null>(null);
   const [folderPickerState, setFolderPickerState] = useState<AppFolderPickerState | null>(null);
+  const [mobileSelectionSheet, setMobileSelectionSheet] = useState<'move' | 'organize' | 'more' | null>(null);
   const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
   const [sidebarCreateTrigger, setSidebarCreateTrigger] = useState<{
     libraryId: number; parentPath: string; nonce: number;
@@ -115,6 +121,7 @@ function useOverlayController() {
     const clearSensitiveClientState = (fullReset = false) => {
       const { nav: n, sel: s } = latestRef.current;
       sharedSmallThumbCache.clearAll();
+      clearAllUploadReceipts();
       setRevealMedia(null);
       s.clearSelectionAndCaches();
       setLightboxId(null);
@@ -126,6 +133,7 @@ function useOverlayController() {
       setExportTarget(null);
       setShareTarget(null);
       setFolderPickerState(null);
+      setMobileSelectionSheet(null);
       setContextMenu(null);
       setPurgeTarget(null);
       n.resetNavigation(fullReset);
@@ -233,10 +241,10 @@ function useOverlayController() {
         const { catalog: cat, sel: s } = latestRef.current;
         const res = await api.purgeMedia({ mediaIds: target, confirm: true });
         setPurgeTarget(null);
-        s.setSelectedIds(new Set());
+        s.handleClearSelection();
         cat.refreshCatalog('all');
         cat.showToast(res.errors.length > 0
-          ? `已移入系统废纸篓 ${res.purgedCount} 项，部分异常: ${res.errors[0]}`
+          ? `已移入系统废纸篓 ${res.purgedCount} 项，部分异常（共 ${res.errors.length} 项）: ${res.errors[0]}`
           : `已将 ${res.purgedCount} 个文件移入系统废纸篓，释放 ${formatBytes(res.freedBytes)}`);
       },
       openCompareForIds,
@@ -275,6 +283,7 @@ function useOverlayController() {
         try {
           const res = await api.logoutAdmin();
           clearSensitiveClientState(true);
+          void clearSharedTargetCache();
           cat.resetRealtimeState();
           cat.setAuthStatus(res.status);
           setSettingsTab(null);
@@ -284,19 +293,78 @@ function useOverlayController() {
     };
   }, []);
 
+  const anyOverlayOpen =
+    lightboxId !== null || triageOpen || settingsTab !== null || folderPrivacyTarget !== null ||
+    importModal !== null || exportTarget !== null || shareTarget !== null || compareItems !== null ||
+    batchDateState !== null || smartAlbumModalState !== null || folderPickerState !== null ||
+    purgeTarget !== null || mobileSelectionSheet !== null;
+
+  const launchHandledRef = useRef(false);
+  useEffect(() => {
+    if (launchHandledRef.current) return;
+    if (!catalog.authChecked) return;
+    if (catalog.authStatus?.authRequired && !catalog.authStatus.authenticated) return;
+    launchHandledRef.current = true;
+    const launch = parsePwaLaunchAction(window.location.search);
+    if (!launch.section && !launch.action) return;
+
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('section');
+      url.searchParams.delete('action');
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch { /* ignore */ }
+
+    if (launch.action === 'triage') {
+      nav.selectMobileSection('inbox');
+      if (catalog.canEdit) setTriageOpen(true);
+      return;
+    }
+    if (launch.section) nav.selectMobileSection(launch.section);
+    if (launch.action === 'import' && catalog.canEdit) {
+      actions.openImport();
+    } else if (launch.action === 'share-target') {
+      // Always consume and clear the Web Share Target cache even for read-only accounts so shared files do not linger.
+      void consumeSharedTargetFiles().then((files) => {
+        if (!catalog.canEdit) {
+          catalog.showToast('当前账号为只读权限，无法导入系统分享的文件');
+          return;
+        }
+        setImportModal({ defaultTarget: null, files });
+      });
+    }
+  }, [catalog.authChecked, catalog.authStatus, catalog.canEdit, nav, actions]);
+
   useNavHistory({
     section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,
     activeSmartAlbumId: nav.activeSmartAlbumId, activePersonId: nav.activePersonId,
-    activeTagPath: nav.activeTagPath, lightboxOpen: lightboxId !== null,
+    activeTagPath: nav.activeTagPath, overlayOpen: anyOverlayOpen || nav.mobileMenuOpen,
     onEntryChange: (entryId, isPopRestore) => {
       nav.activeNavEntryIdRef.current = entryId;
       nav.setRestoredAnchor(isPopRestore ? (nav.savedAnchorsByEntryRef.current.get(entryId) ?? null) : null);
     },
     onRestoreState: (st) => {
-      if (st.closeLightbox) {
+      if (st.closeOverlays) {
         const closingId = lightboxIdRef.current;
-        setLightboxId(null);
-        actions.triggerRevealFromLightbox(closingId);
+        if (closingId !== null) {
+          setLightboxInitialCrop(false);
+          setLightboxId(null);
+          actions.triggerRevealFromLightbox(closingId);
+        }
+        setTriageOpen(false);
+        setSettingsTab(null);
+        setFolderPrivacyTarget(null);
+        setImportModal(null);
+        setExportTarget(null);
+        setShareTarget(null);
+        setCompareItems(null);
+        setBatchDateState(null);
+        setSmartAlbumModalState(null);
+        setFolderPickerState(null);
+        setMobileSelectionSheet(null);
+        setPurgeTarget(null);
+        setContextMenu(null);
+        nav.setMobileMenuOpen(false);
       }
       nav.restoreNavState(st);
     },
@@ -335,11 +403,6 @@ function useOverlayController() {
     [contextMenu, nav.section, catalog.canEdit, catalog.isAdmin, nav.isViewingLockedFolder, actions, nav, sel, catalog],
   );
 
-  const anyOverlayOpen =
-    lightboxId !== null || triageOpen || settingsTab !== null || folderPrivacyTarget !== null ||
-    importModal !== null || exportTarget !== null || shareTarget !== null || compareItems !== null ||
-    batchDateState !== null || smartAlbumModalState !== null || folderPickerState !== null || purgeTarget !== null;
-
   return useMemo(() => ({
     ...actions,
     lightboxId, setLightboxId, lightboxItems, setLightboxItems,
@@ -349,13 +412,14 @@ function useOverlayController() {
     exportTarget, setExportTarget, shareTarget, setShareTarget,
     purgeTarget, setPurgeTarget, compareItems, setCompareItems,
     batchDateState, setBatchDateState, smartAlbumModalState, setSmartAlbumModalState,
-    folderPickerState, setFolderPickerState, contextMenu, setContextMenu, contextMenuView,
+    folderPickerState, setFolderPickerState, mobileSelectionSheet, setMobileSelectionSheet,
+    contextMenu, setContextMenu, contextMenuView,
     sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   }), [
     actions, lightboxId, lightboxItems, lightboxBoundaryEnabled, lightboxInitialCrop, revealMedia,
     settingsTab, folderPrivacyTarget, importModal, triageOpen, exportTarget, shareTarget, purgeTarget,
-    compareItems, batchDateState, smartAlbumModalState, folderPickerState, contextMenu, contextMenuView,
-    sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
+    compareItems, batchDateState, smartAlbumModalState, folderPickerState, mobileSelectionSheet,
+    contextMenu, contextMenuView, sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   ]);
 }
 

@@ -124,7 +124,7 @@ export const DuplicatesView: React.FC<{
   const totalReclaimable = exactGroups.reduce((acc, g) => acc + g.fileSize * (g.count - 1), 0);
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-20 space-y-4">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedControl
           size="sm"
@@ -232,7 +232,7 @@ export const DuplicatesView: React.FC<{
             <div>
               <div className="text-sm font-semibold">相似连拍与接近照片 · 发现 {similarGroups.length} 组视觉相似照片</div>
               <div className="text-xs text-zinc-500 mt-0.5">
-                {coverage && `有指纹的照片共 ${coverage.eligible} 张，候选 ${coverage.candidates} 张（按拍摄时间取最近 ${coverage.candidateLimit} 张）。每张最多与后续 ${coverage.neighbors} 张比较，最多显示 ${coverage.groupLimit} 组。`}
+                {coverage && `有指纹的照片共 ${coverage.eligible} 张，候选 ${coverage.candidates} 张（按拍摄时间取最近 ${coverage.candidateLimit} 张），全局感知哈希聚类，最多显示 ${coverage.groupLimit} 组。`}
                 {missingPhashCount > 0 && ` · 仍有 ${missingPhashCount} 张照片尚无可用感知指纹`}
               </div>
             </div>

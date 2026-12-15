@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera, Copy, FolderOpen, ImagePlus, MapPin, Pencil,
   Plus, ScanFace, ScanSearch, ScanText, Tag, X,
@@ -57,6 +57,8 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   const [reassignTargetId, setReassignTargetId] = useState('__new__');
   const [reassignNewName, setReassignNewName] = useState('');
   const [reassigning, setReassigning] = useState(false);
+  const [sheetDragY, setSheetDragY] = useState(0);
+  const sheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
   const { copy } = useCopyText();
 
   useEffect(() => {
@@ -79,13 +81,47 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   ].filter(Boolean) : [];
 
   return (
-    <aside className="fixed inset-0 z-40 w-full sm:static sm:z-auto sm:w-96 bg-zinc-900 sm:border-l border-zinc-800 h-full overflow-y-auto p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] space-y-5 text-xs">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold">整理与拍摄参数</h3>
-        <button type="button" onClick={onCloseDrawer} className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400">
-          <X className="w-4 h-4" />
-        </button>
-      </div>
+    <div
+      className="fixed inset-0 z-40 sm:static sm:z-auto flex flex-col justify-end sm:block bg-black/55 sm:bg-transparent backdrop-blur-xs sm:backdrop-blur-none"
+      onClick={(e) => { if (e.target === e.currentTarget) onCloseDrawer(); }}
+    >
+      <aside
+        style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
+        className={`w-full sm:w-96 bg-zinc-900 border-t sm:border-t-0 sm:border-l border-zinc-800 rounded-t-3xl sm:rounded-none max-h-[86dvh] sm:max-h-none sm:h-full flex flex-col overflow-hidden text-xs shadow-2xl sm:shadow-none ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+      >
+        <div
+          onTouchStart={(e) => {
+            if (e.touches.length !== 1) return;
+            sheetSwipeRef.current = { y: e.touches[0].clientY, active: true };
+          }}
+          onTouchMove={(e) => {
+            const start = sheetSwipeRef.current;
+            if (!start?.active || e.touches.length !== 1) return;
+            setSheetDragY(Math.max(0, e.touches[0].clientY - start.y));
+          }}
+          onTouchEnd={() => {
+            const dy = sheetDragY;
+            sheetSwipeRef.current = null;
+            setSheetDragY(0);
+            if (dy > 75) onCloseDrawer();
+          }}
+          onTouchCancel={() => {
+            sheetSwipeRef.current = null;
+            setSheetDragY(0);
+          }}
+          className="shrink-0 touch-none px-4 pt-2 sm:pt-4 pb-2.5 border-b border-zinc-800/80 sm:border-b-0"
+        >
+          <div className="sm:hidden flex justify-center pb-2">
+            <span className="w-10 h-1 rounded-full bg-zinc-700" />
+          </div>
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold">整理与拍摄参数</h3>
+            <button type="button" onClick={onCloseDrawer} aria-label="关闭信息抽屉" className="p-2 -mr-1 rounded-lg hover:bg-zinc-800 text-zinc-400">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 overflow-y-auto p-4 pt-3 sm:pt-1 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
 
       {detail ? (
         <>
@@ -376,6 +412,8 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
           {detailFailed ? <button type="button" onClick={onRetryDetail}>详情加载失败，点击重试</button> : '加载详情中...'}
         </div>
       )}
-    </aside>
+        </div>
+      </aside>
+    </div>
   );
 };

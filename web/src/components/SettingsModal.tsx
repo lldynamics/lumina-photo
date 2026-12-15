@@ -1,15 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Cpu, DatabaseBackup, FolderSync, Globe2, HardDrive, Lock,
-  Monitor, Moon, Palette, Play, ScanFace, Settings, ShieldCheck, Sun, Wifi, X,
+  Activity, AlertTriangle, CheckCircle2, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
+  Monitor, Moon, Palette, Play, RefreshCw, ScanFace, Settings, ShieldCheck, Sun, Trash2, Wifi, X, XCircle,
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
+import { api } from '../lib/api';
+import { formatBytes } from '../lib/format';
 import {
   validateTileUrlTemplate, type MapBasemapMode, type SlideshowIntervalSec,
-  type ThemeMode, type UserPreferences,
+  type ThemeMode, type UserPreferences, type VideoQualityPreference,
 } from '../lib/preferences';
 import type {
-  AiStatusResponse, AuthStatusResponse, GridDensity, Library, LibraryFolderTree, UserRole,
+  AiStatusResponse, AuthStatusResponse, GridDensity, Library, LibraryFolderTree, SystemDiagnostics, UserRole,
 } from '../lib/types';
 import { AdminSecurityModal } from './AdminAuthModal';
 import { AiCenterModal } from './AiCenterModal';
@@ -23,7 +25,7 @@ import { INPUT_CLS, SegmentedControl } from './shared/ui';
 
 export type SettingsTab =
   | 'ai' | 'libraries' | 'mobileBackup' | 'privacy'
-  | 'security' | 'lan' | 'backup' | 'appearance';
+  | 'security' | 'lan' | 'backup' | 'diagnostics' | 'appearance';
 
 interface SettingsModalProps {
   open: boolean;
@@ -58,6 +60,12 @@ const SLIDESHOW_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
   { id: '15', label: '15 秒' },
 ];
 
+const VIDEO_QUALITY_OPTIONS: ReadonlyArray<{ id: VideoQualityPreference; label: string }> = [
+  { id: 'original', label: '原画直播' },
+  { id: '1080', label: '1080p' },
+  { id: '720', label: '720p 省流' },
+];
+
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string; icon: React.ReactNode }> = [
   { id: 'system', label: '跟随系统', icon: <Monitor className="w-3.5 h-3.5" /> },
   { id: 'light', label: '浅色模式', icon: <Sun className="w-3.5 h-3.5" /> },
@@ -88,14 +96,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [activeTab, open]);
   const [customTileDraft, setCustomTileDraft] = useState(preferences.mapCustomTileUrl);
   const [customTileError, setCustomTileError] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+
+  const loadDiagnostics = React.useCallback(async (refresh = false) => {
+    setDiagLoading(true);
+    setDiagError(null);
+    try {
+      setDiagnostics(await api.getSystemDiagnostics(refresh));
+    } catch (err) {
+      setDiagError((err as Error).message || '读取诊断信息失败');
+    } finally {
+      setDiagLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && activeTab === 'diagnostics' && isAdmin) {
+      void loadDiagnostics(false);
+    }
+  }, [open, activeTab, isAdmin, loadDiagnostics]);
 
   useEffect(() => {
     if (!open) return;
-    const adminRestricted = initialTab === 'libraries' || initialTab === 'mobileBackup' || initialTab === 'backup' || initialTab === 'privacy';
-    setActiveTab(!isAdmin && adminRestricted ? 'ai' : initialTab);
+    const adminRestricted =
+      initialTab === 'libraries' || initialTab === 'mobileBackup' || initialTab === 'backup' ||
+      initialTab === 'privacy' || initialTab === 'diagnostics' || initialTab === 'lan';
+    setActiveTab(!isAdmin && adminRestricted ? 'appearance' : initialTab);
+  }, [open, initialTab, isAdmin]);
+
+  useEffect(() => {
+    if (!open) return;
     setCustomTileDraft(preferences.mapCustomTileUrl);
     setCustomTileError(null);
-  }, [open, initialTab, isAdmin, preferences.mapCustomTileUrl]);
+  }, [open, preferences.mapCustomTileUrl]);
 
   const modalRef = useModalFocus(open, onClose);
   if (!open) return null;
@@ -120,8 +156,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       id: 'security', label: '安全与成员', subtitle: '口令与家庭多账号权限', icon: <ShieldCheck className="w-4 h-4 text-emerald-500" />,
       badge: authStatus?.hasPasscode || authStatus?.hasUsers ? <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" /> : null,
     },
-    { id: 'lan', label: '局域网与扫码', subtitle: '手机直连与远程访问', icon: <Wifi className="w-4 h-4 text-sky-500" /> },
+    { id: 'lan', label: '局域网与扫码', subtitle: '手机直连与远程访问', icon: <Wifi className="w-4 h-4 text-sky-500" />, adminOnly: true },
     { id: 'backup', label: '备份与合并', subtitle: '整理数据快照与合并', icon: <DatabaseBackup className="w-4 h-4 text-teal-500" />, adminOnly: true },
+    { id: 'diagnostics', label: '运行与诊断', subtitle: '硬件转码 / 媒体工具 / 容器状态', icon: <Activity className="w-4 h-4 text-rose-500" />, adminOnly: true },
     { id: 'appearance', label: '外观与偏好', subtitle: '主题 / 地图底图 / 幻灯片', icon: <Palette className="w-4 h-4 text-purple-500" /> },
   ];
   const navItems = allNavItems.filter((item) => !item.adminOnly || isAdmin);
@@ -140,10 +177,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div
       ref={modalRef} role="dialog" aria-modal="true" aria-label="系统设置中心" tabIndex={-1}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-2 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <div className="w-full max-w-4xl h-[90vh] sm:h-[84vh] max-h-[780px] flex flex-col sm:flex-row rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
+      <div className="w-full max-w-4xl h-[92dvh] sm:h-[84dvh] max-h-[780px] flex flex-col sm:flex-row rounded-t-2xl sm:rounded-2xl bg-white dark:bg-zinc-900 border-t sm:border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0">
         <aside className="sm:w-56 shrink-0 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 flex flex-col">
           <div className="px-4 py-3.5 flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-800/80">
             <div className="flex items-center gap-2">
@@ -214,11 +251,170 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {activeTab === 'security' && (
               <AdminSecurityModal open embedded authStatus={authStatus} libraries={libraries} onLogout={onLogout} onClose={onClose} onUpdated={onAuthUpdated} />
             )}
-            {activeTab === 'lan' && (
+            {activeTab === 'lan' && isAdmin && (
               <LanAccessModal open embedded authStatus={authStatus} onOpenSecurity={() => setActiveTab('security')} onClose={onClose} />
             )}
             {activeTab === 'backup' && isAdmin && (
               <BackupRestoreModal open embedded onClose={onClose} onRestored={onRestored} onNotify={onNotify} />
+            )}
+
+            {activeTab === 'diagnostics' && isAdmin && (
+              <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">服务端运行状态与媒体解码环境</div>
+                    <p className="text-[11px] text-zinc-500 mt-0.5">用于排查 NAS 容器部署、硬件视频转码与 HEIC/RAW 外部解码工具</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={diagLoading}
+                    onClick={() => void loadDiagnostics(true)}
+                    className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${diagLoading ? 'animate-spin' : ''}`} />重新检测
+                  </button>
+                </div>
+
+                {diagError && (
+                  <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3.5 py-2.5 text-rose-600 dark:text-rose-300">
+                    {diagError}
+                  </div>
+                )}
+
+                {diagnostics ? (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {[
+                        { label: '程序版本', value: `v${diagnostics.version}${diagnostics.commit ? ` (${diagnostics.commit.slice(0, 7)})` : ''}` },
+                        { label: '运行环境', value: `${diagnostics.platform}/${diagnostics.arch}${diagnostics.inContainer ? ' · 容器' : ''}` },
+                        { label: 'Node.js', value: diagnostics.nodeVersion },
+                        { label: '常驻内存 (RSS)', value: `${diagnostics.memoryRssMb} MiB` },
+                        { label: '扫描并发 / 周期补扫', value: `${diagnostics.scanConcurrency} 线程 · ${diagnostics.scanIntervalMin > 0 ? `每 ${diagnostics.scanIntervalMin} 分钟` : '仅实时监听'}` },
+                        { label: 'AI 限速 / 静默时段', value: `${diagnostics.aiThrottleMs > 0 ? `${diagnostics.aiThrottleMs} ms/张` : '全速'} · ${diagnostics.aiQuietHours ?? '全天可自动索引'}` },
+                        { label: '定时元数据备份', value: diagnostics.autoBackupIntervalHours > 0 ? `每 ${diagnostics.autoBackupIntervalHours} 小时（留 ${diagnostics.autoBackupKeep} 份）` : '未开启自动备份' },
+                        { label: '回收站模式', value: diagnostics.trashMode === 'custom-dir' ? '自定义回收目录' : '系统废纸篓' },
+                      ].map((item) => (
+                        <div key={item.label} className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-800/40 p-3">
+                          <div className="text-[10px] text-zinc-500">{item.label}</div>
+                          <div className="font-mono font-medium text-zinc-900 dark:text-zinc-100 mt-1 break-all">{item.value}</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {diagnostics.trashDir && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-800/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 shrink-0">LUMINA_TRASH_DIR</span>
+                        <span className="font-mono text-zinc-800 dark:text-zinc-200 truncate">{diagnostics.trashDir}</span>
+                      </div>
+                    )}
+
+                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
+                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">媒体解码与硬件加速工具自检</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {[
+                          { label: 'FFmpeg（视频转码与封面）', ok: diagnostics.mediaTools.ffmpeg, detail: diagnostics.mediaTools.ffmpeg ? '可用' : '缺失' },
+                          { label: 'FFprobe（视频元数据探测）', ok: diagnostics.mediaTools.ffprobe, detail: diagnostics.mediaTools.ffprobe ? '可用' : '回退 ExifTool' },
+                          {
+                            label: '硬件视频编码加速',
+                            ok: Boolean(diagnostics.mediaTools.hwEncoder),
+                            detail: diagnostics.mediaTools.hwEncoder
+                              ? `已启用 (${diagnostics.mediaTools.hwEncoder})`
+                              : diagnostics.platform === 'linux' && !diagnostics.mediaTools.vaapiDeviceAvailable
+                                ? 'CPU 软编（未挂载 /dev/dri）'
+                                : 'CPU 软编 (libx264)',
+                          },
+                          ...(diagnostics.platform === 'darwin'
+                            ? [{ label: 'macOS sips（HEIC / RAW 原生解码）', ok: diagnostics.mediaTools.sips, detail: diagnostics.mediaTools.sips ? '可用' : '不可用' }]
+                            : [
+                                { label: 'heif-convert（HEIC 全尺寸解码）', ok: diagnostics.mediaTools.heifConvert, detail: diagnostics.mediaTools.heifConvert ? '可用' : '缺失（退回 Sharp/FFmpeg）' },
+                                { label: 'dcraw_emu（LibRaw RAW 解码）', ok: diagnostics.mediaTools.dcrawEmu, detail: diagnostics.mediaTools.dcrawEmu ? '可用' : '缺失（仅支持内嵌预览）' },
+                              ]),
+                        ].map((row) => (
+                          <div key={row.label} className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200/70 dark:border-zinc-800">
+                            <span className="text-zinc-700 dark:text-zinc-200">{row.label}</span>
+                            <span className={`inline-flex items-center gap-1 font-medium shrink-0 ${row.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                              {row.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                              {row.detail}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-zinc-900 dark:text-zinc-100">可重建预览缓存管理</div>
+                          <div className="text-[11px] text-zinc-500 mt-0.5">
+                            清理高清大图预览与视频悬停预览不会影响任何原片、相册数据或时间线小缩略图，浏览时会自动按需重建
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={clearingCache || (diagnostics.cacheBytes.thumbsLg + diagnostics.cacheBytes.videoPreviews === 0)}
+                          onClick={async () => {
+                            setClearingCache(true);
+                            setDiagError(null);
+                            try {
+                              const res = await api.clearSystemCache(['thumbsLg', 'videoPreviews']);
+                              onNotify(res.removedFiles > 0 ? `已清理 ${res.removedFiles} 个缓存文件，释放 ${formatBytes(res.freedBytes)}` : '当前没有可清理的预览缓存');
+                              await loadDiagnostics(false);
+                            } catch (err) {
+                              setDiagError((err as Error).message || '清理缓存失败');
+                            } finally {
+                              setClearingCache(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50/70 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20 font-medium inline-flex items-center gap-1.5 disabled:opacity-45 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />{clearingCache ? '正在清理...' : '清理高清预览与视频缓存'}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        {[
+                          { label: '时间线小图（保留）', val: formatBytes(diagnostics.cacheBytes.thumbsSm) },
+                          { label: '高清预览缓存', val: formatBytes(diagnostics.cacheBytes.thumbsLg) },
+                          { label: '视频悬停预览', val: formatBytes(diagnostics.cacheBytes.videoPreviews) },
+                        ].map((c) => (
+                          <div key={c.label} className="rounded-lg bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200/70 dark:border-zinc-800 px-3 py-2">
+                            <div className="text-[10px] text-zinc-500">{c.label}</div>
+                            <div className="font-mono font-medium text-zinc-900 dark:text-zinc-100 mt-0.5 tabular-nums">{c.val}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const hints: string[] = [];
+                      if (diagnostics.inContainer && diagnostics.trashMode === 'os-trash') {
+                        hints.push('容器环境建议设置 LUMINA_TRASH_DIR 指向与照片库同卷的独立目录，避免彻底删除写入容器可写层或跨盘拷贝。');
+                      }
+                      if (diagnostics.platform === 'linux' && !diagnostics.mediaTools.hwEncoder && !diagnostics.mediaTools.vaapiDeviceAvailable) {
+                        hints.push('未检测到 /dev/dri 渲染设备，当前使用 CPU 软编转码；若宿主机有 Intel/AMD 核显，可在 docker-compose.yml 挂载 /dev/dri 开启硬件加速。');
+                      }
+                      if (diagnostics.inContainer && diagnostics.scanIntervalMin === 0) {
+                        hints.push('容器内若挂载了 SMB/NFS 网络盘，建议设置 LUMINA_SCAN_INTERVAL_MIN=60 开启定时增量补扫，防止内核丢监听事件。');
+                      }
+                      if (diagnostics.inContainer && diagnostics.autoBackupIntervalHours === 0) {
+                        hints.push('建议在环境变量设置 LUMINA_AUTO_BACKUP_INTERVAL_HOURS=24（默认保留 7 份），让 NAS 每日自动备份整理元数据。');
+                      }
+                      if (hints.length === 0) return null;
+                      return (
+                        <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/25 p-3.5 space-y-1.5 text-amber-900 dark:text-amber-200">
+                          <div className="font-semibold flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />NAS / 服务端部署优化建议
+                          </div>
+                          <ul className="list-disc pl-4 space-y-1 text-[11px] leading-relaxed">
+                            {hints.map((h) => <li key={h}>{h}</li>)}
+                          </ul>
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  <div className="py-10 text-center text-zinc-400">正在检测服务端运行环境...</div>
+                )}
+              </div>
             )}
 
             {activeTab === 'appearance' && (
@@ -300,6 +496,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       options={SLIDESHOW_OPTIONS}
                       value={String(preferences.slideshowIntervalSec)}
                       onChange={(v) => onUpdatePreferences({ slideshowIntervalSec: Number(v) as SlideshowIntervalSec })}
+                    />
+                  </div>
+                  <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-zinc-600 dark:text-zinc-300 font-medium flex items-center gap-1.5">
+                      <Film className="w-3.5 h-3.5 text-indigo-500" />视频默认播放画质（省流转码）
+                    </span>
+                    <SegmentedControl
+                      options={VIDEO_QUALITY_OPTIONS}
+                      value={preferences.defaultVideoQuality}
+                      onChange={(v) => onUpdatePreferences({ defaultVideoQuality: v })}
                     />
                   </div>
                   <label className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800 flex items-center justify-between gap-3 cursor-pointer">

@@ -1,38 +1,118 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Album, CalendarClock, CheckCircle2, Columns2, Download, FolderInput,
-  Heart, HeartOff, MoreHorizontal, RotateCcw, Share2, Sparkles, Star, Tag, Trash2, X,
+  Heart, HeartOff, Loader2, MoreHorizontal, RotateCcw, Share, Share2, Sparkles, Star, Tag, Trash2, X,
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useOverlay } from '../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../context/SelectionContext';
+import { useModalFocus } from '../hooks/useModalFocus';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
-import { loadRecentFolderKeys, resolveRecentFolders } from '../lib/mobileOrganize';
+import { mediaOriginalUrl } from '../lib/format';
+import { galleryFetch } from '../lib/gallerySession';
+import { loadRecentFolderKeys, resolveRecentFolders, supportsWebFileShare } from '../lib/mobileOrganize';
 import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerContent } from './shared/SelectionPickers';
 
 const BAR_BTN = 'flex-1 flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium active:scale-95 transition-transform';
 const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-zinc-200 dark:border-zinc-800 flex items-center gap-3 text-left font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800';
+const MAX_NATIVE_SHARE_ITEMS = 10;
+const MAX_NATIVE_SHARE_BYTES = 150 * 1024 * 1024;
 
 export const MobileSelectionBar: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
-  const { selectedIds } = useSelection();
+  const { selectedIds, batchBusy } = useSelection();
   const sel = useSelectionActions();
   const ov = useOverlay();
 
   const selectedCount = selectedIds.size;
-  const [sheet, setSheet] = useState<'move' | 'organize' | 'more' | null>(null);
+  const sheet = ov.mobileSelectionSheet;
+  const setSheet = ov.setMobileSelectionSheet;
+  const [sharingNative, setSharingNative] = useState(false);
+  const [sheetDragY, setSheetDragY] = useState(0);
+  const sheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
+  const canNativeShare = useMemo(() => supportsWebFileShare(), []);
+  const sheetModalRef = useModalFocus(Boolean(sheet));
 
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
   const flatAlbums = useMemo(() => flattenAlbumOptions(catalog.albums), [catalog.albums]);
+  const defaultCreateLib = useMemo(
+    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? catalog.folderTrees[0] ?? null,
+    [catalog.folderTrees],
+  );
   const recentFolders = useMemo(
     () => resolveRecentFolders(loadRecentFolderKeys(), flatFolders),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [flatFolders, sheet],
   );
 
+  useEffect(() => {
+    if (selectedCount <= 0 && sheet !== null) setSheet(null);
+  }, [selectedCount, sheet, setSheet]);
+
+  useEffect(() => {
+    if (!sheet) setSheetDragY(0);
+  }, [sheet]);
+
+  useEffect(() => {
+    if (!sheet) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSheetDragY(0);
+        setSheet(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sheet, setSheet]);
+
   if (selectedCount <= 0) return null;
+
+  const handleBatchNativeShare = async () => {
+    if (sharingNative) return;
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    if (ids.length > MAX_NATIVE_SHARE_ITEMS) {
+      catalog.showToast(`系统分享单次最多 ${MAX_NATIVE_SHARE_ITEMS} 项，更多文件请使用「导出选中」`);
+      return;
+    }
+    const estimatedBytes = ids.reduce((sum, id) => sum + (sel.loadedItemMapRef.current.get(id)?.fileSize ?? 0), 0);
+    if (estimatedBytes > MAX_NATIVE_SHARE_BYTES) {
+      catalog.showToast('所选原文件总大小超过 150 MB，请使用「导出选中」打包下载');
+      return;
+    }
+    setSharingNative(true);
+    try {
+      const files: File[] = [];
+      let totalBytes = 0;
+      for (const id of ids) {
+        const res = await galleryFetch(mediaOriginalUrl(id), { credentials: 'same-origin' });
+        if (!res.ok) throw new Error('拉取原图失败');
+        const blob = await res.blob();
+        totalBytes += blob.size;
+        if (totalBytes > MAX_NATIVE_SHARE_BYTES) {
+          catalog.showToast('所选原文件总大小超过 150 MB，请使用「导出选中」打包下载');
+          return;
+        }
+        const meta = sel.loadedItemMapRef.current.get(id);
+        const filename = meta?.filename || `photo-${id}`;
+        files.push(new File([blob], filename, { type: blob.type || 'application/octet-stream' }));
+      }
+      if (navigator.canShare && !navigator.canShare({ files })) {
+        catalog.showToast('当前浏览器不支持批量系统分享这批文件，请使用「导出选中」');
+        return;
+      }
+      await navigator.share({ files, title: `${files.length} 个媒体文件` });
+      setSheet(null);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      catalog.showToast((err as Error).message || '系统分享失败，可改用「导出选中」');
+    } finally {
+      setSharingNative(false);
+    }
+  };
 
   const sheetBtn = (active: boolean) =>
     `${BAR_BTN} ${active ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-700 dark:text-zinc-200'}`;
@@ -42,6 +122,12 @@ export const MobileSelectionBar: React.FC = () => {
       <div role="toolbar" aria-label="移动端批量操作栏" className="md:hidden fixed bottom-0 inset-x-0 z-35 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-[#14171d]/95 backdrop-blur-md flex items-center px-1 pb-[env(safe-area-inset-bottom)] shadow-2xl">
         {!catalog.canEdit ? (
           <>
+            {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
+              <button type="button" disabled={sharingNative} onClick={() => void handleBatchNativeShare()} className={`${BAR_BTN} text-emerald-600 dark:text-emerald-400 disabled:opacity-60`}>
+                {sharingNative ? <Loader2 className="w-5 h-5 animate-spin" /> : <Share className="w-5 h-5" />}
+                <span>{sharingNative ? '准备中' : '存相册'}</span>
+              </button>
+            )}
             <button type="button" onClick={ov.openExportSelection} className={`${BAR_BTN} text-blue-600 dark:text-blue-400`}>
               <Download className="w-5 h-5" /><span>导出选中</span>
             </button>
@@ -53,30 +139,30 @@ export const MobileSelectionBar: React.FC = () => {
           </>
         ) : nav.section === 'trash' ? (
           <>
-            <button type="button" onClick={() => void sel.handleBatchAction('restore')} className={`${BAR_BTN} text-blue-600 dark:text-blue-400`}>
-              <RotateCcw className="w-5 h-5" /><span>恢复到相册</span>
+            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('restore')} className={`${BAR_BTN} text-blue-600 dark:text-blue-400 disabled:opacity-50`}>
+              {batchBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : <RotateCcw className="w-5 h-5" />}<span>{batchBusy ? '处理中' : '恢复到相册'}</span>
             </button>
             {catalog.isAdmin && (
-              <button type="button" onClick={ov.requestPurgeSelected} className={`${BAR_BTN} text-rose-600 dark:text-rose-400`}>
+              <button type="button" disabled={batchBusy} onClick={ov.requestPurgeSelected} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
                 <Trash2 className="w-5 h-5" /><span>移入废纸篓</span>
               </button>
             )}
           </>
         ) : (
           <>
-            <button type="button" onClick={() => setSheet(sheet === 'move' ? null : 'move')} className={sheetBtn(sheet === 'move')}>
+            <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'move' ? null : 'move')} className={`${sheetBtn(sheet === 'move')} disabled:opacity-50`}>
               <FolderInput className="w-5 h-5" /><span>移到目录</span>
             </button>
-            <button type="button" onClick={() => void sel.handleBatchAction('favorite')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400`}>
-              <Heart className="w-5 h-5" /><span>收藏</span>
+            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('favorite')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
+              {batchBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Heart className="w-5 h-5" />}<span>收藏</span>
             </button>
-            <button type="button" onClick={() => setSheet(sheet === 'organize' ? null : 'organize')} className={sheetBtn(sheet === 'organize')}>
+            <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'organize' ? null : 'organize')} className={`${sheetBtn(sheet === 'organize')} disabled:opacity-50`}>
               <Sparkles className="w-5 h-5" /><span>整理</span>
             </button>
-            <button type="button" onClick={() => void sel.handleBatchAction('trash')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400`}>
+            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('trash')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
               <Trash2 className="w-5 h-5" /><span>回收站</span>
             </button>
-            <button type="button" onClick={() => setSheet(sheet === 'more' ? null : 'more')} className={sheetBtn(sheet === 'more')}>
+            <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'more' ? null : 'more')} className={`${sheetBtn(sheet === 'more')} disabled:opacity-50`}>
               <MoreHorizontal className="w-5 h-5" /><span>更多</span>
             </button>
           </>
@@ -84,17 +170,53 @@ export const MobileSelectionBar: React.FC = () => {
       </div>
 
       {sheet && (
-        <div className="md:hidden fixed inset-0 z-45 bg-black/50 backdrop-blur-xs flex flex-col justify-end" onClick={() => setSheet(null)}>
-          <div role="dialog" aria-modal="true" aria-label="移动端批量操作面板" onClick={(e) => e.stopPropagation()} className="rounded-t-3xl bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 max-h-[78vh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] shadow-2xl">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 shrink-0">
-              <div className="text-sm font-semibold">
-                {sheet === 'move' ? `移动 / 复制 ${selectedCount} 项到相册目录`
-                  : sheet === 'organize' ? `整理已选 ${selectedCount} 项`
-                  : `更多操作（已选 ${selectedCount} 项）`}
+        <div className="md:hidden fixed inset-0 z-45 bg-black/50 backdrop-blur-xs flex flex-col justify-end" onClick={() => { setSheetDragY(0); setSheet(null); }}>
+          <div
+            ref={sheetModalRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="移动端批量操作面板"
+            onClick={(e) => e.stopPropagation()}
+            style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
+            className={`rounded-t-3xl bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 max-h-[78vh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] shadow-2xl ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+          >
+            <div
+              onTouchStart={(e) => {
+                if (e.touches.length !== 1) return;
+                sheetSwipeRef.current = { y: e.touches[0].clientY, active: true };
+              }}
+              onTouchMove={(e) => {
+                const start = sheetSwipeRef.current;
+                if (!start?.active || e.touches.length !== 1) return;
+                const dy = Math.max(0, e.touches[0].clientY - start.y);
+                setSheetDragY(dy);
+              }}
+              onTouchEnd={() => {
+                const dy = sheetDragY;
+                sheetSwipeRef.current = null;
+                setSheetDragY(0);
+                if (dy > 75) setSheet(null);
+              }}
+              onTouchCancel={() => {
+                sheetSwipeRef.current = null;
+                setSheetDragY(0);
+              }}
+              className="shrink-0 touch-none"
+            >
+              <div className="flex justify-center pt-2 pb-1">
+                <span className="w-10 h-1 rounded-full bg-zinc-300 dark:bg-zinc-700" />
               </div>
-              <button type="button" onClick={() => setSheet(null)} aria-label="关闭操作面板" className="p-1.5 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-200 dark:border-zinc-800">
+                <div className="text-sm font-semibold">
+                  {sheet === 'move' ? `移动 / 复制 ${selectedCount} 项到相册目录`
+                    : sheet === 'organize' ? `整理已选 ${selectedCount} 项`
+                    : `更多操作（已选 ${selectedCount} 项）`}
+                </div>
+                <button type="button" onClick={() => setSheet(null)} aria-label="关闭操作面板" className="p-1.5 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="overflow-y-auto p-4 space-y-4 text-xs">
@@ -103,14 +225,24 @@ export const MobileSelectionBar: React.FC = () => {
                   variant="sheet"
                   flatFolders={flatFolders}
                   recentFolders={recentFolders}
-                  canCreate={Boolean(catalog.folderTrees[0])}
+                  canCreate={Boolean(defaultCreateLib)}
                   createPlaceholder="新建目录，如 旅行/京都"
                   createLabel="新建"
-                  onSelectFolder={async (libId, fp, mode) => { setSheet(null); await sel.moveSelectionToFolder(libId, fp, mode); }}
-                  onCreateFolderAndMove={async (name, mode) => {
+                  onSelectFolder={async (libId, fp, mode) => {
+                    if (batchBusy) return;
                     setSheet(null);
-                    await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? catalog.folderTrees[0].libraryId, nav.activeFolder?.folderPath ?? '', name, mode).catch(() => {});
+                    await sel.moveSelectionToFolder(libId, fp, mode);
                   }}
+                  onCreateFolderAndMove={defaultCreateLib ? async (name, mode) => {
+                    if (batchBusy) return;
+                    setSheet(null);
+                    await sel.createFolderAndMoveSelection(
+                      nav.activeFolder?.libraryId ?? defaultCreateLib.libraryId,
+                      nav.activeFolder?.folderPath ?? '',
+                      name,
+                      mode,
+                    );
+                  } : undefined}
                 />
               )}
 
@@ -146,6 +278,17 @@ export const MobileSelectionBar: React.FC = () => {
 
               {sheet === 'more' && (
                 <div className="grid grid-cols-1 gap-2">
+                  {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
+                    <button
+                      type="button"
+                      disabled={sharingNative}
+                      onClick={() => void handleBatchNativeShare()}
+                      className={`${MORE_BTN} border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 disabled:opacity-60`}
+                    >
+                      {sharingNative ? <Loader2 className="w-4 h-4 animate-spin" /> : <Share className="w-4 h-4" />}
+                      {sharingNative ? '正在准备原图用于系统分享...' : `存相册 / 系统分享（${selectedCount} 项原图）`}
+                    </button>
+                  )}
                   {[
                     { show: true, label: '导出选中照片 / ZIP 打包下载', icon: <Download className="w-4 h-4 text-indigo-500" />, onClick: ov.openExportSelection },
                     { show: !nav.isViewingLockedFolder, label: '创建分享外链', icon: <Share2 className="w-4 h-4 text-blue-500" />, onClick: ov.openShareSelection },

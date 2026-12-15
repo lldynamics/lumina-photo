@@ -36,6 +36,7 @@ export const AppOverlays: React.FC = () => {
           <ErrorBoundary title="快速挑片遇到异常" onReset={() => ov.setTriageOpen(false)}>
             <MobileTriageModal
               open filter={nav.baseFilter} folderTrees={catalog.folderTrees}
+              defaultVideoQuality={catalog.preferences.defaultVideoQuality}
               onClose={() => ov.setTriageOpen(false)}
               onChanged={() => catalog.refreshCatalog('all')}
               onMoveToFolder={sel.moveMediaToFolder}
@@ -104,7 +105,9 @@ export const AppOverlays: React.FC = () => {
               readOnly={!catalog.canEdit || nav.section === 'trash'}
               defaultSlideshowIntervalSec={catalog.preferences.slideshowIntervalSec}
               defaultShowFaceBoxes={catalog.preferences.showFaceBoxesDefault}
+              defaultVideoQuality={catalog.preferences.defaultVideoQuality}
               onSlideshowIntervalChange={(sec) => catalog.updatePreferences({ slideshowIntervalSec: sec })}
+              onVideoQualityChange={(q) => catalog.updatePreferences({ defaultVideoQuality: q })}
             />
           </ErrorBoundary>
         )}
@@ -127,13 +130,20 @@ export const AppOverlays: React.FC = () => {
           />
         )}
 
-        {ov.importModal && (
+        {ov.importModal && !ov.settingsTab && catalog.canEdit && (
           <ImportModal
             open folderTrees={catalog.folderTrees}
-            defaultTarget={ov.importModal.defaultTarget ?? nav.activeFolder}
+            albums={catalog.albums}
+            tags={catalog.tags}
+            defaultTarget={ov.importModal.drop ? ov.importModal.defaultTarget : ov.importModal.defaultTarget ?? nav.activeFolder}
+            initialDrop={ov.importModal.drop}
+            initialFiles={ov.importModal.files}
             onClose={() => ov.setImportModal(null)}
             onImported={() => catalog.refreshCatalog('files')}
             onOpenSetup={() => ov.openSettings('libraries')}
+            onBackgroundMinimize={() => catalog.showToast('上传已转入后台运行，可随时点击右下角进度条展开')}
+            onNavigateFolder={(libId, fp) => { ov.setImportModal(null); nav.selectFolderAlbum(libId, fp); }}
+            onNavigateInbox={() => { ov.setImportModal(null); nav.selectSection('inbox'); }}
             isAdmin={catalog.isAdmin}
           />
         )}
@@ -186,32 +196,44 @@ export const AppOverlays: React.FC = () => {
           <CompareModal
             open items={ov.compareItems} onClose={() => ov.setCompareItems(null)} readOnly={!catalog.canEdit}
             onKeepOnly={async (_keepId, trashIds) => {
-              if (trashIds.length > 0) {
-                const res = await api.batchMedia({ mediaIds: trashIds, action: 'trash' });
-                catalog.setStats(res.stats);
-                catalog.refreshCatalog('all', { updated: ['stats'] });
-                catalog.showToast(`已保留最佳照片，并将 ${trashIds.length} 张移入回收站`);
+              try {
+                if (trashIds.length > 0) {
+                  const res = await api.batchMedia({ mediaIds: trashIds, action: 'trash' });
+                  catalog.setStats(res.stats);
+                  catalog.refreshCatalog('all', { updated: ['stats'] });
+                  catalog.showToast(`已保留最佳照片，并将 ${trashIds.length} 张移入回收站`);
+                }
+                ov.setCompareItems(null);
+                sel.handleClearSelection();
+              } catch (err) {
+                catalog.showToast((err as Error).message || '移入回收站失败');
               }
-              ov.setCompareItems(null);
-              sel.setSelectedIds(new Set());
             }}
             onTrashSingle={async (id) => {
-              const res = await api.batchMedia({ mediaIds: [id], action: 'trash' });
-              catalog.setStats(res.stats);
-              catalog.refreshCatalog('all', { updated: ['stats'] });
-              ov.setCompareItems((prev) => {
-                const next = prev?.filter((x) => x.id !== id) ?? [];
-                return next.length > 0 ? next : null;
-              });
-              catalog.showToast('已移入回收站');
+              try {
+                const res = await api.batchMedia({ mediaIds: [id], action: 'trash' });
+                catalog.setStats(res.stats);
+                catalog.refreshCatalog('all', { updated: ['stats'] });
+                ov.setCompareItems((prev) => {
+                  const next = prev?.filter((x) => x.id !== id) ?? [];
+                  return next.length > 0 ? next : null;
+                });
+                catalog.showToast('已移入回收站');
+              } catch (err) {
+                catalog.showToast((err as Error).message || '移入回收站失败');
+              }
             }}
             onToggleFavorite={async (item) => {
-              const updated = await api.updateMedia(item.id, { isFavorite: !item.isFavorite });
-              ov.setCompareItems((prev) =>
-                prev ? prev.map((it) => (it.id === item.id ? { ...it, ...updated } : it)) : null,
-              );
-              sel.emitInlineMutation({ type: 'patch', id: updated.id, patch: { isFavorite: updated.isFavorite } });
-              catalog.refreshCatalog('marks', { timeline: false });
+              try {
+                const updated = await api.updateMedia(item.id, { isFavorite: !item.isFavorite });
+                ov.setCompareItems((prev) =>
+                  prev ? prev.map((it) => (it.id === item.id ? { ...it, ...updated } : it)) : null,
+                );
+                sel.emitInlineMutation({ type: 'patch', id: updated.id, patch: { isFavorite: updated.isFavorite } });
+                catalog.refreshCatalog('marks', { timeline: false });
+              } catch (err) {
+                catalog.showToast((err as Error).message || '更新收藏状态失败');
+              }
             }}
           />
         )}
@@ -221,7 +243,7 @@ export const AppOverlays: React.FC = () => {
             open mediaIds={ov.batchDateState.mediaIds} sampleItem={ov.batchDateState.sampleItem}
             onClose={() => ov.setBatchDateState(null)}
             onSaved={(affected) => {
-              sel.setSelectedIds(new Set());
+              sel.handleClearSelection();
               catalog.refreshCatalog('dates');
               catalog.showToast(`已更新 ${affected} 项的日期或地点`);
             }}

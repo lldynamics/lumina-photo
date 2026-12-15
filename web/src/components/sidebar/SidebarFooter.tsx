@@ -83,12 +83,14 @@ export const SidebarFooter: React.FC = React.memo(() => {
               <FolderSync className="w-3.5 h-3.5" />
             </button>
           )}
-          <button
-            type="button" onClick={() => ov.openSettings('lan')} title="局域网扫码访问 / 远程 Tailscale 访问向导"
-            className={`${FOOTER_ICON} ${FOOTER_IDLE} text-zinc-600 dark:text-zinc-300`}
-          >
-            <QrCode className="w-3.5 h-3.5" />
-          </button>
+          {isAdmin && (
+            <button
+              type="button" onClick={() => ov.openSettings('lan')} title="局域网扫码访问 / 远程 Tailscale 访问向导"
+              className={`${FOOTER_ICON} ${FOOTER_IDLE} text-zinc-600 dark:text-zinc-300`}
+            >
+              <QrCode className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1">

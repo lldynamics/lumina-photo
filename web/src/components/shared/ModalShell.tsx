@@ -33,7 +33,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   icon,
   headerExtra,
   maxWidthClass = 'max-w-2xl',
-  maxHeightClass = 'max-h-[90vh]',
+  maxHeightClass = 'max-h-[92dvh] sm:max-h-[90vh]',
   backdropClass = 'z-50',
   headerClassName = 'px-5 py-4',
   cardClassName = '',
@@ -53,10 +53,10 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       aria-modal="true"
       aria-label={ariaLabel}
       tabIndex={-1}
-      className={`fixed inset-0 ${backdropClass} flex items-center justify-center bg-black/60 backdrop-blur-xs p-4`}
+      className={`fixed inset-0 ${backdropClass} flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4`}
     >
       <div
-        className={`w-full ${maxWidthClass} ${maxHeightClass} flex flex-col rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden ${cardClassName}`}
+        className={`w-full ${maxWidthClass} ${maxHeightClass} flex flex-col rounded-t-2xl sm:rounded-2xl bg-white dark:bg-zinc-900 border-t sm:border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 ${cardClassName}`}
       >
         <div
           className={`flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 shrink-0 ${headerClassName}`}

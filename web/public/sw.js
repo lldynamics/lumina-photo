@@ -1,4 +1,5 @@
 const CACHE_NAME = 'lumina-shell-v6';
+const SHARE_TARGET_CACHE = 'lumina-share-target-v1';
 const MAX_ASSET_CACHE_ENTRIES = 80;
 
 function isHtml(response) {
@@ -16,7 +17,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE_NAME)
+            .filter((k) => k !== CACHE_NAME && k !== SHARE_TARGET_CACHE)
             .map((k) => caches.delete(k)),
         ),
       )
@@ -38,6 +39,50 @@ async function pruneAssetCache(cache) {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  if (req.method === 'POST') {
+    const postUrl = new URL(req.url);
+    if (
+      postUrl.origin === self.location.origin &&
+      postUrl.pathname === '/' &&
+      postUrl.searchParams.get('action') === 'share-target'
+    ) {
+      event.respondWith(
+        (async () => {
+          try {
+            const formData = await req.formData();
+            const shared = formData
+              .getAll('media')
+              .filter((entry) => entry && typeof entry.arrayBuffer === 'function');
+            const cache = await caches.open(SHARE_TARGET_CACHE);
+            const existing = await cache.keys();
+            await Promise.all(existing.map((k) => cache.delete(k)));
+            const manifest = [];
+            for (let i = 0; i < shared.length; i++) {
+              const file = shared[i];
+              const key = `/__lumina_shared_file__/${i}`;
+              const contentType = file.type || 'application/octet-stream';
+              manifest.push({
+                key,
+                name: file.name || `shared_${i + 1}`,
+                type: contentType,
+                lastModified: typeof file.lastModified === 'number' ? file.lastModified : Date.now(),
+              });
+              await cache.put(key, new Response(file, { headers: { 'Content-Type': contentType } }));
+            }
+            await cache.put(
+              '/__lumina_shared_manifest__',
+              new Response(JSON.stringify(manifest), { headers: { 'Content-Type': 'application/json' } }),
+            );
+          } catch {
+            // Fall through to open import modal even if cache handoff fails
+          }
+          return Response.redirect(`${self.location.origin}/?action=share-target`, 303);
+        })(),
+      );
+      return;
+    }
+    return;
+  }
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);

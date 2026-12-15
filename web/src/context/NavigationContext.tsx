@@ -38,10 +38,45 @@ const INITIAL_NAV: NavDestination = {
   activeTagPath: null,
 };
 
+const RESTORABLE_SECTIONS = new Set<NavSection>([
+  'all', 'inbox', 'favorites', 'folderAlbum', 'album', 'smartAlbum',
+  'map', 'people', 'storage', 'tag', 'duplicates', 'trash',
+]);
+
+function readInitialNavFromHistory(): NavDestination {
+  try {
+    const st = window.history.state as {
+      luminaNav?: boolean;
+      section?: NavSection;
+      activeFolder?: ActiveFolderSelection | null;
+      activeAlbumId?: number | null;
+      activeSmartAlbumId?: number | null;
+      activePersonId?: number | null;
+      activeTagPath?: string | null;
+    } | null;
+    if (!st?.luminaNav || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
+      return INITIAL_NAV;
+    }
+    return {
+      section: st.section,
+      activeFolder:
+        st.activeFolder && typeof st.activeFolder.libraryId === 'number' && typeof st.activeFolder.folderPath === 'string'
+          ? { libraryId: st.activeFolder.libraryId, folderPath: st.activeFolder.folderPath }
+          : null,
+      activeAlbumId: typeof st.activeAlbumId === 'number' ? st.activeAlbumId : null,
+      activeSmartAlbumId: typeof st.activeSmartAlbumId === 'number' ? st.activeSmartAlbumId : null,
+      activePersonId: typeof st.activePersonId === 'number' ? st.activePersonId : null,
+      activeTagPath: typeof st.activeTagPath === 'string' ? st.activeTagPath : null,
+    };
+  } catch {
+    return INITIAL_NAV;
+  }
+}
+
 function useNavigationController() {
   const catalog = useCatalog();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [nav, setNav] = useState<NavDestination>(INITIAL_NAV);
+  const [nav, setNav] = useState<NavDestination>(readInitialNavFromHistory);
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -125,9 +160,10 @@ function useNavigationController() {
       selectMobileSection: (s: NavSection) => {
         const { nav: cur, catalog: cat } = latestRef.current;
         if (s === 'folderAlbum') {
+          const defaultLib = cat.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? cat.folderTrees[0];
           navigate('folderAlbum', {
             activeFolder: cur.activeFolder ??
-              (cat.folderTrees[0] ? { libraryId: cat.folderTrees[0].libraryId, folderPath: '' } : null),
+              (defaultLib ? { libraryId: defaultLib.libraryId, folderPath: '' } : null),
           });
         } else navigate(s);
       },

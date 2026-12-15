@@ -1,5 +1,10 @@
 import type { DecodedThumbBatchItem } from '../../../server/src/timelineBinary';
 import { api } from './api';
+import {
+  createIndexedDbThumbStore,
+  type PersistedThumbRecord,
+  type PersistentThumbStore,
+} from './persistentThumbStore';
 import { getAdaptiveClientBudgets } from './timelineScheduler';
 
 export interface ThumbBatchRequestItem {
@@ -25,6 +30,7 @@ export interface ThumbCacheOptions {
   createObjectUrl?: (bytes: Uint8Array) => string;
   revokeObjectUrl?: (url: string) => void;
   fetchBatch?: (ids: number[], signal?: AbortSignal) => Promise<DecodedThumbBatchItem[]>;
+  persistentStore?: PersistentThumbStore | null;
 }
 
 const DEFAULT_BATCH_SIZE = 32;
@@ -52,6 +58,9 @@ export class SmallThumbCache {
     ids: number[],
     signal?: AbortSignal,
   ) => Promise<DecodedThumbBatchItem[]>;
+  private readonly persistentStore: PersistentThumbStore | null;
+  private scopeKey: string | null = null;
+  private persistenceAllowed = true;
 
   private entries = new Map<string, ThumbCacheEntry>();
   private idToKey = new Map<number, string>();
@@ -85,6 +94,33 @@ export class SmallThumbCache {
       opts.revokeObjectUrl ?? ((url) => URL.revokeObjectURL(url));
     this.fetchBatch =
       opts.fetchBatch ?? ((ids, signal) => api.getSmallThumbBatch(ids, signal));
+    this.persistentStore = opts.persistentStore ?? null;
+  }
+
+  /**
+   * Binds persistent IndexedDB thumbnail storage to the active auth/library scope.
+   * Switching to a different non-null scope or clearing auth immediately wipes persisted thumbnails.
+   */
+  setScope(nextScopeKey: string | null): void {
+    if (this.scopeKey === nextScopeKey) return;
+    const hadScope = this.scopeKey !== null;
+    this.scopeKey = nextScopeKey;
+    if (nextScopeKey === null) {
+      if (hadScope) void this.persistentStore?.clear();
+      return;
+    }
+    if (hadScope) {
+      void this.persistentStore?.clear().then(() => this.persistentStore?.ensureScope?.(nextScopeKey));
+    } else {
+      void this.persistentStore?.ensureScope?.(nextScopeKey);
+    }
+  }
+
+  /**
+   * Disables persistent thumbnail writes while any locked/private folder is unlocked in the session.
+   */
+  setPersistenceAllowed(allowed: boolean): void {
+    this.persistenceAllowed = allowed;
   }
 
   refreshAdaptiveBudget(): void {
@@ -232,6 +268,9 @@ export class SmallThumbCache {
     const removed = prevKey ? this.removeKey(prevKey) : null;
     this.pendingById.delete(id);
     this.deniedById.delete(id);
+    if (this.persistentStore && this.scopeKey) {
+      void this.persistentStore.delete(this.scopeKey, id);
+    }
     this.notifyIds([id]);
     if (removed) {
       this.safeRevokeUrl(removed.objectUrl);
@@ -354,7 +393,7 @@ export class SmallThumbCache {
     this.activeFlights.clear();
   }
 
-  requestBatch(items: ThumbBatchRequestItem[]): void {
+  requestBatch(items: ThumbBatchRequestItem[], opts?: { persist?: boolean }): void {
     if (items.length === 0) return;
     const needed: ThumbBatchRequestItem[] = [];
     const seen = new Set<number>();
@@ -372,6 +411,10 @@ export class SmallThumbCache {
     if (needed.length === 0) return;
 
     const myEpoch = this.epoch;
+    const activeScope = this.scopeKey;
+    const canReadPersist = Boolean(this.persistentStore && activeScope);
+    const canWritePersist = Boolean(canReadPersist && this.persistenceAllowed && opts?.persist !== false);
+
     for (let i = 0; i < needed.length; i += this.batchSize) {
       const slice = needed.slice(i, i + this.batchSize);
       const ids = slice.map((s) => s.id);
@@ -397,60 +440,114 @@ export class SmallThumbCache {
       };
       this.activeFlights.add(flight);
 
-      void this.fetchBatch(ids, controller.signal)
-        .then((decoded) => {
-          if (myEpoch !== this.epoch || controller.signal.aborted) return;
-          const changedIds: number[] = [];
-          let addedAny = false;
-          for (const res of decoded) {
-            const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
-            const requestedMtime = reqMtimeById.get(res.id);
-            if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
-              this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true });
-              addedAny = true;
-              changedIds.push(res.id);
-            } else if (res.status === 'pending') {
-              this.markPending(res.id, requestedMtime ?? res.mtimeMs);
-              changedIds.push(res.id);
-            } else {
-              this.markDenied(res.id, requestedMtime);
-              changedIds.push(res.id);
+      const finishFlight = () => {
+        // Only clear inFlightIds if this flight wasn't already retired by abortOutsideRange / abortAllInFlight
+        if (this.activeFlights.delete(flight)) {
+          for (const id of ids) this.inFlightIds.delete(id);
+        }
+      };
+
+      const fetchNetworkIds = (netIds: number[]) => {
+        if (netIds.length === 0) {
+          finishFlight();
+          return;
+        }
+        const netSlice = slice.filter((s) => netIds.includes(s.id));
+        void this.fetchBatch(netIds, controller.signal)
+          .then((decoded) => {
+            if (myEpoch !== this.epoch || controller.signal.aborted) return;
+            const changedIds: number[] = [];
+            const toPersist: PersistedThumbRecord[] = [];
+            let addedAny = false;
+            for (const res of decoded) {
+              const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
+              const requestedMtime = reqMtimeById.get(res.id);
+              if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
+                this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true });
+                addedAny = true;
+                changedIds.push(res.id);
+                if (canWritePersist && activeScope === this.scopeKey) {
+                  toPersist.push({ id: res.id, mtimeMs: res.mtimeMs, bytes: res.bytes });
+                }
+              } else if (res.status === 'pending') {
+                this.markPending(res.id, requestedMtime ?? res.mtimeMs);
+                changedIds.push(res.id);
+              } else {
+                this.markDenied(res.id, requestedMtime);
+                changedIds.push(res.id);
+              }
             }
-          }
-          if (addedAny) {
-            this.evictIfNeeded();
-          }
-          if (changedIds.length > 0) {
+            if (addedAny) {
+              this.evictIfNeeded();
+            }
+            if (changedIds.length > 0) {
+              this.notifyIds(changedIds);
+            }
+            if (toPersist.length > 0 && this.persistenceAllowed && this.persistentStore && activeScope && activeScope === this.scopeKey && myEpoch === this.epoch) {
+              void this.persistentStore.putMany(activeScope, toPersist);
+            }
+          })
+          .catch(() => {
+            // On transient network error (non-abort), fall back temporarily to direct single-image loading
+            if (myEpoch !== this.epoch || controller.signal.aborted) return;
+            const changedIds: number[] = [];
+            const expiresAt = Date.now() + SmallThumbCache.TRANSIENT_PENDING_TTL_MS;
+            for (const s of netSlice) {
+              this.markPending(s.id, s.mtimeMs, expiresAt);
+              changedIds.push(s.id);
+            }
             this.notifyIds(changedIds);
-          }
-        })
-        .catch(() => {
-          // On transient network error (non-abort), fall back temporarily to direct single-image loading
-          if (myEpoch !== this.epoch || controller.signal.aborted) return;
-          const changedIds: number[] = [];
-          const expiresAt = Date.now() + SmallThumbCache.TRANSIENT_PENDING_TTL_MS;
-          for (const s of slice) {
-            this.markPending(s.id, s.mtimeMs, expiresAt);
-            changedIds.push(s.id);
-          }
-          this.notifyIds(changedIds);
-        })
-        .finally(() => {
-          // Only clear inFlightIds if this flight wasn't already retired by abortOutsideRange / abortAllInFlight
-          if (this.activeFlights.delete(flight)) {
-            for (const id of ids) this.inFlightIds.delete(id);
-          }
-        });
+          })
+          .finally(finishFlight);
+      };
+
+      if (canReadPersist && this.persistentStore && activeScope) {
+        void this.persistentStore
+          .getMany(activeScope, ids)
+          .then((persisted) => {
+            if (myEpoch !== this.epoch || controller.signal.aborted || activeScope !== this.scopeKey) {
+              finishFlight();
+              return;
+            }
+            const hitIds = new Set<number>();
+            const changedIds: number[] = [];
+            for (const rec of persisted) {
+              const requestedMtime = reqMtimeById.get(rec.id);
+              if (requestedMtime !== undefined && rec.mtimeMs !== requestedMtime) continue;
+              const idx = indexById.get(rec.id) ?? this.viewportCenterIndex;
+              this.put(rec.id, rec.mtimeMs, rec.bytes, idx, { deferEvict: true });
+              hitIds.add(rec.id);
+              changedIds.push(rec.id);
+            }
+            if (changedIds.length > 0) {
+              this.evictIfNeeded();
+              this.notifyIds(changedIds);
+            }
+            const missed = ids.filter((id) => !hitIds.has(id));
+            fetchNetworkIds(missed);
+          })
+          .catch(() => {
+            if (myEpoch !== this.epoch || controller.signal.aborted) {
+              finishFlight();
+              return;
+            }
+            fetchNetworkIds(ids);
+          });
+      } else {
+        fetchNetworkIds(ids);
+      }
     }
   }
 
   /**
    * Immediately wipes all cached thumbnail bytes, revokes every Blob URL,
-   * and aborts in-flight requests (used on logout, folder lock, or SSE access-changed).
+   * clears persistent IndexedDB thumbnail storage, and aborts in-flight requests
+   * (used on logout, folder lock, or SSE access-changed).
    */
   clearAll(): void {
     this.epoch += 1;
     this.abortAllInFlight();
+    void this.persistentStore?.clear();
     const touchedIds = Array.from(this.listenersById.keys());
     const urlsToRevoke = Array.from(this.entries.values(), (entry) => entry.objectUrl);
     this.entries.clear();
@@ -468,4 +565,6 @@ export class SmallThumbCache {
   }
 }
 
-export const sharedSmallThumbCache = new SmallThumbCache();
+export const sharedSmallThumbCache = new SmallThumbCache({
+  persistentStore: createIndexedDbThumbStore(),
+});

@@ -15,7 +15,7 @@ import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerCont
 import { SegmentedControl } from './shared/ui';
 
 const ACTION_BTN =
-  'px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1';
+  'px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1 disabled:opacity-50';
 
 const MEDIA_OPTS: ReadonlyArray<{ id: 'all' | MediaType; label: string }> = [
   { id: 'all', label: '全部' },
@@ -26,15 +26,19 @@ const MEDIA_OPTS: ReadonlyArray<{ id: 'all' | MediaType; label: string }> = [
 export const TopBar: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
-  const { selectedIds } = useSelection();
+  const { selectedIds, mobileSelectMode, batchBusy } = useSelection();
   const sel = useSelectionActions();
   const ov = useOverlay();
 
   const selectedCount = selectedIds.size;
+  const canEnterMobileSelect = nav.totalCount > 0 && !['storage', 'duplicates'].includes(nav.section);
   const [activePopover, setActivePopover] = useState<'move' | 'album' | 'tag' | 'rate' | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const activeFilterCount = (nav.mediaTypeFilter ? 1 : 0) + (nav.minRating >= 4 ? 1 : 0) + (nav.screenshotsOnly ? 1 : 0);
   const actionClusterRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const showMobileSearchRow = mobileSearchOpen || Boolean(nav.searchInput.trim()) || nav.searchMode === 'semantic';
 
   useEffect(() => {
     if (!mobileFiltersOpen) return;
@@ -61,25 +65,41 @@ export const TopBar: React.FC = () => {
 
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
   const flatAlbums = useMemo(() => flattenAlbumOptions(catalog.albums), [catalog.albums]);
+  const defaultCreateLib = useMemo(
+    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? catalog.folderTrees[0] ?? null,
+    [catalog.folderTrees],
+  );
 
-  if (selectedCount > 0) {
+  if (selectedCount > 0 || mobileSelectMode) {
     return (
-      <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+      <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center justify-between w-full md:w-auto gap-3">
-          <div className="flex items-center gap-3">
-            <button type="button" onClick={sel.handleClearSelection} title="取消选择 (Esc)" className="p-1.5 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200">
+          <div className="flex items-center gap-3 min-w-0">
+            <button type="button" onClick={sel.handleClearSelection} title="取消选择 (Esc)" className="p-1.5 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
               <X className="w-4 h-4" />
             </button>
-            <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5">
-              <CheckSquare className="w-4 h-4" />已选 {selectedCount} 项
+            <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5 truncate">
+              <CheckSquare className="w-4 h-4 shrink-0" />
+              {selectedCount > 0 ? `已选 ${selectedCount} 项` : '轻点照片多选'}
             </span>
           </div>
-          <button type="button" onClick={sel.handleClearSelection} className="md:hidden px-2.5 py-1 rounded-lg text-xs font-medium bg-white/80 dark:bg-zinc-800/80 text-blue-700 dark:text-blue-200 border border-blue-200 dark:border-blue-700">
-            完成
-          </button>
+          <div className="md:hidden flex items-center gap-1.5 shrink-0">
+            {selectedCount >= 2 && (
+              <button
+                type="button"
+                onClick={sel.selectRangeBetweenSelection}
+                className="px-2.5 py-1 rounded-lg text-xs font-medium bg-blue-600 text-white active:bg-blue-700"
+              >
+                连选区间
+              </button>
+            )}
+            <button type="button" onClick={sel.handleClearSelection} className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white/80 dark:bg-zinc-800/80 text-blue-700 dark:text-blue-200 border border-blue-200 dark:border-blue-700">
+              完成
+            </button>
+          </div>
         </div>
 
-        <div ref={actionClusterRef} className="hidden md:flex flex-wrap items-center gap-1.5 relative">
+        {selectedCount > 0 && <div ref={actionClusterRef} className="hidden md:flex flex-wrap items-center gap-1.5 relative">
           {!catalog.canEdit ? (
             <>
               <button type="button" onClick={ov.openExportSelection} className={ACTION_BTN}>
@@ -93,11 +113,11 @@ export const TopBar: React.FC = () => {
             </>
           ) : nav.section === 'trash' ? (
             <>
-              <button type="button" onClick={() => void sel.handleBatchAction('restore')} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5">
-                <RotateCcw className="w-3.5 h-3.5" />恢复到相册
+              <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('restore')} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5 disabled:opacity-50">
+                <RotateCcw className="w-3.5 h-3.5" />{batchBusy ? '处理中...' : '恢复到相册'}
               </button>
               {catalog.isAdmin && (
-                <button type="button" onClick={ov.requestPurgeSelected} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white hover:bg-red-700 flex items-center gap-1.5">
+                <button type="button" disabled={batchBusy} onClick={ov.requestPurgeSelected} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white hover:bg-red-700 flex items-center gap-1.5 disabled:opacity-50">
                   <Trash2 className="w-3.5 h-3.5" />彻底移入系统废纸篓
                 </button>
               )}
@@ -105,7 +125,7 @@ export const TopBar: React.FC = () => {
           ) : (
             <>
               <div className="relative">
-                <button type="button" onClick={() => setActivePopover(activePopover === 'move' ? null : 'move')} className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 flex items-center gap-1 shadow-xs">
+                <button type="button" disabled={batchBusy} onClick={() => setActivePopover(activePopover === 'move' ? null : 'move')} className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 flex items-center gap-1 shadow-xs disabled:opacity-50">
                   <FolderInput className="w-3.5 h-3.5" />移动到文件夹
                 </button>
                 {activePopover === 'move' && (
@@ -113,13 +133,13 @@ export const TopBar: React.FC = () => {
                     <FolderTargetPickerContent
                       variant="popover"
                       flatFolders={flatFolders}
-                      canCreate={Boolean(catalog.folderTrees[0])}
+                      canCreate={Boolean(defaultCreateLib)}
                       createPlaceholder="新建相册，如 旅行/京都"
                       onSelectFolder={async (libId, fp, mode) => { await sel.moveSelectionToFolder(libId, fp, mode); setActivePopover(null); }}
-                      onCreateFolderAndMove={async (name, mode) => {
-                        await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? catalog.folderTrees[0].libraryId, nav.activeFolder?.folderPath ?? '', name, mode).catch(() => {});
+                      onCreateFolderAndMove={defaultCreateLib ? async (name, mode) => {
+                        await sel.createFolderAndMoveSelection(nav.activeFolder?.libraryId ?? defaultCreateLib.libraryId, nav.activeFolder?.folderPath ?? '', name, mode);
                         setActivePopover(null);
-                      }}
+                      } : undefined}
                     />
                   </div>
                 )}
@@ -127,7 +147,7 @@ export const TopBar: React.FC = () => {
 
               {flatAlbums.length > 0 && (
                 <div className="relative">
-                  <button type="button" onClick={() => setActivePopover(activePopover === 'album' ? null : 'album')} className={ACTION_BTN}>
+                  <button type="button" disabled={batchBusy} onClick={() => setActivePopover(activePopover === 'album' ? null : 'album')} className={ACTION_BTN}>
                     <Album className="w-3.5 h-3.5 text-indigo-500" />精选集
                   </button>
                   {activePopover === 'album' && (
@@ -139,31 +159,31 @@ export const TopBar: React.FC = () => {
                 </div>
               )}
 
-              <button type="button" onClick={ov.openExportSelection} className={ACTION_BTN}>
+              <button type="button" disabled={batchBusy} onClick={ov.openExportSelection} className={ACTION_BTN}>
                 <Download className="w-3.5 h-3.5 text-indigo-500" />导出选中
               </button>
               {selectedCount >= 2 && selectedCount <= 4 && (
-                <button type="button" onClick={ov.openCompareSelection} title="并排放大对比 2–4 张照片" className={ACTION_BTN}>
+                <button type="button" disabled={batchBusy} onClick={ov.openCompareSelection} title="并排放大对比 2–4 张照片" className={ACTION_BTN}>
                   <Columns2 className="w-3.5 h-3.5 text-blue-500" />并排对比
                 </button>
               )}
-              <button type="button" onClick={ov.openBatchDateSelection} title="批量偏移时区、修改拍摄时间或补充地点" className={ACTION_BTN}>
+              <button type="button" disabled={batchBusy} onClick={ov.openBatchDateSelection} title="批量偏移时区、修改拍摄时间或补充地点" className={ACTION_BTN}>
                 <CalendarClock className="w-3.5 h-3.5 text-sky-500" />修正时间/地点
               </button>
               {nav.section === 'inbox' && (
-                <button type="button" onClick={() => void sel.handleBatchAction('markOrganized')} title="标记选中照片已整理，移出待整理收件箱" className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-xs">
+                <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('markOrganized')} title="标记选中照片已整理，移出待整理收件箱" className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1 shadow-xs disabled:opacity-50">
                   <CheckCircle2 className="w-3.5 h-3.5" />标记已整理
                 </button>
               )}
-              <button type="button" onClick={() => void sel.handleBatchAction('favorite')} title="批量收藏" className={ACTION_BTN}>
+              <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('favorite')} title="批量收藏" className={ACTION_BTN}>
                 <Heart className="w-3.5 h-3.5 text-rose-500" />收藏
               </button>
-              <button type="button" onClick={() => void sel.handleBatchAction('unfavorite')} title="批量取消收藏" className="px-2 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1 text-zinc-500">
+              <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('unfavorite')} title="批量取消收藏" className="px-2 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1 text-zinc-500 disabled:opacity-50">
                 <HeartOff className="w-3.5 h-3.5" />
               </button>
 
               <div className="relative">
-                <button type="button" onClick={() => setActivePopover(activePopover === 'rate' ? null : 'rate')} className={ACTION_BTN}>
+                <button type="button" disabled={batchBusy} onClick={() => setActivePopover(activePopover === 'rate' ? null : 'rate')} className={ACTION_BTN}>
                   <Star className="w-3.5 h-3.5 text-amber-500" />评分
                 </button>
                 {activePopover === 'rate' && (
@@ -175,7 +195,7 @@ export const TopBar: React.FC = () => {
               </div>
 
               <div className="relative">
-                <button type="button" onClick={() => setActivePopover(activePopover === 'tag' ? null : 'tag')} className={ACTION_BTN}>
+                <button type="button" disabled={batchBusy} onClick={() => setActivePopover(activePopover === 'tag' ? null : 'tag')} className={ACTION_BTN}>
                   <Tag className="w-3.5 h-3.5 text-emerald-500" />标签
                 </button>
                 {activePopover === 'tag' && (
@@ -186,16 +206,16 @@ export const TopBar: React.FC = () => {
               </div>
 
               {!nav.isViewingLockedFolder && (
-                <button type="button" onClick={ov.openShareSelection} className={ACTION_BTN}>
+                <button type="button" disabled={batchBusy} onClick={ov.openShareSelection} className={ACTION_BTN}>
                   <Share2 className="w-3.5 h-3.5 text-indigo-500" />分享
                 </button>
               )}
-              <button type="button" onClick={() => void sel.handleBatchAction('trash')} className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 flex items-center gap-1">
+              <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('trash')} className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 flex items-center gap-1 disabled:opacity-50">
                 <Trash2 className="w-3.5 h-3.5" />移入回收站
               </button>
             </>
           )}
-        </div>
+        </div>}
       </header>
     );
   }
@@ -234,31 +254,94 @@ export const TopBar: React.FC = () => {
     Boolean(nav.mediaTypeFilter || nav.minRating > 0 || nav.screenshotsOnly || nav.searchInput.trim());
 
   return (
-    <header className="sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/85 dark:bg-[#0f1115]/85 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <button type="button" onClick={() => nav.setMobileMenuOpen(true)} className="md:hidden p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800" aria-label="打开菜单">
-          <Menu className="w-5 h-5" />
-        </button>
-        <h1 className="font-semibold text-base truncate">{nav.sectionTitle}</h1>
-        <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">{nav.totalCount.toLocaleString()} 项</span>
-        {nav.section === 'inbox' && catalog.canEdit && nav.totalCount > 0 && (
-          <button type="button" onClick={() => ov.setTriageOpen(true)} title="开启单手卡片快速挑片整理模式" className="px-2.5 py-1 rounded-full text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-2xs flex items-center gap-1 shrink-0 transition-colors">
-            <Layers className="w-3 h-3" />快速挑片
+    <header className="sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/85 dark:bg-[#0f1115]/85 backdrop-blur-md px-3 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 sm:gap-2.5">
+      <div className="flex items-center justify-between sm:justify-start gap-2 min-w-0 max-sm:w-full">
+        <div className="flex items-center gap-2 min-w-0">
+          <button type="button" onClick={() => nav.setMobileMenuOpen(true)} className="md:hidden p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0" aria-label="打开菜单">
+            <Menu className="w-5 h-5" />
           </button>
-        )}
-        {nav.section === 'folderAlbum' && (
+          <h1 className="font-semibold text-base truncate">{nav.sectionTitle}</h1>
+          <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">{nav.totalCount.toLocaleString()} 项</span>
+          {nav.section === 'inbox' && catalog.canEdit && nav.totalCount > 0 && (
+            <button type="button" onClick={() => ov.setTriageOpen(true)} title="开启单手卡片快速挑片整理模式" className="px-2.5 py-1 rounded-full text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-2xs flex items-center gap-1 shrink-0 transition-colors">
+              <Layers className="w-3 h-3" />快速挑片
+            </button>
+          )}
+          {nav.section === 'folderAlbum' && (
+            <button
+              type="button" onClick={nav.toggleIncludeSubfolders} title="切换是否合并显示子文件夹中的照片"
+              className={`px-2 py-0.5 rounded-full text-[11px] border flex items-center gap-1 shrink-0 transition-colors ${
+                nav.includeSubfolders ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300' : 'border-zinc-200 dark:border-zinc-700 text-zinc-500'
+              }`}
+            >
+              <Layers className="w-3 h-3" />{nav.includeSubfolders ? '含子相册' : '仅当前层'}
+            </button>
+          )}
+        </div>
+
+        <div className="flex sm:hidden items-center gap-1 shrink-0">
+          {canEnterMobileSelect && (
+            <button
+              type="button"
+              onClick={() => sel.setMobileSelectMode(true)}
+              aria-label="进入多选模式"
+              title="批量多选照片"
+              className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
+            >
+              <CheckSquare className="w-4 h-4" />
+            </button>
+          )}
           <button
-            type="button" onClick={nav.toggleIncludeSubfolders} title="切换是否合并显示子文件夹中的照片"
-            className={`px-2 py-0.5 rounded-full text-[11px] border flex items-center gap-1 transition-colors ${
-              nav.includeSubfolders ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300' : 'border-zinc-200 dark:border-zinc-700 text-zinc-500'
+            type="button"
+            onClick={() => {
+              setMobileSearchOpen((v) => {
+                const next = !v;
+                if (next) requestAnimationFrame(() => searchInputRef.current?.focus());
+                return next;
+              });
+            }}
+            aria-expanded={showMobileSearchRow}
+            aria-label="展开或收起搜索"
+            className={`p-1.5 rounded-xl border transition-colors ${
+              showMobileSearchRow
+                ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
+                : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
             }`}
           >
-            <Layers className="w-3 h-3" />{nav.includeSubfolders ? '含子相册' : '仅当前层'}
+            <Search className="w-4 h-4" />
           </button>
-        )}
+          <button
+            type="button"
+            onClick={() => setMobileFiltersOpen((v) => !v)}
+            aria-expanded={mobileFiltersOpen}
+            aria-label="展开或收起筛选与视图选项"
+            className={`relative p-1.5 rounded-xl border transition-colors ${
+              mobileFiltersOpen || activeFilterCount > 0
+                ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
+                : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            {activeFilterCount > 0 && (
+              <span className="absolute -top-1 -right-1 px-1 rounded-full bg-blue-600 text-white text-[9px] font-semibold tabular-nums leading-tight">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
+          {catalog.canEdit && (
+            <button type="button" onClick={() => ov.openImport()} aria-label="导入照片" className="p-1.5 rounded-xl bg-blue-600 text-white">
+              <Upload className="w-4 h-4" />
+            </button>
+          )}
+          {catalog.canEdit && (
+            <button type="button" onClick={catalog.scanAll} aria-label="增量扫描新增照片" className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300">
+              <RefreshCw className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 flex-1 max-sm:basis-full justify-end">
+      <div className={`${showMobileSearchRow ? 'flex' : 'hidden sm:flex'} flex-wrap items-center gap-2 flex-1 max-sm:basis-full justify-end`}>
         <SegmentedControl
           value={nav.searchMode}
           onChange={nav.changeSearchMode}
@@ -271,16 +354,22 @@ export const TopBar: React.FC = () => {
 
         <form
           onSubmit={(e) => { e.preventDefault(); if (nav.searchMode === 'semantic') void nav.runSemanticSearch({ query: nav.searchInput }); }}
-          className="flex items-center gap-1.5 min-w-0 flex-1 max-sm:basis-[calc(100%-7rem)] sm:flex-none sm:w-64 lg:w-72 px-2.5 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-transparent focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-zinc-900 transition-colors"
+          className="flex items-center gap-1.5 min-w-0 flex-1 max-sm:basis-full sm:flex-none sm:w-64 lg:w-72 px-2.5 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-transparent focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-zinc-900 transition-colors"
         >
           <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0 pointer-events-none" />
           <input
+            ref={searchInputRef}
             value={nav.searchInput} onChange={(e) => nav.setSearchInput(e.target.value)}
             placeholder={nav.searchMode === 'semantic' ? '描述画面，如 海边日落...' : '搜文件名、地点、OCR文字、人名...'}
             className="flex-1 min-w-0 py-0.5 text-xs bg-transparent outline-none"
           />
-          {nav.searchInput && (
-            <button type="button" onClick={() => nav.setSearchInput('')} className="text-zinc-400 hover:text-zinc-600 shrink-0" aria-label="清空搜索">
+          {(nav.searchInput || mobileSearchOpen) && (
+            <button
+              type="button"
+              onClick={() => { nav.setSearchInput(''); setMobileSearchOpen(false); }}
+              className="text-zinc-400 hover:text-zinc-600 shrink-0"
+              aria-label="清空搜索"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           )}
@@ -305,7 +394,7 @@ export const TopBar: React.FC = () => {
 
         <button
           type="button" onClick={() => setMobileFiltersOpen((v) => !v)} aria-expanded={mobileFiltersOpen} aria-label="展开或收起筛选与视图选项"
-          className={`xl:hidden max-sm:order-1 flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+          className={`hidden sm:flex xl:hidden items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
             mobileFiltersOpen || activeFilterCount > 0
               ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
               : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
@@ -316,7 +405,7 @@ export const TopBar: React.FC = () => {
         </button>
 
         {catalog.canEdit && (
-          <button type="button" onClick={() => ov.openImport()} className="md:hidden px-2.5 py-1.5 rounded-xl text-xs font-medium bg-blue-600 text-white flex items-center gap-1">
+          <button type="button" onClick={() => ov.openImport()} className="hidden sm:flex md:hidden px-2.5 py-1.5 rounded-xl text-xs font-medium bg-blue-600 text-white items-center gap-1">
             <Upload className="w-3.5 h-3.5" />导入
           </button>
         )}
@@ -324,7 +413,7 @@ export const TopBar: React.FC = () => {
           <Download className="w-3.5 h-3.5" />导出
         </button>}
         {catalog.canEdit && (
-          <button type="button" onClick={catalog.scanAll} title="增量扫描新增照片" className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+          <button type="button" onClick={catalog.scanAll} title="增量扫描新增照片" className="hidden sm:inline-flex p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
             <RefreshCw className="w-4 h-4" />
           </button>
         )}

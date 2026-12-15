@@ -1,5 +1,5 @@
 import { selectionBatch } from '../../../server/src/exportSelection';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Download, FolderOutput, Package } from 'lucide-react';
 import { useAsyncAction, useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
@@ -47,10 +47,15 @@ export const ExportModal: React.FC<{
   const [localResult, setLocalResult] = useState<LocalExportResult | null>(null);
 
   const act = useAsyncAction('导出失败');
+  const exportAbortRef = useRef<AbortController | null>(null);
   const { browse, path: destPath, setPath: setDestPath, loadDir } = useHostDirBrowser(act.setError);
+
+  useEffect(() => () => { exportAbortRef.current?.abort(); }, []);
 
   useEffect(() => {
     if (!open || !target) return;
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
     setBatchIndex(0);
     setZipName(target.defaultZipName || '自己用的一个相册导出');
     act.clearError(); setLocalResult(null); setSubfolderName('');
@@ -60,6 +65,12 @@ export const ExportModal: React.FC<{
   }, [open, target, isAdmin]);
 
   if (!open || !target) return null;
+
+  const handleClose = () => {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    onClose();
+  };
 
   const multiple = batch && batch.count > 1;
   const archiveName = (zipName.trim() || '自己用的一个相册导出') + (multiple ? `-${batch.index + 1}-of-${batch.count}` : '');
@@ -72,15 +83,26 @@ export const ExportModal: React.FC<{
   });
 
   const handleDownloadZip = () => void act.run(async () => {
-    const res = await api.prepareZipExport(buildRequest({ zipName: archiveName }));
-    const a = document.createElement('a');
-    a.href = galleryReadUrl(res.downloadUrl);
-    a.download = `${archiveName}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    if (res.warnings?.length) act.setError('以下项目无法完整导出。' + res.warnings.join('、'));
-    else if (!multiple) onClose();
+    exportAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
+    try {
+      const res = await api.prepareZipExport(buildRequest({ zipName: archiveName }), ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      const a = document.createElement('a');
+      a.href = galleryReadUrl(res.downloadUrl);
+      a.download = `${archiveName}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (res.warnings?.length) act.setError('以下项目无法完整导出。' + res.warnings.join('、'));
+      else if (!multiple) onClose();
+    } catch (err) {
+      if (ctrl.signal.aborted || (err as Error).name === 'AbortError') return;
+      throw err;
+    } finally {
+      if (exportAbortRef.current === ctrl) exportAbortRef.current = null;
+    }
   });
 
   const handleLocalExport = () => {
@@ -89,12 +111,25 @@ export const ExportModal: React.FC<{
     const sub = subfolderName.trim().replace(/[\\/\0]/g, '');
     const finalDest = sub ? `${base.replace(/\/+$/, '')}/${sub}` : base;
     setLocalResult(null);
-    void act.run(async () => setLocalResult(await api.executeLocalExport(buildRequest({ destPath: finalDest, skipExisting }))));
+    void act.run(async () => {
+      exportAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      exportAbortRef.current = ctrl;
+      try {
+        const res = await api.executeLocalExport(buildRequest({ destPath: finalDest, skipExisting }), ctrl.signal);
+        if (!ctrl.signal.aborted) setLocalResult(res);
+      } catch (err) {
+        if (ctrl.signal.aborted || (err as Error).name === 'AbortError') return;
+        throw err;
+      } finally {
+        if (exportAbortRef.current === ctrl) exportAbortRef.current = null;
+      }
+    });
   };
 
   return (
     <ModalShell
-      open={open && Boolean(target)} onClose={onClose} onEscape={() => { if (!act.busy) onClose(); }}
+      open={open && Boolean(target)} onClose={handleClose} onEscape={handleClose}
       ariaLabel="导出照片与视频" title="导出照片与视频"
       subtitle={<span className="block truncate max-w-sm">范围：{target.label}</span>}
       icon={<FolderOutput className="w-5 h-5 text-indigo-500" />} maxWidthClass="max-w-xl"
@@ -158,7 +193,7 @@ export const ExportModal: React.FC<{
             </Field>
             <Notice tone="error">{act.error}</Notice>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={onClose} className={BTN_SECONDARY}>取消</button>
+              <button type="button" onClick={handleClose} className={BTN_SECONDARY}>{act.busy ? '取消准备' : '取消'}</button>
               <button type="button" disabled={act.busy} onClick={handleDownloadZip} className="px-5 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-1.5">
                 <Download className="w-3.5 h-3.5" />{act.busy ? '准备中...' : '生成并下载 ZIP'}
               </button>
@@ -191,7 +226,7 @@ export const ExportModal: React.FC<{
             )}
             <Notice tone="error">{act.error}</Notice>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={onClose} className={BTN_SECONDARY}>关闭</button>
+              <button type="button" onClick={handleClose} className={BTN_SECONDARY}>{act.busy ? '取消导出' : '关闭'}</button>
               <button type="button" disabled={act.busy || !destPath.trim()} onClick={handleLocalExport} className="px-5 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
                 {act.busy ? '正在导出...' : '立即导出到此目录'}
               </button>

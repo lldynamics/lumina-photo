@@ -125,17 +125,24 @@ export function mediaOriginalUrl(
   return galleryReadUrl(qs ? `${base}?${qs}` : base);
 }
 
+export type VideoQualityTier = 'original' | '1080' | '720';
+
 export function mediaVideoUrl(
   id: number,
   transcode = false,
   shareToken?: string,
   startSec?: number,
+  quality: VideoQualityTier = 'original',
 ): string {
   const base = shareToken
     ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/video`
     : `/api/media/${id}/video`;
-  if (!transcode) return galleryReadUrl(shareToken ? base : `${base}?access=2`);
+  const effectiveTranscode = transcode || quality !== 'original';
+  if (!effectiveTranscode) return galleryReadUrl(shareToken ? base : `${base}?access=2`);
   const qs = new URLSearchParams({ transcode: '1' });
+  if (quality !== 'original') {
+    qs.set('quality', quality);
+  }
   if (typeof startSec === 'number' && startSec > 0) {
     qs.set('start', startSec.toFixed(1));
   }

@@ -179,7 +179,7 @@ export const TimelineScrubberOverlays: React.FC<{
           role="tablist"
           aria-label="时间轴分组粒度"
           data-timeline-granularity-bar="true"
-          className="absolute bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-lg"
+          className="absolute bottom-[calc(4rem+env(safe-area-inset-bottom))] md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-lg"
         >
           {GRANULARITIES.map((opt) => {
             const active = activeGranularity === opt.id;

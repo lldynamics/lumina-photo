@@ -7,7 +7,7 @@ import React, {
   useState,
 } from 'react';
 import { Film } from 'lucide-react';
-import { api, buildFilterQuery } from '../lib/api';
+import { api, ApiHttpError, buildFilterQuery } from '../lib/api';
 import { computeJustifiedLayout } from '../lib/justifiedLayout';
 import type { TimelineGranularity } from '../lib/preferences';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
@@ -76,6 +76,7 @@ export interface VirtualTimelineProps {
   reloadToken: number;
   inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
@@ -85,6 +86,7 @@ export interface VirtualTimelineProps {
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
   onBucketsLoaded?: (buckets: TimelineBucket[], filter: MediaFilterParams, groupBy: 'month' | 'day') => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
+  onOrderedIdsChange?: (ids: ArrayLike<number>) => void;
   onTotalCountChange?: (total: number) => void;
   initialAnchor?: ViewportAnchor | null;
   onAnchorChange?: (anchor: ViewportAnchor | null) => void;
@@ -96,6 +98,7 @@ export interface VirtualTimelineProps {
   headerSlot?: React.ReactNode;
   shareToken?: string;
   staticItems?: MediaItem[];
+  onFolderLocked?: () => void;
 }
 
 const FALLBACK_PAGE_SIZE = 128;
@@ -163,6 +166,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   reloadToken,
   inlineMutation,
   selectedIds,
+  selectionModeOverride = false,
   keyboardSelectionEnabled = false,
   onToggleSelect,
   onSelectMultiple,
@@ -172,6 +176,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   onContextMenuTile,
   onBucketsLoaded,
   onLoadedItemsChange,
+  onOrderedIdsChange,
   onTotalCountChange,
   initialAnchor,
   onAnchorChange,
@@ -183,7 +188,11 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   headerSlot,
   shareToken,
   staticItems,
+  onFolderLocked,
 }) => {
+  const onFolderLockedRef = useRef(onFolderLocked);
+  onFolderLockedRef.current = onFolderLocked;
+  const lockedNotifiedFilterRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerWrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -236,6 +245,8 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const fetchGenRef = useRef(0);
   const filterAbortRef = useRef<AbortController | null>(null);
   const prevFilterKeyRef = useRef<string | null>(null);
+  const committedFilterKeyRef = useRef<string | null>(null);
+  const pendingResetScrollRef = useRef(false);
   const prevApiGroupByRef = useRef<'month' | 'day'>(apiGroupBy);
   const filterRef = useRef(filter);
   filterRef.current = filter;
@@ -544,16 +555,30 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     prevApiGroupByRef.current = apiGroupBy;
 
     if (isFilterChanged) {
+      pendingResetScrollRef.current = true;
       initialAnchorAppliedForFilterRef.current = null;
       pendingAnchorRef.current = null;
       pendingBucketJumpRef.current = null;
       staleMetaIdsRef.current.clear();
       missingMetaIdsRef.current.clear();
+      sharedSmallThumbCache.abortAllInFlight();
+      setSkeleton(null);
       setLoadingIndex(true);
       setItemsById(new Map());
       setFallbackPagesMap(new Map());
+      staleFallbackKeysRef.current.clear();
       fallbackMeasuredHeightsRef.current.clear();
-    } else if (!isYearView && fullLayout && skeleton && scrollRef.current) {
+    } else if (isGroupByChanged) {
+      setFallbackPagesMap(new Map());
+      staleFallbackKeysRef.current.clear();
+      fallbackMeasuredHeightsRef.current.clear();
+      if (!isYearView && fullLayout && skeleton && committedFilterKeyRef.current === filterKey && scrollRef.current) {
+        missingMetaIdsRef.current.clear();
+        if (!pendingAnchorRef.current && !pendingBucketJumpRef.current) {
+          pendingAnchorRef.current = captureViewportAnchor(fullLayout, skeleton.ids, Math.max(0, scrollRef.current.scrollTop - headerOffset));
+        }
+      }
+    } else if (!isYearView && fullLayout && skeleton && committedFilterKeyRef.current === filterKey && scrollRef.current) {
       missingMetaIdsRef.current.clear();
       if (!pendingAnchorRef.current && !pendingBucketJumpRef.current) {
         pendingAnchorRef.current = captureViewportAnchor(fullLayout, skeleton.ids, Math.max(0, scrollRef.current.scrollTop - headerOffset));
@@ -570,13 +595,29 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       .then((res) => {
         if (signal.aborted) return;
         timing.ready = true;
+        if (res.header.locked) {
+          firstThumb.current = null;
+          setSkeleton(res);
+          setItemsById(new Map());
+          setFallbackPagesMap(new Map());
+          setLoadingIndex(false);
+          const lockKey = `${filterKey}#${reloadToken}`;
+          if (lockedNotifiedFilterRef.current !== lockKey) {
+            lockedNotifiedFilterRef.current = lockKey;
+            onFolderLockedRef.current?.();
+          }
+          return;
+        }
+        lockedNotifiedFilterRef.current = null;
+        committedFilterKeyRef.current = filterKey;
         if (!res.header.totalCount) firstThumb.current = null;
         setSkeleton(res);
         onTotalCountChange?.(res.header.totalCount);
         onBucketsLoaded?.(res.header.buckets, activeFilter, apiGroupBy);
         setLoadingIndex(false);
 
-        if (isFilterChanged) {
+        if (pendingResetScrollRef.current) {
+          pendingResetScrollRef.current = false;
           if (!initialAnchorRef.current && scrollRef.current) applyScrollTop(0);
         } else if (!isGroupByChanged) {
           if (res.header.mode === 'full') {
@@ -590,6 +631,15 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       })
       .catch((err) => {
         if ((err as Error).name === 'AbortError' || signal.aborted) return;
+        if (err instanceof ApiHttpError && err.folderLocked) {
+          setLoadingIndex(false);
+          const lockKey = `${filterKey}#${reloadToken}`;
+          if (lockedNotifiedFilterRef.current !== lockKey) {
+            lockedNotifiedFilterRef.current = lockKey;
+            onFolderLockedRef.current?.();
+          }
+          return;
+        }
         setIndexError(true);
         console.error('Failed loading timeline skeleton:', err);
         setLoadingIndex(false);
@@ -639,7 +689,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   }, [fullLayout, skeleton, isFullSkeletonMode, canvasScrollTop, scrubberActive]);
 
   useEffect(() => {
-    if (staticItems || isYearView || !isFullSkeletonMode || !skeleton || !skeletonViewport) return;
+    if (staticItems || isYearView || !isFullSkeletonMode || !skeleton || !skeletonViewport || committedFilterKeyRef.current !== filterKey) return;
     const totalCount = skeleton.ids.length;
     if (totalCount === 0) return;
 
@@ -732,11 +782,20 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           if (useBatchThumbCache && res.items.length > 0) {
             sharedSmallThumbCache.requestBatch(
               res.items.map((it) => ({ id: it.id, mtimeMs: it.mtimeMs, timelineIndex: idToIndex.get(it.id) ?? centerIndex })),
+              { persist: !shareToken && !activeFilter.trashedOnly },
             );
           }
         })
         .catch((err) => {
           if (controller.signal.aborted || gen !== fetchGenRef.current) return;
+          if (err instanceof ApiHttpError && err.folderLocked) {
+            const lockKey = `${filterKey}#${reloadToken}`;
+            if (lockedNotifiedFilterRef.current !== lockKey) {
+              lockedNotifiedFilterRef.current = lockKey;
+              onFolderLockedRef.current?.();
+            }
+            return;
+          }
           if ((err as Error).name !== 'AbortError') {
             setPageError(true);
             console.warn('Failed fetching timeline items batch:', err);
@@ -761,7 +820,9 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       };
       appendThumbRange(visStart, visEnd);
       appendThumbRange(preStart, preEnd, visStart, visEnd);
-      if (thumbBatch.length > 0) sharedSmallThumbCache.requestBatch(thumbBatch);
+      if (thumbBatch.length > 0) {
+        sharedSmallThumbCache.requestBatch(thumbBatch, { persist: !shareToken && !activeFilter.trashedOnly });
+      }
     }
   }, [staticItems, isYearView, isFullSkeletonMode, skeleton, skeletonViewport, idToIndex, scrubberActive, isFastScrolling, useBatchThumbCache, retryPage]);
 
@@ -834,8 +895,11 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   );
   const visibleFallbackKeys = useMemo(() => visibleFallbackEntries.map((v) => v.key).join(','), [visibleFallbackEntries]);
 
+  const fallbackScrollMetaRef = useRef({ canvasScrollTop: 0, viewportHeight: 700, positions: fallbackBucketPositions });
+  fallbackScrollMetaRef.current = { canvasScrollTop, viewportHeight, positions: fallbackBucketPositions };
+
   useEffect(() => {
-    if (staticItems || isFullSkeletonMode || !visibleFallbackKeys || scrubberActive || isFastScrolling) return;
+    if (staticItems || isFullSkeletonMode || !visibleFallbackKeys || scrubberActive || isFastScrolling || committedFilterKeyRef.current !== filterKey) return;
     const keys = visibleFallbackKeys.split(',').filter(Boolean);
     const keepSet = new Set(keys);
     const activeFilter = filterRef.current;
@@ -863,8 +927,9 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             const next = new Map(prev);
             next.set(bKey, res.items);
             if (next.size > FALLBACK_MAX_CACHED_PAGES) {
-              const centerY = canvasScrollTop + viewportHeight / 2;
-              const posByKey = new Map(fallbackBucketPositions.map((bp) => [bp.key, bp.top + bp.height / 2]));
+              const { canvasScrollTop: curTop, viewportHeight: curVh, positions } = fallbackScrollMetaRef.current;
+              const centerY = curTop + curVh / 2;
+              const posByKey = new Map(positions.map((bp) => [bp.key, bp.top + bp.height / 2]));
               const evictable = Array.from(next.keys())
                 .filter((k) => !keepSet.has(k))
                 .sort((a, b) => Math.abs((posByKey.get(b) ?? 0) - centerY) - Math.abs((posByKey.get(a) ?? 0) - centerY));
@@ -879,13 +944,21 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         .catch((err) => {
           if (ctrl.signal.aborted || gen !== fetchGenRef.current) return;
           fallbackInFlightRef.current.delete(bKey);
+          if (err instanceof ApiHttpError && err.folderLocked) {
+            const lockKey = `${filterKey}#${reloadToken}`;
+            if (lockedNotifiedFilterRef.current !== lockKey) {
+              lockedNotifiedFilterRef.current = lockKey;
+              onFolderLockedRef.current?.();
+            }
+            return;
+          }
           if ((err as Error).name !== 'AbortError') {
             setPageError(true);
             console.warn(`Failed fetching fallback bucket ${bKey}:`, err);
           }
         });
     }
-  }, [staticItems, isFullSkeletonMode, visibleFallbackKeys, scrubberActive, isFastScrolling, retryPage, canvasScrollTop, viewportHeight, fallbackBucketPositions]);
+  }, [staticItems, isFullSkeletonMode, visibleFallbackKeys, scrubberActive, isFastScrolling, retryPage, filterKey, reloadToken]);
 
   const bucketSpans: ReadonlyArray<{ bucket: TimelineBucket; top: number; height: number }> = useMemo(
     () => (isFullSkeletonMode && fullLayout ? fullLayout.buckets : fallbackBucketPositions),
@@ -988,6 +1061,15 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
   const orderedLoadedItemsRef = useRef(orderedLoadedItems);
   orderedLoadedItemsRef.current = orderedLoadedItems;
+
+  useEffect(() => {
+    if (shareToken || !onOrderedIdsChange) return;
+    if (isFullSkeletonMode && skeleton) {
+      onOrderedIdsChange(skeleton.ids);
+    } else {
+      onOrderedIdsChange(orderedLoadedItems.map((it) => it.id));
+    }
+  }, [shareToken, onOrderedIdsChange, isFullSkeletonMode, skeleton, orderedLoadedItems]);
 
   const handleSelectTile = useCallback(
     (id: number, shiftKey: boolean) => {
@@ -1182,7 +1264,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     [viewportHeight, containerWidth],
   );
 
-  const selectionMode = selectedIds.size > 0;
+  const selectionMode = selectionModeOverride || selectedIds.size > 0;
   const selectedIdsRef = useRef(selectedIds);
   selectedIdsRef.current = selectedIds;
   const fullLayoutRef = useRef(fullLayout);

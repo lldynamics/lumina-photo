@@ -16,6 +16,42 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
   const [passcode, setPasscode] = useState('');
   const [lightboxId, setLightboxId] = useState<number | null>(null);
   const [lightboxItems, setLightboxItems] = useState<MediaItem[]>([]);
+  const lightboxHistoryPushedRef = useRef(false);
+  const closingLightboxBackRef = useRef(false);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (closingLightboxBackRef.current) {
+        closingLightboxBackRef.current = false;
+        lightboxHistoryPushedRef.current = false;
+        return;
+      }
+      if (lightboxHistoryPushedRef.current) {
+        lightboxHistoryPushedRef.current = false;
+        setLightboxId(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const openShareLightbox = useCallback((item: MediaItem, list: MediaItem[]) => {
+    setLightboxItems(list);
+    setLightboxId(item.id);
+    if (!lightboxHistoryPushedRef.current) {
+      lightboxHistoryPushedRef.current = true;
+      window.history.pushState({ luminaShareLightbox: true }, '');
+    }
+  }, []);
+
+  const closeShareLightbox = useCallback(() => {
+    setLightboxId(null);
+    if (lightboxHistoryPushedRef.current) {
+      lightboxHistoryPushedRef.current = false;
+      closingLightboxBackRef.current = true;
+      window.history.back();
+    }
+  }, []);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const unlockAct = useAsyncAction('验证失败');
@@ -64,7 +100,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
 
   if (error && !data) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center p-6 text-center bg-zinc-50 dark:bg-[#0f1115]">
+      <div className="min-h-dvh flex flex-col items-center justify-center p-6 text-center bg-zinc-50 dark:bg-[#0f1115]">
         <ImageIcon className="w-12 h-12 text-zinc-400 mb-3" />
         <div role="alert" className="text-base font-semibold">{error.message}</div>
         {error.retryable ? (
@@ -77,12 +113,12 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
   }
 
   if (!data) {
-    return <div className="min-h-screen flex items-center justify-center text-sm text-zinc-500">正在加载共享相册...</div>;
+    return <div className="min-h-dvh flex items-center justify-center text-sm text-zinc-500">正在加载共享相册...</div>;
   }
 
   if (data.requiresPasscode && !data.unlocked) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#0f1115]">
+      <div className="min-h-dvh flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#0f1115]">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -97,7 +133,9 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
             </div>
             <div>
               <h1 className="text-base font-semibold">{data.title}</h1>
-              <p className="text-xs text-zinc-500">共 {data.itemCount} 张照片/视频 · 请输入访问口令</p>
+              <p className="text-xs text-zinc-500">
+                {data.itemCount > 0 ? `共 ${data.itemCount} 张照片/视频 · 请输入访问口令` : '加密分享相册 · 请输入访问口令'}
+              </p>
             </div>
           </div>
 
@@ -119,8 +157,8 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-white dark:bg-[#0f1115]">
-      <header className="border-b border-zinc-200 dark:border-zinc-800 px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+    <div className="h-dvh flex flex-col bg-white dark:bg-[#0f1115]">
+      <header className="border-b border-zinc-200 dark:border-zinc-800 px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 flex flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0">
           <h1 className="text-base font-semibold truncate">{data.title}</h1>
           <div className="text-xs text-zinc-500">自己用的一个相册 局域网共享 · {data.itemCount} 项</div>
@@ -150,16 +188,16 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
       <VirtualTimeline
         key={data.page} filter={{}} density="standard" reloadToken={0} selectedIds={new Set()}
         onToggleSelect={() => {}} onSelectMultiple={() => {}}
-        onOpenLightbox={(item, list) => { setLightboxItems(list); setLightboxId(item.id); }}
+        onOpenLightbox={openShareLightbox}
         shareToken={token} staticItems={data.items}
       />
 
       {lightboxId !== null && (
-        <Lightbox items={lightboxItems} currentId={lightboxId} onClose={() => setLightboxId(null)} onChangeId={setLightboxId} onMutated={() => {}} onNotify={notify} shareToken={token} allowDownload={data.allowDownload} />
+        <Lightbox items={lightboxItems} currentId={lightboxId} onClose={closeShareLightbox} onChangeId={setLightboxId} onMutated={() => {}} onNotify={notify} shareToken={token} allowDownload={data.allowDownload} />
       )}
 
       {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium shadow-xl">
+        <div className="fixed bottom-[calc(1.5rem+env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] truncate px-4 py-2 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium shadow-xl">
           {toast}
         </div>
       )}

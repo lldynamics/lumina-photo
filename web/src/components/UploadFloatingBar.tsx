@@ -1,0 +1,231 @@
+import React from 'react';
+import {
+  AlertTriangle, CheckCircle2, HardDrive, Loader2, Maximize2, Pause, Play, StopCircle, X,
+} from 'lucide-react';
+import { useOverlay } from '../context/OverlayContext';
+import { useUploadQueue } from '../context/UploadQueueContext';
+import { formatBytes } from '../lib/format';
+
+function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return '';
+  if (seconds < 60) return `约 ${seconds} 秒`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return s > 0 ? `约 ${m} 分 ${s} 秒` : `约 ${m} 分钟`;
+}
+
+export const UploadFloatingBar: React.FC = () => {
+  const ov = useOverlay();
+  const q = useUploadQueue();
+
+  // Hide when ImportModal is visible
+  if (ov.importModal && !ov.settingsTab) return null;
+
+  const isLocalRunning = q.localJob?.status === 'running';
+  const isPaused = !q.uploading && q.paused && q.pendingFiles.length > 0;
+  const hasFailed = !q.uploading && !isPaused && q.failedItems.length > 0;
+  const hasRecentDone = !q.uploading && !isPaused && !isLocalRunning && !q.floatingDismissed && Boolean(q.lastOutcome && !q.lastOutcome.aborted);
+
+  if (!q.uploading && !isPaused && !isLocalRunning && !hasFailed && !hasRecentDone) return null;
+
+  const openModal = () => ov.openImport();
+
+  if (q.uploading && q.progress) {
+    const speed = q.progress.bytesPerSec > 1024 ? `${formatBytes(q.progress.bytesPerSec)}/s` : '';
+    const eta = formatEta(q.progress.etaSeconds);
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-84 max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 space-y-2 text-xs"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
+            <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-zinc-900 dark:text-zinc-100 truncate">{q.progress.detail}</div>
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center gap-2 tabular-nums flex-wrap">
+                <span>{q.progress.percent}%</span>
+                {speed && <span>{speed}</span>}
+                {eta && <span>剩余 {eta}</span>}
+                {q.queuedFiles.length > 0 && (
+                  <span className="text-blue-600 dark:text-blue-400">+{q.queuedFiles.length} 排队</span>
+                )}
+              </div>
+            </div>
+          </button>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={q.pauseUpload}
+              title="暂停上传（保留已传分片，可随时续传）"
+              className="p-1.5 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 text-zinc-500 hover:text-amber-600"
+            >
+              <Pause className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={openModal}
+              title="展开导入详情"
+              className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={q.cancelUpload}
+              title="停止上传并清理临时分片"
+              className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+        <div className="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+          <div
+            className="h-full bg-blue-600 transition-all duration-200"
+            style={{ width: `${q.progress.percent}%` }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (isPaused) {
+    return (
+      <div
+        role="status"
+        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-blue-200 dark:border-blue-500/40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
+      >
+        <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
+          <Pause className="w-4 h-4 text-blue-600 shrink-0" />
+          <div className="min-w-0">
+            <div className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+              上传已暂停 · 剩余 {q.pendingFiles.length} 项
+            </div>
+            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">已传分片已保留，点击一键续传</div>
+          </div>
+        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => void q.resumeUpload()}
+            title="继续断点续传"
+            className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium inline-flex items-center gap-1"
+          >
+            <Play className="w-3 h-3" />继续
+          </button>
+          <button
+            type="button"
+            onClick={q.clearPending}
+            title="清空队列"
+            className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-400 hover:text-rose-500"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (isLocalRunning && q.localJob) {
+    const pct = q.localJob.total > 0 ? Math.min(99, Math.round((q.localJob.processed / q.localJob.total) * 100)) : 5;
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 space-y-2 text-xs"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
+            <HardDrive className="w-4 h-4 text-blue-600 animate-pulse shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                {q.localCancelling
+                  ? '正在停止本地导入…'
+                  : q.localJob.phase === 'discovering'
+                    ? '正在扫描本地导入目录…'
+                    : `本地导入中 (${q.localJob.processed}/${q.localJob.total})`}
+              </div>
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                {q.localJob.currentFile || `新增 ${q.localJob.importedCount} · 重复 ${q.localJob.duplicateCount}`}
+              </div>
+            </div>
+            <span className="tabular-nums font-medium text-blue-600 dark:text-blue-400">{pct}%</span>
+          </button>
+          <button
+            type="button"
+            disabled={q.localCancelling}
+            onClick={() => void q.cancelLocalImportJob()}
+            title="停止本地导入"
+            className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600 disabled:opacity-40 shrink-0"
+          >
+            <StopCircle className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div className="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+          <div className="h-full bg-blue-600 transition-all duration-200" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    );
+  }
+
+  if (hasFailed) {
+    return (
+      <div
+        role="status"
+        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
+      >
+        <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <div className="min-w-0">
+            <div className="font-medium text-amber-950 dark:text-amber-200 truncate">
+              有 {q.failedItems.length} 项上传失败
+            </div>
+            <div className="text-[11px] text-amber-700 dark:text-amber-300/80">点击展开并一键仅重试失败项</div>
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={() => q.setFloatingDismissed(true)}
+          aria-label="关闭提示"
+          className="p-1 rounded-lg hover:bg-amber-200/50 dark:hover:bg-zinc-800 text-amber-700 dark:text-zinc-400"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  if (hasRecentDone && q.lastOutcome) {
+    const r = q.lastOutcome.result;
+    return (
+      <div
+        role="status"
+        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-emerald-200 dark:border-emerald-500/40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
+      >
+        <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
+          <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+          <div className="min-w-0">
+            <div className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+              导入完成：新增 {r.importedCount} 项
+            </div>
+            <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+              {r.duplicateCount > 0 ? `已跳过重复 ${r.duplicateCount} 项` : `共 ${formatBytes(r.importedBytes)}`} · 点击查看详情
+            </div>
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={() => q.setFloatingDismissed(true)}
+          aria-label="关闭提示"
+          className="p-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-400"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return null;
+};

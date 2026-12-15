@@ -90,8 +90,11 @@ export const BackupRestoreModal: React.FC<{
         await loadSummary();
         onNotify('已合并元数据并保存合并前快照');
       }
-    } catch (err) { act.setError((err as Error).message); }
-    finally { setRestoringTarget(null); }
+    } catch (err) {
+      if ((err as Error).message === '已取消恢复') onNotify('已取消备份恢复');
+      else act.setError((err as Error).message);
+    }
+    finally { setRestoringTarget(null); setCancelling(false); }
   };
 
   const statCards = summary ? [
@@ -139,20 +142,28 @@ export const BackupRestoreModal: React.FC<{
               <Upload className="w-3.5 h-3.5 text-blue-500" />上传 .zip 预览
             </button>
             <button type="button" disabled={creating || !!restoringTarget || backupProgress?.active} onClick={() => void handleCreate()} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1.5 disabled:opacity-50">
-              <Plus className="w-3.5 h-3.5" />{creating || backupProgress?.active ? '正在创建整理数据备份...' : '创建整理数据备份'}
+              <Plus className="w-3.5 h-3.5" />{creating || (backupProgress?.active && backupProgress.mode !== 'restore') ? '正在创建整理数据备份...' : '创建整理数据备份'}
             </button>
-            {(creating || backupProgress?.active) && (
+            {(creating || restoringTarget !== null || backupProgress?.active) && (
               <button
-                type="button" disabled={cancelling || !backupProgress?.active} className="px-3 py-2 rounded-xl border border-emerald-500 font-medium disabled:opacity-50"
+                type="button" disabled={cancelling || (!backupProgress?.active && !restoringTarget)} className="px-3 py-2 rounded-xl border border-emerald-500 font-medium disabled:opacity-50"
                 onClick={async () => { setCancelling(true); try { await api.cancelBackup(); } catch (err) { act.setError((err as Error).message); setCancelling(false); } }}
               >
-                {cancelling ? '正在取消...' : '取消备份'}
+                {cancelling ? '正在取消...' : (restoringTarget || backupProgress?.mode === 'restore') ? '取消合并' : '取消备份'}
               </button>
             )}
           </div>
-          {(creating || backupProgress?.active) && (
+          {(creating || restoringTarget !== null || backupProgress?.active) && (
             <div role="status" className="w-full text-emerald-800 dark:text-emerald-200">
-              {backupProgress?.phase === 'fingerprinting' ? `校验原文件 ${backupProgress.done} / ${backupProgress.total}` : backupProgress?.phase === 'packing' ? '正在打包整理数据' : '正在准备数据库快照'}
+              {backupProgress?.phase === 'matching'
+                ? `核对照片指纹 ${backupProgress.done} / ${backupProgress.total}`
+                : backupProgress?.phase === 'restoring'
+                  ? '正在解压并校验备份数据库'
+                  : backupProgress?.phase === 'fingerprinting'
+                    ? `校验原文件 ${backupProgress.done} / ${backupProgress.total}`
+                    : backupProgress?.phase === 'packing'
+                      ? '正在打包整理数据'
+                      : '正在准备数据库快照'}
             </div>
           )}
         </div>

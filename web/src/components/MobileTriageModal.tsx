@@ -8,7 +8,7 @@ import { api } from '../lib/api';
 import { flattenFolderTrees } from '../lib/folderTree';
 import {
   formatCaptureDate, formatDuration, mediaLiveVideoUrl,
-  mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl,
+  mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl, type VideoQualityTier,
 } from '../lib/format';
 import {
   loadRecentFolderKeys, recordRecentFolderKey, resolveRecentFolders, resolveTriageSwipe,
@@ -29,6 +29,7 @@ interface MobileTriageModalProps {
   ) => Promise<void>;
   onCreateFolderAlbum: (libraryId: number, parentPath: string, name: string) => Promise<string | null>;
   onNotify: (msg: string) => void;
+  defaultVideoQuality?: VideoQualityTier;
 }
 
 type UndoEntry =
@@ -39,7 +40,7 @@ type UndoEntry =
   | { kind: 'skip'; item: MediaItem };
 
 export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
-  open, filter, folderTrees, onClose, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify,
+  open, filter, folderTrees, onClose, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify, defaultVideoQuality = 'original',
 }) => {
   const [queue, setQueue] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -51,9 +52,11 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [ratingOpen, setRatingOpen] = useState(false);
   const [moveSheetOpen, setMoveSheetOpen] = useState(false);
+  const [moveSheetDragY, setMoveSheetDragY] = useState(0);
+  const moveSheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
   const [playingLive, setPlayingLive] = useState(false);
   const [liveTranscode, setLiveTranscode] = useState(false);
-  const [videoTranscode, setVideoTranscode] = useState(false);
+  const [videoTranscode, setVideoTranscode] = useState(defaultVideoQuality !== 'original');
   const [lgLoaded, setLgLoaded] = useState(false);
   const [lgFailed, setLgFailed] = useState(false);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
@@ -65,6 +68,8 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const seenIdsRef = useRef<Set<number>>(new Set());
   const fetchingMoreRef = useRef(false);
   const mutatedRef = useRef(false);
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
   const sessionFilterRef = useRef(filter);
   const latestFilterRef = useRef(filter);
   latestFilterRef.current = filter;
@@ -131,7 +136,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setMoveSheetOpen(false);
     setPlayingLive(false);
     setLiveTranscode(false);
-    setVideoTranscode(false);
+    setVideoTranscode(defaultVideoQuality !== 'original');
     setDragOffset({ x: 0, y: 0 });
     mutatedRef.current = false;
     bucketsRef.current = [];
@@ -175,16 +180,33 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   useEffect(() => {
     setPlayingLive(false);
     setLiveTranscode(false);
-    setVideoTranscode(false);
+    setVideoTranscode(defaultVideoQuality !== 'original');
     setRatingOpen(false);
     setLgLoaded(false);
     setLgFailed(false);
   }, [currentItem?.id]);
 
   const handleClose = useCallback(() => {
-    if (mutatedRef.current) onChanged();
+    if (mutatedRef.current) {
+      mutatedRef.current = false;
+      onChangedRef.current();
+    }
     onClose();
-  }, [onChanged, onClose]);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!open && mutatedRef.current) {
+      mutatedRef.current = false;
+      onChangedRef.current();
+    }
+  }, [open]);
+
+  useEffect(() => () => {
+    if (mutatedRef.current) {
+      mutatedRef.current = false;
+      onChangedRef.current();
+    }
+  }, []);
 
   const pushUndo = (entry: UndoEntry) => setUndoStack((prev) => [...prev.slice(-29), entry]);
   const advanceQueue = () => setQueue((prev) => prev.slice(1));
@@ -276,9 +298,17 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   };
 
   useEffect(() => {
-    if (!open || moveSheetOpen) return;
+    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (moveSheetOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setMoveSheetDragY(0);
+          setMoveSheetOpen(false);
+        }
+        return;
+      }
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
       if (e.key === 'Escape') { e.preventDefault(); handleClose(); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); void handleOrganizeKeep(); }
@@ -414,8 +444,8 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
             >
               {currentItem.mediaType === 'video' ? (
                 <video
-                  key={`triage-video-${currentItem.id}-${videoTranscode ? 'tr' : 'raw'}`}
-                  src={mediaVideoUrl(currentItem.id, videoTranscode)}
+                  key={`triage-video-${currentItem.id}-${videoTranscode ? 'tr' : 'raw'}-${defaultVideoQuality}`}
+                  src={mediaVideoUrl(currentItem.id, videoTranscode || defaultVideoQuality !== 'original', undefined, undefined, defaultVideoQuality)}
                   poster={mediaThumbLgUrl(currentItem.id, undefined, currentItem.mtimeMs)}
                   onError={() => { if (!videoTranscode) setVideoTranscode(true); }}
                   controls playsInline className="max-w-full max-h-full object-contain rounded-xl"
@@ -491,13 +521,43 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       )}
 
       {moveSheetOpen && currentItem && (
-        <div className="fixed inset-0 z-55 bg-black/60 backdrop-blur-xs flex flex-col justify-end" onClick={() => setMoveSheetOpen(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="rounded-t-3xl bg-zinc-900 border-t border-zinc-800 max-h-[75vh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
-              <span className="text-sm font-semibold">移入相册目录并标记已整理</span>
-              <button type="button" onClick={() => setMoveSheetOpen(false)} className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-400">
-                <X className="w-4 h-4" />
-              </button>
+        <div className="fixed inset-0 z-55 bg-black/60 backdrop-blur-xs flex flex-col justify-end" onClick={() => { setMoveSheetDragY(0); setMoveSheetOpen(false); }}>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={moveSheetDragY > 0 ? { transform: `translateY(${moveSheetDragY}px)` } : undefined}
+            className={`rounded-t-3xl bg-zinc-900 border-t border-zinc-800 max-h-[75vh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] ${moveSheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+          >
+            <div
+              onTouchStart={(e) => {
+                if (e.touches.length !== 1) return;
+                moveSheetSwipeRef.current = { y: e.touches[0].clientY, active: true };
+              }}
+              onTouchMove={(e) => {
+                const start = moveSheetSwipeRef.current;
+                if (!start?.active || e.touches.length !== 1) return;
+                setMoveSheetDragY(Math.max(0, e.touches[0].clientY - start.y));
+              }}
+              onTouchEnd={() => {
+                const dy = moveSheetDragY;
+                moveSheetSwipeRef.current = null;
+                setMoveSheetDragY(0);
+                if (dy > 75) setMoveSheetOpen(false);
+              }}
+              onTouchCancel={() => {
+                moveSheetSwipeRef.current = null;
+                setMoveSheetDragY(0);
+              }}
+              className="shrink-0 touch-none"
+            >
+              <div className="flex justify-center pt-2 pb-1">
+                <span className="w-10 h-1 rounded-full bg-zinc-700" />
+              </div>
+              <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-800">
+                <span className="text-sm font-semibold">移入相册目录并标记已整理</span>
+                <button type="button" onClick={() => setMoveSheetOpen(false)} className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-400">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <div className="overflow-y-auto p-4 text-xs">
               <FolderTargetPickerContent

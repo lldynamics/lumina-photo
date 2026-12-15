@@ -38,7 +38,6 @@ export const AiCenterModal: React.FC<{
   embedded?: boolean;
 }> = ({ open, status, onClose, onStatusUpdated, onNotify, onChanged, userRole = 'admin', isAdmin: isAdminProp, embedded = false }) => {
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const canEdit = userRole !== 'viewer';
   const isAdmin = isAdminProp ?? userRole === 'admin';
   if (!open) return null;
 
@@ -97,7 +96,7 @@ export const AiCenterModal: React.FC<{
             <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">后台闲时智能索引</div>
             <div className="text-xs text-zinc-600 dark:text-zinc-300">推荐先启动 OCR 与人脸扫描（内置模型无需等待下载），再开启语义搜图</div>
           </div>
-          {canEdit && (anyRunning ? (
+          {isAdmin ? (anyRunning ? (
             <button type="button" disabled={busyKey !== null} onClick={() => void runAction('stop-all', () => api.stopAiTask('all'), '已暂停全部本地 AI 任务')} className="px-4 py-2 rounded-xl text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white flex items-center gap-1.5 shadow-xs disabled:opacity-60">
               <Pause className="w-3.5 h-3.5" />暂停全部任务
             </button>
@@ -105,7 +104,11 @@ export const AiCenterModal: React.FC<{
             <button type="button" disabled={busyKey !== null} onClick={() => void runAction('start-all', () => api.startAiTask('all'), '已在后台启动全部本地 AI 索引')} className="px-4 py-2 rounded-xl text-xs font-medium bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 shadow-xs disabled:opacity-60">
               <Play className="w-3.5 h-3.5" />一键开启全部本地 AI
             </button>
-          ))}
+          )) : (
+            <span className="text-[11px] px-2.5 py-1 rounded-full bg-white/70 dark:bg-zinc-900/70 border border-indigo-200/70 dark:border-indigo-500/30 text-zinc-500 dark:text-zinc-400">
+              由管理员控制全库 AI 索引
+            </span>
+          )}
         </div>
 
         {isAdmin && (
@@ -241,7 +244,7 @@ export const AiCenterModal: React.FC<{
                     <p className="text-xs text-zinc-500 dark:text-zinc-400">{card.subtitle}</p>
                   </div>
 
-                  {canEdit && (
+                  {isAdmin && (
                     <div className="flex items-center gap-1.5 shrink-0">
                       {task?.running ? (
                         <button type="button" disabled={busyKey !== null} onClick={() => void runAction(`stop-${card.key}`, () => api.stopAiTask(card.key))} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-100 text-amber-800 hover:bg-amber-200 dark:bg-amber-500/20 dark:text-amber-300 flex items-center gap-1">
@@ -252,7 +255,7 @@ export const AiCenterModal: React.FC<{
                           <Play className="w-3.5 h-3.5" />{task && task.pending === 0 && total > 0 ? '检查增量' : '开始索引'}
                         </button>
                       )}
-                      {isAdmin && !task?.running && processed > 0 && (
+                      {!task?.running && processed > 0 && (
                         <button type="button" disabled={busyKey !== null} title="清空此引擎记录并重新扫描全部照片" onClick={() => void runAction(`reindex-${card.key}`, () => api.startAiTask(card.key, true), '已重置并重新启动索引')} className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                           <RefreshCw className="w-3.5 h-3.5" />
                         </button>

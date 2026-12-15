@@ -27,15 +27,15 @@ const ASPECT_PRESETS: Array<{ key: AspectPresetKey; label: string; ratio: number
   { key: '9:16', label: '9:16', ratio: 9 / 16 },
 ];
 
-const RESIZE_HANDLES: Array<{ handle: DragHandle; cls: string }> = [
-  { handle: 'nw', cls: '-left-2 -top-2 w-4 h-4 cursor-nwse-resize' },
-  { handle: 'ne', cls: '-right-2 -top-2 w-4 h-4 cursor-nesw-resize' },
-  { handle: 'se', cls: '-right-2 -bottom-2 w-4 h-4 cursor-nwse-resize' },
-  { handle: 'sw', cls: '-left-2 -bottom-2 w-4 h-4 cursor-nesw-resize' },
-  { handle: 'n', cls: 'left-1/2 -translate-x-1/2 -top-1.5 w-6 h-3 cursor-ns-resize' },
-  { handle: 's', cls: 'left-1/2 -translate-x-1/2 -bottom-1.5 w-6 h-3 cursor-ns-resize' },
-  { handle: 'w', cls: 'top-1/2 -translate-y-1/2 -left-1.5 w-3 h-6 cursor-ew-resize' },
-  { handle: 'e', cls: 'top-1/2 -translate-y-1/2 -right-1.5 w-3 h-6 cursor-ew-resize' },
+const RESIZE_HANDLES: Array<{ handle: DragHandle; hitCls: string; visCls: string }> = [
+  { handle: 'nw', hitCls: '-left-5 -top-5 w-11 h-11 cursor-nwse-resize', visCls: 'w-4 h-4' },
+  { handle: 'ne', hitCls: '-right-5 -top-5 w-11 h-11 cursor-nesw-resize', visCls: 'w-4 h-4' },
+  { handle: 'se', hitCls: '-right-5 -bottom-5 w-11 h-11 cursor-nwse-resize', visCls: 'w-4 h-4' },
+  { handle: 'sw', hitCls: '-left-5 -bottom-5 w-11 h-11 cursor-nesw-resize', visCls: 'w-4 h-4' },
+  { handle: 'n', hitCls: 'left-1/2 -translate-x-1/2 -top-5 w-12 h-10 cursor-ns-resize', visCls: 'w-6 h-2.5' },
+  { handle: 's', hitCls: 'left-1/2 -translate-x-1/2 -bottom-5 w-12 h-10 cursor-ns-resize', visCls: 'w-6 h-2.5' },
+  { handle: 'w', hitCls: 'top-1/2 -translate-y-1/2 -left-5 w-10 h-12 cursor-ew-resize', visCls: 'w-2.5 h-6' },
+  { handle: 'e', hitCls: 'top-1/2 -translate-y-1/2 -right-5 w-10 h-12 cursor-ew-resize', visCls: 'w-2.5 h-6' },
 ];
 
 const FULL_CROP: PhotoCropRect = { x: 0, y: 0, width: 1, height: 1 };
@@ -326,7 +326,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
 
   return (
     <div className="absolute inset-0 z-30 bg-zinc-950/95 flex flex-col select-none">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-white/10 bg-zinc-900/90">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 border-b border-white/10 bg-zinc-900/90">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -441,14 +441,16 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
               <div
                 key={h.handle}
                 onPointerDown={(e) => startDrag(h.handle, e)}
-                className={`absolute bg-white rounded-xs shadow border border-zinc-900 ${h.cls}`}
-              />
+                className={`absolute flex items-center justify-center touch-none ${h.hitCls}`}
+              >
+                <span className={`block bg-white rounded-xs shadow border border-zinc-900 pointer-events-none ${h.visCls}`} />
+              </div>
             ))}
           </div>
         </div>
       </div>
 
-      <div className="px-4 py-3 border-t border-white/10 bg-zinc-900/95 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs">
+      <div className="px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-zinc-900/95 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs">
         <div className="flex flex-wrap items-center justify-center gap-1.5">
           <span className="text-[11px] text-zinc-400 mr-1">比例:</span>
           {ASPECT_PRESETS.map((preset) => (

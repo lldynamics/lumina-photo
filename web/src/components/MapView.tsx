@@ -35,6 +35,7 @@ export const MapView: React.FC<{
   reloadToken: number;
   inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
   basemap?: MapBasemapMode;
   customTileUrl?: string;
@@ -45,15 +46,16 @@ export const MapView: React.FC<{
   onReplaceSelection?: (ids: Set<number>) => void;
   onClearSelection?: () => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
+  onOrderedIdsChange?: (ids: ArrayLike<number>) => void;
   onBucketsLoaded?: VirtualTimelineProps['onBucketsLoaded'];
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
   onTotalCountChange?: (total: number) => void;
 }> = ({
-  onExportFilter, baseFilter, density, reloadToken, inlineMutation, selectedIds,
+  onExportFilter, baseFilter, density, reloadToken, inlineMutation, selectedIds, selectionModeOverride = false,
   keyboardSelectionEnabled = true, basemap = 'offline', customTileUrl = '',
   onChangeBasemap, onOpenMapSettings, onToggleSelect, onSelectMultiple,
-  onReplaceSelection, onClearSelection, onLoadedItemsChange, onOpenLightbox,
+  onReplaceSelection, onClearSelection, onLoadedItemsChange, onOrderedIdsChange, onOpenLightbox,
   onBucketsLoaded, onContextMenuTile, onTotalCountChange,
 }) => {
   const [data, setData] = useState<LocationsSummaryResponse | null>(null);
@@ -69,6 +71,12 @@ export const MapView: React.FC<{
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const [viewportSize, setViewportSize] = useState({ width: 920, height: 420 });
   const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, origCenterWorldX: 0, origCenterWorldY: 0 });
+  const pinchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    anchorLat: number;
+    anchorLng: number;
+  } | null>(null);
 
   useEffect(() => {
     const el = mapContainerRef.current;
@@ -111,20 +119,51 @@ export const MapView: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilter]);
 
-  const maxPointCount = useMemo(
-    () => (data && data.points.length > 0 ? Math.max(...data.points.map((p) => p.count)) : 1),
-    [data],
-  );
+  const [viewportClusters, setViewportClusters] = useState<{ points: GpsPointCluster[]; totalInView: number; cellDeg: number } | null>(null);
   const viewportBounds = useMemo(
     () => computeViewportBounds(center.lat, center.lng, zoom, viewportSize.width, viewportSize.height),
     [center.lat, center.lng, zoom, viewportSize.width, viewportSize.height],
   );
+
+  // Fetch zoom-adaptive viewport clusters so regions outside global top-500 are always visible and drillable.
+  useEffect(() => {
+    if (!data || data.totalWithGps === 0) {
+      setViewportClusters(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      api
+        .getLocationClusters({
+          minLat: viewportBounds.minLat,
+          maxLat: viewportBounds.maxLat,
+          minLng: viewportBounds.minLng,
+          maxLng: viewportBounds.maxLng,
+          zoom,
+        }, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) setViewportClusters(res);
+        })
+        .catch(() => {});
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [data, reloadToken, viewportBounds.minLat, viewportBounds.maxLat, viewportBounds.minLng, viewportBounds.maxLng, zoom]);
+
+  const activePoints = viewportClusters?.points ?? data?.points ?? [];
+  const maxPointCount = useMemo(
+    () => (activePoints.length > 0 ? Math.max(...activePoints.map((p) => p.count)) : 1),
+    [activePoints],
+  );
   const inViewPhotoCount = useMemo(() => {
+    if (viewportClusters) return viewportClusters.totalInView;
     if (!data) return 0;
     let sum = 0;
     for (const pt of data.points) if (isPointInBounds(pt.lat, pt.lng, viewportBounds)) sum += pt.count;
     return sum;
-  }, [data, viewportBounds]);
+  }, [viewportClusters, data, viewportBounds]);
 
   const visibleTiles = useMemo(
     () => (basemap === 'offline' ? [] : getVisibleTiles(center.lat, center.lng, zoom, viewportSize.width, viewportSize.height)),
@@ -214,9 +253,9 @@ export const MapView: React.FC<{
         </div>
         <VirtualTimeline
           filter={timelineFilter} density={density} reloadToken={reloadToken} inlineMutation={inlineMutation}
-          selectedIds={selectedIds} keyboardSelectionEnabled={keyboardSelectionEnabled}
+          selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}
-          onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange}
+          onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
           onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded} onContextMenuTile={onContextMenuTile}
           onTotalCountChange={onTotalCountChange}
           emptyTitle={activeFilter.kind === 'city' ? `「${activeFilter.locationName}」暂无符合当前筛选条件的照片` : '当前地图视野内暂无符合筛选条件的带 GPS 照片'}
@@ -234,7 +273,7 @@ export const MapView: React.FC<{
   ];
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-20 space-y-5">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -295,13 +334,41 @@ export const MapView: React.FC<{
           ref={mapContainerRef}
           className={`h-[340px] sm:h-[430px] w-full relative overflow-hidden select-none touch-none ${dragRef.current.active ? 'cursor-grabbing' : 'cursor-grab'} ${isLightBasemap ? 'bg-[#aad3df]' : 'bg-[#0b1220]'}`}
           onDoubleClick={(e) => zoomAtPoint(1.2, e.clientX, e.clientY)}
+          onTouchStart={(e) => {
+            if (e.touches.length === 2 && mapContainerRef.current) {
+              dragRef.current.active = false;
+              const rect = mapContainerRef.current.getBoundingClientRect();
+              const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left;
+              const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top;
+              const dist = Math.max(10, Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY));
+              const cWorld = latLngToWorldPx(center.lat, center.lng, zoom);
+              const anchor = worldPxToLatLng(cWorld.x + (midX - rect.width / 2), cWorld.y + (midY - rect.height / 2), zoom);
+              pinchRef.current = { startDist: dist, startZoom: zoom, anchorLat: anchor.lat, anchorLng: anchor.lng };
+            }
+          }}
+          onTouchMove={(e) => {
+            if (e.touches.length === 2 && pinchRef.current && mapContainerRef.current) {
+              const pr = pinchRef.current;
+              const rect = mapContainerRef.current.getBoundingClientRect();
+              const dist = Math.max(10, Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY));
+              const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left;
+              const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top;
+              const nextZoom = Math.max(MIN_MAP_ZOOM, Math.min(MAX_MAP_ZOOM, Number((pr.startZoom + Math.log2(dist / pr.startDist)).toFixed(2))));
+              const anchorNew = latLngToWorldPx(pr.anchorLat, pr.anchorLng, nextZoom);
+              const nextCenter = worldPxToLatLng(anchorNew.x - (midX - rect.width / 2), anchorNew.y - (midY - rect.height / 2), nextZoom);
+              setZoom(nextZoom);
+              setCenter({ lat: clampLat(nextCenter.lat), lng: nextCenter.lng });
+            }
+          }}
+          onTouchEnd={(e) => { if (e.touches.length < 2) pinchRef.current = null; }}
+          onTouchCancel={() => { pinchRef.current = null; }}
           onPointerDown={(e) => {
-            if (e.button !== 0) return;
+            if (e.button !== 0 || pinchRef.current) return;
             const cWorld = latLngToWorldPx(center.lat, center.lng, zoom);
             dragRef.current = { active: true, moved: false, startX: e.clientX, startY: e.clientY, origCenterWorldX: cWorld.x, origCenterWorldY: cWorld.y };
           }}
           onPointerMove={(e) => {
-            if (!dragRef.current.active) return;
+            if (!dragRef.current.active || pinchRef.current) return;
             const dx = e.clientX - dragRef.current.startX;
             const dy = e.clientY - dragRef.current.startY;
             if (Math.hypot(dx, dy) > 4) dragRef.current.moved = true;
@@ -347,7 +414,7 @@ export const MapView: React.FC<{
           )}
 
           <div className="absolute inset-0 pointer-events-none">
-            {(data?.points ?? []).map((pt) => {
+            {activePoints.map((pt) => {
               const pos = latLngToViewportPx(pt.lat, pt.lng, center.lat, center.lng, zoom, viewportSize.width, viewportSize.height);
               if (pos.x < -40 || pos.x > viewportSize.width + 40 || pos.y < -40 || pos.y > viewportSize.height + 40) return null;
               const size = Math.round(22 + Math.sqrt(pt.count / maxPointCount) * 18);
@@ -361,12 +428,17 @@ export const MapView: React.FC<{
                     e.stopPropagation();
                     if (dragRef.current.moved) return;
                     if (zoom < 7 && pt.count > 1) { setCenter({ lat: pt.lat, lng: pt.lng }); setZoom(Math.min(11, zoom + 3)); }
-                    else if (pt.locationName) setActiveFilter({ kind: 'city', locationName: pt.locationName });
                     else {
-                      const span = Math.max(0.08, 1.8 / Math.pow(2, zoom - 3));
+                      // Filter by the cluster's actual lat/lng bounding cell so photos without or with differing location_name are included accurately.
+                      const cellHalf = Math.max(0.01, (viewportClusters?.cellDeg ?? 0.1) * 0.65);
                       setActiveFilter({
                         kind: 'bounds',
-                        bounds: { minLat: Math.max(-90, pt.lat - span), maxLat: Math.min(90, pt.lat + span), minLng: Math.max(-180, pt.lng - span), maxLng: Math.min(180, pt.lng + span) },
+                        bounds: {
+                          minLat: Math.max(-90, pt.lat - cellHalf),
+                          maxLat: Math.min(90, pt.lat + cellHalf),
+                          minLng: Math.max(-180, pt.lng - cellHalf),
+                          maxLng: Math.min(180, pt.lng + cellHalf),
+                        },
                         estimatedCount: pt.count,
                       });
                     }
@@ -440,7 +512,7 @@ export const MapView: React.FC<{
 
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
             {filteredCities.map((city) => {
-              const matchingPoint = data.points.find((p) => p.locationName === city.locationName);
+              const hasCoords = city.avgLat !== null && city.avgLng !== null;
               return (
                 <div key={city.locationName} className="group relative rounded-2xl overflow-hidden border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-emerald-400 transition-all shadow-2xs">
                   <button type="button" onClick={() => setActiveFilter({ kind: 'city', locationName: city.locationName })} className="w-full text-left">
@@ -458,11 +530,11 @@ export const MapView: React.FC<{
                       <span className="text-xs font-medium truncate">{city.locationName}</span>
                     </div>
                   </button>
-                  {matchingPoint && (
+                  {hasCoords && (
                     <button
                       type="button" title="在地图上定位此城市"
                       onClick={() => {
-                        setCenter({ lat: matchingPoint.lat, lng: matchingPoint.lng }); setZoom(9);
+                        setCenter({ lat: city.avgLat!, lng: city.avgLng! }); setZoom(9);
                         mapContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
                       }}
                       className="absolute bottom-2 right-2 p-1 rounded-lg text-zinc-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"

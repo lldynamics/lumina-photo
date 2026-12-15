@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Check, Eye, EyeOff, Merge, Pencil, Play, RefreshCw, SlidersHorizontal, User, Users,
 } from 'lucide-react';
@@ -17,12 +17,14 @@ export const PeopleView: React.FC<{
   reloadToken: number;
   inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection: (ids: Set<number>) => void;
   onClearSelection?: () => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
+  onOrderedIdsChange?: (ids: ArrayLike<number>) => void;
   onBucketsLoaded?: VirtualTimelineProps['onBucketsLoaded'];
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
@@ -34,8 +36,8 @@ export const PeopleView: React.FC<{
   isAdmin?: boolean;
 }> = ({
   aiStatus, activePersonId, onSelectPerson, baseFilter, density, reloadToken,
-  inlineMutation, selectedIds, keyboardSelectionEnabled = true, onToggleSelect,
-  onSelectMultiple, onReplaceSelection, onClearSelection, onLoadedItemsChange,
+  inlineMutation, selectedIds, selectionModeOverride = false, keyboardSelectionEnabled = true, onToggleSelect,
+  onSelectMultiple, onReplaceSelection, onClearSelection, onLoadedItemsChange, onOrderedIdsChange,
   onOpenLightbox, onBucketsLoaded, onContextMenuTile, onTotalCountChange,
   onOpenAiModal, onNotify, onRefreshAiStatus, readOnly = false, isAdmin = true,
 }) => {
@@ -47,23 +49,46 @@ export const PeopleView: React.FC<{
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [busy, setBusy] = useState(false);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const activePersonIdRef = useRef(activePersonId);
+  activePersonIdRef.current = activePersonId;
 
   const loadPeople = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadAbortRef.current = ctrl;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const res = await api.getPeople(includeHidden);
+      const res = await api.getPeople(includeHidden, ctrl.signal);
+      if (ctrl.signal.aborted || seq !== loadSeqRef.current) return;
       setPeople(res.people);
-      if (activePersonId === null) onTotalCountChange(res.people.length);
+      if (activePersonIdRef.current === null) onTotalCountChange(res.people.length);
     } catch (err) {
+      if (ctrl.signal.aborted || (err as Error).name === 'AbortError') return;
       onNotify((err as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [includeHidden, activePersonId, onTotalCountChange, onNotify]);
+  }, [includeHidden, onTotalCountChange, onNotify]);
+
+  useEffect(() => () => { loadAbortRef.current?.abort(); }, []);
 
   useEffect(() => {
     void loadPeople();
-  }, [loadPeople, reloadToken, aiStatus?.facesCount, aiStatus?.peopleCount]);
+  }, [loadPeople, reloadToken]);
+
+  const aiCountsKey = `${aiStatus?.facesCount ?? ''}:${aiStatus?.peopleCount ?? ''}`;
+  const prevAiCountsKeyRef = useRef(aiCountsKey);
+  useEffect(() => {
+    if (prevAiCountsKeyRef.current === aiCountsKey) return;
+    prevAiCountsKeyRef.current = aiCountsKey;
+    // Avoid overlapping reload storms while viewing one person, merging, or renaming.
+    if (activePersonId !== null || mergeMode || renamingId !== null) return;
+    const timer = window.setTimeout(() => { void loadPeople(); }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [aiCountsKey, activePersonId, mergeMode, renamingId, loadPeople]);
 
   const activePerson = useMemo(() => people.find((p) => p.id === activePersonId) ?? null, [people, activePersonId]);
 
@@ -133,9 +158,9 @@ export const PeopleView: React.FC<{
 
         <VirtualTimeline
           filter={{ ...baseFilter, personId: activePersonId }} density={density} reloadToken={reloadToken}
-          inlineMutation={inlineMutation} selectedIds={selectedIds} keyboardSelectionEnabled={keyboardSelectionEnabled}
+          inlineMutation={inlineMutation} selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}
-          onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange}
+          onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
           onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded}
           onContextMenuTile={onContextMenuTile} onTotalCountChange={onTotalCountChange}
         />
@@ -146,7 +171,7 @@ export const PeopleView: React.FC<{
   const faceTask = aiStatus?.tasks.face;
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold flex items-center gap-2"><Users className="w-4 h-4 text-blue-500" />人物相册（离线人脸聚类）</h2>
@@ -156,26 +181,26 @@ export const PeopleView: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {faceTask?.running ? (
+            <button type="button" onClick={onOpenAiModal} className="px-3 py-1.5 rounded-xl text-xs font-medium bg-indigo-50 border border-indigo-200 text-indigo-700 dark:bg-indigo-500/20 dark:border-indigo-500/40 dark:text-indigo-300 flex items-center gap-1.5">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />正在扫描 ({faceTask.processed}/{faceTask.total})
+            </button>
+          ) : isAdmin ? (
+            <button
+              type="button"
+              onClick={() => void withNotify(async () => {
+                const st = await api.startAiTask('face');
+                onRefreshAiStatus();
+                onNotify(st.tasks.face.pending > 0 ? '已开始本地人脸识别扫描' : '所有照片已完成人脸扫描');
+              }, '启动人脸识别失败')}
+              className="px-3 py-1.5 rounded-xl text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-1.5"
+            >
+              <Play className="w-3.5 h-3.5" />{faceTask && faceTask.pending > 0 ? '扫描新增人脸' : '检测新照片人脸'}
+            </button>
+          ) : null}
+
           {!readOnly && (
             <>
-              {faceTask?.running ? (
-                <button type="button" onClick={onOpenAiModal} className="px-3 py-1.5 rounded-xl text-xs font-medium bg-indigo-50 border border-indigo-200 text-indigo-700 dark:bg-indigo-500/20 dark:border-indigo-500/40 dark:text-indigo-300 flex items-center gap-1.5">
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />正在扫描 ({faceTask.processed}/{faceTask.total})
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void withNotify(async () => {
-                    const st = await api.startAiTask('face');
-                    onRefreshAiStatus();
-                    onNotify(st.tasks.face.pending > 0 ? '已开始本地人脸识别扫描' : '所有照片已完成人脸扫描');
-                  }, '启动人脸识别失败')}
-                  className="px-3 py-1.5 rounded-xl text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-1.5"
-                >
-                  <Play className="w-3.5 h-3.5" />{faceTask && faceTask.pending > 0 ? '扫描新增人脸' : '检测新照片人脸'}
-                </button>
-              )}
-
               {people.length >= 2 && (mergeMode ? (
                 <>
                   <button
@@ -237,8 +262,10 @@ export const PeopleView: React.FC<{
           className="py-16 max-w-md mx-auto"
           icon={<div className="w-16 h-16 rounded-2xl bg-blue-50 dark:bg-blue-500/15 mx-auto flex items-center justify-center text-blue-500"><Users className="w-8 h-8" /></div>}
           title="暂无人物识别记录"
-          subtitle="点击上方「扫描新增人脸」即可使用内置离线 AI 引擎自动识别照片里的人脸并整理成人物相册，支持按人名直接搜索。"
-          action={!readOnly && <button type="button" onClick={onOpenAiModal} className="px-4 py-2 rounded-xl text-xs font-medium bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">打开本地 AI 管理中心</button>}
+          subtitle={isAdmin
+            ? '点击上方「扫描新增人脸」即可使用内置离线 AI 引擎自动识别照片里的人脸并整理成人物相册，支持按人名直接搜索。'
+            : '管理员在 AI 中心开启本地人脸识别后，照片中的人物会自动汇总在此处并支持按姓名搜索。'}
+          action={isAdmin && <button type="button" onClick={onOpenAiModal} className="px-4 py-2 rounded-xl text-xs font-medium bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">打开本地 AI 管理中心</button>}
         />
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-5">

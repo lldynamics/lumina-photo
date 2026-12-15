@@ -14,6 +14,7 @@ export const SemanticSearchView: React.FC<{
   error: string | null;
   aiStatus: AiStatusResponse | null;
   selectedIds: Set<number>;
+  selectionModeOverride?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onQuickQuery: (q: string) => void;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
@@ -21,16 +22,17 @@ export const SemanticSearchView: React.FC<{
   onOpenAiModal: () => void;
   onClear: () => void;
 }> = ({
-  query, similarSourceItem, result, loading, error, aiStatus, selectedIds,
+  query, similarSourceItem, result, loading, error, aiStatus, selectedIds, selectionModeOverride = false,
   onToggleSelect, onQuickQuery, onOpenLightbox, onContextMenuTile, onOpenAiModal, onClear,
 }) => {
   const clipTask = aiStatus?.tasks.clip;
   const items = result?.items ?? [];
   const flatMedia = items.map((x) => x.media);
   const orderedIds = flatMedia.map((x) => x.id);
+  const selectionMode = selectionModeOverride || selectedIds.size > 0;
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
@@ -107,14 +109,26 @@ export const SemanticSearchView: React.FC<{
                   isSelected ? 'ring-2 ring-blue-500 ring-offset-2 dark:ring-offset-zinc-950' : ''
                 }`}
               >
-                <button type="button" aria-label={`打开 ${media.filename}`} className="absolute inset-0" onClick={() => onOpenLightbox(media, flatMedia)}>
+                <button
+                  type="button"
+                  aria-label={`${selectionMode ? '选择' : '打开'} ${media.filename}`}
+                  className="absolute inset-0"
+                  onClick={(e) => {
+                    if (selectionMode || e.metaKey || e.ctrlKey || e.shiftKey) onToggleSelect(media.id, e.shiftKey, orderedIds);
+                    else onOpenLightbox(media, flatMedia);
+                  }}
+                >
                   <img src={mediaThumbSmUrl(media.id, undefined, media.mtimeMs)} alt={media.filename} loading="lazy" className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200" />
                 </button>
                 <button
                   type="button" aria-label={`选择 ${media.filename}`} aria-pressed={isSelected}
                   onClick={(e) => { e.stopPropagation(); onToggleSelect(media.id, e.shiftKey, orderedIds); }}
                   className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-all ${
-                    isSelected ? 'bg-blue-600 border-blue-600 text-white' : 'bg-black/40 border-white/70 text-transparent group-hover:text-white/80 opacity-0 group-hover:opacity-100'
+                    isSelected
+                      ? 'bg-blue-600 border-blue-600 text-white opacity-100'
+                      : selectionMode
+                        ? 'bg-black/40 border-white/85 text-transparent opacity-100'
+                        : 'bg-black/40 border-white/70 text-transparent group-hover:text-white/80 opacity-0 group-hover:opacity-100'
                   }`}
                 >
                   <Check className="w-3.5 h-3.5" />

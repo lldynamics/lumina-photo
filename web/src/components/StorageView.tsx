@@ -29,9 +29,13 @@ export const StorageView: React.FC<{
   const [tab, setTab] = useState<StorageTab>('videos');
   const [data, setData] = useState<StorageBreakdownResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [cleaningRetained, setCleaningRetained] = useState(false);
   const [trashing, setTrashing] = useState(false);
+  const retainedReloadTokenRef = React.useRef<number | null>(null);
+  const retainedSnapshotRef = React.useRef<{ retainedBytes?: number; retainedDirCount?: number; unverifiedOriginals?: string[] } | null>(null);
 
   const runTrashIds = async (ids: number[]) => {
     if (ids.length === 0 || trashing) return;
@@ -45,8 +49,13 @@ export const StorageView: React.FC<{
     const ctrl = new AbortController();
     onExportIds(null);
     setLoading(true);
+    setLoadError(null);
     setSelectedIds(new Set());
-    const params: { type?: MediaType; minMb?: number; screenshots?: boolean; rawOnly?: boolean; limit?: number } = { limit: 150 };
+    const needRetained = retainedReloadTokenRef.current !== reloadToken || retainedSnapshotRef.current === null;
+    const params: { type?: MediaType; minMb?: number; screenshots?: boolean; rawOnly?: boolean; limit?: number; skipRetained?: boolean } = {
+      limit: 150,
+      skipRetained: !needRetained,
+    };
     if (tab === 'videos') params.type = 'video';
     else if (tab === 'gt100mb') params.minMb = 100;
     else if (tab === 'screenshots') params.screenshots = true;
@@ -55,15 +64,29 @@ export const StorageView: React.FC<{
     api.getStorage(params, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return;
-        setData(res);
-        onExportIds(res.largestItems.map((i) => i.id));
-        onTotalCountChange?.(res.largestItems.length);
+        let merged = res;
+        if (needRetained) {
+          retainedReloadTokenRef.current = reloadToken;
+          retainedSnapshotRef.current = {
+            retainedBytes: res.retainedBytes,
+            retainedDirCount: res.retainedDirCount,
+            unverifiedOriginals: res.unverifiedOriginals,
+          };
+        } else if (retainedSnapshotRef.current) {
+          merged = { ...res, ...retainedSnapshotRef.current };
+        }
+        setData(merged);
+        onExportIds(merged.largestItems.map((i) => i.id));
+        onTotalCountChange?.(merged.largestItems.length);
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (ctrl.signal.aborted || (err as Error).name === 'AbortError') return;
+        setLoadError((err as Error).message || '加载存储分析失败，请重试');
+      })
       .finally(() => { if (!ctrl.signal.aborted) setLoading(false); });
     return () => { ctrl.abort(); onExportIds(null); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, reloadToken]);
+  }, [tab, reloadToken, retrySeq]);
 
   const toggleId = (id: number) =>
     setSelectedIds((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
@@ -79,7 +102,7 @@ export const StorageView: React.FC<{
   ] : [];
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-20 space-y-5">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 space-y-4">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-300 flex items-center justify-center">
@@ -167,6 +190,17 @@ export const StorageView: React.FC<{
 
       {loading ? (
         <div className="py-12 text-center text-xs text-zinc-400">正在分析文件体积...</div>
+      ) : loadError ? (
+        <div className="py-14 text-center space-y-2.5 text-xs text-rose-600 dark:text-rose-400">
+          <div>{loadError}</div>
+          <button
+            type="button"
+            onClick={() => { retainedSnapshotRef.current = null; setRetrySeq((n) => n + 1); }}
+            className="px-3.5 py-1.5 rounded-xl bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium"
+          >
+            重试
+          </button>
+        </div>
       ) : !data || data.largestItems.length === 0 ? (
         <div className="py-16 text-center text-xs text-zinc-500">当前分类下没有符合条件的大文件</div>
       ) : (

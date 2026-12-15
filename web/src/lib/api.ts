@@ -3,22 +3,25 @@ import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary, type DecodedThumb
 import type {
   AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
   BackupSummaryResponse, BatchActionRequest, BatchActionResult, BatchDateRequest, ChunkedUploadInitResponse,
+  ClearCacheResult, ClearCacheTarget, ClientDuplicateCheckRequest, ClientDuplicateCheckResponse,
   DirBrowseResponse, DuplicateGroup, ExportRequest, FamilyUser, FolderPrivacyListResponse, FolderPrivacyRuleItem,
   ImportResult, IngestRunResult, IngestWatcher, IngestWatcherCreateRequest, IngestWatcherUpdateRequest, Library,
-  LibraryFolderTree, LibraryStats, LocalExportResult, LocalImportPreview, LocationsSummaryResponse, MediaDetail,
+  LibraryFolderTree, LibraryStats, LocalExportResult, LocalImportPreview, LocalImportProgress, LocationsSummaryResponse, MediaDetail,
   MediaFilterParams, MediaItem, MediaMetadataPatch, MediaType, MemoriesResponse, MoveToFolderResult, NetworkInfo,
   PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgeRequest, PurgeResult,
   RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum,
-  StorageBreakdownResponse, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, UserRole,
+  StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, UserRole,
 } from './types';
 
 export class ApiHttpError extends Error {
   status: number;
   authRequired: boolean;
-  constructor(message: string, status: number, authRequired = false) {
+  folderLocked: boolean;
+  constructor(message: string, status: number, authRequired = false, folderLocked = false) {
     super(message);
     this.status = status;
     this.authRequired = authRequired;
+    this.folderLocked = folderLocked;
   }
 }
 
@@ -26,12 +29,14 @@ async function ensureResponseOk(res: Response): Promise<void> {
   if (res.ok) return;
   let msg = `请求失败 (${res.status})`;
   let authRequired = false;
+  let folderLocked = false;
   try {
-    const data = (await res.json()) as { error?: string; authRequired?: boolean };
+    const data = (await res.json()) as { error?: string; authRequired?: boolean; folderLocked?: boolean };
     if (data?.error) msg = data.error;
     if (data?.authRequired) authRequired = true;
+    if (data?.folderLocked) folderLocked = true;
   } catch { /* ignore non-json */ }
-  throw new ApiHttpError(msg, res.status, authRequired);
+  throw new ApiHttpError(msg, res.status, authRequired, folderLocked);
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
@@ -48,16 +53,17 @@ export const apiGetBinary = async (url: string, signal?: AbortSignal): Promise<A
   return res.arrayBuffer();
 };
 
-async function apiRequest<T>(method: 'POST' | 'PATCH' | 'PUT' | 'DELETE', url: string, body?: unknown): Promise<T> {
+async function apiRequest<T>(method: 'POST' | 'PATCH' | 'PUT' | 'DELETE', url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   return handleResponse<T>(await galleryFetch(url, {
     method,
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
+    signal,
   }));
 }
 
-export const apiPost = <T>(url: string, body?: unknown) => apiRequest<T>('POST', url, body);
+export const apiPost = <T>(url: string, body?: unknown, signal?: AbortSignal) => apiRequest<T>('POST', url, body, signal);
 export const apiPatch = <T>(url: string, body: unknown) => apiRequest<T>('PATCH', url, body);
 export const apiPut = <T>(url: string, body: unknown) => apiRequest<T>('PUT', url, body);
 export const apiDelete = <T>(url: string, body?: unknown) => apiRequest<T>('DELETE', url, body);
@@ -129,6 +135,10 @@ export const api = {
   deleteUser: (id: number) => apiDelete<{ ok: boolean }>(`/api/users/${id}`),
 
   getSystemInfo: (signal?: AbortSignal) => apiGet<SystemInfo>('/api/system/info', signal),
+  getSystemDiagnostics: (refresh = false) =>
+    apiGet<SystemDiagnostics>(`/api/system/diagnostics${refresh ? '?refresh=1' : ''}`),
+  clearSystemCache: (targets: ClearCacheTarget[]) =>
+    apiPost<ClearCacheResult>('/api/system/clear-cache', { targets }),
   getNetworkInfo: () => apiGet<NetworkInfo>('/api/system/network'),
   browseDirs: (dirPath?: string) => apiGet<DirBrowseResponse>(`/api/system/browse-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`),
 
@@ -157,9 +167,14 @@ export const api = {
   getSimilarGroups: (maxDistance = 8, signal?: AbortSignal) => api.getSimilar(maxDistance, signal),
   getMemories: (signal?: AbortSignal) => apiGet<MemoriesResponse>('/api/timeline/memories', signal),
   getLocations: (signal?: AbortSignal) => apiGet<LocationsSummaryResponse>('/api/timeline/locations', signal),
-  getStorage: (params?: { type?: MediaType; minMb?: number; screenshots?: boolean; rawOnly?: boolean; limit?: number }, signal?: AbortSignal) =>
+  getLocationClusters: (params: { minLat: number; maxLat: number; minLng: number; maxLng: number; zoom: number }, signal?: AbortSignal) =>
+    apiGet<{ points: LocationsSummaryResponse['points']; totalInView: number; cellDeg: number }>(
+      `/api/timeline/locations/clusters${toQuery(params)}`,
+      signal,
+    ),
+  getStorage: (params?: { type?: MediaType; minMb?: number; screenshots?: boolean; rawOnly?: boolean; limit?: number; skipRetained?: boolean }, signal?: AbortSignal) =>
     apiGet<StorageBreakdownResponse>(`/api/timeline/storage${toQuery({
-      type: params?.type, minMb: params?.minMb || undefined, screenshots: params?.screenshots, rawOnly: params?.rawOnly, limit: params?.limit || undefined,
+      type: params?.type, minMb: params?.minMb || undefined, screenshots: params?.screenshots, rawOnly: params?.rawOnly, limit: params?.limit || undefined, skipRetained: params?.skipRetained ? 1 : undefined,
     })}`, signal),
   cleanRetainedBackups: () => apiPost<{ cleanedCount: number; freedBytes: number; errors: string[] }>('/api/timeline/storage/clean-retained'),
 
@@ -215,23 +230,59 @@ export const api = {
   moveMediaToFolder: (mediaIds: number[], targetLibraryId: number, targetFolderPath: string, mode: 'move' | 'copy' = 'move') =>
     apiPost<MoveToFolderResult & { libraries: LibraryFolderTree[]; stats: LibraryStats }>('/api/media/move-to-folder', { mediaIds, targetLibraryId, targetFolderPath, mode }),
 
+  checkImportDuplicates: (payload: ClientDuplicateCheckRequest, signal?: AbortSignal) =>
+    apiPost<ClientDuplicateCheckResponse>('/api/import/check-duplicates', payload, signal),
   uploadImport: (formData: FormData): Promise<ImportResult & { stats: LibraryStats }> => api.uploadImportWithProgress(formData),
-  uploadImportWithProgress: (formData: FormData, onProgress?: (loaded: number, total: number) => void): Promise<ImportResult & { stats: LibraryStats }> =>
+  uploadImportWithProgress: (
+    formData: FormData,
+    onProgress?: (loaded: number, total: number) => void,
+    signal?: AbortSignal,
+  ): Promise<ImportResult & { stats: LibraryStats }> =>
     new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error('上传已取消');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/import/upload');
       const proof = sessionProof();
       if (proof) xhr.setRequestHeader('Authorization', 'Lumina ' + proof);
       xhr.withCredentials = true;
+      const onAbort = () => xhr.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const cleanup = () => signal?.removeEventListener('abort', onAbort);
       if (onProgress) xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) onProgress(ev.loaded, ev.total); };
       xhr.onload = () => {
+        cleanup();
+        let parsed: Record<string, unknown> | null = null;
         try {
-          const parsed = JSON.parse(xhr.responseText || '{}');
-          if (xhr.status >= 200 && xhr.status < 300) resolve(parsed as ImportResult & { stats: LibraryStats });
-          else reject(new ApiHttpError(parsed?.error || `上传失败 (${xhr.status})`, xhr.status));
-        } catch { reject(new Error(`解析上传响应失败 (${xhr.status})`)); }
+          parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            reject(new Error(`解析上传响应失败 (${xhr.status})`));
+            return;
+          }
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed as unknown as ImportResult & { stats: LibraryStats });
+        } else {
+          reject(new ApiHttpError(
+            typeof parsed?.error === 'string' && parsed.error ? parsed.error : `上传失败 (${xhr.status})`,
+            xhr.status,
+            Boolean(parsed?.authRequired),
+            Boolean(parsed?.folderLocked),
+          ));
+        }
       };
-      xhr.onerror = () => reject(new Error('网络中断，上传失败'));
+      xhr.onerror = () => { cleanup(); reject(new Error('网络中断，上传失败')); };
+      xhr.onabort = () => {
+        cleanup();
+        const err = new Error('上传已取消');
+        err.name = 'AbortError';
+        reject(err);
+      };
       xhr.send(formData);
     }),
 
@@ -239,10 +290,20 @@ export const api = {
   executeLocalImport: (payload: {
     sourcePath: string; targetLibraryId: number; targetFolderPath: string;
     structureMode: 'flat' | 'preserve' | 'by_month'; transferMode: 'copy' | 'move'; skipDuplicates: boolean;
+    albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean;
   }) => apiPost<ImportResult & { stats: LibraryStats }>('/api/import/local/execute', payload),
+  startLocalImport: (payload: {
+    sourcePath: string; targetLibraryId: number; targetFolderPath: string;
+    structureMode: 'flat' | 'preserve' | 'by_month'; transferMode: 'copy' | 'move'; skipDuplicates: boolean;
+    albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean;
+  }) => apiPost<LocalImportProgress>('/api/import/local/start', payload),
+  getLocalImportJob: (jobId: string, signal?: AbortSignal) =>
+    apiGet<LocalImportProgress>(`/api/import/local/jobs/${encodeURIComponent(jobId)}`, signal),
+  cancelLocalImportJob: (jobId: string) =>
+    apiPost<{ ok: boolean; job: LocalImportProgress }>(`/api/import/local/jobs/${encodeURIComponent(jobId)}/cancel`, {}),
 
-  prepareZipExport: (payload: ExportRequest) => apiPost<{ jobId: string; downloadUrl: string; count: number; warnings: string[] }>('/api/export/prepare', payload),
-  executeLocalExport: (payload: ExportRequest) => apiPost<LocalExportResult>('/api/export/local', payload),
+  prepareZipExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<{ jobId: string; downloadUrl: string; count: number; warnings: string[] }>('/api/export/prepare', payload, signal),
+  executeLocalExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<LocalExportResult>('/api/export/local', payload, signal),
 
   getPublicShare: (token: string, page = 1) => apiGet<PublicShareResponse>(`/api/public/shares/${encodeURIComponent(token)}?page=${page}`),
   unlockPublicShare: (token: string, passcode: string) => apiPost<{ unlocked: boolean }>(`/api/public/shares/${encodeURIComponent(token)}/unlock`, { passcode }),
@@ -256,7 +317,7 @@ export const api = {
   semanticSearch: (q: string, limit = 60, signal?: AbortSignal) => apiGet<SemanticSearchResponse>(`/api/ai/search?q=${encodeURIComponent(q)}&limit=${limit}`, signal),
   findSimilarVisual: (mediaId: number, limit = 30, signal?: AbortSignal) => apiGet<SemanticSearchResponse>(`/api/ai/similar-visual/${mediaId}?limit=${limit}`, signal),
 
-  getPeople: (includeHidden = false) => apiGet<{ people: PersonSummary[] }>(`/api/people?includeHidden=${includeHidden ? '1' : '0'}`),
+  getPeople: (includeHidden = false, signal?: AbortSignal) => apiGet<{ people: PersonSummary[] }>(`/api/people?includeHidden=${includeHidden ? '1' : '0'}`, signal),
   updatePerson: (id: number, patch: { name?: string | null; coverFaceId?: number; isHidden?: boolean }) => apiPatch<{ person: PersonSummary }>(`/api/people/${id}`, patch),
   mergePeople: (sourcePersonIds: number[], targetPersonId: number) => apiPost<{ ok: boolean; people: PersonSummary[] }>('/api/people/merge', { sourcePersonIds, targetPersonId }),
   reclusterPeople: (threshold?: number) => apiPost<{ assignedFaces: number; newPeople: number; people: PersonSummary[] }>('/api/people/recluster', { threshold }),
@@ -265,15 +326,88 @@ export const api = {
 
   initChunkedUpload: (payload: {
     sourceKey?: string; filename: string; fileSize: number; mtimeMs?: number; libraryId?: number; targetFolderPath?: string;
-    organizeByMonth?: boolean; skipDuplicates?: boolean; chunkSize?: number; chunkHashes: string[];
-  }) => apiPost<ChunkedUploadInitResponse>('/api/import/chunked/init', payload),
-  uploadChunk: async (uploadId: string, chunkIndex: number, blob: Blob) => handleResponse<{ ok: boolean; chunkIndex: number; receivedBytes: number }>(
-    await galleryFetch(`/api/import/chunked/${encodeURIComponent(uploadId)}/${chunkIndex}`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: blob, credentials: 'same-origin',
+    organizeByMonth?: boolean; structureMode?: 'flat' | 'preserve' | 'by_month'; relativeDir?: string;
+    skipDuplicates?: boolean; chunkSize?: number; chunkHashes: string[];
+  }, signal?: AbortSignal) => apiPost<ChunkedUploadInitResponse>('/api/import/chunked/init', payload, signal),
+  uploadChunk: (
+    uploadId: string,
+    chunkIndex: number,
+    blob: Blob,
+    onProgress?: (loaded: number, total: number) => void,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; chunkIndex: number; receivedBytes: number }> =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error('上传已取消');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', `/api/import/chunked/${encodeURIComponent(uploadId)}/${chunkIndex}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      const proof = sessionProof();
+      if (proof) xhr.setRequestHeader('Authorization', 'Lumina ' + proof);
+      xhr.withCredentials = true;
+      const onAbort = () => xhr.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const cleanup = () => signal?.removeEventListener('abort', onAbort);
+      if (onProgress) {
+        xhr.upload.onprogress = (ev) => {
+          onProgress(ev.loaded, ev.lengthComputable && ev.total > 0 ? ev.total : blob.size);
+        };
+      }
+      xhr.onload = () => {
+        cleanup();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            reject(new Error(`解析分片上传响应失败 (${xhr.status})`));
+            return;
+          }
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed as unknown as { ok: boolean; chunkIndex: number; receivedBytes: number });
+        } else {
+          reject(new ApiHttpError(
+            typeof parsed?.error === 'string' && parsed.error ? parsed.error : `分片上传失败 (${xhr.status})`,
+            xhr.status,
+            Boolean(parsed?.authRequired),
+            Boolean(parsed?.folderLocked),
+          ));
+        }
+      };
+      xhr.onerror = () => { cleanup(); reject(new Error('网络中断，分片上传失败')); };
+      xhr.onabort = () => {
+        cleanup();
+        const err = new Error('上传已取消');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      xhr.send(blob);
     }),
-  ),
-  completeChunkedUpload: (uploadId: string, companionId?: string, operationId?: string) =>
-    apiPost<ImportResult & { stats: LibraryStats }>(`/api/import/chunked/${encodeURIComponent(uploadId)}/complete`, { companionId, operationId }),
+  cancelChunkedUpload: (uploadId: string) =>
+    apiDelete<{ ok: boolean; uploadId: string }>(`/api/import/chunked/${encodeURIComponent(uploadId)}`),
+  completeChunkedUpload: (
+    uploadId: string,
+    companionId?: string,
+    operationId?: string,
+    signal?: AbortSignal,
+    opts?: { albumId?: number | null; tagPaths?: readonly string[]; autoIndexAi?: boolean },
+  ) =>
+    apiPost<ImportResult & { stats: LibraryStats }>(
+      `/api/import/chunked/${encodeURIComponent(uploadId)}/complete`,
+      {
+        companionId,
+        operationId,
+        ...(opts?.albumId ? { albumId: opts.albumId } : {}),
+        ...(opts?.tagPaths?.length ? { tagPaths: opts.tagPaths } : {}),
+        ...(opts?.autoIndexAi ? { autoIndexAi: true } : {}),
+      },
+      signal,
+    ),
 
   getBackupSummary: () => apiGet<BackupSummaryResponse>('/api/backup/summary'),
   getBackupProgress: () => apiGet<BackupProgress>('/api/backup/progress'),

@@ -213,6 +213,8 @@ export const FolderAlbumHeader: React.FC = () => {
             return (
               <button
                 key={cKey} type="button"
+                data-import-folder={cKey}
+                data-import-locked={sealed}
                 onDragOver={(e) => {
                   if (catalog.canEdit && !sealed && e.dataTransfer.types.includes('application/x-lumina-media-ids')) {
                     e.preventDefault();

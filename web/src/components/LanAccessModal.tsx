@@ -16,11 +16,26 @@ export const LanAccessModal: React.FC<{
 }> = ({ open, authStatus, onOpenSecurity, onClose, embedded = false }) => {
   const [tab, setTab] = useState<'lan' | 'remote'>('lan');
   const [info, setInfo] = useState<NetworkInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
   const { copiedKey: copiedUrl, copy } = useCopyText();
+  const browserOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+  const isRemoteBrowserOrigin = Boolean(
+    browserOrigin && !/^https?:\/\/(localhost|127\.|\[::1\])(?::\d+)?$/i.test(browserOrigin),
+  );
 
   useEffect(() => {
-    if (open) api.getNetworkInfo().then(setInfo).catch(() => {});
-  }, [open]);
+    if (!open) return;
+    let cancelled = false;
+    setError(null);
+    api
+      .getNetworkInfo()
+      .then((res) => { if (!cancelled) setInfo(res); })
+      .catch((err) => {
+        if (!cancelled) setError((err as Error).message || '读取网络地址失败');
+      });
+    return () => { cancelled = true; };
+  }, [open, retrySeq]);
 
   if (!open) return null;
 
@@ -59,7 +74,18 @@ export const LanAccessModal: React.FC<{
           </button>
         </div>
 
-        {!info ? (
+        {error ? (
+          <div className="py-8 text-center space-y-3 text-xs">
+            <div className="text-rose-500">{error}</div>
+            <button
+              type="button"
+              onClick={() => setRetrySeq((n) => n + 1)}
+              className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-medium"
+            >
+              重新检测
+            </button>
+          </div>
+        ) : !info ? (
           <div className="py-10 text-center text-xs text-zinc-400">正在检测网络接口与访问地址...</div>
         ) : tab === 'lan' ? (
           <>
@@ -94,6 +120,29 @@ export const LanAccessModal: React.FC<{
                 : '后端的 HTTP 直连没有传输加密，口令和照片可能被读取。请启用 HTTPS，或仅监听本机并通过可信 HTTPS 代理或 Tailscale 访问。'}
             </Notice>
 
+            {info.inContainer && !info.publicUrl && (
+              <div className="space-y-2.5">
+                {isRemoteBrowserOrigin && browserOrigin && (
+                  <div className="rounded-2xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/70 dark:bg-blue-950/25 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-blue-900 dark:text-blue-200">当前浏览器访问地址（宿主机/反代地址）</div>
+                      <div className="font-mono text-zinc-700 dark:text-zinc-200 break-all mt-0.5">{browserOrigin}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void copy(browserOrigin)}
+                      className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-medium inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      {copiedUrl === browserOrigin ? <><Check className="w-3.5 h-3.5" />已复制</> : <><Copy className="w-3.5 h-3.5" />复制给手机打开</>}
+                    </button>
+                  </div>
+                )}
+                <Notice tone="warn" role="note" className="p-3">
+                  当前运行在 Docker 容器桥接网络中，下方检测到的 172.x 地址可能为容器内部虚拟网段，手机通常无法直接扫码连接。建议在环境变量设置 <code className="font-mono">LUMINA_PUBLIC_ORIGIN</code> 为 NAS 的真实 HTTPS 地址，或改用宿主机网络模式。
+                </Notice>
+              </div>
+            )}
+
             {info.lanAddresses.length === 0 ? !info.publicUrl && !info.mdnsUrl && (
               <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 text-xs text-zinc-500 text-center">
                 当前没有可用的局域网直连地址。请先配置管理员口令与 HTTPS，并确认访问地址包含在证书中。
@@ -102,12 +151,19 @@ export const LanAccessModal: React.FC<{
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {info.lanAddresses.map((addr) => (
-                  <div key={addr.url} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 flex flex-col items-center gap-3 bg-zinc-50/50 dark:bg-zinc-800/30">
+                  <div key={addr.url} className={`rounded-2xl border p-4 flex flex-col items-center gap-3 ${addr.isLikelyContainerBridge ? 'border-amber-200/80 dark:border-amber-500/30 bg-amber-50/30 dark:bg-amber-950/15 opacity-80' : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-800/30'}`}>
                     <div className="w-40 h-40 rounded-xl bg-white p-2 shadow-xs flex items-center justify-center">
                       <img src={svgToDataUrl(addr.qrSvg)} alt={`局域网地址二维码 ${addr.interfaceName}`} className="w-full h-full object-contain" />
                     </div>
                     <div className="text-center space-y-1 w-full">
-                      <div className="text-[11px] text-zinc-400">网卡 {addr.interfaceName}</div>
+                      <div className="text-[11px] text-zinc-400 flex items-center justify-center gap-1.5 flex-wrap">
+                        <span>网卡 {addr.interfaceName}</span>
+                        {addr.isLikelyContainerBridge && (
+                          <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-[10px]">
+                            容器内网
+                          </span>
+                        )}
+                      </div>
                       <div className="font-mono text-xs font-medium truncate">{addr.url}</div>
                     </div>
                     <button type="button" onClick={() => void copy(addr.url)} className="w-full py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center justify-center gap-1.5">

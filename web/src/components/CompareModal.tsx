@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { formatBytes, formatCaptureDate, mediaThumbLgUrl } from '../lib/format';
+import { clampPanOffset } from '../lib/mobileOrganize';
 import type { MediaItem } from '../lib/types';
 
 interface PaneTransform { scale: number; pan: { x: number; y: number } }
@@ -25,16 +26,72 @@ export const CompareModal: React.FC<{
   const [busy, setBusy] = useState(false);
 
   const dragRef = useRef({ dragging: false, pointerId: null as number | null, itemId: null as number | null, startX: 0, startY: 0, origX: 0, origY: 0 });
+  const pinchRef = useRef<{ itemId: number; startDist: number; startScale: number } | null>(null);
+  const paneElRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const syncPanZoomRef = useRef(syncPanZoom);
+  syncPanZoomRef.current = syncPanZoom;
 
   useEffect(() => {
     if (!open) return;
     setScale(1); setPan({ x: 0, y: 0 }); setPaneTransforms({}); setSyncPanZoom(true);
   }, [open]);
 
+  const visibleItems = items.slice(0, 4);
+  const visibleIdsKey = visibleItems.map((it) => it.id).join(',');
+
+  const getPaneBounds = (itemId?: number): { width: number; height: number } => {
+    const el = (itemId !== undefined ? paneElRefs.current.get(itemId) : undefined)
+      ?? paneElRefs.current.values().next().value;
+    const rect = el?.getBoundingClientRect();
+    return {
+      width: rect?.width || Math.max(300, window.innerWidth / 2),
+      height: rect?.height || Math.max(240, window.innerHeight / 2),
+    };
+  };
+
+  useEffect(() => {
+    if (!open || visibleItems.length === 0) return;
+    const cleanups: Array<() => void> = [];
+    for (const item of visibleItems) {
+      const el = paneElRefs.current.get(item.id);
+      if (!el) continue;
+      const onNativeWheel = (e: WheelEvent) => {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.25 : -0.25;
+        const rect = el.getBoundingClientRect();
+        const stageW = rect.width || 400;
+        const stageH = rect.height || 300;
+        if (syncPanZoomRef.current) {
+          setScale((prev) => {
+            const next = Math.min(5, Math.max(1, Number((prev + delta).toFixed(2))));
+            if (next <= 1) setPan({ x: 0, y: 0 });
+            else setPan((p) => clampPanOffset(p, next, stageW, stageH));
+            return next;
+          });
+        } else {
+          setPaneTransforms((prev) => {
+            const cur = prev[item.id] ?? DEFAULT_PANE;
+            const nextScale = Math.min(5, Math.max(1, Number((cur.scale + delta).toFixed(2))));
+            return {
+              ...prev,
+              [item.id]: {
+                scale: nextScale,
+                pan: nextScale <= 1 ? { x: 0, y: 0 } : clampPanOffset(cur.pan, nextScale, stageW, stageH),
+              },
+            };
+          });
+        }
+      };
+      el.addEventListener('wheel', onNativeWheel, { passive: false });
+      cleanups.push(() => el.removeEventListener('wheel', onNativeWheel));
+    }
+    return () => { for (const fn of cleanups) fn(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, visibleIdsKey]);
+
   const modalRef = useModalFocus(open && items.length > 0, () => { if (!busy) onClose(); });
   if (!open || items.length === 0) return null;
 
-  const visibleItems = items.slice(0, 4);
   const bestPixelArea = Math.max(...visibleItems.map((it) => it.width * it.height));
 
   const patchPane = (id: number, fn: (cur: PaneTransform) => PaneTransform) =>
@@ -42,12 +99,18 @@ export const CompareModal: React.FC<{
 
   const applyGlobalScale = (nextScale: number) => {
     const clamped = Math.min(5, Math.max(1, Number(nextScale.toFixed(2))));
+    const bounds = getPaneBounds();
     setScale(clamped);
     if (clamped <= 1) setPan({ x: 0, y: 0 });
+    else setPan((prev) => clampPanOffset(prev, clamped, bounds.width, bounds.height));
     if (!syncPanZoom) {
-      setPaneTransforms((prev) => Object.fromEntries(visibleItems.map((it) => [
-        it.id, { scale: clamped, pan: clamped <= 1 ? { x: 0, y: 0 } : (prev[it.id]?.pan ?? { x: 0, y: 0 }) },
-      ])));
+      setPaneTransforms((prev) => Object.fromEntries(visibleItems.map((it) => {
+        const b = getPaneBounds(it.id);
+        return [
+          it.id,
+          { scale: clamped, pan: clamped <= 1 ? { x: 0, y: 0 } : clampPanOffset(prev[it.id]?.pan ?? { x: 0, y: 0 }, clamped, b.width, b.height) },
+        ];
+      })));
     }
   };
 
@@ -57,6 +120,7 @@ export const CompareModal: React.FC<{
   };
 
   const withBusy = async (fn: () => Promise<void>) => {
+    if (busy) return;
     setBusy(true);
     try { await fn(); } finally { setBusy(false); }
   };
@@ -64,8 +128,8 @@ export const CompareModal: React.FC<{
   const anyPaneZoomed = scale > 1 || (!syncPanZoom && visibleItems.some((it) => (paneTransforms[it.id]?.scale ?? 1) > 1));
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="照片对比" tabIndex={-1} className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col select-none">
-      <div className="px-4 py-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3 bg-zinc-950/90">
+    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="照片对比" tabIndex={-1} className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col select-none pb-[env(safe-area-inset-bottom)]">
+      <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3 bg-zinc-950/90">
         <div className="flex items-center gap-3">
           <button type="button" onClick={onClose} className="p-2 rounded-full bg-white/10 hover:bg-white/20 transition-colors" title="关闭 (Esc)">
             <X className="w-4 h-4" />
@@ -114,19 +178,37 @@ export const CompareModal: React.FC<{
           return (
             <div key={item.id} className="flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/70 overflow-hidden min-h-[260px]">
               <div
-                className="flex-1 relative overflow-hidden bg-black flex items-center justify-center min-h-[180px]"
-                onWheel={(e) => {
-                  e.preventDefault();
-                  const delta = e.deltaY < 0 ? 0.25 : -0.25;
-                  if (syncPanZoom) {
-                    setScale((prev) => { const next = Math.min(5, Math.max(1, prev + delta)); if (next === 1) setPan({ x: 0, y: 0 }); return next; });
-                  } else {
-                    patchPane(item.id, (cur) => {
-                      const nextScale = Math.min(5, Math.max(1, Number((cur.scale + delta).toFixed(2))));
-                      return { scale: nextScale, pan: nextScale <= 1 ? { x: 0, y: 0 } : cur.pan };
-                    });
+                ref={(el) => {
+                  if (el) paneElRefs.current.set(item.id, el);
+                  else paneElRefs.current.delete(item.id);
+                }}
+                className={`flex-1 relative overflow-hidden bg-black flex items-center justify-center min-h-[180px] ${paneState.scale > 1 ? 'touch-none' : 'touch-pan-y'}`}
+                onTouchStart={(e) => {
+                  if (e.touches.length === 2) {
+                    dragRef.current.dragging = false;
+                    const dist = Math.max(10, Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY));
+                    pinchRef.current = { itemId: item.id, startDist: dist, startScale: paneState.scale };
                   }
                 }}
+                onTouchMove={(e) => {
+                  if (e.touches.length === 2 && pinchRef.current && pinchRef.current.itemId === item.id) {
+                    const dist = Math.max(10, Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY));
+                    const nextScale = Math.min(5, Math.max(1, Number((pinchRef.current.startScale * (dist / pinchRef.current.startDist)).toFixed(2))));
+                    const bounds = getPaneBounds(item.id);
+                    if (syncPanZoom) {
+                      setScale(nextScale);
+                      if (nextScale <= 1) setPan({ x: 0, y: 0 });
+                      else setPan((p) => clampPanOffset(p, nextScale, bounds.width, bounds.height));
+                    } else {
+                      patchPane(item.id, (cur) => ({
+                        scale: nextScale,
+                        pan: nextScale <= 1 ? { x: 0, y: 0 } : clampPanOffset(cur.pan, nextScale, bounds.width, bounds.height),
+                      }));
+                    }
+                  }
+                }}
+                onTouchEnd={(e) => { if (e.touches.length < 2) pinchRef.current = null; }}
+                onTouchCancel={() => { pinchRef.current = null; }}
                 onDoubleClick={() => {
                   if (syncPanZoom) {
                     if (scale > 1) { setScale(1); setPan({ x: 0, y: 0 }); } else setScale(2.5);
@@ -135,15 +217,18 @@ export const CompareModal: React.FC<{
                   }
                 }}
                 onPointerDown={(e) => {
-                  if (paneState.scale <= 1 || e.button !== 0 || (e.target as HTMLElement | null)?.closest('button, a')) return;
+                  if (paneState.scale <= 1 || e.button !== 0 || pinchRef.current || (e.target as HTMLElement | null)?.closest('button, a')) return;
                   e.currentTarget.setPointerCapture?.(e.pointerId);
                   dragRef.current = { dragging: true, pointerId: e.pointerId, itemId: item.id, startX: e.clientX, startY: e.clientY, origX: paneState.pan.x, origY: paneState.pan.y };
                 }}
                 onPointerMove={(e) => {
-                  if (!dragRef.current.dragging) return;
-                  const nextPan = { x: dragRef.current.origX + (e.clientX - dragRef.current.startX), y: dragRef.current.origY + (e.clientY - dragRef.current.startY) };
-                  if (syncPanZoom) setPan(nextPan);
-                  else if (dragRef.current.itemId === item.id) patchPane(item.id, (cur) => ({ ...cur, pan: nextPan }));
+                  if (!dragRef.current.dragging || pinchRef.current) return;
+                  const bounds = getPaneBounds(item.id);
+                  const rawPan = { x: dragRef.current.origX + (e.clientX - dragRef.current.startX), y: dragRef.current.origY + (e.clientY - dragRef.current.startY) };
+                  if (syncPanZoom) setPan(clampPanOffset(rawPan, scale, bounds.width, bounds.height));
+                  else if (dragRef.current.itemId === item.id) {
+                    patchPane(item.id, (cur) => ({ ...cur, pan: clampPanOffset(rawPan, cur.scale, bounds.width, bounds.height) }));
+                  }
                 }}
                 onPointerUp={endDrag}
                 onPointerCancel={endDrag}

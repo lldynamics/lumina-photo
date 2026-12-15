@@ -50,8 +50,8 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
     if (!useBatchThumbCache || groups.length === 0) return;
     let idx = 0;
     const reqs = groups.flatMap((g) => g.coverIds.map((id) => ({ id, timelineIndex: idx++ })));
-    if (reqs.length > 0) sharedSmallThumbCache.requestBatch(reqs);
-  }, [groups, useBatchThumbCache]);
+    if (reqs.length > 0) sharedSmallThumbCache.requestBatch(reqs, { persist: !shareToken });
+  }, [groups, useBatchThumbCache, shareToken]);
 
   return (
     <div data-timeline-year-overview="true" className="py-4 pb-24 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

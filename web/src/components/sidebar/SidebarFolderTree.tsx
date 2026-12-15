@@ -136,6 +136,8 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
     return (
       <>
         <div
+          data-import-folder={key}
+          data-import-locked={sealed}
           draggable={!opts.isRoot && canEdit && !sealed}
           onDragStart={!opts.isRoot ? (e) => {
             if (!canEdit || sealed) return e.preventDefault();
@@ -286,7 +288,11 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
           ))}
         </div>
       )}
-      <div className="px-2 pt-1.5 text-[10px] text-zinc-400">提示：拖拽照片到文件夹将物理移动原文件</div>
+      {canEdit && (
+        <div className="px-2 pt-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+          从电脑拖入可复制导入。拖动相册内的照片会移动原文件。
+        </div>
+      )}
     </div>
   );
 });

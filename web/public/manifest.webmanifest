@@ -24,5 +24,55 @@
       "type": "image/svg+xml",
       "purpose": "any"
     }
-  ]
+  ],
+  "shortcuts": [
+    {
+      "name": "导入照片",
+      "short_name": "导入",
+      "description": "上传手机照片/视频并自动查重入库",
+      "url": "/?action=import",
+      "icons": [{ "src": "/api/system/pwa-icon/192.png?v=2", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "快速挑片",
+      "short_name": "挑片",
+      "description": "单手滑动快速整理待整理收件箱",
+      "url": "/?section=inbox&action=triage",
+      "icons": [{ "src": "/api/system/pwa-icon/192.png?v=2", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "我的收藏",
+      "short_name": "收藏",
+      "description": "直接查看已收藏的精选照片",
+      "url": "/?section=favorites",
+      "icons": [{ "src": "/api/system/pwa-icon/192.png?v=2", "sizes": "192x192", "type": "image/png" }]
+    }
+  ],
+  "share_target": {
+    "action": "/?action=share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        {
+          "name": "media",
+          "accept": [
+            "image/*",
+            "video/*",
+            ".heic",
+            ".heif",
+            ".dng",
+            ".arw",
+            ".cr2",
+            ".cr3",
+            ".nef",
+            ".raf",
+            ".orf",
+            ".rw2",
+            ".pef"
+          ]
+        }
+      ]
+    }
+  }
 }

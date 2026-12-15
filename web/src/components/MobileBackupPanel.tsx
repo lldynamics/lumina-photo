@@ -24,6 +24,21 @@ const DUPLICATE_LABELS: Record<IngestDuplicateAction, string> = {
   trash: '重复文件移入系统废纸篓',
 };
 
+const POLL_OPTIONS: ReadonlyArray<{ sec: number; label: string }> = [
+  { sec: 0, label: '仅实时事件监听' },
+  { sec: 60, label: '每 1 分钟补扫 (SMB/NFS)' },
+  { sec: 300, label: '每 5 分钟补扫 (SMB/NFS)' },
+  { sec: 900, label: '每 15 分钟补扫' },
+];
+
+const pollLabel = (sec: number) =>
+  sec <= 0 ? '仅事件监听' : sec < 120 ? `每 ${sec} 秒补扫` : `每 ${Math.round(sec / 60)} 分钟补扫`;
+
+const nextPollSec = (cur: number) => {
+  const idx = POLL_OPTIONS.findIndex((o) => o.sec === cur);
+  return POLL_OPTIONS[(idx + 1) % POLL_OPTIONS.length].sec;
+};
+
 const fmtShortTime = (iso: string) =>
   new Date(iso).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 
@@ -38,7 +53,7 @@ export const MobileBackupPanel: React.FC<{
   const [loading, setLoading] = useState(true);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
-  const [guideTab, setGuideTab] = useState<'photosync' | 'usb'>('photosync');
+  const [guideTab, setGuideTab] = useState<'photosync' | 'android' | 'usb'>('photosync');
   const [expandedLogsId, setExpandedLogsId] = useState<number | null>(null);
 
   const [name, setName] = useState('');
@@ -46,6 +61,7 @@ export const MobileBackupPanel: React.FC<{
   const [structureMode, setStructureMode] = useState<IngestStructureMode>('by_month');
   const [duplicateAction, setDuplicateAction] = useState<IngestDuplicateAction>('trash');
   const [autoIndexAi, setAutoIndexAi] = useState(true);
+  const [pollIntervalSec, setPollIntervalSec] = useState(0);
 
   const act = useAsyncAction('操作失败');
   const { copiedKey, copy } = useCopyText();
@@ -86,6 +102,7 @@ export const MobileBackupPanel: React.FC<{
       structureMode,
       duplicateAction,
       autoIndexAi,
+      pollIntervalSec,
       enabled: true,
     }), '添加自动收件箱失败');
     if (res) {
@@ -215,6 +232,14 @@ export const MobileBackupPanel: React.FC<{
                             >
                               <Cpu className="w-3 h-3" />{w.autoIndexAi ? '自动 AI 索引：开' : '自动 AI 索引：关'}
                             </button>
+                            <span>·</span>
+                            <button
+                              type="button" title="针对 SMB/NFS 等收不到系统文件事件的挂载目录，可开启定时补扫轮询"
+                              className={`inline-flex items-center gap-1 underline decoration-dotted ${w.pollIntervalSec > 0 ? 'text-cyan-600 dark:text-cyan-400' : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'}`}
+                              onClick={() => void patchWatcher(w, { pollIntervalSec: nextPollSec(w.pollIntervalSec) }, '更新定时补扫设置失败', (next) => next.pollIntervalSec > 0 ? `已开启定时补扫：${pollLabel(next.pollIntervalSec)}` : '已切换为仅实时事件监听')}
+                            >
+                              <Clock className="w-3 h-3" />{pollLabel(w.pollIntervalSec)}
+                            </button>
                           </div>
                         </div>
 
@@ -294,7 +319,7 @@ export const MobileBackupPanel: React.FC<{
                 <input value={name} onChange={(e) => setName(e.target.value)} placeholder="规则名称，如 iPhone 同步" className="px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500" />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <Field label="投递到目标相册">
                   <FolderSelect options={flatFolders} value={targetKey} onChange={setTargetKey} lockedSuffix="（🔒 加密目录不可用）" />
                 </Field>
@@ -309,6 +334,13 @@ export const MobileBackupPanel: React.FC<{
                   <select value={duplicateAction} onChange={(e) => setDuplicateAction(e.target.value as IngestDuplicateAction)} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
                     <option value="trash">自动移入系统废纸篓（保持收件箱干净）</option>
                     <option value="keep">跳过并保留在收件箱</option>
+                  </select>
+                </Field>
+                <Field label="NAS / SMB 定时补扫">
+                  <select value={pollIntervalSec} onChange={(e) => setPollIntervalSec(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
+                    {POLL_OPTIONS.map((opt) => (
+                      <option key={opt.sec} value={opt.sec}>{opt.label}</option>
+                    ))}
                   </select>
                 </Field>
               </div>
@@ -331,14 +363,15 @@ export const MobileBackupPanel: React.FC<{
 
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
         <div className="px-4 py-3 bg-zinc-50 dark:bg-zinc-800/60 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-          <div className="font-semibold text-sm flex items-center gap-2"><Smartphone className="w-4 h-4 text-blue-500" />iPhone 备份并安全清理手机空间指南</div>
+          <div className="font-semibold text-sm flex items-center gap-2"><Smartphone className="w-4 h-4 text-blue-500" />手机 / NAS 自动备份与清理指南</div>
           <SegmentedControl
             value={guideTab}
             onChange={setGuideTab}
             className="bg-zinc-200/70 dark:bg-zinc-900 rounded-lg"
             options={[
-              { id: 'photosync', label: <><Wifi className="w-3 h-3" />无线自动 (PhotoSync)</> },
-              { id: 'usb', label: <><Cable className="w-3 h-3" />有线高速 (图像捕捉)</> },
+              { id: 'photosync', label: <><Wifi className="w-3 h-3" />iPhone (PhotoSync)</> },
+              { id: 'android', label: <><FolderSync className="w-3 h-3" />Android / NAS</> },
+              { id: 'usb', label: <><Cable className="w-3 h-3" />有线 (Mac 图像捕捉)</> },
             ]}
           />
         </div>
@@ -346,10 +379,17 @@ export const MobileBackupPanel: React.FC<{
         <div className="p-4 space-y-3 text-zinc-600 dark:text-zinc-300 leading-relaxed">
           {guideTab === 'photosync' ? (
             <ol className="list-decimal list-inside space-y-2">
-              <li>在电脑开启 <strong>文件共享（SMB）</strong> 或 <strong>SSH/SFTP</strong>，将上方配置的收件箱目录设为可写共享目录。</li>
+              <li>在主机或 NAS 开启 <strong>文件共享（SMB）</strong> 或 <strong>SSH/SFTP</strong>，将上方配置的收件箱目录设为可写共享目录。</li>
               <li>在 iPhone 安装 <strong>PhotoSync</strong>，添加该共享目录作为备份目标，开启「仅传输新照片」并保持<strong>原始格式（保留 HEIC 与实况 .MOV）</strong>。</li>
               <li>手机照片同步到收件箱后，本网站会自动等待传输完成、配对实况照片、SHA-256 去重并按年月移入正式图库，同时出现在「待整理」中方便单手快速挑片。</li>
               <li>在手机 PWA 确认照片已正常显示后，回到 PhotoSync 点 <strong>「删除已传输照片」</strong>，最后清空 iPhone 相册的「最近删除」即可释放存储空间。</li>
+            </ol>
+          ) : guideTab === 'android' ? (
+            <ol className="list-decimal list-inside space-y-2">
+              <li>在 Android 手机安装 <strong>FolderSync</strong> 或 <strong>Syncthing</strong>，将手机的 <code>DCIM/Camera</code>（及截图、微信相册等目录）设置为单向同步到 NAS 或电脑上的收件箱共享目录（SMB / SFTP / WebDAV）。</li>
+              <li>若是 <strong>NAS 容器部署</strong>，请确保收件箱目录与正式图库挂载在容器的同一存储卷下（例如同属 <code>/photos</code> 分区），并在 <code>LUMINA_ALLOWED_ROOTS</code> 中放行，以实现零拷贝秒级入库。</li>
+              <li>服务会自动忽略 <code>.syncthing.*</code> / <code>.part</code> 等传输中临时文件，写完后自动查重并按拍摄年月归档到正式图库。</li>
+              <li>若手机仅偶尔传少量照片，也可直接在移动浏览器点顶部「上传」按钮导入，支持大视频 4MB 分片断点续传与上传防息屏。</li>
             </ol>
           ) : (
             <ol className="list-decimal list-inside space-y-2">
@@ -359,7 +399,7 @@ export const MobileBackupPanel: React.FC<{
             </ol>
           )}
           <Notice tone="warn" className="text-[11px]">
-            防丢提示：若 iPhone 开启了「iCloud 照片」，在手机删除会同步删云端；清理手机原片前请确保正式图库所在硬盘本身有第二份冷备或 Time Machine。
+            防丢提示：若手机开启了云相册同步（如 iCloud 照片），在手机删除可能会同步删云端；清理手机原片前请确保正式图库所在硬盘或 NAS 存储池本身有独立备份。
           </Notice>
         </div>
       </div>

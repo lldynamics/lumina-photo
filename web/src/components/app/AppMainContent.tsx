@@ -5,6 +5,7 @@ import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../../context/SelectionContext';
 import { api } from '../../lib/api';
+import { sharedSmallThumbCache } from '../../lib/thumbCache';
 import type { MediaItem } from '../../lib/types';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { FolderAlbumHeader } from '../FolderAlbumHeader';
@@ -29,7 +30,7 @@ const LazyView: React.FC<{ label: string; children: React.ReactNode }> = ({ labe
 export const AppMainContent: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
-  const { selectedIds, inlineMutation } = useSelection();
+  const { selectedIds, mobileSelectMode, inlineMutation } = useSelection();
   const sel = useSelectionActions();
   const ov = useOverlay();
 
@@ -41,12 +42,21 @@ export const AppMainContent: React.FC = () => {
     (item: MediaItem, list: MediaItem[]) => ov.openLightbox(item, list, { boundary: false }),
     [ov.openLightbox],
   );
+  const handleFolderLocked = useCallback(() => {
+    sharedSmallThumbCache.clearAll();
+    sel.handleClearSelection();
+    ov.setLightboxId(null);
+    catalog.bumpPrivacyRefresh();
+    catalog.refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
+    catalog.showToast('隐私文件夹解锁已失效，请重新输入密码解锁');
+  }, [sel.handleClearSelection, ov.setLightboxId, catalog.bumpPrivacyRefresh, catalog.refreshCatalog, catalog.showToast]);
 
   const commonGridProps = {
     density: nav.density,
     reloadToken: catalog.reloadToken,
     inlineMutation,
     selectedIds,
+    selectionModeOverride: mobileSelectMode,
     keyboardSelectionEnabled: !ov.anyOverlayOpen,
     onBucketsLoaded: nav.rememberTimeline,
     onToggleSelect: sel.handleToggleSelect,
@@ -54,6 +64,7 @@ export const AppMainContent: React.FC = () => {
     onReplaceSelection: sel.setSelectedIds,
     onClearSelection: sel.handleClearSelection,
     onLoadedItemsChange: sel.handleLoadedItemsChange,
+    onOrderedIdsChange: sel.handleOrderedIdsChange,
     onOpenLightbox: openTimelineLightbox,
     onContextMenuTile: ov.handleContextMenuTile,
     onTotalCountChange: nav.setTotalCount,
@@ -112,7 +123,7 @@ export const AppMainContent: React.FC = () => {
           <SemanticSearchView
             query={nav.semanticQuery} similarSourceItem={nav.semanticSourceItem} result={nav.semanticResult}
             loading={nav.semanticLoading} error={nav.semanticError} aiStatus={catalog.aiStatus}
-            selectedIds={selectedIds} onToggleSelect={sel.handleToggleSelect}
+            selectedIds={selectedIds} selectionModeOverride={mobileSelectMode} onToggleSelect={sel.handleToggleSelect}
             onQuickQuery={(query) => { nav.setSearchInput(query); void nav.runSemanticSearch({ query }); }}
             onOpenLightbox={openStaticLightbox} onContextMenuTile={ov.handleContextMenuTile}
             onOpenAiModal={() => ov.openSettings('ai')}
@@ -167,6 +178,7 @@ export const AppMainContent: React.FC = () => {
           {...commonGridProps} filter={nav.baseFilter} initialAnchor={nav.restoredAnchor}
           onAnchorChange={nav.handleTimelineAnchorChange} revealMedia={ov.revealMedia}
           granularity={catalog.preferences.timelineGranularity} onGranularityChange={nav.handleGranularityChange}
+          onFolderLocked={handleFolderLocked}
           headerSlot={<FolderAlbumHeader />}
           emptyTitle={nav.section === 'inbox' ? '太棒了！待整理收件箱已清空'
             : nav.section === 'folderAlbum' ? '此相册文件夹暂无直属照片'

@@ -95,3 +95,146 @@ export function isDoubleTap(
   if (dt < 0 || dt > maxIntervalMs) return false;
   return Math.hypot(nextTap.x - prevTap.x, nextTap.y - prevTap.y) <= maxDistancePx;
 }
+
+export function clampPanOffset(
+  pan: { x: number; y: number },
+  scale: number,
+  stageWidth: number,
+  stageHeight: number,
+): { x: number; y: number } {
+  if (scale <= 1) return { x: 0, y: 0 };
+  const maxX = Math.max(0, ((scale - 1) * stageWidth) / 2);
+  const maxY = Math.max(0, ((scale - 1) * stageHeight) / 2);
+  return {
+    x: Math.max(-maxX, Math.min(maxX, pan.x)),
+    y: Math.max(-maxY, Math.min(maxY, pan.y)),
+  };
+}
+
+/**
+ * Computes the next pan offset so that the image point under (focalOffsetX, focalOffsetY)
+ * (measured relative to the stage center) remains stationary when zooming from prevScale to nextScale.
+ */
+export function computeFocalZoomPan(params: {
+  prevScale: number;
+  nextScale: number;
+  prevPan: { x: number; y: number };
+  focalOffsetX: number;
+  focalOffsetY: number;
+  stageWidth: number;
+  stageHeight: number;
+}): { x: number; y: number } {
+  const { prevScale, nextScale, prevPan, focalOffsetX, focalOffsetY, stageWidth, stageHeight } = params;
+  if (nextScale <= 1 || prevScale <= 0) return { x: 0, y: 0 };
+  const ratio = nextScale / prevScale;
+  const rawX = focalOffsetX - (focalOffsetX - prevPan.x) * ratio;
+  const rawY = focalOffsetY - (focalOffsetY - prevPan.y) * ratio;
+  return clampPanOffset({ x: rawX, y: rawY }, nextScale, stageWidth, stageHeight);
+}
+
+export function supportsWebFileShare(
+  nav: { share?: unknown; canShare?: (data?: { files?: File[] }) => boolean } | undefined =
+    typeof navigator !== 'undefined' ? (navigator as Navigator) : undefined,
+): boolean {
+  if (!nav || typeof nav.share !== 'function' || typeof nav.canShare !== 'function') return false;
+  try {
+    const probe = typeof File !== 'undefined' ? new File([''], 'probe.jpg', { type: 'image/jpeg' }) : null;
+    return probe ? Boolean(nav.canShare({ files: [probe] })) : false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Given an ordered sequence of media IDs and currently selected IDs, returns all IDs spanning
+ * from the first selected item to the last selected item (inclusive).
+ * Returns an empty array if fewer than 2 selected items appear in `orderedIds`.
+ */
+export function expandSelectionRange(
+  orderedIds: ArrayLike<number>,
+  selectedIds: ReadonlySet<number>,
+): number[] {
+  if (selectedIds.size < 2 || orderedIds.length < 2) return [];
+  let minIdx = -1;
+  let maxIdx = -1;
+  for (let i = 0; i < orderedIds.length; i++) {
+    if (selectedIds.has(orderedIds[i])) {
+      if (minIdx === -1) minIdx = i;
+      maxIdx = i;
+    }
+  }
+  if (minIdx === -1 || maxIdx <= minIdx) return [];
+  const range: number[] = [];
+  for (let i = minIdx; i <= maxIdx; i++) {
+    range.push(orderedIds[i]);
+  }
+  return range;
+}
+
+export interface PwaLaunchAction {
+  section: 'all' | 'inbox' | 'favorites' | 'folderAlbum' | null;
+  action: 'import' | 'triage' | 'share-target' | null;
+}
+
+const ALLOWED_LAUNCH_SECTIONS = new Set(['all', 'inbox', 'favorites', 'folderAlbum']);
+export const SHARE_TARGET_CACHE_NAME = 'lumina-share-target-v1';
+
+export function parsePwaLaunchAction(search: string): PwaLaunchAction {
+  if (!search || !search.includes('=')) return { section: null, action: null };
+  try {
+    const params = new URLSearchParams(search);
+    const rawSection = params.get('section')?.trim() ?? '';
+    const rawAction = params.get('action')?.trim() ?? '';
+    const section = ALLOWED_LAUNCH_SECTIONS.has(rawSection)
+      ? (rawSection as PwaLaunchAction['section'])
+      : null;
+    const action =
+      rawAction === 'import' || rawAction === 'triage' || rawAction === 'share-target'
+        ? rawAction
+        : null;
+    return { section, action };
+  } catch {
+    return { section: null, action: null };
+  }
+}
+
+export async function consumeSharedTargetFiles(): Promise<File[]> {
+  if (typeof caches === 'undefined') return [];
+  try {
+    const cache = await caches.open(SHARE_TARGET_CACHE_NAME);
+    const manifestRes = await cache.match('/__lumina_shared_manifest__');
+    if (!manifestRes) return [];
+    const entries = (await manifestRes.json()) as Array<{
+      key: string;
+      name: string;
+      type?: string;
+      lastModified?: number;
+    }>;
+    const files: File[] = [];
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (!entry || typeof entry.key !== 'string') continue;
+        const fileRes = await cache.match(entry.key);
+        if (!fileRes) continue;
+        const blob = await fileRes.blob();
+        files.push(
+          new File([blob], entry.name || 'shared_media', {
+            type: entry.type || blob.type || 'application/octet-stream',
+            lastModified: typeof entry.lastModified === 'number' ? entry.lastModified : Date.now(),
+          }),
+        );
+      }
+    }
+    await caches.delete(SHARE_TARGET_CACHE_NAME).catch(() => {});
+    return files;
+  } catch {
+    return [];
+  }
+}
+
+export async function clearSharedTargetCache(): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  try {
+    await caches.delete(SHARE_TARGET_CACHE_NAME);
+  } catch { /* ignore */ }
+}

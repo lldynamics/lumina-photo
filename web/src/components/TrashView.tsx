@@ -14,12 +14,14 @@ export const TrashView: React.FC<{
   reloadToken: number;
   inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
+  selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection?: (ids: Set<number>) => void;
   onClearSelection?: () => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
+  onOrderedIdsChange?: (ids: ArrayLike<number>) => void;
   onBucketsLoaded?: VirtualTimelineProps['onBucketsLoaded'];
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
@@ -31,9 +33,9 @@ export const TrashView: React.FC<{
   userRole?: UserRole;
   isAdmin?: boolean;
 }> = ({
-  stats, baseFilter, density, reloadToken, inlineMutation, selectedIds,
+  stats, baseFilter, density, reloadToken, inlineMutation, selectedIds, selectionModeOverride = false,
   keyboardSelectionEnabled = true, onToggleSelect, onSelectMultiple, onReplaceSelection,
-  onClearSelection, onLoadedItemsChange, onOpenLightbox, onBucketsLoaded,
+  onClearSelection, onLoadedItemsChange, onOrderedIdsChange, onOpenLightbox, onBucketsLoaded,
   onContextMenuTile, onTotalCountChange, onRestoreAll, onPurgeConfirm,
   purgeTarget, onSetPurgeTarget, userRole = 'admin', isAdmin: isAdminProp,
 }) => {
@@ -49,10 +51,10 @@ export const TrashView: React.FC<{
     <>
       <VirtualTimeline
         filter={{ ...baseFilter, trashedOnly: true }} density={density} reloadToken={reloadToken}
-        inlineMutation={inlineMutation} selectedIds={selectedIds}
+        inlineMutation={inlineMutation} selectedIds={selectedIds} selectionModeOverride={selectionModeOverride}
         keyboardSelectionEnabled={keyboardSelectionEnabled && purgeTarget === null}
         onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}
-        onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange}
+        onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
         onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded}
         onContextMenuTile={onContextMenuTile} onTotalCountChange={onTotalCountChange}
         emptyTitle="回收站是空的" emptySubtitle="误删的照片可以先在此处一键恢复"

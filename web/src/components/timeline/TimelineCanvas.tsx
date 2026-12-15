@@ -200,7 +200,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                   showSelectButton={!shareToken && Boolean(items && items.length > 0)}
                   allSelected={allBucketSelected}
                   selectionMode={selectionMode}
-                  isDayGranularity={false}
+                  isDayGranularity={isDayGranularity}
                   onToggleSelect={() =>
                     void onCollectFallbackSelection([bp.bucket.bucket], (ids) =>
                       onSelectMultiple(ids, !ids.every((id) => selectedIdsRef.current.has(id))),

@@ -10,7 +10,7 @@ interface NavHistoryState {
   activeSmartAlbumId: number | null;
   activePersonId: number | null;
   activeTagPath: string | null;
-  lightboxOpen: boolean;
+  overlayOpen: boolean;
 }
 
 interface UseNavHistoryParams {
@@ -20,7 +20,7 @@ interface UseNavHistoryParams {
   activeSmartAlbumId: number | null;
   activePersonId: number | null;
   activeTagPath: string | null;
-  lightboxOpen: boolean;
+  overlayOpen: boolean;
   onEntryChange?: (entryId: number, isPopRestore: boolean) => void;
   onRestoreState: (state: {
     entryId?: number;
@@ -30,7 +30,7 @@ interface UseNavHistoryParams {
     activeSmartAlbumId: number | null;
     activePersonId: number | null;
     activeTagPath: string | null;
-    closeLightbox: boolean;
+    closeOverlays: boolean;
   }) => void;
 }
 
@@ -41,12 +41,14 @@ export function useNavHistory({
   activeSmartAlbumId,
   activePersonId,
   activeTagPath,
-  lightboxOpen,
+  overlayOpen,
   onEntryChange,
   onRestoreState,
 }: UseNavHistoryParams): void {
   const suppressPushRef = useRef(false);
-  const closingLightboxBackRef = useRef(false);
+  const closingOverlayBackRef = useRef(false);
+  // True only when this session pushed an overlay sentinel directly above the current base nav entry.
+  const pushedOverlaySentinelRef = useRef(false);
   const initialEntryId = (() => {
     const st = window.history.state as Partial<NavHistoryState> | null;
     return typeof st?.entryId === 'number' && Number.isFinite(st.entryId) ? st.entryId : 0;
@@ -86,7 +88,7 @@ export function useNavHistory({
         activeSmartAlbumId,
         activePersonId,
         activeTagPath,
-        lightboxOpen,
+        overlayOpen,
       };
       return;
     }
@@ -94,7 +96,7 @@ export function useNavHistory({
     if (!cur?.luminaNav) {
       const entryId = nextEntryIdRef.current++;
       currentEntryIdRef.current = entryId;
-      const nextState: NavHistoryState = {
+      const baseState: NavHistoryState = {
         luminaNav: true,
         entryId,
         section,
@@ -103,18 +105,27 @@ export function useNavHistory({
         activeSmartAlbumId,
         activePersonId,
         activeTagPath,
-        lightboxOpen,
+        overlayOpen: false,
       };
-      lastStateRef.current = nextState;
-      window.history.replaceState(nextState, '');
+      window.history.replaceState(baseState, '');
+      if (overlayOpen) {
+        const overlayState: NavHistoryState = { ...baseState, overlayOpen: true };
+        window.history.pushState(overlayState, '');
+        pushedOverlaySentinelRef.current = true;
+        lastStateRef.current = overlayState;
+      } else {
+        pushedOverlaySentinelRef.current = false;
+        lastStateRef.current = baseState;
+      }
       onEntryChangeRef.current?.(entryId, false);
       return;
     }
 
     const baseEntryId =
       typeof cur.entryId === 'number' ? cur.entryId : currentEntryIdRef.current;
+    const curOverlayOpen = Boolean(cur.overlayOpen);
 
-    if (sameNavContext && cur.lightboxOpen === lightboxOpen) {
+    if (sameNavContext && curOverlayOpen === overlayOpen) {
       currentEntryIdRef.current = baseEntryId;
       lastStateRef.current = {
         luminaNav: true,
@@ -125,13 +136,13 @@ export function useNavHistory({
         activeSmartAlbumId,
         activePersonId,
         activeTagPath,
-        lightboxOpen,
+        overlayOpen,
       };
       return;
     }
 
-    // Closing Lightbox via UI pops the Lightbox history entry so no duplicate Back step accumulates
-    if (sameNavContext && cur.lightboxOpen && !lightboxOpen) {
+    // Closing overlay via UI pops the sentinel history entry ONLY when this session pushed one.
+    if (sameNavContext && curOverlayOpen && !overlayOpen) {
       const nextState: NavHistoryState = {
         luminaNav: true,
         entryId: baseEntryId,
@@ -141,12 +152,14 @@ export function useNavHistory({
         activeSmartAlbumId,
         activePersonId,
         activeTagPath,
-        lightboxOpen,
+        overlayOpen,
       };
       currentEntryIdRef.current = baseEntryId;
       lastStateRef.current = nextState;
-      if (window.history.length > 1) {
-        closingLightboxBackRef.current = true;
+      const canPopSentinel = pushedOverlaySentinelRef.current;
+      pushedOverlaySentinelRef.current = false;
+      if (canPopSentinel && window.history.length > 1) {
+        closingOverlayBackRef.current = true;
         window.history.back();
       } else {
         window.history.replaceState(nextState, '');
@@ -165,10 +178,38 @@ export function useNavHistory({
       activeSmartAlbumId,
       activePersonId,
       activeTagPath,
-      lightboxOpen,
+      overlayOpen,
     };
+
+    // Navigating to a new destination while closing an overlay (e.g., picking a section from mobile drawer)
+    // replaces the overlay sentinel in place instead of leaving a stale duplicate Back entry behind.
+    if (!sameNavContext && curOverlayOpen && !overlayOpen) {
+      pushedOverlaySentinelRef.current = false;
+      lastStateRef.current = nextState;
+      window.history.replaceState(nextState, '');
+      onEntryChangeRef.current?.(entryId, false);
+      return;
+    }
+
+    // Navigating to a new destination AND opening an overlay simultaneously (e.g., PWA shortcut "triage"):
+    // push the base destination entry first, then push the overlay sentinel above it so closing/Back lands on the destination.
+    if (!sameNavContext && overlayOpen) {
+      const baseState: NavHistoryState = { ...nextState, overlayOpen: false };
+      if (curOverlayOpen) {
+        window.history.replaceState(baseState, '');
+      } else {
+        window.history.pushState(baseState, '');
+      }
+      window.history.pushState(nextState, '');
+      pushedOverlaySentinelRef.current = true;
+      lastStateRef.current = nextState;
+      onEntryChangeRef.current?.(entryId, false);
+      return;
+    }
+
     lastStateRef.current = nextState;
     window.history.pushState(nextState, '');
+    pushedOverlaySentinelRef.current = sameNavContext && overlayOpen;
     if (!sameNavContext) {
       onEntryChangeRef.current?.(entryId, false);
     }
@@ -179,18 +220,19 @@ export function useNavHistory({
     activeSmartAlbumId,
     activePersonId,
     activeTagPath,
-    lightboxOpen,
+    overlayOpen,
   ]);
 
   useEffect(() => {
     const onPopState = (ev: PopStateEvent) => {
-      if (closingLightboxBackRef.current) {
-        closingLightboxBackRef.current = false;
+      pushedOverlaySentinelRef.current = false;
+      if (closingOverlayBackRef.current) {
+        closingOverlayBackRef.current = false;
         const stAfterBack = ev.state as Partial<NavHistoryState> | null;
         if (stAfterBack?.luminaNav) {
           lastStateRef.current = {
             ...(stAfterBack as NavHistoryState),
-            lightboxOpen: false,
+            overlayOpen: false,
           };
           if (typeof stAfterBack.entryId === 'number') {
             currentEntryIdRef.current = stAfterBack.entryId;
@@ -207,10 +249,10 @@ export function useNavHistory({
       const targetSmartAlbumId = st.activeSmartAlbumId ?? null;
       const targetPersonId = st.activePersonId ?? null;
       const targetTagPath = st.activeTagPath ?? null;
-      const targetLightboxOpen = Boolean(st.lightboxOpen);
+      const targetOverlayOpen = Boolean(st.overlayOpen);
 
-      // Forward onto a stale lightboxOpen entry when Lightbox is closed cannot re-open a closed Lightbox
-      if (targetLightboxOpen && !prev?.lightboxOpen) {
+      // Forward onto a stale overlayOpen entry when overlays are closed cannot re-open a closed overlay
+      if (targetOverlayOpen && !prev?.overlayOpen) {
         const cleaned: NavHistoryState = {
           luminaNav: true,
           entryId: typeof st.entryId === 'number' ? st.entryId : currentEntryIdRef.current,
@@ -220,7 +262,7 @@ export function useNavHistory({
           activeSmartAlbumId: targetSmartAlbumId,
           activePersonId: targetPersonId,
           activeTagPath: targetTagPath,
-          lightboxOpen: false,
+          overlayOpen: false,
         };
         window.history.replaceState(cleaned, '');
         lastStateRef.current = cleaned;
@@ -237,7 +279,7 @@ export function useNavHistory({
         (prev.activeSmartAlbumId ?? null) !== targetSmartAlbumId ||
         (prev.activePersonId ?? null) !== targetPersonId ||
         (prev.activeTagPath ?? null) !== targetTagPath ||
-        (prev.lightboxOpen && !targetLightboxOpen);
+        (prev.overlayOpen && !targetOverlayOpen);
 
       if (willChangeReactState) {
         suppressPushRef.current = true;
@@ -254,7 +296,7 @@ export function useNavHistory({
         activeSmartAlbumId: targetSmartAlbumId,
         activePersonId: targetPersonId,
         activeTagPath: targetTagPath,
-        closeLightbox: !targetLightboxOpen,
+        closeOverlays: !targetOverlayOpen,
       });
     };
     window.addEventListener('popstate', onPopState);

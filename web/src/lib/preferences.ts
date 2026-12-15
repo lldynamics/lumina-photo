@@ -2,6 +2,7 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 export type MapBasemapMode = 'offline' | 'osm' | 'carto-dark' | 'custom';
 export type SlideshowIntervalSec = 3 | 5 | 8 | 15;
 export type TimelineGranularity = 'year' | 'month' | 'day';
+export type VideoQualityPreference = 'original' | '1080' | '720';
 
 export interface UserPreferences {
   themeMode: ThemeMode;
@@ -10,6 +11,7 @@ export interface UserPreferences {
   slideshowIntervalSec: SlideshowIntervalSec;
   showFaceBoxesDefault: boolean;
   timelineGranularity: TimelineGranularity;
+  defaultVideoQuality: VideoQualityPreference;
 }
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
@@ -19,6 +21,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   slideshowIntervalSec: 5,
   showFaceBoxesDefault: false,
   timelineGranularity: 'month',
+  defaultVideoQuality: 'original',
 };
 
 const STORAGE_KEY = 'lumina_prefs_v1';
@@ -102,6 +105,13 @@ export function normalizeUserPreferences(
       ? raw.timelineGranularity
       : DEFAULT_USER_PREFERENCES.timelineGranularity;
 
+  const defaultVideoQuality: VideoQualityPreference =
+    raw?.defaultVideoQuality === 'original' ||
+    raw?.defaultVideoQuality === '1080' ||
+    raw?.defaultVideoQuality === '720'
+      ? raw.defaultVideoQuality
+      : DEFAULT_USER_PREFERENCES.defaultVideoQuality;
+
   return {
     themeMode,
     mapBasemap,
@@ -109,6 +119,7 @@ export function normalizeUserPreferences(
     slideshowIntervalSec,
     showFaceBoxesDefault,
     timelineGranularity,
+    defaultVideoQuality,
   };
 }
 
