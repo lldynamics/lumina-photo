@@ -1000,3 +1000,19 @@ export interface IngestRunResult {
   importedBytes: number;
   errors: string[];
 }
+
+export interface TransferPairingRequest {
+  endpoint: string;
+  token?: string;
+  generateToken?: boolean;
+  watcherId?: number | null;
+}
+
+export interface TransferPairingResponse {
+  endpoint: string;
+  token: string;
+  pairingUri: string;
+  qrSvg: string;
+  exportDir: string | null;
+  envSnippet: string;
+}

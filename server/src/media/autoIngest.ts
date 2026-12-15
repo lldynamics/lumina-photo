@@ -38,6 +38,7 @@ import type { ScanManager } from './scanner.js';
 const ACTIVE_TRANSFER_PATTERNS = [
   /\.(part|tmp|temp|crdownload|download|uploading|photosync|filepart|!ut|partial)$/i,
   /^\.syncthing\./i,
+  /^\.lumina-export-/i,
   /\.sb-[0-9a-f]+-[a-z0-9]+$/i,
 ];
 

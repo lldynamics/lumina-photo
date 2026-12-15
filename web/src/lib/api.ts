@@ -10,7 +10,7 @@ import type {
   MediaFilterParams, MediaItem, MediaMetadataPatch, MediaType, MemoriesResponse, MoveToFolderResult, NetworkInfo,
   PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgeRequest, PurgeResult,
   RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum,
-  StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, UserRole,
+  StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, TransferPairingRequest, TransferPairingResponse, UserRole,
 } from './types';
 
 export class ApiHttpError extends Error {
@@ -439,4 +439,6 @@ export const api = {
   updateIngestWatcher: (id: number, patch: IngestWatcherUpdateRequest) => apiPatch<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`, patch),
   deleteIngestWatcher: (id: number) => apiDelete<{ ok: boolean; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`),
   runIngestWatcher: (id: number) => apiPost<IngestRunResult>(`/api/ingest/watchers/${id}/run`, {}),
+  createTransferPairing: (payload: TransferPairingRequest) =>
+    apiPost<TransferPairingResponse>('/api/ingest/transfer-pairing', payload),
 };

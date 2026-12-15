@@ -13,7 +13,7 @@ import { buildApp as buildRawApp } from '../src/app.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { AutoIngestManager } from '../src/media/autoIngest.js';
+import { AutoIngestManager, isActiveTransferEntry } from '../src/media/autoIngest.js';
 import { computeQuickHash, fileIdentity } from '../src/media/hash.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
@@ -540,4 +540,97 @@ test('upload assistant: post-import album/tag binding, admin-only autoIndexAi tr
     finalStatus = poll.json().status;
   }
   assert.ok(finalStatus === 'cancelled' || finalStatus === 'completed');
+});
+
+test('transfer pairing endpoint generates admin-only QR/URI with watcher exportDir and auto-ingest defers .lumina-export-* temp files', async (t) => {
+  assert.equal(isActiveTransferEntry('.lumina-export-9f31c2'), true);
+
+  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-transfer-pairing-'));
+  t.after(() => fsPromises.rm(root, { recursive: true, force: true }));
+
+  const dataDir = path.join(root, 'data');
+  const libDir = path.join(root, 'library');
+  const inboxDir = path.join(root, 'transfer-export');
+  await Promise.all([
+    fsPromises.mkdir(libDir, { recursive: true }),
+    fsPromises.mkdir(inboxDir, { recursive: true }),
+  ]);
+
+  const cfg = createConfig({ dataDir, port: 0 });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db, cfg);
+  const autoIngest = new AutoIngestManager(db, cfg, scanner, {
+    settleDelayMs: 50,
+    minFileAgeMs: 0,
+    awaitWriteStabilityMs: 10,
+  });
+  const lan = new LanDiscoveryService();
+  const ownerApp = await buildOwnerApp(cfg, db, scanner, lan, undefined, autoIngest);
+  t.after(async () => {
+    await ownerApp.close();
+    await scanner.stopAll();
+    lan.stop();
+    db.close();
+  });
+
+  const libId = (await ownerApp.inject({ method: 'POST', url: '/api/libraries', payload: { rootPath: libDir, name: 'Main' } })).json().library.id as number;
+  const watcherRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/ingest/watchers',
+    payload: { name: 'iPhone 导出收件箱', sourcePath: inboxDir, targetLibraryId: libId, structureMode: 'preserve', enabled: false },
+  });
+  assert.equal(watcherRes.statusCode, 201);
+  const watcherId = watcherRes.json().watcher.id as number;
+
+  // In-flight .lumina-export-* temp file defers auto-ingest cleanly
+  const exportTmp = path.join(inboxDir, '.lumina-export-abc123');
+  await fsPromises.writeFile(exportTmp, Buffer.from('writing'));
+  const deferred = await autoIngest.runWatcherNow(watcherId, { isAutoTrigger: true, ignoreMinAge: true });
+  assert.equal(deferred.deferred, true);
+  assert.match(deferred.deferredReason ?? '', /\.lumina-export-abc123/);
+  await fsPromises.unlink(exportTmp);
+
+  // Validation errors on pairing endpoint
+  assert.equal((await ownerApp.inject({ method: 'POST', url: '/api/ingest/transfer-pairing', payload: { endpoint: 'http://insecure.local:18370' } })).statusCode, 400);
+  assert.equal((await ownerApp.inject({ method: 'POST', url: '/api/ingest/transfer-pairing', payload: { endpoint: 'https://nas.local:18370?x=1' } })).statusCode, 400);
+  assert.equal((await ownerApp.inject({ method: 'POST', url: '/api/ingest/transfer-pairing', payload: { endpoint: 'https://nas.local:18370', token: 'too-short' } })).statusCode, 400);
+  assert.equal((await ownerApp.inject({ method: 'POST', url: '/api/ingest/transfer-pairing', payload: { endpoint: 'https://nas.local:18370', watcherId: 99999 } })).statusCode, 404);
+
+  // Non-admin member is denied
+  await ownerApp.inject({ method: 'POST', url: '/api/auth/passcode', payload: { newPasscode: 'Admin1234', requireOnLoopback: false } });
+  assert.equal((await ownerApp.inject({
+    method: 'POST',
+    url: '/api/users',
+    payload: { username: 'mem1', displayName: 'Member', role: 'member', passcode: 'Memb1234', allowedLibraryIds: [libId] },
+  })).statusCode, 201);
+  const loginMem = await ownerApp.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'mem1', passcode: 'Memb1234' } });
+  const memCookie = loginMem.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  assert.equal((await ownerApp.inject({
+    method: 'POST',
+    url: '/api/ingest/transfer-pairing',
+    headers: { cookie: memCookie },
+    payload: { endpoint: 'https://nas.local:18370' },
+  })).statusCode, 403);
+
+  // Valid admin request generates 48-char token, lumina://transfer URI, SVG QR, no-store header, and LUMINA_TRANSFER_EXPORT_DIR snippet
+  const okRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/ingest/transfer-pairing',
+    payload: { endpoint: 'https://nas.example.com:18370/', watcherId },
+  });
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(okRes.headers['cache-control'], 'private, no-store');
+  const body = okRes.json();
+  assert.equal(body.endpoint, 'https://nas.example.com:18370');
+  assert.match(body.token, /^[a-f0-9]{48}$/);
+  assert.ok(body.pairingUri.startsWith('lumina://transfer?endpoint='));
+  const parsedUri = new URL(body.pairingUri);
+  assert.equal(parsedUri.searchParams.get('endpoint'), 'https://nas.example.com:18370');
+  assert.equal(parsedUri.searchParams.get('token'), body.token);
+  assert.ok(body.qrSvg.includes('<svg'));
+  assert.equal(body.exportDir, fs.realpathSync(inboxDir));
+  assert.ok(body.envSnippet.includes('LUMINA_TRANSFER_EXPORT_DIR='));
+  assert.ok(body.envSnippet.includes(body.exportDir));
 });

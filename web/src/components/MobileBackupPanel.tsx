@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, Cable, Check, CheckCircle2, Clock, Copy, Cpu, FolderSync,
-  Loader2, Pause, Play, Plus, RefreshCw, Smartphone, Trash2, Wifi,
+  AlertTriangle, Cable, Check, CheckCircle2, Clock, Copy, Cpu, FolderSync, KeyRound,
+  Loader2, Pause, Play, Plus, QrCode, RefreshCw, ShieldCheck, Smartphone, Trash2, Wifi,
 } from 'lucide-react';
 import { useAsyncAction, useCopyText, useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { flattenFolderTrees, formatFolderKey, parseFolderKey } from '../lib/folderTree';
-import { formatBytes } from '../lib/format';
+import { formatBytes, svgToDataUrl } from '../lib/format';
 import type {
-  IngestDuplicateAction, IngestStructureMode, IngestWatcher, LibraryFolderTree,
+  IngestDuplicateAction, IngestStructureMode, IngestWatcher, LibraryFolderTree, TransferPairingResponse,
 } from '../lib/types';
 import { HostDirBrowser } from './shared/HostDirBrowser';
 import { EmptyState, Field, FolderSelect, Notice, SegmentedControl } from './shared/ui';
@@ -53,8 +53,18 @@ export const MobileBackupPanel: React.FC<{
   const [loading, setLoading] = useState(true);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
-  const [guideTab, setGuideTab] = useState<'photosync' | 'android' | 'usb'>('photosync');
+  const [guideTab, setGuideTab] = useState<'lumina' | 'photosync' | 'android' | 'usb'>('lumina');
   const [expandedLogsId, setExpandedLogsId] = useState<number | null>(null);
+
+  // Lumina Transfer (iOS native uploader) pairing generator state (ephemeral, never persisted)
+  const [pairEndpoint, setPairEndpoint] = useState(() =>
+    typeof window !== 'undefined' && window.location.protocol === 'https:' ? window.location.origin : '',
+  );
+  const [pairToken, setPairToken] = useState('');
+  const [pairWatcherId, setPairWatcherId] = useState<string>('');
+  const [pairing, setPairing] = useState<TransferPairingResponse | null>(null);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [targetKey, setTargetKey] = useState('');
@@ -88,6 +98,34 @@ export const MobileBackupPanel: React.FC<{
       setTargetKey(first ? formatFolderKey(first.libraryId, first.folderPath) : '');
     }
   }, [flatFolders, targetKey]);
+
+  useEffect(() => {
+    if (!pairWatcherId && watchers.length > 0) {
+      setPairWatcherId(String(watchers[0].id));
+    } else if (pairWatcherId && !watchers.some((w) => String(w.id) === pairWatcherId)) {
+      setPairWatcherId(watchers[0] ? String(watchers[0].id) : '');
+    }
+  }, [watchers, pairWatcherId]);
+
+  const handleGeneratePairing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPairingError(null);
+    setPairingBusy(true);
+    try {
+      const res = await api.createTransferPairing({
+        endpoint: pairEndpoint.trim(),
+        token: pairToken.trim() || undefined,
+        generateToken: pairToken.trim().length === 0,
+        watcherId: pairWatcherId ? Number(pairWatcherId) : null,
+      });
+      setPairing(res);
+      onNotify('已生成 Lumina 上传助手配对二维码（令牌仅临时展示，不写入数据库）');
+    } catch (err) {
+      setPairingError((err as Error).message || '生成配对二维码失败');
+    } finally {
+      setPairingBusy(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -146,7 +184,7 @@ export const MobileBackupPanel: React.FC<{
         <div className="flex items-start gap-3">
           <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0"><FolderSync className="w-5 h-5" /></div>
           <div className="space-y-1">
-            <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">自动收件箱入库（配合 PhotoSync / Mac 图像捕捉）</div>
+            <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">自动收件箱入库（配合 Lumina 上传助手 / PhotoSync / Mac 图像捕捉）</div>
             <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
               指定一个独立的中转文件夹接收 iPhone 传来的原片与实况 `.MOV`。服务端会自动等待传输稳定、完成实况配对、SHA-256 精确查重，并按拍摄年月自动移入正式图库与「待整理收件箱」。
             </p>
@@ -361,6 +399,120 @@ export const MobileBackupPanel: React.FC<{
         </>
       )}
 
+      <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-950/20 overflow-hidden">
+        <div className="px-4 py-3 border-b border-indigo-200/70 dark:border-indigo-500/25 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <QrCode className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">Lumina iOS 上传助手 · 扫码配对与自动入库</span>
+          </div>
+          <span className="text-[11px] text-indigo-700 dark:text-indigo-300 flex items-center gap-1">
+            <ShieldCheck className="w-3.5 h-3.5" />令牌仅内存临时生成，不落库不进备份
+          </span>
+        </div>
+
+        <form onSubmit={handleGeneratePairing} className="p-4 space-y-3">
+          <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
+            生成 <code>lumina://transfer</code> 配对二维码，供 iOS <strong>Lumina 上传助手 → 扫码配对</strong>（或模拟器「从剪贴板导入」）一键填入 HTTPS 接收地址与 48 位令牌；若绑定下方自动收件箱，可一键复制带 <code>LUMINA_TRANSFER_EXPORT_DIR</code> 的接收端启动配置实现全自动入库。
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <Field label="接收端受信任 HTTPS 地址">
+              <input
+                value={pairEndpoint}
+                onChange={(e) => setPairEndpoint(e.target.value)}
+                placeholder="https://nas.example.com:18370"
+                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
+              />
+            </Field>
+            <Field label="访问令牌（留空自动生成 48 位）">
+              <input
+                type="password"
+                value={pairToken}
+                onChange={(e) => setPairToken(e.target.value)}
+                placeholder="留空自动生成，或填已有 32+ 位令牌"
+                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
+              />
+            </Field>
+            <Field label="联动自动收件箱（可选）">
+              <select
+                value={pairWatcherId}
+                onChange={(e) => setPairWatcherId(e.target.value)}
+                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none"
+              >
+                <option value="">不绑定导出目录</option>
+                {watchers.map((w) => (
+                  <option key={w.id} value={String(w.id)}>{w.name} ({w.sourcePath})</option>
+                ))}
+              </select>
+            </Field>
+          </div>
+
+          {pairingError && <Notice tone="error" icon={<AlertTriangle className="w-4 h-4" />}>{pairingError}</Notice>}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-500">需使用 iPhone 信任的私有 HTTPS 地址（不可含用户名、查询参数或片段）。</span>
+            <div className="flex items-center gap-2">
+              {pairing && (
+                <button
+                  type="button"
+                  onClick={() => setPairing(null)}
+                  className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-medium"
+                >
+                  清除配对码
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={pairingBusy || !pairEndpoint.trim()}
+                className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium flex items-center gap-1.5"
+              >
+                {pairingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                {pairing ? '重新生成配对码' : '生成配对二维码'}
+              </button>
+            </div>
+          </div>
+
+          {pairing && (
+            <div className="mt-2 rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-white dark:bg-zinc-900 p-4 flex flex-col sm:flex-row gap-4 items-start">
+              <div className="w-40 h-40 rounded-xl bg-white p-2 border border-zinc-200 shrink-0 self-center sm:self-start">
+                <img src={svgToDataUrl(pairing.qrSvg)} alt="Lumina 上传助手配对二维码" className="w-full h-full object-contain" />
+              </div>
+              <div className="flex-1 min-w-0 space-y-2.5 w-full">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { void copy(pairing.pairingUri, 'pair-uri'); onNotify('已复制配对链接，可在 iOS 上传助手点「从剪贴板导入」'); }}
+                    className="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium flex items-center gap-1"
+                  >
+                    {copiedKey === 'pair-uri' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}复制配对链接
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { void copy(pairing.token, 'pair-token'); onNotify('已复制访问令牌'); }}
+                    className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium flex items-center gap-1"
+                  >
+                    {copiedKey === 'pair-token' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}复制令牌
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { void copy(pairing.envSnippet, 'pair-env'); onNotify('已复制 NAS 接收端启动环境变量'); }}
+                    className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium flex items-center gap-1"
+                  >
+                    {copiedKey === 'pair-env' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}复制 NAS 启动命令
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-zinc-500">NAS 接收端环境变量（{pairing.exportDir ? `已绑定导出目录：${pairing.exportDir}` : '未绑定自动收件箱导出目录'}）</div>
+                  <pre className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto whitespace-pre-wrap break-all">
+                    {pairing.envSnippet}
+                  </pre>
+                </div>
+              </div>
+            </div>
+          )}
+        </form>
+      </div>
+
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
         <div className="px-4 py-3 bg-zinc-50 dark:bg-zinc-800/60 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
           <div className="font-semibold text-sm flex items-center gap-2"><Smartphone className="w-4 h-4 text-blue-500" />手机 / NAS 自动备份与清理指南</div>
@@ -369,15 +521,23 @@ export const MobileBackupPanel: React.FC<{
             onChange={setGuideTab}
             className="bg-zinc-200/70 dark:bg-zinc-900 rounded-lg"
             options={[
-              { id: 'photosync', label: <><Wifi className="w-3 h-3" />iPhone (PhotoSync)</> },
+              { id: 'lumina', label: <><QrCode className="w-3 h-3" />Lumina 上传助手</> },
+              { id: 'photosync', label: <><Wifi className="w-3 h-3" />PhotoSync</> },
               { id: 'android', label: <><FolderSync className="w-3 h-3" />Android / NAS</> },
-              { id: 'usb', label: <><Cable className="w-3 h-3" />有线 (Mac 图像捕捉)</> },
+              { id: 'usb', label: <><Cable className="w-3 h-3" />有线 (图像捕捉)</> },
             ]}
           />
         </div>
 
         <div className="p-4 space-y-3 text-zinc-600 dark:text-zinc-300 leading-relaxed">
-          {guideTab === 'photosync' ? (
+          {guideTab === 'lumina' ? (
+            <ol className="list-decimal list-inside space-y-2">
+              <li>先在上方创建一个独立的<strong>自动收件箱目录</strong>（如 NAS 同卷上的中转目录，不与正式图库重叠）。</li>
+              <li>在「Lumina iOS 上传助手 · 扫码配对」卡片填入受信任的 HTTPS 接收地址、选择该自动收件箱并点击<strong>生成配对二维码</strong>；复制生成的启动环境变量启动 <code>Lumina上传助手/nas/server.mjs</code>。</li>
+              <li>打开 iPhone 上的 <strong>Lumina 上传助手</strong> → 点「扫码配对」（或在模拟器点「从剪贴板导入」），点击「测试连接」确认独立备份卷在线后，选择「全部照片」或「一键全选所有相册」开始增量上传（大视频自动 4MB 分块锁屏续传）。</li>
+              <li>上传完成后，NAS 接收端自动通过 <code>LUMINA_TRANSFER_EXPORT_DIR</code> 输出带原文件名、实况配对和拍摄时间的原片，主相册自动收件箱会等待导出临时文件（<code>.lumina-export-*</code>）落盘稳定后秒级去重入库；在 iPhone 端确认独立备份核验通过后，即可安全批量清理本机照片。</li>
+            </ol>
+          ) : guideTab === 'photosync' ? (
             <ol className="list-decimal list-inside space-y-2">
               <li>在主机或 NAS 开启 <strong>文件共享（SMB）</strong> 或 <strong>SSH/SFTP</strong>，将上方配置的收件箱目录设为可写共享目录。</li>
               <li>在 iPhone 安装 <strong>PhotoSync</strong>，添加该共享目录作为备份目标，开启「仅传输新照片」并保持<strong>原始格式（保留 HEIC 与实况 .MOV）</strong>。</li>
