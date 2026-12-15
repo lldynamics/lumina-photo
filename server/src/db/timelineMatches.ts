@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { timed } from '../services/performanceMonitor.js';
 import { SKELETON_MAX_ITEMS } from '../timelineBinary.js';
 import { catalogRevision } from './catalogRevisions.js';
 import { indexedSearchSource, type WhereSpec } from './queryFilters.js';
@@ -66,7 +67,7 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
     const ownSnapshot = !db.isTransaction;
     if (ownSnapshot) db.exec('BEGIN');
     try {
-      data = readMatches(db, source, query);
+      data = timed('matchBuild', () => readMatches(db, source, query));
     } finally {
       if (ownSnapshot) db.exec('ROLLBACK');
     }

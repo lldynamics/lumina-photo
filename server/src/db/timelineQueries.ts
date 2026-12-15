@@ -18,6 +18,7 @@ import type {
   TimelineGroupBy,
   TimelineSkeletonData,
 } from '../types.js';
+import { timed } from '../services/performanceMonitor.js';
 import { timelineMatches, type TimelineMatchData } from './timelineMatches.js';
 import { toNumber } from './connection.js';
 import { buildAllowedLibraryCondition, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
@@ -46,7 +47,7 @@ function readTimelineBuckets(db: DatabaseSync, where: WhereSpec, groupBy: Timeli
      GROUP BY ${byDay ? `${month}, ` : ''}bucket
      ORDER BY ${byDay ? `${month} DESC, ` : ''}bucket DESC`,
   );
-  const rows = query.stmt.all(...where.params) as Array<Record<string, unknown>>;
+  const rows = timed('summarySql', () => query.stmt.all(...where.params)) as Array<Record<string, unknown>>;
 
   let totalCount = 0;
   const buckets: TimelineBucket[] = [];
@@ -201,7 +202,7 @@ export function readTimelineSkeleton(
     const flushMonthBuf = () => {
       if (monthBuf.length === 0) return;
       if (monthHasInversion) {
-        monthBuf.sort((a, b) => (a.dayKey !== b.dayKey ? b.dayKey.localeCompare(a.dayKey) : a.takenAtTs !== b.takenAtTs ? a.takenAtTs - b.takenAtTs : b.id - a.id));
+        monthBuf.sort((a, b) => (a.dayKey !== b.dayKey ? b.dayKey.localeCompare(a.dayKey) : b.takenAtTs !== a.takenAtTs ? b.takenAtTs - a.takenAtTs : b.id - a.id));
       }
       for (const item of monthBuf) appendItem(item.dayKey, item.id, item.isVideo, item.takenAtTs, item.ar);
       monthBuf = [];
@@ -278,9 +279,9 @@ export function getTimelineSelection(
 // Reading 24 named SQLite properties per item dominates short pages. Only use
 // array mode for the exact MEDIA_ITEM_SELECT projection, in its column order.
 function readMediaItems(stmt: StatementSync, params: SQLInputValue[]): MediaItem[] {
-  if (typeof stmt.setReturnArrays !== 'function') return stmt.all(...params).map(mapMediaRow);
+  if (typeof stmt.setReturnArrays !== 'function') return timed('pageSql', () => stmt.all(...params)).map(mapMediaRow);
   stmt.setReturnArrays(true);
-  const rows = stmt.all(...params) as unknown as unknown[][];
+  const rows = timed('pageSql', () => stmt.all(...params)) as unknown as unknown[][];
   return rows.map(([
     id, library_id, filename, media_type, width, height, duration_ms, taken_at, taken_at_ts,
     month_bucket, estimated_period, day_bucket, thumbhash, thumb_ready, missing_since, live_photo_rel_path,
@@ -339,7 +340,7 @@ export function getBucketPage(
   );
   const bindings = [...where.params, options.limit + 1, adjacent ? 0 : options.offset];
   const items = options.idsOnly ? undefined : readMediaItems(query.stmt, bindings);
-  const rows = items ?? query.stmt.all(...bindings);
+  const rows = items ?? timed('pageSql', () => query.stmt.all(...bindings));
   const hasMore = rows.length > options.limit;
   if (hasMore) rows.pop();
   const last = rows.at(-1);

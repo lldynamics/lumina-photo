@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import type { MediaFilterParams, TimelineGroupBy } from '../types.js';
+import { mergeTimings, profiling, type Timings } from '../services/performanceMonitor.js';
 import { prepareMatchReceiver, type TimelineMatchData } from './timelineMatches.js';
 import { buildWhereClause } from './queryFilters.js';
 
@@ -35,7 +36,8 @@ export class SkeletonReader {
         workerData: { path, source: import.meta.url.endsWith('.ts') },
       });
       this.worker = worker;
-      worker.on('message', ({ key, bytes, matches }: { key: string; bytes: Uint8Array; matches?: TimelineMatchData }) => {
+      worker.on('message', ({ key, bytes, matches, timings }: { key: string; bytes: Uint8Array; matches?: TimelineMatchData; timings?: Timings }) => {
+        if (timings) mergeTimings(timings);
         const job = this.pending.get(key);
         if (matches && !this.disabled) job?.receive?.(matches);
         job?.resolve(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
@@ -72,7 +74,7 @@ export class SkeletonReader {
     const promise = new Promise<Buffer | null>(done => { resolve = done; });
     clearTimeout(this.idle);
     this.worker.ref();
-    this.worker.postMessage({ key, where, size, maxItems, groupBy, wantMatches: !!receive });
+    this.worker.postMessage({ key, where, size, maxItems, groupBy, queuedAt: profiling ? performance.now() : undefined, wantMatches: !!receive });
     this.pending.set(key, { promise, resolve, receive });
     return promise;
   }

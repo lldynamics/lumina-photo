@@ -13,6 +13,8 @@ import {
   getBucketMedia, getBucketPage, getMediaItemsByIds, getSmartAlbumsWithCounts, getTimelineBuckets,
   getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
 } from '../src/db/queries.js';
+import { buildWhereClause } from '../src/db/queryFilters.js';
+import { decodeTimelineSkeletonBinary } from '../src/timelineBinary.js';
 import { SkeletonReader } from '../src/db/skeletonReader.js';
 import { initSchema } from '../src/db/schema.js';
 import { folderPrivacyKey } from '../src/media/folderPrivacy.js';
@@ -613,4 +615,48 @@ test('dense matches use compact bounds across the worker, including a single gap
   }
   assert(rangeQueries >= 12);
   assert.equal(rebuilt, 0);
+});
+
+test('worker reuses only equivalent paged summaries within a read-only catalog revision', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'lumina-summary-'));
+  const file = path.join(dir, 'catalog.db');
+  const { db } = await largeSearchFixture(t, file);
+  const worker = new Worker(new URL('../src/db/skeletonWorker.mjs', import.meta.url), {
+    workerData: { path: file, source: true },
+    env: { ...process.env, LUMINA_PERF_INTERVAL_MS: '1000' },
+  });
+  t.after(async () => {
+    await worker.terminate();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const check = async (filter: MediaFilterParams, hit: boolean, maxItems = 10, groupBy: 'month' | 'day' = 'month') => {
+    const { minFileSizeBytes, maxFileSizeBytes, ...scope } = filter;
+    const where = buildWhereClause(db, scope);
+    worker.postMessage({ key: 'test', where, size: { minFileSizeBytes, maxFileSizeBytes }, maxItems, groupBy, wantMatches: true });
+    const [{ bytes, timings, matches }] = await once(worker, 'message');
+    assert.equal(timings.summaryHit?.count ?? 0, Number(hit));
+    const expected = getTimelineSkeleton(db, filter, maxItems, groupBy);
+    assert.deepEqual(decodeTimelineSkeletonBinary(bytes.buffer), expected);
+    if (hit) assert.equal(matches.count, 2160);
+  };
+  const filter = { search: '旅行', allowedLibraryIds: [1], minFileSizeBytes: 1 };
+  await check(filter, false);
+  await check({ ...filter, minFileSizeBytes: 50 }, true);
+  await check({ ...filter, allowedLibraryIds: [2] }, false);
+  await check({ ...filter, search: 'other' }, false);
+  await check(filter, true);
+  await check(filter, false, 10, 'day');
+  await check(filter, false, 3000);
+  await check({ ...filter, minFileSizeBytes: 51 }, false);
+  await check({ ...filter, maxFileSizeBytes: 49 }, false);
+  db.exec('UPDATE media SET file_size = 10 WHERE id = 300001');
+  await check(filter, false);
+  await check({ ...filter, minFileSizeBytes: 50 }, false);
+  await check(filter, true);
+  db.prepare('INSERT INTO folder_privacy (library_id, folder_path, is_excluded, updated_at) VALUES (1, ?, 1, ?)')
+    .run('vault', date);
+  await check(filter, false);
+  db.exec("UPDATE media SET filename = 'other.jpg' WHERE id = 300002");
+  syncMediaFtsBatch(db, [300002]);
+  await check(filter, false);
 });

@@ -1,3 +1,4 @@
+import { timed } from '../services/performanceMonitor.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -57,6 +58,10 @@ function connect(dbPath: string, readOnly: boolean): DatabaseSync {
 }
 
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  return timed('transaction', () => runTransaction(db, fn));
+}
+
+function runTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec('BEGIN IMMEDIATE');
   try {
     const result = fn();

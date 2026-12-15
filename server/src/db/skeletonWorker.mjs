@@ -1,4 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
+import { createHash } from 'node:crypto';
+import { serialize } from 'node:v8';
 
 // The packaged server loads compiled JS and does not ship the dev loader.
 if (workerData.source) {
@@ -7,21 +9,56 @@ if (workerData.source) {
 }
 const { openCatalogReader } = await import('./connection.js');
 const { readTimelineSkeleton, applyTimelineSizeBounds } = await import('./timelineQueries.js');
+const { timelineMatches } = await import('./timelineMatches.js');
 const { encodeTimelineSkeletonBinary } = await import('../timelineBinary.js');
+const { timed, drainTimings, mergeTimings, profiling } = await import('../services/performanceMonitor.js');
 const db = openCatalogReader(workerData.path);
 
-// Each message is encoded into a separate transferable buffer before the next read.
+// Distinct size ranges may reduce to the same predicate. This connection is
+// read-only, so every committed write comes from another connection and
+// changes data_version. Check it inside the same snapshot as the size probe.
+const summaries = new Map();
+let version;
+function summaryKey(where, maxItems, groupBy) {
+  const current = db.prepare('PRAGMA data_version').get().data_version;
+  if (current !== version) {
+    summaries.clear();
+    version = current;
+  }
+  // Include all resolved scope and privacy bindings, preserving their types.
+  return createHash('sha256').update(serialize([where, maxItems, groupBy])).digest('hex');
+}
+
 const scratch = {};
-parentPort.on('message', ({ key, where, size, maxItems, groupBy, wantMatches }) => {
+parentPort.on('message', ({ key, where, size, maxItems, groupBy, wantMatches, queuedAt }) => {
+  if (profiling && queuedAt !== undefined) {
+    const ms = performance.now() - queuedAt;
+    mergeTimings({ workerQueue: { count: 1, ms, maxMs: ms, cpuMs: null } });
+  }
   // Keep the overflow probe, aggregates and rows on one WAL snapshot.
   db.exec('BEGIN');
   try {
-    if (size) applyTimelineSizeBounds(db, where, size);
-    const result = readTimelineSkeleton(db, where, maxItems, groupBy, scratch);
-    const bytes = encodeTimelineSkeletonBinary(result.header, result.ids, result.ratios);
-    // Copy only for paged responses. The worker retains its own cached array.
-    const matches = wantMatches && result.header.mode === 'fallback' ? scratch.matches : undefined;
-    parentPort.postMessage({ key, bytes, matches }, [bytes.buffer]);
+    if (size) timed('sizeProbe', () => applyTimelineSizeBounds(db, where, size));
+    const id = size && summaryKey(where, maxItems, groupBy);
+    const cached = id && summaries.get(id);
+    let bytes, matches;
+    if (cached) {
+      // A transfer detaches its buffer. Never transfer the retained copy,
+      // or reuse scratch.matches from a different search.
+      bytes = timed('summaryHit', () => cached.slice());
+      if (wantMatches) matches = timelineMatches(db, where)?.data;
+    } else {
+      const result = timed('workerRead', () => readTimelineSkeleton(db, where, maxItems, groupBy, scratch));
+      bytes = encodeTimelineSkeletonBinary(result.header, result.ids, result.ratios);
+      if (result.header.mode === 'fallback') {
+        if (wantMatches) matches = scratch.matches;
+        if (id && bytes.byteLength <= 64 * 1024) {
+          if (summaries.size >= 8) summaries.delete(summaries.keys().next().value);
+          summaries.set(id, bytes.slice());
+        }
+      }
+    }
+    parentPort.postMessage({ key, bytes, matches, timings: profiling ? drainTimings() : undefined }, [bytes.buffer]);
   } finally {
     db.exec('ROLLBACK');
   }
