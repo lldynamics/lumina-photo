@@ -266,6 +266,7 @@ export function initSchema(db: DatabaseSync): void {
     }
     addColumn('ingest_watchers', 'source_identity', 'TEXT');
     addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');
+    addColumn('ingest_watchers', 'poll_interval_sec', 'INTEGER NOT NULL DEFAULT 0');
     initCatalogRevisions(db);
     initShortSearchIndex(db);
   });

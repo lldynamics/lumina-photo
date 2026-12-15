@@ -224,6 +224,7 @@ export async function moveFilesToOsTrash(
         await moveFileToDir(filePath, resolvedTrashDir);
         trashed.push(filePath);
       } catch (err) {
+        if (err instanceof UnsafePathError) throw err;
         errors.push(
           `移入废纸篓失败 (${path.basename(filePath)}): ${(err as Error).message}`,
         );
@@ -234,9 +235,35 @@ export async function moveFilesToOsTrash(
 
   if (verify) {
     const trashed: string[] = [];
-    for (const file of validExisting) {
-      try { await verify(file); await trash([file], { glob: false }); trashed.push(file); }
-      catch (err) { errors.push(`${path.basename(file)} — ${(err as Error).message}`); }
+    const VERIFIED_TRASH_BATCH_SIZE = 32;
+    for (let i = 0; i < validExisting.length; i += VERIFIED_TRASH_BATCH_SIZE) {
+      const slice = validExisting.slice(i, i + VERIFIED_TRASH_BATCH_SIZE);
+      const verifiedBatch: string[] = [];
+      for (const file of slice) {
+        try {
+          await verify(file);
+          verifiedBatch.push(file);
+        } catch (err) {
+          if (err instanceof UnsafePathError) throw err;
+          errors.push(`${path.basename(file)} — ${(err as Error).message}`);
+        }
+      }
+      if (verifiedBatch.length === 0) continue;
+      try {
+        await trash(verifiedBatch, { glob: false });
+        trashed.push(...verifiedBatch);
+      } catch {
+        for (const file of verifiedBatch) {
+          try {
+            await verify(file);
+            await trash([file], { glob: false });
+            trashed.push(file);
+          } catch (singleErr) {
+            if (singleErr instanceof UnsafePathError) throw singleErr;
+            errors.push(`${path.basename(file)} — ${(singleErr as Error).message}`);
+          }
+        }
+      }
     }
     return { trashed, errors };
   }

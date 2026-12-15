@@ -8,15 +8,76 @@ import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import type { AppConfig } from '../config.js';
 import { getLibraryStats } from '../db/queries.js';
+import { computeDirectorySize } from '../media/folderAlbums.js';
 import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { isPathWithinAllowedRoots } from '../media/osTrash.js';
 import { LEGACY_MOVE_RECOVERY_MESSAGE, type ScanManager } from '../media/scanner.js';
 import type { AutoIngestEvent, AutoIngestManager } from '../media/autoIngest.js';
+import { probeMediaTools } from '../media/videoPipeline.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
 import { diskSpace } from '../services/diskSpace.js';
-import type { DirBrowseEntry, DirBrowseResponse, ScanProgressEvent } from '../types.js';
+import type { ClearCacheResult, ClearCacheTarget, DirBrowseEntry, DirBrowseResponse, ScanProgressEvent, SystemDiagnostics } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { openSseStream } from './routeUtils.js';
+import { fileURLToPath } from 'node:url';
+
+const __sysRoutesDir = path.dirname(fileURLToPath(import.meta.url));
+
+function isRunningInContainer(): boolean {
+  if (process.platform !== 'linux') return false;
+  if (fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv')) return true;
+  try {
+    const cgroup = fs.readFileSync('/proc/1/cgroup', 'utf8');
+    return /(docker|containerd|kubepods|lxc)/i.test(cgroup);
+  } catch {
+    return false;
+  }
+}
+
+const ACTIVE_TMP_GRACE_MS = 5 * 60_000;
+
+async function purgeCacheDirectoryFiles(rootDir: string): Promise<{ freedBytes: number; removedFiles: number }> {
+  let freedBytes = 0;
+  let removedFiles = 0;
+  const now = Date.now();
+
+  const walk = async (dir: string, isRoot: boolean): Promise<void> => {
+    const entries = await fsPromises.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      const fullPath = path.join(dir, ent.name);
+      const st = await fsPromises.lstat(fullPath).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        await walk(fullPath, false);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      if (ent.name.endsWith('.tmp') && now - st.mtimeMs < ACTIVE_TMP_GRACE_MS) continue;
+      try {
+        await fsPromises.unlink(fullPath);
+        freedBytes += st.size;
+        removedFiles++;
+      } catch { /* ignore concurrent unlink */ }
+    }
+    if (!isRoot) {
+      await fsPromises.rmdir(dir).catch(() => {});
+    }
+  };
+
+  await walk(rootDir, true);
+  return { freedBytes, removedFiles };
+}
+
+function readBuildCommit(): string | null {
+  try {
+    const candidate = path.resolve(__sysRoutesDir, '../build-info.json');
+    if (!fs.existsSync(candidate)) return null;
+    const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { commit?: unknown };
+    return typeof parsed.commit === 'string' && parsed.commit.trim() ? parsed.commit.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 function sanitizeScanState(
   state: ScanProgressEvent,
@@ -73,9 +134,24 @@ function getQuickRoots(allowedRoots: string[]): DirBrowseEntry[] {
       if (isDirReadable(`${letter}:\\`)) candidates.push({ name: `磁盘 (${letter}:)`, path: `${letter}:\\` });
     }
   } else {
+    if (isRunningInContainer()) {
+      candidates.unshift(
+        { name: '照片挂载 (/photos)', path: '/photos' },
+        { name: '数据目录 (/data)', path: '/data' },
+        { name: '存储卷 (/volumes)', path: '/volumes' },
+      );
+    }
     candidates.push({ name: '挂载目录 (/mnt)', path: '/mnt' }, { name: '媒体目录 (/media)', path: '/media' });
   }
-  return candidates.filter((c) => isDirReadable(c.path)).map((c) => ({ ...c, isReadable: true }));
+  const seen = new Set<string>();
+  return candidates
+    .filter((c) => {
+      const norm = path.resolve(c.path);
+      if (seen.has(norm) || !isDirReadable(norm)) return false;
+      seen.add(norm);
+      return true;
+    })
+    .map((c) => ({ ...c, isReadable: true }));
 }
 
 const FALLBACK_ICON_SVG = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
@@ -138,6 +214,10 @@ export function registerSystemRoutes(
     return reply.code(200).header('Content-Type', 'image/png').header('Content-Length', buf.length).header('Cache-Control', 'public, max-age=31536000, immutable').send(buf);
   });
 
+  app.get('/api/health', async (_req, reply) => {
+    return reply.code(200).header('Cache-Control', 'no-store').send({ status: 'ok' });
+  });
+
   app.get('/api/system/info', async (req) => {
     const diskLevel = await diskSpace(cfg).check();
     const allowed = getAllowedLibraryIds(req);
@@ -157,7 +237,64 @@ export function registerSystemRoutes(
 
   app.get('/api/system/network', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可访问主机网络信息')) return;
-    return lan.getNetworkInfo(cfg.port, cfg.host, { tlsEnabled: Boolean(cfg.tlsCertPath), publicOrigin: cfg.publicOrigin });
+    return lan.getNetworkInfo(cfg.port, cfg.host, {
+      tlsEnabled: Boolean(cfg.tlsCertPath),
+      publicOrigin: cfg.publicOrigin,
+      inContainer: isRunningInContainer(),
+    });
+  });
+
+  app.get<{ Querystring: { refresh?: string } }>('/api/system/diagnostics', async (req, reply): Promise<SystemDiagnostics | void> => {
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看运行诊断信息')) return;
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const [mediaTools, thumbsSm, thumbsLg, videoPreviews] = await Promise.all([
+      probeMediaTools(refresh),
+      computeDirectorySize(cfg.thumbsSmDir),
+      computeDirectorySize(cfg.thumbsLgDir),
+      computeDirectorySize(cfg.videoPreviewsDir),
+    ]);
+    const customTrash = process.env.LUMINA_TRASH_DIR?.trim() || null;
+    return {
+      version: cfg.version,
+      commit: readBuildCommit(),
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      inContainer: isRunningInContainer(),
+      uptimeSec: Math.floor(process.uptime()),
+      memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+      scanConcurrency: cfg.scanConcurrency,
+      scanIntervalMin: cfg.scanIntervalMin,
+      aiThrottleMs: cfg.aiThrottleMs,
+      aiQuietHours: cfg.aiQuietHours?.raw ?? null,
+      autoBackupIntervalHours: cfg.autoBackupIntervalHours,
+      autoBackupKeep: cfg.autoBackupKeep,
+      trashMode: customTrash ? 'custom-dir' : 'os-trash',
+      trashDir: customTrash ? path.resolve(customTrash) : null,
+      cacheBytes: { thumbsSm, thumbsLg, videoPreviews },
+      mediaTools,
+    };
+  });
+
+  app.post<{ Body: { targets?: ClearCacheTarget[] } }>('/api/system/clear-cache', async (req, reply): Promise<ClearCacheResult | void> => {
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可清理运行缓存')) return;
+    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : ['thumbsLg', 'videoPreviews'];
+    const targets = Array.from(
+      new Set(rawTargets.filter((t): t is ClearCacheTarget => t === 'thumbsLg' || t === 'videoPreviews')),
+    );
+    if (targets.length === 0) {
+      return reply.code(400).send({ error: '请至少选择一项可重建缓存（thumbsLg 或 videoPreviews）' });
+    }
+    let freedBytes = 0;
+    let removedFiles = 0;
+    for (const target of targets) {
+      const dir = target === 'thumbsLg' ? cfg.thumbsLgDir : cfg.videoPreviewsDir;
+      const res = await purgeCacheDirectoryFiles(dir);
+      freedBytes += res.freedBytes;
+      removedFiles += res.removedFiles;
+    }
+    await diskSpace(cfg).check(true);
+    return { freedBytes, removedFiles, targets };
   });
 
   app.get<{ Querystring: { path?: string } }>('/api/system/browse-dirs', async (req, reply): Promise<DirBrowseResponse> => {

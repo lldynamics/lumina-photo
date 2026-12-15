@@ -1,8 +1,15 @@
+import fs from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
 import { buildScopedMediaFilter, mapMediaRow, MEDIA_ITEM_SELECT } from '../db/queries.js';
-import type { DuplicateGroup, DuplicateMediaItem, SimilarGroup } from '../types.js';
-import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity } from './hash.js';
+import type {
+  ClientDuplicateCheckItem,
+  ClientDuplicateMatch,
+  DuplicateGroup,
+  DuplicateMediaItem,
+  SimilarGroup,
+} from '../types.js';
+import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
 import { rootAvailable } from './libraryRoots.js';
 import { resolveSafeMediaPath } from './osTrash.js';
 
@@ -32,25 +39,36 @@ export async function findDuplicateInLibrary(
   liveFile: string | null = null,
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
-  opts?: { skipFullHashIfNoCandidates?: boolean },
+  opts?: {
+    skipFullHashIfNoCandidates?: boolean;
+    precomputedFullHash?: string;
+    precomputedLiveFullHash?: string;
+  },
 ): Promise<DedupCheckResult> {
   const quickHash = precomputedQuickHash ?? (await computeQuickHash(filePath, fileSize));
   const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'locked_only', unlockedKeys });
   const candidates = db
     .prepare(
-      `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.live_photo_rel_path
+      `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, lf.motion_hash
        FROM media m JOIN libraries l ON l.id = m.library_id
+       LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
        WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
          AND (m.live_photo_rel_path IS NOT NULL) = ? ${scope.andSql}`,
     )
     .all(fileSize, quickHash, liveFile ? 1 : 0, ...scope.params);
   if (candidates.length === 0 && opts?.skipFullHashIfNoCandidates) {
-    return { isDuplicate: false, quickHash, fullHash: '', contentKey: '', match: null };
+    const preFull = opts.precomputedFullHash ?? '';
+    const preLive = liveFile ? opts.precomputedLiveFullHash ?? '' : '';
+    const contentKey = preFull ? (liveFile ? (preLive ? `${preFull}:${preLive}` : '') : preFull) : '';
+    return { isDuplicate: false, quickHash, fullHash: preFull, contentKey, match: null };
   }
-  const fullHash = await computeFullHash(filePath);
-  const contentKey = liveFile ? `${fullHash}:${await computeFullHash(liveFile)}` : fullHash;
+  const fullHash = opts?.precomputedFullHash ?? (await computeFullHash(filePath));
+  const liveFullHash = liveFile ? (opts?.precomputedLiveFullHash ?? (await computeFullHash(liveFile))) : null;
+  const contentKey = liveFullHash ? `${fullHash}:${liveFullHash}` : fullHash;
   for (const row of candidates) {
-    const identity = await storedIdentity(row);
+    if (row.full_hash && String(row.full_hash).toLowerCase() !== fullHash) continue;
+    if (liveFullHash && row.motion_hash && String(row.motion_hash).toLowerCase() !== liveFullHash) continue;
+    const identity = await storedIdentity(row, { allowRevisionFastPath: true });
     if (identity?.key === contentKey) {
       return {
         isDuplicate: true,
@@ -70,27 +88,244 @@ export async function findDuplicateInLibrary(
   return { isDuplicate: false, quickHash, fullHash, contentKey, match: null };
 }
 
-async function storedIdentity(row: Record<string, unknown>) {
+async function storedIdentity(
+  row: Record<string, unknown>,
+  opts?: { allowRevisionFastPath?: boolean; signal?: AbortSignal },
+) {
   try {
+    opts?.signal?.throwIfAborted();
     const root = String(row.root_path);
     if (!rootAvailable(root, row.root_identity)) return null;
-    const { hash, stat } = await fileIdentity(resolveSafeMediaPath(root, String(row.rel_path)));
-    if (row.full_hash && row.full_hash !== hash) return null;
-    const motion = row.live_photo_rel_path ? await fileIdentity(resolveSafeMediaPath(root, String(row.live_photo_rel_path))) : null;
+    const primaryPath = resolveSafeMediaPath(root, String(row.rel_path));
+    let hash: string;
+    let stat: import('node:fs').BigIntStats;
+    let freshlyHashed = false;
+    const recordedHash = typeof row.full_hash === 'string' && row.full_hash ? row.full_hash.toLowerCase() : null;
+    const recordedRevision = typeof row.indexed_file_revision === 'string' && row.indexed_file_revision ? row.indexed_file_revision : null;
+    if (opts?.allowRevisionFastPath && recordedHash && recordedRevision) {
+      const st = await fs.lstat(primaryPath, { bigint: true });
+      const ageMs = Date.now() - Number(st.mtimeMs);
+      if (
+        st.isFile() &&
+        st.nlink === 1n &&
+        st.mtimeNs % 1_000_000n !== 0n &&
+        ageMs > 2000 &&
+        fileRevision(st) === recordedRevision
+      ) {
+        hash = recordedHash;
+        stat = st;
+      } else {
+        const verified = await fileIdentity(primaryPath, false, opts?.signal);
+        if (recordedHash !== verified.hash) return null;
+        hash = verified.hash;
+        stat = verified.stat;
+      }
+    } else {
+      const verified = await fileIdentity(primaryPath, false, opts?.signal);
+      if (recordedHash && recordedHash !== verified.hash) return null;
+      hash = verified.hash;
+      stat = verified.stat;
+      freshlyHashed = !recordedHash;
+    }
+
+    let motionHash: string | null = null;
+    let motionStat: import('node:fs').BigIntStats | null = null;
+    if (row.live_photo_rel_path) {
+      const motionPath = resolveSafeMediaPath(root, String(row.live_photo_rel_path));
+      const recordedMotionHash = typeof row.motion_hash === 'string' && row.motion_hash ? row.motion_hash.toLowerCase() : null;
+      const recordedMotionMtime = typeof row.motion_mtime === 'number' ? row.motion_mtime : null;
+      const recordedMotionSize = row.live_photo_size == null ? null : toNumber(row.live_photo_size);
+      if (opts?.allowRevisionFastPath && recordedMotionHash && recordedMotionMtime !== null && recordedMotionSize !== null) {
+        const mst = await fs.lstat(motionPath, { bigint: true });
+        const mAgeMs = Date.now() - Number(mst.mtimeMs);
+        if (
+          mst.isFile() &&
+          mst.nlink === 1n &&
+          mst.mtimeNs % 1_000_000n !== 0n &&
+          mAgeMs > 2000 &&
+          Number(mst.size) === recordedMotionSize &&
+          Math.abs(fileMtimeMs(mst) - recordedMotionMtime) < 0.001
+        ) {
+          motionHash = recordedMotionHash;
+          motionStat = mst;
+        }
+      }
+      if (!motionHash || !motionStat) {
+        const verifiedMotion = await fileIdentity(motionPath, false, opts?.signal);
+        if (recordedMotionHash && recordedMotionHash !== verifiedMotion.hash) return null;
+        motionHash = verifiedMotion.hash;
+        motionStat = verifiedMotion.stat;
+      }
+    }
     return {
-      key: motion ? `${hash}:${motion.hash}` : hash,
-      physical: motion ? `${stat.dev}:${stat.ino}/${motion.stat.dev}:${motion.stat.ino}` : `${stat.dev}:${stat.ino}`,
+      key: motionHash ? `${hash}:${motionHash}` : hash,
+      physical: motionStat ? `${stat.dev}:${stat.ino}/${motionStat.dev}:${motionStat.ino}` : `${stat.dev}:${stat.ino}`,
+      backfillHash: freshlyHashed ? hash : null,
+      backfillRevision: freshlyHashed ? fileRevision(stat) : null,
     };
-  } catch {
+  } catch (err) {
+    if (opts?.signal?.aborted) throw err;
     return null;
   }
+}
+
+const QUICK_HASH_RE = /^\d+:[0-9a-f]{32}$/;
+const FULL_HASH_RE = /^[0-9a-f]{64}$/;
+
+export async function checkClientDuplicates(
+  db: DatabaseSync,
+  items: readonly ClientDuplicateCheckItem[],
+  allowedLibraryIds?: number[] | null,
+  unlockedKeys?: ReadonlySet<string> | readonly string[],
+  isMediaAllowed?: (mediaId: number) => boolean,
+): Promise<{ duplicates: ClientDuplicateMatch[]; needFullHashKeys: string[] }> {
+  if (items.length === 0) return { duplicates: [], needFullHashKeys: [] };
+  const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'locked_only', unlockedKeys });
+  const selectSingleCandidates = db.prepare(
+    `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path
+     FROM media m JOIN libraries l ON l.id = m.library_id
+     WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
+       AND m.live_photo_rel_path IS NULL ${scope.andSql}`,
+  );
+  const selectLiveCandidates = db.prepare(
+    `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, m.live_photo_size, lf.motion_hash
+     FROM media m JOIN libraries l ON l.id = m.library_id
+     LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
+     WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
+       AND m.live_photo_rel_path IS NOT NULL AND m.live_photo_size = ? ${scope.andSql}`,
+  );
+
+  const identityCache = new Map<number, Promise<Awaited<ReturnType<typeof storedIdentity>>>>();
+  const resolveIdentity = (row: Record<string, unknown>) => {
+    const id = toNumber(row.id);
+    let pending = identityCache.get(id);
+    if (!pending) {
+      pending = storedIdentity(row, { allowRevisionFastPath: true });
+      identityCache.set(id, pending);
+    }
+    return pending;
+  };
+
+  interface CheckOutcome {
+    duplicate?: ClientDuplicateMatch;
+    needFullKey?: string;
+  }
+  const outcomes = new Array<CheckOutcome | undefined>(items.length);
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      const item = items[idx];
+      if (
+        !item ||
+        typeof item.key !== 'string' ||
+        !item.key ||
+        typeof item.filename !== 'string' ||
+        !Number.isSafeInteger(item.fileSize) ||
+        item.fileSize <= 0 ||
+        typeof item.quickHash !== 'string' ||
+        !QUICK_HASH_RE.test(item.quickHash)
+      ) {
+        continue;
+      }
+      if (!item.quickHash.startsWith(`${item.fileSize}:`)) continue;
+
+      const isLive = item.liveFileSize !== undefined || item.liveQuickHash !== undefined || item.liveFullHash !== undefined;
+      let liveFileSize: number | null = null;
+      let liveQuickHash: string | null = null;
+      if (isLive) {
+        if (
+          !Number.isSafeInteger(item.liveFileSize) ||
+          (item.liveFileSize ?? 0) <= 0 ||
+          typeof item.liveQuickHash !== 'string' ||
+          !QUICK_HASH_RE.test(item.liveQuickHash) ||
+          !item.liveQuickHash.startsWith(`${item.liveFileSize}:`)
+        ) {
+          continue;
+        }
+        liveFileSize = item.liveFileSize!;
+        liveQuickHash = item.liveQuickHash;
+      }
+
+      const fullHash = typeof item.fullHash === 'string' && FULL_HASH_RE.test(item.fullHash.toLowerCase())
+        ? item.fullHash.toLowerCase()
+        : null;
+      const liveFullHash = typeof item.liveFullHash === 'string' && FULL_HASH_RE.test(item.liveFullHash.toLowerCase())
+        ? item.liveFullHash.toLowerCase()
+        : null;
+
+      const candidates = (isLive
+        ? selectLiveCandidates.all(item.fileSize, item.quickHash, liveFileSize!, ...scope.params)
+        : selectSingleCandidates.all(item.fileSize, item.quickHash, ...scope.params)) as Array<Record<string, unknown>>;
+      if (candidates.length === 0) continue;
+
+      if (!fullHash || (isLive && !liveFullHash)) {
+        // Stage 1 probe: only ask client for full SHA-256 if at least one authorized, online candidate exists.
+        let hasOnlineCandidate = false;
+        for (const row of candidates) {
+          const id = toNumber(row.id);
+          if (isMediaAllowed && !isMediaAllowed(id)) continue;
+          const root = String(row.root_path);
+          if (!rootAvailable(root, row.root_identity)) continue;
+          if (isLive && liveQuickHash && row.live_photo_rel_path) {
+            try {
+              const liveAbs = resolveSafeMediaPath(root, String(row.live_photo_rel_path));
+              const qh = await computeQuickHash(liveAbs, liveFileSize!);
+              if (qh !== liveQuickHash) continue;
+            } catch {
+              continue;
+            }
+          }
+          hasOnlineCandidate = true;
+          break;
+        }
+        if (hasOnlineCandidate) outcomes[idx] = { needFullKey: item.key };
+        continue;
+      }
+
+      const expectedKey = isLive ? `${fullHash}:${liveFullHash}` : fullHash;
+      for (const row of candidates) {
+        const id = toNumber(row.id);
+        if (isMediaAllowed && !isMediaAllowed(id)) continue;
+        if (row.full_hash && String(row.full_hash).toLowerCase() !== fullHash) continue;
+        if (isLive && row.motion_hash && String(row.motion_hash).toLowerCase() !== liveFullHash) continue;
+        const identity = await resolveIdentity(row);
+        if (identity?.key === expectedKey && (!isMediaAllowed || isMediaAllowed(id))) {
+          outcomes[idx] = {
+            duplicate: {
+              key: item.key,
+              filename: item.filename,
+              fileSize: item.fileSize + (liveFileSize ?? 0),
+              existingMediaId: id,
+              existingLibrary: String(row.library_name),
+              existingPath: String(row.rel_path),
+            },
+          };
+          break;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker));
+
+  const duplicates: ClientDuplicateMatch[] = [];
+  const needFullHashKeys: string[] = [];
+  for (const outcome of outcomes) {
+    if (outcome?.duplicate) duplicates.push(outcome.duplicate);
+    else if (outcome?.needFullKey) needFullHashKeys.push(outcome.needFullKey);
+  }
+  return { duplicates, needFullHashKeys };
 }
 
 export async function verifyDuplicateGroupsInLibrary(
   db: DatabaseSync,
   limit = 50,
   allowedLibraryIds?: number[] | null,
+  signal?: AbortSignal,
 ): Promise<DuplicateGroup[]> {
+  signal?.throwIfAborted();
   const scope = buildScopedMediaFilter(db, '', allowedLibraryIds);
   const mScope = buildScopedMediaFilter(db, 'm', allowedLibraryIds);
   const candidateGroups = db
@@ -102,15 +337,23 @@ export async function verifyDuplicateGroupsInLibrary(
     )
     .all(...scope.params);
   const selectItems = db.prepare(
-    `SELECT ${MEDIA_ITEM_SELECT}, m.rel_path, m.folder_path, m.full_hash, m.live_photo_rel_path, l.root_path, l.root_identity, l.name AS library_name
-     FROM media m JOIN libraries l ON l.id = m.library_id
+    `SELECT ${MEDIA_ITEM_SELECT}, m.rel_path, m.folder_path, m.full_hash, m.indexed_file_revision,
+            m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.mtime_ms AS motion_mtime,
+            l.root_path, l.root_identity, l.name AS library_name
+     FROM media m
+     JOIN libraries l ON l.id = m.library_id
+     LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
      WHERE m.deleted_at IS NULL AND m.quick_hash = ? AND m.file_size = ? ${mScope.andSql}
      ORDER BY m.is_favorite DESC, m.rating DESC, m.taken_at_ts ASC, m.id ASC`,
+  );
+  const backfillHashStmt = db.prepare(
+    `UPDATE media SET full_hash = ? WHERE id = ? AND indexed_file_revision = ? AND full_hash IS NULL AND deleted_at IS NULL`,
   );
 
   const verifiedGroups: DuplicateGroup[] = [];
   const score = (group: DuplicateGroup) => group.fileSize * (group.count - 1);
   for (const g of candidateGroups) {
+    signal?.throwIfAborted();
     if (verifiedGroups.length >= limit && toNumber(g.file_size) * (toNumber(g.cnt) - 1) <= score(verifiedGroups[limit - 1])) break;
     const quickHash = String(g.quick_hash);
     const fileSize = toNumber(g.file_size);
@@ -120,8 +363,9 @@ export async function verifyDuplicateGroupsInLibrary(
     await Promise.all(
       Array.from({ length: Math.min(4, rows.length) }, async () => {
         while (nextRowIdx < rows.length) {
+          signal?.throwIfAborted();
           const idx = nextRowIdx++;
-          identities[idx] = await storedIdentity(rows[idx]);
+          identities[idx] = await storedIdentity(rows[idx], { allowRevisionFastPath: true, signal });
         }
       }),
     );
@@ -130,9 +374,15 @@ export async function verifyDuplicateGroupsInLibrary(
     const physicalFiles = new Set<string>();
     for (let idx = 0; idx < rows.length; idx++) {
       const identity = identities[idx];
-      if (!identity || physicalFiles.has(identity.physical)) continue;
-      physicalFiles.add(identity.physical);
+      if (!identity) continue;
       const row = rows[idx];
+      if (identity.backfillHash && identity.backfillRevision && row.indexed_file_revision === identity.backfillRevision) {
+        try {
+          backfillHashStmt.run(identity.backfillHash, toNumber(row.id), identity.backfillRevision);
+        } catch { /* ignore best-effort backfill contention */ }
+      }
+      if (physicalFiles.has(identity.physical)) continue;
+      physicalFiles.add(identity.physical);
       const list = byFullHash.get(identity.key) ?? [];
       list.push({ ...mapMediaRow(row), relPath: String(row.rel_path), folderPath: String(row.folder_path), libraryName: String(row.library_name) });
       byFullHash.set(identity.key, list);
@@ -171,13 +421,16 @@ export const SIMILAR_CANDIDATE_LIMIT = 50_000;
 export const SIMILAR_NEIGHBORS = 249;
 const HEX16_RE = /^[0-9a-fA-F]{16}$/;
 
-/** Groups visually similar / burst photos using 64-bit dHash with exact Multi-Index Hashing (MIH). */
-export function findSimilarGroupsInLibrary(
-  db: DatabaseSync,
-  maxDistance = 8,
-  limit = 50,
-  allowedLibraryIds?: number[] | null,
-): SimilarGroup[] {
+function mihConfigForDistance(maxDistance: number): { widths: number[]; radius: 0 | 1 } | null {
+  if (maxDistance < 0 || maxDistance > 13) return null;
+  if (maxDistance <= 3) return { widths: [16, 16, 16, 16], radius: 0 };
+  if (maxDistance <= 9) return { widths: [13, 13, 13, 13, 12], radius: 1 };
+  if (maxDistance <= 11) return { widths: [11, 11, 11, 11, 10, 10], radius: 1 };
+  // 7 disjoint chunks with radius 1: pigeonhole guarantees exact recall up to 7 * 2 - 1 = 13 bits.
+  return { widths: [10, 9, 9, 9, 9, 9, 9], radius: 1 };
+}
+
+function prepareSimilarCandidates(db: DatabaseSync, allowedLibraryIds?: number[] | null) {
   const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds);
   const rows = db
     .prepare(
@@ -188,8 +441,6 @@ export function findSimilarGroupsInLibrary(
     .all(...scope.params) as Array<Record<string, unknown>>;
 
   const rawCount = rows.length;
-  if (rawCount < 2) return [];
-
   const ids = new Array<number>(rawCount);
   const highs = new Uint32Array(rawCount);
   const lows = new Uint32Array(rawCount);
@@ -215,7 +466,6 @@ export function findSimilarGroupsInLibrary(
     isLive[n] = r.live_photo_rel_path ? 1 : 0;
     n++;
   }
-  if (n < 2) return [];
 
   let selectMotionHashStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   const liveExactCache = new Map<number, string | null>();
@@ -231,81 +481,15 @@ export function findSimilarGroupsInLibrary(
     return exact;
   };
 
-  const rawClusters: Array<{ anchorIdx: number; memberIndices: number[]; worstDist: number }> = [];
-  const visited = new Uint8Array(n);
-  const acceptCluster = (anchorIdx: number, cluster: number[], worstDist: number) => {
-    if (cluster.length <= 1) return;
-    const anchorExact = resolveExactKey(anchorIdx);
-    if (anchorExact && cluster.every((k) => resolveExactKey(k) === anchorExact)) {
-      if (worstDist === 0) for (const k of cluster) visited[k] = 1;
-      return;
-    }
-    for (const k of cluster) visited[k] = 1;
-    rawClusters.push({ anchorIdx, memberIndices: cluster, worstDist });
-  };
+  return { n, ids, highs, lows, phashHexes, resolveExactKey };
+}
 
-  if (n > 256 && maxDistance >= 0 && maxDistance <= 11) {
-    const widths = maxDistance <= 3 ? [16, 16, 16, 16] : maxDistance <= 9 ? [13, 13, 13, 13, 12] : [11, 11, 11, 11, 10, 10];
-    const radius = maxDistance <= 3 ? 0 : 1;
-    let bitPos = 0;
-    const chunks = widths.map((width) => {
-      const ch = { start: bitPos, width, table: new Array<number[] | undefined>(1 << width) };
-      bitPos += width;
-      return ch;
-    });
-
-    for (let i = 0; i < n; i++) {
-      for (const ch of chunks) {
-        const key = extractHashChunk(highs[i], lows[i], ch.start, ch.width);
-        (ch.table[key] ??= []).push(i);
-      }
-    }
-
-    const seenStamp = new Int32Array(n);
-    let stamp = 0;
-    for (let i = 0; i < n && rawClusters.length < limit; i++) {
-      if (visited[i]) continue;
-      stamp++;
-      const [hi, lo] = [highs[i], lows[i]];
-      const cluster = [i];
-      let worstDist = 0;
-      const checkBucket = (bucket: number[] | undefined) => {
-        if (!bucket) return;
-        for (const j of bucket) {
-          if (j <= i || visited[j] || seenStamp[j] === stamp) continue;
-          seenStamp[j] = stamp;
-          const dist = countBits32((hi ^ highs[j]) >>> 0) + countBits32((lo ^ lows[j]) >>> 0);
-          if (dist <= maxDistance) {
-            cluster.push(j);
-            if (dist > worstDist) worstDist = dist;
-          }
-        }
-      };
-      for (const ch of chunks) {
-        const key = extractHashChunk(hi, lo, ch.start, ch.width);
-        checkBucket(ch.table[key]);
-        if (radius === 1) for (let bit = 0; bit < ch.width; bit++) checkBucket(ch.table[key ^ (1 << bit)]);
-      }
-      acceptCluster(i, cluster, worstDist);
-    }
-  } else {
-    for (let i = 0; i < n && rawClusters.length < limit; i++) {
-      if (visited[i]) continue;
-      const [hi, lo] = [highs[i], lows[i]];
-      const cluster = [i];
-      let worstDist = 0;
-      for (let j = i + 1; j < n; j++) {
-        if (visited[j]) continue;
-        const dist = countBits32((hi ^ highs[j]) >>> 0) + countBits32((lo ^ lows[j]) >>> 0);
-        if (dist <= maxDistance) {
-          cluster.push(j);
-          if (dist > worstDist) worstDist = dist;
-        }
-      }
-      acceptCluster(i, cluster, worstDist);
-    }
-  }
-
+function hydrateSimilarClusters(
+  db: DatabaseSync,
+  rawClusters: Array<{ anchorIdx: number; memberIndices: number[]; worstDist: number }>,
+  ids: number[],
+  phashHexes: string[],
+): SimilarGroup[] {
   if (rawClusters.length === 0) return [];
   const winIds = Array.from(new Set(rawClusters.flatMap((c) => c.memberIndices.map((idx) => ids[idx]))));
   const itemRows = db
@@ -344,4 +528,193 @@ export function findSimilarGroupsInLibrary(
     });
   }
   return groups;
+}
+
+/** Groups visually similar / burst photos using 64-bit dHash with exact Multi-Index Hashing (MIH up to distance 13). */
+export function findSimilarGroupsInLibrary(
+  db: DatabaseSync,
+  maxDistance = 8,
+  limit = 50,
+  allowedLibraryIds?: number[] | null,
+): SimilarGroup[] {
+  const { n, ids, highs, lows, phashHexes, resolveExactKey } = prepareSimilarCandidates(db, allowedLibraryIds);
+  if (n < 2) return [];
+
+  const rawClusters: Array<{ anchorIdx: number; memberIndices: number[]; worstDist: number }> = [];
+  const visited = new Uint8Array(n);
+  const acceptCluster = (anchorIdx: number, cluster: number[], worstDist: number) => {
+    if (cluster.length <= 1) return;
+    const anchorExact = resolveExactKey(anchorIdx);
+    if (anchorExact && cluster.every((k) => resolveExactKey(k) === anchorExact)) {
+      if (worstDist === 0) for (const k of cluster) visited[k] = 1;
+      return;
+    }
+    for (const k of cluster) visited[k] = 1;
+    rawClusters.push({ anchorIdx, memberIndices: cluster, worstDist });
+  };
+
+  const mih = n > 256 ? mihConfigForDistance(maxDistance) : null;
+  if (mih) {
+    let bitPos = 0;
+    const chunks = mih.widths.map((width) => {
+      const ch = { start: bitPos, width, table: new Array<number[] | undefined>(1 << width) };
+      bitPos += width;
+      return ch;
+    });
+
+    for (let i = 0; i < n; i++) {
+      for (const ch of chunks) {
+        const key = extractHashChunk(highs[i], lows[i], ch.start, ch.width);
+        (ch.table[key] ??= []).push(i);
+      }
+    }
+
+    const seenStamp = new Int32Array(n);
+    let stamp = 0;
+    for (let i = 0; i < n && rawClusters.length < limit; i++) {
+      if (visited[i]) continue;
+      stamp++;
+      const [hi, lo] = [highs[i], lows[i]];
+      const cluster = [i];
+      let worstDist = 0;
+      const checkBucket = (bucket: number[] | undefined) => {
+        if (!bucket) return;
+        for (const j of bucket) {
+          if (j <= i || visited[j] || seenStamp[j] === stamp) continue;
+          seenStamp[j] = stamp;
+          const dist = countBits32((hi ^ highs[j]) >>> 0) + countBits32((lo ^ lows[j]) >>> 0);
+          if (dist <= maxDistance) {
+            cluster.push(j);
+            if (dist > worstDist) worstDist = dist;
+          }
+        }
+      };
+      for (const ch of chunks) {
+        const key = extractHashChunk(hi, lo, ch.start, ch.width);
+        checkBucket(ch.table[key]);
+        if (mih.radius === 1) for (let bit = 0; bit < ch.width; bit++) checkBucket(ch.table[key ^ (1 << bit)]);
+      }
+      acceptCluster(i, cluster, worstDist);
+    }
+  } else {
+    for (let i = 0; i < n && rawClusters.length < limit; i++) {
+      if (visited[i]) continue;
+      const [hi, lo] = [highs[i], lows[i]];
+      const cluster = [i];
+      let worstDist = 0;
+      for (let j = i + 1; j < n; j++) {
+        if (visited[j]) continue;
+        const dist = countBits32((hi ^ highs[j]) >>> 0) + countBits32((lo ^ lows[j]) >>> 0);
+        if (dist <= maxDistance) {
+          cluster.push(j);
+          if (dist > worstDist) worstDist = dist;
+        }
+      }
+      acceptCluster(i, cluster, worstDist);
+    }
+  }
+
+  return hydrateSimilarClusters(db, rawClusters, ids, phashHexes);
+}
+
+/** Cooperative async variant of findSimilarGroupsInLibrary that yields to the event loop and honors AbortSignal. */
+export async function findSimilarGroupsInLibraryAsync(
+  db: DatabaseSync,
+  maxDistance = 8,
+  limit = 50,
+  allowedLibraryIds?: number[] | null,
+  signal?: AbortSignal,
+): Promise<SimilarGroup[]> {
+  signal?.throwIfAborted();
+  const { n, ids, highs, lows, phashHexes, resolveExactKey } = prepareSimilarCandidates(db, allowedLibraryIds);
+  if (n < 2) return [];
+
+  const rawClusters: Array<{ anchorIdx: number; memberIndices: number[]; worstDist: number }> = [];
+  const visited = new Uint8Array(n);
+  const acceptCluster = (anchorIdx: number, cluster: number[], worstDist: number) => {
+    if (cluster.length <= 1) return;
+    const anchorExact = resolveExactKey(anchorIdx);
+    if (anchorExact && cluster.every((k) => resolveExactKey(k) === anchorExact)) {
+      if (worstDist === 0) for (const k of cluster) visited[k] = 1;
+      return;
+    }
+    for (const k of cluster) visited[k] = 1;
+    rawClusters.push({ anchorIdx, memberIndices: cluster, worstDist });
+  };
+
+  let sliceStart = performance.now();
+  const maybeYield = async () => {
+    signal?.throwIfAborted();
+    if (performance.now() - sliceStart >= 12) {
+      await new Promise<void>((r) => setImmediate(r));
+      signal?.throwIfAborted();
+      sliceStart = performance.now();
+    }
+  };
+
+  const mih = n > 256 ? mihConfigForDistance(maxDistance) : null;
+  if (mih) {
+    let bitPos = 0;
+    const chunks = mih.widths.map((width) => {
+      const ch = { start: bitPos, width, table: new Array<number[] | undefined>(1 << width) };
+      bitPos += width;
+      return ch;
+    });
+
+    for (let i = 0; i < n; i++) {
+      for (const ch of chunks) {
+        const key = extractHashChunk(highs[i], lows[i], ch.start, ch.width);
+        (ch.table[key] ??= []).push(i);
+      }
+      if ((i & 1023) === 1023) await maybeYield();
+    }
+
+    const seenStamp = new Int32Array(n);
+    let stamp = 0;
+    for (let i = 0; i < n && rawClusters.length < limit; i++) {
+      if (visited[i]) continue;
+      stamp++;
+      const [hi, lo] = [highs[i], lows[i]];
+      const cluster = [i];
+      let worstDist = 0;
+      const checkBucket = (bucket: number[] | undefined) => {
+        if (!bucket) return;
+        for (const j of bucket) {
+          if (j <= i || visited[j] || seenStamp[j] === stamp) continue;
+          seenStamp[j] = stamp;
+          const dist = countBits32((hi ^ highs[j]) >>> 0) + countBits32((lo ^ lows[j]) >>> 0);
+          if (dist <= maxDistance) {
+            cluster.push(j);
+            if (dist > worstDist) worstDist = dist;
+          }
+        }
+      };
+      for (const ch of chunks) {
+        const key = extractHashChunk(hi, lo, ch.start, ch.width);
+        checkBucket(ch.table[key]);
+        if (mih.radius === 1) for (let bit = 0; bit < ch.width; bit++) checkBucket(ch.table[key ^ (1 << bit)]);
+      }
+      acceptCluster(i, cluster, worstDist);
+      if ((i & 63) === 63) await maybeYield();
+    }
+  } else {
+    for (let i = 0; i < n && rawClusters.length < limit; i++) {
+      if (visited[i]) continue;
+      const [hi, lo] = [highs[i], lows[i]];
+      const cluster = [i];
+      let worstDist = 0;
+      for (let j = i + 1; j < n; j++) {
+        if (visited[j]) continue;
+        const dist = countBits32((hi ^ highs[j]) >>> 0) + countBits32((lo ^ lows[j]) >>> 0);
+        if (dist <= maxDistance) {
+          cluster.push(j);
+          if (dist > worstDist) worstDist = dist;
+        }
+      }
+      acceptCluster(i, cluster, worstDist);
+      if ((i & 31) === 31) await maybeYield();
+    }
+  }
+
+  return hydrateSimilarClusters(db, rawClusters, ids, phashHexes);
 }

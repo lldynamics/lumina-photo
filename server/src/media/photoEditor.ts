@@ -181,8 +181,8 @@ export async function renderTransformedPhotoCopyBuffer(
 ): Promise<{ buffer: Buffer; outExt: string; mimeType: string; width: number; height: number }> {
   const lowerExt = ext.toLowerCase();
   if (!access) checkEditInputSize((await fs.stat(absPath)).size);
-  return withFullResolutionPhoto(cfg, absPath, lowerExt, 8192, access && { ...access, fullResolution: true }, async (_pipeline, file, orientation) => {
-    const pipeline = await applySharpTransformStages(file, orientation, opts, HEIC_EXTS.has(lowerExt) ? 'error' : 'none');
+  return withFullResolutionPhoto(cfg, absPath, lowerExt, 8192, access && { ...access, fullResolution: true }, async (_pipeline, file, orientation, usedHeicFallback) => {
+    const pipeline = await applySharpTransformStages(file, orientation, opts, HEIC_EXTS.has(lowerExt) && !usedHeicFallback ? 'error' : 'none');
     const outExt = lowerExt === 'png' ? 'png' : lowerExt === 'webp' ? 'webp' : 'jpg';
     const mimeType = outExt === 'png' ? 'image/png' : outExt === 'webp' ? 'image/webp' : 'image/jpeg';
     const buffer = await encodeSharpToExt(pipeline, outExt);
@@ -361,7 +361,7 @@ export async function revertPhotoToOriginal(
   absPath: string,
   ext: string,
   original: { backupFile: string; originalHash: string; editedHash: string },
-): Promise<{ width: number; height: number; orientation: number; fileSize: number; mtimeMs: number }> {
+): Promise<{ width: number; height: number; orientation: number; fileSize: number; mtimeMs: number; displacedRelDir: string | null }> {
   const lowerExt = ext.toLowerCase();
   if (process.platform !== 'win32') await assertAtomicExchangeSupported(path.dirname(absPath));
 
@@ -374,10 +374,11 @@ export async function revertPhotoToOriginal(
       throw httpError('照片或备份内容已更改，无法确认编辑历史', 409);
     }
 
+    let displacedRelDir: string | null = null;
     if (process.platform === 'win32') {
       const res = await rotateWindowsWithBackup(absPath, before, currentBuf, origBuf);
       const origMeta = await sharp(origBuf, { failOn: 'none' }).metadata();
-      return { ...orientedDims(origMeta, res.width, res.height), fileSize: res.fileSize, mtimeMs: res.mtimeMs };
+      return { ...orientedDims(origMeta, res.width, res.height), fileSize: res.fileSize, mtimeMs: res.mtimeMs, displacedRelDir: null };
     }
 
     const tmpPath = path.join(path.dirname(absPath), `.lumina-rot-${crypto.randomUUID()}.${lowerExt}`);
@@ -394,6 +395,7 @@ export async function revertPhotoToOriginal(
       const localBackups = path.join(path.dirname(absPath), '.lumina-originals');
       await fs.mkdir(localBackups, { recursive: true });
       const displacedDir = await fs.mkdtemp(path.join(localBackups, 'revert-'));
+      displacedRelDir = `.lumina-originals/${path.basename(displacedDir)}`;
       await atomicFileOps.exchangeFiles(tmpPath, absPath);
       exchanged = true;
       await atomicFileOps.renameNoReplace(tmpPath, path.join(displacedDir, `.reverted-edited-${crypto.randomUUID().slice(0, 8)}`));
@@ -404,7 +406,7 @@ export async function revertPhotoToOriginal(
     }
 
     const [origMeta, st] = await Promise.all([sharp(origBuf, { failOn: 'none' }).metadata(), fs.stat(absPath)]);
-    return { ...orientedDims(origMeta), fileSize: st.size, mtimeMs: Math.round(st.mtimeMs) };
+    return { ...orientedDims(origMeta), fileSize: st.size, mtimeMs: Math.round(st.mtimeMs), displacedRelDir };
   } finally {
     releaseActive();
     release();

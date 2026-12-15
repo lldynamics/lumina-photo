@@ -8,7 +8,15 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import type { ScanManager } from '../media/scanner.js';
-import { MergeConflict, createBackupArchive, getBackupSummary, restoreFromBackupZipFile, SAFE_BACKUP_NAME_RE } from '../services/backupService.js';
+import {
+  MergeConflict,
+  createBackupArchive,
+  getBackupSummary,
+  restoreFromBackupZipFile,
+  runScheduledAutoBackup,
+  SAFE_BACKUP_NAME_RE,
+} from '../services/backupService.js';
+import { isSpaceError } from '../services/diskSpace.js';
 import type { BackupProgress } from '../types.js';
 import { isTruthyQueryFlag } from './routeUtils.js';
 
@@ -22,8 +30,46 @@ export function registerBackupRoutes(
   ai?: AiManager,
   scanner?: ScanManager,
 ): void {
-  let currentBackup: { controller: AbortController; progress: BackupProgress } | null = null;
-  let restoreInProgress = false;
+  let currentJob: { mode: 'backup' | 'restore'; controller: AbortController; progress: BackupProgress } | null = null;
+
+  let closed = false;
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+  let periodicTimer: ReturnType<typeof setInterval> | null = null;
+
+  if (cfg.autoBackupIntervalHours > 0) {
+    const triggerAutoBackup = () => {
+      if (closed || currentJob) return;
+      const job = {
+        mode: 'backup' as const,
+        controller: new AbortController(),
+        progress: { active: true, mode: 'backup', phase: 'preparing', done: 0, total: 0 } as BackupProgress,
+      };
+      currentJob = job;
+      void runScheduledAutoBackup(cfg, db, {
+        signal: job.controller.signal,
+        onProgress: (progress) => { job.progress = { ...progress, mode: 'backup' }; },
+      })
+        .catch((err) => {
+          if (!job.controller.signal.aborted) console.warn('[backup] scheduled auto-backup failed:', (err as Error).message);
+        })
+        .finally(() => {
+          if (currentJob === job) currentJob = null;
+        });
+    };
+
+    initialTimer = setTimeout(triggerAutoBackup, 60_000);
+    initialTimer.unref?.();
+    const checkPeriodMs = Math.min(60 * 60_000, cfg.autoBackupIntervalHours * 3600_000);
+    periodicTimer = setInterval(triggerAutoBackup, checkPeriodMs);
+    periodicTimer.unref?.();
+  }
+
+  app.addHook('onClose', async () => {
+    closed = true;
+    if (initialTimer) clearTimeout(initialTimer);
+    if (periodicTimer) clearInterval(periodicTimer);
+    currentJob?.controller.abort(new Error('服务正在关闭'));
+  });
 
   const resolveLocalBackupPath = (name: string, reply: FastifyReply, requireExists = false): string | null => {
     if (!SAFE_BACKUP_NAME_RE.test(name)) {
@@ -38,28 +84,34 @@ export function registerBackupRoutes(
     return fullPath;
   };
 
-  app.get('/api/backup/progress', async () => currentBackup?.progress ?? { active: false, phase: 'preparing', done: 0, total: 0 });
+  app.get('/api/backup/progress', async () => currentJob?.progress ?? { active: false, phase: 'preparing', done: 0, total: 0 });
   app.post('/api/backup/cancel', async () => {
-    currentBackup?.controller.abort(new Error('已取消备份'));
+    if (currentJob) {
+      currentJob.controller.abort(new Error(currentJob.mode === 'restore' ? '已取消恢复' : '已取消备份'));
+    }
     return { ok: true };
   });
   app.get('/api/backup/summary', async () => getBackupSummary(cfg, db));
 
   app.post('/api/backup/create', async (_req, reply) => {
-    if (currentBackup || restoreInProgress) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
-    const job = { controller: new AbortController(), progress: { active: true, phase: 'preparing', done: 0, total: 0 } as BackupProgress };
-    currentBackup = job;
+    if (currentJob) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
+    const job = {
+      mode: 'backup' as const,
+      controller: new AbortController(),
+      progress: { active: true, mode: 'backup', phase: 'preparing', done: 0, total: 0 } as BackupProgress,
+    };
+    currentJob = job;
     try {
       const backup = await createBackupArchive(cfg, db, 'lumina-backup', {
         signal: job.controller.signal,
-        onProgress: (progress) => { job.progress = progress; },
+        onProgress: (progress) => { job.progress = { ...progress, mode: 'backup' }; },
       });
       return { backup, summary: await getBackupSummary(cfg, db) };
     } catch (error) {
       if (job.controller.signal.aborted) return reply.code(409).send({ error: '已取消备份' });
       throw error;
     } finally {
-      if (currentBackup === job) currentBackup = null;
+      if (currentJob === job) currentJob = null;
     }
   });
 
@@ -77,7 +129,7 @@ export function registerBackupRoutes(
   });
 
   app.delete<{ Params: { filename: string } }>('/api/backup/:filename', async (req, reply) => {
-    if (restoreInProgress) return reply.code(409).send({ error: '合并期间无法删除备份' });
+    if (currentJob?.mode === 'restore') return reply.code(409).send({ error: '合并期间无法删除备份' });
     const fullPath = resolveLocalBackupPath(req.params.filename, reply);
     if (!fullPath) return;
     await fsPromises.rm(fullPath, { force: true });
@@ -85,8 +137,13 @@ export function registerBackupRoutes(
   });
 
   app.post('/api/backup/restore', async (req, reply) => {
-    if (currentBackup || restoreInProgress) return reply.code(409).send({ error: '正在执行备份或恢复操作，请稍后重试' });
-    restoreInProgress = true;
+    if (currentJob) return reply.code(409).send({ error: '正在执行备份或恢复操作，请稍后重试' });
+    const job = {
+      mode: 'restore' as const,
+      controller: new AbortController(),
+      progress: { active: true, mode: 'restore', phase: 'restoring', done: 0, total: 0 } as BackupProgress,
+    };
+    currentJob = job;
     let uploadedTmpZip: string | null = null;
     try {
       let targetZipPath: string | null = null;
@@ -137,11 +194,18 @@ export function registerBackupRoutes(
       if (!targetZipPath || !zipStat || zipStat.size === 0) {
         return reply.code(400).send({ error: '请提供有效的 .zip 备份文件或选择本地备份' });
       }
-      return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai, scanner, { preview, splitPeople });
+      return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai, scanner, {
+        preview,
+        splitPeople,
+        signal: job.controller.signal,
+        onProgress: (progress) => { job.progress = { ...progress, mode: 'restore' }; },
+      });
     } catch (err) {
-      return reply.code(err instanceof MergeConflict ? 409 : 400).send({ error: (err as Error).message || '恢复备份失败' });
+      if (job.controller.signal.aborted) return reply.code(409).send({ error: '已取消恢复' });
+      const code = isSpaceError(err) ? 507 : err instanceof MergeConflict ? 409 : 400;
+      return reply.code(code).send({ error: (err as Error).message || '恢复备份失败' });
     } finally {
-      restoreInProgress = false;
+      if (currentJob === job) currentJob = null;
       if (uploadedTmpZip) await fsPromises.rm(uploadedTmpZip, { force: true }).catch(() => {});
     }
   });

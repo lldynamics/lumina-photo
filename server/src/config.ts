@@ -10,6 +10,12 @@ const versionFile = [path.join(__dirname, 'build-info.json'), path.resolve(__dir
   path.resolve(__dirname, '../package.json')].find(file => fs.existsSync(file));
 const appVersion: string = versionFile ? JSON.parse(fs.readFileSync(versionFile, 'utf8')).version : 'unknown';
 
+export interface AiQuietHoursWindow {
+  startMin: number;
+  endMin: number;
+  raw: string;
+}
+
 export interface AppConfig {
   port: number;
   host: string;
@@ -23,6 +29,11 @@ export interface AppConfig {
   backupsDir: string;
   tmpDir: string;
   scanConcurrency: number;
+  scanIntervalMin: number;
+  aiThrottleMs: number;
+  aiQuietHours: AiQuietHoursWindow | null;
+  autoBackupIntervalHours: number;
+  autoBackupKeep: number;
   lgCacheMaxBytes: number;
   webDistDir: string;
   allowedRoots: string[];
@@ -54,6 +65,46 @@ function parseOriginList(raw: string | undefined): string[] {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function parseClampedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (!raw || !raw.trim()) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+export function parseAiQuietHours(raw: string | undefined | null): AiQuietHoursWindow | null {
+  if (!raw) return null;
+  const match = raw.trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const sh = Number(match[1]);
+  const sm = Number(match[2]);
+  const eh = Number(match[3]);
+  const em = Number(match[4]);
+  if (sh > 23 || sm > 59 || eh > 23 || em > 59) return null;
+  const startMin = sh * 60 + sm;
+  const endMin = eh * 60 + em;
+  if (startMin === endMin) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return { startMin, endMin, raw: `${pad(sh)}:${pad(sm)}-${pad(eh)}:${pad(em)}` };
+}
+
+export function isWithinQuietHours(window: AiQuietHoursWindow | null, now = new Date()): boolean {
+  if (!window) return true;
+  const curMin = now.getHours() * 60 + now.getMinutes();
+  if (window.startMin < window.endMin) {
+    return curMin >= window.startMin && curMin < window.endMin;
+  }
+  return curMin >= window.startMin || curMin < window.endMin;
+}
+
+export function msUntilQuietHoursStart(window: AiQuietHoursWindow, now = new Date()): number {
+  const curSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+  const targetSec = window.startMin * 60;
+  let deltaSec = targetSec - curSec;
+  if (deltaSec <= 0) deltaSec += 24 * 3600;
+  return Math.max(1000, deltaSec * 1000 - now.getMilliseconds());
 }
 
 export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -102,7 +153,33 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     tmpDir: overrides.tmpDir ?? path.join(dataDir, 'tmp'),
     scanConcurrency:
       overrides.scanConcurrency ??
-      Math.min(6, Math.max(2, os.cpus().length - 1)),
+      parseClampedInt(process.env.LUMINA_SCAN_CONCURRENCY, Math.min(6, Math.max(2, os.cpus().length - 1)), 1, 12),
+    scanIntervalMin:
+      overrides.scanIntervalMin ??
+      (() => {
+        const raw = process.env.LUMINA_SCAN_INTERVAL_MIN?.trim();
+        if (!raw) return 0;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+        return Math.min(1440, Math.max(5, Math.trunc(parsed)));
+      })(),
+    aiThrottleMs:
+      overrides.aiThrottleMs ?? parseClampedInt(process.env.LUMINA_AI_THROTTLE_MS, 0, 0, 5000),
+    aiQuietHours:
+      overrides.aiQuietHours !== undefined
+        ? overrides.aiQuietHours
+        : parseAiQuietHours(process.env.LUMINA_AI_QUIET_HOURS),
+    autoBackupIntervalHours:
+      overrides.autoBackupIntervalHours ??
+      (() => {
+        const raw = process.env.LUMINA_AUTO_BACKUP_INTERVAL_HOURS?.trim();
+        if (!raw) return 0;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+        return Math.min(720, Math.max(1, Math.trunc(parsed)));
+      })(),
+    autoBackupKeep:
+      overrides.autoBackupKeep ?? parseClampedInt(process.env.LUMINA_AUTO_BACKUP_KEEP, 7, 1, 50),
     lgCacheMaxBytes:
       overrides.lgCacheMaxBytes ??
       (Number.isFinite(lgCacheMb) && lgCacheMb > 0 ? lgCacheMb : 4096) * 1024 * 1024,

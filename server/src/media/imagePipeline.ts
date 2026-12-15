@@ -20,6 +20,7 @@ import { extractVideoPoster, FFMPEG_BIN, pruneCacheDirectory } from './videoPipe
 const execFileAsync = promisify(execFile);
 const MAX_EDIT_INPUT_BYTES = 128 * 1024 * 1024;
 const MAX_EDIT_PIXELS = 80_000_000;
+const MAX_THUMB_PIXELS = 268_435_456;
 let activeFullResolutionJobs = 0;
 
 // libvips' operation cache can retain memory-mapped originals after thumbnailing, keeping idle removable volumes busy.
@@ -75,7 +76,18 @@ export interface SmallThumbResult {
 
 const smallInFlight = new Map<number, Promise<SmallThumbResult>>();
 const largeInFlight = new Map<number, Promise<string>>();
+const mediaCacheGen = new Map<number, number>();
 let lastEvictAt = 0;
+
+function bumpMediaCacheGen(mediaId: number): number {
+  const next = (mediaCacheGen.get(mediaId) ?? 0) + 1;
+  mediaCacheGen.set(mediaId, next);
+  if (mediaCacheGen.size > 50_000) {
+    const oldest = mediaCacheGen.keys().next().value;
+    if (oldest !== undefined) mediaCacheGen.delete(oldest);
+  }
+  return next;
+}
 
 function isSharpHeicUnsupportedError(err: unknown): boolean {
   // Concurrent libvips HEIC decodes can lose the detailed decoder message.
@@ -113,27 +125,42 @@ async function convertWithSips(inputPath: string, output: string, maxDim: number
   await execFileAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', ...resize, inputPath, '--out', output], { timeout: 30000 });
 }
 
+async function resolveHeifConvertOutput(dir: string, primaryPath: string): Promise<string | null> {
+  if (await fileExistsNonEmpty(primaryPath)) return primaryPath;
+  const entries = await fs.readdir(dir).catch(() => []);
+  const candidates = entries
+    .filter((name) => /^preview-\d+\.jpg$/i.test(name))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  for (const name of candidates) {
+    const candidate = path.join(dir, name);
+    if (await fileExistsNonEmpty(candidate)) return candidate;
+  }
+  return null;
+}
+
 async function convertHeicFallback(
   cfg: AppConfig,
   inputPath: string,
   maxDim: number,
 ): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
-  // HEIF collections can make heif-convert write several numbered files.
+  // HEIF collections can make heif-convert write several numbered files (preview-1.jpg, ...).
   const dir = await fs.mkdtemp(path.join(cfg.tmpDir, 'heic-'));
   const tmpJpg = path.join(dir, 'preview.jpg');
   const cleanup = () => fs.rm(dir, { recursive: true, force: true });
   try {
     if (process.platform === 'darwin') {
       await convertWithSips(inputPath, tmpJpg, maxDim);
-    } else {
-      try {
-        await execFileAsync('heif-convert', ['-q', '90', inputPath, tmpJpg], { timeout: 25000 });
-        if (!(await fileExistsNonEmpty(tmpJpg))) throw new Error('HEIF 未输出单张预览');
-      } catch {
-        await execFileAsync(FFMPEG_BIN, ['-y', '-i', inputPath, '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
-      }
+      return { filePath: tmpJpg, cleanup };
     }
-    return { filePath: tmpJpg, cleanup };
+    try {
+      await execFileAsync('heif-convert', ['-q', '90', inputPath, tmpJpg], { timeout: 25000 });
+      const resolved = await resolveHeifConvertOutput(dir, tmpJpg);
+      if (!resolved) throw new Error('HEIF 未输出预览图像');
+      return { filePath: resolved, cleanup };
+    } catch {
+      await execFileAsync(FFMPEG_BIN, ['-y', '-i', inputPath, '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
+      return { filePath: tmpJpg, cleanup };
+    }
   } catch (err) {
     await cleanup();
     throw err;
@@ -294,7 +321,7 @@ let activePreviewJobs = 0;
 const previewWaiters: Array<() => void> = [];
 
 async function acquirePreviewSlot(): Promise<() => void> {
-  if (activePreviewJobs >= MAX_CONCURRENT_PREVIEWS) {
+  while (activePreviewJobs >= MAX_CONCURRENT_PREVIEWS) {
     await new Promise<void>((resolve) => previewWaiters.push(resolve));
   }
   activePreviewJobs++;
@@ -317,30 +344,51 @@ async function runWithHeicFallback<T>(ext: string, run: (forceHeicFallback: bool
 }
 
 async function runDedupedPreviewJob<T>(
+  cfg: AppConfig,
   inFlight: Map<number, Promise<T>>,
   mediaId: number,
   outPath: string,
+  inputPath: string,
   ext: string,
+  mediaType: MediaType,
   access: PreviewAccess | undefined,
-  runAttempt: (sharedAccess: PreviewAccess | undefined, forceHeicFallback: boolean) => Promise<T>,
+  runAttempt: (
+    effectiveInputPath: string,
+    sharedAccess: PreviewAccess | undefined,
+    forceHeicFallback: boolean,
+    isStale: () => boolean,
+  ) => Promise<T>,
 ): Promise<T> {
+  const startGen = mediaCacheGen.get(mediaId) ?? 0;
   const existing = inFlight.get(mediaId);
   if (existing) {
     const res = await existing;
     access?.checkAccess();
     return res;
   }
-  const task = (async () => {
+  const isStale = () => (mediaCacheGen.get(mediaId) ?? 0) !== startGen;
+  let task!: Promise<T>;
+  task = (async () => {
     const releaseSlot = await acquirePreviewSlot();
+    let staged: { saved: string; cleanup: () => Promise<void> } | null = null;
     try {
       await fs.mkdir(path.dirname(outPath), { recursive: true });
       const sharedAccess = access ? { libraryRoot: access.libraryRoot, checkAccess: () => {} } : undefined;
-      return await runWithHeicFallback(ext, (force) => runAttempt(sharedAccess, force));
+      // Stage HEIC once outside runWithHeicFallback so fallback never copies the full file twice.
+      let effectiveInput = inputPath;
+      let attemptAccess = sharedAccess;
+      if (sharedAccess && mediaType === 'photo' && HEIC_EXTS.has(ext)) {
+        staged = await stageCheckedPhoto(cfg, inputPath, ext, sharedAccess);
+        effectiveInput = staged.saved;
+        attemptAccess = undefined;
+      }
+      return await runWithHeicFallback(ext, (force) => runAttempt(effectiveInput, attemptAccess, force, isStale));
     } finally {
+      if (staged) await staged.cleanup().catch(() => {});
       releaseSlot();
     }
   })().finally(() => {
-    inFlight.delete(mediaId);
+    if (inFlight.get(mediaId) === task) inFlight.delete(mediaId);
   });
 
   inFlight.set(mediaId, task);
@@ -360,22 +408,25 @@ export async function generateSmallThumbAndHash(
 ): Promise<SmallThumbResult> {
   access?.checkAccess();
   const outPath = getSmallThumbPath(cfg, mediaId);
-  return runDedupedPreviewJob(smallInFlight, mediaId, outPath, ext, access, async (sharedAccess, forceHeicFallback) => {
-    const source = await decodeToSharpSource(cfg, inputPath, ext, mediaType, durationMs, 400, forceHeicFallback, sharedAccess);
+  return runDedupedPreviewJob(cfg, smallInFlight, mediaId, outPath, inputPath, ext, mediaType, access, async (effectiveInput, sharedAccess, forceHeicFallback, isStale) => {
+    const source = await decodeToSharpSource(cfg, effectiveInput, ext, mediaType, durationMs, 400, forceHeicFallback, sharedAccess);
     let tmpOut: string | null = null;
     try {
-      const srcMeta = await sharp(source.filePath, { failOn: 'none', limitInputPixels: MAX_EDIT_PIXELS }).metadata().catch(() => null);
+      const srcMeta = await sharp(source.filePath, { failOn: 'none', limitInputPixels: MAX_THUMB_PIXELS }).metadata().catch(() => null);
       const { data: webpBuf, info: outInfo } = await sharp(source.filePath, {
         failOn: HEIC_EXTS.has(ext) && !forceHeicFallback ? 'error' : 'none',
-        limitInputPixels: MAX_EDIT_PIXELS,
+        limitInputPixels: MAX_THUMB_PIXELS,
       })
         .rotate()
         .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
+        .keepIccProfile()
         .webp({ quality: 78 })
         .toBuffer({ resolveWithObject: true });
 
+      if (isStale()) throw new Error('缩略图缓存已失效，请重新获取');
       tmpOut = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       await fs.writeFile(tmpOut, webpBuf);
+      if (isStale()) throw new Error('缩略图缓存已失效，请重新获取');
       await fs.rename(tmpOut, outPath);
       tmpOut = null;
 
@@ -429,20 +480,22 @@ export async function ensureLargePreview(
     return outPath;
   }
 
-  return runDedupedPreviewJob(largeInFlight, mediaId, outPath, ext, access, async (sharedAccess, forceHeicFallback) => {
-    const source = await decodeToSharpSource(cfg, inputPath, ext, mediaType, durationMs, 1800, forceHeicFallback, sharedAccess);
+  return runDedupedPreviewJob(cfg, largeInFlight, mediaId, outPath, inputPath, ext, mediaType, access, async (effectiveInput, sharedAccess, forceHeicFallback, isStale) => {
+    const source = await decodeToSharpSource(cfg, effectiveInput, ext, mediaType, durationMs, 1800, forceHeicFallback, sharedAccess);
     let tmpOut: string | null = null;
     try {
       tmpOut = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       await sharp(source.filePath, {
         failOn: HEIC_EXTS.has(ext) && !forceHeicFallback ? 'error' : 'none',
-        limitInputPixels: MAX_EDIT_PIXELS,
+        limitInputPixels: MAX_THUMB_PIXELS,
       })
         .rotate()
         .resize({ width: 1800, height: 1800, fit: 'inside', withoutEnlargement: true })
+        .keepIccProfile()
         .webp({ quality: 84 })
         .toFile(tmpOut);
 
+      if (isStale()) throw new Error('预览缓存已失效，请重新获取');
       await fs.rename(tmpOut, outPath);
       tmpOut = null;
 
@@ -474,6 +527,10 @@ export function pruneLargeThumbCache(cfg: AppConfig): Promise<void> {
 }
 
 export async function deleteCachedThumbs(cfg: AppConfig, mediaId: number, faceIds: number[] = []): Promise<void> {
+  // Bump cache generation & detach in-flight jobs before unlinking so pre-edit workers cannot poison post-edit cache.
+  bumpMediaCacheGen(mediaId);
+  smallInFlight.delete(mediaId);
+  largeInFlight.delete(mediaId);
   await Promise.all([
     fs.unlink(getSmallThumbPath(cfg, mediaId)).catch(() => {}),
     fs.unlink(getLargeThumbPath(cfg, mediaId)).catch(() => {}),
@@ -488,22 +545,34 @@ export async function withFullResolutionPhoto<T>(
   ext: string,
   maxDim: number,
   access: PreviewAccess | undefined,
-  fn: (pipeline: Sharp, file: string, orientation?: number) => Promise<T>,
+  fn: (pipeline: Sharp, file: string, orientation?: number, usedHeicFallback?: boolean) => Promise<T>,
 ): Promise<T> {
   const release = reserveFullResolutionJob();
+  let staged: { saved: string; cleanup: () => Promise<void> } | null = null;
   try {
+    let effectiveInput = inputPath;
+    let effectiveAccess = access;
+    if (access && HEIC_EXTS.has(ext)) {
+      staged = await stageCheckedPhoto(cfg, inputPath, ext, access);
+      effectiveInput = staged.saved;
+      effectiveAccess = undefined;
+    }
     return await runWithHeicFallback(ext, async force => {
-      const source = await decodeToSharpSource(cfg, inputPath, ext, 'photo', null, maxDim, force, access, true);
+      const source = await decodeToSharpSource(cfg, effectiveInput, ext, 'photo', null, maxDim, force, effectiveAccess, true);
       try {
-        const pipeline = sharp(source.filePath, { failOn: HEIC_EXTS.has(ext) ? 'error' : 'none', limitInputPixels: MAX_EDIT_PIXELS });
+        const pipeline = sharp(source.filePath, {
+          failOn: HEIC_EXTS.has(ext) && !force ? 'error' : 'none',
+          limitInputPixels: MAX_EDIT_PIXELS,
+        });
         const metadata = await pipeline.metadata();
         checkEditDimensions(metadata);
-        return await fn(pipeline.rotate(), source.filePath, metadata.orientation);
+        return await fn(pipeline.rotate(), source.filePath, metadata.orientation, force);
       } finally {
         await source.cleanup();
       }
     });
   } finally {
+    if (staged) await staged.cleanup().catch(() => {});
     release();
   }
 }
@@ -521,12 +590,13 @@ export async function renderJpegExportBuffer(
   return withFullResolutionPhoto(cfg, inputPath, ext, maxDim, access, (pipeline) =>
     pipeline
       .resize({ width: maxDim, height: maxDim, fit: 'inside', withoutEnlargement: true })
+      .keepMetadata()
       .jpeg({ quality: jpegQuality, mozjpeg: true })
       .toBuffer(),
   );
 }
 
-/** Strips GPS & camera EXIF metadata when downloading a shared photo with privacy protection enabled. */
+/** Strips GPS & camera EXIF metadata when downloading a shared photo with privacy protection enabled (while keeping color ICC profile). */
 export async function renderPrivacyStrippedPhotoBuffer(
   cfg: AppConfig,
   inputPath: string,
@@ -535,8 +605,9 @@ export async function renderPrivacyStrippedPhotoBuffer(
   checkAccess: () => void,
 ): Promise<{ buffer: Buffer; mimeType: string; downloadExt: string }> {
   return withFullResolutionPhoto(cfg, inputPath, ext, 4096, { libraryRoot, checkAccess, fullResolution: true }, async (pipeline) => {
-    if (ext === 'png') return { buffer: await pipeline.png().toBuffer(), mimeType: 'image/png', downloadExt: '.png' };
-    if (ext === 'webp') return { buffer: await pipeline.webp({ quality: 92 }).toBuffer(), mimeType: 'image/webp', downloadExt: '.webp' };
-    return { buffer: await pipeline.jpeg({ quality: 92, mozjpeg: true }).toBuffer(), mimeType: 'image/jpeg', downloadExt: '.jpg' };
+    const colorSafe = pipeline.keepIccProfile();
+    if (ext === 'png') return { buffer: await colorSafe.png().toBuffer(), mimeType: 'image/png', downloadExt: '.png' };
+    if (ext === 'webp') return { buffer: await colorSafe.webp({ quality: 92 }).toBuffer(), mimeType: 'image/webp', downloadExt: '.webp' };
+    return { buffer: await colorSafe.jpeg({ quality: 92, mozjpeg: true }).toBuffer(), mimeType: 'image/jpeg', downloadExt: '.jpg' };
   });
 }

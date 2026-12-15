@@ -1,0 +1,543 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { promisify } from 'node:util';
+import sharp from 'sharp';
+import { AiManager } from '../src/ai/aiManager.js';
+import { buildApp as buildRawApp } from '../src/app.js';
+import { createConfig, ensureDataDirs } from '../src/config.js';
+import { openDatabase } from '../src/db/connection.js';
+import { initSchema } from '../src/db/schema.js';
+import { AutoIngestManager } from '../src/media/autoIngest.js';
+import { computeQuickHash, fileIdentity } from '../src/media/hash.js';
+import { exiftool } from '../src/media/metadata.js';
+import { ScanManager } from '../src/media/scanner.js';
+import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
+import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
+import { buildApp as buildOwnerApp } from './fixtures/ownerApp.js';
+
+const execFileAsync = promisify(execFile);
+
+after(() => exiftool.end());
+
+async function makeTinyMov(outPath: string): Promise<void> {
+  await execFileAsync(FFMPEG_BIN, [
+    '-y', '-f', 'lavfi', '-i', 'color=c=navy:s=160x120:d=1',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', outPath,
+  ]);
+}
+
+function buildMultipart(
+  fields: Array<[string, string]>,
+  files: Array<{ name: string; filename: string; contentType: string; content: Buffer }>,
+): { boundary: string; payload: Buffer } {
+  const boundary = `----LuminaTest${crypto.randomBytes(6).toString('hex')}`;
+  const chunks: Buffer[] = [];
+  for (const [k, v] of fields) {
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+  }
+  for (const f of files) {
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${f.name}"; filename="${f.filename}"\r\nContent-Type: ${f.contentType}\r\n\r\n`,
+      ),
+    );
+    chunks.push(f.content);
+    chunks.push(Buffer.from('\r\n'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  return { boundary, payload: Buffer.concat(chunks) };
+}
+
+test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, chunk cancel & fast resume, async local import jobs', async (t) => {
+  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-upload-assist-'));
+  t.after(() => fsPromises.rm(root, { recursive: true, force: true }));
+
+  const dataDir = path.join(root, 'data');
+  const libDir = path.join(root, 'library');
+  const localSrc = path.join(root, 'sd-card');
+  await Promise.all([
+    fsPromises.mkdir(path.join(libDir, 'open'), { recursive: true }),
+    fsPromises.mkdir(path.join(libDir, 'locked'), { recursive: true }),
+    fsPromises.mkdir(path.join(localSrc, 'DCIM', '100APPLE'), { recursive: true }),
+  ]);
+
+  const cfg = createConfig({ dataDir, port: 0 });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db, cfg);
+  const lan = new LanDiscoveryService();
+  const rawApp = await buildRawApp(cfg, db, scanner, lan);
+  const ownerApp = await buildOwnerApp(cfg, db, scanner, lan);
+  t.after(async () => {
+    await ownerApp.close();
+    await rawApp.close();
+    await scanner.stopAll();
+    lan.stop();
+    db.close();
+  });
+
+  const libRes = await ownerApp.inject({ method: 'POST', url: '/api/libraries', payload: { rootPath: libDir, name: 'Main' } });
+  assert.equal(libRes.statusCode, 201);
+  const libraryId = libRes.json().library.id as number;
+
+  // 1. Seed a Live Photo pair in open/ and another in locked/
+  const openPhotoBuf = await sharp({ create: { width: 80, height: 60, channels: 3, background: 'crimson' } }).jpeg().toBuffer();
+  const lockedPhotoBuf = await sharp({ create: { width: 80, height: 60, channels: 3, background: 'green' } }).jpeg().toBuffer();
+  const openPhotoPath = path.join(libDir, 'open', 'LIVE_001.jpg');
+  const openMovPath = path.join(libDir, 'open', 'LIVE_001.mov');
+  const lockedPhotoPath = path.join(libDir, 'locked', 'SECRET_001.jpg');
+  const lockedMovPath = path.join(libDir, 'locked', 'SECRET_001.mov');
+  await fsPromises.writeFile(openPhotoPath, openPhotoBuf);
+  await makeTinyMov(openMovPath);
+  await fsPromises.writeFile(lockedPhotoPath, lockedPhotoBuf);
+  await makeTinyMov(lockedMovPath);
+  await scanner.queueLibraryScan(libraryId);
+
+  const lockRes = await ownerApp.inject({
+    method: 'PUT',
+    url: '/api/folder-privacy/rule',
+    payload: { libraryId, folderPath: 'locked', lockAction: 'set', newPasscode: 'pass-9999' },
+  });
+  assert.equal(lockRes.statusCode, 200);
+
+  const openPhotoStat = await fsPromises.stat(openPhotoPath);
+  const openMovStat = await fsPromises.stat(openMovPath);
+  const openPhotoQuick = await computeQuickHash(openPhotoPath, openPhotoStat.size);
+  const openMovQuick = await computeQuickHash(openMovPath, openMovStat.size);
+  const openPhotoFull = (await fileIdentity(openPhotoPath)).hash;
+  const openMovFull = (await fileIdentity(openMovPath)).hash;
+
+  const lockedPhotoStat = await fsPromises.stat(lockedPhotoPath);
+  const lockedMovStat = await fsPromises.stat(lockedMovPath);
+  const lockedPhotoQuick = await computeQuickHash(lockedPhotoPath, lockedPhotoStat.size);
+  const lockedMovQuick = await computeQuickHash(lockedMovPath, lockedMovStat.size);
+  const lockedPhotoFull = (await fileIdentity(lockedPhotoPath)).hash;
+  const lockedMovFull = (await fileIdentity(lockedMovPath)).hash;
+
+  // Stage 1 Live Photo pre-check: returns open Live Photo in needFullHashKeys, hides locked Live Photo
+  const liveStage1 = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/check-duplicates',
+    payload: {
+      libraryId,
+      targetFolderPath: 'open',
+      items: [
+        {
+          key: 'live-open',
+          filename: 'LIVE_001.jpg',
+          fileSize: openPhotoStat.size,
+          quickHash: openPhotoQuick,
+          liveFileSize: openMovStat.size,
+          liveQuickHash: openMovQuick,
+        },
+        {
+          key: 'live-locked',
+          filename: 'SECRET_001.jpg',
+          fileSize: lockedPhotoStat.size,
+          quickHash: lockedPhotoQuick,
+          liveFileSize: lockedMovStat.size,
+          liveQuickHash: lockedMovQuick,
+        },
+      ],
+    },
+  });
+  assert.equal(liveStage1.statusCode, 200);
+  assert.deepEqual(liveStage1.json(), { duplicates: [], needFullHashKeys: ['live-open'] });
+
+  // Stage 2 Live Photo pre-check: verifies exact photo+motion hash pair, rejects mismatched motion hash
+  const liveStage2 = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/check-duplicates',
+    payload: {
+      libraryId,
+      targetFolderPath: 'open',
+      items: [
+        {
+          key: 'live-open',
+          filename: 'LIVE_001.jpg',
+          fileSize: openPhotoStat.size,
+          quickHash: openPhotoQuick,
+          fullHash: openPhotoFull,
+          liveFileSize: openMovStat.size,
+          liveQuickHash: openMovQuick,
+          liveFullHash: openMovFull,
+        },
+        {
+          key: 'live-open-wrong-mov',
+          filename: 'LIVE_001.jpg',
+          fileSize: openPhotoStat.size,
+          quickHash: openPhotoQuick,
+          fullHash: openPhotoFull,
+          liveFileSize: openMovStat.size,
+          liveQuickHash: openMovQuick,
+          liveFullHash: 'f'.repeat(64),
+        },
+        {
+          key: 'live-locked',
+          filename: 'SECRET_001.jpg',
+          fileSize: lockedPhotoStat.size,
+          quickHash: lockedPhotoQuick,
+          fullHash: lockedPhotoFull,
+          liveFileSize: lockedMovStat.size,
+          liveQuickHash: lockedMovQuick,
+          liveFullHash: lockedMovFull,
+        },
+      ],
+    },
+  });
+  assert.equal(liveStage2.statusCode, 200);
+  assert.equal(liveStage2.json().duplicates.length, 1);
+  assert.equal(liveStage2.json().duplicates[0].key, 'live-open');
+  assert.equal(liveStage2.json().duplicates[0].existingPath, 'open/LIVE_001.jpg');
+
+  // 2. Multipart upload with structureMode='preserve' + fileMeta JSON + traversal sanitization
+  const nestedImg1 = await sharp({ create: { width: 64, height: 64, channels: 3, background: 'orange' } }).jpeg().toBuffer();
+  const nestedImg2 = await sharp({ create: { width: 64, height: 64, channels: 3, background: 'purple' } }).jpeg().toBuffer();
+  const mp = buildMultipart(
+    [
+      ['libraryId', String(libraryId)],
+      ['targetFolderPath', 'open'],
+      ['structureMode', 'preserve'],
+      ['skipDuplicates', '1'],
+      [
+        'fileMeta',
+        JSON.stringify([
+          { mtimeMs: 1700000000000, relativeDir: 'Trip/Kyoto' },
+          { mtimeMs: 1700000001000, relativeDir: '../../escape' },
+        ]),
+      ],
+    ],
+    [
+      { name: 'files', filename: 'kyoto.jpg', contentType: 'image/jpeg', content: nestedImg1 },
+      { name: 'files', filename: 'flat_safe.jpg', contentType: 'image/jpeg', content: nestedImg2 },
+    ],
+  );
+  const uploadRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/upload',
+    headers: { 'content-type': `multipart/form-data; boundary=${mp.boundary}` },
+    payload: mp.payload,
+  });
+  assert.equal(uploadRes.statusCode, 200, uploadRes.body);
+  assert.equal(uploadRes.json().importedCount, 2);
+  assert.equal(fs.existsSync(path.join(libDir, 'open', 'Trip', 'Kyoto', 'kyoto.jpg')), true);
+  // Traversal relativeDir was safely flattened into target folder (open/)
+  assert.equal(fs.existsSync(path.join(libDir, 'open', 'flat_safe.jpg')), true);
+
+  // 3. Chunked upload DELETE cancellation cleans up temp chunks immediately
+  const chunkPayload = await sharp({ create: { width: 120, height: 90, channels: 3, background: 'teal' } }).png().toBuffer();
+  const chunkHash = crypto.createHash('sha256').update(chunkPayload).digest('hex');
+  const initRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/chunked/init',
+    payload: {
+      libraryId,
+      targetFolderPath: 'open',
+      filename: 'cancel_me.png',
+      fileSize: chunkPayload.length,
+      chunkSize: chunkPayload.length,
+      chunkHashes: [chunkHash],
+    },
+  });
+  assert.equal(initRes.statusCode, 200);
+  const uploadId = initRes.json().uploadId as string;
+  const putRes = await ownerApp.inject({
+    method: 'PUT',
+    url: `/api/import/chunked/${uploadId}/0`,
+    headers: { 'content-type': 'application/octet-stream' },
+    payload: chunkPayload,
+  });
+  assert.equal(putRes.statusCode, 200);
+  // Fast resume detects chunk 0
+  const resumeRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/chunked/init',
+    payload: {
+      libraryId,
+      targetFolderPath: 'open',
+      filename: 'cancel_me.png',
+      fileSize: chunkPayload.length,
+      chunkSize: chunkPayload.length,
+      chunkHashes: [chunkHash],
+    },
+  });
+  assert.equal(resumeRes.statusCode, 200);
+  assert.deepEqual(resumeRes.json().uploadedChunks, [0]);
+
+  const delRes = await ownerApp.inject({ method: 'DELETE', url: `/api/import/chunked/${uploadId}` });
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(fs.existsSync(path.join(cfg.tmpDir, 'chunks', uploadId)), false);
+  const delAgain = await ownerApp.inject({ method: 'DELETE', url: `/api/import/chunked/${uploadId}` });
+  assert.equal(delAgain.statusCode, 404);
+
+  // 4. Async local import job API (/api/import/local/start + /api/import/local/jobs/:jobId)
+  const sdImg = await sharp({ create: { width: 72, height: 48, channels: 3, background: 'gold' } }).jpeg().toBuffer();
+  await fsPromises.writeFile(path.join(localSrc, 'DCIM', '100APPLE', 'SD_001.jpg'), sdImg);
+  const startJobRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/local/start',
+    payload: {
+      sourcePath: localSrc,
+      targetLibraryId: libraryId,
+      targetFolderPath: 'open',
+      structureMode: 'preserve',
+      transferMode: 'copy',
+      skipDuplicates: true,
+    },
+  });
+  assert.equal(startJobRes.statusCode, 202, startJobRes.body);
+  const jobId = startJobRes.json().jobId as string;
+
+  let finalJob = startJobRes.json();
+  for (let i = 0; i < 40 && finalJob.status === 'running'; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    const poll = await ownerApp.inject({ method: 'GET', url: `/api/import/local/jobs/${jobId}` });
+    assert.equal(poll.statusCode, 200);
+    finalJob = poll.json();
+  }
+  assert.equal(finalJob.status, 'completed');
+  assert.equal(finalJob.result.importedCount, 1);
+  assert.equal(fs.existsSync(path.join(libDir, 'open', 'DCIM', '100APPLE', 'SD_001.jpg')), true);
+});
+
+test('auto-ingest imports settled photos immediately while deferring only newly-written young files, and persists pollIntervalSec', async (t) => {
+  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-ingest-partial-'));
+  t.after(() => fsPromises.rm(root, { recursive: true, force: true }));
+
+  const dataDir = path.join(root, 'data');
+  const libDir = path.join(root, 'library');
+  const inboxDir = path.join(root, 'inbox');
+  await Promise.all([
+    fsPromises.mkdir(libDir, { recursive: true }),
+    fsPromises.mkdir(inboxDir, { recursive: true }),
+  ]);
+
+  const cfg = createConfig({ dataDir, port: 0 });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db, cfg);
+  const autoIngest = new AutoIngestManager(db, cfg, scanner, {
+    settleDelayMs: 100,
+    minFileAgeMs: 10_000,
+    awaitWriteStabilityMs: 50,
+  });
+  const lan = new LanDiscoveryService();
+  const app = await buildOwnerApp(cfg, db, scanner, lan, undefined, autoIngest);
+  t.after(async () => {
+    await app.close();
+    await scanner.stopAll();
+    lan.stop();
+    db.close();
+  });
+
+  const libRes = await app.inject({ method: 'POST', url: '/api/libraries', payload: { rootPath: libDir, name: 'Main' } });
+  const libraryId = libRes.json().library.id as number;
+
+  const createRes = await app.inject({
+    method: 'POST',
+    url: '/api/ingest/watchers',
+    payload: {
+      name: 'SMB 收件箱',
+      sourcePath: inboxDir,
+      targetLibraryId: libraryId,
+      structureMode: 'flat',
+      duplicateAction: 'keep',
+      pollIntervalSec: 120,
+      enabled: false,
+    },
+  });
+  assert.equal(createRes.statusCode, 201);
+  const watcherId = createRes.json().watcher.id as number;
+  assert.equal(createRes.json().watcher.pollIntervalSec, 120);
+
+  // One settled photo (mtime 60s ago) + one freshly-written photo (mtime now)
+  const settledPath = path.join(inboxDir, 'OLD_SETTLED.jpg');
+  const youngPath = path.join(inboxDir, 'NEW_WRITING.jpg');
+  const buf1 = await sharp({ create: { width: 40, height: 40, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const buf2 = await sharp({ create: { width: 40, height: 40, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  await fsPromises.writeFile(settledPath, buf1);
+  await fsPromises.writeFile(youngPath, buf2);
+  const past = new Date(Date.now() - 60_000);
+  await fsPromises.utimes(settledPath, past, past);
+
+  // Auto-trigger run (respects minFileAgeMs = 10_000): should import settled photo and leave young photo untouched!
+  const partialRes = await autoIngest.runWatcherNow(watcherId, { isAutoTrigger: true, ignoreMinAge: false });
+  assert.equal(partialRes.deferred ?? false, false);
+  assert.equal(partialRes.importedCount, 1);
+  assert.equal(fs.existsSync(settledPath), false);
+  assert.equal(fs.existsSync(youngPath), true);
+
+  // Running again while only youngPath remains defers cleanly
+  const deferRes = await autoIngest.runWatcherNow(watcherId, { isAutoTrigger: true, ignoreMinAge: false });
+  assert.equal(deferRes.deferred, true);
+  assert.equal(fs.existsSync(youngPath), true);
+
+  // Updating pollIntervalSec clamps low values to 30 and allows disabling with 0
+  const clampRes = await app.inject({
+    method: 'PATCH',
+    url: `/api/ingest/watchers/${watcherId}`,
+    payload: { pollIntervalSec: 5 },
+  });
+  assert.equal(clampRes.statusCode, 200);
+  assert.equal(clampRes.json().watcher.pollIntervalSec, 30);
+
+  const offRes = await app.inject({
+    method: 'PATCH',
+    url: `/api/ingest/watchers/${watcherId}`,
+    payload: { pollIntervalSec: 0 },
+  });
+  assert.equal(offRes.statusCode, 200);
+  assert.equal(offRes.json().watcher.pollIntervalSec, 0);
+});
+
+test('upload assistant: post-import album/tag binding, admin-only autoIndexAi trigger, and local import job cancellation', async (t) => {
+  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-upload-phase2-'));
+  t.after(() => fsPromises.rm(root, { recursive: true, force: true }));
+
+  const dataDir = path.join(root, 'data');
+  const libDir = path.join(root, 'library');
+  const localSrc = path.join(root, 'sd-cancel');
+  await Promise.all([
+    fsPromises.mkdir(libDir, { recursive: true }),
+    fsPromises.mkdir(localSrc, { recursive: true }),
+  ]);
+
+  const cfg = createConfig({ dataDir, port: 0 });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db, cfg);
+  let aiTriggerCount = 0;
+  const ai = new AiManager(db, cfg, {
+    ocrEngine: { isLoaded: () => false, extractText: async () => '', dispose: async () => {} },
+    faceEngine: { isLoaded: () => false, detectFaces: async () => [], dispose: async () => {} },
+  });
+  ai.queueAutoIndexForNewMedia = async () => {
+    aiTriggerCount++;
+    return ['face'];
+  };
+  const lan = new LanDiscoveryService();
+  const rawApp = await buildRawApp(cfg, db, scanner, lan, ai);
+  const ownerApp = await buildOwnerApp(cfg, db, scanner, lan, ai);
+  t.after(async () => {
+    await ownerApp.close();
+    await rawApp.close();
+    await scanner.stopAll();
+    await ai.stopAll();
+    lan.stop();
+    db.close();
+  });
+
+  const libRes = await ownerApp.inject({ method: 'POST', url: '/api/libraries', payload: { rootPath: libDir, name: 'Main' } });
+  const libraryId = libRes.json().library.id as number;
+  const albumRes = await ownerApp.inject({ method: 'POST', url: '/api/albums', payload: { name: '日本之行' } });
+  assert.equal(albumRes.statusCode, 201);
+  const albumId = albumRes.json().id as number;
+
+  // 1. Admin multipart upload with albumId + tagPaths + autoIndexAi=1
+  const img1 = await sharp({ create: { width: 48, height: 48, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const mp1 = buildMultipart(
+    [
+      ['libraryId', String(libraryId)],
+      ['targetFolderPath', ''],
+      ['albumId', String(albumId)],
+      ['tagPaths', JSON.stringify(['旅行/京都', '胶片'])],
+      ['autoIndexAi', '1'],
+    ],
+    [{ name: 'files', filename: 'kyoto_auto.jpg', contentType: 'image/jpeg', content: img1 }],
+  );
+  const up1 = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/upload',
+    headers: { 'content-type': `multipart/form-data; boundary=${mp1.boundary}` },
+    payload: mp1.payload,
+  });
+  assert.equal(up1.statusCode, 200, up1.body);
+  assert.equal(up1.json().importedCount, 1);
+  assert.equal(aiTriggerCount, 1);
+
+  const row = db.prepare('SELECT id, is_organized FROM media WHERE filename = ?').get('kyoto_auto.jpg') as { id: number | bigint; is_organized: number };
+  assert.ok(row);
+  assert.equal(Number(row.is_organized), 1);
+  const albumLink = db.prepare('SELECT 1 FROM album_media WHERE album_id = ? AND media_id = ?').get(albumId, Number(row.id));
+  assert.ok(albumLink);
+  const tagRows = db.prepare(
+    'SELECT t.path FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.media_id = ? ORDER BY t.path',
+  ).all(Number(row.id)) as Array<{ path: string }>;
+  assert.deepEqual(tagRows.map((r) => r.path), ['旅行/京都', '胶片']);
+
+  // 2. Member uploading with autoIndexAi=1 must NOT trigger global AI indexing
+  const createMem = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/users',
+    payload: { username: 'm_ai', displayName: 'Member', role: 'member', passcode: 'mem-pass-1234', allowedLibraryIds: [libraryId] },
+  });
+  assert.equal(createMem.statusCode, 201);
+  const loginMem = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    payload: { username: 'm_ai', passcode: 'mem-pass-1234' },
+  });
+  const mCookie = loginMem.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  const mProof = String(loginMem.headers['x-lumina-session-proof'] ?? '');
+  const img2 = await sharp({ create: { width: 48, height: 48, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  const mp2 = buildMultipart(
+    [
+      ['libraryId', String(libraryId)],
+      ['targetFolderPath', ''],
+      ['autoIndexAi', '1'],
+    ],
+    [{ name: 'files', filename: 'member_pic.jpg', contentType: 'image/jpeg', content: img2 }],
+  );
+  const up2 = await rawApp.inject({
+    method: 'POST',
+    url: '/api/import/upload',
+    headers: { cookie: mCookie, 'x-lumina-session-proof': mProof, 'content-type': `multipart/form-data; boundary=${mp2.boundary}` },
+    payload: mp2.payload,
+  });
+  assert.equal(up2.statusCode, 200, up2.body);
+  assert.equal(aiTriggerCount, 1); // unchanged for non-admin member
+
+  // 3. Local import job cancel endpoint works cleanly
+  for (let i = 0; i < 8; i++) {
+    const b = await sharp({ create: { width: 32, height: 32, channels: 3, background: { r: i * 25, g: 80, b: 140 } } }).jpeg().toBuffer();
+    await fsPromises.writeFile(path.join(localSrc, `batch_${i}.jpg`), b);
+  }
+  const startRes = await ownerApp.inject({
+    method: 'POST',
+    url: '/api/import/local/start',
+    payload: {
+      sourcePath: localSrc,
+      targetLibraryId: libraryId,
+      targetFolderPath: '',
+      structureMode: 'flat',
+      transferMode: 'copy',
+      skipDuplicates: true,
+    },
+  });
+  assert.equal(startRes.statusCode, 202);
+  const jobId = startRes.json().jobId as string;
+  const cancelRes = await ownerApp.inject({
+    method: 'POST',
+    url: `/api/import/local/jobs/${jobId}/cancel`,
+  });
+  assert.equal(cancelRes.statusCode, 200);
+  assert.equal(cancelRes.json().ok, true);
+
+  let finalStatus = cancelRes.json().job.status as string;
+  for (let i = 0; i < 40 && finalStatus === 'running'; i++) {
+    await new Promise((r) => setTimeout(r, 40));
+    const poll = await ownerApp.inject({ method: 'GET', url: `/api/import/local/jobs/${jobId}` });
+    assert.equal(poll.statusCode, 200);
+    finalStatus = poll.json().status;
+  }
+  assert.ok(finalStatus === 'cancelled' || finalStatus === 'completed');
+});

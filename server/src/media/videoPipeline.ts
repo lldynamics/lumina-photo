@@ -189,7 +189,9 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
     format?: { duration?: string; tags?: Record<string, unknown> };
   };
   const streams = parsed.streams ?? [];
-  const videoStream = streams.find((s) => s.codec_type === 'video');
+  const videoStream =
+    streams.find((s) => s.codec_type === 'video' && (s.disposition as Record<string, unknown> | undefined)?.attached_pic !== 1) ??
+    streams.find((s) => s.codec_type === 'video');
   const audioStream = streams.find((s) => s.codec_type === 'audio');
   const formatTags = parsed.format?.tags ?? {};
   const videoTags = (videoStream?.tags as Record<string, unknown> | undefined) ?? {};
@@ -207,7 +209,8 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
   if (Math.abs(rotation) % 180 === 90 && width > 0 && height > 0) [width, height] = [height, width];
 
   const durationSec = Number(videoStream?.duration ?? parsed.format?.duration ?? NaN);
-  const rawDate = formatTags.creation_time ?? videoTags.creation_time ?? formatTags['com.apple.quicktime.creationdate'];
+  // Prefer Apple QuickTime creationdate (which preserves local timezone offset) before UTC creation_time.
+  const rawDate = formatTags['com.apple.quicktime.creationdate'] ?? formatTags.creation_time ?? videoTags.creation_time;
   const parsedDate = typeof rawDate === 'string' ? new Date(rawDate) : null;
   const gps = parseIso6709(formatTags['com.apple.quicktime.location.ISO6709']);
   const rawContentId = formatTags['com.apple.quicktime.content.identifier'];
@@ -226,11 +229,31 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
   };
 }
 
-function createAccessGuardTransform(checkAccess?: () => void, onError?: () => void): Transform {
+const activeFfmpegChildren = new Set<ReturnType<typeof spawn>>();
+
+function trackFfmpegChild(child: ReturnType<typeof spawn>): ReturnType<typeof spawn> {
+  activeFfmpegChildren.add(child);
+  const untrack = () => { activeFfmpegChildren.delete(child); };
+  child.once('close', untrack);
+  child.once('error', untrack);
+  return child;
+}
+
+export function killActiveVideoProcesses(): void {
+  for (const child of Array.from(activeFfmpegChildren)) {
+    try {
+      if (!child.killed) child.kill('SIGKILL');
+    } catch { /* ignore */ }
+    activeFfmpegChildren.delete(child);
+  }
+}
+
+function createAccessGuardTransform(checkAccess?: () => void, onError?: () => void, onChunk?: () => void): Transform {
   let lastCheck = 0;
   return new Transform({
     transform(chunk, _encoding, callback) {
       try {
+        onChunk?.();
         const now = Date.now();
         if (now - lastCheck >= 250) {
           checkAccess?.();
@@ -250,12 +273,12 @@ async function spawnFfmpeg(
   opts: { timeout: number; fd?: number; signal?: AbortSignal; errorMsg: string },
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(FFMPEG_BIN, args, {
+    const child = trackFfmpegChild(spawn(FFMPEG_BIN, args, {
       stdio: opts.fd === undefined ? ['ignore', 'ignore', 'ignore'] : ['ignore', 'ignore', 'ignore', opts.fd],
       timeout: opts.timeout,
       signal: opts.signal,
       killSignal: 'SIGKILL',
-    });
+    }));
     let failure: Error | undefined;
     child.once('error', (error) => { failure = error; });
     child.once('close', (code) => {
@@ -505,27 +528,28 @@ async function cachePrivateVideo(
       try {
         controller.signal.throwIfAborted();
         access.checkAccess?.();
-        const runEncode = (videoArgs: string[]) =>
+        const hwEncoder = await detectHardwareVideoEncoder(controller.signal);
+        controller.signal.throwIfAborted();
+        const runModeEncode = (encoder: HardwareVideoEncoder) =>
           spawnFfmpeg(
-            [
-              '-nostdin', '-v', 'error', '-i', input.file, '-map', '0:V:0', '-map', '0:a:0?',
-              '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
-              '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', ...videoArgs, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', temp,
-            ],
+            buildVideoTranscodeArgs({
+              inputFile: input.file,
+              encoder,
+              mode: 'file',
+              outputFile: temp,
+            }),
             { timeout: 60 * 60_000, fd: input.fd, signal: controller.signal, errorMsg: '视频转换失败' },
           );
-        const useVt = await supportsVideoToolbox(controller.signal);
-        controller.signal.throwIfAborted();
-        if (useVt) {
+        if (hwEncoder) {
           try {
-            await runEncode(['-c:v', 'h264_videotoolbox', '-q:v', '62']);
+            await runModeEncode(hwEncoder);
           } catch {
             controller.signal.throwIfAborted();
             await fsPromises.rm(temp, { force: true }).catch(() => {});
-            await runEncode(['-c:v', 'libx264', '-preset', 'veryfast']);
+            await runModeEncode(null);
           }
         } else {
-          await runEncode(['-c:v', 'libx264', '-preset', 'veryfast']);
+          await runModeEncode(null);
         }
       } finally {
         await input.remove();
@@ -621,27 +645,146 @@ export async function ensureVideoHoverPreview(
   }
 }
 
-let hwEncoderPromise: Promise<boolean> | null = null;
-async function supportsVideoToolbox(signal?: AbortSignal): Promise<boolean> {
-  if (process.platform !== 'darwin') return false;
-  signal?.throwIfAborted();
-  if (!hwEncoderPromise) {
-    hwEncoderPromise = execFileAsync(
-      FFMPEG_BIN,
-      ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=160x120:r=1', '-frames:v', '1', '-c:v', 'h264_videotoolbox', '-f', 'null', '-'],
-      { timeout: 5000, killSignal: 'SIGKILL' },
-    )
-      .then(() => true)
-      .catch((err: { killed?: boolean; signal?: string | null; name?: string }) => {
-        if (err?.killed || err?.signal || err?.name === 'AbortError') hwEncoderPromise = null;
-        return false;
-      });
+export type VideoTranscodeQuality = 'original' | '1080' | '720';
+export type HardwareVideoEncoder = 'videotoolbox' | 'vaapi' | 'qsv' | 'nvenc' | null;
+
+export function parseVideoTranscodeQuality(raw: unknown): VideoTranscodeQuality {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === '720' || val === '720p') return '720';
+  if (val === '1080' || val === '1080p') return '1080';
+  return 'original';
+}
+
+export function getVaapiDevicePath(): string {
+  const raw = process.env.LUMINA_VAAPI_DEVICE?.trim();
+  return raw || '/dev/dri/renderD128';
+}
+
+export function buildVideoTranscodeArgs(opts: {
+  inputFile: string;
+  outputFile: string;
+  mode: 'stream' | 'file';
+  encoder: HardwareVideoEncoder;
+  quality?: VideoTranscodeQuality;
+  startSec?: number;
+  vaapiDevice?: string;
+  stripMetadata?: boolean;
+}): string[] {
+  const quality = opts.quality ?? 'original';
+  const vaapiDevice = opts.vaapiDevice ?? getVaapiDevicePath();
+  const maxHeight = quality === '720' ? 720 : quality === '1080' ? 1080 : null;
+  const hwBitrate = quality === '720' ? '2.5M' : quality === '1080' ? '4.5M' : '6M';
+  const swCrf = quality === '720' ? '25' : quality === '1080' ? '24' : '23';
+  // Scale by short edge so landscape caps height (min(H,ih)) and portrait caps width (min(H,iw)) without squashing to 406x720.
+  const baseFilter = maxHeight
+    ? `scale='if(gte(iw,ih),-2,min(${maxHeight},iw))':'if(gte(iw,ih),min(${maxHeight},ih),-2)',pad=ceil(iw/2)*2:ceil(ih/2)*2`
+    : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
+
+  const prefix: string[] = opts.mode === 'stream'
+    ? ['-hide_banner', '-loglevel', 'error']
+    : ['-nostdin', '-v', 'error'];
+  if (opts.encoder === 'vaapi') {
+    prefix.push('-vaapi_device', vaapiDevice);
   }
-  if (!signal) return hwEncoderPromise;
+  if (typeof opts.startSec === 'number' && Number.isFinite(opts.startSec) && opts.startSec > 0) {
+    prefix.push('-ss', opts.startSec.toFixed(2));
+  }
+
+  let vf = baseFilter;
+  let videoArgs: string[];
+  if (opts.encoder === 'videotoolbox') {
+    videoArgs = opts.mode === 'file'
+      ? ['-c:v', 'h264_videotoolbox', '-q:v', '62', '-pix_fmt', 'yuv420p']
+      : ['-c:v', 'h264_videotoolbox', '-b:v', hwBitrate, '-pix_fmt', 'yuv420p'];
+  } else if (opts.encoder === 'vaapi') {
+    vf = `${baseFilter},format=nv12,hwupload`;
+    videoArgs = ['-c:v', 'h264_vaapi', '-b:v', hwBitrate];
+  } else if (opts.encoder === 'qsv') {
+    vf = `${baseFilter},format=nv12`;
+    videoArgs = ['-c:v', 'h264_qsv', '-b:v', hwBitrate];
+  } else if (opts.encoder === 'nvenc') {
+    videoArgs = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-b:v', hwBitrate, '-pix_fmt', 'yuv420p'];
+  } else {
+    videoArgs = opts.mode === 'file'
+      ? ['-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', swCrf, '-pix_fmt', 'yuv420p'];
+  }
+
+  const metadataArgs = opts.mode === 'file' || opts.stripMetadata
+    ? ['-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1']
+    : [];
+  const audioArgs = opts.mode === 'stream' ? ['-c:a', 'aac', '-b:a', '128k'] : ['-c:a', 'aac'];
+  const muxArgs = opts.mode === 'stream'
+    ? ['-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', opts.outputFile]
+    : ['-movflags', '+faststart', opts.outputFile];
+
+  return [
+    ...prefix,
+    '-i', opts.inputFile,
+    '-map', '0:V:0', '-map', '0:a:0?',
+    ...metadataArgs,
+    '-vf', vf,
+    ...videoArgs,
+    ...audioArgs,
+    ...muxArgs,
+  ];
+}
+
+let hwEncoderCache: { key: string; promise: Promise<HardwareVideoEncoder> } | null = null;
+
+async function probeSingleHardwareEncoder(encoder: Exclude<HardwareVideoEncoder, null>, vaapiDevice: string): Promise<boolean> {
+  const probeArgs = encoder === 'vaapi'
+    ? ['-loglevel', 'error', '-vaapi_device', vaapiDevice, '-f', 'lavfi', '-i', 'color=s=160x120:r=1', '-frames:v', '1', '-vf', 'format=nv12,hwupload', '-c:v', 'h264_vaapi', '-f', 'null', '-']
+    : encoder === 'qsv'
+      ? ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=160x120:r=1', '-frames:v', '1', '-vf', 'format=nv12', '-c:v', 'h264_qsv', '-f', 'null', '-']
+      : encoder === 'nvenc'
+        ? ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=160x120:r=1', '-frames:v', '1', '-c:v', 'h264_nvenc', '-f', 'null', '-']
+        : ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=160x120:r=1', '-frames:v', '1', '-c:v', 'h264_videotoolbox', '-f', 'null', '-'];
+  try {
+    await execFileAsync(FFMPEG_BIN, probeArgs, { timeout: 5000, killSignal: 'SIGKILL' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function detectHardwareVideoEncoder(signal?: AbortSignal): Promise<HardwareVideoEncoder> {
+  signal?.throwIfAborted();
+  const requested = (process.env.LUMINA_VIDEO_HWACCEL?.trim().toLowerCase() || 'auto');
+  if (requested === 'none' || requested === 'off' || requested === 'software' || requested === '0') {
+    return null;
+  }
+  const vaapiDevice = getVaapiDevicePath();
+  const cacheKey = `${process.platform}:${requested}:${vaapiDevice}`;
+  if (!hwEncoderCache || hwEncoderCache.key !== cacheKey) {
+    const promise = (async (): Promise<HardwareVideoEncoder> => {
+      const candidates: Array<Exclude<HardwareVideoEncoder, null>> = [];
+      if (requested === 'videotoolbox' || requested === 'vaapi' || requested === 'qsv' || requested === 'nvenc') {
+        candidates.push(requested);
+      } else if (process.platform === 'darwin') {
+        candidates.push('videotoolbox');
+      } else if (process.platform === 'linux') {
+        if (fs.existsSync(vaapiDevice)) {
+          candidates.push('vaapi', 'qsv');
+        }
+        if (fs.existsSync('/dev/nvidia0')) {
+          candidates.push('nvenc');
+        }
+      }
+      for (const candidate of candidates) {
+        if (candidate === 'vaapi' && !fs.existsSync(vaapiDevice)) continue;
+        if (await probeSingleHardwareEncoder(candidate, vaapiDevice)) return candidate;
+      }
+      return null;
+    })();
+    hwEncoderCache = { key: cacheKey, promise };
+  }
+  const pending = hwEncoderCache.promise;
+  if (!signal) return pending;
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      hwEncoderPromise,
+      pending,
       new Promise<never>((_resolve, reject) => {
         onAbort = () => reject(signal.reason ?? new Error('请求已关闭'));
         signal.addEventListener('abort', onAbort, { once: true });
@@ -652,7 +795,58 @@ async function supportsVideoToolbox(signal?: AbortSignal): Promise<boolean> {
   }
 }
 
+export interface MediaToolsDiagnostics {
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  heifConvert: boolean;
+  dcrawEmu: boolean;
+  sips: boolean;
+  hwEncoder: HardwareVideoEncoder;
+  vaapiDeviceAvailable: boolean;
+}
+
+let toolsDiagCache: { at: number; value: MediaToolsDiagnostics } | null = null;
+
+async function checkBinaryRunnable(bin: string, args: string[], allowNonZeroExit = false): Promise<boolean> {
+  try {
+    await execFileAsync(bin, args, { timeout: 3000 });
+    return true;
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { code?: string | number; killed?: boolean; signal?: string | null };
+    if (!allowNonZeroExit || e.killed || e.signal || e.syscall?.startsWith('spawn')) return false;
+    // Tools like dcraw_emu -h execute cleanly but exit with a numeric non-zero status code.
+    return typeof e.code === 'number';
+  }
+}
+
+export async function probeMediaTools(force = false): Promise<MediaToolsDiagnostics> {
+  if (!force && toolsDiagCache && Date.now() - toolsDiagCache.at < 60_000) {
+    return toolsDiagCache.value;
+  }
+  const vaapiDevice = getVaapiDevicePath();
+  const [ffmpeg, ffprobe, heifConvert, dcrawEmu, sips, hwEncoder] = await Promise.all([
+    checkBinaryRunnable(FFMPEG_BIN, ['-version'], false),
+    checkBinaryRunnable(FFPROBE_BIN, ['-version'], false),
+    process.platform === 'linux' ? checkBinaryRunnable('heif-convert', ['--version'], true) : Promise.resolve(false),
+    process.platform === 'linux' ? checkBinaryRunnable('dcraw_emu', ['-h'], true) : Promise.resolve(false),
+    process.platform === 'darwin' ? Promise.resolve(fs.existsSync('/usr/bin/sips')) : Promise.resolve(false),
+    detectHardwareVideoEncoder().catch(() => null),
+  ]);
+  const value: MediaToolsDiagnostics = {
+    ffmpeg,
+    ffprobe,
+    heifConvert,
+    dcrawEmu,
+    sips,
+    hwEncoder,
+    vaapiDeviceAvailable: process.platform === 'linux' && fs.existsSync(vaapiDevice),
+  };
+  toolsDiagCache = { at: Date.now(), value };
+  return value;
+}
+
 const MAX_ACTIVE_TRANSCODES = 2;
+const TRANSCODE_STALL_TIMEOUT_MS = 60_000;
 let activeTranscodes = 0;
 
 export async function streamTranscodedVideo(
@@ -660,7 +854,7 @@ export async function streamTranscodedVideo(
   reply: FastifyReply,
   filePath: string,
   startSec?: number,
-  access: VideoAccess = {},
+  access: VideoAccess & { quality?: VideoTranscodeQuality; stripMetadata?: boolean } = {},
 ): Promise<FastifyReply> {
   if (activeTranscodes >= MAX_ACTIVE_TRANSCODES) {
     return reply.code(503).send({ error: '当前正在转码的视频流已达上限，请稍后重试' });
@@ -682,12 +876,12 @@ export async function streamTranscodedVideo(
   const preparation = new AbortController();
   const cancelPreparation = () => preparation.abort();
   reply.raw.once('close', cancelPreparation);
-  let useVt: boolean;
+  let hwEncoder: HardwareVideoEncoder;
   try {
     if (req.raw.aborted || reply.raw.destroyed) throw new Error('请求已关闭');
     access.checkAccess?.();
     opened = await openCheckedReadFile(filePath, access.libraryRoot);
-    useVt = await supportsVideoToolbox(preparation.signal);
+    hwEncoder = await detectHardwareVideoEncoder(preparation.signal);
     access.checkAccess?.();
     input = await seekableVideoInput(opened, access.tmpDir ?? os.tmpdir(), preparation.signal, access.checkAccess);
     access.checkAccess?.();
@@ -700,38 +894,112 @@ export async function streamTranscodedVideo(
     reply.raw.off('close', cancelPreparation);
   }
 
-  const args = [
-    '-hide_banner', '-loglevel', 'error',
-    ...(typeof startSec === 'number' && Number.isFinite(startSec) && startSec > 0 ? ['-ss', startSec.toFixed(2)] : []),
-    '-i', input.file, '-map', '0:V:0', '-map', '0:a:0?', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2',
-    ...(useVt
-      ? ['-c:v', 'h264_videotoolbox', '-b:v', '6M', '-pix_fmt', 'yuv420p']
-      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p']),
-    '-c:a', 'aac', '-b:a', '128k', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1',
-  ];
+  const resolvedInput = input;
+  const startFfmpegAttempt = (encoder: HardwareVideoEncoder) =>
+    new Promise<{ proc: ReturnType<typeof spawn>; firstChunk: Buffer }>((resolve, reject) => {
+      const args = buildVideoTranscodeArgs({
+        inputFile: resolvedInput.file,
+        outputFile: 'pipe:1',
+        mode: 'stream',
+        encoder,
+        quality: access.quality ?? 'original',
+        startSec,
+        stripMetadata: access.stripMetadata,
+      });
+      const child = trackFfmpegChild(spawn(FFMPEG_BIN, args, {
+        stdio: ['ignore', 'pipe', 'pipe', ...(resolvedInput.fd === undefined ? [] : [resolvedInput.fd])],
+      }));
+      let stderrBuf = '';
+      let settled = false;
+      const killChild = () => {
+        try { if (!child.killed) child.kill('SIGKILL'); } catch { /* ignore */ }
+      };
+      const onDisconnect = () => {
+        if (settled) return;
+        settled = true;
+        killChild();
+        reject(new Error('请求已关闭'));
+      };
+      const finishError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reply.raw.off('close', onDisconnect);
+        reject(err);
+      };
+      reply.raw.once('close', onDisconnect);
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8', 0, Math.min(chunk.length, 4096 - stderrBuf.length));
+      });
+      child.stdout?.once('data', (chunk: Buffer) => {
+        if (settled) return;
+        settled = true;
+        reply.raw.off('close', onDisconnect);
+        child.stdout?.pause();
+        resolve({ proc: child, firstChunk: chunk });
+      });
+      child.once('error', (err) => finishError(err));
+      child.once('close', (code) => {
+        const detail = stderrBuf.trim();
+        finishError(new Error(detail ? `视频转码失败 (${code}): ${detail}` : `视频转码失败 (退出码 ${code ?? 'unknown'})`));
+      });
+    });
 
   let proc: ReturnType<typeof spawn>;
+  let firstChunk: Buffer;
   try {
-    proc = spawn(FFMPEG_BIN, args, {
-      stdio: ['ignore', 'pipe', 'pipe', ...(input.fd === undefined ? [] : [input.fd])],
-    });
+    try {
+      ({ proc, firstChunk } = await startFfmpegAttempt(hwEncoder));
+    } catch (hwErr) {
+      if (hwEncoder === null || req.raw.aborted || reply.raw.destroyed) throw hwErr;
+      console.warn(`[video] Hardware transcode (${hwEncoder}) failed early, retrying with libx264:`, (hwErr as Error).message);
+      ({ proc, firstChunk } = await startFfmpegAttempt(null));
+    }
   } catch (err) {
     releaseSlot();
     await releaseInput();
+    if (req.raw.aborted || reply.raw.destroyed) return reply;
     throw err;
   }
 
-  proc.stderr?.on('data', () => { /* drain stderr */ });
-  const cleanup = () => { if (!proc.killed) proc.kill('SIGKILL'); };
+  let stallTimer: NodeJS.Timeout | null = null;
+  const clearStallTimer = () => {
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
+  const cleanup = () => {
+    clearStallTimer();
+    try { if (!proc.killed) proc.kill('SIGKILL'); } catch { /* ignore */ }
+  };
+  const resetStallTimer = () => {
+    clearStallTimer();
+    stallTimer = setTimeout(() => {
+      cleanup();
+      guarded.destroy();
+    }, TRANSCODE_STALL_TIMEOUT_MS);
+    stallTimer.unref();
+  };
+
+  const guarded = createAccessGuardTransform(access.checkAccess, cleanup, resetStallTimer);
   reply.raw.once('close', cleanup);
+  guarded.once('close', cleanup);
   proc.once('close', () => {
+    clearStallTimer();
     releaseSlot();
     reply.raw.off('close', cleanup);
+    guarded.off('close', cleanup);
     void releaseInput().catch(() => {});
   });
-  const guarded = createAccessGuardTransform(access.checkAccess, cleanup);
-  proc.once('error', (error) => guarded.destroy(error));
+  proc.once('error', (error) => {
+    clearStallTimer();
+    guarded.destroy(error);
+  });
+
+  resetStallTimer();
+  guarded.write(firstChunk);
   proc.stdout!.pipe(guarded);
+  proc.stdout!.resume();
 
   return reply.code(200).header('Content-Type', 'video/mp4').header('Cache-Control', 'no-store').send(guarded);
 }

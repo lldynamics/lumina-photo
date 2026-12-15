@@ -1,0 +1,16 @@
+.git
+.github
+.lumina-build
+dist
+desktop
+自己用的一个相册.app
+node_modules
+server/node_modules
+server/dist
+server/tests
+server/benchmarks
+web/node_modules
+web/dist
+web/tests
+*.log
+.DS_Store

@@ -23,7 +23,7 @@ import {
 } from '../media/folderPrivacy.js';
 import { renderPrivacyStrippedPhotoBuffer } from '../media/imagePipeline.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
-import { ensurePrivateVideo } from '../media/videoPipeline.js';
+import { ensurePrivateVideo, parseVideoTranscodeQuality } from '../media/videoPipeline.js';
 import { appendZipBuffer, appendZipFile } from '../media/zipEntries.js';
 import {
   extractClientIp,
@@ -188,8 +188,9 @@ function sharePredicate(db: DatabaseSync, share: ShareScope, singleItem = false)
     params.push(share.library_id);
     const folder = normalizeFolderPath(share.folder_path ?? '');
     if (folder) {
-      conditions.push('(m.folder_path = ? OR instr(m.folder_path, ?) = 1)');
-      params.push(folder, `${folder}/`);
+      // B-tree range prefix ('/' = 0x2F, '0' = 0x30) allows idx_media_folder_period instead of full-scan instr().
+      conditions.push('(m.folder_path = ? OR (m.folder_path >= ? AND m.folder_path < ?))');
+      params.push(folder, `${folder}/`, `${folder}0`);
     }
   } else {
     conditions.push(singleItem ? 'EXISTS (SELECT 1 FROM share_media WHERE share_id=? AND media_id=m.id)' : 'm.id IN (SELECT media_id FROM share_media WHERE share_id = ?)');
@@ -622,7 +623,7 @@ export function registerShareRoutes(
     },
   );
 
-  app.get<{ Params: { token: string; mediaId: string }; Querystring: { transcode?: string; start?: string } }>(
+  app.get<{ Params: { token: string; mediaId: string }; Querystring: { transcode?: string; start?: string; quality?: string } }>(
     '/api/public/shares/:token/media/:mediaId/video',
     async (req, reply) => {
       const ctx = resolveShareMedia(req, reply, { requireVideo: true });
@@ -630,12 +631,27 @@ export function registerShareRoutes(
       const { mediaId, share, info } = ctx;
       const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '视频文件不存在');
       if (!absPath) return;
+      const transcode = isTruthyQueryFlag(req.query.transcode);
+      // When streaming via transcode=1, strip metadata directly in the single FFmpeg pass instead of double-transcoding.
+      if (transcode) {
+        checkCurrentAccess(req, share, mediaId);
+        return await serveVideoOrLiveStream(req, reply, {
+          cfg, filePath: absPath, mimeType: info.mimeType, cacheControl: 'private, no-store',
+          libraryRoot: info.rootPath,
+          transcode: true,
+          quality: parseVideoTranscodeQuality(req.query.quality),
+          startSec: req.query.start ? Number(req.query.start) : undefined,
+          stripMetadata: share.strip_exif === 1,
+          checkAccess: () => checkCurrentAccess(req, share, mediaId),
+        });
+      }
       const output = await videoOutput(req, reply, share, info, absPath, info.mimeType);
       checkCurrentAccess(req, share, mediaId);
       return await serveVideoOrLiveStream(req, reply, {
         cfg, filePath: output.file, mimeType: output.mime, cacheControl: 'private, no-store',
         libraryRoot: output.converted ? undefined : info.rootPath,
-        transcode: isTruthyQueryFlag(req.query.transcode),
+        transcode: false,
+        quality: parseVideoTranscodeQuality(req.query.quality),
         startSec: req.query.start ? Number(req.query.start) : undefined,
         checkAccess: () => checkCurrentAccess(req, share, mediaId),
       });
@@ -654,13 +670,24 @@ export function registerShareRoutes(
       const { mediaId, share, info } = ctx;
       const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.livePhotoRelPath!, '实况视频文件不存在');
       if (!absPath) return;
+      const transcode = isTruthyQueryFlag(req.query.transcode);
+      if (transcode && !isDownload) {
+        checkCurrentAccess(req, share, mediaId);
+        return await serveVideoOrLiveStream(req, reply, {
+          cfg, filePath: absPath, mimeType: 'video/quicktime', cacheControl: 'private, no-store',
+          libraryRoot: info.rootPath,
+          transcode: true,
+          stripMetadata: share.strip_exif === 1,
+          checkAccess: () => checkCurrentAccess(req, share, mediaId),
+        });
+      }
       const output = await videoOutput(req, reply, share, info, absPath, 'video/quicktime');
       checkCurrentAccess(req, share, mediaId);
       const dlName = output.converted ? `${path.parse(info.filename).name}.mp4` : path.basename(info.livePhotoRelPath!);
       return await serveVideoOrLiveStream(req, reply, {
         cfg, filePath: output.file, mimeType: output.mime, cacheControl: 'private, no-store',
         libraryRoot: output.converted ? undefined : info.rootPath,
-        transcode: isTruthyQueryFlag(req.query.transcode),
+        transcode,
         downloadFilename: isDownload ? dlName : undefined,
         checkAccess: () => checkCurrentAccess(req, share, mediaId),
       });

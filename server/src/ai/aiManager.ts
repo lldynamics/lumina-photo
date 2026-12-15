@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { AppConfig } from '../config.js';
+import { isWithinQuietHours, msUntilQuietHoursStart, type AppConfig } from '../config.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull } from '../services/diskSpace.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
@@ -33,7 +33,7 @@ import type {
 } from '../types.js';
 import { DEFAULT_CLIP_MODEL_ID, Siglip2Engine, type SemanticEmbeddingEngine } from './clipEngine.js';
 import {
-  clusterFaces,
+  clusterFacesAsync,
   createFaceCentroidCache,
   HumanWasmFaceEngine,
   serializeFaceEmbedding,
@@ -159,6 +159,7 @@ export class AiManager {
   private hiddenIndexedCache: { rev: string; ids: Set<number> } | null = null;
   private statusCountsCache: {
     rev: string;
+    fetchedAt: number;
     byScope: Map<
       string,
       { photos: number; clipDone: number; faceDone: number; ocrTotal: number; ocrDone: number; ocrWithText: number; faces: number; people: number }
@@ -166,6 +167,8 @@ export class AiManager {
   } | null = null;
   private inFlightFaceThumbs = new Map<number, Promise<string | null>>();
   private idleDisposeTimer: NodeJS.Timeout | null = null;
+  private quietHoursTimer: NodeJS.Timeout | null = null;
+  private throttleWakers = new Set<() => void>();
   private activeQueries = 0;
   private static readonly IDLE_MODEL_TTL_MS = 10 * 60_000;
 
@@ -217,6 +220,11 @@ export class AiManager {
       clearTimeout(this.idleDisposeTimer);
       this.idleDisposeTimer = null;
     }
+    if (this.quietHoursTimer) {
+      clearTimeout(this.quietHoursTimer);
+      this.quietHoursTimer = null;
+    }
+    this.wakeThrottles();
     if (this.stoppedAll) return;
     this.idleDisposeTimer = setTimeout(() => {
       this.idleDisposeTimer = null;
@@ -273,12 +281,12 @@ export class AiManager {
   private emitStatus(force = true): void {
     if (this.subscribers.size === 0) return;
     const now = Date.now();
-    const minIntervalMs = 600;
+    const minIntervalMs = 1500;
     if (!force && now - this.lastStatusEmitTs < minIntervalMs) {
       if (!this.pendingEmitTimer) {
         this.pendingEmitTimer = setTimeout(() => {
           this.pendingEmitTimer = null;
-          this.emitStatus(true);
+          this.emitStatus(false);
         }, Math.max(50, minIntervalMs - (now - this.lastStatusEmitTs)));
         this.pendingEmitTimer.unref();
       }
@@ -289,9 +297,10 @@ export class AiManager {
       this.pendingEmitTimer = null;
     }
     this.lastStatusEmitTs = now;
+    const anyRunning = this.tasks.clip.running || this.tasks.face.running || this.tasks.ocr.running;
     let status: AiStatusResponse;
     try {
-      status = this.getStatus();
+      status = this.getStatus(undefined, { allowStaleMs: !force && anyRunning ? 4000 : 0 });
     } catch (error) {
       if (error instanceof FolderPrivacyUnavailableError) return;
       throw error;
@@ -393,12 +402,17 @@ export class AiManager {
     }
   }
 
-  getStatus(allowedLibraryIds?: number[] | null): AiStatusResponse {
+  getStatus(allowedLibraryIds?: number[] | null, opts?: { allowStaleMs?: number }): AiStatusResponse {
     // Always verify folder privacy policy availability first (fail-closed 503 if unreadable)
     const privacyRules = listFolderPrivacyRules(this.db);
     const rev = this.getDbRevision();
+    const nowTs = Date.now();
+    const allowStaleMs = opts?.allowStaleMs ?? 0;
     const scopeKey = `${this.ocrScope}:${Array.isArray(allowedLibraryIds) ? [...allowedLibraryIds].sort((a, b) => a - b).join(',') : 'all'}`;
-    let counts = this.statusCountsCache?.rev === rev ? this.statusCountsCache.byScope.get(scopeKey) : undefined;
+    const cacheValid =
+      this.statusCountsCache !== null &&
+      (this.statusCountsCache.rev === rev || (allowStaleMs > 0 && nowTs - this.statusCountsCache.fetchedAt < allowStaleMs));
+    let counts = cacheValid ? this.statusCountsCache!.byScope.get(scopeKey) : undefined;
 
     if (!counts) {
       const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
@@ -434,7 +448,11 @@ export class AiManager {
         faces: toNumber(faces.faces),
         people: toNumber(faces.people),
       };
-      if (this.statusCountsCache?.rev !== rev) this.statusCountsCache = { rev, byScope: new Map() };
+      if (!this.statusCountsCache || this.statusCountsCache.rev !== rev) {
+        this.statusCountsCache = { rev, fetchedAt: nowTs, byScope: new Map() };
+      } else {
+        this.statusCountsCache.fetchedAt = nowTs;
+      }
       if (!this.statusCountsCache.byScope.has(scopeKey) && this.statusCountsCache.byScope.size >= 32) {
         const oldest = this.statusCountsCache.byScope.keys().next().value;
         if (oldest !== undefined) this.statusCountsCache.byScope.delete(oldest);
@@ -595,8 +613,48 @@ export class AiManager {
     return fs.existsSync(smThumb) ? { filePath: smThumb, cleanup: noop } : null;
   }
 
-  async queueAutoIndexForNewMedia(): Promise<AiTaskKey[]> {
+  private wakeThrottles(): void {
+    for (const wake of [...this.throttleWakers]) wake();
+  }
+
+  private sleepInterruptible(ms: number, shouldStop: () => boolean): Promise<void> {
+    if (ms <= 0 || shouldStop()) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.throttleWakers.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      timer.unref?.();
+      this.throttleWakers.add(finish);
+    });
+  }
+
+  private scheduleQuietHoursAutoIndex(now = new Date()): void {
+    if (this.stoppedAll || !this.cfg.aiQuietHours || this.quietHoursTimer) return;
+    const delayMs = msUntilQuietHoursStart(this.cfg.aiQuietHours, now);
+    this.quietHoursTimer = setTimeout(() => {
+      this.quietHoursTimer = null;
+      if (this.stoppedAll) return;
+      void this.queueAutoIndexForNewMedia().catch(() => undefined);
+    }, delayMs);
+    this.quietHoursTimer.unref?.();
+  }
+
+  async queueAutoIndexForNewMedia(now?: Date): Promise<AiTaskKey[]> {
     if (this.stoppedAll) return [];
+    if (this.cfg.aiQuietHours && !isWithinQuietHours(this.cfg.aiQuietHours, now)) {
+      this.scheduleQuietHoursAutoIndex(now);
+      return [];
+    }
+    if (this.quietHoursTimer) {
+      clearTimeout(this.quietHoursTimer);
+      this.quietHoursTimer = null;
+    }
     const triggered: AiTaskKey[] = [];
     const status = this.getStatus();
     const candidates: AiTaskKey[] = ['ocr', 'face'];
@@ -679,6 +737,7 @@ export class AiManager {
       state.cancelIfQueued?.();
       if (state.promise) waits.push(state.promise);
     }
+    this.wakeThrottles();
     await Promise.allSettled(waits);
     this.emitStatus();
     return this.getStatus(allowedLibraryIds);
@@ -693,6 +752,13 @@ export class AiManager {
     const filters = [`COALESCE(ai.${TASK_FLAG_BY_KEY[key]}, 0) = 0`];
     if (key === 'ocr' && this.ocrScope === 'screenshots') filters.push('m.is_screenshot = 1');
     const params: Array<string | number> = [];
+    // Respect global folder privacy boundaries (exclude locked & excluded folders) so private faces never
+    // co-cluster into public people and progress matches getStatus().
+    const privCond = buildPrivacySqlCondition(this.db, 'm', { kind: 'global' });
+    if (privCond.clause) {
+      filters.push(privCond.clause);
+      params.push(...(privCond.params as Array<string | number>));
+    }
     if (after) {
       filters.push('(m.taken_at_ts, m.id) < (?, ?)');
       params.push(after.takenAtTs, after.id);
@@ -924,7 +990,7 @@ export class AiManager {
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
               if (unprocessedFacesSinceCluster >= 40) {
-                clusterFaces(this.db, { centroidCache: this.faceCentroidCache });
+                await clusterFacesAsync(this.db, { centroidCache: this.faceCentroidCache });
                 unprocessedFacesSinceCluster = 0;
               }
             }
@@ -954,12 +1020,16 @@ export class AiManager {
         }
 
         this.emitStatus(false);
-        await new Promise((r) => setImmediate(r));
+        if (this.cfg.aiThrottleMs > 0) {
+          await this.sleepInterruptible(this.cfg.aiThrottleMs, () => st.stopRequested || this.stoppedAll);
+        } else {
+          await new Promise((r) => setImmediate(r));
+        }
       }
     }
 
     if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked) {
-      clusterFaces(this.db, { centroidCache: this.faceCentroidCache });
+      await clusterFacesAsync(this.db, { centroidCache: this.faceCentroidCache });
     }
     this.touchModelActivity();
   }
@@ -1193,11 +1263,12 @@ export class AiManager {
     return this.mutatePeople(() => reassignFace(this.db, faceId, targetPersonId, newPersonName, allowedLibraryIds, unlockedKeys), true);
   }
 
-  reclusterUnnamedFaces(threshold?: number): { assignedFaces: number; newPeople: number } {
-    return this.mutatePeople(() => {
-      this.invalidateFaceCentroidCache();
-      return clusterFaces(this.db, { threshold, reclusterUnnamed: true, centroidCache: this.faceCentroidCache });
-    });
+  async reclusterUnnamedFaces(threshold?: number): Promise<{ assignedFaces: number; newPeople: number }> {
+    this.invalidateFaceCentroidCache();
+    const res = await clusterFacesAsync(this.db, { threshold, reclusterUnnamed: true, centroidCache: this.faceCentroidCache });
+    this.statusCountsCache = null;
+    this.emitStatus(true);
+    return res;
   }
 
   getFaceMediaId(faceId: number): number | null {
@@ -1228,6 +1299,11 @@ export class AiManager {
       clearTimeout(this.idleDisposeTimer);
       this.idleDisposeTimer = null;
     }
+    if (this.quietHoursTimer) {
+      clearTimeout(this.quietHoursTimer);
+      this.quietHoursTimer = null;
+    }
+    this.wakeThrottles();
     this.reloadVectorsFromDb();
     if (this.pendingEmitTimer) {
       clearTimeout(this.pendingEmitTimer);

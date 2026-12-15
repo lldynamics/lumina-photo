@@ -114,7 +114,12 @@ export function assertPersonMutable(
       ));
   if (!visible) throw new AiPermissionError('人物不存在', 404);
   if (hasUnauthorizedLinkedMedia(db, 'media_faces', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys)) {
-    throw new AiPermissionError('该人物关联了无权访问图库的照片，仅管理员可修改或合并', 403);
+    throw new AiPermissionError(
+      allowedLibraryIds == null
+        ? '该人物关联了已加密文件夹中的照片，请先解锁对应文件夹后再修改或合并'
+        : '该人物关联了无权访问图库或已加密文件夹中的照片，仅管理员解锁后可修改或合并',
+      403,
+    );
   }
 }
 

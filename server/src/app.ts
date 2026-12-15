@@ -54,6 +54,7 @@ import { registerTagRoutes } from './routes/tags.js';
 import { registerTimelineRoutes } from './routes/timeline.js';
 import { getOrCreateHmacSecret, SECURITY_RESPONSE_HEADERS } from './services/cryptoAuth.js';
 import type { LanDiscoveryService } from './services/lanDiscovery.js';
+import { startPerformanceMonitor } from './services/performanceMonitor.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from './services/diskSpace.js';
 import type { AuthStatusResponse } from './types.js';
 
@@ -61,8 +62,8 @@ const brotliCompressAsync = promisify(zlib.brotliCompress);
 const gzipAsync = promisify(zlib.gzip);
 const COMPRESS_MIN_BYTES = 1024;
 
-const VIEWER_FORBIDDEN_EXACT = new Set(['/api/system/browse-dirs', '/api/shares', '/api/folder-privacy/rule', '/api/folder-privacy/rules']);
-const VIEWER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest'];
+const VIEWER_FORBIDDEN_EXACT = new Set(['/api/system/browse-dirs', '/api/system/diagnostics', '/api/system/clear-cache', '/api/shares', '/api/folder-privacy/rule', '/api/folder-privacy/rules']);
+const VIEWER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/'];
 const VIEWER_ALLOWED_MUTATIONS = new Set(['/api/export/prepare', '/api/folder-privacy/unlock', '/api/folder-privacy/lock']);
 
 const MEMBER_FORBIDDEN_EXACT = new Set([
@@ -70,6 +71,8 @@ const MEMBER_FORBIDDEN_EXACT = new Set([
   '/api/timeline/storage/clean-retained',
   '/api/auth/passcode',
   '/api/system/browse-dirs',
+  '/api/system/diagnostics',
+  '/api/system/clear-cache',
   '/api/export/local',
   '/api/ai/settings',
   '/api/folder-privacy/rule',
@@ -77,10 +80,12 @@ const MEMBER_FORBIDDEN_EXACT = new Set([
   '/api/people/recluster',
 ]);
 const MEMBER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/', '/api/ai/models/'];
-const PUBLIC_API_EXACT = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout']);
+const PUBLIC_API_EXACT = new Set(['/api/health', '/api/auth/status', '/api/auth/login', '/api/auth/logout']);
 const LOW_SPACE_EXCEPTIONS = new Set([
   'POST /api/backup/cancel', 'DELETE /api/backup/:filename', 'POST /api/ai/stop',
   'DELETE /api/ai/models/clip/cache', 'POST /api/timeline/storage/clean-retained',
+  'POST /api/system/clear-cache', 'DELETE /api/import/chunked/:uploadId',
+  'POST /api/import/local/jobs/:jobId/cancel',
   'POST /api/folder-privacy/lock', 'POST /api/folder-privacy/unlock', 'POST /api/export/prepare',
 ]);
 
@@ -234,7 +239,7 @@ export async function buildApp(
     credentials: true,
   });
   await app.register(fastifyCookie);
-  await app.register(fastifyMultipart, { limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 500, fields: 50 } });
+  await app.register(fastifyMultipart, { limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 500, fields: 1024 } });
 
   const adminSecret = getOrCreateHmacSecret(cfg, '.admin_secret');
   initializeOwnerCredential(cfg);
@@ -385,7 +390,7 @@ export async function buildApp(
   registerIngestRoutes(app, autoIngestManager);
   registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, sessionStillCurrent, aiManager);
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
-  registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
+  registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, aiManager);
   registerExportRoutes(app, cfg, db, sessionStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
   registerTimelineRoutes(app, db, scanner, (req, unlockedAtDispatch) => {
     if (!unlockedAtDispatch) return sessionStillCurrent(req);
@@ -413,7 +418,9 @@ export async function buildApp(
   registerAiRoutes(app, aiManager, sessionStillCurrent, mediaAccessStillCurrent, filterStillAccessibleMediaIds);
 
   const stopMonitoring = space.monitor();
+  const stopProfiling = startPerformanceMonitor(cfg.dbPath);
   app.addHook('onClose', async () => {
+    stopProfiling();
     stopMonitoring();
     scanner.off('mediaRemoved', onScannerRemoved);
     await autoIngestManager.stopAll();

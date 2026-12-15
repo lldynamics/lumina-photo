@@ -7,6 +7,7 @@ import { assertSqliteFts5, openDatabase } from './db/connection.js';
 import { backfillShortSearchIndex } from './db/mediaFts.js';
 import { initSchema } from './db/schema.js';
 import { exiftool } from './media/metadata.js';
+import { killActiveVideoProcesses } from './media/videoPipeline.js';
 import { AutoIngestManager } from './media/autoIngest.js';
 import { ScanManager } from './media/scanner.js';
 import { LanDiscoveryService } from './services/lanDiscovery.js';
@@ -121,6 +122,7 @@ async function main() {
     shortSearchAbort.abort();
     console.log(`\n正在关闭 自己用的一个相册 (${signal})...`);
     try {
+      killActiveVideoProcesses();
       await app.close();
       await autoIngest.stopAll();
       await ai.stopAll();

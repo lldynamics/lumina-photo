@@ -1,0 +1,53 @@
+services:
+  lumina-photo:
+    build: .
+    image: lumina-photo:latest
+    container_name: lumina-photo
+    restart: unless-stopped
+    # 建议与宿主机数据目录所有者 UID:GID 一致，且宿主机 ./data 权限设为 chmod 700
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "3840:3840"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3840"
+      LUMINA_DATA_DIR: "/app/data"
+      LUMINA_ALLOWED_ROOTS: "/photos"
+      # NAS 独立回收目录（推荐挂载与照片库同一存储卷的独立目录如 /trash，或使用点目录 /photos/.lumina-trash）
+      LUMINA_TRASH_DIR: "/photos/.lumina-trash"
+      # 对外 HTTPS 访问源地址（用于局域网扫码与外链分享；使用内置 TLS 或反向代理时推荐填写）
+      # LUMINA_PUBLIC_ORIGIN: "https://photos.example.com:3840"
+      # 内置 TLS 证书路径（若改由外部 Nginx/Caddy 反代提供 HTTPS，请注释下方两行并开启 LUMINA_TRUST_PROXY）
+      # LUMINA_TLS_CERT: "/app/certs/fullchain.pem"
+      # LUMINA_TLS_KEY: "/app/certs/private-key.pem"
+      # 仅当容器仅由同机可信 HTTPS 反向代理访问时开启：
+      # LUMINA_TRUST_PROXY: "1"
+      # LUMINA_ALLOW_INSECURE_LAN: "1"
+      # 低功耗 NAS 可适当限制并发扫描数，并按需开启定时增量补扫（适合 SMB/NFS 挂载或海量目录）
+      LUMINA_SCAN_CONCURRENCY: "2"
+      LUMINA_SCAN_INTERVAL_MIN: "60"
+      # 后台 AI 索引限速（每张间隔毫秒数，0 为全速，低功耗 NAS 可设为 200~500）与静默自动索引时段（如 01:00-07:00）
+      # LUMINA_AI_THROTTLE_MS: "250"
+      # LUMINA_AI_QUIET_HOURS: "01:00-07:00"
+      # NAS 定时自动元数据备份（间隔小时数，0 关闭；自动轮转仅清理自动备份，不影响手动备份）
+      # LUMINA_AUTO_BACKUP_INTERVAL_HOURS: "24"
+      # LUMINA_AUTO_BACKUP_KEEP: "7"
+      # 视频硬件转码：auto（默认自动检测 VA-API / QSV / NVENC）| vaapi | qsv | nvenc | off
+      LUMINA_VIDEO_HWACCEL: "auto"
+      # LUMINA_VAAPI_DEVICE: "/dev/dri/renderD128"
+    volumes:
+      # 应用数据目录（SQLite 索引、缩略图、离线 AI 模型、元数据备份）——请保持 0700 权限
+      - ./data:/app/data
+      # 你的照片库目录（可按需挂载多个目录并在 LUMINA_ALLOWED_ROOTS 用冒号分隔）
+      - /path/to/your/photos:/photos
+      # 如需内置 HTTPS 证书，取消下一行注释：
+      # - /path/to/certs:/app/certs:ro
+      # 如需通过 npm run package:nas 生成的更新包热覆盖程序代码，可只读挂载 dist：
+      # - ./release/server/dist:/app/server/dist:ro
+      # - ./release/web/dist:/app/web/dist:ro
+    # 如需开启 Intel/AMD 核显 VA-API / QSV 硬件视频转码，取消下方注释：
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "render"
+    #   - "video"

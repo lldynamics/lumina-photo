@@ -6,16 +6,27 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
+import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber } from '../db/connection.js';
 import { getLibraryStats } from '../db/queries.js';
+import { checkClientDuplicates } from '../media/dedup.js';
 import { FolderOperationError } from '../media/folderPath.js';
 import { canonicalizeLibraryFolderPathById, getBlockingLockForFolder, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { classifyFile } from '../media/formats.js';
-import { executeLocalImport, importStagedUploads, previewLocalImport } from '../media/importer.js';
+import { fileRevision } from '../media/hash.js';
+import {
+  executeLocalImport,
+  importStagedUploads,
+  previewLocalImport,
+  type ImportPostAssignOptions,
+  type PrecomputedFileHash,
+} from '../media/importer.js';
 import type { ScanManager } from '../media/scanner.js';
-import type { ImportDuplicateInfo, ImportResult } from '../types.js';
-import { getAllowedLibraryIds, getRequestAuth, isLibraryAllowed } from './auth.js';
+import type { ClientDuplicateCheckRequest, ImportDuplicateInfo, ImportResult, LocalImportProgress } from '../types.js';
+import { albumHasUnauthorizedMedia } from './albums.js';
+import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, isLibraryAllowed } from './auth.js';
+import { normalizeTagPath } from './media.js';
 import { parsePositiveId, sendRouteError } from './routeUtils.js';
 
 function sanitizeUploadFilename(raw: string): string {
@@ -23,11 +34,28 @@ function sanitizeUploadFilename(raw: string): string {
   return !base || base === '.' || base === '..' ? `upload_${crypto.randomUUID().slice(0, 8)}` : base.replace(/[\0]/g, '');
 }
 
-const sendTargetAuthError = (reply: FastifyReply, err: unknown) => {
+function sanitizeUploadRelativeDir(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.length > 16) return '';
+  const safe: string[] = [];
+  for (const part of parts) {
+    const seg = part.trim();
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.') || /[\0-\x1f\x7f:]/.test(seg)) {
+      return '';
+    }
+    safe.push(seg);
+  }
+  return safe.join('/');
+}
+
+const sendTargetAuthError = (reply: FastifyReply, err: unknown, fallback?: string) => {
   if (err instanceof FolderOperationError && err.statusCode === 403 && err.message.includes('加密')) {
     return reply.code(403).send({ error: err.message, folderLocked: true });
   }
-  return sendRouteError(reply, err);
+  return sendRouteError(reply, err, fallback);
 };
 
 export function registerImportRoutes(
@@ -39,8 +67,63 @@ export function registerImportRoutes(
   importTargetStillCurrent: (req: FastifyRequest, libraryId: number, folderPath: string) => boolean,
   mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
   readCurrentUnlocks: (req: FastifyRequest) => Set<string>,
+  ai?: AiManager,
 ): void {
   const GIB = 1024 ** 3;
+  const ownerKey = (req: FastifyRequest) => String(getRequestAuth(req)?.currentUser?.id ?? 'local-admin');
+  const maybeTriggerAutoAi = (req: FastifyRequest, enabled: boolean, importedCount: number) => {
+    if (!enabled || importedCount <= 0 || !ai || !isGlobalAdmin(req)) return;
+    void ai.queueAutoIndexForNewMedia().catch((err) => {
+      console.warn('[import] Background AI auto-index trigger failed:', err);
+    });
+  };
+  const parseTagPathsInput = (raw: unknown): string[] => {
+    const rawList: string[] = Array.isArray(raw)
+      ? raw.map((v) => String(v ?? ''))
+      : typeof raw === 'string' && raw.trim()
+        ? (() => {
+            const trimmed = raw.trim();
+            if (trimmed.startsWith('[')) {
+              try {
+                const parsed = JSON.parse(trimmed);
+                if (Array.isArray(parsed)) return parsed.map((v) => String(v ?? ''));
+              } catch { /* fall through */ }
+            }
+            return trimmed.split(/[,\n，]+/);
+          })()
+        : [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of rawList) {
+      const normalized = normalizeTagPath(item);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= 20) break;
+    }
+    return out;
+  };
+  const resolvePostAssign = (
+    req: FastifyRequest,
+    rawAlbumId: unknown,
+    rawTagPaths: unknown,
+  ): ImportPostAssignOptions | undefined => {
+    let albumId: number | null = null;
+    if (rawAlbumId !== undefined && rawAlbumId !== null && String(rawAlbumId).trim() !== '') {
+      const parsedId = parsePositiveId(Number(rawAlbumId));
+      if (!parsedId) throw new FolderOperationError('无效的目标精选集 ID', 400);
+      if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(parsedId)) {
+        throw new FolderOperationError('目标精选集不存在', 404);
+      }
+      if (albumHasUnauthorizedMedia(db, [parsedId], getAllowedLibraryIds(req), getUnlockedFolderKeys(req))) {
+        throw new FolderOperationError('无权向该精选集添加照片', 403);
+      }
+      albumId = parsedId;
+    }
+    const tagPaths = parseTagPathsInput(rawTagPaths);
+    if (!albumId && tagPaths.length === 0) return undefined;
+    return { ...(albumId ? { albumId } : {}), ...(tagPaths.length > 0 ? { tagPaths } : {}) };
+  };
   const freeSpace = () => {
     const stats = fs.statfsSync(cfg.tmpDir);
     return stats.bavail * stats.bsize;
@@ -99,6 +182,33 @@ export function registerImportRoutes(
     if (ms > 0 && Number.isFinite(date.getTime())) await fsPromises.utimes(file, date, date);
   }
 
+  app.post<{ Body: ClientDuplicateCheckRequest }>('/api/import/check-duplicates', async (req, reply) => {
+    try {
+      const body = req.body ?? { items: [] };
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (items.length > 500) return reply.code(400).send({ error: '单次预检查重最多支持 500 个文件' });
+      const { libraryId, folderPath } = resolveAndAuthorizeTarget(
+        req,
+        body.libraryId == null ? null : Number(body.libraryId),
+        typeof body.targetFolderPath === 'string' ? body.targetFolderPath : '',
+      );
+      if (!importTargetStillCurrent(req, libraryId, folderPath)) {
+        return reply.code(403).send({ error: '导入权限已变化' });
+      }
+      const allowed = getAllowedLibraryIds(req);
+      const unlocked = getUnlockedFolderKeys(req);
+      const checked = await checkClientDuplicates(db, items, allowed, unlocked, (id) => mediaAccessStillCurrent(req, id));
+      if (!importTargetStillCurrent(req, libraryId, folderPath)) {
+        return reply.code(403).send({ error: '导入权限已变化' });
+      }
+      const visibleSet = new Set(visibleDuplicates(req, checked.duplicates));
+      const duplicates = checked.duplicates.filter((d) => visibleSet.has(d));
+      return { duplicates, needFullHashKeys: checked.needFullHashKeys };
+    } catch (err) {
+      return sendTargetAuthError(reply, err);
+    }
+  });
+
   app.post('/api/import/upload', async (req, reply) => {
     if (activeMultipart >= 4) return reply.code(429).send({ error: '上传请求过多，请稍后重试' });
     activeMultipart++;
@@ -107,28 +217,49 @@ export function registerImportRoutes(
     let libraryId: number | null = null;
     let targetFolderPath = '';
     let organizeByMonth = false;
+    let structureMode: 'flat' | 'preserve' | 'by_month' | undefined;
     let skipDuplicates = true;
+    let autoIndexAi = false;
+    let rawAlbumId: string | undefined;
+    let rawTagPaths: string | undefined;
     let fileCount = 0;
     let sourceMtime = 0;
+    let sourceRelativeDir = '';
+    let fileMetaList: Array<{ mtimeMs?: number; relativeDir?: string }> | null = null;
     let preCheckedBeforeFiles = false;
     let stagedBytes = 0;
     let nextSpaceCheck = 0;
+    const precomputedHashes = new Map<string, PrecomputedFileHash>();
 
     try {
       for await (const part of req.parts()) {
         if (part.type === 'field') {
           const val = String(part.value ?? '').trim();
           if (part.fieldname === 'mtimeMs') sourceMtime = Number(val);
-          if (part.fieldname === 'libraryId' && val) {
+          else if (part.fieldname === 'relativeDir') sourceRelativeDir = sanitizeUploadRelativeDir(val);
+          else if (part.fieldname === 'fileMeta') {
+            try {
+              const parsed = JSON.parse(val);
+              if (Array.isArray(parsed)) fileMetaList = parsed;
+            } catch { /* ignore malformed meta */ }
+          } else if (part.fieldname === 'libraryId' && val) {
             libraryId = Number(val);
             preCheckedBeforeFiles = false;
           } else if (part.fieldname === 'targetFolderPath') {
             targetFolderPath = val;
             preCheckedBeforeFiles = false;
+          } else if (part.fieldname === 'structureMode') {
+            if (val === 'flat' || val === 'preserve' || val === 'by_month') structureMode = val;
           } else if (part.fieldname === 'organizeByMonth') {
             organizeByMonth = val === '1' || val === 'true';
           } else if (part.fieldname === 'skipDuplicates') {
             skipDuplicates = val !== '0' && val !== 'false';
+          } else if (part.fieldname === 'autoIndexAi') {
+            autoIndexAi = val === '1' || val === 'true';
+          } else if (part.fieldname === 'albumId' && val) {
+            rawAlbumId = val;
+          } else if (part.fieldname === 'tagPaths' && val) {
+            rawTagPaths = val;
           }
         } else {
           if (!preCheckedBeforeFiles) {
@@ -147,21 +278,39 @@ export function registerImportRoutes(
             await fsPromises.mkdir(stagingDir, { recursive: true });
             stagingCreated = true;
           }
+          const metaEntry = fileMetaList?.[fileCount];
+          const effectiveMtime = Number(metaEntry?.mtimeMs ?? sourceMtime ?? 0);
+          const effectiveRelDir = sanitizeUploadRelativeDir(metaEntry?.relativeDir ?? sourceRelativeDir);
+          const effectiveMode: 'flat' | 'preserve' | 'by_month' = structureMode ?? (organizeByMonth ? 'by_month' : 'flat');
           const cleanName = sanitizeUploadFilename(part.filename || 'file');
-          let targetPath = path.join(stagingDir, cleanName);
+          const baseDir = effectiveMode === 'preserve' && effectiveRelDir
+            ? path.join(stagingDir, ...effectiveRelDir.split('/'))
+            : stagingDir;
+          await fsPromises.mkdir(baseDir, { recursive: true });
+          let targetPath = path.join(baseDir, cleanName);
           if (fs.existsSync(targetPath)) {
-            let bucketIdx = 1;
-            while (true) {
-              const bucketDir = path.join(stagingDir, `dup_${bucketIdx}`);
-              const candidate = path.join(bucketDir, cleanName);
-              if (!fs.existsSync(candidate)) {
-                await fsPromises.mkdir(bucketDir, { recursive: true });
-                targetPath = candidate;
-                break;
+            if (effectiveMode === 'preserve') {
+              const parsedName = path.parse(cleanName);
+              let dupIdx = 1;
+              while (fs.existsSync(targetPath)) {
+                targetPath = path.join(baseDir, `${parsedName.name} (${dupIdx})${parsedName.ext}`);
+                dupIdx++;
               }
-              bucketIdx++;
+            } else {
+              let bucketIdx = 1;
+              while (true) {
+                const bucketDir = path.join(stagingDir, `dup_${bucketIdx}`);
+                const candidate = path.join(bucketDir, cleanName);
+                if (!fs.existsSync(candidate)) {
+                  await fsPromises.mkdir(bucketDir, { recursive: true });
+                  targetPath = candidate;
+                  break;
+                }
+                bucketIdx++;
+              }
             }
           }
+          const fileHasher = crypto.createHash('sha256');
           const budget = new Transform({
             transform(chunk: Buffer, _encoding, callback) {
               stagedBytes += chunk.length;
@@ -174,13 +323,22 @@ export function registerImportRoutes(
                 }
                 nextSpaceCheck = stagedBytes + 4 * 1024 ** 2;
               }
+              fileHasher.update(chunk);
               callback(null, chunk);
             },
           });
           await pipeline(part.file, budget, fs.createWriteStream(targetPath, { flags: 'wx' }));
           if (part.file.truncated) return reply.code(413).send({ error: '上传文件不完整，请重新选择文件' });
-          await preserveUploadTime(targetPath, sourceMtime);
+          await preserveUploadTime(targetPath, effectiveMtime);
+          const stagedStat = await fsPromises.lstat(targetPath, { bigint: true }).catch(() => null);
+          if (stagedStat?.isFile()) {
+            precomputedHashes.set(path.resolve(targetPath), {
+              hash: fileHasher.digest('hex'),
+              revision: fileRevision(stagedStat),
+            });
+          }
           sourceMtime = 0;
+          sourceRelativeDir = '';
           fileCount++;
         }
       }
@@ -191,19 +349,22 @@ export function registerImportRoutes(
       const unlocked = getUnlockedFolderKeys(req);
       ({ libraryId, folderPath: targetFolderPath } = resolveAndAuthorizeTarget(req, libraryId, targetFolderPath));
       if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
+      const postAssign = resolvePostAssign(req, rawAlbumId, rawTagPaths);
 
       const result = await importStagedUploads(db, cfg, scanner, {
         stagingDir, allowedLibraryIds: allowed, unlockedFolderKeys: unlocked,
-        libraryId, targetFolderPath, organizeByMonth, skipDuplicates,
+        libraryId, targetFolderPath, organizeByMonth, structureMode, skipDuplicates,
+        precomputedHashes, postAssign,
         assertTargetAllowed: (folder) => {
           if (!importTargetStillCurrent(req, libraryId!, folder)) throw new FolderOperationError('导入权限已变化', 403);
         },
       });
 
       if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
+      maybeTriggerAutoAi(req, autoIndexAi, result.importedCount);
       return resultWithStats(req, result);
     } catch (err) {
-      return sendRouteError(reply, err, '导入失败');
+      return sendTargetAuthError(reply, err, '导入失败');
     } finally {
       activeMultipart--;
       if (stagingCreated) await fsPromises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
@@ -230,6 +391,9 @@ export function registerImportRoutes(
       structureMode?: 'flat' | 'preserve' | 'by_month';
       transferMode?: 'copy' | 'move';
       skipDuplicates?: boolean;
+      albumId?: number | null;
+      tagPaths?: string[];
+      autoIndexAi?: boolean;
     };
   }>('/api/import/local/execute', async (req, reply) => {
     const body = req.body;
@@ -237,6 +401,7 @@ export function registerImportRoutes(
 
     let targetLibraryId: number;
     let canonicalFolder: string;
+    let postAssign: ImportPostAssignOptions | undefined;
     try {
       const target = resolveAndAuthorizeTarget(req, Number(body.targetLibraryId), body.targetFolderPath ?? '', {
         missingLibMsg: '请选择目标图库目录',
@@ -244,6 +409,7 @@ export function registerImportRoutes(
       });
       targetLibraryId = target.libraryId;
       canonicalFolder = target.folderPath;
+      postAssign = resolvePostAssign(req, body.albumId, body.tagPaths);
     } catch (err) {
       return sendTargetAuthError(reply, err);
     }
@@ -257,15 +423,190 @@ export function registerImportRoutes(
         transferMode: body.transferMode === 'move' ? 'move' : 'copy',
         skipDuplicates: body.skipDuplicates !== false,
         unlockedFolderKeys: getUnlockedFolderKeys(req),
+        postAssign,
         assertTargetAllowed: (folder) => {
           if (!importTargetStillCurrent(req, targetLibraryId, folder)) throw new FolderOperationError('导入权限已变化', 403);
         },
       });
       if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) return reply.code(403).send({ error: '导入权限已变化' });
+      maybeTriggerAutoAi(req, body.autoIndexAi === true, result.importedCount);
       return resultWithStats(req, result);
     } catch (err) {
       return sendRouteError(reply, err);
     }
+  });
+
+  interface LocalImportJobRecord {
+    owner: string;
+    targetLibraryId: number;
+    targetFolderPath: string;
+    controller: AbortController;
+    finishedAt: number | null;
+    progress: LocalImportProgress;
+    rawResult: ImportResult | null;
+  }
+  const localImportJobs = new Map<string, LocalImportJobRecord>();
+  const LOCAL_JOB_TTL_MS = 10 * 60_000;
+  const pruneLocalJobs = () => {
+    const now = Date.now();
+    for (const [id, rec] of localImportJobs.entries()) {
+      if (rec.finishedAt && now - rec.finishedAt > LOCAL_JOB_TTL_MS) localImportJobs.delete(id);
+    }
+    if (localImportJobs.size > 20) {
+      for (const [id, rec] of localImportJobs.entries()) {
+        if (rec.finishedAt) {
+          localImportJobs.delete(id);
+          if (localImportJobs.size <= 20) break;
+        }
+      }
+    }
+  };
+
+  app.post<{
+    Body: {
+      sourcePath: string;
+      targetLibraryId: number;
+      targetFolderPath?: string;
+      structureMode?: 'flat' | 'preserve' | 'by_month';
+      transferMode?: 'copy' | 'move';
+      skipDuplicates?: boolean;
+      albumId?: number | null;
+      tagPaths?: string[];
+      autoIndexAi?: boolean;
+    };
+  }>('/api/import/local/start', async (req, reply) => {
+    pruneLocalJobs();
+    const runningCount = Array.from(localImportJobs.values()).filter((j) => j.progress.status === 'running').length;
+    if (runningCount >= 2) return reply.code(429).send({ error: '已有本地导入任务正在运行，请稍候完成后再试' });
+
+    const body = req.body;
+    if (!body?.sourcePath?.trim()) return reply.code(400).send({ error: '请提供待导入目录路径' });
+
+    let targetLibraryId: number;
+    let canonicalFolder: string;
+    let postAssign: ImportPostAssignOptions | undefined;
+    try {
+      const target = resolveAndAuthorizeTarget(req, Number(body.targetLibraryId), body.targetFolderPath ?? '', {
+        missingLibMsg: '请选择目标图库目录',
+        forbiddenLibMsg: '无权导入到该图库目录',
+      });
+      targetLibraryId = target.libraryId;
+      canonicalFolder = target.folderPath;
+      postAssign = resolvePostAssign(req, body.albumId, body.tagPaths);
+    } catch (err) {
+      return sendTargetAuthError(reply, err);
+    }
+    if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) {
+      return reply.code(403).send({ error: '导入权限已变化' });
+    }
+
+    const jobId = crypto.randomBytes(12).toString('hex');
+    const unlockedSnapshot = new Set(getUnlockedFolderKeys(req));
+    const controller = new AbortController();
+    const wantAutoAi = body.autoIndexAi === true;
+    const job: LocalImportJobRecord = {
+      owner: ownerKey(req),
+      targetLibraryId,
+      targetFolderPath: canonicalFolder,
+      controller,
+      finishedAt: null,
+      rawResult: null,
+      progress: {
+        jobId,
+        status: 'running',
+        phase: 'discovering',
+        processed: 0,
+        total: 0,
+        importedCount: 0,
+        duplicateCount: 0,
+        errorCount: 0,
+        importedBytes: 0,
+        currentFile: null,
+        result: null,
+        error: null,
+      },
+    };
+    localImportJobs.set(jobId, job);
+
+    void executeLocalImport(db, cfg, scanner, {
+      sourcePath: body.sourcePath,
+      targetLibraryId,
+      targetFolderPath: canonicalFolder,
+      structureMode: body.structureMode ?? 'flat',
+      transferMode: body.transferMode === 'move' ? 'move' : 'copy',
+      skipDuplicates: body.skipDuplicates !== false,
+      unlockedFolderKeys: unlockedSnapshot,
+      postAssign,
+      signal: controller.signal,
+      assertTargetAllowed: (folder) => {
+        if (!importTargetStillCurrent(req, targetLibraryId, folder)) throw new FolderOperationError('导入权限已变化', 403);
+      },
+      onProgress: (snap) => {
+        job.progress = { ...job.progress, ...snap };
+      },
+    })
+      .then((res) => {
+        job.rawResult = res;
+        const wasCancelled = controller.signal.aborted;
+        job.progress = {
+          ...job.progress,
+          status: wasCancelled ? 'cancelled' : 'completed',
+          phase: 'done',
+          processed: wasCancelled ? job.progress.processed : res.totalScanned,
+          total: res.totalScanned,
+          importedCount: res.importedCount,
+          duplicateCount: res.duplicateCount,
+          errorCount: res.errorCount,
+          importedBytes: res.importedBytes,
+          currentFile: null,
+        };
+        maybeTriggerAutoAi(req, wantAutoAi, res.importedCount);
+      })
+      .catch((err) => {
+        job.progress = {
+          ...job.progress,
+          status: controller.signal.aborted ? 'cancelled' : 'failed',
+          phase: 'done',
+          currentFile: null,
+          error: controller.signal.aborted ? null : (err as Error).message || '本地导入失败',
+        };
+      })
+      .finally(() => {
+        job.finishedAt = Date.now();
+      });
+
+    return reply.code(202).send(job.progress);
+  });
+
+  app.get<{ Params: { jobId: string } }>('/api/import/local/jobs/:jobId', async (req, reply) => {
+    pruneLocalJobs();
+    const { jobId } = req.params;
+    if (!/^[a-f0-9]{24}$/.test(jobId)) return reply.code(400).send({ error: '无效的导入任务编号' });
+    const job = localImportJobs.get(jobId);
+    if (!job || job.owner !== ownerKey(req)) return reply.code(404).send({ error: '导入任务不存在或已过期' });
+    if (!sessionStillCurrent(req) || !importTargetStillCurrent(req, job.targetLibraryId, job.targetFolderPath)) {
+      return reply.code(403).send({ error: '导入权限已变化' });
+    }
+    if ((job.progress.status === 'completed' || job.progress.status === 'cancelled') && job.rawResult) {
+      return {
+        ...job.progress,
+        result: resultWithStats(req, job.rawResult),
+      } satisfies LocalImportProgress;
+    }
+    return job.progress;
+  });
+
+  app.post<{ Params: { jobId: string } }>('/api/import/local/jobs/:jobId/cancel', async (req, reply) => {
+    pruneLocalJobs();
+    const { jobId } = req.params;
+    if (!/^[a-f0-9]{24}$/.test(jobId)) return reply.code(400).send({ error: '无效的导入任务编号' });
+    const job = localImportJobs.get(jobId);
+    if (!job || job.owner !== ownerKey(req)) return reply.code(404).send({ error: '导入任务不存在或已过期' });
+    if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '导入权限已变化' });
+    if (job.progress.status === 'running') {
+      job.controller.abort();
+    }
+    return { ok: true, job: job.progress };
   });
 
   interface ChunkUploadMeta {
@@ -280,6 +621,8 @@ export function registerImportRoutes(
     libraryId: number;
     targetFolderPath: string;
     organizeByMonth: boolean;
+    structureMode?: 'flat' | 'preserve' | 'by_month';
+    relativeDir?: string;
     skipDuplicates: boolean;
     chunkSize: number;
     totalChunks: number;
@@ -289,57 +632,63 @@ export function registerImportRoutes(
   const completing = new Set<string>();
   const writers = new Map<string, number>();
   const pendingSessions = new Map<string, { owner: string; size: number }>();
+  const verifiedChunkRevisions = new Map<string, Map<number, string>>();
   const CHUNK_SESSION_TTL_MS = 48 * 3600_000;
 
-  function reserveSession(id: string, owner: string, size: number): () => void {
-    if (pendingSessions.has(id)) throw new FolderOperationError('上传会话正在创建，请稍后重试', 409);
-    const root = path.join(cfg.tmpDir, 'chunks');
-    const entries = fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true }) : [];
-    const now = Date.now();
-    let total = 0, own = 0, ownCount = 0, count = 0, resumed = false;
-    for (const ent of entries) {
-      if (!ent.isDirectory() || pendingSessions.has(ent.name) || completing.has(ent.name)) continue;
-      const sessionDir = path.join(root, ent.name);
-      let meta: ChunkUploadMeta;
-      try {
-        meta = JSON.parse(fs.readFileSync(path.join(sessionDir, 'meta.json'), 'utf8'));
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-          const dirStat = fs.statSync(sessionDir, { throwIfNoEntry: false });
-          if (dirStat && now - dirStat.mtimeMs > 60_000) {
-            try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  let reserveQueue: Promise<unknown> = Promise.resolve();
+  async function reserveSession(id: string, owner: string, size: number): Promise<() => void> {
+    const task = reserveQueue.catch(() => {}).then(async () => {
+      if (pendingSessions.has(id)) throw new FolderOperationError('上传会话正在创建，请稍后重试', 409);
+      const root = path.join(cfg.tmpDir, 'chunks');
+      const entries = await fsPromises.readdir(root, { withFileTypes: true }).catch(() => []);
+      const now = Date.now();
+      let total = 0, own = 0, ownCount = 0, count = 0, resumed = false;
+      for (const ent of entries) {
+        if (!ent.isDirectory() || pendingSessions.has(ent.name) || completing.has(ent.name)) continue;
+        const sessionDir = path.join(root, ent.name);
+        let meta: ChunkUploadMeta;
+        try {
+          meta = JSON.parse(await fsPromises.readFile(path.join(sessionDir, 'meta.json'), 'utf8'));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            const dirStat = await fsPromises.stat(sessionDir).catch(() => null);
+            if (dirStat && now - dirStat.mtimeMs > 60_000) {
+              await fsPromises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+            }
+            continue;
           }
-          continue;
+          throw new FolderOperationError('存在无法核验的上传会话，请稍后重试', 503);
         }
-        throw new FolderOperationError('存在无法核验的上传会话，请稍后重试', 503);
+        if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize <= 0) throw new FolderOperationError('上传会话信息异常', 503);
+        total += meta.fileSize;
+        count++;
+        if (meta.owner === owner) {
+          own += meta.fileSize;
+          ownCount++;
+        }
+        if (ent.name === id) {
+          if (meta.owner !== owner || meta.fileSize !== size) throw new FolderOperationError('上传会话冲突', 409);
+          resumed = true;
+        }
       }
-      if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize <= 0) throw new FolderOperationError('上传会话信息异常', 503);
-      total += meta.fileSize;
-      count++;
-      if (meta.owner === owner) {
-        own += meta.fileSize;
-        ownCount++;
+      for (const pending of pendingSessions.values()) {
+        total += pending.size;
+        count++;
+        if (pending.owner === owner) {
+          own += pending.size;
+          ownCount++;
+        }
       }
-      if (ent.name === id) {
-        if (meta.owner !== owner || meta.fileSize !== size) throw new FolderOperationError('上传会话冲突', 409);
-        resumed = true;
+      const added = resumed ? 0 : size;
+      if ((!resumed && (count >= 128 || ownCount >= 32)) || total + added > 64 * GIB || own + added > 16 * GIB) {
+        throw new FolderOperationError('未完成上传占用的额度已满，请先完成或等待过期', 429);
       }
-    }
-    for (const pending of pendingSessions.values()) {
-      total += pending.size;
-      count++;
-      if (pending.owner === owner) {
-        own += pending.size;
-        ownCount++;
-      }
-    }
-    const added = resumed ? 0 : size;
-    if ((!resumed && (count >= 128 || ownCount >= 32)) || total + added > 64 * GIB || own + added > 16 * GIB) {
-      throw new FolderOperationError('未完成上传占用的额度已满，请先完成或等待过期', 429);
-    }
-    if (freeSpace() < total + added + GIB) throw new FolderOperationError('可用空间不足以安全继续上传', 507);
-    pendingSessions.set(id, { owner, size: added });
-    return () => pendingSessions.delete(id);
+      if (freeSpace() < total + added + GIB) throw new FolderOperationError('可用空间不足以安全继续上传', 507);
+      pendingSessions.set(id, { owner, size: added });
+      return () => pendingSessions.delete(id);
+    });
+    reserveQueue = task.catch(() => {});
+    return task;
   }
 
   let lastChunkSweepTs = 0;
@@ -355,13 +704,13 @@ export function registerImportRoutes(
         (await fsPromises.stat(path.join(sessionDir, 'meta.json')).catch(() => null)) ??
         (await fsPromises.stat(sessionDir).catch(() => null));
       if (dirStat && now - dirStat.mtimeMs > CHUNK_SESSION_TTL_MS) {
+        verifiedChunkRevisions.delete(ent.name);
         await fsPromises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
       }
     }
   }
   setTimeout(() => { void pruneStaleChunkUploads(true); }, 5000).unref();
 
-  const ownerKey = (req: FastifyRequest) => String(getRequestAuth(req)?.currentUser?.id ?? 'local-admin');
   function legacySessionId(
     req: FastifyRequest,
     meta: Pick<ChunkUploadMeta, 'filename' | 'fileSize' | 'mtimeMs' | 'libraryId' | 'targetFolderPath' | 'organizeByMonth' | 'skipDuplicates'>,
@@ -385,30 +734,46 @@ export function registerImportRoutes(
     return meta;
   }
 
-  async function assemble(meta: ChunkUploadMeta, stagingDir: string) {
-    const dest = await fsPromises.open(path.join(stagingDir, meta.filename), 'wx');
+  async function assemble(meta: ChunkUploadMeta, stagingDir: string): Promise<{ absPath: string; hash: string; revision: string | null }> {
+    const subDir = meta.structureMode === 'preserve' && meta.relativeDir
+      ? path.join(stagingDir, ...meta.relativeDir.split('/'))
+      : stagingDir;
+    await fsPromises.mkdir(subDir, { recursive: true });
+    const destPath = path.join(subDir, meta.filename);
+    const dest = await fsPromises.open(destPath, 'wx');
+    const fullHasher = crypto.createHash('sha256');
     try {
       for (let i = 0; i < meta.totalChunks; i++) {
         const part = path.join(cfg.tmpDir, 'chunks', meta.uploadId, `chunk_${i}.part`);
         const buf = await fsPromises.readFile(part).catch(() => null);
         if (buf?.length !== Math.min(meta.chunkSize, meta.fileSize - i * meta.chunkSize)) {
+          verifiedChunkRevisions.get(meta.uploadId)?.delete(i);
           throw new FolderOperationError(`分片 #${i} 不完整，请继续上传`, 400);
         }
         if (meta.chunkHashes && digest(buf) !== meta.chunkHashes[i]) {
+          verifiedChunkRevisions.get(meta.uploadId)?.delete(i);
           throw new FolderOperationError(`分片 #${i} 校验失败，请重新选择原文件续传`, 409);
         }
+        fullHasher.update(buf);
         await dest.writeFile(buf);
       }
     } finally {
       await dest.close();
     }
-    await preserveUploadTime(path.join(stagingDir, meta.filename), meta.mtimeMs);
+    await preserveUploadTime(destPath, meta.mtimeMs);
+    const st = await fsPromises.lstat(destPath, { bigint: true }).catch(() => null);
+    return {
+      absPath: path.resolve(destPath),
+      hash: fullHasher.digest('hex'),
+      revision: st?.isFile() ? fileRevision(st) : null,
+    };
   }
 
   app.post<{
     Body: {
       filename?: string; fileSize?: number; mtimeMs?: number; libraryId?: number; targetFolderPath?: string;
-      organizeByMonth?: boolean; skipDuplicates?: boolean; sourceKey?: string; chunkSize?: number; chunkHashes?: string[];
+      organizeByMonth?: boolean; structureMode?: 'flat' | 'preserve' | 'by_month'; relativeDir?: string;
+      skipDuplicates?: boolean; sourceKey?: string; chunkSize?: number; chunkHashes?: string[];
     };
   }>('/api/import/chunked/init', async (req, reply) => {
     void pruneStaleChunkUploads(false);
@@ -444,18 +809,27 @@ export function registerImportRoutes(
 
     const mtimeMs = Number(body.mtimeMs || 0);
     const organizeByMonth = body.organizeByMonth === true;
+    const structureMode =
+      body.structureMode === 'flat' || body.structureMode === 'preserve' || body.structureMode === 'by_month'
+        ? body.structureMode
+        : undefined;
+    const relativeDir = structureMode === 'preserve' ? sanitizeUploadRelativeDir(body.relativeDir) : '';
     const skipDuplicates = body.skipDuplicates !== false;
     const owner = ownerKey(req);
-    const sessionKey = [owner, cleanName, fileSize, mtimeMs, libraryId, targetFolderPath, organizeByMonth, skipDuplicates, chunkSize, String(body.sourceKey ?? '')];
+    const sessionKey: unknown[] = [owner, cleanName, fileSize, mtimeMs, libraryId, targetFolderPath, organizeByMonth, skipDuplicates, chunkSize, String(body.sourceKey ?? '')];
+    if (structureMode === 'preserve') sessionKey.push('preserve', relativeDir);
     const uploadId = chunkHashes ? digest(JSON.stringify([...sessionKey, chunkHashes])).slice(0, 24) : crypto.randomBytes(12).toString('hex');
     if (completing.has(uploadId)) return reply.code(409).send({ error: '文件正在合并，请稍后重试' });
 
     const chunkDir = path.join(cfg.tmpDir, 'chunks', uploadId);
     const meta: ChunkUploadMeta = {
       version: 2, chunkHashes, owner, sourceKey: String(body.sourceKey ?? cleanName), uploadId,
-      filename: cleanName, fileSize, mtimeMs, libraryId, targetFolderPath, organizeByMonth, skipDuplicates, chunkSize, totalChunks,
+      filename: cleanName, fileSize, mtimeMs, libraryId, targetFolderPath, organizeByMonth,
+      ...(structureMode ? { structureMode } : {}),
+      ...(relativeDir ? { relativeDir } : {}),
+      skipDuplicates, chunkSize, totalChunks,
     };
-    const releaseReservation = reserveSession(uploadId, owner, fileSize);
+    const releaseReservation = await reserveSession(uploadId, owner, fileSize);
     const hadMeta = fs.existsSync(path.join(chunkDir, 'meta.json'));
     try {
       await fsPromises.mkdir(chunkDir, { recursive: true });
@@ -474,34 +848,81 @@ export function registerImportRoutes(
       const candidates = [uploadId, digest(JSON.stringify(sessionKey)).slice(0, 24)];
       if (!body.sourceKey || body.sourceKey === cleanName) candidates.push(legacySessionId(req, meta));
       const found = new Set<number>();
+      const cachedRevs = verifiedChunkRevisions.get(uploadId);
+
       for (const candidate of candidates) {
         const prior = candidate === uploadId ? meta : await readSession(req, candidate).catch(() => null);
         if (!prior || prior.chunkSize !== chunkSize || prior.totalChunks !== totalChunks) continue;
         const dir = path.join(cfg.tmpDir, 'chunks', candidate);
-        for (const entry of await fsPromises.readdir(dir).catch(() => [])) {
+        const rawEntries = await fsPromises.readdir(dir).catch(() => []);
+        const workItems: Array<{ i: number; entry: string }> = [];
+        for (const entry of rawEntries) {
           const match = /^chunk_(\d+)\.part$/.exec(entry);
           if (!match) continue;
           const i = Number(match[1]);
           if (i >= totalChunks || found.has(i)) continue;
-          const part = await fsPromises.readFile(path.join(dir, entry)).catch(() => null);
-          if (!part || part.length !== Math.min(chunkSize, fileSize - i * chunkSize) || digest(part) !== chunkHashes[i]) continue;
-          if (candidate !== uploadId) {
-            if (freeSpace() < part.length + GIB) continue;
-            const tmp = path.join(chunkDir, `${crypto.randomUUID()}.tmp`);
-            try {
-              await fsPromises.writeFile(tmp, part);
-              await fsPromises.rename(tmp, path.join(chunkDir, entry));
-            } finally {
-              await fsPromises.rm(tmp, { force: true });
-            }
-          }
-          found.add(i);
+          workItems.push({ i, entry });
         }
+        let nextItem = 0;
+        const verifyWorker = async () => {
+          while (nextItem < workItems.length) {
+            const { i, entry } = workItems[nextItem++];
+            if (found.has(i)) continue;
+            const partFile = path.join(dir, entry);
+            const expectedLen = Math.min(chunkSize, fileSize - i * chunkSize);
+            if (candidate === uploadId && cachedRevs?.has(i)) {
+              const st = await fsPromises.lstat(partFile, { bigint: true }).catch(() => null);
+              if (
+                st?.isFile() &&
+                st.nlink === 1n &&
+                Number(st.size) === expectedLen &&
+                st.mtimeNs % 1_000_000n !== 0n &&
+                fileRevision(st) === cachedRevs.get(i)
+              ) {
+                found.add(i);
+                continue;
+              }
+              cachedRevs.delete(i);
+            }
+            const part = await fsPromises.readFile(partFile).catch(() => null);
+            if (!part || part.length !== expectedLen || digest(part) !== chunkHashes[i]) continue;
+            if (candidate !== uploadId) {
+              if (freeSpace() < part.length + GIB) continue;
+              const tmp = path.join(chunkDir, `${crypto.randomUUID()}.tmp`);
+              try {
+                await fsPromises.writeFile(tmp, part);
+                await fsPromises.rename(tmp, path.join(chunkDir, entry));
+              } finally {
+                await fsPromises.rm(tmp, { force: true });
+              }
+            }
+            found.add(i);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, workItems.length) }, verifyWorker));
       }
       uploadedChunks.push(...Array.from(found).sort((a, b) => a - b));
     }
 
     return { uploadId, chunkSize, totalChunks, uploadedChunks };
+  });
+
+  app.delete<{ Params: { uploadId: string } }>('/api/import/chunked/:uploadId', async (req, reply) => {
+    const { uploadId } = req.params;
+    try {
+      const meta = await readSession(req, uploadId);
+      if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) {
+        return reply.code(403).send({ error: '导入权限已变化' });
+      }
+      if (completing.has(uploadId) || writers.has(uploadId)) {
+        return reply.code(409).send({ error: '该上传会话正在传输或合并，请稍后重试' });
+      }
+      verifiedChunkRevisions.delete(uploadId);
+      await fsPromises.rm(path.join(cfg.tmpDir, 'chunks', uploadId), { recursive: true, force: true }).catch(() => {});
+      return { ok: true, uploadId };
+    } catch (err) {
+      return sendTargetAuthError(reply, err);
+    }
   });
 
   const chunkAdmission = new WeakMap<FastifyRequest, ChunkUploadMeta>();
@@ -556,6 +977,17 @@ export function registerImportRoutes(
         try {
           await fsPromises.writeFile(tmpPath, buf);
           await fsPromises.rename(tmpPath, partPath);
+          if (meta.chunkHashes) {
+            const st = await fsPromises.lstat(partPath, { bigint: true }).catch(() => null);
+            if (st?.isFile() && st.nlink === 1n && st.mtimeNs % 1_000_000n !== 0n) {
+              let revMap = verifiedChunkRevisions.get(uploadId);
+              if (!revMap) {
+                revMap = new Map();
+                verifiedChunkRevisions.set(uploadId, revMap);
+              }
+              revMap.set(chunkIndex, fileRevision(st));
+            }
+          }
         } finally {
           pendingChunkBytes -= buf.byteLength;
           const remaining = writers.get(uploadId)! - 1;
@@ -568,7 +1000,7 @@ export function registerImportRoutes(
     );
   });
 
-  app.post<{ Params: { uploadId: string }; Body: { companionId?: string; operationId?: string } }>(
+  app.post<{ Params: { uploadId: string }; Body: { companionId?: string; operationId?: string; albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean } }>(
     '/api/import/chunked/:uploadId/complete',
     async (req, reply) => {
       const { uploadId } = req.params;
@@ -615,6 +1047,8 @@ export function registerImportRoutes(
           companion.libraryId !== meta.libraryId ||
           companion.targetFolderPath !== meta.targetFolderPath ||
           companion.organizeByMonth !== meta.organizeByMonth ||
+          companion.structureMode !== meta.structureMode ||
+          companion.relativeDir !== meta.relativeDir ||
           companion.skipDuplicates !== meta.skipDuplicates ||
           classifyFile(meta.filename)?.mediaType !== 'photo' ||
           classifyFile(companion.filename)?.ext !== 'mov' ||
@@ -630,20 +1064,36 @@ export function registerImportRoutes(
       const assemblyBytes = sessions.reduce((total, p) => total + p.fileSize, 0);
       if (!hasFreeSpace(assemblyBytes)) return reply.code(507).send({ error: '可用空间不足以合并上传文件' });
 
+      let postAssign: ImportPostAssignOptions | undefined;
+      try {
+        postAssign = resolvePostAssign(req, req.body?.albumId, req.body?.tagPaths);
+      } catch (err) {
+        return sendTargetAuthError(reply, err);
+      }
+
       pendingAssemblyBytes += assemblyBytes;
       for (const p of sessions) completing.add(p.uploadId);
       const stagingDir = path.join(cfg.tmpDir, `import-chunked-${crypto.randomUUID()}`);
       try {
         await fsPromises.mkdir(stagingDir);
-        for (const p of sessions) await assemble(p, stagingDir);
+        const precomputedHashes = new Map<string, PrecomputedFileHash>();
+        for (const p of sessions) {
+          const assembled = await assemble(p, stagingDir);
+          if (assembled.revision) {
+            precomputedHashes.set(assembled.absPath, { hash: assembled.hash, revision: assembled.revision });
+          }
+        }
         const result = await importStagedUploads(db, cfg, scanner, {
           stagingDir,
+          precomputedHashes,
+          postAssign,
           allowedLibraryIds: getAllowedLibraryIds(req),
           unlockedFolderKeys: unlocked,
           libraryId: meta.libraryId,
           receipts: operation ? { read: (unit) => readReceipt(unit), save: saveReceipt } : undefined,
           targetFolderPath: meta.targetFolderPath,
           organizeByMonth: meta.organizeByMonth,
+          structureMode: meta.structureMode,
           skipDuplicates: meta.skipDuplicates,
           assertTargetAllowed: (folder) => {
             if (!importTargetStillCurrent(req, meta.libraryId, folder)) throw new FolderOperationError('导入权限已变化', 403);
@@ -651,12 +1101,16 @@ export function registerImportRoutes(
         });
         if (!result.errorCount) {
           if (operation) saveReceipt('', { target: { libraryId: meta.libraryId, folderPath: canonicalTargetFolder }, result } satisfies CompletedReceipt);
-          for (const p of sessions) await fsPromises.rm(path.join(cfg.tmpDir, 'chunks', p.uploadId), { recursive: true, force: true });
+          for (const p of sessions) {
+            verifiedChunkRevisions.delete(p.uploadId);
+            await fsPromises.rm(path.join(cfg.tmpDir, 'chunks', p.uploadId), { recursive: true, force: true });
+          }
         }
         if (!importTargetStillCurrent(req, meta.libraryId, canonicalTargetFolder)) return reply.code(403).send({ error: '导入权限已变化' });
+        maybeTriggerAutoAi(req, req.body?.autoIndexAi === true, result.importedCount);
         return resultWithStats(req, result);
       } catch (err) {
-        return sendRouteError(reply, err, '分片合并导入失败');
+        return sendTargetAuthError(reply, err, '分片合并导入失败');
       } finally {
         for (const p of sessions) completing.delete(p.uploadId);
         pendingAssemblyBytes -= assemblyBytes;

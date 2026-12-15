@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
+import { requireFreeSpace } from './diskSpace.js';
 
 const MAX_ZIP_CD_BYTES = 64 * 1024 * 1024;
 const MAX_RESTORE_ENTRY_BYTES = 2 * 1024 * 1024 * 1024;
@@ -144,6 +145,10 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
       if (found.uncompSize !== 0 || found.crc !== 0) throw new Error('ZIP 空条目校验失败');
       if (destPath) await fsPromises.writeFile(destPath, Buffer.alloc(0));
       return true;
+    }
+
+    if (destPath && found.uncompSize > 0) {
+      await requireFreeSpace(path.dirname(destPath), found.uncompSize);
     }
 
     const srcStream = fs.createReadStream(zipPath, { fd: fh.fd, autoClose: false, start: dataStart, end: dataEnd - 1 });

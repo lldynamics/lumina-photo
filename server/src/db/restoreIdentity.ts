@@ -74,16 +74,71 @@ function archivedFingerprint(row: Row): string | null {
   return hasFingerprint && typeof motion === 'string' && motion ? fingerprintKey(primary, motion) : null;
 }
 
-async function fingerprint(row: Row): Promise<string | null> {
+async function cachedDiskFileHash(
+  root: string,
+  rootIdentity: unknown,
+  relPath: string,
+  opts: {
+    fullHash?: string | null;
+    revision?: string | null;
+    quickHash?: string | null;
+    signal?: AbortSignal;
+  } = {},
+): Promise<string | null> {
+  opts.signal?.throwIfAborted();
+  if (!rootAvailable(root, rootIdentity)) return null;
+  const file = resolveSafeMediaPath(root, relPath);
+  const current = await fs.promises.stat(file, { bigint: true });
+  if (!current.isFile()) return null;
+  const stamp = fileRevision(current);
+  const key = String(rootIdentity) + '\0' + file;
+  const cacheable =
+    Date.now() - Number(current.ctimeMs) > 2000 &&
+    current.mtimeNs % 1_000_000n !== 0n &&
+    current.nlink === 1n;
+
+  if (cacheable) {
+    if (opts.fullHash && opts.revision && opts.revision === stamp) {
+      return rootAvailable(root, rootIdentity) ? opts.fullHash : null;
+    }
+    const entry = backupHashes.get(key);
+    if (entry?.stamp === stamp && (!opts.quickHash || !entry.quickHash || entry.quickHash === opts.quickHash)) {
+      backupHashes.delete(key);
+      backupHashes.set(key, entry);
+      return rootAvailable(root, rootIdentity) ? entry.hash : null;
+    }
+  }
+
+  backupHashes.delete(key);
+  const identity = await fileIdentity(file, false, opts.signal);
+  if (fileRevision(identity.stat) !== stamp || !rootAvailable(root, rootIdentity)) return null;
+  if (cacheable) {
+    backupHashes.set(key, { stamp, quickHash: opts.quickHash ?? '', hash: identity.hash });
+    if (backupHashes.size > MAX_BACKUP_HASHES) backupHashes.delete(backupHashes.keys().next().value!);
+  }
+  return identity.hash;
+}
+
+async function fingerprint(row: Row, signal?: AbortSignal): Promise<string | null> {
   try {
     const root = String(row.root_path);
-    if (!rootAvailable(root, row.root_identity)) return null;
-    const primary = (await fileIdentity(resolveSafeMediaPath(root, String(row.rel_path)))).hash;
+    const primary = await cachedDiskFileHash(root, row.root_identity, String(row.rel_path), {
+      fullHash: typeof row.full_hash === 'string' && row.full_hash ? row.full_hash : null,
+      revision: typeof row.indexed_file_revision === 'string' && row.indexed_file_revision ? row.indexed_file_revision : null,
+      quickHash: typeof row.quick_hash === 'string' && row.quick_hash ? row.quick_hash : null,
+      signal,
+    });
+    if (!primary) return null;
     const motion = row.live_photo_rel_path
-      ? (await fileIdentity(resolveSafeMediaPath(root, String(row.live_photo_rel_path)))).hash : null;
+      ? await cachedDiskFileHash(root, row.root_identity, String(row.live_photo_rel_path), { signal })
+      : null;
+    if (row.live_photo_rel_path && !motion) return null;
     if (!rootAvailable(root, row.root_identity)) return null;
     return fingerprintKey(primary, motion);
-  } catch { return null; }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
 }
 
 async function legacyQuickMatch(old: Row, row: Row): Promise<boolean> {
@@ -174,14 +229,23 @@ function candidateScope(row: Row, library?: number): string {
   return `${library ?? ''}:${Boolean(row.live_photo_rel_path)}`;
 }
 
-export async function matchBackupMedia(db: DatabaseSync, oldLibraries: readonly Row[], oldMedia: readonly Row[],
+export async function matchBackupMedia(
+  db: DatabaseSync,
+  oldLibraries: readonly Row[],
+  oldMedia: readonly Row[],
   plannedMotions: ReadonlyMap<number, Row> = new Map(),
+  options: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void; concurrency?: number } = {},
 ) {
+  const { signal, onProgress } = options;
+  signal?.throwIfAborted();
   const libraryMap = matchBackupLibraries(db, oldLibraries);
   const mediaMap = new Map<number, number>();
-  if (!oldMedia.length) return { libraryMap, mediaMap, missing: 0, ambiguous: 0 };
-  const liveRows = db.prepare(`SELECT m.id, m.library_id, m.rel_path, m.file_size, m.quick_hash,
-    m.live_photo_rel_path, l.root_path, l.root_identity FROM media m JOIN libraries l
+  if (!oldMedia.length) {
+    onProgress?.(0, 0);
+    return { libraryMap, mediaMap, missing: 0, ambiguous: 0 };
+  }
+  const liveRows = db.prepare(`SELECT m.id, m.library_id, m.rel_path, m.file_size, m.quick_hash, m.full_hash,
+    m.indexed_file_revision, m.live_photo_rel_path, l.root_path, l.root_identity FROM media m JOIN libraries l
     ON l.id=m.library_id WHERE m.deleted_at IS NULL`).all();
   const live: Row[] = plannedMotions.size === 0 ? liveRows : liveRows.flatMap(row => {
     const motion = plannedMotions.get(toNumber(row.id));
@@ -195,14 +259,17 @@ export async function matchBackupMedia(db: DatabaseSync, oldLibraries: readonly 
     if (mappedLibraries.has(library)) byPath.set(pathKey(library, row.rel_path), row);
   }
   const libraryFor = (row: Row) => libraryMap.get(toNumber(row.library_id)) || undefined;
-  const verified = new Map<Row, string | null>();
-  async function verify(row: Row): Promise<string | null> {
-    let known = verified.get(row);
-    if (known === undefined) {
-      known = await fingerprint(row);
-      verified.set(row, known);
+  const verified = new Map<Row, Promise<string | null>>();
+  function verify(row: Row): Promise<string | null> {
+    let pending = verified.get(row);
+    if (!pending) {
+      pending = fingerprint(row, signal).catch((error) => {
+        verified.delete(row);
+        throw error;
+      });
+      verified.set(row, pending);
     }
-    return known;
+    return pending;
   }
 
   let groups: CandidateScopes | undefined;
@@ -245,6 +312,7 @@ export async function matchBackupMedia(db: DatabaseSync, oldLibraries: readonly 
     }
     let matches = cursor.matches.get(key);
     while ((matches?.length ?? 0) < limit && cursor.next < rows.length) {
+      signal?.throwIfAborted();
       const row = rows[cursor.next++];
       const actual = await verify(row);
       if (actual === null || !wanted.has(actual)) continue;
@@ -276,9 +344,47 @@ export async function matchBackupMedia(db: DatabaseSync, oldLibraries: readonly 
     return matches.concat(await lookup(group.byQuick.get(null), group.wanted, key, 2 - matches.length));
   }
 
-  const proposals = new Map<number, number[]>();
-  let missing = 0, ambiguous = 0;
+  const total = oldMedia.length;
+  onProgress?.(0, total);
+
+  // Pre-verify exact-path candidates with bounded concurrency so large restores scale without blocking.
+  const exactRowsToVerify: Row[] = [];
+  const seenExact = new Set<Row>();
   for (const old of oldMedia) {
+    const library = libraryFor(old);
+    const exact = library ? byPath.get(pathKey(library, old.rel_path)) : undefined;
+    if (
+      exact &&
+      !seenExact.has(exact) &&
+      old.file_size === exact.file_size &&
+      Boolean(old.live_photo_rel_path) === Boolean(exact.live_photo_rel_path) &&
+      archivedFingerprint(old)
+    ) {
+      seenExact.add(exact);
+      exactRowsToVerify.push(exact);
+    }
+  }
+  const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 6));
+  if (exactRowsToVerify.length > 0) {
+    let cursor = 0;
+    let warmed = 0;
+    const workers = Array.from({ length: Math.min(concurrency, exactRowsToVerify.length) }, async () => {
+      while (cursor < exactRowsToVerify.length) {
+        signal?.throwIfAborted();
+        const row = exactRowsToVerify[cursor++];
+        await verify(row);
+        warmed++;
+        if (warmed % 16 === 0) onProgress?.(Math.min(warmed, total), total);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  const proposals = new Map<number, number[]>();
+  let missing = 0, ambiguous = 0, done = 0;
+  for (const old of oldMedia) {
+    signal?.throwIfAborted();
+    if (done > 0 && done % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve));
     const library = libraryFor(old);
     const exact = library ? byPath.get(pathKey(library, old.rel_path)) : undefined;
     const key = archivedFingerprint(old);
@@ -286,6 +392,8 @@ export async function matchBackupMedia(db: DatabaseSync, oldLibraries: readonly 
       Boolean(old.live_photo_rel_path) === Boolean(exact.live_photo_rel_path) &&
       (key ? await verify(exact) === key : await legacyQuickMatch(old, exact));
     const candidates = exact && exactMatches ? [toNumber(exact.id)] : key ? await relocated(old, library, key) : [];
+    done++;
+    if (done % 32 === 0 || done === total) onProgress?.(done, total);
     if (!candidates.length) { missing++; continue; }
     if (candidates.length > 1) { ambiguous++; continue; }
     const target = candidates[0];

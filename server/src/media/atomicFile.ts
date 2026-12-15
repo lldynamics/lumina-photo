@@ -391,7 +391,7 @@ export async function assertAtomicExchangeSupported(filePath: string): Promise<v
     // Remote and userspace filesystems may acknowledge rename failures after
     // committing them, or implement EXCHANGE without the kernel's guarantees.
     const type = Number((await fs.statfs(filePath)).type) >>> 0;
-    const local = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994,
+    const local = new Set([0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0x01021994,
       0x794c7630, 0x4d44, 0x2011bab0, 0xf2f52010]);
     if (!local.has(type)) throw new Error('该文件系统不支持已验证的安全旋转，原片已保留');
   }

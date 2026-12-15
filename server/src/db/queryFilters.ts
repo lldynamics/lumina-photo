@@ -131,8 +131,8 @@ export function buildWhereClause(
   if (filter.inboxOnly) clauses.push('m.is_organized = 0');
   if (filter.screenshotsOnly) clauses.push('m.is_screenshot = 1');
   if (filter.minRating && filter.minRating > 0) { clauses.push('m.rating >= ?'); params.push(filter.minRating); }
-  if (filter.minFileSizeBytes && filter.minFileSizeBytes > 0) { clauses.push('m.file_size >= ?'); params.push(filter.minFileSizeBytes); }
-  if (filter.maxFileSizeBytes && filter.maxFileSizeBytes > 0) { clauses.push('m.file_size <= ?'); params.push(filter.maxFileSizeBytes); }
+  if (filter.minFileSizeBytes && filter.minFileSizeBytes > 0) { clauses.push('(m.file_size + COALESCE(m.live_photo_size, 0)) >= ?'); params.push(filter.minFileSizeBytes); }
+  if (filter.maxFileSizeBytes && filter.maxFileSizeBytes > 0) { clauses.push('(m.file_size + COALESCE(m.live_photo_size, 0)) <= ?'); params.push(filter.maxFileSizeBytes); }
   if (filter.rawOnly) {
     const rawList = Array.from(RAW_EXTS);
     clauses.push(`m.ext IN (${rawList.map(() => '?').join(',')})`);

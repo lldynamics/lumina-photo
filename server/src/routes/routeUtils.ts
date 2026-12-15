@@ -28,7 +28,7 @@ import {
   resolveSafeMediaPath,
   UnsafePathError,
 } from '../media/osTrash.js';
-import { streamTranscodedVideo, streamVideoRange } from '../media/videoPipeline.js';
+import { streamTranscodedVideo, streamVideoRange, type VideoTranscodeQuality } from '../media/videoPipeline.js';
 import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
 import { SECURITY_RESPONSE_HEADERS } from '../services/cryptoAuth.js';
 
@@ -352,7 +352,9 @@ export async function serveVideoOrLiveStream(
     cacheControl: string;
     libraryRoot?: string;
     transcode?: boolean;
+    quality?: VideoTranscodeQuality;
     startSec?: number;
+    stripMetadata?: boolean;
     downloadFilename?: string;
     checkAccess: () => void;
   },
@@ -361,6 +363,8 @@ export async function serveVideoOrLiveStream(
     return await streamTranscodedVideo(req, reply, opts.filePath, opts.startSec, {
       libraryRoot: opts.libraryRoot,
       tmpDir: opts.cfg.tmpDir,
+      quality: opts.quality,
+      stripMetadata: opts.stripMetadata,
       checkAccess: opts.checkAccess,
     });
   }
@@ -610,6 +614,7 @@ export function openSseStream(
     ...SECURITY_RESPONSE_HEADERS,
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'private, no-store, no-transform',
+    'X-Accel-Buffering': 'no',
     ...(req.raw.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
     ...opts.extraHeaders,
   });

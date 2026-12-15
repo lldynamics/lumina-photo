@@ -2,7 +2,7 @@ import { constants, existsSync, realpathSync } from 'node:fs';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
-import { fileIdentity, syncDirectory } from './hash.js';
+import { fileIdentity, fileRevision, syncDirectory } from './hash.js';
 import path from 'node:path';
 import type { folderMoveJournal } from './folderMoveRecovery.js';
 import { rootAttachment } from './libraryRoots.js';
@@ -166,6 +166,11 @@ export interface BoundTransferSources {
   check(): void;
 }
 
+export interface TransferMediaOptions {
+  ephemeralSource?: boolean;
+  precomputedHashes?: ReadonlyArray<{ hash: string; revision: string } | undefined>;
+}
+
 /** Claim both names without replacing any existing file, then record the pair before removing sources. */
 export async function transferMediaFiles<T>(
   source: string, liveSource: string | null, directory: string, filename: string,
@@ -176,6 +181,7 @@ export async function transferMediaFiles<T>(
   checkAccess: () => void = () => {},
   checkSourceCleanup: () => void = () => {},
   bound?: BoundTransferSources,
+  options?: TransferMediaOptions,
 ): Promise<T> {
   checkAccess();
   const { name, ext } = path.parse(filename);
@@ -198,6 +204,9 @@ export async function transferMediaFiles<T>(
         );
   const before = originals.map(original => original.stat);
   await requireFreeSpace(directory, before.reduce((total, stat) => total + Number(stat.size), 0));
+  const targetDirStat = options?.ephemeralSource && mode === 'copy' && process.platform !== 'win32'
+    ? await fs.stat(directory, { bigint: true }).catch(() => null)
+    : null;
   for (let suffix = 0; ; suffix++) {
     const stem = suffix ? `${name} (${suffix})` : name;
     const names = [stem + ext];
@@ -214,15 +223,19 @@ export async function transferMediaFiles<T>(
       if (skipExisting) throw Object.assign(new Error('目标文件已存在'), { code: 'EEXIST' });
       continue;
     }
-    const created: Array<{ file: string; stat: BigIntStats; hash: string }> = [];
+    const created: Array<{ file: string; stat: BigIntStats; hash: string; movedFrom?: string }> = [];
     const retainedCopies: string[] = [];
     const rollback = async () => {
       if (!targetIsAttached()) return;
-      const cleanup = await Promise.allSettled(created.map(async ({ file, stat, hash }) => {
+      const cleanup = await Promise.allSettled(created.map(async ({ file, stat, hash, movedFrom }) => {
         const current = await fs.lstat(file, { bigint: true }).catch(error => {
           if (error.code !== 'ENOENT') throw error;
         });
-        if (current && sameRevision(current, stat) && (await fileIdentity(file)).hash === hash) {
+        if (!current || !sameRevision(current, stat)) return;
+        if (movedFrom) {
+          if (await restoreIfUnoccupied(file, movedFrom)) return;
+        }
+        if ((await fileIdentity(file)).hash === hash) {
           const retained = await retainEntry(file, 'transfer-recovery');
           retainedCopies.push(retained);
           const captured = await fileIdentity(retained);
@@ -240,6 +253,47 @@ export async function transferMediaFiles<T>(
         checkAccess();
         const dest = path.join(directory, names[i]);
         const original = originals[i];
+        const canAtomicMove = Boolean(
+          options?.ephemeralSource &&
+          mode === 'copy' &&
+          process.platform !== 'win32' &&
+          targetDirStat &&
+          original.stat.dev === targetDirStat.dev &&
+          sourceAttachments[i] === targetAttachment &&
+          original.stat.nlink === 1n,
+        );
+        if (canAtomicMove) {
+          const pre = options?.precomputedHashes?.[i];
+          let sourceHash: string;
+          if (pre && fileRevision(original.stat) === pre.revision) {
+            sourceHash = pre.hash;
+          } else {
+            const verifiedSrc = await fileIdentity(src);
+            if (!sameRevision(verifiedSrc.stat, original.stat)) throw new Error('来源文件已变化');
+            sourceHash = verifiedSrc.hash;
+          }
+          let renamed = false;
+          try {
+            await atomicFileOps.renameNoReplace(src, dest);
+            renamed = true;
+          } catch (renameErr) {
+            const code = (renameErr as NodeJS.ErrnoException).code;
+            if (code === 'EEXIST') throw renameErr;
+            if (!['EXDEV', 'ENOSYS', 'EOPNOTSUPP', 'EPERM', 'EINVAL'].includes(String(code))) {
+              throw renameErr;
+            }
+          }
+          if (renamed) {
+            const moved = await fs.lstat(dest, { bigint: true });
+            if (!moved.isFile() || moved.nlink !== 1n || !sameAfterRename(moved, original.stat)) {
+              created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src });
+              throw new Error('目标文件身份不安全，已保留来源');
+            }
+            created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src });
+            continue;
+          }
+        }
+
         let destinationStat: BigIntStats;
         let sourceHash: string;
         if (process.platform === 'win32') {

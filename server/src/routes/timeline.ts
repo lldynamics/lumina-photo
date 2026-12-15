@@ -15,11 +15,12 @@ import {
   getTimelineBuckets,
   getTimelineSelection,
   getTimelineSkeleton,
+  getViewportLocationClusters,
 } from '../db/queries.js';
 import { encodeTimelineSkeletonBinary, SKELETON_MAX_ITEMS } from '../timelineBinary.js';
 import { toNumber } from '../db/connection.js';
 import {
-  findSimilarGroupsInLibrary,
+  findSimilarGroupsInLibraryAsync,
   SIMILAR_CANDIDATE_LIMIT,
   SIMILAR_NEIGHBORS,
   verifyDuplicateGroupsInLibrary,
@@ -308,46 +309,89 @@ export function registerTimelineRoutes(
   app.get<{ Querystring: { limit?: string } }>('/api/timeline/duplicates', (req, reply) =>
     withScanGate(dupGate, 5000, '重复照片检查正在运行或刚刚完成，请稍后重试', req, reply, async () => {
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
-      const groups = await verifyDuplicateGroupsInLibrary(db, limit, getAllowedLibraryIds(req));
-      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
-      const visibleIds = new Set(filterUnlockedMediaIds(db, groups.flatMap((g) => g.items.map((i) => i.id)), new Set()));
-      return {
-        groups: groups.flatMap((group) => {
-          const items = group.items.filter((item) => visibleIds.has(item.id));
-          return items.length > 1 ? [{ ...group, items, count: items.length }] : [];
-        }),
-      };
+      const ctrl = new AbortController();
+      const onClose = () => ctrl.abort(new Error('请求已取消'));
+      req.raw.once('close', onClose);
+      try {
+        const groups = await verifyDuplicateGroupsInLibrary(db, limit, getAllowedLibraryIds(req), ctrl.signal);
+        if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
+        if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
+        const visibleIds = new Set(filterUnlockedMediaIds(db, groups.flatMap((g) => g.items.map((i) => i.id)), new Set()));
+        return {
+          groups: groups.flatMap((group) => {
+            const items = group.items.filter((item) => visibleIds.has(item.id));
+            return items.length > 1 ? [{ ...group, items, count: items.length }] : [];
+          }),
+        };
+      } catch (err) {
+        if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
+        throw err;
+      } finally {
+        req.raw.off('close', onClose);
+      }
     }),
   );
 
   app.get<{ Querystring: { maxDistance?: string; limit?: string } }>('/api/timeline/similar', (req, reply) =>
-    withScanGate(simGate, 3000, '相似照片分析正在运行或刚刚完成，请稍后重试', req, reply, () => {
+    withScanGate(simGate, 3000, '相似照片分析正在运行或刚刚完成，请稍后重试', req, reply, async () => {
       const maxDistance = Math.min(16, Math.max(1, Number(req.query.maxDistance) || 8));
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const allowed = getAllowedLibraryIds(req);
-      const groups = findSimilarGroupsInLibrary(db, maxDistance, limit, allowed);
-      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
-      const scope = buildScopedMediaFilter(db, '', allowed);
-      const counts = db
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  COUNT(CASE WHEN LENGTH(phash)=16 AND phash NOT GLOB '*[^0-9A-Fa-f]*' THEN 1 END) AS eligible
-           FROM media WHERE deleted_at IS NULL AND media_type='photo' ${scope.andSql}`,
-        )
-        .get(...scope.params)!;
-      const eligible = toNumber(counts.eligible);
-      return {
-        groups,
-        missingPhashCount: toNumber(counts.total) - eligible,
-        coverage: { eligible, candidates: Math.min(eligible, SIMILAR_CANDIDATE_LIMIT), candidateLimit: SIMILAR_CANDIDATE_LIMIT, neighbors: SIMILAR_NEIGHBORS, groupLimit: limit },
-      };
+      const ctrl = new AbortController();
+      const onClose = () => ctrl.abort(new Error('请求已取消'));
+      req.raw.once('close', onClose);
+      try {
+        const groups = await findSimilarGroupsInLibraryAsync(db, maxDistance, limit, allowed, ctrl.signal);
+        if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
+        if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
+        const scope = buildScopedMediaFilter(db, '', allowed);
+        const counts = db
+          .prepare(
+            `SELECT COUNT(*) AS total,
+                    COUNT(CASE WHEN LENGTH(phash)=16 AND phash NOT GLOB '*[^0-9A-Fa-f]*' THEN 1 END) AS eligible
+             FROM media WHERE deleted_at IS NULL AND media_type='photo' ${scope.andSql}`,
+          )
+          .get(...scope.params)!;
+        const eligible = toNumber(counts.eligible);
+        return {
+          groups,
+          missingPhashCount: toNumber(counts.total) - eligible,
+          coverage: { eligible, candidates: Math.min(eligible, SIMILAR_CANDIDATE_LIMIT), candidateLimit: SIMILAR_CANDIDATE_LIMIT, neighbors: SIMILAR_NEIGHBORS, groupLimit: limit },
+        };
+      } catch (err) {
+        if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
+        throw err;
+      } finally {
+        req.raw.off('close', onClose);
+      }
     }),
   );
 
   app.get('/api/timeline/memories', async (req) => getOnThisDayMemoriesWithFallback(db, new Date(), getAllowedLibraryIds(req)));
   app.get('/api/timeline/locations', async (req) => getLocationsSummary(db, getAllowedLibraryIds(req)));
+  app.get<{ Querystring: { minLat?: string; maxLat?: string; minLng?: string; maxLng?: string; zoom?: string } }>(
+    '/api/timeline/locations/clusters',
+    async (req, reply) => {
+      const minLat = Number(req.query.minLat);
+      const maxLat = Number(req.query.maxLat);
+      const minLng = Number(req.query.minLng);
+      const maxLng = Number(req.query.maxLng);
+      const zoom = req.query.zoom !== undefined ? Number(req.query.zoom) : 4;
+      if (![minLat, maxLat, minLng, maxLng].every(Number.isFinite)) {
+        return reply.code(400).send({ error: '缺少有效的地图视口坐标范围' });
+      }
+      return getViewportLocationClusters(db, {
+        minLat,
+        maxLat,
+        minLng,
+        maxLng,
+        zoom: Number.isFinite(zoom) ? zoom : 4,
+        allowedLibraryIds: getAllowedLibraryIds(req),
+      });
+    },
+  );
 
-  app.get<{ Querystring: { type?: string; minMb?: string; screenshots?: string; rawOnly?: string; limit?: string } }>(
+  app.get<{ Querystring: { type?: string; minMb?: string; screenshots?: string; rawOnly?: string; limit?: string; skipRetained?: string } }>(
     '/api/timeline/storage',
     async (req) => {
       const q = req.query;
@@ -362,7 +406,7 @@ export function registerTimelineRoutes(
         limit: Number.isFinite(limit) && limit > 0 ? limit : 100,
         allowedLibraryIds: allowed,
       });
-      if (!isGlobalAdmin(req)) return base;
+      if (!isGlobalAdmin(req) || isTruthyQueryFlag(q.skipRetained)) return base;
       const retained = await scanRetainedBackupsInLibraries(db, null, 0, getUnlockedFolderKeys(req));
       return { ...base, retainedBytes: retained.retainedBytes, retainedDirCount: retained.retainedDirCount, unverifiedOriginals: retained.unverifiedOriginals };
     },

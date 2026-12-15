@@ -166,8 +166,8 @@ export async function isLikelyLivePhotoPair(photoPath: string, moviePath: string
   return movie.durationMs !== null && movie.durationMs <= 6500;
 }
 
-const photoCaptureDate = (tags: { DateTimeOriginal?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) =>
-  parseExifDate(tags.DateTimeOriginal) ?? parseExifDate(tags.CreateDate) ?? parseExifDate(tags.MediaCreateDate);
+const photoCaptureDate = (tags: { DateTimeOriginal?: unknown; CreationDate?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) =>
+  parseExifDate(tags.DateTimeOriginal) ?? parseExifDate(tags.CreationDate) ?? parseExifDate(tags.CreateDate) ?? parseExifDate(tags.MediaCreateDate);
 
 export async function readPhotoDateForMigration(filePath: string) {
   const date = photoCaptureDate(await exiftool.read(safeExifToolPath(filePath)));

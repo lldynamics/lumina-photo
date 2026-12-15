@@ -72,7 +72,8 @@ export async function appendZipFile(archive: Archiver, response: ServerResponse,
       if (response.destroyed) throw new Error('下载已断开');
       checkAccess?.();
       const done = finished(guardedStream, { cleanup: true });
-      archive.append(guardedStream, {name});
+      const entryDate = new Date(Number(before.mtimeNs / 1_000_000n));
+      archive.append(guardedStream, { name, date: Number.isNaN(entryDate.getTime()) ? undefined : entryDate });
       await done;
       const after = await handle.stat({ bigint: true });
       if (BigInt(stream.bytesRead) !== before.size || before.ctimeNs !== after.ctimeNs || after.size !== before.size) {
@@ -90,14 +91,14 @@ export async function appendZipFile(archive: Archiver, response: ServerResponse,
   } finally { await handle.close(); }
 }
 
-export async function appendZipBuffer(archive: Archiver, response: ServerResponse, buffer: Buffer, name: string) {
+export async function appendZipBuffer(archive: Archiver, response: ServerResponse, buffer: Buffer, name: string, date?: Date) {
   const abort = new AbortController();
   const close = () => abort.abort();
   response.once('close', close);
   try {
     if (response.destroyed) throw new Error('下载已断开');
     const written = once(archive, 'entry', { signal: abort.signal });
-    archive.append(buffer, { name });
+    archive.append(buffer, { name, date: date && !Number.isNaN(date.getTime()) ? date : undefined });
     await written;
   } finally {
     response.off('close', close);

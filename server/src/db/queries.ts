@@ -31,6 +31,7 @@ export {
   getLibraryStats,
   getLocationsSummary,
   getStorageBreakdown,
+  getViewportLocationClusters,
 } from './analyticsQueries.js';
 export {
   getAlbumTree,

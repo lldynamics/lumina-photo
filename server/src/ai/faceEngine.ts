@@ -290,30 +290,10 @@ export function createFaceCentroidCache(): FaceCentroidCache {
   return { loaded: false, centroids: new Map() };
 }
 
-export function clusterFaces(
+function loadWorkingCentroids(
   db: DatabaseSync,
-  opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
-): { assignedFaces: number; newPeople: number } {
-  const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
-  let assignedFaces = 0;
-  let newPeople = 0;
-  const ftsTouchMediaIds = new Set<number>();
-
-  // Phase 1: Read candidates and cluster purely in memory before holding any SQLite write lock.
-  const unassignedWhere = opts.reclusterUnnamed
-    ? "AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = ''))"
-    : 'AND mf.person_id IS NULL';
-  const unassigned = db
-    .prepare(
-      `SELECT mf.id, mf.media_id, mf.embedding FROM media_faces mf
-       JOIN media m ON m.id = mf.media_id
-       WHERE m.deleted_at IS NULL ${unassignedWhere}
-       ORDER BY mf.confidence DESC, mf.id ASC`,
-    )
-    .all() as Array<{ id: number | bigint; media_id: number | bigint; embedding: Uint8Array }>;
-
-  if (unassigned.length === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
-
+  opts: { reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache },
+): Map<number, PersonCentroid> {
   const workingCentroids = new Map<number, PersonCentroid>();
   if (!opts.reclusterUnnamed && opts.centroidCache?.loaded) {
     for (const [pid, c] of opts.centroidCache.centroids.entries()) {
@@ -325,90 +305,146 @@ export function clusterFaces(
         centroid: new Float32Array(c.centroid),
       });
     }
-  } else {
-    const peopleWhere = opts.reclusterUnnamed ? "WHERE p.name IS NOT NULL AND TRIM(p.name) != ''" : '';
-    const existingRows = db
-      .prepare(
-        `SELECT p.id AS person_id, p.name AS person_name, mf.embedding
-         FROM people p LEFT JOIN media_faces mf ON mf.person_id = p.id ${peopleWhere} ORDER BY p.id ASC`,
-      )
-      .all() as Array<{ person_id: number | bigint; person_name: string | null; embedding: Uint8Array | null }>;
-
-    for (const row of existingRows) {
-      if (!row.embedding) continue;
-      const vec = bufferToFloat32(row.embedding);
-      if (vec.length === 0) continue;
-      const pid = toNumber(row.person_id);
-      let c = workingCentroids.get(pid);
-      if (!c) {
-        c = {
-          personId: pid,
-          name: row.person_name === null ? null : String(row.person_name),
-          sumVec: new Float32Array(vec.length),
-          count: 0,
-          centroid: new Float32Array(vec.length),
-        };
-        workingCentroids.set(pid, c);
-      }
-      if (vec.length === c.sumVec.length) {
-        for (let i = 0; i < vec.length; i++) c.sumVec[i] += vec[i];
-        c.count++;
-      }
-    }
-    for (const c of workingCentroids.values()) c.centroid = l2Normalize(c.sumVec);
+    return workingCentroids;
   }
 
-  let nextTempId = -1;
-  const newPeopleDefs: Array<{ tempId: number; coverFaceId: number }> = [];
-  const faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }> = [];
+  const peopleWhere = opts.reclusterUnnamed
+    ? "AND p.name IS NOT NULL AND TRIM(p.name) != ''"
+    : '';
+  // Exclude trashed photos so soft-deleted faces never pollute active person centroids.
+  const existingRows = db
+    .prepare(
+      `SELECT p.id AS person_id, p.name AS person_name, mf.embedding
+       FROM people p
+       JOIN media_faces mf ON mf.person_id = p.id
+       JOIN media m ON m.id = mf.media_id
+       WHERE m.deleted_at IS NULL ${peopleWhere}
+       ORDER BY p.id ASC`,
+    )
+    .all() as Array<{ person_id: number | bigint; person_name: string | null; embedding: Uint8Array | null }>;
 
-  for (const row of unassigned) {
-    const faceId = toNumber(row.id);
-    const mediaId = toNumber(row.media_id);
-    const vec = l2Normalize(bufferToFloat32(row.embedding));
+  for (const row of existingRows) {
+    if (!row.embedding) continue;
+    const vec = bufferToFloat32(row.embedding);
     if (vec.length === 0) continue;
-
-    let best: PersonCentroid | null = null;
-    let bestScore = threshold;
-    for (const c of workingCentroids.values()) {
-      if (c.centroid.length !== vec.length) continue;
-      const sim = dotProduct(vec, c.centroid);
-      if (sim >= bestScore) {
-        bestScore = sim;
-        best = c;
-      }
+    const pid = toNumber(row.person_id);
+    let c = workingCentroids.get(pid);
+    if (!c) {
+      c = {
+        personId: pid,
+        name: row.person_name === null ? null : String(row.person_name),
+        sumVec: new Float32Array(vec.length),
+        count: 0,
+        centroid: new Float32Array(vec.length),
+      };
+      workingCentroids.set(pid, c);
     }
-
-    if (best) {
-      for (let i = 0; i < vec.length; i++) best.sumVec[i] += vec[i];
-      best.count++;
-      l2NormalizeInto(best.sumVec, best.centroid);
-      faceAssignments.push({ faceId, mediaId, targetId: best.personId, named: Boolean(best.name?.trim()) });
-    } else {
-      const tempId = nextTempId--;
-      workingCentroids.set(tempId, {
-        personId: tempId,
-        name: null,
-        sumVec: new Float32Array(vec),
-        count: 1,
-        centroid: new Float32Array(vec),
-      });
-      newPeopleDefs.push({ tempId, coverFaceId: faceId });
-      faceAssignments.push({ faceId, mediaId, targetId: tempId, named: false });
+    if (vec.length === c.sumVec.length) {
+      for (let i = 0; i < vec.length; i++) c.sumVec[i] += vec[i];
+      c.count++;
     }
   }
+  for (const c of workingCentroids.values()) c.centroid = l2Normalize(c.sumVec);
+  return workingCentroids;
+}
 
-  // Phase 2: Persist assignments inside a tight write transaction.
+class PackedCentroidStore {
+  readonly list: PersonCentroid[] = [];
+  private flat = new Float32Array(0);
+  private capacity = 0;
+  private dim = 0;
+
+  constructor(initial: Map<number, PersonCentroid>) {
+    for (const c of initial.values()) this.add(c);
+  }
+
+  add(c: PersonCentroid): number {
+    const idx = this.list.length;
+    this.list.push(c);
+    if (c.centroid.length === 0) return idx;
+    if (this.dim === 0) this.dim = c.centroid.length;
+    if (c.centroid.length !== this.dim) return idx;
+    if (idx >= this.capacity) {
+      const nextCap = Math.max(64, this.capacity === 0 ? 64 : this.capacity * 2);
+      const nextFlat = new Float32Array(nextCap * this.dim);
+      if (this.flat.length > 0) nextFlat.set(this.flat);
+      this.flat = nextFlat;
+      this.capacity = nextCap;
+    }
+    this.flat.set(c.centroid, idx * this.dim);
+    return idx;
+  }
+
+  findBest(vec: Float32Array, threshold: number): { index: number; centroid: PersonCentroid } | null {
+    const dim = vec.length;
+    const n = this.list.length;
+    if (n === 0 || dim === 0) return null;
+    let bestIdx = -1;
+    let bestScore = threshold;
+    if (dim === this.dim) {
+      const flat = this.flat;
+      for (let idx = 0; idx < n; idx++) {
+        const c = this.list[idx];
+        if (c.centroid.length !== dim) continue;
+        const base = idx * dim;
+        let sim = 0;
+        for (let i = 0; i < dim; i++) sim += vec[i] * flat[base + i];
+        if (sim >= bestScore) {
+          bestScore = sim;
+          bestIdx = idx;
+        }
+      }
+    } else {
+      for (let idx = 0; idx < n; idx++) {
+        const c = this.list[idx];
+        if (c.centroid.length !== dim) continue;
+        const sim = dotProduct(vec, c.centroid);
+        if (sim >= bestScore) {
+          bestScore = sim;
+          bestIdx = idx;
+        }
+      }
+    }
+    return bestIdx >= 0 ? { index: bestIdx, centroid: this.list[bestIdx] } : null;
+  }
+
+  update(index: number, vec: Float32Array): void {
+    const c = this.list[index];
+    for (let i = 0; i < vec.length; i++) c.sumVec[i] += vec[i];
+    c.count++;
+    l2NormalizeInto(c.sumVec, c.centroid);
+    if (this.dim > 0 && c.centroid.length === this.dim) {
+      this.flat.set(c.centroid, index * this.dim);
+    }
+  }
+}
+
+function persistClusterAssignments(
+  db: DatabaseSync,
+  opts: { reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache },
+  workingCentroids: Map<number, PersonCentroid>,
+  newPeopleDefs: Array<{ tempId: number; coverFaceId: number }>,
+  faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }>,
+): { assignedFaces: number; newPeople: number } {
+  let assignedFaces = 0;
+  let newPeople = 0;
+  const ftsTouchMediaIds = new Set<number>();
   const tempToRealId = new Map<number, number>();
+
   withTransaction(db, () => {
     const nowIso = new Date().toISOString();
     const touchedPersonIds = new Set<number>();
 
     if (opts.reclusterUnnamed) {
-      // Subqueries avoid >32,766 SQLite bind parameter limits on large unnamed catalogs
+      // Only reset active (non-deleted) media faces so trashed photos keep their person links on restore.
       db.exec(`
-        UPDATE media_faces SET person_id = NULL WHERE person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = '');
-        DELETE FROM people WHERE name IS NULL OR TRIM(name) = '';
+        UPDATE media_faces
+        SET person_id = NULL
+        WHERE media_id IN (SELECT id FROM media WHERE deleted_at IS NULL)
+          AND person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = '');
+        DELETE FROM people
+        WHERE (name IS NULL OR TRIM(name) = '')
+          AND NOT EXISTS (SELECT 1 FROM media_faces mf WHERE mf.person_id = people.id);
       `);
     }
 
@@ -453,6 +489,162 @@ export function clusterFaces(
 
   if (ftsTouchMediaIds.size > 0) syncMediaFtsBatch(db, Array.from(ftsTouchMediaIds));
   return { assignedFaces, newPeople };
+}
+
+export function clusterFaces(
+  db: DatabaseSync,
+  opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
+): { assignedFaces: number; newPeople: number } {
+  const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
+  const unassignedWhere = opts.reclusterUnnamed
+    ? "AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = ''))"
+    : 'AND mf.person_id IS NULL';
+  const unassigned = db
+    .prepare(
+      `SELECT mf.id, mf.media_id, mf.embedding FROM media_faces mf
+       JOIN media m ON m.id = mf.media_id
+       WHERE m.deleted_at IS NULL ${unassignedWhere}
+       ORDER BY mf.confidence DESC, mf.id ASC`,
+    )
+    .all() as Array<{ id: number | bigint; media_id: number | bigint; embedding: Uint8Array }>;
+
+  if (unassigned.length === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
+
+  const workingCentroids = loadWorkingCentroids(db, opts);
+  const store = new PackedCentroidStore(workingCentroids);
+  let nextTempId = -1;
+  const newPeopleDefs: Array<{ tempId: number; coverFaceId: number }> = [];
+  const faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }> = [];
+
+  for (const row of unassigned) {
+    const faceId = toNumber(row.id);
+    const mediaId = toNumber(row.media_id);
+    const vec = l2Normalize(bufferToFloat32(row.embedding));
+    if (vec.length === 0) continue;
+
+    const best = store.findBest(vec, threshold);
+    if (best) {
+      store.update(best.index, vec);
+      faceAssignments.push({ faceId, mediaId, targetId: best.centroid.personId, named: Boolean(best.centroid.name?.trim()) });
+    } else {
+      const tempId = nextTempId--;
+      const created: PersonCentroid = {
+        personId: tempId,
+        name: null,
+        sumVec: new Float32Array(vec),
+        count: 1,
+        centroid: new Float32Array(vec),
+      };
+      workingCentroids.set(tempId, created);
+      store.add(created);
+      newPeopleDefs.push({ tempId, coverFaceId: faceId });
+      faceAssignments.push({ faceId, mediaId, targetId: tempId, named: false });
+    }
+  }
+
+  return persistClusterAssignments(db, opts, workingCentroids, newPeopleDefs, faceAssignments);
+}
+
+/**
+ * Cooperative async face clustering that paginates face embeddings from SQLite
+ * and yields to the Node.js event loop every ~12ms so large recluster jobs never
+ * freeze concurrent HTTP/thumbnail/SSE traffic.
+ */
+export async function clusterFacesAsync(
+  db: DatabaseSync,
+  opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
+): Promise<{ assignedFaces: number; newPeople: number }> {
+  const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
+  const unassignedWhere = opts.reclusterUnnamed
+    ? "AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = ''))"
+    : 'AND mf.person_id IS NULL';
+
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM media_faces mf
+       JOIN media m ON m.id = mf.media_id
+       WHERE m.deleted_at IS NULL ${unassignedWhere}`,
+    )
+    .get() as { cnt: number | bigint };
+  const totalUnassigned = toNumber(countRow.cnt);
+  if (totalUnassigned === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
+
+  const workingCentroids = loadWorkingCentroids(db, opts);
+  const store = new PackedCentroidStore(workingCentroids);
+  let nextTempId = -1;
+  const newPeopleDefs: Array<{ tempId: number; coverFaceId: number }> = [];
+  const faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }> = [];
+
+  const PAGE_SIZE = 1000;
+  const pageStmt = db.prepare(
+    `SELECT mf.id, mf.media_id, mf.confidence, mf.embedding FROM media_faces mf
+     JOIN media m ON m.id = mf.media_id
+     WHERE m.deleted_at IS NULL ${unassignedWhere}
+       AND (mf.confidence < ? OR (mf.confidence = ? AND mf.id > ?))
+     ORDER BY mf.confidence DESC, mf.id ASC
+     LIMIT ?`,
+  );
+  const firstPageStmt = db.prepare(
+    `SELECT mf.id, mf.media_id, mf.confidence, mf.embedding FROM media_faces mf
+     JOIN media m ON m.id = mf.media_id
+     WHERE m.deleted_at IS NULL ${unassignedWhere}
+     ORDER BY mf.confidence DESC, mf.id ASC
+     LIMIT ?`,
+  );
+
+  let cursorConfidence: number | null = null;
+  let cursorId = 0;
+  let sliceStart = performance.now();
+
+  for (;;) {
+    const rows = (
+      cursorConfidence === null
+        ? firstPageStmt.all(PAGE_SIZE)
+        : pageStmt.all(cursorConfidence, cursorConfidence, cursorId, PAGE_SIZE)
+    ) as Array<{ id: number | bigint; media_id: number | bigint; confidence: number; embedding: Uint8Array }>;
+
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      const faceId = toNumber(row.id);
+      const mediaId = toNumber(row.media_id);
+      cursorConfidence = Number(row.confidence ?? 0);
+      cursorId = faceId;
+
+      const vec = l2Normalize(bufferToFloat32(row.embedding));
+      if (vec.length === 0) continue;
+
+      const best = store.findBest(vec, threshold);
+      if (best) {
+        store.update(best.index, vec);
+        faceAssignments.push({ faceId, mediaId, targetId: best.centroid.personId, named: Boolean(best.centroid.name?.trim()) });
+      } else {
+        const tempId = nextTempId--;
+        const created: PersonCentroid = {
+          personId: tempId,
+          name: null,
+          sumVec: new Float32Array(vec),
+          count: 1,
+          centroid: new Float32Array(vec),
+        };
+        workingCentroids.set(tempId, created);
+        store.add(created);
+        newPeopleDefs.push({ tempId, coverFaceId: faceId });
+        faceAssignments.push({ faceId, mediaId, targetId: tempId, named: false });
+      }
+
+      if (performance.now() - sliceStart >= 12) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        sliceStart = performance.now();
+      }
+    }
+
+    if (rows.length < PAGE_SIZE) break;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    sliceStart = performance.now();
+  }
+
+  return persistClusterAssignments(db, opts, workingCentroids, newPeopleDefs, faceAssignments);
 }
 
 export function serializeFaceEmbedding(vec: Float32Array): Buffer {

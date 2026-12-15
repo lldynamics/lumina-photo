@@ -9,6 +9,20 @@ export function fileRevision(stat: BigIntStats): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/');
 }
 
+/** Strips the volatile leading device id (`stat.dev`) from a `fileRevision` string. */
+export function fileRevisionIgnoringDev(revision: string | null | undefined): string | null {
+  if (!revision) return null;
+  const idx = revision.indexOf('/');
+  return idx > 0 ? revision.slice(idx + 1) : null;
+}
+
+/** Extracts the inode suffix from a `dev:ino` file key string. */
+export function fileKeyIno(fileKey: string | null | undefined): string | null {
+  if (!fileKey) return null;
+  const idx = fileKey.indexOf(':');
+  return idx > 0 ? fileKey.slice(idx + 1) : null;
+}
+
 export function fileMtimeMs(stat: BigIntStats): number {
   return Number(stat.mtimeNs / 1_000_000n) + Number(stat.mtimeNs % 1_000_000n) / 1e6;
 }

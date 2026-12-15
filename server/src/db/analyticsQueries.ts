@@ -9,8 +9,13 @@ import type {
   MediaType,
   StorageBreakdownResponse,
 } from '../types.js';
+import { catalogRevision } from './catalogRevisions.js';
 import { toNumber } from './connection.js';
 import { buildAllowedLibraryCondition, buildScopedMediaFilter, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT } from './queryFilters.js';
+
+type StorageSummarySnapshot = Omit<StorageBreakdownResponse, 'largestItems'>;
+const storageSummaryCache = new WeakMap<DatabaseSync, { rev: string; byScope: Map<string, StorageSummarySnapshot> }>();
+const locationsSummaryCache = new WeakMap<DatabaseSync, { rev: string; byScope: Map<string, LocationsSummaryResponse> }>();
 
 function getCoverMtimeMap(db: DatabaseSync, coverIds: Array<number | null>): Map<number, number> {
   const uniqueIds = Array.from(new Set(coverIds.filter((id): id is number => id !== null && id > 0)));
@@ -24,6 +29,16 @@ function getCoverMtimeMap(db: DatabaseSync, coverIds: Array<number | null>): Map
 }
 
 export function getLocationsSummary(db: DatabaseSync, allowedLibraryIds?: number[] | null): LocationsSummaryResponse {
+  const rev = catalogRevision(db, ['media', 'privacy']);
+  const scopeKey = Array.isArray(allowedLibraryIds) ? [...allowedLibraryIds].sort((a, b) => a - b).join(',') : 'all';
+  let dbCache = locationsSummaryCache.get(db);
+  if (!dbCache || dbCache.rev !== rev) {
+    dbCache = { rev, byScope: new Map() };
+    locationsSummaryCache.set(db, dbCache);
+  }
+  const cached = dbCache.byScope.get(scopeKey);
+  if (cached) return cached;
+
   const scope = buildScopedMediaFilter(db, '', allowedLibraryIds);
   const cityRows = db
     .prepare(
@@ -83,13 +98,81 @@ export function getLocationsSummary(db: DatabaseSync, allowedLibraryIds?: number
           ).with_gps,
         );
 
-  return {
+  const result: LocationsSummaryResponse = {
     totalWithGps,
     totalWithLocation: cities.reduce((sum, c) => sum + c.count, 0),
     totalCities: cities.length,
     cities,
     points,
   };
+  if (dbCache.byScope.size >= 32) {
+    const oldest = dbCache.byScope.keys().next().value;
+    if (oldest !== undefined) dbCache.byScope.delete(oldest);
+  }
+  dbCache.byScope.set(scopeKey, result);
+  return result;
+}
+
+/** Zoom- and viewport-adaptive GPS cluster query so panning anywhere never drops regions outside the global top-500. */
+export function getViewportLocationClusters(
+  db: DatabaseSync,
+  opts: { minLat: number; maxLat: number; minLng: number; maxLng: number; zoom: number; allowedLibraryIds?: number[] | null },
+): { points: GpsPointCluster[]; totalInView: number; cellDeg: number } {
+  const minLat = Math.max(-90, Math.min(90, Math.min(opts.minLat, opts.maxLat)));
+  const maxLat = Math.max(-90, Math.min(90, Math.max(opts.minLat, opts.maxLat)));
+  const minLng = Math.max(-180, Math.min(180, opts.minLng));
+  const maxLng = Math.max(-180, Math.min(180, opts.maxLng));
+  const z = Math.max(1, Math.min(18, Number.isFinite(opts.zoom) ? opts.zoom : 4));
+  // Dynamic bin size in degrees: ~20 deg at Z2, ~1 deg at Z6, ~0.08 deg at Z10, ~0.005 deg at Z14
+  const cellDeg = Number(Math.max(0.002, Math.min(20, 40 / Math.pow(2, z))).toFixed(4));
+  const scope = buildScopedMediaFilter(db, '', opts.allowedLibraryIds);
+  const lngCond = minLng <= maxLng ? 'gps_lng >= ? AND gps_lng <= ?' : '(gps_lng >= ? OR gps_lng <= ?)';
+  const boundsParams = [minLat, maxLat, minLng, maxLng];
+
+  const rows = db
+    .prepare(
+      `SELECT CAST(FLOOR(gps_lat / ?) AS INTEGER) AS lat_idx,
+              CAST(FLOOR(gps_lng / ?) AS INTEGER) AS lng_idx,
+              AVG(gps_lat) AS avg_lat, AVG(gps_lng) AS avg_lng,
+              COUNT(*) AS cnt, MAX(location_name) AS loc_name, MAX(id) AS cover_id
+       FROM media
+       WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
+         AND gps_lat >= ? AND gps_lat <= ? AND ${lngCond} ${scope.andSql}
+       GROUP BY lat_idx, lng_idx
+       ORDER BY cnt DESC
+       LIMIT 250`,
+    )
+    .all(cellDeg, cellDeg, ...boundsParams, ...scope.params) as Array<Record<string, unknown>>;
+
+  const optId = (v: unknown) => (v === null ? null : toNumber(v));
+  const mtimeMap = getCoverMtimeMap(db, rows.map((r) => optId(r.cover_id)));
+  const points: GpsPointCluster[] = rows.map((r) => {
+    const coverId = optId(r.cover_id);
+    return {
+      key: `${cellDeg}:${r.lat_idx},${r.lng_idx}`,
+      lat: Number(r.avg_lat),
+      lng: Number(r.avg_lng),
+      count: toNumber(r.cnt),
+      locationName: r.loc_name === null ? null : String(r.loc_name),
+      coverMediaId: coverId,
+      coverMtimeMs: coverId !== null ? mtimeMap.get(coverId) : undefined,
+    };
+  });
+  const totalInView =
+    points.length < 250
+      ? points.reduce((sum, p) => sum + p.count, 0)
+      : toNumber(
+          (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM media
+                 WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
+                   AND gps_lat >= ? AND gps_lat <= ? AND ${lngCond} ${scope.andSql}`,
+              )
+              .get(...boundsParams, ...scope.params) as { cnt: number | bigint }
+          ).cnt,
+        );
+  return { points, totalInView, cellDeg };
 }
 
 export function getStorageBreakdown(
@@ -108,67 +191,100 @@ export function getStorageBreakdown(
     };
   }
 
-  const rawExts = Array.from(RAW_EXTS);
-  const rawPh = rawExts.map(() => '?').join(',');
-  const sumScope = buildScopedMediaFilter(db, '', opts.allowedLibraryIds);
-  const summaryAggSql = `
-    COUNT(CASE WHEN deleted_at IS NULL THEN 1 END) AS total_count,
-    COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN file_size + COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS total_bytes,
-    COUNT(CASE WHEN deleted_at IS NULL AND media_type = 'photo' THEN 1 END) AS photo_count,
-    COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'photo' THEN file_size ELSE 0 END), 0) AS photo_bytes,
-    COUNT(CASE WHEN deleted_at IS NULL AND media_type = 'video' THEN 1 END) AS video_count,
-    COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'video' THEN file_size ELSE 0 END), 0) AS video_bytes,
-    COUNT(CASE WHEN deleted_at IS NULL AND is_screenshot = 1 THEN 1 END) AS screenshot_count,
-    COALESCE(SUM(CASE WHEN deleted_at IS NULL AND is_screenshot = 1 THEN file_size ELSE 0 END), 0) AS screenshot_bytes,
-    COUNT(CASE WHEN deleted_at IS NULL AND ext IN (${rawPh}) THEN 1 END) AS raw_count,
-    COALESCE(SUM(CASE WHEN deleted_at IS NULL AND ext IN (${rawPh}) THEN file_size ELSE 0 END), 0) AS raw_bytes,
-    COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS live_bytes,
-    COUNT(CASE WHEN deleted_at IS NOT NULL THEN 1 END) AS trash_count,
-    COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN file_size + COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS trash_bytes
-  `;
+  const rev = catalogRevision(db, ['media', 'privacy']);
+  const libScopeKey = libs.map((l) => `${toNumber(l.id)}:${l.name}`).join('|');
+  let dbCache = storageSummaryCache.get(db);
+  if (!dbCache || dbCache.rev !== rev) {
+    dbCache = { rev, byScope: new Map() };
+    storageSummaryCache.set(db, dbCache);
+  }
+  let cachedSummary = dbCache.byScope.get(libScopeKey);
 
-  let summary: Record<string, unknown>;
-  let byLibrary: StorageBreakdownResponse['byLibrary'];
-  if (libs.length === 1) {
-    summary = db.prepare(`SELECT ${summaryAggSql} FROM media ${sumScope.whereSql}`).get(...rawExts, ...rawExts, ...sumScope.params) as Record<string, unknown>;
-    byLibrary = [{ libraryId: toNumber(libs[0].id), name: String(libs[0].name), totalBytes: toNumber(summary.total_bytes), itemCount: toNumber(summary.total_count) }];
-  } else if (libs.length <= 16) {
-    const libAggSql = libs
-      .map(
-        (_, i) =>
-          `COUNT(CASE WHEN deleted_at IS NULL AND library_id = ? THEN 1 END) AS lib_cnt_${i},` +
-          `COALESCE(SUM(CASE WHEN deleted_at IS NULL AND library_id = ? THEN file_size + COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS lib_bytes_${i}`,
-      )
-      .join(',\n');
-    const libParams = libs.flatMap((l) => [toNumber(l.id), toNumber(l.id)]);
-    summary = db
-      .prepare(`SELECT ${summaryAggSql}, ${libAggSql} FROM media ${sumScope.whereSql}`)
-      .get(...rawExts, ...rawExts, ...libParams, ...sumScope.params) as Record<string, unknown>;
-    byLibrary = libs
-      .map((l, i) => ({ libraryId: toNumber(l.id), name: String(l.name), totalBytes: toNumber(summary[`lib_bytes_${i}`]), itemCount: toNumber(summary[`lib_cnt_${i}`]) }))
-      .sort((a, b) => b.totalBytes - a.totalBytes || a.libraryId - b.libraryId);
-  } else {
-    const groupedRows = db
-      .prepare(`SELECT library_id, ${summaryAggSql} FROM media ${sumScope.whereSql} GROUP BY library_id`)
-      .all(...rawExts, ...rawExts, ...sumScope.params) as Array<Record<string, unknown>>;
-    const keys = [
-      'total_count', 'total_bytes', 'photo_count', 'photo_bytes', 'video_count', 'video_bytes',
-      'screenshot_count', 'screenshot_bytes', 'raw_count', 'raw_bytes', 'live_bytes', 'trash_count', 'trash_bytes',
-    ] as const;
-    const totals: Record<string, number> = Object.fromEntries(keys.map((k) => [k, 0]));
-    const libTotals = new Map<number, { itemCount: number; totalBytes: number }>();
-    for (const row of groupedRows) {
-      for (const k of keys) totals[k] += toNumber(row[k]);
-      libTotals.set(toNumber(row.library_id), { itemCount: toNumber(row.total_count), totalBytes: toNumber(row.total_bytes) });
+  if (!cachedSummary) {
+    const rawExts = Array.from(RAW_EXTS);
+    const rawPh = rawExts.map(() => '?').join(',');
+    const sumScope = buildScopedMediaFilter(db, '', opts.allowedLibraryIds);
+    const summaryAggSql = `
+      COUNT(CASE WHEN deleted_at IS NULL THEN 1 END) AS total_count,
+      COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN file_size + COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS total_bytes,
+      COUNT(CASE WHEN deleted_at IS NULL AND media_type = 'photo' THEN 1 END) AS photo_count,
+      COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'photo' THEN file_size ELSE 0 END), 0) AS photo_bytes,
+      COUNT(CASE WHEN deleted_at IS NULL AND media_type = 'video' THEN 1 END) AS video_count,
+      COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'video' THEN file_size ELSE 0 END), 0) AS video_bytes,
+      COUNT(CASE WHEN deleted_at IS NULL AND is_screenshot = 1 THEN 1 END) AS screenshot_count,
+      COALESCE(SUM(CASE WHEN deleted_at IS NULL AND is_screenshot = 1 THEN file_size ELSE 0 END), 0) AS screenshot_bytes,
+      COUNT(CASE WHEN deleted_at IS NULL AND ext IN (${rawPh}) THEN 1 END) AS raw_count,
+      COALESCE(SUM(CASE WHEN deleted_at IS NULL AND ext IN (${rawPh}) THEN file_size ELSE 0 END), 0) AS raw_bytes,
+      COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS live_bytes,
+      COUNT(CASE WHEN deleted_at IS NOT NULL THEN 1 END) AS trash_count,
+      COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN file_size + COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS trash_bytes
+    `;
+
+    let summary: Record<string, unknown>;
+    let byLibrary: StorageBreakdownResponse['byLibrary'];
+    if (libs.length === 1) {
+      summary = db.prepare(`SELECT ${summaryAggSql} FROM media ${sumScope.whereSql}`).get(...rawExts, ...rawExts, ...sumScope.params) as Record<string, unknown>;
+      byLibrary = [{ libraryId: toNumber(libs[0].id), name: String(libs[0].name), totalBytes: toNumber(summary.total_bytes), itemCount: toNumber(summary.total_count) }];
+    } else if (libs.length <= 16) {
+      const libAggSql = libs
+        .map(
+          (_, i) =>
+            `COUNT(CASE WHEN deleted_at IS NULL AND library_id = ? THEN 1 END) AS lib_cnt_${i},` +
+            `COALESCE(SUM(CASE WHEN deleted_at IS NULL AND library_id = ? THEN file_size + COALESCE(live_photo_size, 0) ELSE 0 END), 0) AS lib_bytes_${i}`,
+        )
+        .join(',\n');
+      const libParams = libs.flatMap((l) => [toNumber(l.id), toNumber(l.id)]);
+      summary = db
+        .prepare(`SELECT ${summaryAggSql}, ${libAggSql} FROM media ${sumScope.whereSql}`)
+        .get(...rawExts, ...rawExts, ...libParams, ...sumScope.params) as Record<string, unknown>;
+      byLibrary = libs
+        .map((l, i) => ({ libraryId: toNumber(l.id), name: String(l.name), totalBytes: toNumber(summary[`lib_bytes_${i}`]), itemCount: toNumber(summary[`lib_cnt_${i}`]) }))
+        .sort((a, b) => b.totalBytes - a.totalBytes || a.libraryId - b.libraryId);
+    } else {
+      const groupedRows = db
+        .prepare(`SELECT library_id, ${summaryAggSql} FROM media ${sumScope.whereSql} GROUP BY library_id`)
+        .all(...rawExts, ...rawExts, ...sumScope.params) as Array<Record<string, unknown>>;
+      const keys = [
+        'total_count', 'total_bytes', 'photo_count', 'photo_bytes', 'video_count', 'video_bytes',
+        'screenshot_count', 'screenshot_bytes', 'raw_count', 'raw_bytes', 'live_bytes', 'trash_count', 'trash_bytes',
+      ] as const;
+      const totals: Record<string, number> = Object.fromEntries(keys.map((k) => [k, 0]));
+      const libTotals = new Map<number, { itemCount: number; totalBytes: number }>();
+      for (const row of groupedRows) {
+        for (const k of keys) totals[k] += toNumber(row[k]);
+        libTotals.set(toNumber(row.library_id), { itemCount: toNumber(row.total_count), totalBytes: toNumber(row.total_bytes) });
+      }
+      summary = totals;
+      byLibrary = libs
+        .map((l) => {
+          const libId = toNumber(l.id);
+          const agg = libTotals.get(libId);
+          return { libraryId: libId, name: String(l.name), totalBytes: agg?.totalBytes ?? 0, itemCount: agg?.itemCount ?? 0 };
+        })
+        .sort((a, b) => b.totalBytes - a.totalBytes || a.libraryId - b.libraryId);
     }
-    summary = totals;
-    byLibrary = libs
-      .map((l) => {
-        const libId = toNumber(l.id);
-        const agg = libTotals.get(libId);
-        return { libraryId: libId, name: String(l.name), totalBytes: agg?.totalBytes ?? 0, itemCount: agg?.itemCount ?? 0 };
-      })
-      .sort((a, b) => b.totalBytes - a.totalBytes || a.libraryId - b.libraryId);
+
+    cachedSummary = {
+      totalBytes: toNumber(summary.total_bytes),
+      totalCount: toNumber(summary.total_count),
+      photoBytes: toNumber(summary.photo_bytes),
+      photoCount: toNumber(summary.photo_count),
+      videoBytes: toNumber(summary.video_bytes),
+      videoCount: toNumber(summary.video_count),
+      screenshotBytes: toNumber(summary.screenshot_bytes),
+      screenshotCount: toNumber(summary.screenshot_count),
+      rawBytes: toNumber(summary.raw_bytes),
+      rawCount: toNumber(summary.raw_count),
+      livePhotoBytes: toNumber(summary.live_bytes),
+      trashBytes: toNumber(summary.trash_bytes),
+      trashCount: toNumber(summary.trash_count),
+      byLibrary,
+    };
+    if (dbCache.byScope.size >= 32) {
+      const oldest = dbCache.byScope.keys().next().value;
+      if (oldest !== undefined) dbCache.byScope.delete(oldest);
+    }
+    dbCache.byScope.set(libScopeKey, cachedSummary);
   }
 
   const filter: MediaFilterParams = {
@@ -188,20 +304,7 @@ export function getStorageBreakdown(
     .all(...where.params, Math.min(300, Math.max(10, opts.limit ?? 100))) as Array<Record<string, unknown>>;
 
   return {
-    totalBytes: toNumber(summary.total_bytes),
-    totalCount: toNumber(summary.total_count),
-    photoBytes: toNumber(summary.photo_bytes),
-    photoCount: toNumber(summary.photo_count),
-    videoBytes: toNumber(summary.video_bytes),
-    videoCount: toNumber(summary.video_count),
-    screenshotBytes: toNumber(summary.screenshot_bytes),
-    screenshotCount: toNumber(summary.screenshot_count),
-    rawBytes: toNumber(summary.raw_bytes),
-    rawCount: toNumber(summary.raw_count),
-    livePhotoBytes: toNumber(summary.live_bytes),
-    trashBytes: toNumber(summary.trash_bytes),
-    trashCount: toNumber(summary.trash_count),
-    byLibrary,
+    ...cachedSummary,
     largestItems: largeRows.map((r) => ({
       ...mapMediaRow(r),
       relPath: String(r.rel_path),

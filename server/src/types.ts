@@ -342,6 +342,7 @@ export interface LanAddressInfo {
   ip: string;
   url: string;
   qrSvg: string;
+  isLikelyContainerBridge?: boolean;
 }
 
 export interface NetworkInfo {
@@ -350,6 +351,7 @@ export interface NetworkInfo {
   mdnsUrl: string | null;
   localUrl: string | null;
   tlsEnabled: boolean;
+  inContainer?: boolean;
   publicUrl: string | null;
   publicQrSvg: string | null;
   lanAddresses: LanAddressInfo[];
@@ -378,6 +380,47 @@ export interface SystemInfo {
   dataDir: string;
   stats: LibraryStats;
   scan: ScanProgressEvent;
+}
+
+export type ClearCacheTarget = 'thumbsLg' | 'videoPreviews';
+
+export interface ClearCacheResult {
+  freedBytes: number;
+  removedFiles: number;
+  targets: ClearCacheTarget[];
+}
+
+export interface SystemDiagnostics {
+  version: string;
+  commit: string | null;
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  inContainer: boolean;
+  uptimeSec: number;
+  memoryRssMb: number;
+  scanConcurrency: number;
+  scanIntervalMin: number;
+  aiThrottleMs: number;
+  aiQuietHours: string | null;
+  autoBackupIntervalHours: number;
+  autoBackupKeep: number;
+  trashMode: 'custom-dir' | 'os-trash';
+  trashDir: string | null;
+  cacheBytes: {
+    thumbsSm: number;
+    thumbsLg: number;
+    videoPreviews: number;
+  };
+  mediaTools: {
+    ffmpeg: boolean;
+    ffprobe: boolean;
+    heifConvert: boolean;
+    dcrawEmu: boolean;
+    sips: boolean;
+    hwEncoder: 'videotoolbox' | 'vaapi' | 'qsv' | 'nvenc' | null;
+    vaapiDeviceAvailable: boolean;
+  };
 }
 
 export interface DirBrowseEntry {
@@ -482,6 +525,47 @@ export interface ImportDuplicateInfo {
   existingMediaId: number;
   existingLibrary: string;
   existingPath: string;
+}
+
+export interface ClientDuplicateCheckItem {
+  key: string;
+  filename: string;
+  fileSize: number;
+  quickHash: string;
+  fullHash?: string;
+  liveFileSize?: number;
+  liveQuickHash?: string;
+  liveFullHash?: string;
+}
+
+export interface ClientDuplicateMatch extends ImportDuplicateInfo {
+  key: string;
+}
+
+export interface ClientDuplicateCheckRequest {
+  libraryId?: number | null;
+  targetFolderPath?: string;
+  items: ClientDuplicateCheckItem[];
+}
+
+export interface ClientDuplicateCheckResponse {
+  duplicates: ClientDuplicateMatch[];
+  needFullHashKeys: string[];
+}
+
+export interface LocalImportProgress {
+  jobId: string;
+  status: 'running' | 'completed' | 'cancelled' | 'failed';
+  phase: 'discovering' | 'importing' | 'done';
+  processed: number;
+  total: number;
+  importedCount: number;
+  duplicateCount: number;
+  errorCount: number;
+  importedBytes: number;
+  currentFile: string | null;
+  result?: (ImportResult & { stats: LibraryStats }) | null;
+  error?: string | null;
 }
 
 export interface LocalImportPreview {
@@ -789,7 +873,8 @@ export interface BackupArchiveItem {
 
 export interface BackupProgress {
   active: boolean;
-  phase: 'preparing' | 'fingerprinting' | 'packing';
+  mode?: 'backup' | 'restore';
+  phase: 'preparing' | 'fingerprinting' | 'packing' | 'restoring' | 'matching';
   done: number;
   total: number;
 }
@@ -864,6 +949,7 @@ export interface IngestWatcher {
   structureMode: IngestStructureMode;
   duplicateAction: IngestDuplicateAction;
   autoIndexAi: boolean;
+  pollIntervalSec: number;
   enabled: boolean;
   isSourceOnline: boolean;
   isTargetOnline: boolean;
@@ -886,6 +972,7 @@ export interface IngestWatcherCreateRequest {
   structureMode?: IngestStructureMode;
   duplicateAction?: IngestDuplicateAction;
   autoIndexAi?: boolean;
+  pollIntervalSec?: number;
   enabled?: boolean;
 }
 
@@ -896,6 +983,7 @@ export interface IngestWatcherUpdateRequest {
   structureMode?: IngestStructureMode;
   duplicateAction?: IngestDuplicateAction;
   autoIndexAi?: boolean;
+  pollIntervalSec?: number;
   enabled?: boolean;
 }
 

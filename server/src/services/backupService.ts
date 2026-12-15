@@ -1,5 +1,5 @@
 import { planPeople, restorePeopleAndFaces } from './restorePeople.js';
-import { requireFreeSpace } from './diskSpace.js';
+import { diskSpace, requireFreeSpace } from './diskSpace.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -34,7 +34,65 @@ import { planOriginalRestore } from './restoreOriginals.js';
 import { extractZipEntryToFile, restorableSize } from './zipExtractor.js';
 
 export const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]+\.zip$/;
+export const AUTO_BACKUP_PREFIX = 'lumina-auto-backup';
+const AUTO_BACKUP_NAME_RE = /^lumina-auto-backup-[a-zA-Z0-9._-]+\.zip$/;
 type RowRecord = Record<string, unknown>;
+
+export async function latestAutoBackupMtimeMs(backupsDir: string): Promise<number | null> {
+  const entries = await fsPromises.readdir(backupsDir, { withFileTypes: true }).catch(() => []);
+  let newest: number | null = null;
+  for (const ent of entries) {
+    if (!ent.isFile() || !AUTO_BACKUP_NAME_RE.test(ent.name)) continue;
+    const st = await fsPromises.stat(path.join(backupsDir, ent.name)).catch(() => null);
+    if (st && (newest === null || st.mtimeMs > newest)) newest = st.mtimeMs;
+  }
+  return newest;
+}
+
+export async function pruneAutoBackupArchives(backupsDir: string, keep: number): Promise<string[]> {
+  const maxKeep = Math.max(1, Math.trunc(keep));
+  const entries = await fsPromises.readdir(backupsDir, { withFileTypes: true }).catch(() => []);
+  const autos: Array<{ name: string; mtimeMs: number }> = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !AUTO_BACKUP_NAME_RE.test(ent.name)) continue;
+    const st = await fsPromises.stat(path.join(backupsDir, ent.name)).catch(() => null);
+    if (st) autos.push({ name: ent.name, mtimeMs: st.mtimeMs });
+  }
+  if (autos.length <= maxKeep) return [];
+  autos.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+  const removed: string[] = [];
+  for (const item of autos.slice(maxKeep)) {
+    try {
+      await fsPromises.rm(path.join(backupsDir, item.name), { force: true });
+      removed.push(item.name);
+    } catch { /* ignore individual unlink errors */ }
+  }
+  return removed;
+}
+
+export async function runScheduledAutoBackup(
+  cfg: AppConfig,
+  db: DatabaseSync,
+  opts: { signal?: AbortSignal; force?: boolean; onProgress?: (progress: BackupProgress) => void } = {},
+): Promise<{ created: BackupArchiveItem | null; pruned: string[] }> {
+  if (await diskSpace(cfg).check() === 'blocked') {
+    return { created: null, pruned: [] };
+  }
+  if (!opts.force && cfg.autoBackupIntervalHours > 0) {
+    const newest = await latestAutoBackupMtimeMs(cfg.backupsDir);
+    const intervalMs = cfg.autoBackupIntervalHours * 3600_000;
+    if (newest !== null && Date.now() - newest < intervalMs) {
+      const pruned = await pruneAutoBackupArchives(cfg.backupsDir, cfg.autoBackupKeep);
+      return { created: null, pruned };
+    }
+  }
+  const created = await createBackupArchive(cfg, db, AUTO_BACKUP_PREFIX, {
+    signal: opts.signal,
+    onProgress: opts.onProgress,
+  });
+  const pruned = await pruneAutoBackupArchives(cfg.backupsDir, cfg.autoBackupKeep);
+  return { created, pruned };
+}
 
 async function listBackupArchives(cfg: AppConfig): Promise<BackupArchiveItem[]> {
   await fsPromises.mkdir(cfg.backupsDir, { recursive: true });
@@ -711,14 +769,23 @@ export async function restoreFromBackupZipFile(
   zipPath: string,
   ai?: AiManager,
   scanner?: ScanManager,
-  options: { preview?: boolean; splitPeople?: boolean } = {},
+  options: {
+    preview?: boolean;
+    splitPeople?: boolean;
+    signal?: AbortSignal;
+    onProgress?: (progress: BackupProgress) => void;
+  } = {},
 ): Promise<BackupRestoreResult> {
   const tmpDbPath = path.join(cfg.tmpDir, `restore-${crypto.randomUUID()}.db`);
   await fsPromises.mkdir(cfg.tmpDir, { recursive: true });
 
   let backupDb: DatabaseSync | null = null;
+  let safetyBackup: BackupArchiveItem | null = null;
+  let committed = false;
   try {
-    const extracted = await extractZipEntryToFile(zipPath, 'lumina.db', tmpDbPath);
+    options.signal?.throwIfAborted();
+    options.onProgress?.({ active: true, mode: 'restore', phase: 'restoring', done: 0, total: 0 });
+    const extracted = await extractZipEntryToFile(zipPath, 'lumina.db', tmpDbPath, options.signal);
     const dbSt = extracted ? await fsPromises.stat(tmpDbPath).catch(() => null) : null;
     if (!extracted || !dbSt || dbSt.size < 100) {
       throw new Error('备份包中未找到有效的 lumina.db 数据库文件');
@@ -739,18 +806,26 @@ export async function restoreFromBackupZipFile(
       if (!tables.includes(reqTable)) throw new Error(`备份数据库缺少必要数据表: ${reqTable}`);
     }
 
+    options.signal?.throwIfAborted();
     // Stop background AI tasks before mutating catalog/people/faces during restore
     if (ai && !options.preview) await ai.stopAll();
+    const sourceDb = backupDb;
+    const runMerge = async (): Promise<BackupRestoreResult> => {
     // Separate commits and writes made through this connection both matter.
     const revision = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version");
     const before = revision.get()!;
-    const safetyBackup = options.preview ? null : await createBackupArchive(cfg, db, 'pre-restore');
+    safetyBackup = options.preview
+      ? null
+      : await createBackupArchive(cfg, db, 'pre-restore', {
+          signal: options.signal,
+          onProgress: (p) => options.onProgress?.({ ...p, mode: 'restore' }),
+        });
 
     const hasFingerprints = tables.includes('backup_fingerprints');
     const hasIndexedMotion = hasFingerprints && tables.includes('live_fingerprints');
-    const mediaColumns = new Set(backupDb.prepare('PRAGMA table_info(media)').all().map((c) => c.name));
+    const mediaColumns = new Set(sourceDb.prepare('PRAGMA table_info(media)').all().map((c) => c.name));
     const hasHistoricalDates = ['estimated_period', 'estimate_basis', 'scan_date'].every((n) => mediaColumns.has(n));
-    const backupMedia = backupDb
+    const backupMedia = sourceDb
       .prepare(
         `
         SELECT id, library_id, rel_path, filename, file_size, media.mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path,
@@ -769,27 +844,27 @@ export async function restoreFromBackupZipFile(
       )
       .all() as RowRecord[];
 
-    const backupAlbums = backupDb.prepare('SELECT * FROM albums ORDER BY sort_order ASC, id ASC').all() as RowRecord[];
-    const backupAlbumMedia = backupDb.prepare('SELECT * FROM album_media').all() as RowRecord[];
-    const backupTags = backupDb.prepare('SELECT * FROM tags ORDER BY id ASC').all() as RowRecord[];
-    const backupMediaTags = backupDb.prepare('SELECT * FROM media_tags').all() as RowRecord[];
-    const backupSmartAlbums = backupDb.prepare('SELECT * FROM smart_albums ORDER BY sort_order ASC, id ASC').all() as RowRecord[];
-    const backupFolderCovers = readOptionalTable(backupDb, tables, 'folder_covers', 'SELECT * FROM folder_covers');
+    const backupAlbums = sourceDb.prepare('SELECT * FROM albums ORDER BY sort_order ASC, id ASC').all() as RowRecord[];
+    const backupAlbumMedia = sourceDb.prepare('SELECT * FROM album_media').all() as RowRecord[];
+    const backupTags = sourceDb.prepare('SELECT * FROM tags ORDER BY id ASC').all() as RowRecord[];
+    const backupMediaTags = sourceDb.prepare('SELECT * FROM media_tags').all() as RowRecord[];
+    const backupSmartAlbums = sourceDb.prepare('SELECT * FROM smart_albums ORDER BY sort_order ASC, id ASC').all() as RowRecord[];
+    const backupFolderCovers = readOptionalTable(sourceDb, tables, 'folder_covers', 'SELECT * FROM folder_covers');
     const backupExcludedFolders = readOptionalTable(
-      backupDb,
+      sourceDb,
       tables,
       'folder_privacy',
       'SELECT library_id, folder_path FROM folder_privacy WHERE is_excluded = 1',
     );
     const backupAiStates = readOptionalTable(
-      backupDb,
+      sourceDb,
       tables,
       'media_ai_state',
       "SELECT media_id, ocr_done, ocr_text FROM media_ai_state WHERE ocr_done = 1 OR (ocr_text IS NOT NULL AND TRIM(ocr_text) != '')",
     );
-    const backupPeople = readOptionalTable(backupDb, tables, 'people', 'SELECT * FROM people');
-    const backupFaces = readOptionalTable(backupDb, tables, 'media_faces', 'SELECT * FROM media_faces');
-    const backupLibraries = backupDb.prepare('SELECT * FROM libraries').all();
+    const backupPeople = readOptionalTable(sourceDb, tables, 'people', 'SELECT * FROM people');
+    const backupFaces = readOptionalTable(sourceDb, tables, 'media_faces', 'SELECT * FROM media_faces');
+    const backupLibraries = sourceDb.prepare('SELECT * FROM libraries').all();
 
     const { splitPlans, plannedMotions } = await prepareLiveSplitPlans(db, backupMedia, matchBackupLibraries(db, backupLibraries));
     const { mediaMap: oldToLiveMediaId, libraryMap, missing, ambiguous } = await matchBackupMedia(
@@ -797,10 +872,15 @@ export async function restoreFromBackupZipFile(
       backupLibraries,
       backupMedia,
       plannedMotions,
+      {
+        signal: options.signal,
+        onProgress: (done, total) => options.onProgress?.({ active: true, mode: 'restore', phase: 'matching', done, total }),
+      },
     );
+    options.signal?.throwIfAborted();
 
     const originals = await planOriginalRestore(db,
-      readOptionalTable(backupDb, tables, 'edit_originals', 'SELECT * FROM edit_originals'), oldToLiveMediaId, libraryMap);
+      readOptionalTable(sourceDb, tables, 'edit_originals', 'SELECT * FROM edit_originals'), oldToLiveMediaId, libraryMap);
     const peoplePlan = planPeople(db, backupFaces, oldToLiveMediaId);
     let restoredMediaMeta = 0;
     let restoredAlbums = 0;
@@ -864,6 +944,7 @@ export async function restoreFromBackupZipFile(
       syncMediaFtsBatch(db, touchedArr);
       reconcilePeopleIntegrity(db);
     });
+    committed = true;
 
     if (!options.preview) {
       invalidateFolderTreeCache();
@@ -891,8 +972,14 @@ export async function restoreFromBackupZipFile(
       skippedFaces: backupFaces.filter((face) => face.person_id !== null).length - restoredFaces,
       safetyBackupFilename: safetyBackup?.filename ?? '',
     };
+    };
+    return !options.preview && scanner ? await scanner.withThumbnailsPaused(runMerge) : await runMerge();
   } finally {
     try { backupDb?.close(); } catch { /* ignore */ }
     await Promise.all(['', '-wal', '-shm'].map((ext) => fsPromises.rm(`${tmpDbPath}${ext}`, { force: true }).catch(() => {})));
+    const orphanSafety = safetyBackup as BackupArchiveItem | null;
+    if (!committed && orphanSafety) {
+      await fsPromises.rm(path.join(cfg.backupsDir, orphanSafety.filename), { force: true }).catch(() => {});
+    }
   }
 }

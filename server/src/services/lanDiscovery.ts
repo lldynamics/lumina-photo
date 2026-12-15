@@ -11,6 +11,16 @@ function isTailscaleIp(ip: string): boolean {
   return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
+export function isLikelyDockerBridgeAddress(interfaceName: string, ip: string, inContainer: boolean): boolean {
+  if (/^(docker\d*|br-[0-9a-f]+|veth|cni\d*|podman\d*)/i.test(interfaceName)) return true;
+  if (!inContainer) return false;
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4) return false;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 10 && parts[1] === 88) return true; // Podman default bridge
+  return false;
+}
+
 function getIpPriority(ip: string): number {
   if (ip.startsWith('192.168.')) return 1;
   if (ip.startsWith('10.')) return 2;
@@ -82,14 +92,19 @@ export class LanDiscoveryService {
     this.mdnsStarted = false;
   }
 
-  async getNetworkInfo(port: number, host = '127.0.0.1', options: { tlsEnabled?: boolean; publicOrigin?: string | null; includeQr?: boolean } = {}): Promise<NetworkInfo> {
+  async getNetworkInfo(
+    port: number,
+    host = '127.0.0.1',
+    options: { tlsEnabled?: boolean; publicOrigin?: string | null; includeQr?: boolean; inContainer?: boolean } = {},
+  ): Promise<NetworkInfo> {
     const includeQr = options.includeQr !== false;
+    const inContainer = Boolean(options.inContainer);
     host = this.listener?.host ?? host;
     port = this.listener?.port ?? port;
     const browserHost = browserAddressForListener(host);
     const scheme = options.tlsEnabled ? 'https' : 'http';
     const ifaces = localOnly(host) ? {} : os.networkInterfaces();
-    const candidates: Array<{ interfaceName: string; ip: string }> = [];
+    const candidates: Array<{ interfaceName: string; ip: string; isLikelyContainerBridge: boolean }> = [];
     let tailscaleCandidate: { interfaceName: string; ip: string } | null = null;
     const seen = new Set<string>();
 
@@ -107,13 +122,19 @@ export class LanDiscoveryService {
               tailscaleCandidate = { interfaceName: name, ip: addr.address };
             }
           } else {
-            candidates.push({ interfaceName: name, ip: addr.address });
+            candidates.push({
+              interfaceName: name,
+              ip: addr.address,
+              isLikelyContainerBridge: isLikelyDockerBridgeAddress(name, addr.address, inContainer),
+            });
           }
         }
       }
     }
 
-    candidates.sort((a, b) => getIpPriority(a.ip) - getIpPriority(b.ip));
+    candidates.sort(
+      (a, b) => Number(a.isLikelyContainerBridge) - Number(b.isLikelyContainerBridge) || getIpPriority(a.ip) - getIpPriority(b.ip),
+    );
 
     const lanAddresses: LanAddressInfo[] = await Promise.all(
       candidates.filter(c => this.supportsHost(c.ip, Boolean(options.tlsEnabled))).map(async (c) => {
@@ -130,6 +151,7 @@ export class LanDiscoveryService {
           ip: c.ip,
           url,
           qrSvg,
+          ...(c.isLikelyContainerBridge ? { isLikelyContainerBridge: true } : {}),
         };
       }),
     );
@@ -165,6 +187,7 @@ export class LanDiscoveryService {
       localUrl: browserHost && this.supportsHost(browserHost, Boolean(options.tlsEnabled))
         ? `${scheme}://${isIP(browserHost) === 6 ? `[${browserHost}]` : browserHost}:${port}` : null,
       tlsEnabled: Boolean(options.tlsEnabled),
+      inContainer,
       publicUrl,
       publicQrSvg,
       lanAddresses,

@@ -217,23 +217,83 @@ export function registerExportRoutes(
       if (items.length === 0) return reply.code(400).send({ error: '没有可导出的照片或视频' });
 
       const warnings = selectionWarnings(body, items.length);
-      for (const item of items) {
-        if (!rootAvailable(item.rootPath, item.rootIdentity)) {
-          warnings.push(`${item.relPath} — 图库原磁盘未连接`);
-          continue;
+      const rootOnlineCache = new Map<string, boolean>();
+      const isRootOnline = (rootPath: string, rootIdentity: string | null) => {
+        const key = `${rootPath}\0${rootIdentity ?? ''}`;
+        let ok = rootOnlineCache.get(key);
+        if (ok === undefined) {
+          ok = rootAvailable(rootPath, rootIdentity);
+          rootOnlineCache.set(key, ok);
         }
-        try {
-          await verifyExportFile(item.rootPath, item.relPath, item.fileSize);
-        } catch {
-          warnings.push(`${item.relPath} — 原片缺失、不可读或大小已变化`);
+        return ok;
+      };
+      const verifiedDirs = new Set<string>();
+      const verifyExportFast = async (root: string, rel: string, expectedSize: number | null) => {
+        const dirRel = path.posix.dirname(rel);
+        const dirKey = `${root}\0${dirRel}`;
+        let file: string;
+        if (verifiedDirs.has(dirKey)) {
+          file = path.resolve(root, rel);
+          const lstat = await fsPromises.lstat(file);
+          if (lstat.isSymbolicLink()) file = resolveSafeMediaPath(root, rel);
+        } else {
+          file = resolveSafeMediaPath(root, rel);
+          verifiedDirs.add(dirKey);
         }
-        if (body.includeLiveVideo && item.livePhotoRelPath) {
-          try {
-            await verifyExportFile(item.rootPath, item.livePhotoRelPath, item.liveSize);
-          } catch {
-            warnings.push(`${item.livePhotoRelPath} — 实况视频缺失、不可读或大小已变化`);
-          }
+        const stat = await fsPromises.stat(file);
+        if (!stat.isFile() || (expectedSize !== null && stat.size !== expectedSize)) {
+          throw new Error('文件大小或类型已改变');
         }
+        await fsPromises.access(file, fsPromises.constants.R_OK);
+        return file;
+      };
+
+      const itemWarnings: Array<string[]> = new Array(items.length);
+      let cursor = 0;
+      const workerCount = Math.min(12, items.length);
+      let aborted = false;
+      const onDisconnect = () => { aborted = true; };
+      req.raw.once('close', onDisconnect);
+      try {
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (!aborted && cursor < items.length) {
+              const idx = cursor++;
+              if (idx > 0 && idx % 64 === 0) await new Promise<void>((r) => setImmediate(r));
+              if (aborted || req.raw.aborted || reply.raw.destroyed) {
+                aborted = true;
+                return;
+              }
+              const item = items[idx];
+              const localWarns: string[] = [];
+              if (!isRootOnline(item.rootPath, item.rootIdentity)) {
+                localWarns.push(`${item.relPath} — 图库原磁盘未连接`);
+              } else {
+                try {
+                  await verifyExportFast(item.rootPath, item.relPath, item.fileSize);
+                } catch {
+                  localWarns.push(`${item.relPath} — 原片缺失、不可读或大小已变化`);
+                }
+                if (body.includeLiveVideo && item.livePhotoRelPath) {
+                  try {
+                    await verifyExportFast(item.rootPath, item.livePhotoRelPath, item.liveSize);
+                  } catch {
+                    localWarns.push(`${item.livePhotoRelPath} — 实况视频缺失、不可读或大小已变化`);
+                  }
+                }
+              }
+              itemWarnings[idx] = localWarns;
+            }
+          }),
+        );
+      } finally {
+        req.raw.off('close', onDisconnect);
+      }
+      if (aborted || req.raw.aborted || reply.raw.destroyed) {
+        return reply.code(499).send({ error: '导出准备已取消' });
+      }
+      for (const list of itemWarnings) {
+        if (list?.length) warnings.push(...list);
       }
       const snapshot = exportSnapshot(items, body.includeLiveVideo);
       if (
@@ -297,7 +357,8 @@ export function registerExportRoutes(
         const entry = names.reserve(relDir, rendered.exportFilename, motionExt);
 
         if (rendered.buffer) {
-          await appendZipBuffer(archive, raw, rendered.buffer, entry.primary);
+          const srcStat = await fsPromises.stat(absPath).catch(() => null);
+          await appendZipBuffer(archive, raw, rendered.buffer, entry.primary, srcStat ? srcStat.mtime : undefined);
         } else {
           await appendZipFile(archive, raw, absPath, entry.primary, item.fileSize, check, item.rootPath);
         }
@@ -349,8 +410,35 @@ export function registerExportRoutes(
       let totalBytes = 0;
       const errors = selectionWarnings(body, items.length);
       const includeDeleted = Boolean(body.scope === 'filter' && body.filter?.trashedOnly);
+      // Track filenames written within this batch so same-batch collisions auto-disambiguate instead of being skipped by skipExisting.
+      const batchWrittenByDir = new Map<string, Set<string>>();
+      const reserveBatchFilename = (dir: string, filename: string, motionExt: string | null): { filename: string; collidedInBatch: boolean } => {
+        let used = batchWrittenByDir.get(dir);
+        if (!used) {
+          used = new Set<string>();
+          batchWrittenByDir.set(dir, used);
+        }
+        const parsed = path.parse(filename);
+        for (let i = 0; ; i++) {
+          const stem = i === 0 ? parsed.name : `${parsed.name} (${i})`;
+          const primaryName = `${stem}${parsed.ext}`;
+          const motionName = motionExt ? `${stem}${motionExt}` : null;
+          if (used.has(primaryName.toLowerCase()) || (motionName && used.has(motionName.toLowerCase()))) continue;
+          used.add(primaryName.toLowerCase());
+          if (motionName) used.add(motionName.toLowerCase());
+          return { filename: primaryName, collidedInBatch: i > 0 };
+        }
+      };
 
+      let aborted = false;
+      const onDisconnect = () => { aborted = true; };
+      req.raw.once('close', onDisconnect);
+      try {
       for (const item of items) {
+        if (aborted || req.raw.aborted || reply.raw.destroyed) {
+          errors.push('导出已取消');
+          break;
+        }
         const checkAccess = () => {
           if (!mediaAccessStillCurrent(req, item.id, includeDeleted)) throw new ExportAccessChanged('访问权限已变化，已停止导出');
         };
@@ -359,6 +447,7 @@ export function registerExportRoutes(
           verifyDestination();
           if (!rootAvailable(item.rootPath, item.rootIdentity)) throw new Error('图库原磁盘未连接');
           const absPath = await verifyExportFile(item.rootPath, item.relPath, item.fileSize);
+          const srcStat = await fsPromises.stat(absPath);
           const outDir = resolveSafeFolderDir(destRoot, computeRelativeExportDir(item, body));
           await fsPromises.mkdir(outDir, { recursive: true });
           const rendered = await renderItemForExport(cfg, item, absPath, body.quality ?? 'original', checkAccess);
@@ -372,6 +461,9 @@ export function registerExportRoutes(
             }
           }
 
+          const motionExt = live ? path.extname(live) : null;
+          const reserved = reserveBatchFilename(outDir, rendered.exportFilename, motionExt);
+
           let temporary: string | undefined;
           try {
             let source = absPath;
@@ -379,12 +471,13 @@ export function registerExportRoutes(
               temporary = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'export-'));
               source = path.join(temporary, 'image.jpg');
               await fsPromises.writeFile(source, rendered.buffer);
+              await fsPromises.utimes(source, srcStat.atime, srcStat.mtime).catch(() => {});
             }
             const size = (await fsPromises.stat(source)).size + (live ? (await fsPromises.stat(live)).size : 0);
             await transferMediaFiles(
-              source, live, outDir, rendered.exportFilename, 'copy',
+              source, live, outDir, reserved.filename, 'copy',
               async () => { verifyDestination(); checkAccess(); },
-              undefined, body.skipExisting, checkAccess,
+              undefined, body.skipExisting && !reserved.collidedInBatch, checkAccess,
             );
             totalBytes += size;
           } catch (error) {
@@ -404,6 +497,9 @@ export function registerExportRoutes(
           }
           errors.push(`${item.filename}: ${(err as Error).message}`);
         }
+      }
+      } finally {
+        req.raw.off('close', onDisconnect);
       }
 
       return { exportedCount, skippedExistingCount, totalBytes, destPath: destRoot, errors };

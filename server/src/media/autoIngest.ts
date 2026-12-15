@@ -46,7 +46,13 @@ export function isActiveTransferEntry(name: string): boolean {
 }
 
 const STALE_TEMP_FILE_MS = 24 * 3600_000;
-const MAX_AUTO_DEFER_RETRIES = 12;
+const MAX_AUTO_DEFER_RETRIES = 60;
+
+export function normalizePollIntervalSec(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(3600, Math.max(30, Math.trunc(n)));
+}
 
 function pathsOverlap(aRaw: string, bRaw: string): boolean {
   const aReal = fs.existsSync(aRaw) ? fs.realpathSync.native(aRaw) : path.resolve(aRaw);
@@ -89,12 +95,24 @@ export function assertNotOverlappingIngestWatchers(
   }
 }
 
-async function detectActiveTransfers(
+interface TransferActivityInspection {
+  tempDeferredReason: string | null;
+  youngRelPaths: Set<string>;
+  readyMediaCount: number;
+  newestYoungName: string | null;
+}
+
+async function inspectTransferActivity(
   source: ImportSource,
   minFileAgeMs: number,
   ignoreStaleTemp = false,
-): Promise<string | null> {
+): Promise<TransferActivityInspection> {
   const now = Date.now();
+  const youngRelPaths = new Set<string>();
+  const mediaByDir = new Map<string, Array<{ rel: string; name: string; stemLower: string; young: boolean }>>();
+  let newestYoungName: string | null = null;
+  let newestYoungMtime = -1;
+
   const walk = async (dir: string, rel: string, depth: number): Promise<string | null> => {
     if (depth > 10) return null;
     const entries = await fsPromises
@@ -113,21 +131,44 @@ async function detectActiveTransfers(
         return `检测到传输中的临时文件 (${entry.name})，已延后入库`;
       }
       if (entry.name.startsWith('.')) continue;
+      const child = rel ? rel + '/' + entry.name : entry.name;
       if (entry.isDirectory()) {
-        const child = rel ? rel + '/' + entry.name : entry.name;
         source.rememberDirectory(child, await fsPromises.lstat(full, { bigint: true }));
         const hit = await source.withDirectory(child, pinned => walk(pinned, child, depth + 1));
         if (hit) return hit;
       } else if (entry.isFile() && minFileAgeMs > 0 && classifyFile(entry.name)) {
         const st = await fsPromises.lstat(full).catch(() => null);
-        if (st && now - st.mtimeMs < minFileAgeMs) {
-          return `文件仍在写入 (${entry.name})，等待写完后入库`;
+        const young = Boolean(st && now - st.mtimeMs < minFileAgeMs);
+        if (young && st && st.mtimeMs >= newestYoungMtime) {
+          newestYoungMtime = st.mtimeMs;
+          newestYoungName = entry.name;
         }
+        const ext = path.extname(entry.name);
+        const stemLower = entry.name.slice(0, entry.name.length - ext.length).toLowerCase();
+        const list = mediaByDir.get(rel) ?? [];
+        list.push({ rel: child, name: entry.name, stemLower, young });
+        mediaByDir.set(rel, list);
       }
     }
     return null;
   };
-  return source.withDirectory('', pinned => walk(pinned, '', 0));
+  const tempDeferredReason = await source.withDirectory('', pinned => walk(pinned, '', 0));
+  if (tempDeferredReason) {
+    return { tempDeferredReason, youngRelPaths, readyMediaCount: 0, newestYoungName: null };
+  }
+
+  let readyMediaCount = 0;
+  for (const files of mediaByDir.values()) {
+    const youngStems = new Set<string>();
+    for (const f of files) {
+      if (f.young) youngStems.add(f.stemLower);
+    }
+    for (const f of files) {
+      if (f.young || youngStems.has(f.stemLower)) youngRelPaths.add(f.rel);
+      else readyMediaCount++;
+    }
+  }
+  return { tempDeferredReason: null, youngRelPaths, readyMediaCount, newestYoungName };
 }
 
 async function cleanIngestDirectories(db: DatabaseSync, source: ImportSource, prune: boolean) {
@@ -190,6 +231,7 @@ export class AutoIngestManager extends EventEmitter {
   private minFileAgeMs: number;
   private awaitWriteStabilityMs: number;
   private watchers = new Map<number, { close(): void | Promise<void> }>();
+  private pollTimers = new Map<number, NodeJS.Timeout>();
   private debounceTimers = new Map<number, NodeJS.Timeout>();
   private runningWatchers = new Set<number>();
   private runningPromises = new Map<number, Promise<unknown>>();
@@ -353,6 +395,7 @@ export class AutoIngestManager extends EventEmitter {
       structureMode: String(row.structure_mode) as IngestStructureMode,
       duplicateAction: String(row.duplicate_action) as IngestDuplicateAction,
       autoIndexAi: row.auto_index_ai === undefined ? true : toNumber(row.auto_index_ai) === 1,
+      pollIntervalSec: row.poll_interval_sec === undefined ? 0 : toNumber(row.poll_interval_sec),
       enabled: toNumber(row.enabled) === 1,
       isSourceOnline,
       isTargetOnline,
@@ -484,6 +527,7 @@ export class AutoIngestManager extends EventEmitter {
     const duplicateAction: IngestDuplicateAction =
       input.duplicateAction === 'trash' ? 'trash' : 'keep';
     const autoIndexAi = input.autoIndexAi !== false;
+    const pollIntervalSec = normalizePollIntervalSec(input.pollIntervalSec);
     const enabled = input.enabled !== false;
     const name =
       String(input.name ?? '').trim() ||
@@ -496,8 +540,8 @@ export class AutoIngestManager extends EventEmitter {
         `
         INSERT INTO ingest_watchers (
           name, source_path, source_identity, target_library_id, target_folder_path,
-          structure_mode, duplicate_action, auto_index_ai, enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          structure_mode, duplicate_action, auto_index_ai, poll_interval_sec, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
@@ -509,6 +553,7 @@ export class AutoIngestManager extends EventEmitter {
         structureMode,
         duplicateAction,
         autoIndexAi ? 1 : 0,
+        pollIntervalSec,
         enabled ? 1 : 0,
         nowIso,
         nowIso,
@@ -516,7 +561,7 @@ export class AutoIngestManager extends EventEmitter {
 
     const id = toNumber(res.lastInsertRowid);
     if (enabled && !this.closed) {
-      this.watchEntry(id, canonicalSource);
+      this.watchEntry(id, canonicalSource, pollIntervalSec);
     }
     return this.getWatcher(id)!;
   }
@@ -559,6 +604,12 @@ export class AutoIngestManager extends EventEmitter {
         : existing.auto_index_ai === undefined
           ? true
           : toNumber(existing.auto_index_ai) === 1;
+    const nextPollIntervalSec =
+      patch.pollIntervalSec !== undefined
+        ? normalizePollIntervalSec(patch.pollIntervalSec)
+        : existing.poll_interval_sec === undefined
+          ? 0
+          : toNumber(existing.poll_interval_sec);
     const nextEnabled =
       patch.enabled !== undefined
         ? Boolean(patch.enabled)
@@ -570,7 +621,7 @@ export class AutoIngestManager extends EventEmitter {
         `
         UPDATE ingest_watchers
         SET name = ?, target_library_id = ?, target_folder_path = ?,
-            structure_mode = ?, duplicate_action = ?, auto_index_ai = ?, enabled = ?, updated_at = ?
+            structure_mode = ?, duplicate_action = ?, auto_index_ai = ?, poll_interval_sec = ?, enabled = ?, updated_at = ?
         WHERE id = ?
         `,
       )
@@ -581,13 +632,14 @@ export class AutoIngestManager extends EventEmitter {
         nextStructure,
         nextDupAction,
         nextAutoIndexAi ? 1 : 0,
+        nextPollIntervalSec,
         nextEnabled ? 1 : 0,
         nowIso,
         id,
       );
 
     if (nextEnabled && !this.closed) {
-      this.watchEntry(id, String(existing.source_path));
+      this.watchEntry(id, String(existing.source_path), nextPollIntervalSec);
     } else {
       void this.unwatchEntry(id);
     }
@@ -628,10 +680,10 @@ export class AutoIngestManager extends EventEmitter {
   startWatchers(): void {
     if (this.closed) return;
     const rows = this.db
-      .prepare('SELECT id, source_path FROM ingest_watchers WHERE enabled = 1')
-      .all() as Array<{ id: number | bigint; source_path: string }>;
+      .prepare('SELECT id, source_path, poll_interval_sec FROM ingest_watchers WHERE enabled = 1')
+      .all() as Array<{ id: number | bigint; source_path: string; poll_interval_sec?: number | bigint }>;
     for (const row of rows) {
-      this.watchEntry(toNumber(row.id), String(row.source_path));
+      this.watchEntry(toNumber(row.id), String(row.source_path), toNumber(row.poll_interval_sec ?? 0));
     }
     if (!this.mountRecoveryTimer) {
       this.mountRecoveryTimer = setInterval(() => {
@@ -645,13 +697,13 @@ export class AutoIngestManager extends EventEmitter {
   private recoverMountedWatchers(): void {
     try {
       const rows = this.db
-        .prepare('SELECT id, source_path FROM ingest_watchers WHERE enabled = 1')
-        .all() as Array<{ id: number | bigint; source_path: string }>;
+        .prepare('SELECT id, source_path, poll_interval_sec FROM ingest_watchers WHERE enabled = 1')
+        .all() as Array<{ id: number | bigint; source_path: string; poll_interval_sec?: number | bigint }>;
       for (const row of rows) {
         const id = toNumber(row.id);
         const sourcePath = String(row.source_path);
         if (!this.watchers.has(id) && fs.existsSync(sourcePath)) {
-          this.watchEntry(id, sourcePath);
+          this.watchEntry(id, sourcePath, toNumber(row.poll_interval_sec ?? 0));
           this.scheduleWatcherRun(id, this.settleDelayMs);
         }
       }
@@ -663,14 +715,17 @@ export class AutoIngestManager extends EventEmitter {
   async syncWatchers(): Promise<void> {
     const activeIds = new Set<number>();
     const rows = this.db
-      .prepare('SELECT id, source_path, enabled FROM ingest_watchers')
-      .all() as Array<{ id: number | bigint; source_path: string; enabled: number | bigint }>;
+      .prepare('SELECT id, source_path, enabled, poll_interval_sec FROM ingest_watchers')
+      .all() as Array<{ id: number | bigint; source_path: string; enabled: number | bigint; poll_interval_sec?: number | bigint }>;
     for (const row of rows) {
       const id = toNumber(row.id);
       if (toNumber(row.enabled) === 1 && !this.closed) {
         activeIds.add(id);
+        const pollSec = toNumber(row.poll_interval_sec ?? 0);
         if (!this.watchers.has(id)) {
-          this.watchEntry(id, String(row.source_path));
+          this.watchEntry(id, String(row.source_path), pollSec);
+        } else {
+          this.configurePollTimer(id, String(row.source_path), pollSec);
         }
       }
     }
@@ -681,7 +736,24 @@ export class AutoIngestManager extends EventEmitter {
     }
   }
 
-  private watchEntry(id: number, sourcePath: string): void {
+  private configurePollTimer(id: number, sourcePath: string, pollIntervalSec: number): void {
+    const existing = this.pollTimers.get(id);
+    if (existing) {
+      clearInterval(existing);
+      this.pollTimers.delete(id);
+    }
+    const sec = normalizePollIntervalSec(pollIntervalSec);
+    if (sec <= 0 || this.closed) return;
+    const timer = setInterval(() => {
+      if (this.closed || this.runningWatchers.has(id)) return;
+      if (!fs.existsSync(sourcePath)) return;
+      this.scheduleWatcherRun(id, 0);
+    }, sec * 1000);
+    timer.unref();
+    this.pollTimers.set(id, timer);
+  }
+
+  private watchEntry(id: number, sourcePath: string, pollIntervalSec = 0): void {
     void this.unwatchEntry(id);
     if (!fs.existsSync(sourcePath)) return;
     try {
@@ -696,6 +768,7 @@ export class AutoIngestManager extends EventEmitter {
       });
       const trigger = () => {
         if (this.closed) return;
+        this.deferAttempts.delete(id);
         this.scheduleWatcherRun(id);
       };
       watcher.on('add', trigger);
@@ -704,12 +777,18 @@ export class AutoIngestManager extends EventEmitter {
         console.warn(`[auto-ingest] Watcher ${id} error:`, err);
       });
       this.watchers.set(id, watcher);
+      this.configurePollTimer(id, sourcePath, pollIntervalSec);
     } catch (err) {
       console.warn(`[auto-ingest] Unable to watch ${sourcePath}:`, err);
     }
   }
 
   private async unwatchEntry(id: number): Promise<void> {
+    const poll = this.pollTimers.get(id);
+    if (poll) {
+      clearInterval(poll);
+      this.pollTimers.delete(id);
+    }
     const timer = this.debounceTimers.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -811,11 +890,15 @@ export class AutoIngestManager extends EventEmitter {
         if (!row.source_identity) {
           this.db.prepare('UPDATE ingest_watchers SET source_identity = ? WHERE id = ? AND source_identity IS NULL').run(identity, id);
         }
-        const deferredReason = await detectActiveTransfers(
+        const activity = await inspectTransferActivity(
           source,
           opts.ignoreMinAge ? 0 : this.minFileAgeMs,
           Boolean(opts.ignoreMinAge) || (this.deferAttempts.get(id) ?? 0) >= 2,
         );
+        const deferredReason = activity.tempDeferredReason ??
+          (activity.youngRelPaths.size > 0 && activity.readyMediaCount === 0
+            ? `文件仍在写入 (${activity.newestYoungName ?? '媒体文件'})，等待写完后入库`
+            : null);
         if (deferredReason) {
           const prevStatus = row.last_status == null ? null : String(row.last_status);
           if (prevStatus !== deferredReason) {
@@ -847,7 +930,11 @@ export class AutoIngestManager extends EventEmitter {
           };
         }
 
-        this.deferAttempts.delete(id);
+        if (activity.youngRelPaths.size > 0 && !this.closed) {
+          this.rerunNeeded.add(id);
+        } else {
+          this.deferAttempts.delete(id);
+        }
 
         if (getBlockingLockForFolder(this.db, targetLibraryId, targetFolderPath)) {
           throw new FolderOperationError(
@@ -865,6 +952,7 @@ export class AutoIngestManager extends EventEmitter {
           transferMode: 'move',
           skipDuplicates: true,
           duplicateAction,
+          excludeRelPaths: activity.youngRelPaths.size > 0 ? activity.youngRelPaths : undefined,
         });
 
         const trashedDuplicateCount = result.trashedDuplicateCount ?? 0;
@@ -1015,6 +1103,10 @@ export class AutoIngestManager extends EventEmitter {
       clearInterval(this.mountRecoveryTimer);
       this.mountRecoveryTimer = undefined;
     }
+    for (const timer of this.pollTimers.values()) {
+      clearInterval(timer);
+    }
+    this.pollTimers.clear();
     for (const timer of this.debounceTimers.values()) {
       clearTimeout(timer);
     }

@@ -18,6 +18,7 @@ export function planPeople(db: DatabaseSync, faces: RowRecord[], media: Map<numb
   const matches = new Map<RowRecord, { id: number | bigint; person_id: number | bigint | null }>();
   const matchedFaceIds = new Set<number>();
   const owners = new Map<number, Set<number>>();
+  const oldToLiveOwners = new Map<number, Set<number>>();
   const selLiveFaces = db.prepare('SELECT id, person_id, box_x, box_y, box_w, box_h FROM media_faces WHERE media_id = ?');
   for (const bf of faces) {
     const liveMediaId = media.get(toNumber(bf.media_id));
@@ -54,15 +55,35 @@ export function planPeople(db: DatabaseSync, faces: RowRecord[], media: Map<numb
     const group = owners.get(pid) ?? new Set<number>();
     group.add(oldPid);
     owners.set(pid, group);
+    const liveTargets = oldToLiveOwners.get(oldPid) ?? new Set<number>();
+    liveTargets.add(pid);
+    oldToLiveOwners.set(oldPid, liveTargets);
   }
   const conflicts = new Set<number>();
   const conflictingPeople = new Set<number>();
+  // Detect N-to-1 conflicts (multiple backup people merged into one live person)
   for (const [live, group] of owners) {
     if (group.size < 2) continue;
     conflicts.add(live);
     for (const old of group) conflictingPeople.add(old);
   }
-  return { matches, conflicts, conflictingPeople };
+  // Detect 1-to-N splits (one backup person whose matched faces belong to multiple live people)
+  for (const [old, liveTargets] of oldToLiveOwners) {
+    if (liveTargets.size < 2) continue;
+    conflictingPeople.add(old);
+    for (const live of liveTargets) conflicts.add(live);
+  }
+  // Pre-resolve unambiguous 1-to-1 backup->live person mappings so unmatched faces arriving earlier
+  // never spawn a duplicate person and steal matched faces from the existing live person.
+  const resolvedOldToLive = new Map<number, number>();
+  for (const [old, liveTargets] of oldToLiveOwners) {
+    if (conflictingPeople.has(old) || liveTargets.size !== 1) continue;
+    const targetLive = liveTargets.values().next().value;
+    if (targetLive !== undefined && !conflicts.has(targetLive)) {
+      resolvedOldToLive.set(old, targetLive);
+    }
+  }
+  return { matches, conflicts, conflictingPeople, resolvedOldToLive };
 }
 
 export function restorePeopleAndFaces(
@@ -75,7 +96,7 @@ export function restorePeopleAndFaces(
   plan: ReturnType<typeof planPeople>,
   splitPeople = false,
 ) {
-  const oldPersonToLivePerson = new Map<number, number>();
+  const oldPersonToLivePerson = new Map<number, number>(plan.resolvedOldToLive);
   let restoredPeople = 0;
   let restoredFaces = 0;
   if (backupPeople.length === 0 || backupFaces.length === 0) {

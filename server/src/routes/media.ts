@@ -67,7 +67,7 @@ import {
 import { formatBucketsFromDate } from '../media/metadata.js';
 import { moveFilesToOsTrash, resolveSafeMediaPath, UnsafePathError } from '../media/osTrash.js';
 import type { ScanManager } from '../media/scanner.js';
-import { ensureVideoHoverPreview, getVideoHoverPreviewPath, streamVideoRange } from '../media/videoPipeline.js';
+import { ensureVideoHoverPreview, getVideoHoverPreviewPath, parseVideoTranscodeQuality, streamVideoRange } from '../media/videoPipeline.js';
 import { diskSpace, DISK_MESSAGE } from '../services/diskSpace.js';
 import { encodeThumbBatchBinary } from '../timelineBinary.js';
 import type {
@@ -321,6 +321,7 @@ export function registerMediaRoutes(
       const access = resolveMediaRequest(req, reply);
       if (!access) return;
       const { id, allowed, check } = access;
+      const allowDeleted = check.deletedAt !== null;
       return await serveMediaThumbnail(req, reply, {
         cfg,
         id,
@@ -331,7 +332,7 @@ export function registerMediaRoutes(
           ? { needsSmRegen: !check.thumbReady && rootAvailable(check.rootPath, check.rootIdentity), dbForSmUpdate: db }
           : { mtimeMs: check.mtimeMs }),
         resolveSource: () => getOnlineMediaFilePaths(db, id, allowed),
-        checkAccess: () => assertCurrentAccess(req, id),
+        checkAccess: () => assertCurrentAccess(req, id, allowDeleted),
       });
     });
   }
@@ -340,6 +341,7 @@ export function registerMediaRoutes(
     const resolved = resolveOnlineInfo(req, reply);
     if (!resolved) return;
     const { id, info } = resolved;
+    const allowDeleted = info.deletedAt !== null;
     const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '原文件不存在');
     if (!absPath) return;
     return await sendCheckedFileStream(reply, absPath, {
@@ -347,14 +349,15 @@ export function registerMediaRoutes(
       libraryRoot: info.rootPath,
       cacheControl: 'private, no-cache',
       downloadFilename: isTruthyQueryFlag(req.query.download) ? info.filename : undefined,
-      checkAccess: () => assertCurrentAccess(req, id),
+      checkAccess: () => assertCurrentAccess(req, id, allowDeleted),
     });
   });
 
-  app.get<{ Params: { id: string }; Querystring: { transcode?: string; start?: string } }>('/api/media/:id/video', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { transcode?: string; start?: string; quality?: string } }>('/api/media/:id/video', async (req, reply) => {
     const resolved = resolveOnlineInfo(req, reply);
     if (!resolved) return;
     const { id, info } = resolved;
+    const allowDeleted = info.deletedAt !== null;
     const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.relPath, '视频文件不存在');
     if (!absPath) return;
     return await serveVideoOrLiveStream(req, reply, {
@@ -364,8 +367,9 @@ export function registerMediaRoutes(
       cacheControl: 'private, no-cache',
       libraryRoot: info.rootPath,
       transcode: isTruthyQueryFlag(req.query.transcode),
+      quality: parseVideoTranscodeQuality(req.query.quality),
       startSec: req.query.start ? Number(req.query.start) : undefined,
-      checkAccess: () => assertCurrentAccess(req, id),
+      checkAccess: () => assertCurrentAccess(req, id, allowDeleted),
     });
   });
 
@@ -373,6 +377,7 @@ export function registerMediaRoutes(
     const access = resolveMediaRequest(req, reply);
     if (!access) return;
     const { id, allowed, check } = access;
+    const allowDeleted = check.deletedAt !== null;
     if (check.mediaType !== 'video') return reply.code(400).send({ error: '仅视频支持动态悬停预览' });
 
     let previewPath = getVideoHoverPreviewPath(cfg, id);
@@ -385,13 +390,13 @@ export function registerMediaRoutes(
       if (!absPath) return;
       previewPath = await ensureVideoHoverPreview(cfg, id, absPath, info.durationMs, {
         libraryRoot: info.rootPath,
-        checkAccess: () => assertCurrentAccess(req, id),
+        checkAccess: () => assertCurrentAccess(req, id, allowDeleted),
       });
     } else {
       const now = new Date();
       fsPromises.utimes(previewPath, now, now).catch(() => {});
     }
-    return streamVideoRange(req, reply, previewPath, 'video/mp4', 'private, no-cache', undefined, () => assertCurrentAccess(req, id));
+    return streamVideoRange(req, reply, previewPath, 'video/mp4', 'private, no-cache', undefined, () => assertCurrentAccess(req, id, allowDeleted));
   });
 
   app.get<{ Params: { id: string }; Querystring: { download?: string; transcode?: string } }>(
@@ -400,6 +405,7 @@ export function registerMediaRoutes(
       const resolved = resolveOnlineInfo(req, reply, '该照片没有关联实况视频');
       if (!resolved) return;
       const { id, info } = resolved;
+      const allowDeleted = info.deletedAt !== null;
       const absPath = await resolveOnlineMediaFile(reply, info.rootPath, info.livePhotoRelPath!, '实况视频文件不存在');
       if (!absPath) return;
       return await serveVideoOrLiveStream(req, reply, {
@@ -410,7 +416,7 @@ export function registerMediaRoutes(
         libraryRoot: info.rootPath,
         transcode: isTruthyQueryFlag(req.query.transcode),
         downloadFilename: isTruthyQueryFlag(req.query.download) ? path.basename(info.livePhotoRelPath!) : undefined,
-        checkAccess: () => assertCurrentAccess(req, id),
+        checkAccess: () => assertCurrentAccess(req, id, allowDeleted),
       });
     },
   );
@@ -418,10 +424,11 @@ export function registerMediaRoutes(
   app.get<{ Params: { id: string } }>('/api/media/:id/live-bundle', async (req, reply) => {
     const resolved = resolveOnlineInfo(req, reply, '该照片不是实况照片或缺少关联视频');
     if (!resolved) return;
+    const allowDeleted = resolved.info.deletedAt !== null;
     return await serveLivePhotoBundle(reply, {
       id: resolved.id,
       info: resolved.info,
-      checkAccess: () => assertCurrentAccess(req, resolved.id),
+      checkAccess: () => assertCurrentAccess(req, resolved.id, allowDeleted),
     });
   });
 
@@ -769,54 +776,76 @@ export function registerMediaRoutes(
     for (const row of rows) purgingIds.add(toNumber(row.id));
     try {
       const errors: string[] = [];
-      type Part = { key: string; path: string; size: number; hash: string; root: string; volume: unknown };
+      type Part = { key: string; path: string; size: number; hash: string; revision: string; root: string; volume: unknown; mediaIds: number[] };
       const pending = new Map<number, Part[]>();
-      const received = db.prepare('SELECT 1 FROM purge_receipts WHERE media_id = ? AND rel_path = ?');
       const proof = db.prepare('SELECT * FROM trash_fingerprints WHERE media_id=?');
       for (const row of rows) {
         const id = toNumber(row.id);
+        assertCurrentAccess(req, id, true);
         try {
           const snapshot = proof.get(id);
           if (snapshot?.detached) {
             pending.set(id, []);
             continue;
           }
+          if (snapshot && Boolean(row.live_photo_rel_path) !== Boolean(snapshot.had_motion)) {
+            throw new Error('实况配对发生变化，已保留文件');
+          }
+          const root = String(row.root_path);
+          if (!rootAvailable(root, row.root_identity)) throw new Error('图库原磁盘未连接');
+          const primaryAbs = resolveSafeMediaPath(root, String(row.rel_path));
+          const motionAbs = row.live_photo_rel_path ? resolveSafeMediaPath(root, String(row.live_photo_rel_path)) : null;
+          const primaryExists = fs.existsSync(primaryAbs);
+          const motionExists = motionAbs ? fs.existsSync(motionAbs) : false;
+          // If neither the primary file nor its Live Photo companion exists on this online volume,
+          // purging only cleans the orphaned catalog row and never deletes any file on disk.
+          if (!primaryExists && !motionExists) {
+            pending.set(id, []);
+            continue;
+          }
           if (!snapshot || !snapshot.primary_hash || (snapshot.had_motion && !snapshot.motion_hash)) {
             throw new Error('缺少删除时的原件校验记录，请先还原、核对原件后再移入回收站');
           }
-          if (Boolean(row.live_photo_rel_path) !== Boolean(snapshot.had_motion)) throw new Error('实况配对发生变化，已保留文件');
-          const root = String(row.root_path);
-          if (!rootAvailable(root, row.root_identity)) throw new Error('图库原磁盘未连接');
           const parts: Part[] = [];
-          for (const [rel, expected] of [[row.rel_path, snapshot.primary_hash], [row.live_photo_rel_path, snapshot.motion_hash]]) {
-            if (!rel) continue;
-            const abs = resolveSafeMediaPath(root, String(rel));
-            if (!fs.existsSync(abs)) {
-              void received;
-              continue;
-            }
+          for (const [abs, exists, expected] of [
+            [primaryAbs, primaryExists, snapshot.primary_hash] as const,
+            ...(motionAbs ? [[motionAbs, motionExists, snapshot.motion_hash] as const] : []),
+          ]) {
+            if (!exists) continue;
             const canonical = await fsPromises.realpath(abs);
             const { stat, hash } = await fileIdentity(abs);
             if (hash !== expected) {
               db.prepare('UPDATE trash_fingerprints SET primary_stamp=NULL,motion_stamp=NULL WHERE media_id=?').run(id);
               throw new Error('原位置文件内容已改变，已保留文件，请重新扫描图库');
             }
-            parts.push({ key: canonical, path: abs, size: Number(stat.size), hash, root, volume: row.root_identity });
+            parts.push({ key: canonical, path: abs, size: Number(stat.size), hash, revision: fileRevision(stat), root, volume: row.root_identity, mediaIds: [id] });
           }
           pending.set(id, parts);
         } catch (err) {
+          if (err instanceof UnsafePathError) throw err;
           errors.push(`${row.rel_path}: ${(err as Error).message}`);
         }
       }
       const hasKeeper = retainedFileLookup(db, new Set(pending.keys()));
       const files = new Map<string, Part>();
       for (const parts of pending.values()) {
-        for (const part of parts) if (!files.has(part.key) && !hasKeeper(part.key)) files.set(part.key, part);
+        for (const part of parts) {
+          if (hasKeeper(part.key)) continue;
+          const existing = files.get(part.key);
+          if (existing) existing.mediaIds.push(...part.mediaIds);
+          else files.set(part.key, part);
+        }
       }
       const result = await scanner.withWatchSuppressed(involvedLibIds, () =>
         moveFilesToOsTrash(Array.from(files.values(), (f) => f.path), allowedRoots, async (file) => {
           const part = files.get(await fsPromises.realpath(file));
-          if (!part || !rootAvailable(part.root, part.volume) || (await fileIdentity(file)).hash !== part.hash) {
+          if (!part) throw new Error('文件身份已改变，已停止清理');
+          for (const mid of part.mediaIds) assertCurrentAccess(req, mid, true);
+          if (!rootAvailable(part.root, part.volume)) throw new Error('文件身份已改变，已停止清理');
+          const st = await fsPromises.lstat(file, { bigint: true });
+          const unchangedByRevision =
+            st.isFile() && st.nlink === 1n && st.mtimeNs % 1_000_000n !== 0n && fileRevision(st) === part.revision;
+          if (!unchangedByRevision && (await fileIdentity(file)).hash !== part.hash) {
             throw new Error('文件身份已改变，已停止清理');
           }
         }),
@@ -840,26 +869,31 @@ export function registerMediaRoutes(
 
       if (purgedIds.length > 0) {
         const faceIdsByMedia = new Map<number, number[]>();
+        const deletedIds: number[] = [];
         withTransaction(db, () => {
           const selFaces = db.prepare('SELECT id FROM media_faces WHERE media_id = ?');
           const delMedia = db.prepare('DELETE FROM media WHERE id = ?');
           const delFts = db.prepare('DELETE FROM media_fts WHERE rowid = ?');
           for (const id of purgedIds) {
+            assertCurrentAccess(req, id, true);
             const fids = (selFaces.all(id) as Array<{ id: number | bigint }>).map((r) => toNumber(r.id));
             if (fids.length > 0) faceIdsByMedia.set(id, fids);
             delFts.run(id);
             delMedia.run(id);
+            deletedIds.push(id);
           }
           reconcilePeopleIntegrity(db);
         });
-        ai?.removeMediaVectors(purgedIds);
-        await Promise.all(purgedIds.map((id) => deleteCachedThumbs(cfg, id, faceIdsByMedia.get(id) ?? [])));
+        ai?.removeMediaVectors(deletedIds);
+        await Promise.all(deletedIds.map((id) => deleteCachedThumbs(cfg, id, faceIdsByMedia.get(id) ?? [])));
       }
 
       await cleanupEmptyDeletedFoldersAfterPurge(db, scanner, involvedLibIds);
       invalidateFolderTreeCache();
 
       return { purgedCount: purgedIds.length, freedBytes, errors };
+    } catch (err) {
+      return sendRouteError(reply, err);
     } finally {
       purgingIds.clear();
     }
@@ -1181,7 +1215,28 @@ export function registerMediaRoutes(
       return reply.code(403).send({ error: '原片备份位于无权访问或未解锁的文件夹' });
     }
     return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath), original.backupFile], async () => {
+      const prevEditRow = db.prepare('SELECT backup_library_id, backup_rel_path FROM edit_originals WHERE media_id = ?').get(id) as
+        | { backup_library_id: number | bigint; backup_rel_path: string }
+        | undefined;
       const rev = await revertPhotoToOriginal(absPath, info.ext, original);
+      const markSuperseded = (libId: number, libRoot: string, relDir: string) => {
+        const cleanDir = relDir.split(path.sep).join('/').replace(/^\/+|\/+$/g, '');
+        if (!cleanDir) return;
+        const st = fs.lstatSync(path.join(libRoot, cleanDir), { bigint: true, throwIfNoEntry: false });
+        if (st?.isDirectory()) {
+          db.prepare('INSERT OR REPLACE INTO superseded_edits VALUES (?, ?, ?)').run(libId, cleanDir, fileRevision(st));
+        }
+      };
+      if (prevEditRow) {
+        const bLibId = toNumber(prevEditRow.backup_library_id);
+        const bLibRow = db.prepare('SELECT root_path FROM libraries WHERE id = ?').get(bLibId) as { root_path: string } | undefined;
+        if (bLibRow) markSuperseded(bLibId, bLibRow.root_path, path.posix.dirname(String(prevEditRow.backup_rel_path)));
+      }
+      if (rev.displacedRelDir) {
+        const parentRel = path.posix.dirname(info.relPath);
+        const displacedFromRoot = parentRel === '.' ? rev.displacedRelDir : path.posix.join(parentRel, rev.displacedRelDir);
+        markSuperseded(info.libraryId, info.rootPath, displacedFromRoot);
+      }
       db.prepare('DELETE FROM edit_originals WHERE media_id = ?').run(id);
       await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rev, fullHash: original.originalHash } }, ai);
       return { ok: true, media: getMediaDetail(db, id, allowed)! };

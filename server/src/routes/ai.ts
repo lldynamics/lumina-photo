@@ -107,7 +107,8 @@ export function registerAiRoutes(
 
     sse.sendEvent('status', redactStatus(req, initial));
     unsubscribe = ai.onStatusChange((status) => {
-      sse.sendEvent('status', redactStatus(req, allowed ? ai.getStatus(allowed) : status));
+      const anyRunning = status.tasks.clip.running || status.tasks.face.running || status.tasks.ocr.running;
+      sse.sendEvent('status', redactStatus(req, allowed ? ai.getStatus(allowed, { allowStaleMs: anyRunning ? 4000 : 0 }) : status));
     });
   });
 
@@ -173,7 +174,7 @@ export function registerAiRoutes(
   app.post<{ Body: { threshold?: number } }>('/api/people/recluster', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可执行全库人物重新聚类')) return;
     const threshold = typeof req.body?.threshold === 'number' ? req.body.threshold : undefined;
-    return { ...ai.reclusterUnnamedFaces(threshold), people: ai.getPeople(false, null, getUnlockedFolderKeys(req)) };
+    return { ...(await ai.reclusterUnnamedFaces(threshold)), people: ai.getPeople(false, null, getUnlockedFolderKeys(req)) };
   });
 
   app.get<{ Params: { faceId: string } }>('/api/faces/:faceId/thumb', async (req, reply) => {

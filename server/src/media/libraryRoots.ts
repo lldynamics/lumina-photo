@@ -129,7 +129,7 @@ function refreshLinuxNonBlockAsync(root: string, device: bigint, expectedMount: 
         return;
       }
       linuxBootId ??= fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-      const volume = ['ef53', '58465342', '9123683e'].includes(type.toLowerCase()) && !/^0+$/.test(id)
+      const volume = ['ef53', '58465342', '9123683e', '2fc12fc1'].includes(type.toLowerCase()) && !/^0+$/.test(id)
         ? `fsid-${type}-${id}` : `mount-${linuxBootId}-${mountId}-${id}`;
       const now = Date.now();
       linuxDevices.set(device, {
@@ -180,9 +180,9 @@ function linuxVolume(root: string, device: bigint) {
     const [type, id] = execFileSync('/usr/bin/stat', ['-f', '-c', '%t %i', '/proc/self/fd/3'],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore', fd], timeout: 2000 }).trim().split(/\s+/);
     if (!/^[0-9a-f]+$/i.test(type) || !/^[0-9a-f]+$/i.test(id)) throw new Error('无法确认文件系统');
-    // ext, XFS and Btrfs derive f_fsid from their on-disk filesystem identifiers.
+    // ext, XFS, Btrfs and OpenZFS derive f_fsid from their persistent filesystem/dataset identifiers.
     linuxBootId ??= fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-    const volume = ['ef53', '58465342', '9123683e'].includes(type.toLowerCase()) && !/^0+$/.test(id)
+    const volume = ['ef53', '58465342', '9123683e', '2fc12fc1'].includes(type.toLowerCase()) && !/^0+$/.test(id)
       ? `fsid-${type}-${id}` : `mount-${linuxBootId}-${sequence ?? mountId}-${id}`;
     const entry = {
       mount,

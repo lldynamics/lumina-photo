@@ -20,7 +20,15 @@ import { FolderPrivacyUnavailableError, isPathCoveredByRule, listFolderPrivacyRu
 import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFile } from './formats.js';
 import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { appStorageExclusion, resolveSafeMediaPath } from './osTrash.js';
-import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
+import {
+  COMPLETE_QUICK_HASH_MAX_BYTES,
+  computeQuickHash,
+  fileIdentity,
+  fileKeyIno,
+  fileMtimeMs,
+  fileRevision,
+  fileRevisionIgnoringDev,
+} from './hash.js';
 import {
   computeThumbDHash,
   deleteCachedThumbs,
@@ -106,6 +114,16 @@ function isConfirmedAbsent(file: string): boolean {
   }
 }
 
+async function isConfirmedAbsentAsync(file: string): Promise<boolean> {
+  try {
+    await fsPromises.lstat(file);
+    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
 function isSubdirIgnored(name: string): boolean {
   if (!name) return true;
   if (name.startsWith('.')) return true;
@@ -139,7 +157,15 @@ export class ScanManager extends EventEmitter {
   private watchedRoots = new Map<number, { path: string; attachment: string | null }>();
   private watchWarnings = new Map<number, string>();
   private watchRetryAt = new Map<number, number>();
+  private watchRetryCount = new Map<number, number>();
+  private inFlightScanAndWatch = new Set<number>();
+  private pendingFullScans = new Map<number, Promise<void>>();
+  private activeScans = 0;
+  private thumbPauseCount = 0;
+  private thumbResumeNeeded = false;
+  private nonLivePairCache = new Set<string>();
   private mountTimer?: NodeJS.Timeout;
+  private periodicScanTimer?: NodeJS.Timeout;
   private rescanTimers = new Map<number, NodeJS.Timeout>();
   private suppressedUntil = new Map<number, number>();
   private activeSuppressions = new Map<number, number>();
@@ -359,20 +385,51 @@ export class ScanManager extends EventEmitter {
     libraryId: number,
     opts?: ScanOptions,
   ): Promise<void> {
-    const task = this.scanQueue.then(async () => {
+    const isPlainFullScan =
+      !opts?.changedPaths && !opts?.beforeScan && !opts?.forcePrune && !opts?.verifyIndex;
+    if (isPlainFullScan) {
+      const existing = this.pendingFullScans.get(libraryId);
+      if (existing) return existing;
+    }
+    let task!: Promise<void>;
+    task = this.scanQueue.then(async () => {
+      if (isPlainFullScan && this.pendingFullScans.get(libraryId) === task) {
+        this.pendingFullScans.delete(libraryId);
+      }
       if (await diskSpace(this.cfg).check() === 'blocked') {
         this.deferredScans.add(libraryId);
         return;
       }
       if (opts?.beforeScan && !await opts.beforeScan()) return;
-      return this.runLibraryScan(libraryId, opts);
+      this.activeScans++;
+      try {
+        return await this.runLibraryScan(libraryId, opts);
+      } finally {
+        this.activeScans = Math.max(0, this.activeScans - 1);
+        if (this.activeScans === 0 && !this.thumbnailJob && this.state.status === 'scanning') {
+          this.state = { ...this.state, status: 'idle', libraryId: null, libraryName: null, currentFile: null };
+          this.currentFileContext = null;
+          this.emitProgress(true);
+        }
+      }
     });
+    if (isPlainFullScan) {
+      this.pendingFullScans.set(libraryId, task);
+    }
     this.scanQueue = task.catch((err) => {
+      if (isPlainFullScan && this.pendingFullScans.get(libraryId) === task) {
+        this.pendingFullScans.delete(libraryId);
+      }
       if (isDiskFull(err)) {
         diskSpace(this.cfg).reportFull();
         this.deferredScans.add(libraryId);
       }
-      this.state = { ...this.state, status: 'idle', currentFile: null, message: '扫描未完成，请稍后重试' };
+      this.state = {
+        ...this.state,
+        status: this.thumbnailJob ? 'thumbnails' : 'idle',
+        currentFile: null,
+        message: '扫描未完成，请稍后重试',
+      };
       this.currentFileContext = null;
       this.emitProgress(true);
       console.error(`[scanner] Library ${libraryId} scan failed:`, err);
@@ -399,6 +456,21 @@ export class ScanManager extends EventEmitter {
       const id = toNumber(l.id);
       this.watchLibrary(id, String(l.root_path));
     }
+    if (this.cfg.scanIntervalMin > 0 && !this.periodicScanTimer) {
+      const intervalMs = this.cfg.scanIntervalMin * 60_000;
+      this.periodicScanTimer = setInterval(() => {
+        if (
+          this.stopping ||
+          this.activeScans > 0 ||
+          Boolean(this.thumbnailJob) ||
+          this.state.status !== 'idle' ||
+          diskSpace(this.cfg).blocked
+        ) {
+          return;
+        }
+        void this.queueAllLibrariesScan().catch(() => {});
+      }, intervalMs).unref();
+    }
   }
 
   watchLibrary(libraryId: number, rootPath: string): void {
@@ -410,13 +482,23 @@ export class ScanManager extends EventEmitter {
         for (const [id, watched] of this.watchedRoots) {
           const current = rootAttachment(watched.path);
           if (current === watched.attachment) {
-            if (current && !this.watchers.has(id) && (this.watchRetryAt.get(id) ?? 0) <= Date.now()) {
-              this.watchRetryAt.set(id, Date.now() + 30_000);
+            if (
+              current &&
+              !this.watchers.has(id) &&
+              !this.inFlightScanAndWatch.has(id) &&
+              (this.watchRetryAt.get(id) ?? 0) <= Date.now()
+            ) {
+              const attempt = (this.watchRetryCount.get(id) ?? 0) + 1;
+              this.watchRetryCount.set(id, attempt);
+              const delayMs = Math.min(30 * 60_000, 30_000 * (2 ** Math.min(attempt - 1, 6)));
+              this.watchRetryAt.set(id, Date.now() + delayMs);
               this.scanAndWatch(id, watched);
             }
             continue;
           }
           watched.attachment = current;
+          this.watchRetryAt.delete(id);
+          this.watchRetryCount.delete(id);
           invalidateFolderTreeCache(watched.path);
           void this.closeWatcher(id);
           if (current) this.scanAndWatch(id, watched);
@@ -430,12 +512,16 @@ export class ScanManager extends EventEmitter {
   }
 
   private scanAndWatch(id: number, root: { path: string; attachment: string | null }): void {
+    if (this.inFlightScanAndWatch.has(id)) return;
+    this.inFlightScanAndWatch.add(id);
     const attachment = root.attachment;
     void this.queueLibraryScan(id).then(() => {
       if (this.watchedRoots.get(id) !== root || root.attachment !== attachment) return;
       const library = this.db.prepare('SELECT root_identity FROM libraries WHERE id = ?').get(id);
       if (rootAvailable(root.path, library?.root_identity)) this.openWatcher(id, root.path);
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      this.inFlightScanAndWatch.delete(id);
+    });
   }
 
   private openWatcher(libraryId: number, rootPath: string): void {
@@ -444,11 +530,15 @@ export class ScanManager extends EventEmitter {
       if (this.watchers.get(libraryId) !== watcher) return;
       if (this.watchWarnings.delete(libraryId)) this.emitProgress(true);
       this.watchRetryAt.delete(libraryId);
+      this.watchRetryCount.delete(libraryId);
     };
     const failed = (err: unknown) => {
       console.warn(`[watcher] Library ${libraryId} warning:`, err);
-      this.watchWarnings.set(libraryId, '自动监听异常，正在定期重试并补扫；也可手动扫描');
-      this.watchRetryAt.set(libraryId, Date.now() + 30_000);
+      this.watchWarnings.set(libraryId, '自动监听异常，正在定期重试；也可手动扫描');
+      const attempt = (this.watchRetryCount.get(libraryId) ?? 0) + 1;
+      this.watchRetryCount.set(libraryId, attempt);
+      const delayMs = Math.min(30 * 60_000, 30_000 * (2 ** Math.min(attempt - 1, 6)));
+      this.watchRetryAt.set(libraryId, Date.now() + delayMs);
       this.emitProgress(true);
     };
     try {
@@ -523,6 +613,8 @@ export class ScanManager extends EventEmitter {
   async unwatchLibrary(libraryId: number): Promise<void> {
     this.watchedRoots.delete(libraryId);
     this.watchRetryAt.delete(libraryId);
+    this.watchRetryCount.delete(libraryId);
+    this.inFlightScanAndWatch.delete(libraryId);
     if (this.watchWarnings.delete(libraryId)) this.emitProgress(true);
     if (this.watchedRoots.size === 0) {
       clearInterval(this.mountTimer);
@@ -550,9 +642,14 @@ export class ScanManager extends EventEmitter {
     this.deferredScans.clear();
     clearInterval(this.mountTimer);
     this.mountTimer = undefined;
+    clearInterval(this.periodicScanTimer);
+    this.periodicScanTimer = undefined;
     this.watchedRoots.clear();
     this.watchWarnings.clear();
     this.watchRetryAt.clear();
+    this.watchRetryCount.clear();
+    this.inFlightScanAndWatch.clear();
+    this.pendingFullScans.clear();
     for (const timer of this.rescanTimers.values()) {
       clearTimeout(timer);
     }
@@ -704,36 +801,72 @@ export class ScanManager extends EventEmitter {
       byStem.set(f.stemLower, list);
     }
 
-    const result: PairedDiscoveredFile[] = [];
-    const consumedVideos = new Set<string>();
+    const candidates: Array<{
+      photo: DiscoveredFile;
+      mov: DiscoveredFile;
+      independentMovie: ExistingMediaSummary | undefined;
+      known: string | null;
+      negCacheKey: string;
+    }> = [];
 
     for (const group of byStem.values()) {
       if (group.length < 2) continue;
       const pair = livePairCandidates(group, photo => existingMap.get(photo.relPath)?.livePhotoRelPath);
       if (!pair) continue;
       const { photo, mov } = pair;
-
       const prev = existingMap.get(photo.relPath);
       if (prev?.liveSplit) continue;
       const independentMovie = prev?.livePhotoRelPath !== mov.relPath ? existingMap.get(mov.relPath) : undefined;
       if (independentMovie && !canAbsorbMovie(independentMovie.id)) continue;
+      const photoKeyMatches =
+        prev?.fileKey === `${photo.stat.dev}:${photo.stat.ino}` ||
+        (fileKeyIno(prev?.fileKey) === String(photo.stat.ino) && prev?.fileSize === Number(photo.stat.size));
       const known = prev?.livePhotoRelPath === mov.relPath && prev.livePhotoSize === Number(mov.stat.size) &&
-        prev.mtimeMs === Math.round(fileMtimeMs(photo.stat)) && prev.fileKey === `${photo.stat.dev}:${photo.stat.ino}` &&
+        prev.mtimeMs === Math.round(fileMtimeMs(photo.stat)) && photoKeyMatches &&
         prev.motionMtime === fileMtimeMs(mov.stat) ? prev.motionHash : null;
-      if (!known && !await isLikelyLivePhotoPair(photo.absPath, mov.absPath)) continue;
-      let motionHash = known;
+      const negCacheKey = `${photo.absPath}\0${fileRevision(photo.stat)}\0${fileRevision(mov.stat)}`;
+      if (!known && this.nonLivePairCache.has(negCacheKey)) continue;
+      candidates.push({ photo, mov, independentMovie, known, negCacheKey });
+    }
+
+    const probed = await mapWithConcurrency(candidates, Math.min(4, this.cfg.scanConcurrency), async (c) => {
+      if (this.stopping) return null;
+      if (!c.known) {
+        const isPair = await isLikelyLivePhotoPair(c.photo.absPath, c.mov.absPath);
+        if (!isPair) {
+          this.nonLivePairCache.add(c.negCacheKey);
+          if (this.nonLivePairCache.size > 20_000) {
+            const oldest = this.nonLivePairCache.values().next().value;
+            if (oldest !== undefined) this.nonLivePairCache.delete(oldest);
+          }
+          return null;
+        }
+      }
+      let motionHash = c.known;
       if (!motionHash) {
-        const identity = await fileIdentity(mov.absPath).catch(() => null);
-        if (!identity || fileRevision(identity.stat) !== fileRevision(mov.stat)) continue;
+        const identity = await fileIdentity(c.mov.absPath).catch(() => null);
+        if (!identity || fileRevision(identity.stat) !== fileRevision(c.mov.stat)) return null;
         motionHash = identity.hash;
       }
-      if (independentMovie) {
-        pendingPairs.push({ photo, movie: mov, movieId: independentMovie.id, motionHash });
+      return { ...c, motionHash };
+    });
+
+    const result: PairedDiscoveredFile[] = [];
+    const consumedVideos = new Set<string>();
+    for (const matched of probed) {
+      if (!matched) continue;
+      if (matched.independentMovie) {
+        pendingPairs.push({ photo: matched.photo, movie: matched.mov, movieId: matched.independentMovie.id, motionHash: matched.motionHash });
         continue;
       }
-      consumedVideos.add(mov.relPath);
-      result.push({ ...photo, livePhotoRelPath: mov.relPath, livePhotoSize: Number(mov.stat.size),
-        motionHash, motionMtime: fileMtimeMs(mov.stat) });
+      consumedVideos.add(matched.mov.relPath);
+      result.push({
+        ...matched.photo,
+        livePhotoRelPath: matched.mov.relPath,
+        livePhotoSize: Number(matched.mov.stat.size),
+        motionHash: matched.motionHash,
+        motionMtime: fileMtimeMs(matched.mov.stat),
+      });
     }
 
     const pairedRelPaths = new Set(result.map((r) => r.relPath));
@@ -1057,11 +1190,23 @@ export class ScanManager extends EventEmitter {
               ? prev.fileRevision === revision
               : prev.mtimeMs === mtimeMs && prev.fileKey === fileKey &&
                 Number(f.stat.ctimeMs) <= originalIndexTime;
-            if (!samePrimary && prev.fullHash) {
+            const devOnlyChanged =
+              !samePrimary &&
+              prev.fileRevision !== null &&
+              fileRevisionIgnoringDev(prev.fileRevision) === fileRevisionIgnoringDev(revision);
+            if (devOnlyChanged) {
+              samePrimary = prev.quickHash
+                ? (await computeQuickHash(f.absPath, prev.fileSize).catch(() => null)) === prev.quickHash
+                : true;
+            } else if (!samePrimary && prev.fullHash) {
               const identity = await fileIdentity(f.absPath).catch(() => null);
               samePrimary = identity !== null && fileRevision(identity.stat) === revision &&
                 identity.hash === prev.fullHash;
-            } else if (!samePrimary && prev.quickHash && Number(f.stat.size) <= COMPLETE_QUICK_HASH_MAX_BYTES) {
+            } else if (
+              !samePrimary &&
+              prev.quickHash &&
+              (Number(f.stat.size) <= COMPLETE_QUICK_HASH_MAX_BYTES || (reconnect && prev.mtimeMs === mtimeMs))
+            ) {
               samePrimary = await computeQuickHash(f.absPath, Number(f.stat.size)).catch(() => null) === prev.quickHash;
             }
             if (samePrimary && prev.fileRevision !== revision) {
@@ -1198,7 +1343,7 @@ export class ScanManager extends EventEmitter {
         const key = `${file.stat.dev}:${file.stat.ino}`;
         incomingFileKeys.set(key, (incomingFileKeys.get(key) ?? 0) + 1);
       }
-      const moves = new Map<number, { file: PairedDiscoveredFile; occupant: number | null; hash: string }>();
+      const moveCandidates: Array<{ previous: ExistingMediaSummary; file: PairedDiscoveredFile; existingId: number | null }> = [];
       for (const { existingId, file, precomputedQuickHash: quick } of incoming) {
         if (!quick) continue;
         const candidates = missingBySignature.get(`${Number(file.stat.size)}:${quick}`);
@@ -1214,10 +1359,23 @@ export class ScanManager extends EventEmitter {
         const sameFile = file.stat.ino !== 0n && previous.fileKey === `${file.stat.dev}:${file.stat.ino}`;
         // When a path was reused, require stronger evidence than two sampled blocks.
         if (!sameFile && !previous.fullHash && Number(file.stat.size) > COMPLETE_QUICK_HASH_MAX_BYTES) continue;
-        const identity = await fileIdentity(file.absPath).catch(() => null);
-        if (!identity || (previous.fullHash && previous.fullHash !== identity.hash) ||
-            fileRevision(identity.stat) !== fileRevision(file.stat)) continue;
-        moves.set(previous.id, { file, occupant: existingId, hash: identity.hash });
+        moveCandidates.push({ previous, file, existingId });
+      }
+      const verifiedMoves = await mapWithConcurrency(
+        moveCandidates,
+        Math.min(6, this.cfg.scanConcurrency),
+        async ({ previous, file, existingId }) => {
+          if (this.stopping) return null;
+          const identity = await fileIdentity(file.absPath).catch(() => null);
+          if (!identity || (previous.fullHash && previous.fullHash !== identity.hash) ||
+              fileRevision(identity.stat) !== fileRevision(file.stat)) return null;
+          return { id: previous.id, file, occupant: existingId, hash: identity.hash };
+        },
+      );
+      if (this.stopping) return;
+      const moves = new Map<number, { file: PairedDiscoveredFile; occupant: number | null; hash: string }>();
+      for (const vm of verifiedMoves) {
+        if (vm) moves.set(vm.id, { file: vm.file, occupant: vm.occupant, hash: vm.hash });
       }
       // Only release an occupied path when its owner has a verified destination too.
       let removed;
@@ -1245,28 +1403,48 @@ export class ScanManager extends EventEmitter {
           this.emitProgress(true);
           return;
         }
-        const nowIso = new Date().toISOString();
-        withTransaction(this.db, () => {
-          const stage = this.db.prepare('UPDATE media SET rel_path=? WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL');
-          for (const [id, { file }] of moves) {
-            const previous = existingRowsById.get(id)!;
-            const st = fs.lstatSync(file.absPath, { bigint: true });
-            if (!st.isFile() || fileRevision(st) !== fileRevision(file.stat) ||
-                stage.run(`.lumina-detached/scan-${id}`, id, libraryId, previous.relPath).changes !== 1) {
-              throw new Error('扫描期间文件发生变化，请重新扫描');
+        // Verify moved files asynchronously outside SQLite's BEGIN IMMEDIATE transaction so NAS stat latency never blocks DB writes.
+        const moveEntries = [...moves.entries()];
+        const moveStats = await mapWithConcurrency(moveEntries, 16, async ([id, entry]) => {
+          const st = await fsPromises.lstat(entry.file.absPath, { bigint: true }).catch(() => null);
+          return st?.isFile() && fileRevision(st) === fileRevision(entry.file.stat) ? id : null;
+        });
+        const intactIds = new Set(moveStats.filter((id): id is number => id !== null));
+        for (const [id] of moveEntries) {
+          if (!intactIds.has(id)) moves.delete(id);
+        }
+        let pruned;
+        do {
+          pruned = false;
+          for (const [id, move] of moves) {
+            if (move.occupant !== null && !moves.has(move.occupant)) {
+              moves.delete(id);
+              pruned = true;
             }
           }
-          for (const [id, { file: f, hash }] of moves) {
-            relocateStmt.run(f.relPath, f.folderPath, f.filename, Math.round(fileMtimeMs(f.stat)),
-              f.livePhotoRelPath, f.livePhotoSize, f.classified.isScreenshot ? 1 : 0, nowIso,
-              hash, `${f.stat.dev}:${f.stat.ino}`, fileRevision(f.stat), id);
-            missingById.delete(id);
-            if (!f.livePhotoRelPath) this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(id);
-            if (f.folderPath) clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
-          }
-          syncMediaFtsBatch(this.db, [...moves.keys()]);
-        });
-        this.state.relocatedFiles = (this.state.relocatedFiles ?? 0) + moves.size;
+        } while (pruned);
+        if (moves.size) {
+          const nowIso = new Date().toISOString();
+          withTransaction(this.db, () => {
+            const stage = this.db.prepare('UPDATE media SET rel_path=? WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL');
+            for (const [id] of moves) {
+              const previous = existingRowsById.get(id)!;
+              if (stage.run(`.lumina-detached/scan-${id}`, id, libraryId, previous.relPath).changes !== 1) {
+                throw new Error('扫描期间文件发生变化，请重新扫描');
+              }
+            }
+            for (const [id, { file: f, hash }] of moves) {
+              relocateStmt.run(f.relPath, f.folderPath, f.filename, Math.round(fileMtimeMs(f.stat)),
+                f.livePhotoRelPath, f.livePhotoSize, f.classified.isScreenshot ? 1 : 0, nowIso,
+                hash, `${f.stat.dev}:${f.stat.ino}`, fileRevision(f.stat), id);
+              missingById.delete(id);
+              if (!f.livePhotoRelPath) this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(id);
+              if (f.folderPath) clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
+            }
+            syncMediaFtsBatch(this.db, [...moves.keys()]);
+          });
+          this.state.relocatedFiles = (this.state.relocatedFiles ?? 0) + moves.size;
+        }
       }
       const destinations = new Set([...moves.values()].map(move => move.file.relPath));
       for (const item of incoming) {
@@ -1347,6 +1525,16 @@ export class ScanManager extends EventEmitter {
 
       if (this.timelineRead) await this.yieldToTimelineRead(this.timelineRead);
       if (this.stopping) return;
+      // Stat files asynchronously outside the SQLite write transaction so slow NAS/SMB mounts never lock the DB.
+      const verifiedExtracted = (
+        await mapWithConcurrency(extracted, 16, async (entry) => {
+          const f = entry.item.file;
+          const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
+          const revision = fileRevision(f.stat);
+          return current?.isFile() && fileRevision(current) === revision ? { ...entry, revision } : null;
+        })
+      ).filter((e): e is NonNullable<typeof e> => e !== null);
+
       const nowIso = new Date().toISOString();
       const updatedExistingIds: number[] = [];
       const insertedIds: number[] = [];
@@ -1371,11 +1559,8 @@ export class ScanManager extends EventEmitter {
           `,
         );
 
-        for (const { item, quickHash, meta } of extracted) {
+        for (const { item, quickHash, meta, revision } of verifiedExtracted) {
           const f = item.file;
-          const current = fs.lstatSync(f.absPath, { bigint: true, throwIfNoEntry: false });
-          const revision = fileRevision(f.stat);
-          if (!current?.isFile() || fileRevision(current) !== revision) continue;
           const mtimeMs = Math.round(fileMtimeMs(f.stat));
           if (item.existingId === null) {
             insertedIds.push(
@@ -1526,6 +1711,14 @@ export class ScanManager extends EventEmitter {
     let missingCount = 0;
     // Folder transfers may temporarily hide the source while its catalog path is still current.
     if (missingById.size > 0 && !this.activeSuppressions.has(libraryId)) {
+      // Check missing files asynchronously in parallel outside SQLite's write lock, then commit in bounded chunks.
+      const missingRows = Array.from(missingById.values());
+      const confirmedMissing = (
+        await mapWithConcurrency(missingRows, 16, async (row) =>
+          (await isConfirmedAbsentAsync(path.join(rootPath, row.relPath))) ? row : null,
+        )
+      ).filter((r): r is ExistingMediaSummary => r !== null);
+
       const unchanged = this.db.prepare(`SELECT 1 FROM media
         WHERE id = ? AND library_id = ? AND rel_path = ? AND file_size = ? AND mtime_ms = ?
           AND updated_at = ? AND deleted_at IS ? AND missing_since IS ?`);
@@ -1534,27 +1727,33 @@ export class ScanManager extends EventEmitter {
       const delStmt = this.db.prepare('DELETE FROM media WHERE id = ?');
       const delFtsStmt = this.db.prepare('DELETE FROM media_fts WHERE rowid = ?');
       const now = new Date().toISOString();
-      withTransaction(this.db, () => {
-        for (const row of missingById.values()) {
-          // The disk walk yielded to file and curation operations. Check the exact
-          // catalog revision inside the same transaction as the mark or deletion.
-          if (!unchanged.get(row.id, libraryId, row.relPath, row.fileSize, row.mtimeMs,
-            row.updatedAt, row.deletedAt, row.missingSince)) continue;
-          if (!isConfirmedAbsent(path.join(rootPath, row.relPath))) continue;
+      const MISSING_TX_CHUNK = 200;
+      for (let off = 0; off < confirmedMissing.length; off += MISSING_TX_CHUNK) {
+        if (!stillMounted()) break;
+        const chunk = confirmedMissing.slice(off, off + MISSING_TX_CHUNK);
+        withTransaction(this.db, () => {
+          let chunkPruned = 0;
+          for (const row of chunk) {
+            // The disk walk yielded to file and curation operations. Check the exact
+            // catalog revision inside the same transaction as the mark or deletion.
+            if (!unchanged.get(row.id, libraryId, row.relPath, row.fileSize, row.mtimeMs,
+              row.updatedAt, row.deletedAt, row.missingSince)) continue;
 
-          if (!canPrune || row.missingSince === null) {
-            if (row.missingSince === null) mark.run(now, row.id);
-            missingCount++;
-            continue;
+            if (!canPrune || row.missingSince === null) {
+              if (row.missingSince === null) mark.run(now, row.id);
+              missingCount++;
+              continue;
+            }
+
+            const faceIds = selFaceIdsStmt.all(row.id).map((face) => toNumber(face.id));
+            if (!delStmt.run(row.id).changes) continue;
+            delFtsStmt.run(row.id);
+            prunedFaceIdsByMedia.set(row.id, faceIds);
+            chunkPruned++;
           }
-
-          const faceIds = selFaceIdsStmt.all(row.id).map((face) => toNumber(face.id));
-          if (!delStmt.run(row.id).changes) continue;
-          delFtsStmt.run(row.id);
-          prunedFaceIdsByMedia.set(row.id, faceIds);
-        }
-        if (prunedFaceIdsByMedia.size > 0) reconcilePeopleIntegrity(this.db);
-      });
+          if (chunkPruned > 0) reconcilePeopleIntegrity(this.db);
+        });
+      }
     }
     if (missingCount > 0) {
       this.state.message = `有 ${missingCount} 个原文件暂不可用，已保留整理记录`;
@@ -1576,13 +1775,59 @@ export class ScanManager extends EventEmitter {
       .run(new Date().toISOString(), libraryId);
 
     this.emitProgress(true);
-    await this.processPendingThumbnails();
+    // Run thumbnail generation outside scanQueue so large libraries never block watcher/library scans or split-live.
+    void this.processPendingThumbnails().catch((err) => {
+      if (!isDiskFull(err)) console.error('[thumbs] Background thumbnail job failed:', err);
+    });
+  }
+
+  private hasPendingThumbnails(): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM media INDEXED BY idx_media_pending_thumbs
+         WHERE thumb_ready = 0 AND deleted_at IS NULL AND missing_since IS NULL LIMIT 1`,
+      )
+      .get();
+    return Boolean(row);
+  }
+
+  async withThumbnailsPaused<T>(fn: () => Promise<T>): Promise<T> {
+    this.thumbPauseCount++;
+    try {
+      if (this.thumbnailJob) {
+        this.thumbResumeNeeded = true;
+        await this.thumbnailJob.catch(() => {});
+      }
+      return await fn();
+    } finally {
+      this.thumbPauseCount = Math.max(0, this.thumbPauseCount - 1);
+      if (this.thumbPauseCount === 0 && this.thumbResumeNeeded && !this.stopping) {
+        this.thumbResumeNeeded = false;
+        void this.processPendingThumbnails().catch((err) => {
+          if (!isDiskFull(err)) console.error('[thumbs] Resume after pause failed:', err);
+        });
+      }
+    }
   }
 
   processPendingThumbnails(): Promise<void> {
+    if (this.thumbPauseCount > 0) {
+      this.thumbResumeNeeded = true;
+      return Promise.resolve();
+    }
     if (this.thumbnailJob) {
       this.thumbRequested = true;
       return this.thumbnailJob;
+    }
+    if (!this.stopping && !diskSpace(this.cfg).blocked && this.hasPendingThumbnails()) {
+      this.state = {
+        ...this.state,
+        status: 'thumbnails',
+        libraryId: null,
+        libraryName: null,
+        currentFile: null,
+      };
+      this.currentFileContext = null;
     }
     this.thumbnailJob = this.generatePendingThumbnails().finally(() => { this.thumbnailJob = undefined; });
     return this.thumbnailJob;
@@ -1593,6 +1838,10 @@ export class ScanManager extends EventEmitter {
     const space = diskSpace(this.cfg);
     try {
       do {
+        if (this.thumbPauseCount > 0) {
+          this.thumbResumeNeeded = true;
+          return;
+        }
         if (await space.check() === 'blocked') {
           this.deferredThumbs = true;
           return;
@@ -1629,7 +1878,8 @@ export class ScanManager extends EventEmitter {
         this.emitProgress(true);
 
         const sameSource = `id = ? AND library_id = ? AND rel_path = ? AND mtime_ms = ? AND file_size = ?
-          AND indexed_file_revision IS ? AND deleted_at IS NULL AND missing_since IS NULL AND thumb_ready = 0`;
+          AND indexed_file_revision IS ? AND deleted_at IS NULL AND missing_since IS NULL AND thumb_ready = 0
+          AND EXISTS (SELECT 1 FROM libraries l WHERE l.id = media.library_id AND l.root_path = ? AND l.root_identity IS ?)`;
         const updateReadyStmt = this.db.prepare(`
           UPDATE media
           SET thumbhash = ?, phash = COALESCE(?, phash), thumb_ready = 1,
@@ -1659,15 +1909,15 @@ export class ScanManager extends EventEmitter {
               phash: string | null;
               width: number;
               height: number;
-              params: readonly [number, number, string, number | bigint, number | bigint, string | null];
+              params: readonly [number, number, string, number | bigint, number | bigint, string | null, string, string | null];
             }
           | {
               kind: 'attempted';
-              params: readonly [number, number, string, number | bigint, number | bigint, string | null];
+              params: readonly [number, number, string, number | bigint, number | bigint, string | null, string, string | null];
             };
         const pendingWrites: PendingThumbWrite[] = [];
         const flushWrites = () => {
-          if (space.blocked) return;
+          if (space.blocked || this.thumbPauseCount > 0) return;
           const batch = pendingWrites.splice(0);
           if (batch.length === 0) return;
           withTransaction(this.db, () => {
@@ -1687,7 +1937,7 @@ export class ScanManager extends EventEmitter {
           });
         };
 
-        while (!this.stopping && !space.blocked) {
+        while (!this.stopping && !space.blocked && this.thumbPauseCount === 0) {
           const pending = selectPending.all(JSON.stringify([...skippedOfflineLibraryIds]), BATCH_SIZE) as Array<{
             id: number | bigint;
             library_id: number | bigint;
@@ -1710,7 +1960,7 @@ export class ScanManager extends EventEmitter {
           let cursor = 0;
           const workerCount = Math.min(this.cfg.scanConcurrency, pending.length);
           const workers = Array.from({ length: workerCount }, async () => {
-            while (cursor < pending.length && !this.stopping && !space.blocked) {
+            while (cursor < pending.length && !this.stopping && !space.blocked && this.thumbPauseCount === 0) {
               const idx = cursor++;
               const row = pending[idx];
               const mediaId = toNumber(row.id);
@@ -1729,7 +1979,16 @@ export class ScanManager extends EventEmitter {
                 this.emitProgress(false);
                 continue;
               }
-              const revisionParams = [mediaId, rowLibId, row.rel_path, row.mtime_ms, row.file_size, row.indexed_file_revision] as const;
+              const revisionParams = [
+                mediaId,
+                rowLibId,
+                row.rel_path,
+                row.mtime_ms,
+                row.file_size,
+                row.indexed_file_revision,
+                row.root_path,
+                row.root_identity,
+              ] as const;
               const rowFolder = String(row.folder_path ?? '');
               const isPriv = this.isContextPrivate(rowLibId, rowFolder);
               if (isPriv) {
@@ -1796,23 +2055,25 @@ export class ScanManager extends EventEmitter {
           }
         }
 
-        if (!this.stopping && !space.blocked) {
+        if (!this.stopping && !space.blocked && this.thumbPauseCount === 0) {
           await this.backfillMissingPhashes();
         }
-      } while (this.thumbRequested && !this.stopping);
+      } while (this.thumbRequested && !this.stopping && this.thumbPauseCount === 0);
     } catch (err) {
       if (!isDiskFull(err)) throw err;
       space.reportFull();
     } finally {
       if (space.blocked) this.deferredThumbs = true;
-      this.state = {
-        ...this.state,
-        status: 'idle',
-        libraryId: null,
-        libraryName: null,
-        currentFile: null,
-      };
-      this.currentFileContext = null;
+      if (this.activeScans === 0) {
+        this.state = {
+          ...this.state,
+          status: 'idle',
+          libraryId: null,
+          libraryName: null,
+          currentFile: null,
+        };
+        this.currentFileContext = null;
+      }
       this.emitProgress(true);
     }
   }
@@ -1838,7 +2099,7 @@ export class ScanManager extends EventEmitter {
     const update = this.db.prepare(`UPDATE media SET phash = ? WHERE id = ? AND mtime_ms = ? AND file_size = ?
       AND indexed_file_revision IS ? AND thumb_ready = 1 AND phash IS NULL AND deleted_at IS NULL`);
 
-    while (processed < MAX_PER_PASS && !this.stopping && !diskSpace(this.cfg).blocked) {
+    while (processed < MAX_PER_PASS && !this.stopping && this.thumbPauseCount === 0 && !diskSpace(this.cfg).blocked) {
       let missing = selectStmt.all(this.phashBackfillCursor, PAGE_SIZE);
 
       if (missing.length === 0) {
