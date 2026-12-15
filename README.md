@@ -7,8 +7,9 @@
 ## 核心特性
 
 ### 1. 10 万级多媒体极速浏览与全格式支持
-- **按月分桶虚拟时间轴**：10 万张照片分桶检索仅需 ~13ms；配合 Justified 自适应等高瀑布流、持久高度缓存零抖动滚动、ThumbHash 瞬时模糊占位、多级带 `mtime` 校验的 WebP 缩略图、右侧全跨度防重叠年份速览滑块，以及按区间拉取的 `Shift + 点击` 连选。
-- **全格式与硬件加速播放**：原生支持 JPG / PNG / WebP / AVIF / HEIC / 主流相机 RAW / Apple 实况照片（自动通过 ContentIdentifier 与同名 `.mov` 免重复探测配对，支持单张实况原图+视频 `.zip` 套装下载与非 Safari 浏览器自动 fMP4 转码播放）；视频支持 **3 秒静音悬停预览**（带缓存容量清理与奇数宽度兼容）、HTTP `206` Range 秒拖拽，以及不兼容编码一键 fMP4 实时转码（支持转码流进度跳转条）。
+- **按月/按日分桶虚拟时间轴与持久化缩略图缓存**：10 万张照片分桶检索仅需 ~13ms；配合 Justified 自适应等高瀑布流、持久高度缓存零抖动滚动、ThumbHash 瞬时模糊占位、浏览器 IndexedDB 持久化小缩略图缓存（冷启动瞬显，解锁加密目录期间自动暂停写入并在登出/切换账号时清空）、多级带 `mtime` 校验的 WebP 缩略图、右侧全跨度防重叠年份速览滑块，以及按区间拉取的 `Shift + 点击` 连选。
+- **全格式与硬件加速播放**：原生支持 JPG / PNG / WebP / AVIF / HEIC / 主流相机 RAW（含 ORF / RW2 / PEF 等扩展格式） / Apple 实况照片（自动通过 ContentIdentifier 与同名 `.mov` 免重复探测配对，支持单张实况原图+视频 `.zip` 套装下载与非 Safari 浏览器自动 fMP4 转码播放）；视频支持 **3 秒静音悬停预览**（带缓存容量清理与奇数宽度兼容）、HTTP `206` Range 秒拖拽，以及不兼容编码一键 fMP4 实时转码（支持 `VideoToolbox / VA-API / QSV / NVENC` 硬件加速、`1080p` / `720p 省流` 画质切换与进度跳转条）。
+- **移动端手势整理与 PWA 体验**：支持双指以触点为中心的平滑缩放、左右轻滑切图、底部操作抽屉下拉关闭与系统返回键联动、多选批量调用系统分享保存原图、离线重连提示，以及 PWA 快捷入口与系统分享接收（Web Share Target）。
 
 ### 2. 本地 AI 识别与检索
 - **中英文截图与文档 OCR（Tesseract.js 离线引擎）**：自动提取截屏、发票、证件、车票与路牌中的中英文文字并同步写入 SQLite FTS5 全文索引，顶部搜索框直接搜图中文字。
@@ -22,13 +23,13 @@
 - **精确查重 + 相似连拍并排挑片**：同时提供 SHA-256 精确重复清理与 64-bit dHash 相似连拍聚类；内置 **2–4 张并排放大对比挑图器**（支持同步缩放平移与单张独立缩放平移，一键仅保留最佳照片）。
 - **交互式裁剪 / 翻转工作台、一键还原原图 & 批量时区修正**：灯箱内置可视化裁剪与构图编辑器（支持自由裁切、`1:1` / `4:3` / `3:2` / `16:9` / `9:16` 常用画幅比例、左/右旋 90°、水平/垂直翻转），单帧照片原位保存时自动在 `.lumina-originals` 保护最初母版原片、几何同步人脸框归属并支持随时**一键无损还原原图**；`HEIC`、`RAW` 与**实况照片**支持「另存为新照片」，完整继承拍摄时间、GPS 与星级标签而不破坏原实况动静配对；同时支持相机跨时区偏移与批量修改拍摄时间/地点。
 - **老照片年代**：在照片信息面板选择「标注年代」，或多选后在「修正时间/地点」中批量标注。时间线可显示「约 1986 年」「1984–1988 年」或「年份不详 · 冬季」。可另记判断依据与扫描日期，原文件记录时间保留。日期筛选按已知年份范围的交集匹配，仅有季节的照片归入年份不详。
-- **足迹地图、那年今日与空间瘦身分析**：内置离线逆地理编码词典自动解析「国家 · 省份 · 城市」并在交互式地图聚合展示；自动生成往年同日回忆卡片；按照片/视频/实况/RAW/截屏可视化统计占用空间并定位大文件。
+- **足迹地图、那年今日与空间瘦身分析**：内置离线逆地理编码词典自动解析「国家 · 省份 · 城市」并在交互式地图按视口缩放自适应聚合展示；自动生成往年同日回忆卡片；按照片/视频/实况/RAW/截屏可视化统计占用空间并定位大文件。
 - **外部重命名追踪 & 外接硬盘掉线熔断防丢**：在 Finder / 文件管理器中移动或重命名照片后，增量扫描自动按文件指纹原地迁移全部星级、收藏、标签与备注；外接硬盘拔出时自动触发防误删熔断保护。
 
 ### 4. 家庭多成员权限隔离、断点续传与元数据备份
 - **家庭多账号与图库级权限隔离**：支持配置独立管理口令及多成员账号（支持在线编辑昵称、角色、重置口令与可见图库），提供 `管理员 (admin)`、`可整理成员 (member)`、`只读访客 (viewer)` 三级角色，并按 `allowedLibraryIds` 贯穿媒体、相册、标签、智能相册、人物/AI 检索与 SSE 进度全链路隔离；会话令牌支持 30 天有效期、登出服务端吊销（`revoked_sessions`）以及私有资源 `Cache-Control: private`。
 - **文件夹口令与排除显示**：可给指定文件夹设置独立访问口令（未解锁时隐藏子目录、张数与封面，禁止未授权新建子目录、导入、导出、分享、改名与删除；支持会话身份绑定与重命名自动续期），或将该目录从全局相册和搜索中排除。
-- **大文件/大视频分片断点续传**：浏览器上传自动按 4MB 分片并记录进度检查点（内置单文件与分片上限防滥用及 48 小时孤儿分片自动清理），网络波动中断后重传自动秒续并做 SHA-256 查重。
+- **全功能上传助手、后台队列与分片断点续传**：支持任意页面拖拽文件/多级文件夹或 `Ctrl/Cmd+V` 粘贴上传、手机 PWA 系统分享直传，以及保留原目录层级/按月归档/平铺模式；内置 Web Worker 后台零带宽预检查重（单图、实况套装与队列内重复）与 4MB 并发分片断点续传（暂停/恢复/取消即时释放服务端临时分片、失败单项重试、后台悬浮进度条、导入后自动加入精选集/打标签/触发 AI 索引），登出或目录重锁时自动清理客户端续传凭据；管理员同时支持可取消的异步宿主机目录导入与支持 SMB/NFS 轮询的自动收件箱。
 - **局域网 mDNS / Tailscale 访问与隐私脱敏分享**：支持安全 Data URL 二维码扫码直连与公开分享链接 `/s/<token>`（支持独立口令、防伪造真实客户端 IP 限流、过期时间，以及照片、视频和实况视频的脱敏浏览与下载）。
 - **元数据备份与合并**。备份包含精选集、标签、星级、收藏、备注、文件夹排除显示规则、OCR 文字与人物命名归属。归档会剥离口令哈希、会话吊销记录和外链分享令牌。合并时校验 ZIP 条目大小与 CRC，按图库身份、相对路径和内容指纹匹配媒体，并显示跳过的未匹配记录。匹配照片的评分、备注等字段会按备份更新，标签和精选集成员关系会追加。合并前会预览匹配情况和冲突。多个人物对应同一人时默认保留当前归属，也可明确选择按备份拆分。系统会先创建 `pre-restore` 快照，再次导入快照时仍按同样规则合并。如果期间有其他写入，合并会停止，请待扫描和编辑完成后重试。创建备份时可以查看进度或取消。
 
@@ -103,9 +104,12 @@ cd lumina-photo
 
 ### NAS 容器版
 
-NAS 和 Mac 共用服务端及网页。运行 `npm run package:nas` 会在 `dist/nas/` 生成带 SHA-256 清单的程序更新包。已有容器可将包内的 `server/dist` 和 `web/dist` 分别只读挂载到对应的应用目录，保留原有图库、应用数据、证书和账号配置。更新包需要与源码锁文件相符的 Linux 依赖镜像；服务端依赖有变动时需一并更新镜像。请在更新前核对 `server/dist/build-info.json` 中的版本、源码摘要、Node 要求、依赖锁文件摘要和媒体处理工具。commit 表示构建时本地 HEAD，源码包无 Git 信息时为 null。RAW 全尺寸编辑与转码不使用内嵌缩略预览。
+NAS 和 Mac 共用服务端及网页。仓库根目录提供标准多阶段 [Dockerfile](Dockerfile) 与 [docker-compose.yml](docker-compose.yml)（内置 Node.js 24、GNU coreutils、Python 3 ctypes、Perl、FFmpeg/FFprobe、`heif-convert`、`dcraw_emu` 与 VA-API 驱动，并通过 `/api/health` 健康检查）。
 
-Linux 镜像需要 GNU coreutils（含 `/bin/cp`、`/usr/bin/stat`）、Python 3 ctypes、Perl、FFmpeg 和 FFprobe。HEIC 解码可使用 libheif 的 `heif-convert` 和 HEVC 解码插件。无内嵌 JPEG 的相机 RAW 可通过 LibRaw 的 `dcraw_emu` 生成预览。相册在 Container Station 中管理启动、重启和日志。网页分享使用容器配置的 HTTPS 访问地址，接收设备需要能访问该地址并信任证书。
+- 如需通过更新包热更新已有容器，运行 `npm run package:nas` 会在 `dist/nas/` 生成带 SHA-256 清单的程序更新包；将包内的 `server/dist` 和 `web/dist` 分别只读挂载到对应目录即可保留原有图库、应用数据、证书和账号配置。服务端依赖有变动时需一并更新镜像，更新前请核对 `server/dist/build-info.json`。RAW 全尺寸编辑与转码不使用内嵌缩略预览。
+- Linux / NAS 支持在挂载 `/dev/dri` 后自动探测启用 **VA-API / Intel QSV / NVENC** 硬件视频转码（也可通过 `LUMINA_VIDEO_HWACCEL` 指定或关闭），失败时自动回退软编；并支持灯箱内切换 `1080p` / `720p 省流` 转码档位。
+- 推荐在容器内通过 `LUMINA_TRASH_DIR` 指定与照片库同卷的独立回收目录（避免 XDG Trash 落入容器可写层或跨盘拷贝）；对于 SMB/NFS 挂载或海量目录，可设置 `LUMINA_SCAN_INTERVAL_MIN` 开启定时增量补扫，并用 `LUMINA_SCAN_CONCURRENCY` 限制并发；低功耗 NAS 还可通过 `LUMINA_AI_THROTTLE_MS`（每张间隔毫秒数）、`LUMINA_AI_QUIET_HOURS`（如 `01:00-07:00` 仅在夜间触发自动 AI 索引）与 `LUMINA_AUTO_BACKUP_INTERVAL_HOURS` / `LUMINA_AUTO_BACKUP_KEEP`（定时元数据自动备份与轮转）实现无人值守运维；管理员可在网页「设置中心 → 运行与诊断」中自检媒体工具、查看部署建议并一键清理可重建预览缓存。
+- 网页分享使用容器配置的 HTTPS 访问地址，接收设备需要能访问该地址并信任证书。
 
 ### Windows 命令行启动
 
@@ -170,6 +174,19 @@ npm run start:headless # 以纯命令行无托盘模式启动
 
 输出中的 `coldMs` 包含首次查询的启动开销，`searchPair` 统计同一轮两个搜索全部完成的耗时，`probe` 从每次定时器预定触发时刻计到单条照片信息返回，包含事件循环排队时间。`scanMs` 包含缩略图生成，`peakMiB` 为采样到的进程常驻内存峰值。测试使用进程内请求，不计网络传输和界面渲染。
 
+### 长测性能监测
+
+设置 `LUMINA_PERF_INTERVAL_MS=3000` 后，服务每 3 秒向标准错误输出一条 `lumina-perf` JSON。默认关闭，只接受 1000–60000 毫秒的整数。长测请将日志写入容量充足的目录并定期轮转。监测记录只含汇总指标，标准错误中可能混有其他应用日志。
+
+- `cpuPct` 按一个逻辑核心为 100% 计算，`hostCpuPct` 是整机占用率。`loopUtil`、`loopP99Ms` 和 `loopMaxMs` 反映主事件循环，延迟采样分辨率为 10 毫秒。
+- `phases` 记录次数、累计耗时、最大耗时和线程 CPU 毫秒数。队列等待 `workerQueue`、大小探测 `sizeProbe`、汇总复用 `summaryHit` 和工作线程读取 `workerRead` 分开记录。读取可能包含候选构建 `matchBuild` 和汇总 SQL `summarySql`，不可相加。分页 SQL 见 `pageSql`，事务 `transaction` 包括回调。缺少线程 CPU 计数时返回 `null`。
+- `fsReadOps` 和 `fsWriteOps` 是系统报告的块操作增量，部分平台始终为零。`walBytes` 表示 WAL 文件大小。Linux 可读取 `/proc/self/io` 时，`io` 提供进程累计读写字节。macOS 可用下面的命令附加进程采样器（需要 clang），每 3 秒输出累计的 `readBytes`、`writtenBytes` 和 `pageIns`。以 `at` 毫秒时间戳对齐，取相邻样本差值。
+
+```bash
+cd server
+LUMINA_PERF_INTERVAL_MS=3000 BENCH_ROUNDS=100 node --import ./benchmarks/macos-io.mjs --import tsx benchmarks/contention.mts 2>perf.log
+```
+
 ---
 
 ## 常用快捷键（时间轴与灯箱）
@@ -206,6 +223,16 @@ npm run start:headless # 以纯命令行无托盘模式启动
 | `LUMINA_TRUST_PROXY` | `false` | 后端仅可由可信反向代理访问时，设为 `true` 或 `1` 以信任 `X-Forwarded-*` 请求头（用于 HTTPS Cookie `Secure`、同源 Origin 校验与按真实客户端 IP 限流） |
 | `LUMINA_NO_TRAY` | 空 | 设为 `1` 时禁用右上角菜单栏 / Linux 系统托盘图标 |
 | `LUMINA_OPEN_ON_READY` | 空 | 设为 `1` 时服务就绪后自动在默认浏览器打开页面 |
+| `LUMINA_TRASH_DIR` | 系统废纸篓 | 可选自定义回收目录（推荐 NAS 容器指向与照片库同卷的独立目录，替代 XDG Trash） |
+| `LUMINA_VIDEO_HWACCEL` | `auto` | 视频硬件转码策略：`auto`（自动探测 VideoToolbox / VA-API / QSV / NVENC）、`vaapi`、`qsv`、`nvenc`、`videotoolbox` 或 `off` |
+| `LUMINA_VAAPI_DEVICE` | `/dev/dri/renderD128` | Linux VA-API 硬件加速渲染设备路径 |
+| `LUMINA_SCAN_CONCURRENCY` | `min(6, max(2, CPU-1))` | 覆盖后台扫描并发数（范围 `1–12`，低功耗 NAS 可设为 `1` 或 `2`） |
+| `LUMINA_SCAN_INTERVAL_MIN` | `0`（关闭） | 定时增量补扫间隔分钟数（范围 `5–1440`，适合 `inotify` 受限或 SMB/NFS 挂载的 NAS 图库） |
+| `LUMINA_AI_THROTTLE_MS` | `0`（不限速） | 后台 AI 索引每张照片间的限速间隔毫秒数（范围 `0–5000`，低功耗 NAS 推荐 `200–500`） |
+| `LUMINA_AI_QUIET_HOURS` | 空（全天允许） | 后台自动 AI 索引静默时段（如 `01:00-07:00`，仅在指定时段自动触发，手动点击立即执行不受限） |
+| `LUMINA_AUTO_BACKUP_INTERVAL_HOURS` | `0`（关闭） | 定时自动元数据备份间隔小时数（范围 `1–720`，生成 `lumina-auto-backup-*.zip`） |
+| `LUMINA_AUTO_BACKUP_KEEP` | `7` | 定时自动元数据备份保留份数上限（范围 `1–50`，轮转清理不影响手动创建的备份） |
+| `LUMINA_PERF_INTERVAL_MS` | `0`（关闭） | 长测性能监测采样间隔毫秒数（范围 `1000–60000`，每周期向 stderr 输出 `lumina-perf` JSON 汇总指标） |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | 内置静态二进制 | 可选覆盖指定系统自定义 `ffmpeg` / `ffprobe` 路径 |
 
 > 已有图库如果在旧版本通过 `LUMINA_ADMIN_PASSCODE` 托管口令，升级时请先带此变量正常启动一次，让程序登记托管模式，再恢复登录自启。自启配置不保存明文口令，需从私有运行环境提供，或按上表切回数据库托管。Windows 自定义数据目录需使用具有私有访问控制的 NTFS 目录。
