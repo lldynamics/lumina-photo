@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import Fastify from 'fastify';
 import { initSchema } from '../src/db/schema.js';
 import { setRequestAuth } from '../src/routes/auth.js';
+import { registerMobileLibrary } from '../src/routes/mobileLibrary.js';
 import { registerFamilyAlbums } from '../src/routes/familyAlbums.js';
+import { registerSmartAlbumRoutes } from '../src/routes/smartAlbums.js';
 
 function setup(t: TestContext) {
   const db = new DatabaseSync(':memory:');
@@ -32,7 +34,9 @@ function setup(t: TestContext) {
     setRequestAuth(req,{authenticated:true,authRequired:true,hasPasscode:true,isLoopback:false,requireOnLoopback:false,envManaged:false,
       currentUser:{role:id===3?'viewer':'member',id,username:'u'+id,displayName:'name'+id,allowedLibraryIds:id===2?[1]:null}});
   });
+  registerMobileLibrary(app,db,'.');
   registerFamilyAlbums(app,db);
+  registerSmartAlbumRoutes(app,db);
   const send = (url:string,payload:Record<string,unknown>,method:'POST'|'PATCH'='POST') =>
     app.inject({method,url:'/api/'+url,payload});
   const get = (url:string)=> app.inject('/api/'+url);
@@ -86,4 +90,91 @@ test('family updates, authorized cover, reactions, pagination, removal and revoc
   assert.deepEqual((await data('family/updates')).updates,[]);
   db.exec('DELETE FROM media WHERE id=1');
   assert.equal(db.prepare('SELECT count(*) n FROM family_events WHERE media_id=1').get()!.n,0);
+});
+
+test('account-scoped mobile changes reject stale versions and invisible, malformed or replaced items', async t=>{
+  const {db,send,data,as,get,lock}=setup(t);
+  const path='mobile/sync';
+  const change={kind:'progress',item:2,revision:0,mtime:123,bytes:8,payload:'{"seconds":15}'};
+  const layout={kind:'layout',item:0,revision:0,payload:'{"order":"","hidden":"","pins":[]}'};
+  const post=(...changes:object[])=>send(path,{changes});
+  const a=await post(change, layout);
+  assert.equal(a.statusCode,200,a.body);
+  const revision=a.json().result[0].revision;
+  assert.ok(revision>0);
+  assert.equal((await post(change)).json().result[0].revision,revision);
+  assert.equal((await post({...change,payload:'{"seconds":20}'})).json().result[0].conflict,true);
+  assert.equal((await data(path)).photos[0].id,2);
+  assert.equal((await post({...change,revision,payload:'{"seconds":20}'})).json().result[0].conflict,false);
+  assert.equal((await data(path+'?after='+revision)).changes[1].payload,'{"seconds":20}');
+  for(const bad of [{item:0},{kind:'other'},{payload:'{"seconds":-1}'},{payload:'{"seconds":1,"token":1}'}])
+    assert.equal((await post({...change,...bad})).statusCode,400);
+  assert.equal((await post(change,change)).statusCode,400);
+  assert.equal((await post({...change,bytes:9})).statusCode,409);
+  as(2);
+  assert.deepEqual((await data(path)).changes,[]);
+  assert.equal((await post({...change,item:3})).statusCode,409);
+  const review={...change,kind:'review',item:4,payload:'{"pending":true,"kept":[],"ignored":[]}'};
+  assert.equal((await post(review)).statusCode,200);
+  lock();
+  assert.deepEqual((await data(path)).changes,[]);
+  assert.equal((await post(review)).statusCode,409);
+  as(3);
+  assert.equal((await post(layout)).statusCode,403);
+  as(-1);
+  assert.equal((await get(path)).statusCode,401);
+  as(1);
+  db.exec('UPDATE media SET file_size=9 WHERE id=2');
+  assert.equal((await data(path)).changes.length,1);
+  db.exec('DELETE FROM users WHERE id=1');
+  assert.deepEqual((await data(path)).changes,[]);
+});
+
+test('sync pages keep one visible bookmark, preserve revisions and reject mismatched media types',async t=>{
+  const {data,send,add,lock}=setup(t);
+  const path='mobile/sync';
+  const post=(...changes:object[])=>send(path,{changes});
+  const current={kind:'wall',item:4,revision:0,mtime:123,bytes:8,payload:'{"source":"nas"}'};
+  const next={...current,item:1};
+  assert.equal((await post(current,next)).statusCode,400);
+  assert.equal((await post(current)).statusCode,200);
+  assert.equal((await post(next)).json().result[0].conflict,true);
+  lock();
+  assert.deepEqual((await data(path)).changes,[]);
+  assert.equal((await post(next)).json().result[0].conflict,false);
+  const adjust={turn:0,exposure:0,x:0.5,y:0.5,crop:1,ratio:'方形',filter:'鲜明'};
+  const record={...next,kind:'adjust',payload:JSON.stringify(adjust)};
+  assert.equal((await post({...next,kind:'progress',payload:'{"seconds":2}'})).statusCode,400);
+  assert.equal((await post({...record,item:2})).statusCode,400);
+  for(const props of [{filter:'x'},{ratio:'x'},{vertical:2},{warmth:2},{contrast:-1},{saturation:3}])
+    assert.equal((await post({...record,payload:JSON.stringify({...adjust,...props})})).statusCode,400);
+  const batch = Array.from({length:130},(_,n)=>{add(5+n,1);return {...record,item:5+n};});
+  assert.equal((await post(...batch)).statusCode,400);
+  assert.equal((await post(...batch.slice(0,80))).statusCode,200);
+  assert.equal((await post(...batch.slice(80))).statusCode,200);
+  const first=await data(path);
+  assert.equal(first.changes.length,128);
+  assert.equal(first.more,true);
+  assert.equal(first.changes[0].item,1);
+  const last=await data(path+'?after='+first.changes[127].revision);
+  assert.equal(last.more,false);
+  assert.equal(last.changes.length,3);
+  assert.equal(new Set([...first.changes,...last.changes].map(entry=>entry.item)).size,131);
+});
+
+test('NAS smart rules, calendar and camera totals react to new files and respect visibility',async t=>{
+  const {add,send,data,as,lock}=setup(t);
+  as(2); lock();
+  assert.equal((await send('smart-albums',{name:'Photos',filter:{mediaType:'photo'}})).statusCode,200);
+  const count=async()=> (await data('smart-albums')).smartAlbums.find((a:{name:string})=>a.name==='Photos').itemCount;
+  assert.equal(await count(),1);
+  add(5,1);
+  assert.equal(await count(),2);
+  const summary=await data('mobile/overview?year=2025');
+  assert.deepEqual(summary.months.map((m:{bytes:number})=>m.bytes),[16,8]);
+  assert.deepEqual(summary.devices,[{name:'Device1',count:3}]);
+  assert.equal(summary.visits[0].count,3);
+  assert.deepEqual((await data('mobile/overview?year=2024')).months,[]);
+  const space=await data('mobile/capacity');
+  assert.ok(space.total>0 && space.free>=0 && space.total>=space.free);
 });

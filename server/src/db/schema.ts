@@ -237,6 +237,23 @@ export function initSchema(db: DatabaseSync): void {
         album INTEGER PRIMARY KEY, media_id INTEGER NOT NULL,
         FOREIGN KEY(album,media_id) REFERENCES family_items(album,media_id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS mobile_state (
+        revision INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL, kind TEXT NOT NULL,
+        item INTEGER NOT NULL, payload TEXT NOT NULL, changed_ms INTEGER NOT NULL, UNIQUE(account,kind,item)
+      );
+      CREATE INDEX IF NOT EXISTS mobile_state_account ON mobile_state(account,revision);
+      CREATE UNIQUE INDEX IF NOT EXISTS mobile_wall_position ON mobile_state(account) WHERE kind='wall';
+      CREATE TRIGGER IF NOT EXISTS mobile_account_removed AFTER DELETE ON users
+        BEGIN
+          DELETE FROM mobile_state WHERE account=OLD.id;
+          DELETE FROM family_albums WHERE owner=OLD.id;
+        END;
+      CREATE TRIGGER IF NOT EXISTS mobile_item_removed AFTER DELETE ON media
+        BEGIN DELETE FROM mobile_state WHERE item=OLD.id; END;
+      CREATE INDEX IF NOT EXISTS mobile_state_item ON mobile_state(item);
+      CREATE TRIGGER IF NOT EXISTS mobile_item_replaced AFTER UPDATE OF file_size,mtime_ms ON media
+        WHEN OLD.mtime_ms IS NOT NEW.mtime_ms OR OLD.file_size IS NOT NEW.file_size
+        BEGIN DELETE FROM mobile_state WHERE item=OLD.id; END;
       CREATE TABLE IF NOT EXISTS transfer_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at INTEGER NOT NULL, source TEXT NOT NULL,
         device_id TEXT NOT NULL, device_name TEXT NOT NULL, user_id INTEGER, user_name TEXT NOT NULL,
