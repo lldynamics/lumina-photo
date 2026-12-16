@@ -845,6 +845,7 @@ s = mod.TrayState()
 starting = mod.build_menu_spec(s)
 assert starting[0] == ('disabled', '◐ 正在启动相册服务...')
 assert any(item[0] == 'action' and item[2] == 'open' and item[4] is False for item in starting)
+assert ('action', '软件更新…', 'updates', None, False) in starting
 s.apply({
   'status': 'running',
   'port': 3840,
@@ -858,6 +859,7 @@ s.apply({
   'autostart': True,
 })
 running = mod.build_menu_spec(s)
+assert ('action', '软件更新…', 'updates', None, True) in running
 assert running[0] == ('disabled', '● 自己用的一个相册 · 运行中 (端口 3840)')
 assert any(item[0] == 'copy' and '192.168.1.5:3840' in item[1] for item in running)
 assert any(item[0] == 'check' and item[3] is True for item in running)

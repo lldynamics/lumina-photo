@@ -518,6 +518,13 @@ async function main() {
       return;
     }
 
+    if (action === 'updates' && state.status === 'running' && state.openUrl) {
+      const url = new URL(state.openUrl);
+      url.searchParams.set('action', 'updates');
+      openExternalTarget(url.href);
+      return;
+    }
+
     if (action === 'copyUrl') {
       copyTextToClipboard(typeof msg.url === 'string' ? msg.url : state.openUrl);
       return;
@@ -759,7 +766,7 @@ async function main() {
     const child = fork(serverEntry, [], {
       cwd: serverProjectDir,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: process.env,
+      env: { ...process.env, LUMINA_BUNDLED_RUNTIME: opts.bundledRuntime ? '1' : '0' },
     });
     serverChild = child;
 

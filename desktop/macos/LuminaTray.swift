@@ -421,6 +421,13 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       self.sendAction(["action": "open"])
     }
 
+    addActionItem(
+      "软件更新…",
+      enabled: currentStatus == "running" && currentOpenUrl != nil && !isQuitting
+    ) { [weak self] in
+      self?.sendAction(["action": "updates"])
+    }
+
     if let localUrl = currentLocalUrl {
       addActionItem("复制本机地址 (\(localUrl))", enabled: !isQuitting) { [weak self] in
         self?.copyToPasteboard(localUrl, feedbackLabel: "已复制本机地址")

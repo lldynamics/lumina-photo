@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Activity, AlertTriangle, CheckCircle2, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
+  Activity, AlertTriangle, ArrowDownCircle, CheckCircle2, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
   Monitor, Moon, Palette, Play, RefreshCw, ScanFace, Settings, ShieldCheck, Sun, Trash2, Wifi, X, XCircle,
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
@@ -20,12 +20,13 @@ import { FolderPrivacySettingsPanel } from './FolderPrivacySettingsPanel';
 import { LanAccessModal } from './LanAccessModal';
 import { MobileBackupPanel } from './MobileBackupPanel';
 import { SetupModal } from './SetupModal';
+import { SoftwareUpdatePanel } from './SoftwareUpdatePanel';
 import { DensitySelector } from './shared/DensitySelector';
 import { INPUT_CLS, SegmentedControl } from './shared/ui';
 
 export type SettingsTab =
   | 'ai' | 'libraries' | 'mobileBackup' | 'privacy'
-  | 'security' | 'lan' | 'backup' | 'diagnostics' | 'appearance';
+  | 'security' | 'lan' | 'backup' | 'diagnostics' | 'updates' | 'appearance';
 
 interface SettingsModalProps {
   open: boolean;
@@ -123,7 +124,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!open) return;
     const adminRestricted =
       initialTab === 'libraries' || initialTab === 'mobileBackup' || initialTab === 'backup' ||
-      initialTab === 'privacy' || initialTab === 'diagnostics' || initialTab === 'lan';
+      initialTab === 'privacy' || initialTab === 'diagnostics' || initialTab === 'updates' || initialTab === 'lan';
     setActiveTab(!isAdmin && adminRestricted ? 'appearance' : initialTab);
   }, [open, initialTab, isAdmin]);
 
@@ -159,6 +160,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'lan', label: '局域网与扫码', subtitle: '手机直连与远程访问', icon: <Wifi className="w-4 h-4 text-sky-500" />, adminOnly: true },
     { id: 'backup', label: '备份与合并', subtitle: '整理数据快照与合并', icon: <DatabaseBackup className="w-4 h-4 text-teal-500" />, adminOnly: true },
     { id: 'diagnostics', label: '运行与诊断', subtitle: '硬件转码 / 媒体工具 / 容器状态', icon: <Activity className="w-4 h-4 text-rose-500" />, adminOnly: true },
+    { id: 'updates', label: '软件更新', subtitle: '稳定版与安装说明', icon: <ArrowDownCircle className="w-4 h-4 text-blue-500" />, adminOnly: true },
     { id: 'appearance', label: '外观与偏好', subtitle: '主题 / 地图底图 / 幻灯片', icon: <Palette className="w-4 h-4 text-purple-500" /> },
   ];
   const navItems = allNavItems.filter((item) => !item.adminOnly || isAdmin);
@@ -258,6 +260,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <BackupRestoreModal open embedded onClose={onClose} onRestored={onRestored} onNotify={onNotify} />
             )}
 
+            {activeTab === 'updates' && isAdmin && (
+              <SoftwareUpdatePanel onBackup={() => setActiveTab('backup')} />
+            )}
             {activeTab === 'diagnostics' && isAdmin && (
               <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
                 <div className="flex items-center justify-between gap-2">

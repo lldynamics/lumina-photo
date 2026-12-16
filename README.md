@@ -58,7 +58,13 @@
 
 ### macOS 下载包
 
-Apple Silicon Mac（macOS 14 或更新版本）可从 [GitHub Releases](https://github.com/lldynamics/lumina-photo/releases) 下载文件名以 `-macos-arm64.zip` 结尾的压缩包，解压后打开「自己用的一个相册.app」。下载包自带 Node.js，首次启动需要联网安装锁定的依赖，之后可离线启动。签名状态及首次打开说明见 Releases 页面。
+Apple Silicon Mac 可从 [GitHub Releases](https://github.com/lldynamics/lumina-photo/releases) 下载对应的 `macos-arm64` 磁盘镜像或压缩包。打开镜像或解压后，将「自己用的一个相册.app」复制到应用程序目录。系统要求、签名状态及首次启动是否需要联网安装依赖请以对应发布页为准。
+
+### 软件更新
+
+全局管理员可在「设置中心 → 软件更新」查看当前运行版本，也可从 macOS 菜单栏或 Linux 托盘的「软件更新…」进入。点击「检查更新」后，相册服务向 GitHub 请求本项目的最新公开稳定版信息，不发送照片、路径或账号资料。成功结果在服务端内存中复用 60 秒，打开页面不会主动联网检查。
+
+页面提供更新说明、发布页和适用的下载入口。请在运行相册的主机上手动安装，程序不会自行替换文件或重启。更新前等待上传和扫描完成，分别备份原片和相册数据。Mac 下载版请先退出相册再替换原位置的 App。NAS 请保留数据卷和挂载配置，确认镜像依赖与更新包匹配。源码或容器构建可能包含尚未发布的修改，请先核对差异。若构建记录的提交时间晚于版本号更高的稳定版，页面会提示并隐藏直接下载入口。
 
 ### 从源码启动的环境要求
 - **Node.js 22.16+（22.x）或 24+**，并启用内置 SQLite FTS5。可运行 `node scripts/check-runtime.mjs` 验证当前环境，无需安装 Docker 或外部数据库服务。

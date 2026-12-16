@@ -317,6 +317,11 @@ function useOverlayController() {
       window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
     } catch { /* ignore */ }
 
+    if (launch.action === 'updates') {
+      if (catalog.isAdmin) setSettingsTab('updates');
+      else catalog.showToast('仅全局管理员可检查软件更新');
+      return;
+    }
     if (launch.action === 'triage') {
       nav.selectMobileSection('inbox');
       if (catalog.canEdit) setTriageOpen(true);
@@ -337,7 +342,7 @@ function useOverlayController() {
         setImportModal({ defaultTarget: null, files });
       });
     }
-  }, [catalog.authChecked, catalog.authStatus, catalog.canEdit, nav, actions]);
+  }, [catalog.authChecked, catalog.authStatus, catalog.canEdit, catalog.isAdmin, nav, actions]);
 
   useNavHistory({
     section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,

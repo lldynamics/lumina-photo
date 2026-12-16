@@ -190,6 +190,9 @@ def build_menu_spec(state: TrayState) -> list[tuple]:
         )
     )
 
+    entries.append(("action", "软件更新…", "updates", None,
+                    state.status == "running" and bool(state.open_url) and not state.quitting))
+
     if state.local_url:
         entries.append(
             ("copy", f"复制本机地址 ({state.local_url})", state.local_url, "已复制本机地址", not state.quitting)

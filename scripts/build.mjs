@@ -84,8 +84,8 @@ function build() {
   recoverBuild();
   const sources = fingerprint(inputs);
   const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
-  const revision = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' });
-  const commit = revision.status === 0 ? revision.stdout.trim() : null;
+  const revision = spawnSync('git', ['log', '-1', '--format=%H %cI'], { encoding: 'utf8' });
+  const [commit = null, committedAt = null] = revision.status === 0 ? revision.stdout.trim().split(' ') : [];
   const destinations = projects.map(project => project + '/dist');
   if (process.argv.includes('--if-needed')) {
     try {
@@ -113,7 +113,7 @@ function build() {
     fs.accessSync(path.join(stages[1], 'index.html'));
     if (fingerprint(inputs) !== sources) throw new Error('源码在构建期间发生变化，请重新构建');
     const buildInfo = {
-      version, commit, sources,
+      version, commit, committedAt, sources,
       node: JSON.parse(fs.readFileSync('package.json', 'utf8')).engines.node,
       serverLockSha256: createHash('sha256').update(fs.readFileSync('server/package-lock.json')).digest('hex'),
       linuxMediaTools: ['ffmpeg', 'ffprobe', 'heif-convert', 'dcraw_emu'],
