@@ -3,6 +3,7 @@ import {
   Check, CheckCircle2, FolderInput, Heart, Loader2, Play,
   SkipForward, Sparkles, Star, Trash2, Undo2, X,
 } from 'lucide-react';
+import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
 import { flattenFolderTrees } from '../lib/folderTree';
@@ -14,6 +15,7 @@ import {
   loadRecentFolderKeys, recordRecentFolderKey, resolveRecentFolders, resolveTriageSwipe,
 } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
+import { observeViewportChanges } from '../lib/viewport';
 import type { BatchActionType, LibraryFolderTree, MediaFilterParams, MediaItem, TimelineBucket } from '../lib/types';
 import { FolderTargetPickerContent } from './shared/SelectionPickers';
 
@@ -52,8 +54,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [ratingOpen, setRatingOpen] = useState(false);
   const [moveSheetOpen, setMoveSheetOpen] = useState(false);
-  const [moveSheetDragY, setMoveSheetDragY] = useState(0);
-  const moveSheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
+  const { offset: moveSheetDragY, handlers: sheetHandlers } = useSheetDrag(open && moveSheetOpen, () => setMoveSheetOpen(false));
   const [playingLive, setPlayingLive] = useState(false);
   const [liveTranscode, setLiveTranscode] = useState(false);
   const [videoTranscode, setVideoTranscode] = useState(defaultVideoQuality !== 'original');
@@ -76,14 +77,28 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const liveHoldTimerRef = useRef<number | null>(null);
 
-  const clearLiveHold = () => {
+  const clearLiveHold = useCallback(() => {
     if (liveHoldTimerRef.current !== null) {
       window.clearTimeout(liveHoldTimerRef.current);
       liveHoldTimerRef.current = null;
     }
-  };
+  }, []);
 
-  useEffect(() => clearLiveHold, []);
+  const cancelSwipe = useCallback(() => {
+    clearLiveHold();
+    touchStartRef.current = null;
+    setIsDragging(false);
+    setDragOffset({ x: 0, y: 0 });
+  }, [clearLiveHold]);
+
+  useEffect(() => {
+    if (!open) return;
+    const stopObserving = observeViewportChanges(cancelSwipe);
+    return () => {
+      clearLiveHold();
+      stopObserving();
+    };
+  }, [open, cancelSwipe, clearLiveHold]);
 
   const flatFolders = useMemo(() => flattenFolderTrees(folderTrees), [folderTrees]);
   const recentFolders = useMemo(
@@ -304,7 +319,6 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       if (moveSheetOpen) {
         if (e.key === 'Escape') {
           e.preventDefault();
-          setMoveSheetDragY(0);
           setMoveSheetOpen(false);
         }
         return;
@@ -337,7 +351,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   ];
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="单手快速挑片整理" tabIndex={-1} className="fixed inset-0 z-50 bg-zinc-950 text-white flex flex-col select-none">
+    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="单手快速挑片整理" tabIndex={-1} className="fixed inset-0 z-50 safe-inline bg-zinc-950 text-white flex flex-col select-none">
       <div className="flex items-center justify-between px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 bg-gradient-to-b from-black/80 to-transparent z-20 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <button type="button" onClick={handleClose} aria-label="退出快速挑片" className="p-2 rounded-full bg-white/10 hover:bg-white/20">
@@ -396,7 +410,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
           <div
             className="relative w-full h-full max-w-2xl flex items-center justify-center touch-none"
             onTouchStart={(e) => {
-              if (e.touches.length !== 1 || busy) return;
+              if (e.touches.length !== 1 || busy) return cancelSwipe();
               if ((e.target as HTMLElement | null)?.closest('video, button, input')) return;
               touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
               setIsDragging(true);
@@ -420,12 +434,12 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               if (!start) return;
               const endTouch = e.changedTouches[0];
               const intent = resolveTriageSwipe(endTouch ? endTouch.clientX - start.x : dragOffset.x, endTouch ? endTouch.clientY - start.y : dragOffset.y);
-              touchStartRef.current = null; setIsDragging(false); setDragOffset({ x: 0, y: 0 });
+              cancelSwipe();
               if (intent === 'organize') void handleOrganizeKeep();
               else if (intent === 'trash') void handleTrash();
               else if (intent === 'skip') handleSkip();
             }}
-            onTouchCancel={() => { clearLiveHold(); touchStartRef.current = null; setIsDragging(false); setDragOffset({ x: 0, y: 0 }); }}
+            onTouchCancel={cancelSwipe}
           >
             {swipeIntent && (
               <div className={`absolute top-5 z-30 px-4 py-1.5 rounded-full text-xs font-bold tracking-wide shadow-xl pointer-events-none ${
@@ -521,35 +535,17 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       )}
 
       {moveSheetOpen && currentItem && (
-        <div className="fixed inset-0 z-55 bg-black/60 backdrop-blur-xs flex flex-col justify-end" onClick={() => { setMoveSheetDragY(0); setMoveSheetOpen(false); }}>
+        <div className="fixed inset-0 z-55 safe-dialog bg-black/60 backdrop-blur-xs flex flex-col items-center justify-end sm:justify-center" onClick={() => setMoveSheetOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
             style={moveSheetDragY > 0 ? { transform: `translateY(${moveSheetDragY}px)` } : undefined}
-            className={`rounded-t-3xl bg-zinc-900 border-t border-zinc-800 max-h-[75vh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] ${moveSheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+            className={`w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-zinc-900 border-t border-zinc-800 max-h-[min(85dvh,100%)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 ${moveSheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
           >
             <div
-              onTouchStart={(e) => {
-                if (e.touches.length !== 1) return;
-                moveSheetSwipeRef.current = { y: e.touches[0].clientY, active: true };
-              }}
-              onTouchMove={(e) => {
-                const start = moveSheetSwipeRef.current;
-                if (!start?.active || e.touches.length !== 1) return;
-                setMoveSheetDragY(Math.max(0, e.touches[0].clientY - start.y));
-              }}
-              onTouchEnd={() => {
-                const dy = moveSheetDragY;
-                moveSheetSwipeRef.current = null;
-                setMoveSheetDragY(0);
-                if (dy > 75) setMoveSheetOpen(false);
-              }}
-              onTouchCancel={() => {
-                moveSheetSwipeRef.current = null;
-                setMoveSheetDragY(0);
-              }}
-              className="shrink-0 touch-none"
+              {...sheetHandlers}
+              className="shrink-0 touch-none sm:pt-3"
             >
-              <div className="flex justify-center pt-2 pb-1">
+              <div className="sm:hidden flex justify-center pt-2 pb-1">
                 <span className="w-10 h-1 rounded-full bg-zinc-700" />
               </div>
               <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-800">

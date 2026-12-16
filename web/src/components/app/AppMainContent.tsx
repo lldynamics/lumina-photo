@@ -73,7 +73,7 @@ export const AppMainContent: React.FC = () => {
   return (
     <ErrorBoundary compact key={nav.section} title="当前视图渲染出错" onReset={() => catalog.refreshCatalog('timeline')}>
       {nav.showOnboarding ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+        <div className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center-safe p-6 sm:p-8 text-center [&>*]:shrink-0">
           <img src="/icon.svg?v=2" alt="自己用的一个相册" className="w-20 h-20 rounded-3xl shadow-lg mb-5" />
           {catalog.isAdmin ? (
             <>

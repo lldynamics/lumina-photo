@@ -102,7 +102,7 @@ export const StorageView: React.FC<{
   ] : [];
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
+    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-5">
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 space-y-4">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-300 flex items-center justify-center">
@@ -209,7 +209,7 @@ export const StorageView: React.FC<{
             const totalItemBytes = item.fileSize + (item.livePhotoSize ?? 0);
             const checked = selectedIds.has(item.id);
             return (
-              <div key={item.id} className={`p-3 flex items-center gap-3 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors ${checked ? 'bg-blue-50/60 dark:bg-blue-950/20' : ''}`}>
+              <div key={item.id} className={`p-2 @min-[26rem]:p-3 flex items-center gap-2 @min-[26rem]:gap-3 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors ${checked ? 'bg-blue-50/60 dark:bg-blue-950/20' : ''}`}>
                 {!readOnly && (
                   <button
                     type="button" onClick={() => toggleId(item.id)} aria-label="选择"
@@ -218,8 +218,8 @@ export const StorageView: React.FC<{
                     {checked && <CheckSquare className="w-3.5 h-3.5" />}
                   </button>
                 )}
-                <span className="w-6 text-center text-[11px] text-zinc-400 tabular-nums shrink-0">#{idx + 1}</span>
-                <div onClick={() => onOpenLightbox(item, data.largestItems)} className="w-14 h-14 rounded-lg overflow-hidden bg-zinc-200 dark:bg-zinc-800 shrink-0 cursor-pointer relative">
+                <span className="hidden @min-[26rem]:block w-6 text-center text-[11px] text-zinc-400 tabular-nums shrink-0">#{idx + 1}</span>
+                <div onClick={() => onOpenLightbox(item, data.largestItems)} className="size-10 @min-[20rem]:size-14 rounded-lg overflow-hidden bg-zinc-200 dark:bg-zinc-800 shrink-0 cursor-pointer relative">
                   <img src={mediaThumbSmUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} loading="lazy" className="w-full h-full object-cover" />
                   {item.mediaType === 'video' && (
                     <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/70 text-white text-[9px] tabular-nums flex items-center gap-0.5">

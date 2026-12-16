@@ -100,7 +100,7 @@ export const BatchDateModal: React.FC<{
       open={open && mediaIds.length > 0} onClose={onClose} onEscape={() => { if (!act.busy) onClose(); }}
       ariaLabel="批量修正拍摄时间与地点" title={`批量修正拍摄时间与地点（已选 ${mediaIds.length} 项）`}
       subtitle="可调整记录时间、标注老照片年代或批量补充地点"
-      icon={<CalendarClock className="w-5 h-5 text-blue-500" />} maxWidthClass="max-w-lg" maxHeightClass="max-h-[92dvh]"
+      icon={<CalendarClock className="w-5 h-5 text-blue-500" />} maxWidthClass="max-w-lg" maxHeightClass="max-h-[min(92dvh,100%)]"
     >
       <form onSubmit={handleSubmit} className="min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-xl">

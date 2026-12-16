@@ -37,7 +37,7 @@ export function LightboxActions({ children }: { children: React.ReactNode }) {
           const button = (event.target as HTMLElement).closest('button, a');
           if (button && !button.hasAttribute('aria-expanded')) setExpanded(false);
         }}
-        className={`${expanded ? 'flex' : 'hidden'} lg:flex flex-wrap gap-1.5 items-center justify-end max-lg:absolute max-lg:inset-x-3 max-lg:top-full max-lg:rounded-2xl max-lg:bg-zinc-900 max-lg:shadow-xl max-lg:p-3 max-lg:[&_button]:min-h-11 max-lg:[&_button]:min-w-11 max-lg:[&_button]:justify-center max-lg:[&_svg]:mx-auto`}>
+        className={`${expanded ? 'flex' : 'hidden'} lg:flex flex-wrap gap-1.5 items-center justify-end max-lg:absolute max-lg:inset-x-3 max-lg:top-full max-lg:max-h-[calc(var(--viewer-height,100dvh)-5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] max-lg:overflow-y-auto max-lg:rounded-2xl max-lg:bg-zinc-900 max-lg:shadow-xl max-lg:p-3 max-lg:[&_button]:min-h-11 max-lg:[&_button]:min-w-11 max-lg:[&_button]:justify-center max-lg:[&_button_svg]:mx-auto`}>
         {children}
       </div>
     </div>

@@ -89,7 +89,7 @@ export const FolderAlbumHeader: React.FC = () => {
   const activeExcluded = af.folderPath ? Boolean(folderNode?.effectiveExcluded) : Boolean(libTree?.isExcluded || libTree?.isLocked);
 
   return (
-    <div className="pt-4 pb-2 space-y-3">
+    <div className="@container pt-4 pb-2 space-y-3">
       {activeLocked && activeUnlocked ? (
         <div className="rounded-xl border border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200">
@@ -131,18 +131,18 @@ export const FolderAlbumHeader: React.FC = () => {
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1 text-xs text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-zinc-800/60 px-3 py-2 rounded-xl">
-          <button type="button" onClick={() => nav.setActiveFolder({ libraryId: af.libraryId, folderPath: '' })} className="hover:text-blue-600 font-medium">
+        <div className="flex flex-wrap items-center gap-1 max-w-full text-xs text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-zinc-800/60 px-3 py-2 rounded-xl">
+          <button type="button" onClick={() => nav.setActiveFolder({ libraryId: af.libraryId, folderPath: '' })} className="hover:text-blue-600 font-medium text-left wrap-anywhere">
             {libTree?.libraryName ?? '根目录'}
           </button>
           {segments.map((seg, idx) => {
             const target = segments.slice(0, idx + 1).join('/');
             return (
-              <span key={target} className="inline-flex items-center gap-1">
-                <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
+              <span key={target} className="inline-flex items-center gap-1 max-w-full">
+                <ChevronRight className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
                 <button
                   type="button" onClick={() => nav.setActiveFolder({ libraryId: af.libraryId, folderPath: target })}
-                  className={`hover:text-blue-600 ${idx === segments.length - 1 ? 'font-semibold text-zinc-900 dark:text-white' : ''}`}
+                  className={`text-left wrap-anywhere hover:text-blue-600 ${idx === segments.length - 1 ? 'font-semibold text-zinc-900 dark:text-white' : ''}`}
                 >
                   {seg}
                 </button>
@@ -199,14 +199,14 @@ export const FolderAlbumHeader: React.FC = () => {
           <input
             autoFocus value={childInlineName} onChange={(e) => setChildInlineName(e.target.value)}
             placeholder="输入名称或路径，如 日本/京都"
-            className="flex-1 px-3 py-1.5 rounded-xl text-xs border border-blue-400 bg-white dark:bg-zinc-900 outline-none"
+            className="flex-1 min-w-0 px-3 py-1.5 rounded-xl text-xs border border-blue-400 bg-white dark:bg-zinc-900 outline-none"
           />
           <button type="submit" className="px-3 py-1.5 rounded-xl text-xs bg-blue-600 text-white">创建</button>
         </form>
       )}
 
       {childNodes.length > 0 && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 pt-1">
+        <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[58rem]:grid-cols-6 gap-3 pt-1">
           {childNodes.map((c) => {
             const cKey = `${c.libraryId}::${c.folderPath}`;
             const sealed = Boolean(c.effectiveLocked && !c.isUnlocked);

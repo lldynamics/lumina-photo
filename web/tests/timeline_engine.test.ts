@@ -21,6 +21,7 @@ import {
   buildIdIndexMap,
   buildStaticSkeleton,
   buildTimelineGeometryLayout,
+  captureFallbackAnchor,
   captureViewportAnchor,
   estimateFallbackPageBodyHeight,
   findVisibleBucketRange,
@@ -29,7 +30,9 @@ import {
   materializeRowBoxes,
   mutateSkeletonInline,
   resolveAnchorCanvasY,
+  resolveFallbackAnchorY,
   resolveMediaCenterCanvasY,
+  timelineReflowTarget,
 } from '../src/lib/timelineLayoutEngine.ts';
 import {
   collectMissingIdChunks,
@@ -244,6 +247,65 @@ describe('Timeline Binary Codec, Zero-Allocation Layout Engine & Thumb LRU', () 
     assert.ok(visRows.endRow > visRows.startRow);
     const visBuckets = findVisibleBucketRange(bigLayout, midY, midY + 900);
     assert.ok(visBuckets.endBucket > visBuckets.startBucket);
+  });
+
+  it('keeps the same part of a photo row visible when folding to a shorter row', () => {
+    const { skeleton } = buildStaticSkeleton(Array.from({ length: 80 }, (_, i) => makeMediaItem(i + 1)));
+    const layout = (width: number, height: number) =>
+      buildTimelineGeometryLayout(skeleton.header.buckets, skeleton.ratios, width, height, 6, 44, 14);
+    const expanded = layout(672, 210);
+    const folded = layout(352, 140);
+    const index = buildIdIndexMap(skeleton.ids);
+    const anchor = captureViewportAnchor(expanded, skeleton.ids, expanded.rowTop[4] + expanded.rowHeight[4] * 0.9);
+    assert.ok(anchor);
+    const y = resolveAnchorCanvasY(folded, index, anchor);
+    assert.ok(y !== null);
+    const row = findVisibleRowRange(folded, y, y).startRow;
+    assert.ok(materializeRowBoxes(folded, skeleton.ids, skeleton.ratios, row).some(box => box.id === anchor.mediaId));
+    assert.ok(Math.abs((y - folded.rowTop[row]) / folded.rowHeight[row] - 0.9) < 0.001);
+    const header = captureViewportAnchor(expanded, skeleton.ids, 12);
+    assert.ok(header);
+    assert.equal(resolveAnchorCanvasY(folded, index, header), 12);
+  });
+
+  it('distinguishes a temporarily clamped row from intentionally scrolling to the end', () => {
+    const row = { mediaId: 587, offsetInRow: 56 };
+    const intermediate = { anchor: row, scrollTop: 20062 };
+    const capture = (offsetInRow: number) => ({ mediaId: 581, offsetInRow });
+    assert.equal(timelineReflowTarget(intermediate, 20062, 180, true, capture), row);
+    assert.equal(timelineReflowTarget(intermediate, 20062.5, 180, true, capture), row);
+    assert.equal(timelineReflowTarget(intermediate, 20120, 180, true, capture), 'end');
+    assert.deepEqual(timelineReflowTarget(intermediate, 19860, 180, false, capture), capture(19680));
+    assert.equal(timelineReflowTarget(intermediate, 0, 180, false, capture), null);
+    assert.equal(timelineReflowTarget(null, 24116, 180, true, capture), 'end');
+  });
+
+  it('anchors within a loaded fallback page across folding and placeholder height changes', () => {
+    const items = Array.from({ length: 40 }, (_, i) => makeMediaItem(i + 81, i % 3 ? 1600 : 900));
+    const page = (width: number, top: number) => {
+      const layout = computeJustifiedLayout(items, width, 140, 6);
+      return { key: '2025-08/0', top, headerHeight: 44, layout, height: layout.totalHeight + 58 };
+    };
+    const folded = page(442, 3900);
+    const expanded = page(627, 2600);
+    const row = folded.layout.rows[6];
+    const y = folded.top + folded.headerHeight + row.top + row.height * 0.75;
+    const anchor = captureFallbackAnchor([folded], y);
+    assert.ok(anchor);
+    const nextY = resolveFallbackAnchorY([expanded], anchor);
+    assert.ok(nextY !== null);
+    const target = expanded.layout.rows.find(r => r.boxes.some(box => box.item.id === row.boxes[0].item.id));
+    assert.ok(target);
+    assert.ok(Math.abs(nextY - expanded.top - expanded.headerHeight - target.top - target.height * 0.75) < 0.01);
+    assert.equal(resolveFallbackAnchorY([folded], anchor), y);
+    assert.equal(resolveFallbackAnchorY([{ ...expanded, key: '2025-07/0' }], anchor), null);
+    const header = captureFallbackAnchor([folded], folded.top + 12);
+    assert.ok(header);
+    assert.equal(resolveFallbackAnchorY([expanded], header), expanded.top + 12);
+    const unloaded = { ...folded, layout: null, height: 1044 };
+    const estimated = captureFallbackAnchor([unloaded], unloaded.top + 544);
+    assert.ok(estimated);
+    assert.equal(resolveFallbackAnchorY([{ ...unloaded, height: 2044 }], estimated), unloaded.top + 1044);
   });
 
   it('preserves exact mediaId anchor across resize, density switch, inline mutations & marquee', () => {

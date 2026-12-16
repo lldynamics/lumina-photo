@@ -17,7 +17,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
   );
 
   return (
-    <div className="p-3 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
+    <div className="max-h-[42dvh] overflow-y-auto p-3 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
       {scan.watchWarnings?.map((w) => (
         <div key={w.libraryId} role="status" className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-500/30 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200">
           图库 {w.libraryId}：{w.message}

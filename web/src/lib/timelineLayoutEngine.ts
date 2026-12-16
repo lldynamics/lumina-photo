@@ -3,6 +3,7 @@ import {
   dequantizeAspectRatio,
   quantizeAspectRatio,
 } from '../../../server/src/timelineBinary';
+import type { JustifiedLayoutResult } from './justifiedLayout';
 import type {
   MediaItem,
   TimelineBucket,
@@ -57,6 +58,69 @@ export interface ViewportAnchor {
   /** Fallback neighbors in case mediaId is removed during reload */
   fallbackIds: number[];
   offsetInRow: number;
+  rowHeight?: number;
+}
+
+interface FallbackPage {
+  key: string;
+  top: number;
+  height: number;
+  headerHeight: number;
+  layout: JustifiedLayoutResult | null;
+}
+
+interface FallbackAnchor {
+  key: string;
+  bodyFraction: number;
+  mediaId?: number;
+  offsetInRow: number;
+  rowHeight?: number;
+}
+
+/** A taller viewport can clamp an ordinary row to the bottom mid-fold.
+ * Keep its original anchor until the user actually changes position. */
+export function timelineReflowTarget<T extends { mediaId?: number }>(
+  previous: { anchor?: T | null; scrollTop?: number } | null,
+  scrollTop: number,
+  headerOffset: number,
+  atEnd: boolean,
+  capture: (canvasY: number) => T | null,
+): T | 'end' | null {
+  if (previous?.anchor?.mediaId !== undefined && previous.scrollTop !== undefined &&
+      Math.abs(previous.scrollTop - scrollTop) < 1) return previous.anchor;
+  if (atEnd) return 'end';
+  if (scrollTop <= 0 || scrollTop < headerOffset) return null;
+  return capture(scrollTop - headerOffset);
+}
+
+function projectRowOffset(offset: number, from: number | undefined, to: number) {
+  // Negative offsets belong to a fixed-size title or gap.
+  return from && offset > 0 ? offset / from * to : offset;
+}
+
+export function captureFallbackAnchor(pages: FallbackPage[], canvasY: number): FallbackAnchor | null {
+  const page = pages.find(p => canvasY >= p.top && canvasY < p.top + p.height);
+  if (!page) return null;
+  const localY = canvasY - page.top - page.headerHeight;
+  const row = page.layout?.rows.find(r => r.top + r.height > localY);
+  return {
+    key: page.key,
+    bodyFraction: localY / Math.max(1, page.height - page.headerHeight),
+    mediaId: row?.boxes[0]?.item.id,
+    offsetInRow: localY - (row?.top ?? 0),
+    rowHeight: row?.height,
+  };
+}
+
+export function resolveFallbackAnchorY(pages: FallbackPage[], anchor: FallbackAnchor): number | null {
+  const page = pages.find(p => p.key === anchor.key);
+  if (!page) return null;
+  const bodyTop = page.top + page.headerHeight;
+  if (anchor.bodyFraction < 0) return bodyTop + anchor.offsetInRow;
+  const row = page.layout?.rows.find(r => r.boxes.some(box => box.item.id === anchor.mediaId));
+  if (row) return bodyTop + row.top + projectRowOffset(anchor.offsetInRow, anchor.rowHeight, row.height);
+  // A page may still be a placeholder or have been evicted from the cache.
+  return bodyTop + anchor.bodyFraction * (page.height - page.headerHeight);
 }
 
 const ROW_FLAG_IS_LAST = 1;
@@ -407,6 +471,7 @@ export function captureViewportAnchor(
     mediaId,
     fallbackIds,
     offsetInRow: targetY - layout.rowTop[rowIdx],
+    rowHeight: layout.rowHeight[rowIdx],
   };
 }
 
@@ -428,7 +493,8 @@ export function resolveAnchorCanvasY(
   if (idx === undefined) return null;
   const rowIdx = findRowIndexForItem(layout, idx);
   if (rowIdx === -1) return null;
-  return Math.max(0, layout.rowTop[rowIdx] + anchor.offsetInRow);
+  const offset = projectRowOffset(anchor.offsetInRow, anchor.rowHeight, layout.rowHeight[rowIdx]);
+  return Math.max(0, layout.rowTop[rowIdx] + offset);
 }
 
 export function resolveMediaCenterCanvasY(

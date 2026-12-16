@@ -31,7 +31,10 @@ export const TopBar: React.FC = () => {
   const ov = useOverlay();
 
   const selectedCount = selectedIds.size;
-  const canEnterMobileSelect = nav.totalCount > 0 && !['storage', 'duplicates'].includes(nav.section);
+  const canEnterMobileSelect = nav.totalCount > 0 && !nav.showOnboarding && !nav.activeFolderLockState &&
+    !['storage', 'duplicates'].includes(nav.section) &&
+    (nav.section !== 'people' || nav.activePersonId !== null) &&
+    (nav.section !== 'map' || nav.mapPhotosVisible);
   const [activePopover, setActivePopover] = useState<'move' | 'album' | 'tag' | 'rate' | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
@@ -49,6 +52,9 @@ export const TopBar: React.FC = () => {
 
   useEffect(() => {
     if (!activePopover) return;
+    const desktop = window.matchMedia('(min-width: 64rem)');
+    const closePopover = () => setActivePopover(null);
+    desktop.addEventListener('change', closePopover);
     const onMouseDown = (ev: MouseEvent) => {
       if (actionClusterRef.current && !actionClusterRef.current.contains(ev.target as Node)) setActivePopover(null);
     };
@@ -58,6 +64,7 @@ export const TopBar: React.FC = () => {
     document.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
+      desktop.removeEventListener('change', closePopover);
       document.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown, true);
     };
@@ -72,18 +79,18 @@ export const TopBar: React.FC = () => {
 
   if (selectedCount > 0 || mobileSelectMode) {
     return (
-      <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center justify-between w-full md:w-auto gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+      <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-2 min-[20rem]:px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center justify-between w-full lg:w-auto gap-1 min-[20rem]:gap-3 max-[20rem]:flex-wrap">
+          <div className="flex items-center gap-1 min-[20rem]:gap-3 min-w-0">
             <button type="button" onClick={sel.handleClearSelection} title="取消选择 (Esc)" className="p-1.5 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
               <X className="w-4 h-4" />
             </button>
             <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5 truncate">
-              <CheckSquare className="w-4 h-4 shrink-0" />
+              <CheckSquare className="hidden min-[20rem]:block w-4 h-4 shrink-0" />
               {selectedCount > 0 ? `已选 ${selectedCount} 项` : '轻点照片多选'}
             </span>
           </div>
-          <div className="md:hidden flex items-center gap-1.5 shrink-0">
+          <div className="lg:hidden flex items-center gap-1.5 shrink-0">
             {selectedCount >= 2 && (
               <button
                 type="button"
@@ -99,7 +106,7 @@ export const TopBar: React.FC = () => {
           </div>
         </div>
 
-        {selectedCount > 0 && <div ref={actionClusterRef} className="hidden md:flex flex-wrap items-center gap-1.5 relative">
+        {selectedCount > 0 && <div ref={actionClusterRef} className="hidden lg:flex flex-wrap items-center gap-1.5 relative">
           {!catalog.canEdit ? (
             <>
               <button type="button" onClick={ov.openExportSelection} className={ACTION_BTN}>
@@ -230,7 +237,7 @@ export const TopBar: React.FC = () => {
       />
       <button
         type="button" onClick={() => nav.setMinRating(nav.minRating >= 4 ? 0 : 4)}
-        className={`${drawer ? 'flex' : 'hidden sm:flex'} items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+        className={`${drawer ? 'flex' : 'hidden lg:flex'} items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
           nav.minRating >= 4 ? 'bg-amber-50 border-amber-300 text-amber-700 dark:bg-amber-500/15 dark:border-amber-500/40 dark:text-amber-300'
             : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
         }`}
@@ -254,39 +261,39 @@ export const TopBar: React.FC = () => {
     Boolean(nav.mediaTypeFilter || nav.minRating > 0 || nav.screenshotsOnly || nav.searchInput.trim());
 
   return (
-    <header className="sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/85 dark:bg-[#0f1115]/85 backdrop-blur-md px-3 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 sm:gap-2.5">
-      <div className="flex items-center justify-between sm:justify-start gap-2 min-w-0 max-sm:w-full">
+    <header className="@container sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/85 dark:bg-[#0f1115]/85 backdrop-blur-md px-2 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:pb-2.5 flex flex-wrap items-center justify-between gap-2 max-lg:max-h-[65dvh] max-lg:overflow-y-auto">
+      <div className="flex items-center justify-between lg:justify-start gap-1.5 min-w-0 max-lg:w-full @max-[18rem]:flex-col @max-[18rem]:items-stretch">
         <div className="flex items-center gap-2 min-w-0">
-          <button type="button" onClick={() => nav.setMobileMenuOpen(true)} className="md:hidden p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0" aria-label="打开菜单">
+          <button type="button" onClick={() => nav.setMobileMenuOpen(true)} className="md:hidden size-10 grid place-items-center rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0" aria-label="打开菜单">
             <Menu className="w-5 h-5" />
           </button>
-          <h1 className="font-semibold text-base truncate">{nav.sectionTitle}</h1>
-          <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">{nav.totalCount.toLocaleString()} 项</span>
+          <h1 className="font-semibold text-base truncate" title={nav.sectionTitle}>{nav.sectionTitle}</h1>
+          <span className="hidden @min-[26rem]:block text-xs text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">{nav.totalCount.toLocaleString()} 项</span>
           {nav.section === 'inbox' && catalog.canEdit && nav.totalCount > 0 && (
-            <button type="button" onClick={() => ov.setTriageOpen(true)} title="开启单手卡片快速挑片整理模式" className="px-2.5 py-1 rounded-full text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-2xs flex items-center gap-1 shrink-0 transition-colors">
+            <button type="button" onClick={() => ov.setTriageOpen(true)} title="开启单手卡片快速挑片整理模式" className="px-2.5 py-1 rounded-full text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-2xs hidden @min-[29rem]:flex items-center gap-1 shrink-0 transition-colors">
               <Layers className="w-3 h-3" />快速挑片
             </button>
           )}
           {nav.section === 'folderAlbum' && (
             <button
-              type="button" onClick={nav.toggleIncludeSubfolders} title="切换是否合并显示子文件夹中的照片"
-              className={`px-2 py-0.5 rounded-full text-[11px] border flex items-center gap-1 shrink-0 transition-colors ${
+              type="button" onClick={nav.toggleIncludeSubfolders} aria-pressed={nav.includeSubfolders} aria-label="含子相册" title="切换是否合并显示子文件夹中的照片"
+              className={`px-2 py-1 rounded-full text-[11px] border flex items-center gap-1 shrink-0 transition-colors ${
                 nav.includeSubfolders ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300' : 'border-zinc-200 dark:border-zinc-700 text-zinc-500'
               }`}
             >
-              <Layers className="w-3 h-3" />{nav.includeSubfolders ? '含子相册' : '仅当前层'}
+              <Layers className="w-3.5 h-3.5" /><span className="hidden @min-[29rem]:inline">{nav.includeSubfolders ? '含子相册' : '仅当前层'}</span>
             </button>
           )}
         </div>
 
-        <div className="flex sm:hidden items-center gap-1 shrink-0">
+        <div className="flex lg:hidden items-center justify-between gap-1 shrink-0 [&>button]:size-10 [&>button]:grid [&>button]:place-items-center [&_svg]:size-4.5">
           {canEnterMobileSelect && (
             <button
               type="button"
               onClick={() => sel.setMobileSelectMode(true)}
               aria-label="进入多选模式"
               title="批量多选照片"
-              className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
             >
               <CheckSquare className="w-4 h-4" />
             </button>
@@ -302,7 +309,7 @@ export const TopBar: React.FC = () => {
             }}
             aria-expanded={showMobileSearchRow}
             aria-label="展开或收起搜索"
-            className={`p-1.5 rounded-xl border transition-colors ${
+            className={`rounded-xl border transition-colors ${
               showMobileSearchRow
                 ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
                 : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
@@ -315,7 +322,7 @@ export const TopBar: React.FC = () => {
             onClick={() => setMobileFiltersOpen((v) => !v)}
             aria-expanded={mobileFiltersOpen}
             aria-label="展开或收起筛选与视图选项"
-            className={`relative p-1.5 rounded-xl border transition-colors ${
+            className={`relative rounded-xl border transition-colors ${
               mobileFiltersOpen || activeFilterCount > 0
                 ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
                 : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
@@ -329,23 +336,18 @@ export const TopBar: React.FC = () => {
             )}
           </button>
           {catalog.canEdit && (
-            <button type="button" onClick={() => ov.openImport()} aria-label="导入照片" className="p-1.5 rounded-xl bg-blue-600 text-white">
+            <button type="button" onClick={() => ov.openImport()} aria-label="导入照片" className="rounded-xl bg-blue-600 text-white">
               <Upload className="w-4 h-4" />
-            </button>
-          )}
-          {catalog.canEdit && (
-            <button type="button" onClick={catalog.scanAll} aria-label="增量扫描新增照片" className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300">
-              <RefreshCw className="w-4 h-4" />
             </button>
           )}
         </div>
       </div>
 
-      <div className={`${showMobileSearchRow ? 'flex' : 'hidden sm:flex'} flex-wrap items-center gap-2 flex-1 max-sm:basis-full justify-end`}>
+      <div className={`${showMobileSearchRow ? 'flex' : 'hidden lg:flex'} flex-wrap items-center gap-2 flex-1 max-lg:basis-full justify-end`}>
         <SegmentedControl
           value={nav.searchMode}
           onChange={nav.changeSearchMode}
-          className="bg-zinc-100 dark:bg-zinc-800/80 shrink-0 max-sm:order-1"
+          className="bg-zinc-100 dark:bg-zinc-800/80 shrink-0 @max-[29rem]:order-1"
           options={[
             { id: 'keyword', label: '关键词/OCR', title: '按文件名、城市、标签、人名、OCR 文字瞬时搜索' },
             { id: 'semantic', label: <><Sparkles className="w-3 h-3" />AI语义</>, title: '用自然语言描述画面内容（如 海边日落）进行 AI 语义搜图', activeClassName: 'bg-purple-600 text-white font-medium shadow-xs' },
@@ -354,7 +356,7 @@ export const TopBar: React.FC = () => {
 
         <form
           onSubmit={(e) => { e.preventDefault(); if (nav.searchMode === 'semantic') void nav.runSemanticSearch({ query: nav.searchInput }); }}
-          className="flex items-center gap-1.5 min-w-0 flex-1 max-sm:basis-full sm:flex-none sm:w-64 lg:w-72 px-2.5 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-transparent focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-zinc-900 transition-colors"
+          className="flex items-center gap-1.5 min-w-0 flex-1 @max-[29rem]:basis-full lg:flex-none lg:w-72 px-2.5 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-transparent focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-zinc-900 transition-colors"
         >
           <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0 pointer-events-none" />
           <input
@@ -384,17 +386,17 @@ export const TopBar: React.FC = () => {
           <button
             type="button" onClick={() => ov.setSmartAlbumModalState({ editing: null, initialFilter: nav.baseFilter })}
             title="将当前筛选条件保存为动态智能相册"
-            className="hidden md:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/80 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100"
+            className="hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/80 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100"
           >
             <Sparkles className="w-3.5 h-3.5" />存为智能相册
           </button>
         )}
 
-        <DensitySelector density={nav.density} onChange={nav.setDensity} className="max-sm:hidden!" />
+        <DensitySelector density={nav.density} onChange={nav.setDensity} className="max-lg:hidden!" />
 
         <button
           type="button" onClick={() => setMobileFiltersOpen((v) => !v)} aria-expanded={mobileFiltersOpen} aria-label="展开或收起筛选与视图选项"
-          className={`hidden sm:flex xl:hidden items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
+          className={`hidden lg:flex xl:hidden items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border transition-colors ${
             mobileFiltersOpen || activeFilterCount > 0
               ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/15 dark:border-blue-500/40 dark:text-blue-300'
               : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
@@ -404,16 +406,11 @@ export const TopBar: React.FC = () => {
           {activeFilterCount > 0 && <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white text-[10px] font-semibold tabular-nums">{activeFilterCount}</span>}
         </button>
 
-        {catalog.canEdit && (
-          <button type="button" onClick={() => ov.openImport()} className="hidden sm:flex md:hidden px-2.5 py-1.5 rounded-xl text-xs font-medium bg-blue-600 text-white items-center gap-1">
-            <Upload className="w-3.5 h-3.5" />导入
-          </button>
-        )}
-        {nav.totalCount > 0 && <button type="button" onClick={ov.openExportForCurrentView} title="导出当前视图" className="hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
+        {nav.totalCount > 0 && <button type="button" onClick={ov.openExportForCurrentView} title="导出当前视图" className="hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
           <Download className="w-3.5 h-3.5" />导出
         </button>}
         {catalog.canEdit && (
-          <button type="button" onClick={catalog.scanAll} title="增量扫描新增照片" className="hidden sm:inline-flex p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+          <button type="button" onClick={catalog.scanAll} title="增量扫描新增照片" className="hidden lg:inline-flex p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
             <RefreshCw className="w-4 h-4" />
           </button>
         )}
@@ -425,10 +422,15 @@ export const TopBar: React.FC = () => {
           <DensitySelector density={nav.density} onChange={nav.setDensity} />
           <button
             type="button" onClick={() => { setMobileFiltersOpen(false); ov.openExportForCurrentView(); }}
-            className="sm:hidden flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200"
+            className="lg:hidden flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200"
           >
             <Download className="w-3.5 h-3.5" />导出视图
           </button>
+          {catalog.canEdit && (
+            <button type="button" onClick={catalog.scanAll} aria-label="增量扫描新增照片" className={`lg:hidden ${ACTION_BTN}`}>
+              <RefreshCw className="w-3.5 h-3.5" />增量扫描
+            </button>
+          )}
           {canSaveSmartAlbum && (
             <button
               type="button" onClick={() => { setMobileFiltersOpen(false); ov.setSmartAlbumModalState({ editing: null, initialFilter: nav.baseFilter }); }}

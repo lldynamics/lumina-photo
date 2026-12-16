@@ -8,6 +8,7 @@ import { useCatalog } from '../context/CatalogContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useOverlay } from '../context/OverlayContext';
 import type { NavSection } from '../lib/types';
+import { observeViewportChanges } from '../lib/viewport';
 import { SidebarFolderTree } from './sidebar/SidebarFolderTree';
 import { SidebarFooter } from './sidebar/SidebarFooter';
 import { SIDEBAR_ROW_ACTIONS_CLS, SidebarActionButton } from './sidebar/SidebarInlineForm';
@@ -51,10 +52,28 @@ export const Sidebar: React.FC = () => {
   useEffect(() => { if (nav.section === 'smartAlbum') setSmartAlbumsExpanded(true); }, [nav.section]);
 
   useEffect(() => {
-    if (!nav.mobileMenuOpen) return;
+    if (!nav.mobileMenuOpen) {
+      drawerSwipeRef.current = null;
+      setDrawerOffsetX(0);
+      return;
+    }
+    // Once the sidebar is docked, release the drawer's browser Back entry.
+    const docked = window.matchMedia('(min-width: 48rem)');
+    const syncDrawer = () => {
+      drawerSwipeRef.current = null;
+      setDrawerOffsetX(0);
+      if (docked.matches) nav.setMobileMenuOpen(false);
+    };
+    syncDrawer();
     const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); nav.setMobileMenuOpen(false); } };
+    docked.addEventListener('change', syncDrawer);
+    const stopObserving = observeViewportChanges(syncDrawer);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      docked.removeEventListener('change', syncDrawer);
+      stopObserving();
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [nav.mobileMenuOpen, nav.setMobileMenuOpen]);
 
   const toggleSmartAlbums = () => {
@@ -93,7 +112,7 @@ export const Sidebar: React.FC = () => {
 
   const { stats, aiStatus } = catalog;
   const content = (
-    <div className="flex flex-col h-full bg-zinc-50/90 dark:bg-[#14171d] border-r border-zinc-200/80 dark:border-zinc-800/80 w-68 select-none pb-[env(safe-area-inset-bottom)]">
+    <div className="album-sidebar flex flex-col h-full bg-zinc-50 dark:bg-[#14171d] border-r border-zinc-200/80 dark:border-zinc-800/80 w-68 md:max-lg:w-62 max-w-full select-none pb-[env(safe-area-inset-bottom)]">
       <div className="flex items-center justify-between px-4 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 border-b border-zinc-200/70 dark:border-zinc-800/70">
         <div className="flex items-center gap-2.5">
           <img src="/icon.svg?v=2" alt="自己用的一个相册" className="w-8 h-8 rounded-xl shadow-sm shrink-0" />
@@ -215,44 +234,46 @@ export const Sidebar: React.FC = () => {
   );
 
   return (
-    <>
-      {!nav.mobileMenuOpen && <aside className="hidden md:block shrink-0 h-full">{content}</aside>}
+    <aside
+      role={nav.mobileMenuOpen ? 'dialog' : undefined}
+      aria-modal={nav.mobileMenuOpen || undefined}
+      aria-label="导航菜单"
+      className={`shrink-0 h-full md:block ${nav.mobileMenuOpen ? 'max-md:fixed max-md:inset-0 max-md:z-40 max-md:safe-inline max-md:flex' : 'hidden'}`}
+    >
       {nav.mobileMenuOpen && (
-        <div role="dialog" aria-modal="true" aria-label="导航菜单" className="fixed inset-0 z-40 md:hidden flex">
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs" onClick={onCloseMobile} />
-          <div
-            className={`relative z-10 h-full ${drawerOffsetX < 0 ? '' : 'transition-transform duration-150'}`}
-            style={drawerOffsetX < 0 ? { transform: `translateX(${drawerOffsetX}px)` } : undefined}
-            onTouchStart={(e) => {
-              if (e.touches.length !== 1) return;
-              drawerSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, axis: 'none' };
-            }}
-            onTouchMove={(e) => {
-              const st = drawerSwipeRef.current;
-              if (!st || e.touches.length !== 1) return;
-              const dx = e.touches[0].clientX - st.x;
-              const dy = e.touches[0].clientY - st.y;
-              if (st.axis === 'none') {
-                if (Math.hypot(dx, dy) < 10) return;
-                st.axis = Math.abs(dx) > Math.abs(dy) * 1.2 && dx < 0 ? 'horizontal' : 'vertical';
-              }
-              if (st.axis === 'horizontal') setDrawerOffsetX(Math.min(0, dx));
-            }}
-            onTouchEnd={() => {
-              const dx = drawerOffsetX;
-              drawerSwipeRef.current = null;
-              setDrawerOffsetX(0);
-              if (dx < -64) onCloseMobile();
-            }}
-            onTouchCancel={() => {
-              drawerSwipeRef.current = null;
-              setDrawerOffsetX(0);
-            }}
-          >
-            {content}
-          </div>
-        </div>
+        <div className="md:hidden fixed inset-0 bg-black/50 backdrop-blur-xs" onClick={onCloseMobile} />
       )}
-    </>
+      <div
+        className={`relative h-full max-w-full ${drawerOffsetX < 0 ? '' : 'transition-transform duration-150'}`}
+        style={drawerOffsetX < 0 ? { transform: `translateX(${drawerOffsetX}px)` } : undefined}
+        onTouchStart={(e) => {
+          if (!nav.mobileMenuOpen || e.touches.length !== 1) return;
+          drawerSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, axis: 'none' };
+        }}
+        onTouchMove={(e) => {
+          const st = drawerSwipeRef.current;
+          if (!st || e.touches.length !== 1) return;
+          const dx = e.touches[0].clientX - st.x;
+          const dy = e.touches[0].clientY - st.y;
+          if (st.axis === 'none') {
+            if (Math.hypot(dx, dy) < 10) return;
+            st.axis = Math.abs(dx) > Math.abs(dy) * 1.2 && dx < 0 ? 'horizontal' : 'vertical';
+          }
+          if (st.axis === 'horizontal') setDrawerOffsetX(Math.min(0, dx));
+        }}
+        onTouchEnd={() => {
+          const dx = drawerOffsetX;
+          drawerSwipeRef.current = null;
+          setDrawerOffsetX(0);
+          if (dx < -64) onCloseMobile();
+        }}
+        onTouchCancel={() => {
+          drawerSwipeRef.current = null;
+          setDrawerOffsetX(0);
+        }}
+      >
+        {content}
+      </div>
+    </aside>
   );
 };

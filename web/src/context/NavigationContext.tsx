@@ -86,6 +86,7 @@ function useNavigationController() {
   const [screenshotsOnly, setScreenshotsOnly] = useState(false);
   const [density, setDensity] = useState<GridDensity>('standard');
   const [totalCount, setTotalCount] = useState(0);
+  const [mapPhotosVisible, setMapPhotosVisible] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(searchInput.trim()), 250);
@@ -147,6 +148,8 @@ function useNavigationController() {
       },
       rememberMapFilter: (filter: MediaFilterParams | null) => {
         viewExportRef.current = filter ? { scope: 'filter', filter } : null;
+        // The overview reports a count for export, but only a city or bounds opens the grid.
+        setMapPhotosVisible(Boolean(filter && !filter.namedLocationOnly));
       },
       runSemanticSearch,
       navigate,
@@ -377,7 +380,7 @@ function useNavigationController() {
     mobileMenuOpen, setMobileMenuOpen, includeSubfolders,
     searchInput, setSearchInput, debouncedSearch, searchMode, setSearchMode,
     mediaTypeFilter, setMediaTypeFilter, minRating, setMinRating,
-    screenshotsOnly, setScreenshotsOnly, density, setDensity, totalCount, setTotalCount,
+    screenshotsOnly, setScreenshotsOnly, density, setDensity, totalCount, setTotalCount, mapPhotosVisible,
     semanticQuery: semantic.search.query, semanticSourceItem: semantic.search.source,
     semanticResult: semantic.search.result, semanticLoading: semantic.search.loading,
     semanticError: semantic.search.error, patchSemanticMedia: semantic.patchMedia,
@@ -388,7 +391,7 @@ function useNavigationController() {
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   }), [
     nav, actions, mobileMenuOpen, includeSubfolders, searchInput, debouncedSearch, searchMode,
-    mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, semantic, restoredAnchor,
+    mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, semantic, restoredAnchor,
     activeSmartAlbum, baseFilter, currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   ]);

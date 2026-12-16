@@ -1,4 +1,5 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
+import { observeViewportChanges } from '../lib/viewport';
 
 export type ContextMenuEntry =
   | {
@@ -35,19 +36,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onClose,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: x, top: y });
-
-  useLayoutEffect(() => {
-    const el = menuRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
-    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
-    setPos({
-      left: Math.min(Math.max(8, x), maxLeft),
-      top: Math.min(Math.max(8, y), maxTop),
-    });
-  }, [x, y, entries]);
 
   useEffect(() => {
     const handleMouseDown = (e: MouseEvent) => {
@@ -64,17 +52,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
       onClose();
     };
-    const handleResize = () => onClose();
+    const stopObserving = observeViewportChanges(onClose);
 
     window.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('scroll', handleScroll, true);
-    window.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('scroll', handleScroll, true);
-      window.removeEventListener('resize', handleResize);
+      stopObserving();
     };
   }, [onClose]);
 
@@ -82,8 +69,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     <div
       ref={menuRef}
       onContextMenu={(e) => e.preventDefault()}
-      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
-      className="fixed z-50 min-w-52 max-w-68 py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border border-zinc-200/90 dark:border-zinc-700/80 shadow-2xl text-xs select-none"
+      style={{
+        // Percentages in translate refer to the menu itself, even after it wraps.
+        transform: `translate(
+          clamp(8px + env(safe-area-inset-left), ${x}px, 100vw - 100% - 8px - env(safe-area-inset-right)),
+          clamp(8px + env(safe-area-inset-top), ${y}px, 100dvh - 100% - 8px - env(safe-area-inset-bottom))
+        )`,
+      }}
+      className="fixed top-0 left-0 z-50 min-w-52 max-w-68 max-h-[calc(100dvh-1rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto overscroll-contain py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border border-zinc-200/90 dark:border-zinc-700/80 shadow-2xl text-xs select-none"
     >
       {header && (
         <div className="px-3 py-1.5 text-[11px] font-medium text-zinc-400 truncate border-b border-zinc-100 dark:border-zinc-800 mb-1">

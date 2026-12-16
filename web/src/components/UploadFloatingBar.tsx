@@ -33,7 +33,7 @@ export const UploadFloatingBar: React.FC = () => {
 
   if (q.checkpoint && !q.uploading && !q.floatingDismissed && !isLocalRunning) {
     return (
-      <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 max-w-[calc(100vw-2rem)] rounded-2xl bg-white dark:bg-zinc-900 shadow-lg border border-blue-200 dark:border-blue-900 p-3 flex gap-3 items-center text-xs">
+      <div className="upload-indicator rounded-2xl bg-white dark:bg-zinc-900 shadow-lg border border-blue-200 dark:border-blue-900 p-3 flex gap-3 items-center text-xs">
         <button type="button" className="text-blue-600 dark:text-blue-400" onClick={openModal}>
           上次有 {q.checkpoint.keys.length} 个文件待传 · 重新选择并恢复
         </button>
@@ -49,7 +49,7 @@ export const UploadFloatingBar: React.FC = () => {
       <div
         role="status"
         aria-live="polite"
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-84 max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 space-y-2 text-xs"
+        className="upload-indicator w-84 rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 space-y-2 text-xs"
       >
         <div className="flex items-center justify-between gap-2">
           <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
@@ -107,7 +107,7 @@ export const UploadFloatingBar: React.FC = () => {
     return (
       <div
         role="status"
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-blue-200 dark:border-blue-500/40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
+        className="upload-indicator w-80 rounded-2xl border border-blue-200 dark:border-blue-500/40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
       >
         <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
           <Pause className="w-4 h-4 text-blue-600 shrink-0" />
@@ -148,7 +148,7 @@ export const UploadFloatingBar: React.FC = () => {
       <div
         role="status"
         aria-live="polite"
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 space-y-2 text-xs"
+        className="upload-indicator w-80 rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 space-y-2 text-xs"
       >
         <div className="flex items-center justify-between gap-2">
           <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
@@ -189,7 +189,7 @@ export const UploadFloatingBar: React.FC = () => {
     return (
       <div
         role="status"
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
+        className="upload-indicator w-80 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
       >
         <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -217,7 +217,7 @@ export const UploadFloatingBar: React.FC = () => {
     return (
       <div
         role="status"
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-emerald-200 dark:border-emerald-500/40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
+        className="upload-indicator w-80 rounded-2xl border border-emerald-200 dark:border-emerald-500/40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 flex items-center justify-between gap-2 text-xs"
       >
         <button type="button" onClick={openModal} className="flex items-center gap-2 min-w-0 text-left flex-1">
           <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />

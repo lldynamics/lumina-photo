@@ -12,11 +12,13 @@ import {
   loadRecentFolderKeys,
   parsePwaLaunchAction,
   recordRecentFolderKey,
+  resizePanOffset,
   resolveRecentFolders,
   resolveTriageSwipe,
   supportsWebFileShare,
 } from '../src/lib/mobileOrganize';
 import { mediaVideoUrl } from '../src/lib/format';
+import { observeViewportChanges } from '../src/lib/viewport';
 import { normalizeUserPreferences } from '../src/lib/preferences';
 import {
   COMPLETE_QUICK_HASH_MAX_BYTES,
@@ -81,12 +83,50 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
     assert.equal(resolveTriageSwipe(10, 120), null); // swipe down is ignored in triage
   });
 
+  it('cancels gestures when only the fold changes and removes all listeners on release', () => {
+    const queries = new Map<string, EventTarget>();
+    const viewport = Object.assign(new EventTarget(), {
+      matchMedia(query: string) {
+        const list = new EventTarget();
+        queries.set(query, list);
+        return list as MediaQueryList;
+      },
+    });
+    let changes = 0;
+    const stop = observeViewportChanges(() => { changes++; }, viewport);
+    const changePosture = () => {
+      queries.get('(horizontal-viewport-segments: 2)')?.dispatchEvent(new Event('change'));
+      queries.get('(vertical-viewport-segments: 2)')?.dispatchEvent(new Event('change'));
+      queries.get('(device-posture: folded)')?.dispatchEvent(new Event('change'));
+    };
+    changePosture();
+    assert.equal(changes, 3);
+    viewport.dispatchEvent(new Event('resize'));
+    assert.equal(changes, 4);
+    stop();
+    changePosture();
+    viewport.dispatchEvent(new Event('resize'));
+    assert.equal(changes, 4);
+  });
+
   it('detects double-tap within time and spatial thresholds', () => {
     const first = { time: 1000, x: 150, y: 200 };
     assert.equal(isDoubleTap(first, { time: 1220, x: 162, y: 210 }), true);
     assert.equal(isDoubleTap(first, { time: 1450, x: 150, y: 200 }), false);
     assert.equal(isDoubleTap(first, { time: 1120, x: 220, y: 200 }), false);
     assert.equal(isDoubleTap(null, { time: 1120, x: 150, y: 200 }), false);
+  });
+
+  it('keeps the zoom center while folding and clamps letterboxed photos to the visible stage', () => {
+    const outer = { width: 400, height: 300 };
+    const inner = { width: 720, height: 540 };
+    const pan = { x: 80, y: -36 };
+    const expanded = resizePanOffset(pan, 2, outer, inner);
+    assert.deepEqual(expanded, { x: 144, y: -64.8 });
+    assert.deepEqual(resizePanOffset(expanded, 2, inner, outer), pan);
+    assert.deepEqual(resizePanOffset({ x: 480, y: -300 }, 2, inner, outer, { width: 400, height: 660 }), { x: 200, y: 0 });
+    assert.deepEqual(resizePanOffset(pan, 1, outer, inner), { x: 0, y: 0 });
+    assert.deepEqual(resizePanOffset(pan, 2, { width: 0, height: 0 }, outer), { x: 0, y: 0 });
   });
 
   it('anchors zoom pan to the touch focal point and clamps within stage bounds', () => {

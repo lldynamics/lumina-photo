@@ -162,7 +162,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
           }}
           onClick={() => { nav.selectFolderAlbum(opts.libraryId, opts.folderPath); nav.setMobileMenuOpen(false); }}
           style={opts.isRoot ? undefined : { paddingLeft: `${6 + depth * 14}px` }}
-          className={`group flex items-center ${opts.isRoot ? 'gap-1.5 font-medium' : 'gap-1'} rounded-lg px-2 py-1.5 text-xs cursor-pointer transition-colors ${
+          className={`group flex items-center [@media(hover:none)]:flex-wrap ${opts.isRoot ? 'gap-1.5 font-medium' : 'gap-1'} rounded-lg px-2 py-1.5 text-xs cursor-pointer transition-colors ${
             dragOverKey === key
               ? 'bg-blue-100 ring-2 ring-blue-500 text-blue-800 dark:bg-blue-500/30 dark:text-blue-200'
               : isSelected
@@ -182,14 +182,14 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
             </button>
           )}
           {renderFolderIcon(opts.isLocked, opts.isUnlocked, opts.isRoot, isSelected || opts.isExpanded)}
-          <span className="truncate flex-1">{opts.name}</span>
+          <span className="truncate flex-1 [@media(hover:none)]:basis-14">{opts.name}</span>
           {opts.isExcluded && !opts.isLocked && (
             <span title="已从全部相册与搜索排除" className="shrink-0 text-zinc-400"><EyeOff className="w-3 h-3" /></span>
           )}
           {!sealed && (
             <span className={`text-[11px] text-zinc-400 tabular-nums ${opts.isRoot ? '' : 'mr-0.5'}`}>{opts.totalCount}</span>
           )}
-          <div className={SIDEBAR_ROW_ACTIONS_CLS}>
+          <div className={`${SIDEBAR_ROW_ACTIONS_CLS} [@media(hover:none)]:ml-auto [@media(hover:none)]:max-w-full [@media(hover:none)]:flex-wrap [@media(hover:none)]:[&>button]:p-1.5`}>
             {isAdmin && (
               <SidebarActionButton title="隐私加密 / 排除显示设置" tone="amber" onClick={() => ov.openFolderPrivacy(opts.libraryId, opts.folderPath)}>
                 <Lock className="w-3 h-3" />

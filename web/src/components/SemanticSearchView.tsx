@@ -32,12 +32,12 @@ export const SemanticSearchView: React.FC<{
   const selectionMode = selectionModeOverride || selectedIds.size > 0;
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
+    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-purple-500" />
-            <h2 className="text-base font-semibold">
+            <h2 className="text-base font-semibold wrap-anywhere">
               {similarSourceItem ? `与「${similarSourceItem.filename}」视觉相似的照片` : query ? `AI 语义搜图：${query}` : 'AI 自然语言语义搜图'}
             </h2>
           </div>
@@ -98,7 +98,7 @@ export const SemanticSearchView: React.FC<{
           {query || similarSourceItem ? '暂未匹配到高相关度的照片，可换一个描述词或先完成更多照片索引。' : '在顶部搜索框切换到「AI语义」并输入画面描述，然后按回车开始搜索。'}
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[48rem]:grid-cols-5 @min-[58rem]:grid-cols-6 gap-3">
           {items.map(({ media, score }) => {
             const isSelected = selectedIds.has(media.id);
             const pct = Math.max(0, Math.min(100, Math.round(score * 100)));

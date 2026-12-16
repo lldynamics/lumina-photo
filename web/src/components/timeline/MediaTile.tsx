@@ -11,6 +11,7 @@ import { formatDuration, mediaThumbSmUrl, mediaVideoPreviewUrl } from '../../lib
 import { decodeThumbHashUrl } from '../../lib/thumbhash';
 import { sharedSmallThumbCache } from '../../lib/thumbCache';
 import type { MediaItem } from '../../lib/types';
+import { observeViewportChanges } from '../../lib/viewport';
 
 export interface MediaTileProps {
   item: MediaItem;
@@ -94,7 +95,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
     const [hoverPreview, setHoverPreview] = useState(false);
     const hoverTimerRef = useRef<number | null>(null);
     const longPressTimerRef = useRef<number | null>(null);
-    const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+    const longPressStartRef = useRef<{ x: number; y: number; stopObserving: () => void } | null>(null);
     const longPressFiredRef = useRef(false);
     const thumbHashUrl = useMemo(() => decodeThumbHashUrl(item.thumbhash), [item.thumbhash]);
 
@@ -102,15 +103,17 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       setDirectLoaded(sharedSmallThumbCache.isDirectUrlLoaded(directUrl));
     }, [directUrl]);
 
-    useEffect(() => () => {
-      clearTimer(hoverTimerRef);
-      clearTimer(longPressTimerRef);
-    }, []);
-
     const cancelLongPress = useCallback(() => {
+      if (!longPressStartRef.current) return;
       clearTimer(longPressTimerRef);
+      longPressStartRef.current.stopObserving();
       longPressStartRef.current = null;
     }, []);
+
+    useEffect(() => () => {
+      clearTimer(hoverTimerRef);
+      cancelLongPress();
+    }, [cancelLongPress]);
 
     const handleDirectImgRef = useCallback(
       (img: HTMLImageElement | null) => {
@@ -149,11 +152,14 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             cancelLongPress();
             return;
           }
+          cancelLongPress();
           longPressFiredRef.current = false;
-          longPressStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-          clearTimer(longPressTimerRef);
+          longPressStartRef.current = {
+            x: e.touches[0].clientX, y: e.touches[0].clientY,
+            stopObserving: observeViewportChanges(cancelLongPress),
+          };
           longPressTimerRef.current = window.setTimeout(() => {
-            longPressTimerRef.current = null;
+            cancelLongPress();
             longPressFiredRef.current = true;
             try {
               if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(12);

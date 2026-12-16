@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Camera, Copy, FolderOpen, ImagePlus, MapPin, Pencil,
   Plus, ScanFace, ScanSearch, ScanText, Tag, X,
 } from 'lucide-react';
+import { useSheetDrag } from '../../hooks/useSheetDrag';
 import { useCopyText } from '../../hooks/useAsync';
 import { api } from '../../lib/api';
 import type { CatalogChange } from '../../lib/catalogRefresh';
@@ -42,7 +43,7 @@ interface LightboxInfoDrawerProps {
   onNotify?: (msg: string) => void;
 }
 
-const DARK_FIELD = 'w-full px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none';
+const DARK_FIELD = 'w-full min-w-0 px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none';
 
 export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   detail, detailFailed, onRetryDetail, readOnly, savingMeta, folderTrees, albums, tags,
@@ -58,8 +59,9 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   const [reassignTargetId, setReassignTargetId] = useState('__new__');
   const [reassignNewName, setReassignNewName] = useState('');
   const [reassigning, setReassigning] = useState(false);
-  const [sheetDragY, setSheetDragY] = useState(0);
-  const sheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
+  const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(
+    true, onCloseDrawer, '(min-width: 48rem), (vertical-viewport-segments: 2) and (min-height: 40rem)',
+  );
   const { copy } = useCopyText();
 
   // Only clear an acknowledged draft. Another field or an earlier save may
@@ -87,36 +89,18 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-40 sm:static sm:z-auto flex flex-col justify-end sm:block bg-black/55 sm:bg-transparent backdrop-blur-xs sm:backdrop-blur-none"
+      className="photo-info fixed inset-0 z-40 max-md:safe-inline md:static md:shrink-0 md:z-auto flex flex-col justify-end md:block bg-black/55 md:bg-transparent backdrop-blur-xs md:backdrop-blur-none"
       onClick={(e) => { if (e.target === e.currentTarget) onCloseDrawer(); }}
     >
       <aside
         style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
-        className={`w-full sm:w-96 bg-zinc-900 border-t sm:border-t-0 sm:border-l border-zinc-800 rounded-t-3xl sm:rounded-none max-h-[86dvh] sm:max-h-none sm:h-full flex flex-col overflow-hidden text-xs shadow-2xl sm:shadow-none ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+        className={`w-full md:w-80 lg:w-96 bg-zinc-900 border-t md:border-t-0 md:border-l border-zinc-800 rounded-t-3xl md:rounded-none max-h-[86dvh] md:max-h-none md:h-full flex flex-col overflow-hidden text-xs shadow-2xl md:shadow-none ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
       >
         <div
-          onTouchStart={(e) => {
-            if (e.touches.length !== 1) return;
-            sheetSwipeRef.current = { y: e.touches[0].clientY, active: true };
-          }}
-          onTouchMove={(e) => {
-            const start = sheetSwipeRef.current;
-            if (!start?.active || e.touches.length !== 1) return;
-            setSheetDragY(Math.max(0, e.touches[0].clientY - start.y));
-          }}
-          onTouchEnd={() => {
-            const dy = sheetDragY;
-            sheetSwipeRef.current = null;
-            setSheetDragY(0);
-            if (dy > 75) onCloseDrawer();
-          }}
-          onTouchCancel={() => {
-            sheetSwipeRef.current = null;
-            setSheetDragY(0);
-          }}
-          className="shrink-0 touch-none px-4 pt-2 sm:pt-4 pb-2.5 border-b border-zinc-800/80 sm:border-b-0"
+          {...sheetHandlers}
+          className="shrink-0 touch-none px-4 pt-2 md:pt-[max(1rem,env(safe-area-inset-top))] pb-2.5 border-b border-zinc-800/80 md:border-b-0"
         >
-          <div className="sm:hidden flex justify-center pb-2">
+          <div className="sheet-handle md:hidden flex justify-center pb-2">
             <span className="w-10 h-1 rounded-full bg-zinc-700" />
           </div>
           <div className="flex items-center justify-between">
@@ -126,7 +110,7 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-y-auto p-4 pt-3 sm:pt-1 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
+        <div className="flex-1 overflow-y-auto p-4 pt-3 md:pt-1 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
 
       {detail ? (
         <>

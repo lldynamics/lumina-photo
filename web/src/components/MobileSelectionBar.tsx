@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Album, CalendarClock, CheckCircle2, Columns2, Download, FolderInput,
   Heart, HeartOff, Loader2, MoreHorizontal, RotateCcw, Share, Share2, Sparkles, Star, Tag, Trash2, X,
 } from 'lucide-react';
+import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useCatalog } from '../context/CatalogContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useOverlay } from '../context/OverlayContext';
@@ -30,8 +31,7 @@ export const MobileSelectionBar: React.FC = () => {
   const sheet = ov.mobileSelectionSheet;
   const setSheet = ov.setMobileSelectionSheet;
   const [sharingNative, setSharingNative] = useState(false);
-  const [sheetDragY, setSheetDragY] = useState(0);
-  const sheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
+  const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(Boolean(sheet), () => setSheet(null));
   const canNativeShare = useMemo(() => supportsWebFileShare(), []);
   const sheetModalRef = useModalFocus(Boolean(sheet));
 
@@ -52,15 +52,10 @@ export const MobileSelectionBar: React.FC = () => {
   }, [selectedCount, sheet, setSheet]);
 
   useEffect(() => {
-    if (!sheet) setSheetDragY(0);
-  }, [sheet]);
-
-  useEffect(() => {
     if (!sheet) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setSheetDragY(0);
         setSheet(null);
       }
     };
@@ -119,7 +114,7 @@ export const MobileSelectionBar: React.FC = () => {
 
   return (
     <>
-      <div role="toolbar" aria-label="移动端批量操作栏" className="md:hidden fixed bottom-0 inset-x-0 z-35 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-[#14171d]/95 backdrop-blur-md flex items-center px-1 pb-[env(safe-area-inset-bottom)] shadow-2xl">
+      <div role="toolbar" aria-label="移动端批量操作栏" className="lg:hidden shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#14171d] flex items-center px-1">
         {!catalog.canEdit ? (
           <>
             {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
@@ -170,7 +165,7 @@ export const MobileSelectionBar: React.FC = () => {
       </div>
 
       {sheet && (
-        <div className="md:hidden fixed inset-0 z-45 bg-black/50 backdrop-blur-xs flex flex-col justify-end" onClick={() => { setSheetDragY(0); setSheet(null); }}>
+        <div className="fixed inset-0 z-45 safe-dialog bg-black/50 backdrop-blur-xs flex flex-col items-center justify-end sm:justify-center" onClick={() => setSheet(null)}>
           <div
             ref={sheetModalRef}
             tabIndex={-1}
@@ -179,32 +174,13 @@ export const MobileSelectionBar: React.FC = () => {
             aria-label="移动端批量操作面板"
             onClick={(e) => e.stopPropagation()}
             style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
-            className={`rounded-t-3xl bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 max-h-[78vh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] shadow-2xl ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+            className={`w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 max-h-[min(85dvh,100%)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 shadow-2xl ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
           >
             <div
-              onTouchStart={(e) => {
-                if (e.touches.length !== 1) return;
-                sheetSwipeRef.current = { y: e.touches[0].clientY, active: true };
-              }}
-              onTouchMove={(e) => {
-                const start = sheetSwipeRef.current;
-                if (!start?.active || e.touches.length !== 1) return;
-                const dy = Math.max(0, e.touches[0].clientY - start.y);
-                setSheetDragY(dy);
-              }}
-              onTouchEnd={() => {
-                const dy = sheetDragY;
-                sheetSwipeRef.current = null;
-                setSheetDragY(0);
-                if (dy > 75) setSheet(null);
-              }}
-              onTouchCancel={() => {
-                sheetSwipeRef.current = null;
-                setSheetDragY(0);
-              }}
-              className="shrink-0 touch-none"
+              {...sheetHandlers}
+              className="shrink-0 touch-none sm:pt-3"
             >
-              <div className="flex justify-center pt-2 pb-1">
+              <div className="sm:hidden flex justify-center pt-2 pb-1">
                 <span className="w-10 h-1 rounded-full bg-zinc-300 dark:bg-zinc-700" />
               </div>
               <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-200 dark:border-zinc-800">

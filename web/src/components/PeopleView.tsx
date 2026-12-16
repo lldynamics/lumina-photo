@@ -171,7 +171,7 @@ export const PeopleView: React.FC<{
   const faceTask = aiStatus?.tasks.face;
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
+    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold flex items-center gap-2"><Users className="w-4 h-4 text-blue-500" />人物相册（离线人脸聚类）</h2>
@@ -268,7 +268,7 @@ export const PeopleView: React.FC<{
           action={isAdmin && <button type="button" onClick={onOpenAiModal} className="px-4 py-2 rounded-xl text-xs font-medium bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">打开本地 AI 管理中心</button>}
         />
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-5">
+        <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[58rem]:grid-cols-6 gap-5">
           {people.map((person) => {
             const isSelected = mergeIds.includes(person.id);
             const mergeOrder = mergeIds.indexOf(person.id);
@@ -282,7 +282,7 @@ export const PeopleView: React.FC<{
                 <button
                   type="button"
                   onClick={() => mergeMode ? setMergeIds((prev) => prev.includes(person.id) ? prev.filter((x) => x !== person.id) : [...prev, person.id]) : onSelectPerson(person.id)}
-                  className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden bg-zinc-200 dark:bg-zinc-800 border-2 border-white dark:border-zinc-800 shadow-md group-hover:scale-[1.03] transition-transform"
+                  className="relative w-24 @min-[29rem]:w-28 max-w-full aspect-square rounded-full overflow-hidden bg-zinc-200 dark:bg-zinc-800 border-2 border-white dark:border-zinc-800 shadow-md group-hover:scale-[1.03] transition-transform"
                 >
                   {person.coverFaceId ? (
                     <img src={faceThumbUrl(person.coverFaceId)} alt={person.displayName} loading="lazy" className="w-full h-full object-cover" />
@@ -311,7 +311,7 @@ export const PeopleView: React.FC<{
                     <div className="flex items-center justify-center gap-1">
                       <button type="button" onClick={() => onSelectPerson(person.id)} className="text-xs font-medium truncate max-w-[120px] hover:text-blue-600">{person.displayName}</button>
                       {!readOnly && (
-                        <button type="button" onClick={() => { setRenamingId(person.id); setRenameDraft(person.name ?? ''); }} className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-opacity" title="点击命名">
+                        <button type="button" onClick={() => { setRenamingId(person.id); setRenameDraft(person.name ?? ''); }} className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(hover:none)]:p-2 p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-opacity" title="点击命名">
                           <Pencil className="w-3 h-3" />
                         </button>
                       )}

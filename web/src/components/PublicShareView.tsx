@@ -100,7 +100,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
 
   if (error && !data) {
     return (
-      <div className="min-h-dvh flex flex-col items-center justify-center p-6 text-center bg-zinc-50 dark:bg-[#0f1115]">
+      <div className="min-h-dvh safe-card flex flex-col items-center justify-center text-center bg-zinc-50 dark:bg-[#0f1115]">
         <ImageIcon className="w-12 h-12 text-zinc-400 mb-3" />
         <div role="alert" className="text-base font-semibold">{error.message}</div>
         {error.retryable ? (
@@ -118,7 +118,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
 
   if (data.requiresPasscode && !data.unlocked) {
     return (
-      <div className="min-h-dvh flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#0f1115]">
+      <div className="min-h-dvh safe-card flex items-center justify-center bg-zinc-50 dark:bg-[#0f1115]">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -132,7 +132,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
               <Lock className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="text-base font-semibold">{data.title}</h1>
+              <h1 className="text-base font-semibold wrap-anywhere">{data.title}</h1>
               <p className="text-xs text-zinc-500">
                 {data.itemCount > 0 ? `共 ${data.itemCount} 张照片/视频 · 请输入访问口令` : '加密分享相册 · 请输入访问口令'}
               </p>
@@ -157,7 +157,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
   }
 
   return (
-    <div className="h-dvh flex flex-col bg-white dark:bg-[#0f1115]">
+    <div className="h-dvh safe-inline pb-[env(safe-area-inset-bottom)] flex flex-col bg-white dark:bg-[#0f1115]">
       <header className="border-b border-zinc-200 dark:border-zinc-800 px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 flex flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0">
           <h1 className="text-base font-semibold truncate">{data.title}</h1>

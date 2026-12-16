@@ -177,11 +177,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div
       ref={modalRef} role="dialog" aria-modal="true" aria-label="系统设置中心" tabIndex={-1}
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 safe-dialog flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <div className="w-full max-w-4xl h-[92dvh] sm:h-[84dvh] max-h-[780px] flex flex-col sm:flex-row rounded-t-2xl sm:rounded-2xl bg-white dark:bg-zinc-900 border-t sm:border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0">
-        <aside className="sm:w-56 shrink-0 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 flex flex-col">
+      <div className="w-full max-w-4xl h-[92dvh] lg:h-[84dvh] max-h-[min(780px,100%)] flex flex-col sm:flex-row rounded-t-2xl sm:rounded-2xl bg-white dark:bg-zinc-900 border-t sm:border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0">
+        <aside className="sm:w-44 md:w-56 shrink-0 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 flex flex-col">
           <div className="px-4 py-3.5 flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-800/80">
             <div className="flex items-center gap-2">
               <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-2xs">

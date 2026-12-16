@@ -77,13 +77,13 @@ export function UnderlineTabs<T extends string>({
   className?: string;
 }) {
   return (
-    <div className={`px-5 pt-2 border-b border-zinc-200 dark:border-zinc-800 flex gap-2 shrink-0 overflow-x-auto ${className}`}>
+    <div className={`px-2 min-[24rem]:px-5 pt-2 border-b border-zinc-200 dark:border-zinc-800 flex gap-1 min-[24rem]:gap-2 shrink-0 overflow-x-auto max-[19rem]:[&_svg]:hidden ${className}`}>
       {tabs.filter((t) => !t.hidden).map((t) => {
         const active = value === t.id;
         return (
           <button
             key={t.id} type="button" disabled={disabled} onClick={() => onChange(t.id)}
-            className={`px-3 py-2 text-xs font-medium border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+            className={`px-2 min-[24rem]:px-3 py-2 text-xs font-medium border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
               active ? (t.activeClassName ?? 'border-blue-600 text-blue-600 dark:text-blue-400') : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}
           >

@@ -45,8 +45,8 @@ export const MemoriesStrip: React.FC<MemoriesStripProps> = ({
   const allMemoryItems = memories.flatMap((m) => m.items);
 
   return (
-    <div className="pt-4 pb-1">
-      <div className="rounded-2xl border border-indigo-200/70 dark:border-indigo-500/25 bg-gradient-to-r from-indigo-50/70 via-blue-50/50 to-pink-50/50 dark:from-indigo-950/25 dark:via-zinc-900 dark:to-pink-950/20 p-3.5 space-y-2.5">
+    <div className="pt-4 pb-1 [@media(max-height:30rem)]:pt-2">
+      <div className="rounded-2xl border border-indigo-200/70 dark:border-indigo-500/25 bg-gradient-to-r from-indigo-50/70 via-blue-50/50 to-pink-50/50 dark:from-indigo-950/25 dark:via-zinc-900 dark:to-pink-950/20 p-3.5 space-y-2.5 [@media(max-height:30rem)]:p-2 [@media(max-height:30rem)]:space-y-1">
         <div className="flex items-center justify-between">
           <button
             type="button"
@@ -76,7 +76,7 @@ export const MemoriesStrip: React.FC<MemoriesStripProps> = ({
                   key={group.year}
                   type="button"
                   onClick={() => onOpenLightbox(cover, allMemoryItems)}
-                  className="group relative w-36 sm:w-44 aspect-[4/3] rounded-xl overflow-hidden shrink-0 border border-white/60 dark:border-zinc-700/80 shadow-sm text-left"
+                  className="group relative w-36 sm:w-44 aspect-[4/3] [@media(max-height:30rem)]:aspect-[5/2] rounded-xl overflow-hidden shrink-0 border border-white/60 dark:border-zinc-700/80 shadow-sm text-left"
                 >
                   <img
                     src={mediaThumbSmUrl(cover.id, undefined, cover.mtimeMs)}

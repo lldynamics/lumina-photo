@@ -23,7 +23,7 @@ export const AdminLoginGate: React.FC<{
   const adminPasscodeMissingOnLan = Boolean(!memberMode && authStatus && !authStatus.isLoopback && !authStatus.hasPasscode);
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
+    <div className="min-h-dvh safe-card flex items-center justify-center bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
       <form
         onSubmit={(e) => {
           e.preventDefault();

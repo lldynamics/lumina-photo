@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { computeJustifiedLayout } from '../../lib/justifiedLayout';
 import { intersectMarqueeInLayout, type TimelineGeometryLayout } from '../../lib/timelineLayoutEngine';
 import type { MediaItem, TimelineBucket, TimelineSkeletonData } from '../../lib/types';
+import { observeViewportChanges } from '../../lib/viewport';
 
 export interface MarqueeRect {
   left: number;
@@ -130,6 +131,7 @@ export function useTimelineMarquee({
       };
 
       const cleanup = () => {
+        stopObserving();
         if (rafId !== null) window.cancelAnimationFrame(rafId);
         rafId = null;
         window.removeEventListener('mousemove', onMouseMove);
@@ -143,6 +145,7 @@ export function useTimelineMarquee({
         setMarqueeRect(null);
       };
 
+      const stopObserving = observeViewportChanges(onMouseUp);
       marqueeCleanupRef.current = cleanup;
       window.addEventListener('mousemove', onMouseMove);
       window.addEventListener('mouseup', onMouseUp);

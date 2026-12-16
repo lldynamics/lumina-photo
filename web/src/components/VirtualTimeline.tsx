@@ -18,6 +18,7 @@ import {
   removeFromFallbackPages,
   buildStaticSkeleton,
   buildTimelineGeometryLayout,
+  captureFallbackAnchor,
   captureViewportAnchor,
   estimateFallbackPageBodyHeight,
   findRowIndexForItem,
@@ -26,7 +27,9 @@ import {
   materializeRowBoxes,
   mutateSkeletonInline,
   resolveAnchorCanvasY,
+  resolveFallbackAnchorY,
   resolveMediaCenterCanvasY,
+  timelineReflowTarget,
   type TimelineGeometryLayout,
   type ViewportAnchor,
 } from '../lib/timelineLayoutEngine';
@@ -117,10 +120,12 @@ interface ActiveMetaFlight {
 }
 
 function getDensityConfig(density: GridDensity, width: number): { rowHeight: number; gap: number } {
-  const isMobile = width < 640;
-  if (density === 'compact') return { rowHeight: isMobile ? 110 : 155, gap: 4 };
-  if (density === 'comfortable') return { rowHeight: isMobile ? 175 : 265, gap: 8 };
-  return { rowHeight: isMobile ? 140 : 210, gap: 6 };
+  // A sidebar or a fold can move the grid across 640px in either direction.
+  // Interpolate the existing row sizes instead of jumping a whole density step.
+  const progress = Math.max(0, Math.min(1, (width - 640) / 320));
+  if (density === 'compact') return { rowHeight: Math.round(110 + 45 * progress), gap: 4 };
+  if (density === 'comfortable') return { rowHeight: Math.round(175 + 90 * progress), gap: 8 };
+  return { rowHeight: Math.round(140 + 70 * progress), gap: 6 };
 }
 
 function abortMetaFlights(
@@ -210,7 +215,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const isYearView = activeGranularity === 'year';
   const apiGroupBy: 'month' | 'day' = activeGranularity === 'day' ? 'day' : 'month';
 
-  const [containerWidth, setContainerWidth] = useState(900);
+  const [gridWidth, setGridWidth] = useState(900);
   const [viewportHeight, setViewportHeight] = useState(700);
   const [headerOffset, setHeaderOffset] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
@@ -230,11 +235,10 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const [fallbackPagesMap, setFallbackPagesMap] = useState<Map<string, MediaItem[]>>(new Map());
   const fallbackPagesMapRef = useRef(fallbackPagesMap);
   fallbackPagesMapRef.current = fallbackPagesMap;
-  const fallbackMeasuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const fallbackMeasuredHeightsRef = useRef(new Map<string, { geometry: string; height: number }>());
   const fallbackLayoutCacheRef = useRef<WeakMap<MediaItem[], { key: string; layout: ReturnType<typeof computeJustifiedLayout> }>>(new WeakMap());
   const fallbackInFlightRef = useRef<Map<string, AbortController>>(new Map());
   const staleFallbackKeysRef = useRef<Set<string>>(new Set());
-  const prevFallbackHeightsRef = useRef<Array<{ key: string; top: number; height: number }>>([]);
   const fallbackMonthSelectionsRef = useRef(new Map<string, number[]>());
   const firstThumb = useRef<{ start: number; ready: boolean } | null>(null);
   const selectionRequestRef = useRef<AbortController | null>(null);
@@ -285,11 +289,17 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const isFullSkeletonMode = Boolean(skeleton && skeleton.header.mode === 'full' && !skeleton.header.locked);
   const buckets = skeleton?.header.buckets ?? [];
 
+  const atEndRef = useRef(false);
+  const rememberScroll = useCallback((el: HTMLDivElement) => {
+    atEndRef.current = el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+    setScrollTop(el.scrollTop);
+  }, []);
+
   const applyScrollTop = useCallback((nextTop: number) => {
     if (!scrollRef.current) return;
     scrollRef.current.scrollTop = nextTop;
-    setScrollTop(nextTop);
-  }, []);
+    rememberScroll(scrollRef.current);
+  }, [rememberScroll]);
 
   const abortAllMetaFlights = useCallback(() => {
     abortMetaFlights(activeMetaFlightsRef.current, inFlightMetaIdsRef.current, null);
@@ -297,12 +307,14 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     fallbackInFlightRef.current.clear();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const apply = () => {
-      const w = Math.max(280, el.clientWidth - 40);
-      setContainerWidth((prev) => (prev === w ? prev : w));
+      if (!el.clientWidth || !el.clientHeight) return;
+      const style = getComputedStyle(el);
+      const width = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      setGridWidth(Math.max(100, Math.floor(width)));
       setViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight));
       sharedSmallThumbCache.refreshAdaptiveBudget();
     };
@@ -332,8 +344,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const { rowHeight, gap } = useMemo(() => getDensityConfig(density, containerWidth), [density, containerWidth]);
-  const gridWidth = Math.max(240, containerWidth - 20);
+  const { rowHeight, gap } = useMemo(() => getDensityConfig(density, gridWidth), [density, gridWidth]);
 
   const fullLayout = useMemo(() => {
     if (!skeleton || skeleton.header.mode !== 'full') return null;
@@ -345,24 +356,16 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const idToIndexRef = useRef(idToIndex);
   idToIndexRef.current = idToIndex;
 
-  const prevLayoutRef = useRef<{ layout: typeof fullLayout; ids: Uint32Array | null; gridWidth: number; rowHeight: number; gap: number }>({
-    layout: null, ids: null, gridWidth, rowHeight, gap,
-  });
-
-  if (
-    fullLayout &&
-    prevLayoutRef.current.layout &&
-    prevLayoutRef.current.ids &&
-    (prevLayoutRef.current.gridWidth !== gridWidth || prevLayoutRef.current.rowHeight !== rowHeight || prevLayoutRef.current.gap !== gap)
-  ) {
-    if (!pendingAnchorRef.current && scrollRef.current) {
-      pendingAnchorRef.current = captureViewportAnchor(prevLayoutRef.current.layout, prevLayoutRef.current.ids, Math.max(0, scrollRef.current.scrollTop - headerOffset));
-    }
-  }
+  const prevLayoutRef = useRef<{ layout: TimelineGeometryLayout; headerOffset: number; ids: Uint32Array } | null>(null);
+  const resizeAnchorRef = useRef<{ anchor: ViewportAnchor; scrollTop: number } | null>(null);
 
   useLayoutEffect(() => {
-    prevLayoutRef.current = { layout: fullLayout, ids: skeleton?.ids ?? null, gridWidth, rowHeight, gap };
+    const prev = prevLayoutRef.current;
+    const lastResize = resizeAnchorRef.current;
+    resizeAnchorRef.current = null;
+    prevLayoutRef.current = null;
     if (!fullLayout || !skeleton || !scrollRef.current || isYearView) return;
+    prevLayoutRef.current = { layout: fullLayout, ids: skeleton.ids, headerOffset };
 
     const targetBucket = pendingBucketJumpRef.current;
     if (targetBucket) {
@@ -385,15 +388,25 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       }
     }
 
-    const anchor = pendingAnchorRef.current;
+    // Use the last committed position. The browser may already have clamped
+    // scrollTop to the shorter canvas by the time this effect runs.
+    let anchor = pendingAnchorRef.current;
+    const reflow = !anchor && prev && prev.ids === skeleton.ids;
+    if (reflow) {
+      const target = timelineReflowTarget(lastResize, scrollTop, prev.headerOffset, atEndRef.current,
+        y => captureViewportAnchor(prev.layout, prev.ids, y));
+      if (target === 'end') return applyScrollTop(scrollRef.current.scrollHeight);
+      anchor = target;
+    }
     if (!anchor) return;
     pendingAnchorRef.current = null;
     const targetCanvasY = resolveAnchorCanvasY(fullLayout, idToIndex, anchor);
     if (targetCanvasY !== null) {
       const nextTop = headerOffset + targetCanvasY;
       if (Math.abs(scrollRef.current.scrollTop - nextTop) > 1) applyScrollTop(nextTop);
+      if (reflow) resizeAnchorRef.current = { anchor, scrollTop: scrollRef.current.scrollTop };
     }
-  }, [fullLayout, skeleton, idToIndex, gridWidth, rowHeight, gap, headerOffset, filterKey, isYearView, applyScrollTop]);
+  }, [fullLayout, skeleton, idToIndex, headerOffset, viewportHeight, filterKey, isYearView, applyScrollTop]);
 
   useEffect(() => {
     if (!revealMedia || revealMedia.seq === lastHandledRevealSeqRef.current) return;
@@ -420,10 +433,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       highlightTimerRef.current = null;
     }, 1400);
   }, [revealMedia, fullLayout, idToIndex, headerOffset, viewportHeight, applyScrollTop]);
-
-  useEffect(() => {
-    fallbackMeasuredHeightsRef.current.clear();
-  }, [gridWidth, rowHeight, gap, filterKey]);
 
   useEffect(() => {
     if (!inlineMutation) return;
@@ -853,12 +862,13 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             layout = computeJustifiedLayout(items, gridWidth, rowHeight, gap, justifyLast);
             fallbackLayoutCacheRef.current.set(items, { key: cacheKey, layout });
           }
-          fallbackMeasuredHeightsRef.current.set(key, layout.totalHeight);
+          fallbackMeasuredHeightsRef.current.set(key, { geometry: layoutGeomKey, height: layout.totalHeight });
         }
 
+        const measured = fallbackMeasuredHeightsRef.current.get(key);
         const bodyHeight =
           layout?.totalHeight ??
-          fallbackMeasuredHeightsRef.current.get(key) ??
+          (measured?.geometry === layoutGeomKey ? measured.height : undefined) ??
           estimateFallbackPageBodyHeight(bucket, count, gridWidth, rowHeight, gap);
         const headerHeight = page === 0 ? HEADER_HEIGHT : 0;
         const height = headerHeight + bodyHeight + (page === pageCount - 1 ? BUCKET_GAP : gap);
@@ -869,28 +879,31 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     });
   }, [isFullSkeletonMode, skeleton, fallbackPagesMap, gridWidth, rowHeight, gap]);
 
+  const prevFallbackRef = useRef<{
+    pages: typeof fallbackBucketPositions;
+    headerOffset: number;
+    filterKey: string;
+    anchor?: ReturnType<typeof captureFallbackAnchor>;
+    scrollTop?: number;
+  } | null>(null);
   useLayoutEffect(() => {
-    if (isFullSkeletonMode || !scrollRef.current) {
-      prevFallbackHeightsRef.current = [];
-      return;
-    }
-    const prev = prevFallbackHeightsRef.current;
-    const nextSnapshot = fallbackBucketPositions.map((bp) => ({ key: bp.key, top: bp.top, height: bp.height }));
-    prevFallbackHeightsRef.current = nextSnapshot;
-    if (prev.length === 0 || prev.length !== nextSnapshot.length) return;
-    const curCanvasTop = Math.max(0, scrollRef.current.scrollTop - headerOffset);
-    if (curCanvasTop <= 0) return;
-
-    let deltaAbove = 0;
-    for (let i = 0; i < prev.length; i++) {
-      if (prev[i].key !== nextSnapshot[i].key) return;
-      if (prev[i].top + prev[i].height <= curCanvasTop) deltaAbove += nextSnapshot[i].height - prev[i].height;
-      else break;
-    }
-    if (Math.abs(deltaAbove) >= 1) {
-      applyScrollTop(Math.max(0, scrollRef.current.scrollTop + deltaAbove));
-    }
-  }, [isFullSkeletonMode, fallbackBucketPositions, headerOffset, applyScrollTop]);
+    const prev = prevFallbackRef.current;
+    prevFallbackRef.current = null;
+    const scroller = scrollRef.current;
+    if (!scroller || isYearView || !fallbackBucketPositions.length) return;
+    const next = { pages: fallbackBucketPositions, headerOffset, filterKey };
+    prevFallbackRef.current = next;
+    if (!prev || prev.filterKey !== filterKey) return;
+    const anchor = timelineReflowTarget(prev, scrollTop, prev.headerOffset, atEndRef.current,
+      y => captureFallbackAnchor(prev.pages, y));
+    if (anchor === 'end') return applyScrollTop(scroller.scrollHeight);
+    if (!anchor) return;
+    const target = resolveFallbackAnchorY(next.pages, anchor);
+    if (target === null) return;
+    const nextTop = headerOffset + target;
+    if (Math.abs(scroller.scrollTop - nextTop) >= 1) applyScrollTop(nextTop);
+    prevFallbackRef.current = { ...next, anchor, scrollTop: scroller.scrollTop };
+  }, [fallbackBucketPositions, headerOffset, viewportHeight, filterKey, isYearView, applyScrollTop]);
 
   const visibleFallbackEntries = useMemo(
     () => (isFullSkeletonMode ? [] : fallbackBucketPositions.filter((bp) => bp.top + bp.height >= minVisibleY && bp.top <= maxVisibleY)),
@@ -1237,7 +1250,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       const sample = recordScrollSample(velocityRef.current, e.currentTarget.scrollTop, performance.now(), viewportHeight);
       scrollDirectionRef.current = sample.direction;
 
-      if (containerWidth < 640) {
+      if (gridWidth < 640) {
         setMobileThumbVisible(true);
         clearTimer(mobileThumbTimerRef);
         mobileThumbTimerRef.current = window.setTimeout(() => {
@@ -1261,10 +1274,11 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
       if (scrollRafRef.current !== null) return;
       scrollRafRef.current = window.requestAnimationFrame(() => {
         scrollRafRef.current = null;
-        if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop);
+        // A native height clamp can fire before ResizeObserver commits the new layout.
+        if (scrollRef.current?.clientHeight === viewportHeight) rememberScroll(scrollRef.current);
       });
     },
-    [viewportHeight, containerWidth],
+    [viewportHeight, gridWidth, rememberScroll],
   );
 
   const selectionMode = selectionModeOverride || selectedIds.size > 0;
@@ -1345,7 +1359,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         }}
         onMouseDown={isYearView ? undefined : handleMouseDownMarquee}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-4 sm:px-6 pb-28 md:pb-16 select-none"
+        className="flex-1 min-w-0 overflow-y-auto [overflow-anchor:none] px-3 sm:px-4 lg:px-6 pb-16 select-none"
       >
         <div ref={headerWrapRef}>{headerSlot}</div>
         {pageError && (

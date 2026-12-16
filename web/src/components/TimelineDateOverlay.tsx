@@ -62,11 +62,11 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
   return (
     <div
       ref={rootRef}
-      className={`absolute top-3 left-4 sm:left-6 z-20 transition-all duration-150 ${
+      className={`absolute top-3 left-4 sm:left-6 z-25 flex max-h-[calc(100%-1.5rem)] max-w-[calc(100%-2rem)] flex-col items-start transition-[opacity,transform] duration-150 ${
         shown ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-2 pointer-events-none'
       }`}
     >
-      <div className="inline-flex items-center gap-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-md px-1.5 py-1">
+      <div className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-md px-1.5 py-1">
         <button
           type="button"
           data-sticky-date-pill="true"
@@ -104,7 +104,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
           role="dialog"
           aria-label="年月快速跳转"
           data-quick-jump-popover="true"
-          className="mt-2 w-72 sm:w-80 max-h-[60vh] overflow-y-auto rounded-2xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-2xl p-3 space-y-3"
+          className="mt-2 w-72 sm:w-80 max-w-full min-h-0 max-h-[60dvh] overflow-y-auto rounded-2xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-2xl p-3 space-y-3"
         >
           <div className="flex items-center justify-between px-1">
             <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">快速跳转年月</span>

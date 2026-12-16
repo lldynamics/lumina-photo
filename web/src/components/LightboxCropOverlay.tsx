@@ -9,7 +9,9 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
+import { useModalFocus } from '../hooks/useModalFocus';
 import type { PhotoCropRect, PhotoTransformRequest } from '../lib/types';
+import { observeViewportChanges } from '../lib/viewport';
 
 const IN_PLACE_REPLACE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'avif', 'tif', 'tiff']);
 const MIN_CROP_SPAN = 0.04;
@@ -75,6 +77,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   onCancel,
   onApply,
 }) => {
+  const modalRef = useModalFocus(true);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
@@ -98,11 +101,19 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const update = () => setViewportSize({ width: el.clientWidth, height: el.clientHeight });
+    const stopObserving = observeViewportChanges(() => { dragStateRef.current = null; });
+    const update = () => {
+      if (!el.clientWidth || !el.clientHeight) return;
+      dragStateRef.current = null;
+      setViewportSize({ width: el.clientWidth, height: el.clientHeight });
+    };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      stopObserving();
+      ro.disconnect();
+    };
   }, []);
 
   const baseW = naturalWidth > 0 ? naturalWidth : (loadedDim?.w ?? 1600);
@@ -120,8 +131,8 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   }, [aspectPreset, postW, postH]);
 
   const stageGeometry = useMemo(() => {
-    const maxW = Math.max(120, viewportSize.width - 56);
-    const maxH = Math.max(120, viewportSize.height - 48);
+    const maxW = Math.max(1, viewportSize.width - 56);
+    const maxH = Math.max(1, viewportSize.height - 48);
     const aspect = Math.max(0.05, postW / Math.max(1, postH));
     let width = maxW;
     let height = width / aspect;
@@ -325,24 +336,24 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   ];
 
   return (
-    <div className="absolute inset-0 z-30 bg-zinc-950/95 flex flex-col select-none">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 border-b border-white/10 bg-zinc-900/90">
+    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="裁剪与翻转" tabIndex={-1}
+      className="absolute inset-0 z-50 safe-inline bg-zinc-950 flex flex-col select-none overflow-y-auto">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 border-b border-white/10 bg-zinc-900/90">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-zinc-200 flex items-center gap-1 disabled:opacity-40"
+            className="shrink-0 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-zinc-200 flex items-center gap-1 disabled:opacity-40"
           >
             <X className="w-3.5 h-3.5" />
-            取消 (Esc)
+            取消<span className="hidden lg:inline">(Esc)</span>
           </button>
           <div className="text-xs text-zinc-300 truncate">
-            <span className="font-semibold text-white">裁剪与翻转</span>
-            <span className="mx-2 text-zinc-600">·</span>
+            <span className="hidden min-[18rem]:inline font-semibold text-white">裁剪与翻转<span className="mx-2 text-zinc-600">·</span></span>
             <span className="font-mono text-sky-300">{outPxW} × {outPxH} px</span>
             {!canReplaceInPlace && (
-              <span className="hidden md:inline ml-2.5 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-[11px] text-amber-200">
+              <span className="hidden lg:inline ml-2.5 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-[11px] text-amber-200">
                 {hasLivePhoto
                   ? '实况照片将另存为新照片，无损保留原实况动静配对'
                   : `${normalizedExt.toUpperCase()} 原片将另存为高画质副本，保留底片原件`}
@@ -351,7 +362,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center flex-wrap gap-1.5 max-lg:[&_button]:px-2 max-[18rem]:[&_svg]:hidden">
           <button
             type="button"
             disabled={!hasChanges || busy}
@@ -384,13 +395,13 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
           >
             {canReplaceInPlace ? <Check className="w-3.5 h-3.5" /> : <CopyPlus className="w-3.5 h-3.5" />}
             {canReplaceInPlace
-              ? savingMode === 'replace' ? '保存中...' : '保存修改（留底原图）'
+              ? savingMode === 'replace' ? '保存中...' : <>保存修改<span className="hidden lg:inline">（留底原图）</span></>
               : savingMode === 'copy' ? '正在生成新照片...' : '另存为新照片（保留原件）'}
           </button>
         </div>
       </div>
 
-      <div ref={viewportRef} className="flex-1 relative flex items-center justify-center overflow-hidden p-4 touch-none">
+      <div ref={viewportRef} className="flex-1 min-h-36 relative flex items-center justify-center overflow-hidden p-4 touch-none">
         <div
           ref={stageRef}
           onPointerMove={onStagePointerMove}
@@ -450,15 +461,16 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
         </div>
       </div>
 
-      <div className="px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-zinc-900/95 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs">
-        <div className="flex flex-wrap items-center justify-center gap-1.5">
-          <span className="text-[11px] text-zinc-400 mr-1">比例:</span>
+      <div className="shrink-0 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-zinc-900/95 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center justify-center gap-1.5 max-lg:[&_button]:px-2">
+          <span className="hidden lg:inline text-[11px] text-zinc-400 mr-1">比例:</span>
           {ASPECT_PRESETS.map((preset) => (
             <button
               key={preset.key}
               type="button"
               disabled={busy}
               onClick={() => applyPreset(preset.key)}
+              aria-pressed={aspectPreset === preset.key}
               className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
                 aspectPreset === preset.key ? 'bg-sky-500 text-white' : 'bg-white/10 hover:bg-white/20 text-zinc-300'
               }`}
@@ -468,7 +480,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center justify-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-center gap-1.5 sm:max-lg:shrink-0">
           {transformActions.map((act) => (
             <button
               key={act.label}
@@ -476,12 +488,13 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
               disabled={busy}
               onClick={act.onClick}
               title={act.title}
-              className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1 transition-colors ${
+              aria-label={act.label}
+              className={`px-2.5 py-1.5 min-h-10 min-w-10 rounded-lg flex items-center justify-center gap-1 transition-colors ${
                 act.active ? 'bg-indigo-600 text-white' : 'bg-white/10 hover:bg-white/20 text-zinc-200'
               }`}
             >
               {act.icon}
-              <span>{act.label}</span>
+              <span className="hidden min-[26rem]:max-sm:inline lg:inline">{act.label}</span>
             </button>
           ))}
         </div>

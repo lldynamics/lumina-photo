@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronsUpDown } from 'lucide-react';
 import { formatMonthLabel } from '../../lib/format';
 import type { TimelineGranularity } from '../../lib/preferences';
+import { observeViewportChanges } from '../../lib/viewport';
 
 export interface ScrubberLabelState {
   bucket: string;
@@ -59,11 +60,14 @@ export const TimelineScrubberOverlays: React.FC<{
   const [railHoverLabel, setRailHoverLabel] = useState<ScrubberLabelState | null>(null);
   const activeBubble = scrubberActive ? scrubberLabel : railHoverLabel;
 
-  const endScrub = () => {
+  const endScrub = useCallback(() => {
     scrubberActiveRef.current = false;
     setScrubberActive(false);
     setScrubberLabel(null);
-  };
+    setRailHoverLabel(null);
+  }, [setScrubberActive, setScrubberLabel]);
+
+  useEffect(() => observeViewportChanges(endScrub), [endScrub]);
 
   return (
     <>
@@ -71,7 +75,7 @@ export const TimelineScrubberOverlays: React.FC<{
         <div
           ref={railRef}
           data-timeline-scrubber="desktop"
-          className="hidden sm:flex w-11 shrink-0 relative flex-col justify-between py-4 select-none cursor-ns-resize border-l border-zinc-200/50 dark:border-zinc-800/50 bg-white/50 dark:bg-[#0f1115]/50"
+          className="hidden sm:flex w-11 shrink-0 relative flex-col justify-between py-4 select-none touch-none cursor-ns-resize border-l border-zinc-200/50 dark:border-zinc-800/50 bg-white/50 dark:bg-[#0f1115]/50"
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             scrubberActiveRef.current = true;
@@ -133,7 +137,7 @@ export const TimelineScrubberOverlays: React.FC<{
         <div
           ref={mobileRailRef}
           data-timeline-scrubber="mobile"
-          className="sm:hidden absolute top-3 bottom-18 right-0 w-10 z-20 pointer-events-none select-none"
+          className="sm:hidden absolute inset-y-5 right-0 w-10 z-20 pointer-events-none select-none"
         >
           <div
             role="slider"
@@ -179,7 +183,7 @@ export const TimelineScrubberOverlays: React.FC<{
           role="tablist"
           aria-label="时间轴分组粒度"
           data-timeline-granularity-bar="true"
-          className="absolute bottom-[calc(4rem+env(safe-area-inset-bottom))] md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-lg"
+          className="absolute bottom-3 md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-lg"
         >
           {GRANULARITIES.map((opt) => {
             const active = activeGranularity === opt.id;

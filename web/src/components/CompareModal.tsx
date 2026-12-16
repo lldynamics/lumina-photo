@@ -4,8 +4,9 @@ import {
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { formatBytes, formatCaptureDate, mediaThumbLgUrl } from '../lib/format';
-import { clampPanOffset } from '../lib/mobileOrganize';
+import { clampPanOffset, resizePanOffset } from '../lib/mobileOrganize';
 import type { MediaItem } from '../lib/types';
+import { observeViewportChanges } from '../lib/viewport';
 
 interface PaneTransform { scale: number; pan: { x: number; y: number } }
 const DEFAULT_PANE: PaneTransform = { scale: 1, pan: { x: 0, y: 0 } };
@@ -30,6 +31,8 @@ export const CompareModal: React.FC<{
   const paneElRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const syncPanZoomRef = useRef(syncPanZoom);
   syncPanZoomRef.current = syncPanZoom;
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
 
   useEffect(() => {
     if (!open) return;
@@ -51,10 +54,37 @@ export const CompareModal: React.FC<{
 
   useEffect(() => {
     if (!open || visibleItems.length === 0) return;
-    const cleanups: Array<() => void> = [];
+    const cancelGesture = () => {
+      pinchRef.current = null;
+      dragRef.current.dragging = false;
+      dragRef.current.pointerId = null;
+      dragRef.current.itemId = null;
+    };
+    const cleanups = [observeViewportChanges(cancelGesture)];
     for (const item of visibleItems) {
       const el = paneElRefs.current.get(item.id);
       if (!el) continue;
+      let previous = el.getBoundingClientRect();
+      const observer = new ResizeObserver(() => {
+        const next = el.getBoundingClientRect();
+        if (!next.width || !next.height || (next.width === previous.width && next.height === previous.height)) return;
+        const from = previous;
+        previous = next;
+        cancelGesture();
+        if (item === visibleItems[0]) {
+          const zoom = scaleRef.current;
+          if (zoom > 1) setPan(p => resizePanOffset(p, zoom, from, next));
+        }
+        if (!syncPanZoomRef.current) {
+          setPaneTransforms(prev => {
+            const pane = prev[item.id];
+            if (!pane || pane.scale <= 1) return prev;
+            return { ...prev, [item.id]: { ...pane, pan: resizePanOffset(pane.pan, pane.scale, from, next) } };
+          });
+        }
+      });
+      observer.observe(el);
+      cleanups.push(() => observer.disconnect());
       const onNativeWheel = (e: WheelEvent) => {
         e.preventDefault();
         const delta = e.deltaY < 0 ? 0.25 : -0.25;
@@ -126,43 +156,47 @@ export const CompareModal: React.FC<{
   };
 
   const anyPaneZoomed = scale > 1 || (!syncPanZoom && visibleItems.some((it) => (paneTransforms[it.id]?.scale ?? 1) > 1));
+  const columns = visibleItems.length === 3 ? 'min-[36rem]:grid-cols-3'
+    : visibleItems.length === 4 ? 'min-[22rem]:grid-cols-2' : 'min-[32rem]:grid-cols-2';
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="照片对比" tabIndex={-1} className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col select-none pb-[env(safe-area-inset-bottom)]">
-      <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3 bg-zinc-950/90">
-        <div className="flex items-center gap-3">
-          <button type="button" onClick={onClose} className="p-2 rounded-full bg-white/10 hover:bg-white/20 transition-colors" title="关闭 (Esc)">
+    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="照片对比" tabIndex={-1} className="fixed inset-0 safe-inline z-50 bg-black/95 text-white flex flex-col select-none pb-[env(safe-area-inset-bottom)]">
+      <div className="px-2 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 border-b border-zinc-800 flex shrink-0 items-center justify-between gap-2 lg:flex-wrap bg-zinc-950/90">
+        <div className="flex items-center gap-2 shrink-0">
+          <button type="button" onClick={onClose} className="p-2.5 rounded-full bg-white/10 hover:bg-white/20 transition-colors" title="关闭 (Esc)" aria-label="关闭照片对比">
             <X className="w-4 h-4" />
           </button>
-          <div>
-            <h2 className="text-sm font-semibold">并排放大对比挑图（{visibleItems.length} 张）</h2>
-            <p className="text-[11px] text-zinc-400">
+          <div className="hidden min-[25rem]:block">
+            <h2 className="text-sm font-semibold"><span className="hidden md:inline">并排放大</span>对比<span className="hidden md:inline">挑图</span>（{visibleItems.length} 张）</h2>
+            <p className="hidden lg:block text-[11px] text-zinc-400">
               {syncPanZoom ? '滚轮或滑块同步放大细节，拖拽平移对比清晰度与表情' : '独立缩放平移已开启：在任意单张画框内滚轮放大或拖拽，互不干扰'}
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex min-w-0 items-center gap-2 text-xs">
           <button
             type="button"
+            aria-label="同步缩放平移"
+            aria-pressed={syncPanZoom}
             onClick={() => {
               if (syncPanZoom) {
                 setPaneTransforms(Object.fromEntries(visibleItems.map((it) => [it.id, { scale, pan: { ...pan } }])));
                 setSyncPanZoom(false);
               } else { setSyncPanZoom(true); }
             }}
-            className={`px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 transition-colors ${syncPanZoom ? 'bg-blue-600/20 border-blue-500/50 text-blue-300' : 'border-zinc-700 text-zinc-400 hover:bg-zinc-800'}`}
+            className={`p-2.5 rounded-xl border flex shrink-0 items-center gap-1.5 transition-colors ${syncPanZoom ? 'bg-blue-600/20 border-blue-500/50 text-blue-300' : 'border-zinc-700 text-zinc-400 hover:bg-zinc-800'}`}
           >
-            {syncPanZoom ? <Link2 className="w-3.5 h-3.5" /> : <Link2Off className="w-3.5 h-3.5" />}同步缩放平移
+            {syncPanZoom ? <Link2 className="w-4 h-4" /> : <Link2Off className="w-4 h-4" />}<span className="hidden sm:inline">同步缩放平移</span>
           </button>
 
-          <div className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-xl px-2 py-1">
-            <button type="button" onClick={() => applyGlobalScale(scale - 0.5)} className="p-1 rounded hover:bg-zinc-800" title="缩小"><ZoomOut className="w-3.5 h-3.5" /></button>
-            <input type="range" min={1} max={5} step={0.1} value={scale} onChange={(e) => applyGlobalScale(Number(e.target.value))} className="w-24 accent-blue-500" />
-            <span className="w-10 text-center tabular-nums text-[11px]">{scale.toFixed(1)}x</span>
-            <button type="button" onClick={() => applyGlobalScale(scale + 0.5)} className="p-1 rounded hover:bg-zinc-800" title="放大"><ZoomIn className="w-3.5 h-3.5" /></button>
+          <div className="flex min-w-0 items-center gap-1 bg-zinc-900 border border-zinc-800 rounded-xl [&>button]:p-2.5">
+            <button type="button" onClick={() => applyGlobalScale(scale - 0.5)} className="rounded hover:bg-zinc-800" title="缩小"><ZoomOut className="w-4 h-4" /></button>
+            <input type="range" aria-label="对比缩放比例" min={1} max={5} step={0.1} value={scale} onChange={(e) => applyGlobalScale(Number(e.target.value))} className="w-24 min-w-0 accent-blue-500" />
+            <span className="w-8 shrink-0 text-center tabular-nums text-[11px]">{scale.toFixed(1)}x</span>
+            <button type="button" onClick={() => applyGlobalScale(scale + 0.5)} className="rounded hover:bg-zinc-800" title="放大"><ZoomIn className="w-4 h-4" /></button>
             {anyPaneZoomed && (
-              <button type="button" onClick={() => { setScale(1); setPan({ x: 0, y: 0 }); setPaneTransforms({}); }} className="p-1 rounded hover:bg-zinc-800 text-blue-400" title="还原 1x">
+              <button type="button" onClick={() => { setScale(1); setPan({ x: 0, y: 0 }); setPaneTransforms({}); }} className="rounded hover:bg-zinc-800 text-blue-400" title="还原 1x">
                 <Maximize2 className="w-3.5 h-3.5" />
               </button>
             )}
@@ -170,19 +204,19 @@ export const CompareModal: React.FC<{
         </div>
       </div>
 
-      <div className={`flex-1 grid ${visibleItems.length === 3 ? 'grid-cols-1 md:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2'} gap-2 p-3 min-h-0 overflow-y-auto`}>
+      <div className={`compare-panes flex-1 grid auto-rows-[minmax(9rem,1fr)] grid-cols-1 ${columns} gap-2 p-2 lg:p-3 min-h-0 overflow-y-auto`}>
         {visibleItems.map((item, idx) => {
           const isHighestRes = bestPixelArea > 0 && item.width * item.height === bestPixelArea;
           const paneState = syncPanZoom ? { scale, pan } : (paneTransforms[item.id] ?? DEFAULT_PANE);
 
           return (
-            <div key={item.id} className="flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/70 overflow-hidden min-h-[260px]">
+            <div key={item.id} className="@container flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/70 overflow-hidden">
               <div
                 ref={(el) => {
                   if (el) paneElRefs.current.set(item.id, el);
                   else paneElRefs.current.delete(item.id);
                 }}
-                className={`flex-1 relative overflow-hidden bg-black flex items-center justify-center min-h-[180px] ${paneState.scale > 1 ? 'touch-none' : 'touch-pan-y'}`}
+                className={`flex-1 relative overflow-hidden bg-black flex items-center justify-center min-h-0 ${paneState.scale > 1 ? 'touch-none' : 'touch-pan-y'}`}
                 onTouchStart={(e) => {
                   if (e.touches.length === 2) {
                     dragRef.current.dragging = false;
@@ -238,7 +272,7 @@ export const CompareModal: React.FC<{
                   style={{ transform: `translate(${paneState.pan.x}px, ${paneState.pan.y}px) scale(${paneState.scale})` }}
                   className={`max-w-full max-h-full object-contain transition-transform duration-75 ${paneState.scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'}`}
                 />
-                <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 pointer-events-none">
+                <div className="absolute top-2.5 left-2.5 right-10 flex flex-wrap items-center gap-1.5 pointer-events-none">
                   <span className="px-2 py-0.5 rounded-full bg-black/70 text-[11px] font-medium">#{idx + 1}</span>
                   {isHighestRes && <span className="px-2 py-0.5 rounded-full bg-emerald-600/90 text-[10px] font-medium">最高像素</span>}
                   {!syncPanZoom && paneState.scale > 1 && <span className="px-2 py-0.5 rounded-full bg-blue-600/80 text-[10px] font-medium tabular-nums">{paneState.scale.toFixed(1)}x</span>}
@@ -250,13 +284,13 @@ export const CompareModal: React.FC<{
                 )}
               </div>
 
-              <div className="px-3.5 py-2.5 border-t border-zinc-800 bg-zinc-900 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="min-w-0">
+              <div className="px-2 py-2 @sm:px-3.5 border-t border-zinc-800 bg-zinc-900 flex flex-wrap items-center justify-between gap-1 text-xs shrink-0">
+                <div className="min-w-0 flex-1 basis-20">
                   <div className="font-medium truncate">{item.filename}</div>
-                  <div className="text-[11px] text-zinc-400 tabular-nums">{item.width}×{item.height} · {formatBytes(item.fileSize)} · {formatCaptureDate(item)}</div>
+                  <div className="text-[11px] text-zinc-400 tabular-nums truncate">{item.width}×{item.height} · {formatBytes(item.fileSize)} · {formatCaptureDate(item)}</div>
                 </div>
                 {!readOnly && (
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0 @max-[13rem]:[&_svg]:hidden">
                     {visibleItems.length > 1 && (
                       <button
                         type="button" disabled={busy}

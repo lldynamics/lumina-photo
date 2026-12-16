@@ -35,10 +35,10 @@ export const LightboxShortcutsOverlay: React.FC<{
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-40 safe-card flex items-center justify-center bg-black/65 backdrop-blur-xs"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="w-full max-w-md rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl overflow-hidden text-xs text-zinc-200">
+      <div className="w-full max-w-md max-h-full rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl overflow-y-auto text-xs text-zinc-200">
         <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
           <div className="flex items-center gap-2 font-semibold text-sm text-white">
             <Keyboard className="w-4 h-4 text-sky-400" />
@@ -52,7 +52,7 @@ export const LightboxShortcutsOverlay: React.FC<{
           {sections.map((sec) => (
             <div key={sec.title} className="space-y-1.5">
               <div className="text-[11px] font-semibold text-zinc-400">{sec.title}</div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-1 min-[29rem]:grid-cols-2 gap-1.5">
                 {sec.items.map(([k, desc]) => (
                   <div key={k} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-800/80">
                     <span className="text-zinc-300">{desc}</span>

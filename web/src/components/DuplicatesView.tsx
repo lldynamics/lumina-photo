@@ -34,7 +34,7 @@ const DupGroupItemsGrid: React.FC<{
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onTrash: (ids: number[]) => void;
 }> = ({ items, keepLabel, showDimensions = false, readOnly, trashing, onOpenLightbox, onTrash }) => (
-  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+  <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[58rem]:grid-cols-6 gap-3">
     {items.map((item, idx) => (
       <div key={item.id} className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-50 dark:bg-zinc-800/40">
         <div onClick={() => onOpenLightbox(item, items)} className="aspect-square bg-zinc-200 dark:bg-zinc-800 cursor-pointer relative overflow-hidden">
@@ -124,7 +124,7 @@ export const DuplicatesView: React.FC<{
   const totalReclaimable = exactGroups.reduce((acc, g) => acc + g.fileSize * (g.count - 1), 0);
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-4">
+    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedControl
           size="sm"

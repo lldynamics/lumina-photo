@@ -70,7 +70,7 @@ export const SidebarInlineForm: React.FC<SidebarInlineFormProps> = ({
         }
       }}
       placeholder={placeholder}
-      className={`${inputClassName} ${ACCENT_BORDER_CLASS[accent]} bg-white dark:bg-zinc-900 outline-none`}
+      className={`${inputClassName} min-w-0 ${ACCENT_BORDER_CLASS[accent]} bg-white dark:bg-zinc-900 outline-none`}
     />
     <button
       type="button"

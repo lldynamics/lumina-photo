@@ -34,7 +34,7 @@ export const MobileNav: React.FC = () => {
   ];
 
   return (
-    <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-[#14171d]/95 backdrop-blur-md flex items-center pb-[env(safe-area-inset-bottom)]">
+    <nav aria-label="相册导航" className="md:hidden shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#14171d] flex items-center">
       {buttons.map((b) => (
         <button key={b.target} type="button" className={itemClass(nav.section === b.target)} onClick={() => nav.selectMobileSection(b.target)}>
           {b.icon}

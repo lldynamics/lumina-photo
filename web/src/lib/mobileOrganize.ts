@@ -111,6 +111,28 @@ export function clampPanOffset(
   };
 }
 
+type Size = { width: number; height: number };
+
+/** Preserve the point at the center of a zoomed photo as its fitted size changes. */
+export function resizePanOffset(
+  pan: { x: number; y: number },
+  scale: number,
+  previous: Size,
+  next: Size,
+  viewport: Size = next,
+) {
+  const project = (offset: number, from: number, to: number, visible: number) => {
+    if (scale <= 1 || from <= 0 || to <= 0) return 0;
+    const limit = (to * scale - visible) / 2;
+    if (limit <= 0) return 0;
+    return Math.max(-limit, Math.min(limit, offset * to / from));
+  };
+  return {
+    x: project(pan.x, previous.width, next.width, viewport.width),
+    y: project(pan.y, previous.height, next.height, viewport.height),
+  };
+}
+
 /**
  * Computes the next pan offset so that the image point under (focalOffsetX, focalOffsetY)
  * (measured relative to the stage center) remains stationary when zooming from prevScale to nextScale.

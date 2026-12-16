@@ -42,7 +42,8 @@ import {
   mediaVideoUrl,
   type VideoQualityTier,
 } from '../lib/format';
-import { clampPanOffset, computeFocalZoomPan, isDoubleTap, supportsWebFileShare } from '../lib/mobileOrganize';
+import { clampPanOffset, computeFocalZoomPan, isDoubleTap, resizePanOffset, supportsWebFileShare } from '../lib/mobileOrganize';
+import { observeViewportChanges } from '../lib/viewport';
 import type { SlideshowIntervalSec } from '../lib/preferences';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import type {
@@ -155,9 +156,18 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   const [infoOpen, setInfoOpen] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [mainImgLoaded, setMainImgLoaded] = useState(false);
-  const [mainImgError, setMainImgError] = useState(false);
   const [imgRetryKey, setImgRetryKey] = useState(0);
+  const effectiveMtime = detail?.mtimeMs ?? currentItem?.mtimeMs;
+  const canViewOriginal = !shareToken || allowDownload;
+  const imgSrc = showOriginal && canViewOriginal
+    ? mediaOriginalUrl(currentId, false, shareToken, effectiveMtime)
+    : mediaThumbLgUrl(currentId, shareToken, effectiveMtime);
+  const imgKey = `${imgSrc}#${imgRetryKey}`;
+  const [imageResult, setImageResult] = useState<{ key: string; status: 'loaded' | 'error' } | null>(null);
+  // Discard the previous attempt even on A → B → A before B has finished loading.
+  if (imageResult && imageResult.key !== imgKey) setImageResult(null);
+  const mainImgLoaded = imageResult?.key === imgKey && imageResult.status === 'loaded';
+  const mainImgError = imageResult?.key === imgKey && imageResult.status === 'error';
   const [transcodeVideo, setTranscodeVideo] = useState(defaultVideoQuality !== 'original');
   const [videoQuality, setVideoQuality] = useState<VideoQualityTier>(defaultVideoQuality);
   const preferredVideoQualityRef = useRef<VideoQualityTier>(defaultVideoQuality);
@@ -204,6 +214,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     startMidOffsetY: number;
   } | null>(null);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const touchPointerRef = useRef(false);
   const singleTapTimerRef = useRef<number | null>(null);
   const liveLongPressRef = useRef<number | null>(null);
   const [dismissDragY, setDismissDragY] = useState(0);
@@ -280,26 +291,56 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, []);
 
   useEffect(() => {
+    const stage = stageRef.current;
     const img = mainImgRef.current;
-    if (!img || !mainImgLoaded) return setImgBox(null);
-    measureImgBox();
-    const ro = new ResizeObserver(measureImgBox);
-    ro.observe(img);
-    if (img.parentElement) ro.observe(img.parentElement);
-    window.addEventListener('resize', measureImgBox);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', measureImgBox);
-    };
-  }, [mainImgLoaded, infoOpen, currentId, measureImgBox]);
+    if (!stage) return;
+    // WebKit may finish a cached image before the first effect runs.
+    if (!mainImgLoaded && img?.complete && img.naturalWidth > 0) {
+      setImageResult({ key: imgKey, status: 'loaded' });
+    }
+    const size = () => ({
+      width: img?.offsetWidth || stage.clientWidth,
+      height: img?.offsetHeight || stage.clientHeight,
+    });
+    let previous = size();
+    if (mainImgLoaded) measureImgBox();
+    else setImgBox(null);
+    const ro = new ResizeObserver(() => {
+      if (!stage.clientWidth || !stage.clientHeight) return;
+      const from = previous;
+      const next = size();
+      previous = next;
+      if (mainImgLoaded) measureImgBox();
+      if (scaleRef.current > 1) {
+        const viewport = { width: stage.clientWidth, height: stage.clientHeight };
+        const zoom = scaleRef.current;
+        setPan(p => resizePanOffset(p, zoom, from, next, viewport));
+      }
+    });
+    ro.observe(stage);
+    if (img) ro.observe(img);
+    return () => ro.disconnect();
+  }, [mainImgLoaded, imgKey, measureImgBox]);
 
-  useEffect(() => {
+  const cancelGesture = useCallback(() => {
     clearLiveLongPress();
     clearSingleTapTimer();
+    lastTapRef.current = null;
+    swipeStartRef.current = null;
+    zoomTouchStartRef.current = null;
+    pinchRef.current = null;
+    dragRef.current.dragging = false;
+    dragRef.current.pointerId = null;
+    setDismissDragY(0);
+    setSwipeOffsetX(0);
+  }, [clearLiveLongPress, clearSingleTapTimer]);
+
+  useEffect(() => observeViewportChanges(cancelGesture), [cancelGesture]);
+
+  useEffect(() => {
+    cancelGesture();
     resetZoom();
     setShowOriginal(false);
-    setMainImgLoaded(false);
-    setMainImgError(false);
     setImgRetryKey(0);
     const prefQuality = preferredVideoQualityRef.current;
     setTranscodeVideo(prefQuality !== 'original');
@@ -315,9 +356,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setCropModeOpen(false);
     setEditingFaceId(null);
     setHoveredFaceId(null);
-    setSwipeOffsetX(0);
-    setDismissDragY(0);
-  }, [currentId, clearLiveLongPress, clearSingleTapTimer, resetZoom]);
+  }, [currentId, cancelGesture, resetZoom]);
 
   useEffect(() => {
     if (cropModeOpen || infoOpen || mainImgError || videoError || shortcutsOpen) {
@@ -340,11 +379,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, [liveDownloadOpen]);
-
-  useEffect(() => {
-    setMainImgLoaded(false);
-    setMainImgError(false);
-  }, [showOriginal, imgRetryKey]);
 
   useEffect(() => {
     if (!onNearBoundary || currentIndex < 0) return;
@@ -566,7 +600,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
       const key = e.key.toLowerCase();
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (infoOpen && window.innerWidth < 768) return setInfoOpen(false);
+        if (infoOpen && !window.matchMedia('(min-width: 48rem)').matches) return setInfoOpen(false);
         onClose();
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
@@ -628,15 +662,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const modalRef = useModalFocus(Boolean(currentItem));
   if (!currentItem) return null;
 
-  const effectiveMtime = detail?.mtimeMs ?? currentItem.mtimeMs;
-  const canViewOriginal = !shareToken || allowDownload;
   const smFallbackSrc =
     (!shareToken ? sharedSmallThumbCache.getObjectUrl(currentItem.id, effectiveMtime) : null) ??
     mediaThumbSmUrl(currentItem.id, shareToken, effectiveMtime);
   const originalHref = mediaOriginalUrl(currentItem.id, true, shareToken, effectiveMtime);
-  const imgSrc = showOriginal && canViewOriginal
-    ? mediaOriginalUrl(currentItem.id, false, shareToken, effectiveMtime)
-    : mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime);
   const backdropOpacity = Math.max(0.35, 0.95 - (Math.max(0, dismissDragY) / 360) * 0.6);
 
   const handleTapZoomCheck = (touch: React.Touch, target: EventTarget | null) => {
@@ -725,10 +754,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
       aria-label="照片详情"
       tabIndex={-1}
       style={{ backgroundColor: `rgba(0, 0, 0, ${backdropOpacity})` }}
-      className="fixed inset-0 z-50 text-white flex select-none"
+      className="photo-viewer fixed inset-0 z-50 safe-inline text-white flex select-none"
     >
-      <div className="relative flex-1 flex flex-col min-w-0">
-        <div className={`relative flex items-center justify-between gap-2 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:px-4 lg:pt-3 lg:pb-3 bg-gradient-to-b from-black/75 to-transparent z-20 transition-opacity duration-200 ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>
+      <div className="relative flex-1 flex flex-col min-w-0 min-h-0" inert={cropModeOpen}>
+        <div className={`relative flex items-center justify-between gap-2 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:px-4 lg:pt-[max(0.75rem,env(safe-area-inset-top))] lg:pb-3 bg-gradient-to-b from-black/75 to-transparent z-20 transition-opacity duration-200 ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>
           <div className="flex items-center gap-3 min-w-0">
             <button type="button" onClick={onClose} className={`${ICON_BTN} shrink-0 max-lg:w-11 max-lg:h-11 grid place-items-center`} aria-label="关闭照片" title="关闭 (Esc)">
               <X className="w-5 h-5" />
@@ -816,13 +845,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       type="button"
                       disabled={editBusy}
                       onClick={() => { setSlideshowPlaying(false); setPlayingLive(false); setCropModeOpen((v) => !v); }}
-                      className={`px-2.5 py-1.5 rounded-full text-xs font-medium hidden md:flex items-center gap-1 transition-colors disabled:opacity-40 ${
+                      className={`px-2.5 py-1.5 rounded-full text-xs font-medium hidden lg:flex items-center gap-1 transition-colors disabled:opacity-40 ${
                         cropModeOpen ? 'bg-sky-600 text-white' : 'bg-white/10 hover:bg-white/20 text-white'
                       }`}
                       title="裁剪、翻转与画幅比例 (C)"
                     >
                       <Crop className="w-3.5 h-3.5" />
-                      <span className="hidden md:inline">裁剪翻转</span>
+                      <span className="hidden lg:inline">裁剪翻转</span>
                     </button>
                     {detail?.hasOriginalBackup && (
                       <button
@@ -849,10 +878,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
             {!shareToken && !readOnly && (
               <>
-                <button type="button" onClick={() => void applySingleUpdate({ isFavorite: !isFav })} className={`hidden md:block ${ICON_BTN}`} title="收藏 (F)">
+                <button type="button" onClick={() => void applySingleUpdate({ isFavorite: !isFav })} className={`hidden lg:block ${ICON_BTN}`} title="收藏 (F)">
                   <Heart className={`w-4 h-4 ${isFav ? 'text-rose-500 fill-rose-500' : 'text-white'}`} />
                 </button>
-                <button type="button" onClick={() => void applyBatch('trash')} className="hidden md:block p-2 rounded-full bg-white/10 hover:bg-rose-600 transition-colors" title="移入回收站 (X)">
+                <button type="button" onClick={() => void applyBatch('trash')} className="hidden lg:block p-2 rounded-full bg-white/10 hover:bg-rose-600 transition-colors" title="移入回收站 (X)">
                   <Trash2 className="w-4 h-4" />
                 </button>
               </>
@@ -869,7 +898,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   title={slideshowPlaying ? '暂停幻灯片 (Space)' : '开始幻灯片自动播放 (Space)'}
                 >
                   {slideshowPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                  <span className="hidden md:inline">{slideshowPlaying ? '播放中' : '幻灯片'}</span>
+                  <span className="hidden lg:inline">{slideshowPlaying ? '播放中' : '幻灯片'}</span>
                 </button>
                 {slideshowPlaying && (
                   <select
@@ -915,7 +944,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             )}
 
             {allowDownload && (currentItem.hasLivePhoto ? (
-              <div ref={liveDownloadRef} className="relative">
+              <div ref={liveDownloadRef} className="max-lg:contents lg:relative">
                 <button
                   type="button"
                   onClick={() => setLiveDownloadOpen((v) => !v)}
@@ -929,7 +958,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   <ChevronDown className="w-3 h-3 opacity-80" />
                 </button>
                 {liveDownloadOpen && (
-                  <div className="absolute right-0 max-lg:fixed max-lg:inset-x-3 max-lg:bottom-[calc(1rem+env(safe-area-inset-bottom))] max-lg:top-auto max-lg:w-auto mt-2 w-64 rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl p-2 z-40 text-xs text-zinc-200">
+                  <div className="max-lg:order-last max-lg:basis-full max-lg:[&_a]:min-h-11 lg:absolute lg:right-0 lg:mt-2 lg:w-64 rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl p-2 z-40 text-xs text-zinc-200">
                     <a
                       href={mediaLiveBundleUrl(currentItem.id, shareToken)}
                       onClick={() => setLiveDownloadOpen(false)}
@@ -985,7 +1014,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
               <button
                 type="button"
                 onClick={() => setInfoOpen((v) => !v)}
-                className={`${readOnly ? '' : 'hidden md:block'} p-2 rounded-full transition-colors ${infoOpen ? 'bg-blue-600 text-white' : 'bg-white/10 hover:bg-white/20'}`}
+                className={`${readOnly ? '' : 'hidden lg:block'} p-2 rounded-full transition-colors ${infoOpen ? 'bg-blue-600 text-white' : 'bg-white/10 hover:bg-white/20'}`}
                 title="照片信息与整理 (I)"
               >
                 <Info className="w-4 h-4" />
@@ -1006,7 +1035,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
         <div
           ref={stageRef}
-          className="flex-1 relative flex items-center justify-center overflow-hidden touch-none"
+          className="flex-1 relative isolate flex items-center justify-center overflow-hidden touch-none"
           onTouchStart={(e) => {
             if (cropModeOpen) return;
             clearLiveLongPress();
@@ -1133,22 +1162,23 @@ export const Lightbox: React.FC<LightboxProps> = ({
             } else if (scale > 1 && e.touches.length === 0) {
               const startPos = zoomTouchStartRef.current;
               zoomTouchStartRef.current = null;
-              if (!startPos || Math.hypot(touch.clientX - startPos.x, touch.clientY - startPos.y) < 12) {
+              if (startPos && Math.hypot(touch.clientX - startPos.x, touch.clientY - startPos.y) < 12) {
                 handleTapZoomCheck(touch, e.target);
               } else {
                 lastTapRef.current = null;
               }
             }
           }}
-          onTouchCancel={() => {
-            clearLiveLongPress();
-            swipeStartRef.current = null;
-            zoomTouchStartRef.current = null;
-            pinchRef.current = null;
-            setDismissDragY(0);
-            setSwipeOffsetX(0);
+          onTouchCancel={cancelGesture}
+          onDoubleClick={(e) => {
+            // Zoomed drags capture the pointer here. Touch double taps already zoom in onTouchEnd.
+            if (touchPointerRef.current || cropModeOpen || currentItem.mediaType !== 'photo') return;
+            if ((e.target as Element).closest('button, a, video, input, select')) return;
+            if (scale > 1) resetZoom();
+            else setScale(2);
           }}
           onPointerDown={(e) => {
+            touchPointerRef.current = e.pointerType === 'touch';
             if (cropModeOpen || scale <= 1 || e.button !== 0 || pinchRef.current) return;
             if ((e.target as HTMLElement | null)?.closest('button, a, input, select, video')) return;
             e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -1166,19 +1196,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
           onPointerUp={endPanDrag}
           onPointerCancel={endPanDrag}
         >
-          {cropModeOpen && currentItem.mediaType === 'photo' && (
-            <LightboxCropOverlay
-              imgSrc={mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime)}
-              filename={currentItem.filename}
-              naturalWidth={detail?.width ?? currentItem.width}
-              naturalHeight={detail?.height ?? currentItem.height}
-              ext={detail?.ext ?? currentItem.filename.split('.').pop() ?? ''}
-              hasLivePhoto={currentItem.hasLivePhoto}
-              onCancel={() => { if (!transformBusy) setCropModeOpen(false); }}
-              onApply={handleApplyTransform}
-            />
-          )}
-
           {!cropModeOpen && currentIndex > 0 && (
             <button type="button" onClick={goPrev} className={`${NAV_BTN} left-4`} title="上一张 (←)">
               <ChevronLeft className="w-6 h-6" />
@@ -1215,7 +1232,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   onTimeUpdate={(e) => isTranscodingActive && setPlayheadOffsetSec(e.currentTarget.currentTime || 0)}
                   onEnded={() => slideshowPlaying && advanceSlideshow()}
                   onError={() => (!isTranscodingActive ? resetVideoState(true, 'original') : setVideoError(true))}
-                  className="max-w-full max-h-[75vh] rounded-lg shadow-2xl"
+                  className="min-h-0 max-w-full max-h-full rounded-lg shadow-2xl"
                 />
               )}
 
@@ -1267,7 +1284,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
           ) : (
             <div
               className="relative w-full h-full flex items-center justify-center"
-              onDoubleClick={() => { if (!cropModeOpen) scale > 1 ? resetZoom() : setScale(2); }}
               style={{
                 transform: `translate(${pan.x + swipeOffsetX}px, ${pan.y + dismissDragY}px) scale(${dismissDragY > 0 ? Math.max(0.84, 1 - dismissDragY / 700) : scale})`,
                 transition: dismissDragY === 0 && swipeOffsetX === 0 && !dragRef.current.dragging && !pinchRef.current ? 'transform 160ms ease-out' : 'none',
@@ -1283,7 +1299,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={() => { setMainImgError(false); setImgRetryKey((k) => k + 1); }}
+                      onClick={() => setImgRetryKey((k) => k + 1)}
                       className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs text-white font-medium"
                     >
                       重试加载
@@ -1299,12 +1315,16 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 <>
                   <img
                     ref={mainImgRef}
-                    key={`${currentItem.id}-${showOriginal}-${effectiveMtime ?? 0}-${imgRetryKey}`}
+                    key={imgKey}
                     src={imgSrc}
                     alt={currentItem.filename}
                     draggable={false}
-                    onLoad={() => { setMainImgLoaded(true); setMainImgError(false); requestAnimationFrame(measureImgBox); }}
-                    onError={() => { setMainImgLoaded(false); setMainImgError(true); }}
+                    onLoad={e => {
+                      if (mainImgRef.current === e.currentTarget) setImageResult({ key: imgKey, status: 'loaded' });
+                    }}
+                    onError={e => {
+                      if (mainImgRef.current === e.currentTarget) setImageResult({ key: imgKey, status: 'error' });
+                    }}
                     className={`relative max-w-full max-h-full object-contain transition-opacity duration-150 ${
                       mainImgLoaded ? 'opacity-100' : 'opacity-0'
                     } ${scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'}`}
@@ -1353,8 +1373,8 @@ export const Lightbox: React.FC<LightboxProps> = ({
         </div>
 
         {!shareToken && (
-          <div className={`px-4 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300 transition-opacity duration-200 ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>
-            <div className="flex items-center gap-1 max-[460px]:mx-auto">
+          <div className={`@container px-3 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300 transition-opacity duration-200 ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>
+            <div className="flex items-center gap-1 max-lg:@max-[26rem]:mx-auto">
               {!readOnly ? (
                 STARS.map((star) => (
                   <button
@@ -1379,7 +1399,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             </div>
 
             {!readOnly && (
-              <div className="flex md:hidden items-center justify-between w-full min-[460px]:w-auto gap-1.5">
+              <div className="flex lg:hidden items-center justify-between w-full @min-[26rem]:w-auto @min-[16rem]:gap-1.5">
                 {[
                   { show: true, label: isFav ? '取消收藏' : '收藏', cls: isFav ? 'bg-rose-500/25 text-rose-400' : 'bg-white/10 text-zinc-200', icon: <Heart className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />, onClick: () => void applySingleUpdate({ isFavorite: !isFav }) },
                   { show: true, label: isOrg ? '移回待整理' : '标记已整理', cls: isOrg ? 'bg-emerald-500/25 text-emerald-400' : 'bg-white/10 text-zinc-200', icon: <CheckCircle2 className="w-4 h-4" />, onClick: () => void applySingleUpdate({ isOrganized: !isOrg }) },
@@ -1394,7 +1414,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
               </div>
             )}
 
-            <div className="hidden md:flex items-center gap-4 text-[11px] text-zinc-400">
+            <div className="hidden lg:@min-[45rem]:flex items-center gap-4 text-[11px] text-zinc-400">
               <span>←/→ 切换</span>
               {items.length > 1 && <span>Space 幻灯片</span>}
               {!readOnly && (
@@ -1448,6 +1468,19 @@ export const Lightbox: React.FC<LightboxProps> = ({
           onFindVisualSimilar={onFindVisualSimilar}
           onMutated={onMutated}
           onNotify={onNotify}
+        />
+      )}
+
+      {cropModeOpen && currentItem.mediaType === 'photo' && (
+        <LightboxCropOverlay
+          imgSrc={mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime)}
+          filename={currentItem.filename}
+          naturalWidth={detail?.width ?? currentItem.width}
+          naturalHeight={detail?.height ?? currentItem.height}
+          ext={detail?.ext ?? currentItem.filename.split('.').pop() ?? ''}
+          hasLivePhoto={currentItem.hasLivePhoto}
+          onCancel={() => { if (!transformBusy) setCropModeOpen(false); }}
+          onApply={handleApplyTransform}
         />
       )}
 

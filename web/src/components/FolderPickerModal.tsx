@@ -85,7 +85,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
       title={title}
       subtitle={subtitle}
       maxWidthClass="max-w-md"
-      maxHeightClass="max-h-[85vh]"
+      maxHeightClass="max-h-[min(85dvh,100%)]"
       footer={
         <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-end gap-2">
           <button type="button" onClick={onClose} className={BTN_SECONDARY}>取消</button>
