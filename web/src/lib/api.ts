@@ -333,6 +333,10 @@ export const api = {
   findSimilarVisual: (mediaId: number, limit = 30, signal?: AbortSignal) => apiGet<SemanticSearchResponse>(`/api/ai/similar-visual/${mediaId}?limit=${limit}`, signal),
 
   getPeople: (includeHidden = false, signal?: AbortSignal) => apiGet<{ people: PersonSummary[] }>(`/api/people?includeHidden=${includeHidden ? '1' : '0'}`, signal),
+  personFaces: (id: number, after = 0, signal?: AbortSignal) =>
+    apiGet<{ faces: { id: number; mediaId: number }[]; more: boolean }>(`/api/people/${id}/faces?after=${after}`, signal),
+  moveFaces: (id: number, faceIds: number[], target: { newPersonName: string } | { targetPersonId: number }) =>
+    apiPost<{ personId: number; moved: number }>(`/api/people/${id}/move`, { faceIds, ...target }),
   updatePerson: (id: number, patch: { name?: string | null; coverFaceId?: number; isHidden?: boolean }) => apiPatch<{ person: PersonSummary }>(`/api/people/${id}`, patch),
   mergePeople: (sourcePersonIds: number[], targetPersonId: number) => apiPost<{ ok: boolean; people: PersonSummary[] }>('/api/people/merge', { sourcePersonIds, targetPersonId }),
   reclusterPeople: (threshold?: number) => apiPost<{ assignedFaces: number; newPeople: number; people: PersonSummary[] }>('/api/people/recluster', { threshold }),

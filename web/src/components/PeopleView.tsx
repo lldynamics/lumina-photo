@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Check, Eye, EyeOff, Merge, Pencil, Play, RefreshCw, SlidersHorizontal, User, Users,
+  ArrowLeft, Check, Eye, EyeOff, Merge, Pencil, Play, RefreshCw, ScanFace, SlidersHorizontal, User, Users,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useOverlay } from '../context/OverlayContext';
+import { useCatalog } from '../context/CatalogContext';
+import { FaceCorrectionModal } from './FaceCorrectionModal';
 import { faceThumbUrl } from '../lib/format';
 import type { AiStatusResponse, GridDensity, MediaFilterParams, MediaItem, PersonSummary } from '../lib/types';
 import { EmptyState, Notice } from './shared/ui';
@@ -42,6 +45,8 @@ export const PeopleView: React.FC<{
   onOpenAiModal, onNotify, onRefreshAiStatus, readOnly = false, isAdmin = true,
 }) => {
   const [people, setPeople] = useState<PersonSummary[]>([]);
+  const { toolDialog, setToolDialog } = useOverlay();
+  const { triggerReload } = useCatalog();
   const [loading, setLoading] = useState(true);
   const [includeHidden, setIncludeHidden] = useState(false);
   const [mergeMode, setMergeMode] = useState(false);
@@ -111,18 +116,18 @@ export const PeopleView: React.FC<{
   if (activePersonId !== null) {
     return (
       <div className="flex-1 flex flex-col min-h-0">
-        <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <button type="button" onClick={() => onSelectPerson(null)} className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1">
-              <ArrowLeft className="w-3.5 h-3.5" />返回人物列表
+        <div className="px-2 sm:px-4 py-1.5 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 flex flex-wrap items-center justify-between gap-1 max-h-[36dvh] overflow-y-auto shrink-0">
+          <div className="flex flex-1 items-center gap-2 min-w-[min(100%,13rem)]">
+            <button type="button" onClick={() => onSelectPerson(null)} className="tool-icon" title="返回人物列表" aria-label="返回人物列表">
+              <ArrowLeft />
             </button>
             <div className="w-10 h-10 rounded-full overflow-hidden bg-zinc-200 dark:bg-zinc-800 shrink-0 flex items-center justify-center border border-zinc-300 dark:border-zinc-700">
               {activePerson?.coverFaceId ? <img src={faceThumbUrl(activePerson.coverFaceId)} alt={activePerson.displayName} className="w-full h-full object-cover" /> : <User className="w-5 h-5 text-zinc-400" />}
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               {renamingId === activePersonId ? (
-                <form onSubmit={(e) => { e.preventDefault(); void saveRename(activePersonId); }} className="flex items-center gap-1.5">
-                  <input autoFocus value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder="输入姓名，如 妈妈、小明..." className="px-2.5 py-1 rounded-lg text-xs bg-white dark:bg-zinc-800 border border-blue-500 outline-none" />
+                <form onSubmit={(e) => { e.preventDefault(); void saveRename(activePersonId); }} className="flex flex-wrap items-center gap-1.5 [&_button]:min-h-11">
+                  <input autoFocus value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder="输入姓名" className="tool-field flex-1 basis-28" />
                   <button type="submit" className="px-2.5 py-1 rounded-lg text-xs bg-blue-600 text-white">保存</button>
                   <button type="button" onClick={() => setRenamingId(null)} className="px-2 py-1 rounded-lg text-xs text-zinc-500">取消</button>
                 </form>
@@ -130,31 +135,46 @@ export const PeopleView: React.FC<{
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-semibold truncate">{activePerson?.displayName ?? `人物 #${activePersonId}`}</span>
                   {!readOnly && (
-                    <button type="button" onClick={() => { setRenamingId(activePersonId); setRenameDraft(activePerson?.name ?? ''); }} className="p-1 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500" title="修改姓名">
+                    <button type="button" onClick={() => { setRenamingId(activePersonId); setRenameDraft(activePerson?.name ?? ''); }} className="tool-icon" title="修改姓名">
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                   )}
                 </div>
               )}
-              {activePerson && <div className="text-[11px] text-zinc-500">共出现于 {activePerson.mediaCount} 张照片（可在底部/搜索框按姓名直接搜到）</div>}
+              {activePerson && <div className="tool-muted">{activePerson.mediaCount} 张照片 · {activePerson.faceCount} 张人脸</div>}
             </div>
           </div>
 
           {activePerson && !readOnly && (
-            <button
-              type="button"
-              onClick={() => void withNotify(async () => {
-                await api.updatePerson(activePerson.id, { isHidden: !activePerson.isHidden });
-                await loadPeople();
-                onRefreshAiStatus();
-                if (!activePerson.isHidden) { onSelectPerson(null); onNotify('已隐藏该人物'); }
-              }, '更新人物失败')}
-              className="px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center gap-1"
-            >
-              {activePerson.isHidden ? <><Eye className="w-3.5 h-3.5" /> 取消隐藏</> : <><EyeOff className="w-3.5 h-3.5" /> 隐藏人物</>}
-            </button>
+            <div className="ml-auto flex items-center gap-2">
+              <button type="button" className="tool-primary" disabled={busy}
+                onClick={() => setToolDialog({ kind: 'correctFaces' })}><ScanFace />人物纠错</button>
+              <button
+                type="button"
+                onClick={() => void withNotify(async () => {
+                  await api.updatePerson(activePerson.id, { isHidden: !activePerson.isHidden });
+                  await loadPeople();
+                  onRefreshAiStatus();
+                  if (!activePerson.isHidden) { onSelectPerson(null); onNotify('已隐藏该人物'); }
+                }, '更新人物失败')}
+                className="tool-btn" disabled={busy}
+              >
+                {activePerson.isHidden ? <><Eye className="w-3.5 h-3.5" /> 取消隐藏</> : <><EyeOff className="w-3.5 h-3.5" /> 隐藏人物</>}
+              </button>
+            </div>
           )}
         </div>
+
+        {activePerson && !readOnly && toolDialog?.kind === 'correctFaces' && (
+          <FaceCorrectionModal key={activePerson.id} person={activePerson} onSaved={(message, emptied) => {
+            setToolDialog(null);
+            onClearSelection?.();
+            if (emptied) onSelectPerson(null);
+            triggerReload();
+            onRefreshAiStatus();
+            onNotify(message);
+          }} />
+        )}
 
         <VirtualTimeline
           filter={{ ...baseFilter, personId: activePersonId }} density={density} reloadToken={reloadToken}

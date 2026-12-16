@@ -118,6 +118,7 @@ export const AppMainContent: React.FC = () => {
       ) : nav.section === 'people' ? (
         <LazyView label="正在加载人物相册...">
           <PeopleView
+            key={scope}
             {...commonGridProps} baseFilter={nav.baseFilter} aiStatus={catalog.aiStatus}
             activePersonId={nav.activePersonId} onSelectPerson={nav.setActivePersonId}
             onOpenAiModal={() => ov.openSettings('ai')} onNotify={catalog.showToast}

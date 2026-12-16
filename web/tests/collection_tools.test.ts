@@ -5,7 +5,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MediaTile } from '../src/components/timeline/MediaTile';
 import { cropArea } from '../src/lib/adjustPreview';
-import { familyReadKey, lastSeen, markSeen, pendingItems } from '../src/lib/family';
+import { api, ApiHttpError } from '../src/lib/api';
+import { family, familyReadKey, lastSeen, markSeen, pendingItems } from '../src/lib/family';
 import { overviewTotals, periodFilter } from '../src/lib/insights';
 import {
   defaults, encodeEntry, initialAdjustments, orderedSections, pinDigest, pullReplica, reviewConflict, sections,
@@ -27,6 +28,36 @@ test('single choice exposes only the open action while a multi-select tile still
   const multi = renderToStaticMarkup(createElement(MediaTile, { ...tile, selectionMode: true, isSelected: true, onSelect: () => {} }));
   assert.match(multi, /aria-pressed="true"/);
   assert.match(multi, /aria-label="选择 湖畔.jpg"/);
+});
+
+test('faces on one photo stay distinct when paging, reassigning, splitting and setting the cover', async t => {
+  const requests: [string, string, unknown][] = [];
+  const faces = [{ id: 13, mediaId: 7 }, { id: 21, mediaId: 7 }];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push([url, init.method ?? 'GET', init.body ? JSON.parse(String(init.body)) : null]);
+    return Response.json(init.method ? { moved: 2, personId: 8 } : { faces, more: false });
+  });
+  const result = await api.personFaces(3, 11);
+  await api.updatePerson(3, { coverFaceId: result.faces[0].id });
+  await api.moveFaces(3, [result.faces[1].id], { targetPersonId: 8 });
+  await api.moveFaces(3, result.faces.map(f => f.id), { newPersonName: '晚风' });
+  assert.deepEqual(requests, [
+    ['/api/people/3/faces?after=11', 'GET', null],
+    ['/api/people/3', 'PATCH', { coverFaceId: 13 }],
+    ['/api/people/3/move', 'POST', { faceIds: [21], targetPersonId: 8 }],
+    ['/api/people/3/move', 'POST', { faceIds: [13, 21], newPersonName: '晚风' }],
+  ]);
+});
+
+test('permission changes and stale corrections surface the server error without retrying writes', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async (url: string) => url.startsWith('/api/people/')
+    ? Response.json({ error: '人物记录已变化' }, { status: 409 })
+    : Response.json({ error: '没有添加权限' }, { status: 403 }));
+  await assert.rejects(api.moveFaces(3, [13, 21], { targetPersonId: 8 }),
+    err => err instanceof ApiHttpError && err.status === 409 && err.message === '人物记录已变化');
+  await assert.rejects(family.add(2, [42]),
+    err => err instanceof ApiHttpError && err.status === 403 && err.message === '没有添加权限');
+  assert.equal(request.mock.callCount(), 2);
 });
 
 test('family selection skips existing items and preserves the first occurrence in selection order', () => {

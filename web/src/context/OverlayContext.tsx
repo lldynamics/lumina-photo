@@ -27,7 +27,7 @@ import { useNavigation } from './NavigationContext';
 import { useSelectionActions } from './SelectionContext';
 
 type ToolDialog =
-  | { kind: 'addSelection' | 'createFamily' | 'members' | 'addPhotos' | 'syncPicker' | 'syncLayout' }
+  | { kind: 'addSelection' | 'createFamily' | 'members' | 'addPhotos' | 'correctFaces' | 'syncPicker' | 'syncLayout' }
   | { kind: 'discussion'; mediaId: number }
   | { kind: 'syncItem'; item: MediaItem; tab?: 'review' | 'progress' | 'adjust' | 'wall' }
   | { kind: 'visit'; label: string; filter: MediaFilterParams };
