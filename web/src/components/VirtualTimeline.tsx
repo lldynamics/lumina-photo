@@ -1319,12 +1319,14 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     return fullLayout.buckets.slice(skeletonViewport.visibleBuckets.startBucket, skeletonViewport.visibleBuckets.endBucket);
   }, [isFullSkeletonMode, fullLayout, skeletonViewport]);
 
-  const showScrubberRail = !isYearView && buckets.length > 2;
+  // A search keyboard can leave only a few pixels for the embedded timeline.
+  const roomForOverlays = viewportHeight >= 144;
+  const showScrubberRail = roomForOverlays && !isYearView && buckets.length > 2;
   const showMobileScrubber = showScrubberRail && totalCanvasHeight > viewportHeight * 1.25;
 
   return (
-    <div className="relative flex-1 min-h-0 flex">
-      {!isYearView && activeBucketOverlay && (
+    <div className="relative flex-1 min-h-0 flex overflow-clip">
+      {roomForOverlays && !isYearView && activeBucketOverlay && (
         <TimelineDateOverlay
           visible={activeBucketOverlay.headerPassed}
           activeBucket={activeBucketOverlay.bucket}
@@ -1460,7 +1462,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
         setMobileThumbVisible={setMobileThumbVisible}
         jumpToRailPosition={jumpToRailPosition}
         resolveRailLabel={resolveRailLabel}
-        showGranularityBar={!loadingIndex && !indexError && buckets.length > 0}
+        showGranularityBar={roomForOverlays && !loadingIndex && !indexError && buckets.length > 0}
         activeGranularity={activeGranularity}
         onSwitchGranularity={handleSwitchGranularity}
       />

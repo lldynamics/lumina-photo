@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Album, CalendarClock, CheckCircle2, CheckSquare, Columns2, Download, FolderInput,
-  Heart, HeartOff, Layers, Menu, RefreshCw, RotateCcw, Search,
+  Heart, HeartHandshake, HeartOff, Layers, Menu, RefreshCw, RotateCcw, Search,
   Share2, SlidersHorizontal, Sparkles, Star, Tag, Trash2, Upload, X,
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
@@ -76,6 +76,9 @@ export const TopBar: React.FC = () => {
     () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? catalog.folderTrees[0] ?? null,
     [catalog.folderTrees],
   );
+
+  // Collection tools provide their own heading, filters and actions.
+  if (nav.section === 'family') return null;
 
   if (selectedCount > 0 || mobileSelectMode) {
     return (
@@ -174,6 +177,9 @@ export const TopBar: React.FC = () => {
                   <Columns2 className="w-3.5 h-3.5 text-blue-500" />并排对比
                 </button>
               )}
+              <button type="button" disabled={batchBusy} onClick={() => ov.setToolDialog({ kind: 'addSelection' })} className={ACTION_BTN}>
+                <HeartHandshake className="w-3.5 h-3.5 text-rose-500" />加入家庭相册
+              </button>
               <button type="button" disabled={batchBusy} onClick={ov.openBatchDateSelection} title="批量偏移时区、修改拍摄时间或补充地点" className={ACTION_BTN}>
                 <CalendarClock className="w-3.5 h-3.5 text-sky-500" />修正时间/地点
               </button>

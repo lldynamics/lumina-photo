@@ -4,6 +4,7 @@ export type NavSection =
   | 'all'
   | 'inbox'
   | 'favorites'
+  | 'family'
   | 'folderAlbum'
   | 'album'
   | 'smartAlbum'

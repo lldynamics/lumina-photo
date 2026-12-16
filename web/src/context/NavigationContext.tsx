@@ -40,7 +40,7 @@ const INITIAL_NAV: NavDestination = {
 
 const RESTORABLE_SECTIONS = new Set<NavSection>([
   'all', 'inbox', 'favorites', 'folderAlbum', 'album', 'smartAlbum',
-  'map', 'people', 'storage', 'tag', 'duplicates', 'trash',
+  'map', 'people', 'storage', 'tag', 'duplicates', 'trash', 'family',
 ]);
 
 function readInitialNavFromHistory(): NavDestination {
@@ -157,6 +157,7 @@ function useNavigationController() {
       selectFolderAlbum: (libraryId: number, folderPath: string) =>
         navigate('folderAlbum', { activeFolder: { libraryId, folderPath } }),
       selectAlbum: (albumId: number) => navigate('album', { activeAlbumId: albumId }),
+      selectFamily: (albumId: number | null) => navigate('family', { activeAlbumId: albumId }),
       selectSmartAlbum,
       selectTag: (tagPath: string) => navigate('tag', { activeTagPath: tagPath }),
       jumpToPerson: (personId: number) => navigate('people', { activePersonId: personId }),
@@ -341,6 +342,7 @@ function useNavigationController() {
       case 'duplicates': return '重复与相似挑片';
       case 'map': return '足迹地图';
       case 'people': return '人物相册';
+      case 'family': return '家庭相册';
       case 'semantic': return 'AI 语义搜图';
       case 'storage': return '空间与大文件';
       case 'trash': return '回收站';
@@ -373,7 +375,7 @@ function useNavigationController() {
   }, [nav.section, nav.activeFolder, catalog.folderTrees, currentFolderInfo]);
 
   const showOnboarding = catalog.librariesLoaded && catalog.libraries.length === 0 &&
-    !['trash', 'duplicates', 'map', 'storage', 'people', 'semantic'].includes(nav.section);
+    !['trash', 'duplicates', 'map', 'storage', 'people', 'semantic', 'family'].includes(nav.section);
 
   return useMemo(() => ({
     ...nav, ...actions,

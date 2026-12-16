@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Camera, ChevronDown, ChevronRight, Clock, CopyCheck, Download, Film, Heart,
+  Camera, ChevronDown, ChevronRight, Clock, CopyCheck, Download, Film, Heart, HeartHandshake,
   Image as ImageIcon, Inbox, MapPin, Pencil, PieChart, Plus, Smartphone,
   Sparkles, Star, Trash2, Upload, Users, X,
 } from 'lucide-react';
@@ -135,7 +135,7 @@ export const Sidebar: React.FC = () => {
             <Upload className="w-3.5 h-3.5" />导入照片(查重)
           </button>
         )}
-        {nav.totalCount > 0 && <button
+        {nav.totalCount > 0 && nav.section !== 'family' && <button
           type="button" onClick={() => { ov.openExportForCurrentView(); onCloseMobile(); }}
           className={`sm:hidden ${catalog.canEdit ? 'px-3' : 'flex-1 justify-center'} py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center gap-1 transition-colors`}
         >
@@ -148,6 +148,7 @@ export const Sidebar: React.FC = () => {
           {renderNavBtn('all', '全部照片', <ImageIcon className="w-4 h-4" />, stats ? { text: stats.totalMedia.toLocaleString() } : undefined)}
           {renderNavBtn('inbox', '待整理收件箱', <Inbox className="w-4 h-4" />, stats && stats.inboxCount > 0 ? { text: stats.inboxCount.toLocaleString(), pill: true } : undefined)}
           {renderNavBtn('favorites', '我的收藏', <Heart className="w-4 h-4" />, stats && stats.favoriteCount > 0 ? { text: stats.favoriteCount } : undefined)}
+          {renderNavBtn('family', '家庭相册', <HeartHandshake className="w-4 h-4" />)}
 
           <button
             type="button" aria-expanded={toolsExpanded} onClick={() => setToolsExpanded((v) => !v)}

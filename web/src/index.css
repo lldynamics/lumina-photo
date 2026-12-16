@@ -105,6 +105,61 @@
   }
 }
 
+@layer components {
+  .tool-btn, .tool-primary, .tool-icon {
+    @apply inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl text-sm font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed;
+  }
+  .tool-icon {
+    @apply min-w-11 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800;
+  }
+  .tool-btn {
+    @apply px-3 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700;
+  }
+  .tool-primary {
+    @apply px-3.5 bg-blue-600 text-white hover:bg-blue-700;
+  }
+  :is(.tool-btn, .tool-icon, .tool-primary) > svg {
+    @apply size-[1.125rem] shrink-0;
+  }
+  .tool-field {
+    @apply min-w-0 min-h-11 px-3 rounded-xl text-sm bg-zinc-100 dark:bg-zinc-800 focus:outline-2 focus:outline-blue-500;
+  }
+  .tool-card {
+    @apply min-w-0 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800;
+  }
+  .tool-muted {
+    @apply text-xs leading-relaxed text-zinc-500 dark:text-zinc-400;
+  }
+  .tool-tabs {
+    @apply flex items-center gap-1 rounded-xl p-1 bg-zinc-100 dark:bg-zinc-800;
+  }
+  .tool-tabs > button {
+    @apply min-h-11 flex-1 flex items-center justify-center gap-1.5 rounded-lg px-1 text-sm text-zinc-600 dark:text-zinc-300;
+  }
+  .tool-tabs > button[aria-pressed=true] {
+    @apply bg-white dark:bg-zinc-700 font-medium text-blue-700 dark:text-blue-200 shadow-xs;
+  }
+}
+
+.collection-dialog {
+  top: var(--visible-top, 0px);
+  bottom: auto;
+  height: var(--visible-height, 100dvh);
+}
+
+/* A tool window stays fully on one panel if a physical hinge splits it. */
+@media (horizontal-viewport-segments: 2) {
+  .collection-dialog {
+    padding-left: calc(env(viewport-segment-left 1 0) + 0.5rem);
+    padding-right: max(0.5rem, env(safe-area-inset-right));
+  }
+}
+@media (vertical-viewport-segments: 2) {
+  .collection-dialog {
+    padding-top: min(env(viewport-segment-top 0 1), max(0px, var(--visible-height, 100dvh) - 20rem));
+  }
+}
+
 /* iOS Safari keeps its focus zoom after login, clipping the next screen.
    Keep text entry at the native size without disabling pinch zoom. */
 @supports (-webkit-touch-callout: none) {

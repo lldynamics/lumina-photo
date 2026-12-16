@@ -9,6 +9,7 @@ import { ErrorBoundary } from '../ErrorBoundary';
 import { FolderPrivacyModal } from '../FolderPrivacyModal';
 
 const BatchDateModal = lazy(() => import('../BatchDateModal').then((m) => ({ default: m.BatchDateModal })));
+const AddSelectionModal = lazy(() => import('../family/AddSelectionModal'));
 const CompareModal = lazy(() => import('../CompareModal').then((m) => ({ default: m.CompareModal })));
 const ExportModal = lazy(() => import('../ExportModal').then((m) => ({ default: m.ExportModal })));
 const FolderPickerModal = lazy(() => import('../FolderPickerModal').then((m) => ({ default: m.FolderPickerModal })));
@@ -20,7 +21,7 @@ const ShareModal = lazy(() => import('../ShareModal').then((m) => ({ default: m.
 const SmartAlbumModal = lazy(() => import('../SmartAlbumModal').then((m) => ({ default: m.SmartAlbumModal })));
 
 const STRUCTURAL_SECTIONS = new Set([
-  'favorites', 'inbox', 'smartAlbum', 'album', 'tag', 'people', 'storage', 'duplicates',
+  'favorites', 'inbox', 'smartAlbum', 'album', 'tag', 'people', 'storage', 'duplicates', 'family',
 ]);
 
 export const AppOverlays: React.FC = () => {
@@ -32,6 +33,11 @@ export const AppOverlays: React.FC = () => {
   return (
     <>
       <Suspense fallback={null}>
+        {ov.toolDialog?.kind === 'addSelection' && catalog.canEdit && (
+          <ErrorBoundary title="家庭相册加载失败" onReset={() => ov.setToolDialog(null)}>
+            <AddSelectionModal />
+          </ErrorBoundary>
+        )}
         {ov.triageOpen && (
           <ErrorBoundary title="快速挑片遇到异常" onReset={() => ov.setTriageOpen(false)}>
             <MobileTriageModal

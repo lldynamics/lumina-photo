@@ -96,6 +96,7 @@ function useCatalogController() {
 
     return {
       triggerReload,
+      dismissToast: () => setToast(null),
       bumpPrivacyRefresh: () => setPrivacyRefreshNonce((n) => n + 1),
       showToast,
       updatePreferences,

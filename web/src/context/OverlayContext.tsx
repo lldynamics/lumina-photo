@@ -26,6 +26,10 @@ import { createAppContext } from './createAppContext';
 import { useNavigation } from './NavigationContext';
 import { useSelectionActions } from './SelectionContext';
 
+type ToolDialog =
+  | { kind: 'addSelection' | 'createFamily' | 'members' | 'addPhotos' }
+  | { kind: 'discussion'; mediaId: number };
+
 function useOverlayController() {
   const catalog = useCatalog();
   const nav = useNavigation();
@@ -43,6 +47,7 @@ function useOverlayController() {
     defaultTarget: ActiveFolderSelection | null; drop?: FileDrop; files?: File[];
   } | null>(null);
   const [triageOpen, setTriageOpen] = useState(false);
+  const [toolDialog, setToolDialog] = useState<ToolDialog | null>(null);
   const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
   const [shareTarget, setShareTarget] = useState<AppShareTarget | null>(null);
   const [purgeTarget, setPurgeTarget] = useState<number[] | 'all_trashed' | null>(null);
@@ -134,6 +139,7 @@ function useOverlayController() {
       setShareTarget(null);
       setFolderPickerState(null);
       setMobileSelectionSheet(null);
+      setToolDialog(null);
       setContextMenu(null);
       setPurgeTarget(null);
       n.resetNavigation(fullReset);
@@ -206,6 +212,7 @@ function useOverlayController() {
         }),
       openExportForCurrentView: () => {
         const { catalog: cat, nav: n } = latestRef.current;
+        if (n.section === 'family') return;
         if (n.section === 'semantic') {
           const ids = n.semanticResult?.items.map(({ media }) => media.id) ?? [];
           if (!ids.length || n.semanticLoading) return cat.showToast('请先取得搜索结果');
@@ -297,7 +304,11 @@ function useOverlayController() {
     lightboxId !== null || triageOpen || settingsTab !== null || folderPrivacyTarget !== null ||
     importModal !== null || exportTarget !== null || shareTarget !== null || compareItems !== null ||
     batchDateState !== null || smartAlbumModalState !== null || folderPickerState !== null ||
-    purgeTarget !== null || mobileSelectionSheet !== null;
+    purgeTarget !== null || mobileSelectionSheet !== null || toolDialog !== null;
+
+  // Never carry photos or pending choices between accounts or privacy scopes.
+  const toolScope = JSON.stringify([catalog.authStatus?.currentUser, catalog.privacyRefreshNonce]);
+  useEffect(() => { setToolDialog(null); }, [toolScope]);
 
   const launchHandledRef = useRef(false);
   useEffect(() => {
@@ -383,6 +394,7 @@ function useOverlayController() {
         setSmartAlbumModalState(null);
         setFolderPickerState(null);
         setMobileSelectionSheet(null);
+        setToolDialog(null);
         setPurgeTarget(null);
         setContextMenu(null);
         nav.setMobileMenuOpen(false);
@@ -434,12 +446,13 @@ function useOverlayController() {
     purgeTarget, setPurgeTarget, compareItems, setCompareItems,
     batchDateState, setBatchDateState, smartAlbumModalState, setSmartAlbumModalState,
     folderPickerState, setFolderPickerState, mobileSelectionSheet, setMobileSelectionSheet,
+    toolDialog, setToolDialog,
     contextMenu, setContextMenu, contextMenuView,
     sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   }), [
     actions, lightboxId, lightboxItems, lightboxBoundaryEnabled, lightboxInitialCrop, revealMedia,
     settingsTab, folderPrivacyTarget, importModal, triageOpen, exportTarget, shareTarget, purgeTarget,
-    compareItems, batchDateState, smartAlbumModalState, folderPickerState, mobileSelectionSheet,
+    compareItems, batchDateState, smartAlbumModalState, folderPickerState, mobileSelectionSheet, toolDialog,
     contextMenu, contextMenuView, sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   ]);
 }

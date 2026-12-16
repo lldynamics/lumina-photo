@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Album, CalendarClock, CheckCircle2, Columns2, Download, FolderInput,
-  Heart, HeartOff, Loader2, MoreHorizontal, RotateCcw, Share, Share2, Sparkles, Star, Tag, Trash2, X,
+  Heart, HeartHandshake, HeartOff, Loader2, MoreHorizontal, RotateCcw, Share, Share2, Sparkles, Star, Tag, Trash2, X,
 } from 'lucide-react';
 import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useCatalog } from '../context/CatalogContext';
@@ -237,6 +237,11 @@ export const MobileSelectionBar: React.FC = () => {
                     <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Star className="w-3.5 h-3.5 text-amber-500" />批量评分</div>
                     <RatingPicker variant="grid" onSelectRating={(rating) => { setSheet(null); void sel.handleBatchAction('rate', { rating }); }} />
                   </div>
+
+                  <button type="button" onClick={() => { setSheet(null); ov.setToolDialog({ kind: 'addSelection' }); }}
+                    className="flex items-center justify-center gap-2 w-full min-h-11 rounded-xl bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
+                    <HeartHandshake className="size-4" />加入家庭相册
+                  </button>
 
                   {flatAlbums.length > 0 && (
                     <div className="space-y-1.5">
