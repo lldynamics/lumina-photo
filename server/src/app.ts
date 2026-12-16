@@ -31,6 +31,7 @@ import {
 import { UnsafePathError } from './media/osTrash.js';
 import type { ScanManager } from './media/scanner.js';
 import { registerAiRoutes } from './routes/ai.js';
+import { registerFamilyAlbums } from './routes/familyAlbums.js';
 import { registerAlbumRoutes } from './routes/albums.js';
 import {
   configureAdminCredential,
@@ -420,6 +421,7 @@ export async function buildApp(
   }, importTargetStillCurrent);
   registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds);
   registerAlbumRoutes(app, db);
+  registerFamilyAlbums(app, db);
   registerSmartAlbumRoutes(app, db);
   registerTagRoutes(app, db);
 

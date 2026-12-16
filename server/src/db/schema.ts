@@ -210,6 +210,33 @@ export function initSchema(db: DatabaseSync): void {
       );
       CREATE TABLE IF NOT EXISTS live_fingerprints (media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, motion_hash TEXT NOT NULL, mtime_ms REAL NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_live_fingerprints_motion_hash ON live_fingerprints(motion_hash);
+      CREATE TABLE IF NOT EXISTS family_albums (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, owner INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS family_owner ON family_albums(owner);
+      CREATE TABLE IF NOT EXISTS family_roles (
+        album INTEGER NOT NULL REFERENCES family_albums(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('read','add')), PRIMARY KEY(album,user_id)
+      );
+      CREATE INDEX IF NOT EXISTS family_user ON family_roles(user_id);
+      CREATE TABLE IF NOT EXISTS family_items (
+        album INTEGER NOT NULL REFERENCES family_albums(id) ON DELETE CASCADE,
+        media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, PRIMARY KEY(album,media_id)
+      );
+      CREATE INDEX IF NOT EXISTS family_media ON family_items(media_id);
+      CREATE TABLE IF NOT EXISTS family_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, album INTEGER NOT NULL, media_id INTEGER NOT NULL,
+        actor INTEGER NOT NULL, created_ms INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('add','like','comment','cover')),
+        message TEXT, FOREIGN KEY(album,media_id) REFERENCES family_items(album,media_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS family_events_album ON family_events(album,id DESC);
+      CREATE INDEX IF NOT EXISTS family_events_item ON family_events(album,media_id,id DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS family_like ON family_events(album,media_id,actor) WHERE kind='like';
+      CREATE TABLE IF NOT EXISTS family_covers (
+        album INTEGER PRIMARY KEY, media_id INTEGER NOT NULL,
+        FOREIGN KEY(album,media_id) REFERENCES family_items(album,media_id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS transfer_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at INTEGER NOT NULL, source TEXT NOT NULL,
         device_id TEXT NOT NULL, device_name TEXT NOT NULL, user_id INTEGER, user_name TEXT NOT NULL,
