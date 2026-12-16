@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { api } from '../src/lib/api';
 import { filterAndDedupeFiles } from '../src/lib/mediaFormats';
 import {
-  clearAllUploadReceipts, orderedUploadSteps, planUploadItems, resolveBatchResults, reviewUploadDestinations, runUploadQueue,
+  clearAllUploadReceipts, orderedUploadSteps, planUploadItems, resolveBatchResults, reviewUploadDestinations, runUploadQueue, uploadConcurrency,
   withLiveCompanions,
 } from '../src/lib/uploadEngine';
 import {
@@ -72,6 +72,12 @@ const run = (files: File[], previewOnly = false) => runUploadQueue({
 });
 
 describe('Upload planning, recovery and item receipts', () => {
+  it('backs off for limited devices and slow networks', () => {
+    assert.deepEqual(uploadConcurrency({ hardwareConcurrency: 2 }), { hash: 2, chunks: 2 });
+    assert.deepEqual(uploadConcurrency({ connection: { saveData: true } }), { hash: 6, chunks: 1 });
+    assert.deepEqual(uploadConcurrency(), { hash: 6, chunks: 3 });
+  });
+
   it('pauses only a single active video, retains its chunks and continues the next photo', async t => {
     const video = create('first.mp4');
     const photo = create('next.jpg');

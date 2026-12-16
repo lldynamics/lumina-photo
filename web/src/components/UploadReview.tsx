@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { SearchCheck } from 'lucide-react';
+import { Album, SearchCheck } from 'lucide-react';
+import { useCatalog } from '../context/CatalogContext';
 import { useUploadQueue } from '../context/UploadQueueContext';
+import { api } from '../lib/api';
 import { sourceKey } from '../lib/fileDrop';
-import type { FlatFolderOption } from '../lib/folderTree';
+import type { FlatAlbumOption, FlatFolderOption } from '../lib/folderTree';
 import { formatBytes } from '../lib/format';
 import { extractRelativeDir } from '../lib/mediaFormats';
 import type { ImportResult, IngestStructureMode } from '../lib/types';
 import { reviewUploadDestinations, runUploadQueue } from '../lib/uploadEngine';
-import { BTN_SECONDARY, Notice } from './shared/ui';
+import { BTN_SECONDARY, INPUT_CLS, Notice } from './shared/ui';
 
 function previewPath(file: File, folder: FlatFolderOption, mode: IngestStructureMode) {
   const sub = mode === 'by_month' ? 'YYYY/YYYY-MM' : mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '';
@@ -24,7 +26,7 @@ type Review = {
   conflicts: string[] | null;
 };
 
-export function UploadReview({ folder }: { folder: FlatFolderOption }) {
+export function UploadReview({ folder, albums }: { folder: FlatFolderOption; albums: FlatAlbumOption[] }) {
   const { pendingFiles, heldFiles, structureMode, skipDuplicates, holdNameConflicts, selecting } = useUploadQueue();
   const files = useMemo(() => pendingFiles.filter(f => !heldFiles.has(f)), [pendingFiles, heldFiles]);
   const [review, setReview] = useState<Review | null>(null);
@@ -120,8 +122,52 @@ export function UploadReview({ folder }: { folder: FlatFolderOption }) {
             </Notice>
           ) : <div>未发现同名冲突</div>}
           <div className="text-zinc-500">预检只发送指纹与文件信息。上传时会重新核对目标路径和可用空间。</div>
+          <AddDuplicatesToAlbum result={review.result} albums={albums} />
         </div>
       )}
     </section>
+  );
+}
+
+export function AddDuplicatesToAlbum({ result, albums }: {
+  result: ImportResult; albums: FlatAlbumOption[];
+}) {
+  const { assignAlbumId } = useUploadQueue();
+  const { refreshCatalog } = useCatalog();
+  const [albumId, setAlbumId] = useState(assignAlbumId);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const ids = useMemo(() => Array.from(new Set(result.duplicates.map(item => item.existingMediaId).filter(id => id > 0))), [result]);
+  if (!ids.length || !albums.length) return null;
+  const add = async () => {
+    if (!albumId || busy) return;
+    setBusy(true);
+    let done = 0;
+    try {
+      for (let start = 0; start < ids.length; start += 200) {
+        const batch = ids.slice(start, start + 200);
+        await api.addAlbumMedia(albumId, batch);
+        done += batch.length;
+      }
+      setMessage(`${done} 项已加入精选集`);
+    } catch (err) {
+      setMessage(`已处理 ${done} 项，${(err as Error).message}。可再次添加，已加入的项目会跳过。`);
+    } finally {
+      if (done) refreshCatalog('albums');
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-wrap gap-2 items-center text-xs">
+      <select aria-label="已存在照片的目标精选集" className={`${INPUT_CLS} flex-1 min-w-32`} value={albumId ?? ''} disabled={busy}
+        onChange={e => { setAlbumId(Number(e.target.value) || null); setMessage(''); }}>
+        <option value="">选择精选集</option>
+        {albums.map(album => <option key={album.id} value={album.id}>{album.label}</option>)}
+      </select>
+      <button type="button" className={BTN_SECONDARY} disabled={busy || !albumId} onClick={() => void add()}>
+        <Album className="size-3.5 mr-1 inline" />{busy ? '正在添加…' : `将图库已有的 ${ids.length} 项加入精选集`}
+      </button>
+      {message && <div className="w-full" role="status">{message}</div>}
+    </div>
   );
 }

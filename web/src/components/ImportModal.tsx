@@ -26,7 +26,7 @@ import { planUploadItems, summarizeUploadFiles, type UploadPhase } from '../lib/
 import { HostDirBrowser } from './shared/HostDirBrowser';
 import { ModalShell } from './shared/ModalShell';
 import TransferHistoryPanel from './TransferHistoryPanel';
-import { UploadReview } from './UploadReview';
+import { AddDuplicatesToAlbum, UploadReview } from './UploadReview';
 import {
   BTN_PRIMARY, BTN_SECONDARY, EmptyState, Field, FolderSelect, INPUT_CLS, Notice, UnderlineTabs,
 } from './shared/ui';
@@ -353,6 +353,7 @@ export const ImportModal: React.FC<{
           )}
         </div>
       )}
+      <AddDuplicatesToAlbum result={res} albums={flatAlbums} />
       {res.errors.length > 0 && (
         <UploadPage items={res.errors}>{(errors) => (
           <div className="text-[11px] text-rose-600 dark:text-rose-400 space-y-0.5 max-h-28 overflow-y-auto">
@@ -843,7 +844,7 @@ export const ImportModal: React.FC<{
                   </select>
                 </Field>
                 {renderPostAssignPanel(q.uploading)}
-                {!q.uploading && targetOption && q.pendingFiles.length > 0 && <UploadReview folder={targetOption} />}
+                {!q.uploading && targetOption && q.pendingFiles.length > 0 && <UploadReview folder={targetOption} albums={flatAlbums} />}
 
                 {q.paused && !q.uploading && activeCount > 0 && (
                   <Notice tone="info" className="rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">

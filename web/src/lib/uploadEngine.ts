@@ -27,6 +27,16 @@ const PRECHECK_API_BATCH = 100;
 const RECEIPT_PREFIX = 'lumina.upload.v2.';
 const RECEIPT_TTL_MS = 48 * 3600_000;
 
+export function uploadConcurrency(device?: {
+  hardwareConcurrency?: number;
+  deviceMemory?: number;
+  connection?: { saveData?: boolean; effectiveType?: string };
+}) {
+  const limited = (device?.hardwareConcurrency ?? 8) <= 2 || (device?.deviceMemory ?? 8) <= 2;
+  const slow = device?.connection?.saveData || /^(slow-)?2g$/.test(device?.connection?.effectiveType ?? '');
+  return { hash: limited ? 2 : PRECHECK_HASH_CONCURRENCY, chunks: slow ? 1 : limited ? 2 : CHUNK_UPLOAD_CONCURRENCY };
+}
+
 export type UploadPhase = 'precheck' | 'hashing' | 'uploading' | 'processing';
 
 export interface UploadProgressState {
@@ -550,6 +560,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
   } = params;
 
   const organizeByMonth = structureMode === 'by_month';
+  const concurrency = uploadConcurrency(typeof navigator === 'undefined' ? undefined : navigator);
   const planned = planUploadItems(files);
   let regularUnits = planned.regularUnits;
   let chunkUnits = planned.chunkUnits;
@@ -683,7 +694,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         try {
           // 0a. Compute quick hashes concurrently (6-way)
           let hashedCount = 0;
-          await runPool(allUnits, PRECHECK_HASH_CONCURRENCY, signal, async (unit) => {
+          await runPool(allUnits, concurrency.hash, signal, async (unit) => {
             const primary = unit.files[0];
             const live = unit.kind === 'live' ? unit.files[1] : null;
             let quickHash: string;
@@ -1151,7 +1162,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           };
           emitChunkProgress(true);
 
-          await runPool(missingChunks, CHUNK_UPLOAD_CONCURRENCY, signal, async (chunk) => {
+          await runPool(missingChunks, concurrency.chunks, signal, async (chunk) => {
             const chunkBlob = file.slice(chunk.start, chunk.end);
             let lastErr: unknown = null;
             for (let attempt = 0; attempt < 4; attempt++) {
