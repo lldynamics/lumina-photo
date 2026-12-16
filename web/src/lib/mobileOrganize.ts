@@ -173,7 +173,7 @@ export function expandSelectionRange(
 
 export interface PwaLaunchAction {
   section: 'all' | 'inbox' | 'favorites' | 'folderAlbum' | null;
-  action: 'import' | 'triage' | 'share-target' | null;
+  action: 'import' | 'triage' | 'share-target' | 'updates' | null;
 }
 
 const ALLOWED_LAUNCH_SECTIONS = new Set(['all', 'inbox', 'favorites', 'folderAlbum']);
@@ -190,7 +190,7 @@ export function parsePwaLaunchAction(search: string): PwaLaunchAction {
       ? (rawSection as PwaLaunchAction['section'])
       : null;
     const action =
-      rawAction === 'import' || rawAction === 'triage' || rawAction === 'share-target'
+      rawAction === 'import' || rawAction === 'triage' || rawAction === 'share-target' || rawAction === 'updates'
         ? rawAction
         : null;
     return { section, action };

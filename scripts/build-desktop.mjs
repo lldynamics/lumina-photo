@@ -91,6 +91,7 @@ function computeDesktopFingerprint(projectDir, platform) {
     'package.json',
     'web/public/icon.svg',
     'desktop/macos/LuminaTray.swift',
+    'desktop/macos/DesktopUpdate.swift',
     'desktop/linux/lumina-tray.py',
     'scripts/build-desktop.mjs',
     'scripts/desktop-paths.mjs',
@@ -329,7 +330,7 @@ export async function buildDesktop({
         const trayBin = path.join(macosDir, 'LuminaTray');
         const swiftArgs = ['-O', '-framework', 'AppKit', '-file-prefix-map', `${resolvedProjectDir}=.`];
         if (macosDeploymentTarget) swiftArgs.push('-target', `${process.arch}-apple-macosx${macosDeploymentTarget}`);
-        swiftArgs.push(path.relative(resolvedProjectDir, swiftSrc), '-o', trayBin);
+        swiftArgs.push(path.relative(resolvedProjectDir, swiftSrc), 'desktop/macos/DesktopUpdate.swift', '-o', trayBin);
         execFileSync(swiftcBin, swiftArgs, { cwd: resolvedProjectDir, stdio: 'inherit' });
         fs.chmodSync(trayBin, 0o755);
 

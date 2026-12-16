@@ -5,6 +5,7 @@ import { AiManager } from './ai/aiManager.js';
 import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from './config.js';
 import { assertSqliteFts5, openDatabase } from './db/connection.js';
 import { backfillShortSearchIndex } from './db/mediaFts.js';
+import { initializeDesktopDatabase } from './db/desktopUpgrade.js';
 import { initSchema } from './db/schema.js';
 import { exiftool } from './media/metadata.js';
 import { killActiveVideoProcesses } from './media/videoPipeline.js';
@@ -38,7 +39,11 @@ async function main() {
   ensureDataDirs(cfg);
 
   const db = openDatabase(cfg.dbPath);
-  initSchema(db);
+  if (process.env.LUMINA_BUNDLED_RUNTIME === '1') {
+    await initializeDesktopDatabase(db, cfg.backupsDir);
+  } else {
+    initSchema(db);
+  }
 
   const scanner = new ScanManager(db, cfg);
   const ai = new AiManager(db, cfg);

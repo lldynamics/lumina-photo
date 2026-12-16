@@ -12,7 +12,6 @@ import { isAutostartEnabled, setAutostartEnabled } from './autostart.mjs';
 import { buildDesktop, findExecutableInPath, findMacosSwiftc } from './build-desktop.mjs';
 import { requireSupportedRuntime } from './check-runtime.mjs';
 import { resolveMacosTrayBundle } from './desktop-paths.mjs';
-import { prepareBundledRuntime } from './bundled-runtime.mjs';
 
 const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -379,8 +378,6 @@ async function main() {
   let buildChild = null;
   let serverChild = null;
   let shuttingDown = false;
-  const installController = new AbortController();
-  let runtimePreparation;
   let isRestarting = false;
   let initialOpenDone = false;
   let buildHasRun = false;
@@ -515,6 +512,13 @@ async function main() {
 
     if (action === 'open') {
       if (state.openUrl) openExternalTarget(state.openUrl);
+      return;
+    }
+
+    if (action === 'updates' && state.status === 'running' && state.openUrl) {
+      const url = new URL(state.openUrl);
+      url.searchParams.set('action', 'updates');
+      openExternalTarget(url.href);
       return;
     }
 
@@ -735,31 +739,19 @@ async function main() {
     state.error = null;
     pushState();
 
-    let serverProjectDir = PROJECT_DIR;
-    if (opts.bundledRuntime) {
-      state.status = 'building';
-      pushState();
-      runtimePreparation = prepareBundledRuntime(PROJECT_DIR, dataDir, {
-        signal: installController.signal,
-        onOutput: writeLog,
-      }).finally(() => { runtimePreparation = undefined; });
-      serverProjectDir = await runtimePreparation;
-    } else {
-      await ensureBuiltIfNeeded();
-    }
-
+    if (!opts.bundledRuntime) await ensureBuiltIfNeeded();
     if (shuttingDown) return;
 
-    const serverEntry = path.join(serverProjectDir, 'server', 'dist', 'index.js');
+    const serverEntry = SERVER_ENTRY;
     if (!fs.existsSync(serverEntry)) {
       throw new Error(`找不到编译后的服务端入口: ${serverEntry}`);
     }
 
     let stderrTail = '';
     const child = fork(serverEntry, [], {
-      cwd: serverProjectDir,
+      cwd: PROJECT_DIR,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: process.env,
+      env: { ...process.env, LUMINA_DATA_DIR: dataDir, LUMINA_BUNDLED_RUNTIME: opts.bundledRuntime ? '1' : '0' },
     });
     serverChild = child;
 
@@ -841,7 +833,7 @@ async function main() {
   };
 
   const restartServer = async () => {
-    if (shuttingDown || isRestarting || runtimePreparation) return;
+    if (shuttingDown || isRestarting) return;
     isRestarting = true;
     state.status = 'restarting';
     state.error = null;
@@ -876,11 +868,6 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     writeLog(`[supervisor] shutting down (${reason})...\n`);
-    if (runtimePreparation) {
-      installController.abort();
-      await runtimePreparation.catch(() => {});
-    }
-
     const activeBuild = buildChild;
     if (activeBuild && activeBuild.exitCode === null && activeBuild.signalCode === null) {
       try {

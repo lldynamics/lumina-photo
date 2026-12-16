@@ -390,6 +390,24 @@ export interface ClearCacheResult {
   targets: ClearCacheTarget[];
 }
 
+export interface SoftwareUpdateStatus {
+  version: string;
+  commit: string | null;
+  committedAt: string | null;
+  platform: string;
+  arch: string;
+  installation: 'macos' | 'container' | 'source';
+  release: {
+    version: string;
+    publishedAt: string;
+    checkedAt: string;
+    comparison: 'available' | 'current' | 'ahead' | 'unknown' | 'laterCommit';
+    notes: string;
+    url: string;
+    download: { name: string; url: string; sha256: string | null } | null;
+  } | null;
+}
+
 export interface SystemDiagnostics {
   version: string;
   commit: string | null;

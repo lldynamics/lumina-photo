@@ -626,6 +626,22 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     ].join('\n'));
   });
 
+  it('selects compatible stable releases for the macOS update menu', {
+    skip: process.platform !== 'darwin' || !fs.existsSync('/usr/bin/swiftc'),
+  }, async (t) => {
+    const directory = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-update-tests-'));
+    t.after(() => fsPromises.rm(directory, { recursive: true, force: true }));
+    const executable = path.join(directory, 'desktop-update-tests');
+    const swift = path.join(PROJECT_DIR, 'desktop', 'macos');
+    execFileSync('/usr/bin/swiftc', [
+      '-module-cache-path', path.join(directory, 'modules'),
+      path.join(swift, 'DesktopUpdate.swift'),
+      path.join(swift, 'tests', 'DesktopUpdateTests.swift'),
+      '-o', executable,
+    ]);
+    execFileSync(executable);
+  });
+
   it('builds and reuses the development launcher without replacing the release app', async () => {
     const releaseContents = path.join(fixtureDir, '自己用的一个相册.app', 'Contents');
     const releaseBinary = path.join(releaseContents, 'MacOS', 'LuminaTray');
@@ -744,7 +760,6 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       'scripts/autostart.mjs',
       'scripts/build-desktop.mjs',
       'scripts/desktop-paths.mjs',
-      'scripts/bundled-runtime.mjs',
       'server/src/services/listenerAddress.mjs',
       'server/src/services/windowsDataDirectory.mjs',
     ]) {
@@ -845,6 +860,7 @@ s = mod.TrayState()
 starting = mod.build_menu_spec(s)
 assert starting[0] == ('disabled', '◐ 正在启动相册服务...')
 assert any(item[0] == 'action' and item[2] == 'open' and item[4] is False for item in starting)
+assert ('action', '软件更新…', 'updates', None, False) in starting
 s.apply({
   'status': 'running',
   'port': 3840,
@@ -858,6 +874,7 @@ s.apply({
   'autostart': True,
 })
 running = mod.build_menu_spec(s)
+assert ('action', '软件更新…', 'updates', None, True) in running
 assert running[0] == ('disabled', '● 自己用的一个相册 · 运行中 (端口 3840)')
 assert any(item[0] == 'copy' and '192.168.1.5:3840' in item[1] for item in running)
 assert any(item[0] == 'check' and item[3] is True for item in running)

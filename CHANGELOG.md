@@ -2,7 +2,10 @@
 
 All notable changes to **自己用的一个相册 (Lumina Photo)** will be documented in this file.
 
-## [Unreleased]
+## [1.2.2]
+
+- Added a manual software update panel in Settings for global administrators, including stable release notes, installation guidance and download links for applicable packages.
+- Added an update shortcut in the Linux tray and macOS development launcher. The Mac distribution retains its native update checker, offline runtime and snapshot before database migration.
 
 ### Security
 - **Remote HTTPS Enforcement & Certificate Validation**: Remote access requires HTTPS (`LUMINA_TLS_CERT` / `LUMINA_TLS_KEY` with SAN host/IP verification) by default; plain HTTP stays available on loopback, with explicit opt-in (`LUMINA_ALLOW_INSECURE_LAN=1`) for trusted private tunnels.

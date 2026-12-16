@@ -16,6 +16,7 @@ import type { AutoIngestEvent, AutoIngestManager } from '../media/autoIngest.js'
 import { probeMediaTools } from '../media/videoPipeline.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
 import { diskSpace } from '../services/diskSpace.js';
+import { createUpdateChecker, UpdateCheckError } from '../services/softwareUpdates.js';
 import type { ClearCacheResult, ClearCacheTarget, DirBrowseEntry, DirBrowseResponse, ScanProgressEvent, SystemDiagnostics } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { openSseStream } from './routeUtils.js';
@@ -68,14 +69,16 @@ async function purgeCacheDirectoryFiles(rootDir: string): Promise<{ freedBytes: 
   return { freedBytes, removedFiles };
 }
 
-function readBuildCommit(): string | null {
+function readBuildRevision() {
   try {
     const candidate = path.resolve(__sysRoutesDir, '../build-info.json');
-    if (!fs.existsSync(candidate)) return null;
-    const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { commit?: unknown };
-    return typeof parsed.commit === 'string' && parsed.commit.trim() ? parsed.commit.trim() : null;
+    const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+    return {
+      commit: typeof parsed.commit === 'string' && parsed.commit.trim() ? parsed.commit.trim() : null,
+      committedAt: typeof parsed.committedAt === 'string' && Number.isFinite(Date.parse(parsed.committedAt)) ? parsed.committedAt : null,
+    };
   } catch {
-    return null;
+    return { commit: null, committedAt: null };
   }
 }
 
@@ -244,6 +247,26 @@ export function registerSystemRoutes(
     });
   });
 
+  const revision = readBuildRevision();
+  const updates = createUpdateChecker({
+    ...revision, version: cfg.version, platform: process.platform, arch: process.arch,
+    installation: isRunningInContainer() ? 'container'
+      : process.platform === 'darwin' && process.env.LUMINA_BUNDLED_RUNTIME === '1' ? 'macos' : 'source',
+  });
+  app.get('/api/system/updates', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看软件更新')) return;
+    return updates.status();
+  });
+  app.post('/api/system/updates/check', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可检查软件更新')) return;
+    try {
+      return await updates.check();
+    } catch (error) {
+      const message = error instanceof UpdateCheckError ? error.message : '相册服务无法连接 GitHub，请检查网络后重试。';
+      return reply.code(502).send({ error: message });
+    }
+  });
+
   app.get<{ Querystring: { refresh?: string } }>('/api/system/diagnostics', async (req, reply): Promise<SystemDiagnostics | void> => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看运行诊断信息')) return;
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -256,7 +279,7 @@ export function registerSystemRoutes(
     const customTrash = process.env.LUMINA_TRASH_DIR?.trim() || null;
     return {
       version: cfg.version,
-      commit: readBuildCommit(),
+      commit: revision.commit,
       platform: process.platform,
       arch: process.arch,
       nodeVersion: process.version,

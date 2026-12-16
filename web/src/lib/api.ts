@@ -9,7 +9,7 @@ import type {
   LibraryFolderTree, LibraryStats, LocalExportResult, LocalImportPreview, LocalImportProgress, LocationsSummaryResponse, MediaDetail,
   MediaFilterParams, MediaItem, MediaMetadataPatch, MediaType, MemoriesResponse, MoveToFolderResult, NetworkInfo,
   PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgeRequest, PurgeResult,
-  RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum,
+  RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum, SoftwareUpdateStatus,
   StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, TransferPairingRequest, TransferPairingResponse, UserRole,
 } from './types';
 
@@ -136,6 +136,8 @@ export const api = {
   deleteUser: (id: number) => apiDelete<{ ok: boolean }>(`/api/users/${id}`),
 
   getSystemInfo: (signal?: AbortSignal) => apiGet<SystemInfo>('/api/system/info', signal),
+  getSoftwareUpdates: (signal?: AbortSignal) => apiGet<SoftwareUpdateStatus>('/api/system/updates', signal),
+  checkSoftwareUpdates: (signal?: AbortSignal) => apiPost<SoftwareUpdateStatus>('/api/system/updates/check', undefined, signal),
   getSystemDiagnostics: (refresh = false) =>
     apiGet<SystemDiagnostics>(`/api/system/diagnostics${refresh ? '?refresh=1' : ''}`),
   clearSystemCache: (targets: ClearCacheTarget[]) =>
