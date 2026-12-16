@@ -64,6 +64,22 @@ describe('Phase 1B High-Impact I/O, Media Pipeline & Off-Transaction AI Clusteri
     }
   });
 
+  it('keeps replacement worker renames pending when the idle worker closes', async t => {
+    const tmp = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-atomic-idle-'));
+    t.after(() => fsPromises.rm(tmp, { recursive: true, force: true }));
+    const src = path.join(tmp, '调色.xmp');
+    const parked = path.join(tmp, 'parked.xmp');
+    await fsPromises.writeFile(src, 'original edits');
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await atomicFileOps.renameNoReplace(src, parked);
+    // Start the next rename before the old process has delivered its close event.
+    t.mock.timers.tick(10_000);
+    await atomicFileOps.renameNoReplace(parked, src);
+    assert.equal(await fsPromises.readFile(src, 'utf8'), 'original edits');
+    assert.deepEqual(await fsPromises.readdir(tmp), ['调色.xmp']);
+  });
+
   it('previews local imports concurrently with unique-size fast path while detecting library and internal duplicates', async () => {
     const tmp = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-p1b-import-'));
     try {

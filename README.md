@@ -77,6 +77,7 @@ Apple Silicon Mac 可从 [GitHub Releases](https://github.com/lldynamics/lumina-
 ### 从源码启动的环境要求
 - **Node.js 22.16+（22.x）或 24+**，并启用内置 SQLite FTS5。可运行 `node scripts/check-runtime.mjs` 验证当前环境，无需安装 Docker 或外部数据库服务。
 - Linux 还需要带 `ctypes` 的 Python 3，以调用内核的原子文件操作。
+- macOS 优先使用系统 `sips` 解码 RAW。对系统不支持的 DNG，可将 LibRaw 的 `dcraw_emu` 加入启动服务时使用的 `PATH`。全尺寸编辑和导出不会使用内嵌缩略图。
 
 ### 获取源码
 
@@ -176,8 +177,12 @@ npm run build:desktop  # 生成 dist/desktop-dev 下的 macOS 开发版或 Linux
 npm run package:macos -- /path/to/node-distribution  # 从干净提交生成 Apple Silicon 下载包
 npm run desktop:install # 将桌面应用快捷方式安装到 ~/Applications 或 ~/.local/share/applications
 npm test               # 运行全部服务端与前端自动化测试（在本机回归通过后才推送，保持 GitHub Actions 禁用）
+node scripts/check-upload-roundtrip.mjs # 用网页队列、临时图库与真实 multipart 编解码验证重名、部分重试、查重和历史
+(cd server && node --import tsx ../web/benchmarks/upload.mts) # 测量 1 万和 10 万项队列规划、恢复匹配及 10 GiB 合成分片哈希
 npm run benchmark:timeline # 临时生成 10 万条索引，串行测量分桶、编码和中文搜索的中位数及 P95
 npm run benchmark:contention # 在临时图库并发运行照片扫描、缩略图生成、时间线搜索和条目查询
+(cd server && node --import tsx benchmarks/backup-limit.mts) # 独立验证接近 2 GiB 的数据库备份、解压完整性和超限拒绝，临时目录需预留至少 12 GiB
+(cd server && node --import tsx benchmarks/export-large.mts) # 在临时图库生成 100001 份小型 JPEG，分批导出并逐文件比对，运行可能需要数小时
 npm run test:server    # 仅运行服务端单元、性能与安全回归测试
 npm run test:web       # 仅运行前端核心工具单元测试
 npm start              # 启动生产服务并自动显示系统菜单栏 / 托盘图标

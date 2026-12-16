@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { LightboxActions } from '../src/components/lightbox/LightboxActions.tsx';
 import { enqueueMediaEdit, pendingMarks } from '../src/components/lightbox/mediaEdits.ts';
 import { removeFallbackItem, removeFromFallbackPages } from '../src/lib/timelineLayoutEngine.ts';
 import type { TimelineSkeletonData } from '../src/lib/types.ts';
@@ -36,6 +39,14 @@ test('pending toggles and zero ratings remain scoped to the current photo and re
   assert.deepEqual(pendingMarks(item, [...pending, { id: 7, patch: { isFavorite: false, rating: 0 } }]),
     { isFav: false, isOrg: true, rating: 0, savingMeta: true });
   assert.deepEqual(pendingMarks(item, pending.slice(1)), { isFav: false, isOrg: true, rating: 3, savingMeta: false });
+});
+
+test('lightbox rotation is initially inside the collapsed compact actions below the toolbar', () => {
+  const markup = renderToStaticMarkup(createElement(LightboxActions, {
+    children: createElement('button', { title: '旋转' }),
+  }));
+  assert.match(markup, /aria-expanded="false"[^>]*aria-label="更多照片操作"/);
+  assert.match(markup, /role="group"[^>]*class="hidden lg:flex [^"]*max-lg:top-full[^"]*"><button title="旋转"/);
 });
 
 test('fallback removal uses the lightbox day or estimated period even after page eviction', () => {

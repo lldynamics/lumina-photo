@@ -177,8 +177,6 @@ interface AtomicWorkerRequest {
 class PersistentAtomicWorker {
   private child: ChildProcess | null = null;
   private nextId = 1;
-  private stdoutBuf = '';
-  private stderrBuf = '';
   private idleTimer: NodeJS.Timeout | null = null;
   private everSucceeded = false;
   private exitHookRegistered = false;
@@ -224,7 +222,6 @@ class PersistentAtomicWorker {
     }
     const c = this.child;
     this.child = null;
-    this.stdoutBuf = '';
     if (c) {
       try { c.stdin?.destroy(); } catch { /* ignore */ }
       try { c.kill('SIGKILL'); } catch { /* ignore */ }
@@ -252,23 +249,26 @@ class PersistentAtomicWorker {
       process.once('exit', () => this.dispose());
     }
 
-    this.stdoutBuf = '';
-    this.stderrBuf = '';
     const child = spawn(executable, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
     this.child = child;
+    // A retired child can still emit data or close after its replacement starts.
+    // Keep its replies and failures scoped to the requests it received.
+    this.pending = new Map();
+    const pending = this.pending;
+    let stdoutBuf = '', stderrBuf = '';
 
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (this.stderrBuf.length < 4096) this.stderrBuf += chunk.toString();
+      if (stderrBuf.length < 4096) stderrBuf += chunk.toString();
     });
     child.stdout?.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf8');
+      stdoutBuf += chunk.toString('utf8');
       let nl: number;
-      while ((nl = this.stdoutBuf.indexOf('\n')) !== -1) {
-        const line = this.stdoutBuf.slice(0, nl).trim();
-        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
         if (!line) continue;
         let msg: { id?: number; errno?: number } | null = null;
         try {
@@ -277,30 +277,30 @@ class PersistentAtomicWorker {
           continue;
         }
         if (typeof msg?.id !== 'number') continue;
-        const entry = this.pending.get(msg.id);
+        const entry = pending.get(msg.id);
         if (!entry) continue;
-        this.pending.delete(msg.id);
+        pending.delete(msg.id);
         this.everSucceeded = true;
         const errNo = Number(msg.errno ?? 0);
         if (errNo === 0) entry.resolve();
-        else entry.reject(mapErrnoError(errNo, this.stderrBuf));
-        if (this.pending.size === 0) this.scheduleIdleShutdown();
+        else entry.reject(mapErrnoError(errNo, stderrBuf));
+        if (this.child === child && pending.size === 0) this.scheduleIdleShutdown();
       }
     });
 
     const failAll = (reason?: Error) => {
       if (this.child === child) {
         this.child = null;
+        if (this.idleTimer) {
+          clearTimeout(this.idleTimer);
+          this.idleTimer = null;
+        }
       }
-      if (this.idleTimer) {
-        clearTimeout(this.idleTimer);
-        this.idleTimer = null;
-      }
-      const err = reason ?? mapErrnoError(125, this.stderrBuf);
-      for (const entry of this.pending.values()) {
+      const err = reason ?? mapErrnoError(125, stderrBuf);
+      for (const entry of pending.values()) {
         entry.reject(err);
       }
-      this.pending.clear();
+      pending.clear();
     };
     child.once('error', failAll);
     child.once('close', () => failAll());
@@ -316,14 +316,15 @@ class PersistentAtomicWorker {
       this.child && !this.child.killed && this.child.exitCode === null
         ? this.child
         : this.spawnWorker();
+    const pending = this.pending;
     const id = this.nextId++;
     this.setChildRefs(true);
     try {
       await new Promise<void>((resolve, reject) => {
-        this.pending.set(id, { resolve, reject });
+        pending.set(id, { resolve, reject });
         child.stdin?.write(toAsciiJsonLine({ id, ...req }), (err) => {
-          if (err && this.pending.delete(id)) {
-            if (this.pending.size === 0) this.scheduleIdleShutdown();
+          if (err && pending.delete(id)) {
+            if (this.child === child && pending.size === 0) this.scheduleIdleShutdown();
             reject(err);
           }
         });

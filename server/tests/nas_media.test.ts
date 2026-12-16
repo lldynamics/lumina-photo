@@ -54,7 +54,9 @@ for (const [ext, width, height] of [['heic', 96, 64], ['dng', 128, 96]] as const
       { libraryRoot: library, checkAccess: () => {} });
     assert.deepEqual([copy.width, copy.height], [height, width]);
     const share = await renderPrivacyStrippedPhotoBuffer(cfg, file, ext, library, () => {});
-    assert.equal((await sharp(share.buffer).metadata()).exif, undefined);
+    const shareMeta = await sharp(share.buffer).metadata();
+    assert.equal(shareMeta.exif, undefined);
+    assert.deepEqual([shareMeta.width, shareMeta.height], [width, height]);
     assert.deepEqual(await fs.readFile(file), input);
     assert.deepEqual(await fs.readdir(cfg.tmpDir), []);
   });
