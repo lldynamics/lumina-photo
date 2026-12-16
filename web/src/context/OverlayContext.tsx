@@ -304,14 +304,16 @@ function useOverlayController() {
     if (launchHandledRef.current) return;
     if (!catalog.authChecked) return;
     if (catalog.authStatus?.authRequired && !catalog.authStatus.authenticated) return;
+    const search = window.location.search;
+    const launch = parsePwaLaunchAction(search);
     launchHandledRef.current = true;
-    const launch = parsePwaLaunchAction(window.location.search);
     if (!launch.section && !launch.action) return;
 
     try {
       const url = new URL(window.location.href);
       url.searchParams.delete('section');
       url.searchParams.delete('action');
+      if (launch.action === 'share-target') url.searchParams.delete('handoff');
       window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
     } catch { /* ignore */ }
 
@@ -325,11 +327,13 @@ function useOverlayController() {
       actions.openImport();
     } else if (launch.action === 'share-target') {
       // Always consume and clear the Web Share Target cache even for read-only accounts so shared files do not linger.
-      void consumeSharedTargetFiles().then((files) => {
-        if (!catalog.canEdit) {
+      const handoff = new URLSearchParams(search).get('handoff');
+      void consumeSharedTargetFiles(handoff).then((files) => {
+        if (!catalog.canEdit || !latestRef.current.catalog.canEdit) {
           catalog.showToast('当前账号为只读权限，无法导入系统分享的文件');
           return;
         }
+        if (!files.length) catalog.showToast('未能完整接收分享，请重新分享或直接选择原文件');
         setImportModal({ defaultTarget: null, files });
       });
     }

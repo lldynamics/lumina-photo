@@ -19,6 +19,7 @@ import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { createBackupArchive, extractZipEntryToFile } from '../src/routes/backup.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
+import { recordTransfer } from '../src/transferHistory.js';
 
 after(() => exiftool.end());
 
@@ -425,6 +426,10 @@ test('both backup formats keep the same snapshot when live metadata changes duri
   const { db, cfg, root, add } = await fixture(t, { memory: true });
   add(1);
   db.exec("UPDATE media SET notes='before'");
+  recordTransfer(db, {
+    source: 'iphone', status: 'success', deviceId: 'fixture-phone', deviceName: 'Fixture phone',
+    receiptId: 'fixture-receipt', importedCount: 1, duplicateCount: 0, errorCount: 0,
+  });
   const saved = await createBackupArchive(cfg, db, 'fixture', { onProgress({ phase, done }) {
     if (phase === 'fingerprinting' && done === 0) db.exec("UPDATE media SET notes='after'");
   } });
@@ -435,6 +440,8 @@ test('both backup formats keep the same snapshot when live metadata changes duri
   const snapshot = new DatabaseSync(copy, { readOnly: true });
   try {
     assert.equal(snapshot.prepare('SELECT notes FROM media').get()?.notes, 'before');
+    assert.equal(snapshot.prepare('SELECT count(*) AS n FROM transfer_history').get()?.n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM transfer_history').get()?.n, 1);
     const derived = "SELECT name FROM sqlite_schema WHERE name = 'catalog_revisions' OR name GLOB 'media_fts_short*'";
     assert.deepEqual(snapshot.prepare(derived).all(), []);
     assert.ok(db.prepare(derived).all().some(row => row.name === 'media_fts_short'));

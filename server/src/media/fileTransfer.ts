@@ -6,7 +6,7 @@ import { fileIdentity, fileRevision, syncDirectory } from './hash.js';
 import path from 'node:path';
 import type { folderMoveJournal } from './folderMoveRecovery.js';
 import { rootAttachment } from './libraryRoots.js';
-import { copyDirectoryWithMetadata, copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
+import { copyDirectoryWithMetadata, copyWindowsFileWithMetadata, preserveFileMetadata, type MacMetadataWriter } from './fileMetadata.js';
 import { captureImportEntry, type ImportSource } from './importSource.js';
 import { atomicFileOps } from './atomicFile.js';
 import { requireFreeSpace } from '../services/diskSpace.js';
@@ -167,6 +167,7 @@ export interface BoundTransferSources {
 }
 
 export interface TransferMediaOptions {
+  macMetadataWriter?: MacMetadataWriter;
   ephemeralSource?: boolean;
   precomputedHashes?: ReadonlyArray<{ hash: string; revision: string } | undefined>;
 }
@@ -311,7 +312,7 @@ export async function transferMediaFiles<T>(
           throw new Error('目标文件身份不安全，已保留来源');
         }
         created.push(entry);
-        await preserveFileMetadata(src, dest, original.stat, entry.stat);
+        await preserveFileMetadata(src, dest, original.stat, entry.stat, options?.macMetadataWriter);
         if (process.platform !== 'darwin' && process.platform !== 'linux' && process.platform !== 'win32') {
           await fs.utimes(dest, before[i].atime, before[i].mtime);
         }

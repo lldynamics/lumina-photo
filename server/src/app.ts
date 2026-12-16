@@ -4,7 +4,10 @@ import { isIP } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import Fastify, {
+  type FastifyError, type FastifyInstance, type FastifyReply, type FastifyRequest,
+  type RawServerBase, type RequestGenericInterface,
+} from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyCors from '@fastify/cors';
 import fastifyMultipart from '@fastify/multipart';
@@ -44,6 +47,7 @@ import { registerExportRoutes } from './routes/export.js';
 import { registerFolderAlbumRoutes } from './routes/folderAlbums.js';
 import { registerFolderPrivacyRoutes } from './routes/folderPrivacy.js';
 import { registerImportRoutes } from './routes/import.js';
+import { registerTransferHistory } from './transferHistory.js';
 import { registerIngestRoutes } from './routes/ingest.js';
 import { registerLibraryRoutes } from './routes/libraries.js';
 import { registerMediaRoutes } from './routes/media.js';
@@ -167,7 +171,21 @@ export async function buildApp(
   const autoIngestManager = autoIngest ?? new AutoIngestManager(db, cfg, scanner, { ai: aiManager });
   const isSilentTest = cfg.port === 0 || process.env.NODE_ENV === 'test';
 
-  const baseServerOptions = { logger: isSilentTest ? false : { level: 'warn' }, bodyLimit: 10 * 1024 * 1024, trustProxy: cfg.trustProxy };
+  const invalidShare = '分享链接无效，请联系分享者重新发送完整链接。';
+  const frameworkErrors = (
+    err: FastifyError, req: Pick<FastifyRequest, 'url' | 'method'>,
+    reply: FastifyReply<RequestGenericInterface, RawServerBase>,
+  ) => {
+    if (req.url.startsWith('/s/') && (req.method === 'GET' || req.method === 'HEAD') &&
+        (err.code === 'FST_ERR_BAD_URL' || err.code === 'FST_ERR_MAX_PARAM_LENGTH')) {
+      return reply.code(err.statusCode ?? 400).header('Cache-Control', 'private, no-store')
+        .type('text/plain; charset=utf-8').send(invalidShare);
+    }
+    return reply.send(err);
+  };
+  const baseServerOptions = {
+    logger: isSilentTest ? false : { level: 'warn' }, bodyLimit: 10 * 1024 * 1024, trustProxy: cfg.trustProxy, frameworkErrors,
+  };
   const app = (
     https ? Fastify({ ...baseServerOptions, http2: true, https: { ...https, allowHTTP1: true } }) : Fastify(baseServerOptions)
   ) as unknown as FastifyInstance;
@@ -388,6 +406,7 @@ export async function buildApp(
   registerSystemRoutes(app, cfg, db, scanner, lan, sessionStillCurrent, autoIngestManager);
   registerLibraryRoutes(app, cfg, db, scanner, aiManager, sessionStillCurrent, autoIngestManager);
   registerIngestRoutes(app, autoIngestManager);
+  registerTransferHistory(app, db);
   registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, sessionStillCurrent, aiManager);
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
   registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, aiManager);
@@ -432,6 +451,10 @@ export async function buildApp(
   app.get<{ Params: { '*': string } }>('/assets/*', (req, reply) => reply.sendFile(req.params['*'], assetsDir));
   for (const file of ['icon.svg', 'manifest.webmanifest', 'sw.js']) {
     app.get(`/${file}`, (_req, reply) => reply.sendFile(file));
+  }
+  for (const page of ['/s', '/s/']) {
+    app.get(page, (_req, reply) => reply.code(400).header('Cache-Control', 'private, no-store')
+      .type('text/plain; charset=utf-8').send(invalidShare));
   }
   for (const page of ['/', '/index.html', '/s/:token', '/s/:token/']) {
     app.get(page, (_req, reply) => {

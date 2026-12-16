@@ -1,4 +1,5 @@
 import {
+  clampAspectRatio,
   dequantizeAspectRatio,
   quantizeAspectRatio,
 } from '../../../server/src/timelineBinary';
@@ -671,4 +672,53 @@ export function mutateSkeletonInline(
     ids: nextIds,
     ratios: nextRatios,
   };
+}
+
+export function removeFallbackItem(
+  prev: TimelineSkeletonData,
+  item: Pick<MediaItem, 'monthBucket' | 'dayBucket' | 'estimatedDate' | 'mediaType'> & Partial<Pick<MediaItem, 'width' | 'height'>>,
+  groupBy: 'month' | 'day',
+): TimelineSkeletonData {
+  const key = timelineGroupKey(item, groupBy);
+  const index = prev.header.buckets.findIndex(b => b.bucket === key);
+  if (index < 0) return prev;
+  const buckets = prev.header.buckets.slice();
+  const current = buckets[index];
+  if (current.count <= 1) buckets.splice(index, 1);
+  else {
+    const field = item.mediaType === 'video' ? 'videoCount' : 'photoCount';
+    const next = { ...current, count: current.count - 1, [field]: Math.max(0, current[field] - 1) };
+    if (current.sumAspectRatio !== undefined) {
+      const ratio = item.width === undefined || item.height === undefined
+        ? current.sumAspectRatio / current.count : clampAspectRatio(item.width, item.height);
+      next.sumAspectRatio = Math.max(0, current.sumAspectRatio - ratio);
+    }
+    buckets[index] = next;
+  }
+  return {
+    ...prev,
+    header: {
+      ...prev.header,
+      totalCount: Math.max(0, prev.header.totalCount - 1),
+      buckets,
+    },
+  };
+}
+
+// Deleting a row moves all subsequent offsets in its bucket. A cached page
+// can be filtered in place only if it held the entire bucket before removal.
+export function removeFromFallbackPages<T extends { id: number }>(
+  pages: Map<string, T[]>, bucket: string, previousCount: number, id: number,
+) {
+  let next = pages;
+  for (const [key, rows] of pages) {
+    if (!key.startsWith(bucket + '/')) continue;
+    if (next === pages) next = new Map(pages);
+    if (key === bucket + '/0' && rows.length === previousCount && rows.length > 1 && rows.some(row => row.id === id)) {
+      next.set(key, rows.filter(row => row.id !== id));
+    } else {
+      next.delete(key);
+    }
+  }
+  return next;
 }

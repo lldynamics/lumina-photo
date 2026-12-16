@@ -247,13 +247,55 @@ function sameRevision(a: BigIntStats, b: BigIntStats): boolean {
   return sameFile(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
-async function run(command: string, args: string[], descriptors: number[] = []): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe', ...descriptors] });
+async function run(command: string, args: string[], descriptors: number[] = []): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe', ...descriptors] });
+    let output = '';
+    child.stdout?.on('data', (chunk: Buffer) => { if (output.length < 4096) output += chunk.toString(); });
     let error = '';
     child.stderr?.on('data', (chunk: Buffer) => { if (error.length < 4096) error += chunk.toString(); });
     child.once('error', reject);
-    child.once('close', code => code === 0 ? resolve() : reject(new Error(`无法保留文件系统属性: ${error.trim() || `退出码 ${code}`}`)));
+    child.once('close', code => code === 0 ? resolve(output) : reject(new Error(`无法保留文件系统属性: ${error.trim() || `退出码 ${code}`}`)));
+  });
+}
+
+// Pass open descriptor pairs, never paths. COPYFILE_METADATA includes ACLs,
+// stat metadata, extended attributes and resource forks.
+async function copyMacMetadata(descriptors: number[]) {
+  const script = `ObjC.import('stdlib');
+    ObjC.bindFunction('fcopyfile', ['int', ['int', 'int', 'void *', 'uint32_t']]);
+    var results = [];
+    for (var fd = 3; fd < ${3 + descriptors.length}; fd += 2) {
+      results.push($.fcopyfile(fd, fd + 1, null, 7));
+    }
+    JSON.stringify(results);`;
+  const output = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], descriptors);
+  const results: unknown = JSON.parse(output);
+  if (!Array.isArray(results) || results.length !== descriptors.length / 2) throw new Error('文件属性复制结果不完整');
+  return results;
+}
+
+export type MacMetadataWriter = (source: number, destination: number) => Promise<void>;
+
+/** One short-lived group per export. Each caller holds its handles until its own result arrives. */
+export function createMacMetadataBatch(limit: number): MacMetadataWriter {
+  type Pair = { source: number; destination: number; resolve: () => void; reject: (err: unknown) => void };
+  let waiting: Pair[] = [];
+  let timer: NodeJS.Timeout | undefined;
+  const flush = () => {
+    clearTimeout(timer);
+    const batch = waiting;
+    waiting = [];
+    void copyMacMetadata(batch.flatMap(pair => [pair.source, pair.destination])).then(
+      results => batch.forEach((pair, i) => results[i] === 0 ? pair.resolve() : pair.reject(new Error('无法保留文件系统属性'))),
+      err => batch.forEach(pair => pair.reject(err)),
+    );
+  };
+  return (source, destination) => new Promise<void>((resolve, reject) => {
+    waiting.push({ source, destination, resolve, reject });
+    // Slow, skipped or unreadable siblings must never block ready files.
+    if (waiting.length === limit) flush();
+    else if (waiting.length === 1) timer = setTimeout(flush, 5);
   });
 }
 
@@ -326,7 +368,10 @@ async function copyWindowsDirectory(source: string, destination: string): Promis
 }
 
 /** Copy filesystem metadata through open file descriptors so a path swap cannot redirect writes. */
-export async function preserveFileMetadata(source: string, destination: string, expectedSource?: BigIntStats, expectedDestination?: BigIntStats): Promise<void> {
+export async function preserveFileMetadata(
+  source: string, destination: string, expectedSource?: BigIntStats, expectedDestination?: BigIntStats,
+  macWriter?: MacMetadataWriter,
+): Promise<void> {
   if (process.platform !== 'darwin' && process.platform !== 'linux' && process.platform !== 'win32') return;
   const noFollow = constants.O_NOFOLLOW ?? 0;
   const src = await fs.open(source, constants.O_RDONLY | noFollow);
@@ -341,10 +386,8 @@ export async function preserveFileMetadata(source: string, destination: string, 
         throw new Error('复制文件属性前文件已变化');
       }
       if (process.platform === 'darwin') {
-        // macOS supplies this native bridge without requiring a compiler or third-party package.
-        // COPYFILE_METADATA copies ACLs, stat metadata, extended attributes and resource forks.
-        const script = "ObjC.import('stdlib'); ObjC.bindFunction('fcopyfile', ['int', ['int', 'int', 'void *', 'uint32_t']]); if ($.fcopyfile(3, 4, null, 7) !== 0) throw new Error('fcopyfile failed');";
-        await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], [src.fd, dst.fd]);
+        if (macWriter) await macWriter(src.fd, dst.fd);
+        else if ((await copyMacMetadata([src.fd, dst.fd]))[0] !== 0) throw new Error('无法保留文件系统属性');
       } else if (process.platform === 'linux') {
         // GNU cp follows these descriptor links and never opens the user-supplied paths again.
         await run('/bin/cp', ['--attributes-only', '--preserve=mode,timestamps,xattr', '/proc/self/fd/3', '/proc/self/fd/4'], [src.fd, dst.fd]);

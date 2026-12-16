@@ -84,7 +84,15 @@ export const AppOverlays: React.FC = () => {
                 });
                 ov.setLightboxItems((prev) => prev.filter((it) => it.id !== id));
                 nav.removeSemanticMedia(id);
-                sel.emitInlineMutation({ type: 'remove', id, monthBucket: trashed?.monthBucket });
+                // Boundary prefetch can open photos whose timeline page isn't in memory.
+                sel.emitInlineMutation({
+                  type: 'remove', id,
+                  removedItem: trashed && {
+                    monthBucket: trashed.monthBucket, dayBucket: trashed.dayBucket,
+                    estimatedDate: trashed.estimatedDate, mediaType: trashed.mediaType,
+                    width: trashed.width, height: trashed.height,
+                  },
+                });
                 nav.setTotalCount((c) => Math.max(0, c - 1));
               }}
               onNotify={catalog.showToast}

@@ -2,6 +2,7 @@ import { galleryReadUrl } from '../lib/gallerySession';
 import { ResourceRefresh } from '../lib/resourceRefresh';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { clearAllUploadReceipts } from '../lib/uploadEngine';
+import { SCOPE_KEY } from '../lib/uploadRecovery';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiHttpError } from '../lib/api';
 import { catalogResources, type CatalogChange, type CatalogRefreshOptions, type CatalogResource } from '../lib/catalogRefresh';
@@ -75,6 +76,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const user = authStatus?.currentUser;
   const scope = JSON.stringify([user?.id, user?.role, user?.allowedLibraryIds]);
   const previousScope = useRef(scope);
+  const checkedInitialUploadScope = useRef(false);
   useEffect(() => () => requests.cancelAll(), [requests]);
 
   const onDataReloadRef = useRef(onDataReload);
@@ -222,10 +224,18 @@ export function useLibraryRealtime(onDataReload: () => void) {
       sharedSmallThumbCache.setScope(null);
       return;
     }
+    if (!checkedInitialUploadScope.current || previousScope.current !== scope) {
+      let resumed = false;
+      try {
+        resumed = !checkedInitialUploadScope.current && localStorage.getItem(SCOPE_KEY) === scope;
+        localStorage.setItem(SCOPE_KEY, scope);
+      } catch { /* default to clearing old receipts */ }
+      if (!resumed) clearAllUploadReceipts();
+      checkedInitialUploadScope.current = true;
+    }
     if (previousScope.current !== scope) {
       previousScope.current = scope;
       sharedSmallThumbCache.clearAll();
-      clearAllUploadReceipts();
       resetRealtimeState();
     }
     sharedSmallThumbCache.setScope(scope);

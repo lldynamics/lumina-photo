@@ -17,7 +17,7 @@ export const SetupModal: React.FC<{
 }> = ({ open, libraries, onClose, onChanged, embedded = false }) => {
   const [aliasName, setAliasName] = useState('');
   const act = useAsyncAction('操作失败');
-  const { browse, path: selectedPath, setPath: setSelectedPath, loadDir } = useHostDirBrowser((m) => act.setError(m));
+  const { browse, browsing, path: selectedPath, setPath: setSelectedPath, loadDir } = useHostDirBrowser((m) => act.setError(m));
 
   useEffect(() => {
     if (open) { act.clearError(); void loadDir(); }
@@ -29,7 +29,7 @@ export const SetupModal: React.FC<{
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
     const target = selectedPath.trim();
-    if (!target) return;
+    if (act.busy || browsing || !target) return;
     void act.run(async () => {
       await api.addLibrary(target, aliasName.trim() || undefined);
       setAliasName('');
@@ -119,7 +119,7 @@ export const SetupModal: React.FC<{
             <Notice tone="error">{act.error}</Notice>
             <div className="flex items-center justify-end gap-2">
               {!embedded && <button type="button" onClick={onClose} className={BTN_SECONDARY}>完成</button>}
-              <button type="submit" disabled={act.busy || !selectedPath.trim()} className={`${BTN_PRIMARY} flex items-center gap-1.5`}>
+              <button type="submit" disabled={act.busy || browsing || !selectedPath.trim()} className={`${BTN_PRIMARY} flex items-center gap-1.5`}>
                 {act.busy ? '添加中...' : <><FolderPlus className="w-3.5 h-3.5" />添加此目录并开始扫描</>}
               </button>
             </div>

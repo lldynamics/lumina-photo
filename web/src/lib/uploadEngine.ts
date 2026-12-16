@@ -1,11 +1,13 @@
 import { api, ApiHttpError } from './api';
 import { sourceKey } from './fileDrop';
+import { CHECKPOINT_KEY, UPLOAD_RESET_EVENT } from './uploadRecovery';
 import { classifyClientMedia, extractRelativeDir, fileExtension, RAW_EXTS } from './mediaFormats';
 import type {
   ClientDuplicateCheckItem,
   ClientDuplicateMatch,
   ImportResult,
   IngestStructureMode,
+  LocalImportProgress,
 } from './types';
 import {
   COMPLETE_QUICK_HASH_MAX_BYTES,
@@ -139,10 +141,11 @@ export function clearAllUploadReceipts(storage?: Storage | null): void {
     try {
       for (let i = store.length - 1; i >= 0; i--) {
         const k = store.key(i);
-        if (k?.startsWith(RECEIPT_PREFIX)) store.removeItem(k);
+        if (k && (k.startsWith(RECEIPT_PREFIX) || k === CHECKPOINT_KEY)) store.removeItem(k);
       }
     } catch { /* ignore */ }
   }
+  if (storage === undefined && typeof window !== 'undefined') window.dispatchEvent(new Event(UPLOAD_RESET_EVENT));
 }
 
 export function isLargeOrVideoFile(f: File): boolean {
@@ -224,6 +227,58 @@ export function planUploadItems(
   return { regularUnits, chunkUnits, unsupportedFiles };
 }
 
+// Adding a file (or removing an ambiguous third file) can form a new Live
+// Photo. Apply a hold or retry to the whole pair without mutating React state.
+export function withLiveCompanions(files: readonly File[], selected: Set<File>): Set<File> {
+  if (!selected.size || selected.size === files.length) return selected;
+  let result = selected;
+  for (const unit of planUploadItems(files).chunkUnits) {
+    if (unit.kind !== 'live') continue;
+    const [photo, motion] = unit.files;
+    if (selected.has(photo) === selected.has(motion)) continue;
+    if (result === selected) result = new Set(selected);
+    result.add(photo).add(motion);
+  }
+  return result;
+}
+
+/** Check only files that still need uploading after duplicate detection. */
+export async function reviewUploadDestinations(
+  files: readonly File[], target: { libraryId: number; targetFolderPath: string },
+  mode: IngestStructureMode, signal: AbortSignal,
+) {
+  const seen = new Set<string>();
+  const conflicts: string[] = [];
+  const liveNames = new Map<File, string>();
+  for (const unit of planUploadItems(files).chunkUnits) {
+    if (unit.kind !== 'live') continue;
+    const [photo, motion] = unit.files;
+    liveNames.set(motion, photo.name.slice(0, photo.name.lastIndexOf('.')) + motion.name.slice(motion.name.lastIndexOf('.')));
+  }
+  // The capture date can only be read after upload. Never assume a month from the file's mtime.
+  const check = mode === 'by_month' ? [] : files;
+  let start = 0;
+  while (true) {
+    signal.throwIfAborted();
+    const batch = check.slice(start, start + 100).map(file => ({
+      filename: liveNames.get(file) ?? file.name,
+      relativeDir: mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '',
+    }));
+    const result = await api.getUploadCapacity({ ...target, files: batch }, signal);
+    const { freeBytes, reserveBytes } = result;
+    if (mode === 'by_month' || !Array.isArray(result.conflicts)) return { freeBytes, reserveBytes, conflicts: null };
+    const occupied = new Set(result.conflicts);
+    batch.forEach(({ relativeDir, filename }, index) => {
+      const path = [relativeDir, filename.trim()].filter(Boolean).join('/');
+      const key = result.caseInsensitive ? path.normalize('NFC').toLowerCase() : path;
+      if (occupied.has(index) || seen.has(key)) conflicts.push(path);
+      seen.add(key);
+    });
+    start += batch.length;
+    if (start >= check.length) return { freeBytes, reserveBytes, conflicts };
+  }
+}
+
 export function buildRegularBatches(
   units: readonly UploadUnit[],
   maxFiles = UPLOAD_BATCH_MAX_FILES,
@@ -247,6 +302,51 @@ export function buildRegularBatches(
   }
   if (current.length > 0) batches.push(current);
   return batches;
+}
+
+/** Preserve explicit queue order without splitting a photo from its motion file. */
+export function orderedUploadSteps(files: readonly File[], regular: UploadUnit[], chunked: UploadUnit[]) {
+  const order = new Map(files.map((file, index) => [file, index]));
+  const first = (unit: UploadUnit) => Math.min(...unit.files.map((file) => order.get(file)!));
+  const units = [...regular, ...chunked].sort((a, b) => first(a) - first(b));
+  const steps: Array<UploadUnit | UploadUnit[]> = [];
+  let pending: UploadUnit[] = [];
+  const flush = () => {
+    for (const batch of buildRegularBatches(pending)) steps.push(batch);
+    pending = [];
+  };
+  for (const unit of units) {
+    if (unit.kind === 'regular') pending.push(unit);
+    else {
+      flush();
+      steps.push(unit);
+    }
+  }
+  flush();
+  return steps;
+}
+
+/** Older receivers only reported a batch total. Never infer individual successes from a partial total. */
+export function resolveBatchResults(files: File[], result: ImportResult, stepIdx: number) {
+  const success: File[] = [];
+  const failed: UploadFailedItem[] = [];
+  const received = new Map(result.fileResults?.map((item) => [item.index, item]));
+  const legacySuccess = !result.fileResults && !result.errorCount && !result.skippedUnsupported &&
+    result.importedCount + result.duplicateCount === files.length;
+  for (const [index, file] of files.entries()) {
+    const item = received.get(index);
+    if (legacySuccess || item?.status === 'imported' || item?.status === 'duplicate') {
+      success.push(file);
+    } else {
+      failed.push({
+        id: `batch-${stepIdx}-${index}`, label: sourceKey(file), files: [file], totalBytes: file.size,
+        error: item?.error || (item?.status === 'unsupported'
+          ? '接收端不支持此格式'
+          : '缺少单项回执，请开启查重后重试'),
+      });
+    }
+  }
+  return { success, failed };
 }
 
 export function isFatalQueueError(err: unknown): boolean {
@@ -289,7 +389,11 @@ async function waitForRetry(attempt: number, signal: AbortSignal): Promise<void>
       signal.addEventListener('abort', onAbort, { once: true });
     });
   }
-  const delayMs = Math.min(6000, 500 * Math.pow(2, attempt));
+  await waitForDelay(Math.min(6000, 500 * Math.pow(2, attempt)), signal);
+}
+
+async function waitForDelay(delayMs: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
@@ -305,18 +409,55 @@ async function waitForRetry(attempt: number, signal: AbortSignal): Promise<void>
   });
 }
 
+/** Only retry the read. Replaying a start request can launch another copy/move job. */
+export async function pollLocalImport(
+  initial: LocalImportProgress,
+  signal: AbortSignal,
+  onProgress: (job: LocalImportProgress) => void,
+  onReconnecting: (value: boolean) => void,
+): Promise<LocalImportProgress> {
+  signal.throwIfAborted();
+  let job = initial;
+  let delay = 500;
+  while (job.status === 'running') {
+    await waitForDelay(delay, signal);
+    try {
+      job = await api.getLocalImportJob(initial.jobId, signal);
+    } catch (err) {
+      signal.throwIfAborted();
+      if (!isRetryableUploadError(err)) throw err;
+      if (delay === 500) onReconnecting(true);
+      delay = Math.min(8000, delay * 2);
+      continue;
+    }
+    signal.throwIfAborted();
+    if (delay > 500) onReconnecting(false);
+    delay = 500;
+    onProgress(job);
+  }
+  return job;
+}
+
 async function runPool<T>(items: readonly T[], concurrency: number, signal: AbortSignal, fn: (item: T, index: number) => Promise<void>): Promise<void> {
   if (items.length === 0) return;
   let nextIdx = 0;
+  let failed = false;
+  let firstError: unknown;
   const worker = async () => {
-    while (true) {
-      signal.throwIfAborted();
-      const idx = nextIdx++;
-      if (idx >= items.length) break;
-      await fn(items[idx], idx);
+    try {
+      while (!failed) {
+        signal.throwIfAborted();
+        const idx = nextIdx++;
+        if (idx >= items.length) break;
+        await fn(items[idx], idx);
+      }
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  if (failed) throw firstError;
 }
 
 export interface UploadFileSummary {
@@ -373,6 +514,11 @@ export interface RunUploadQueueParams {
   targetFolderPath: string;
   structureMode: IngestStructureMode;
   skipDuplicates: boolean;
+  holdNameConflicts?: boolean;
+  previewOnly?: boolean;
+  onAcknowledged?: (files: readonly File[]) => void;
+  onChunkTask?: (task: { label: string; pause: () => void } | null) => void;
+  onDeferred?: (files: readonly File[]) => void;
   albumId?: number | null;
   tagPaths?: readonly string[];
   autoIndexAi?: boolean;
@@ -391,6 +537,8 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     targetFolderPath,
     structureMode,
     skipDuplicates,
+    holdNameConflicts = false,
+    previewOnly = false,
     albumId = null,
     tagPaths = [],
     autoIndexAi = false,
@@ -436,6 +584,40 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
   const activeUploadIds = new Set<string>();
   let precheckSkippedCount = 0;
   let precheckSavedBytes = 0;
+  // A matching selection is only a bandwidth optimization. Its first copy
+  // can still fail, be deferred, or never reach the server.
+  const pendingCopies = new Map<File, UploadUnit[]>();
+  const creditCopy = (unit: UploadUnit, first: File) => {
+    precheckSkippedCount++;
+    precheckSavedBytes += unit.totalBytes;
+    succeededFiles.push(...unit.files);
+    merged.totalScanned++;
+    merged.duplicateCount++;
+    merged.duplicates.push({
+      filename: unit.files[0].name, fileSize: unit.totalBytes,
+      existingMediaId: 0, existingLibrary: '本次上传队列内重复', existingPath: sourceKey(first),
+    });
+  };
+  const acknowledge = (completed: File[]) => {
+    if (!completed.length) return;
+    const start = succeededFiles.length;
+    succeededFiles.push(...completed);
+    for (const first of completed) {
+      for (const copy of pendingCopies.get(first) ?? []) creditCopy(copy, first);
+    }
+    params.onAcknowledged?.(succeededFiles.slice(start));
+  };
+  const failItem = (item: UploadFailedItem) => {
+    failedItems.push(item);
+    for (const copy of pendingCopies.get(item.files[0]) ?? []) {
+      const label = sourceKey(copy.files[0]);
+      const error = '相同内容的文件未能入库，请重试';
+      failedItems.push({ id: copy.id, label, error, files: copy.files, totalBytes: copy.totalBytes });
+      merged.totalScanned++;
+      merged.errorCount++;
+      merged.errors.push(`${label} — ${error}`);
+    }
+  };
 
   let lastProgressEmit = 0;
   let highestPercent = 0;
@@ -496,7 +678,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           { quickHash: string; fullHash?: string; liveQuickHash?: string; liveFullHash?: string }
         >();
         const confirmedDups = new Map<string, ClientDuplicateMatch>();
-        const intraBatchDupUnits = new Map<string, { firstLabel: string }>();
+        const intraBatchDupUnits = new Map<string, UploadUnit>();
 
         try {
           // 0a. Compute quick hashes concurrently (6-way)
@@ -551,7 +733,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           }
           for (const group of byQuickSig.values()) {
             if (group.length <= 1) continue;
-            const seenFull = new Map<string, string>();
+            const seenFull = new Map<string, UploadUnit>();
             for (const unit of group) {
               const info = quickInfoByKey.get(unit.id)!;
               if (!info.fullHash) info.fullHash = await computeClientFullHashOffThread(unit.files[0], signal);
@@ -559,11 +741,11 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
                 info.liveFullHash = await computeClientFullHashOffThread(unit.files[1], signal);
               }
               const fullKey = unit.kind === 'live' ? `${info.fullHash}:${info.liveFullHash}` : info.fullHash;
-              const existingName = seenFull.get(fullKey);
-              if (existingName) {
-                intraBatchDupUnits.set(unit.id, { firstLabel: existingName });
+              const first = seenFull.get(fullKey);
+              if (first) {
+                intraBatchDupUnits.set(unit.id, first);
               } else {
-                seenFull.set(fullKey, unit.files[0].name);
+                seenFull.set(fullKey, unit);
               }
             }
           }
@@ -667,7 +849,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
             }
           }
         } catch (precheckErr) {
-          if (signal.aborted || isAbortError(precheckErr)) throw precheckErr;
+          if (previewOnly || signal.aborted || isAbortError(precheckErr)) throw precheckErr;
           if (isFatalQueueError(precheckErr) || (precheckErr instanceof ApiHttpError && precheckErr.status === 404)) {
             throw precheckErr;
           }
@@ -694,22 +876,17 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
             existingPath: dup.existingPath,
           });
         }
-        for (const [key, info] of intraBatchDupUnits.entries()) {
+        for (const [key, first] of intraBatchDupUnits.entries()) {
           const unit = byKey.get(key);
           if (!unit || skippedUnitIds.has(key)) continue;
           skippedUnitIds.add(key);
-          precheckSkippedCount++;
-          precheckSavedBytes += unit.totalBytes;
-          succeededFiles.push(...unit.files);
-          merged.totalScanned++;
-          merged.duplicateCount++;
-          merged.duplicates.push({
-            filename: unit.files[0].name,
-            fileSize: unit.totalBytes,
-            existingMediaId: 0,
-            existingLibrary: '本次上传队列内重复',
-            existingPath: info.firstLabel,
-          });
+          if (previewOnly || confirmedDups.has(first.id)) {
+            creditCopy(unit, first.files[0]);
+          } else {
+            const copies = pendingCopies.get(first.files[0]) ?? [];
+            copies.push(unit);
+            pendingCopies.set(first.files[0], copies);
+          }
         }
 
         if (skippedUnitIds.size > 0) {
@@ -719,8 +896,12 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
       }
     }
 
-    const regularBatches = buildRegularBatches(regularUnits);
-    const totalSteps = regularBatches.length + chunkUnits.length;
+    if (previewOnly) {
+      return { result: merged, failedItems, succeededFiles, precheckSavedBytes, precheckSkippedCount, aborted: false, fatalError: null };
+    }
+    if (succeededFiles.length) params.onAcknowledged?.(succeededFiles.slice());
+    const steps = orderedUploadSteps(files, regularUnits, chunkUnits);
+    const totalSteps = steps.length;
     const totalBytesToUpload = Math.max(
       1,
       regularUnits.reduce((acc, u) => acc + u.totalBytes, 0) +
@@ -736,10 +917,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     const uploadPct = (bytesDone: number) =>
       Math.min(99, Math.round(precheckWeight + (Math.min(bytesDone, totalBytesToUpload) / totalBytesToUpload) * uploadScale));
 
-    // Stage 1: Regular small-file batches (dual file-count & byte-size batching, single fileMeta JSON, retry + fault tolerance)
-    for (const batch of regularBatches) {
-      signal.throwIfAborted();
-      stepIdx++;
+    const sendRegular = async (batch: UploadUnit[]) => {
       const batchFiles = batch.flatMap((u) => u.files);
       const batchBytes = batch.reduce((acc, u) => acc + u.totalBytes, 0);
 
@@ -750,6 +928,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         fd.append('structureMode', structureMode);
         fd.append('organizeByMonth', organizeByMonth ? '1' : '0');
         fd.append('skipDuplicates', skipDuplicates ? '1' : '0');
+        if (holdNameConflicts) fd.append('holdNameConflicts', '1');
         if (albumId) fd.append('albumId', String(albumId));
         if (tagPaths.length > 0) fd.append('tagPaths', JSON.stringify(tagPaths));
         if (autoIndexAi) fd.append('autoIndexAi', '1');
@@ -794,7 +973,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           break;
         } catch (err) {
           lastErr = err;
-          if (signal.aborted || isAbortError(err) || isFatalQueueError(err) || !isRetryableUploadError(err) || attempt >= 2) {
+          if (!skipDuplicates || signal.aborted || isAbortError(err) || isFatalQueueError(err) || !isRetryableUploadError(err) || attempt >= 2) {
             break;
           }
           emitProgress({
@@ -810,41 +989,56 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         }
       }
 
-      if (lastErr) {
+      if (lastErr instanceof ApiHttpError && lastErr.partialResult) {
+        batchResult = lastErr.partialResult;
+      } else if (lastErr) {
         if (signal.aborted || isAbortError(lastErr) || isFatalQueueError(lastErr)) throw lastErr;
         const msg = (lastErr as Error).message || '批次上传失败';
-        failedItems.push({
-          id: `batch-${stepIdx}`,
-          label: batchFiles.length === 1 ? batchFiles[0].name : `${batchFiles[0].name} 等 ${batchFiles.length} 个文件`,
-          files: batchFiles,
-          totalBytes: batchBytes,
-          error: msg,
-        });
+        for (const [index, file] of batchFiles.entries()) {
+          failItem({
+            id: `batch-${stepIdx}-${index}`, label: sourceKey(file), files: [file], totalBytes: file.size, error: msg,
+          });
+        }
         merged.errorCount += batchFiles.length;
         merged.errors.push(`批次 ${stepIdx}（${batchFiles.length} 项）— ${msg}`);
         completedBytesBefore += batchBytes;
-        continue;
+        return;
       }
 
       if (batchResult) {
         completedBytesBefore += batchBytes;
         mergeResult(batchResult);
-        succeededFiles.push(...batchFiles);
+        const { success, failed } = resolveBatchResults(batchFiles, batchResult, stepIdx);
+        acknowledge(success);
+        failed.forEach(failItem);
+        if (failed.length && !batchResult.errorCount) {
+          merged.errorCount += failed.length;
+          merged.errors.push(...failed.map((item) => `${item.label} — ${item.error}`));
+        }
         if (batchResult.importedCount > 0) onBatchCommitted?.();
       }
-    }
+      if (lastErr) throw lastErr;
+    };
 
-    // Stage 2: Chunked uploads (large files, videos, and Live Photo pairs) — 3-way parallel chunks + off-thread manifest hashing
-    for (const unit of chunkUnits) {
+    for (const unit of steps) {
       signal.throwIfAborted();
       stepIdx++;
+      if (Array.isArray(unit)) {
+        await sendRegular(unit);
+        continue;
+      }
       const group = unit.files;
       const groupBytes = unit.totalBytes;
       const groupStartBytes = completedBytesBefore;
       const unitLabel = unit.kind === 'live' ? `${group[0].name}（实况照片）` : group[0].name;
       const unitSessions: string[] = [];
+      const itemController = new AbortController();
+      const pause = () => itemController.abort();
+      signal.addEventListener('abort', pause, { once: true });
+      params.onChunkTask?.({ label: unitLabel, pause });
 
       try {
+        const signal = itemController.signal;
         // Hash chunk manifests off-thread with live progress
         const manifests: Array<{ chunkHashes: string[]; fingerprint: string }> = [];
         let hashedBefore = 0;
@@ -879,14 +1073,15 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         ]);
         const previous = loadUploadReceipt(receiptKey);
         const forget = () => removeUploadReceipt(receiptKey);
-        const completeOpts = { albumId, tagPaths, autoIndexAi };
+        const completeOpts = { albumId, tagPaths, autoIndexAi, holdNameConflicts };
 
         if (previous) {
           try {
+            params.onChunkTask?.(null);
             const done = await api.completeChunkedUpload(previous.sessions[0], previous.sessions[1], previous.operationId, signal, completeOpts);
-            if (!done.errorCount) {
+            if (!done.errorCount && !done.skippedUnsupported && done.importedCount + done.duplicateCount > 0) {
               mergeResult(done);
-              succeededFiles.push(...group);
+              acknowledge(group);
               completedBytesBefore += groupBytes;
               forget();
               if (done.importedCount > 0) onBatchCommitted?.();
@@ -896,6 +1091,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
             if (signal.aborted || isAbortError(err) || isFatalQueueError(err)) throw err;
             if (!(err instanceof ApiHttpError) || ![400, 403, 404, 409].includes(err.status)) throw err;
           }
+          params.onChunkTask?.({ label: unitLabel, pause });
         }
 
         const operationId =
@@ -1002,6 +1198,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         }
 
         signal.throwIfAborted();
+        params.onChunkTask?.(null);
         saveUploadReceipt(receiptKey, { sessions: unitSessions, operationId });
         emitProgress(
           {
@@ -1017,13 +1214,13 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         );
         const res = await api.completeChunkedUpload(unitSessions[0], unitSessions[1], operationId, signal, completeOpts);
         mergeResult(res);
-        if (!res.errorCount) {
+        if (!res.errorCount && !res.skippedUnsupported && res.importedCount + res.duplicateCount > 0) {
           forget();
           for (const sid of unitSessions) activeUploadIds.delete(sid);
-          succeededFiles.push(...group);
+          acknowledge(group);
           if (res.importedCount > 0) onBatchCommitted?.();
         } else {
-          failedItems.push({
+          failItem({
             id: unit.id,
             label: unitLabel,
             files: group,
@@ -1032,9 +1229,16 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           });
         }
       } catch (err) {
+        if (itemController.signal.aborted && !signal.aborted) {
+          const deferred = [...group];
+          for (const copy of pendingCopies.get(group[0]) ?? []) deferred.push(...copy.files);
+          params.onDeferred?.(deferred);
+          completedBytesBefore = Math.min(totalBytesToUpload, groupStartBytes + groupBytes);
+          continue;
+        }
         if (signal.aborted || isAbortError(err) || isFatalQueueError(err)) throw err;
         const msg = (err as Error).message || '分片上传失败';
-        failedItems.push({
+        failItem({
           id: unit.id,
           label: unitLabel,
           files: group,
@@ -1045,6 +1249,9 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         merged.errors.push(`${unitLabel} — ${msg}`);
         // Advance baseline so progress bar stays monotonic for remaining items
         completedBytesBefore = Math.min(totalBytesToUpload, groupStartBytes + groupBytes);
+      } finally {
+        signal.removeEventListener('abort', pause);
+        params.onChunkTask?.(null);
       }
     }
 

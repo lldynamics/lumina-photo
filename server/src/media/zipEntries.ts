@@ -14,6 +14,7 @@ function portableName(name: string) {
 export class ZipEntryNames {
   private readonly used = new Set<string>();
   private readonly folders = new Map<string, string>();
+  private readonly nextSuffix = new Map<string, number>();
 
   reserve(directory: string, filename: string, motionExtension?: string) {
     let prefix = '', original = '';
@@ -22,21 +23,30 @@ export class ZipEntryNames {
       let folder = this.folders.get(original);
       if (!folder) {
         const base = prefix + portableName(part);
-        folder = base;
-        for (let i = 1; this.used.has(folder.toLowerCase()); i++) folder = base + ' (' + i + ')';
+        const key = base.toLowerCase();
+        let i = this.nextSuffix.get(key) ?? 0;
+        do {
+          folder = i ? base + ' (' + i + ')' : base;
+          i++;
+        } while (this.used.has(folder.toLowerCase()));
+        this.nextSuffix.set(key, i);
         this.used.add(folder.toLowerCase());
         this.folders.set(original, folder);
       }
       prefix = folder + '/';
     }
     const {name, ext} = path.posix.parse(portableName(filename));
-    for (let i = 0; ; i++) {
+    // A motion-only collision can leave the photo name available to a standalone photo.
+    const motionExt = motionExtension ? portableName(motionExtension) : '';
+    const key = (prefix + name + ext + '\0' + motionExt).toLowerCase();
+    for (let i = this.nextSuffix.get(key) ?? 0; ; i++) {
       const stem = prefix + name + (i ? ' (' + i + ')' : '');
       const primary = stem + ext;
-      const motion = motionExtension ? stem + portableName(motionExtension) : null;
+      const motion = motionExt ? stem + motionExt : null;
       if (this.used.has(primary.toLowerCase()) || (motion && this.used.has(motion.toLowerCase()))) continue;
       this.used.add(primary.toLowerCase());
       if (motion) this.used.add(motion.toLowerCase());
+      this.nextSuffix.set(key, i + 1);
       return {primary, motion};
     }
   }

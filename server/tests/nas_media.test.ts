@@ -32,7 +32,8 @@ after(() => exiftool.end());
 for (const [ext, width, height] of [['heic', 96, 64], ['dng', 128, 96]] as const) {
   const tool = ext === 'heic' ? 'heif-convert' : 'dcraw_emu';
   const supported = process.platform === 'darwin' && ext === 'heic' ||
-    process.platform === 'linux' && !spawnSync(tool, ['-h'], { timeout: 3000 }).error;
+    (process.platform === 'linux' || (process.platform === 'darwin' && ext === 'dng')) &&
+      !spawnSync(tool, ['-h'], { timeout: 3000 }).error;
   test(`${ext} exports and edits at its original size before thumbnail generation`, {
     skip: supported ? false : 'Requires the platform HEIC or LibRaw decoder',
   }, async t => {

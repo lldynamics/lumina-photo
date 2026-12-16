@@ -588,6 +588,8 @@ export interface LocalImportPreview {
 }
 
 export interface ImportResult {
+  /** One receipt per multipart input in original request order, including both members of a Live Photo. */
+  fileResults?: Array<{ index: number; status: 'imported' | 'duplicate' | 'failed' | 'unsupported'; error?: string }>;
   totalScanned: number;
   importedCount: number;
   duplicateCount: number;

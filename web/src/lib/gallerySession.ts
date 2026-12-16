@@ -26,9 +26,23 @@ function saveProof(value: string | null): void {
   } catch { storageUnavailable = true; }
 }
 
+export function transferDevice(): string {
+  try {
+    const key = 'lumina.transferDevice.v1';
+    const existing = localStorage.getItem(key);
+    if (existing && /^[0-9a-f-]{36}$/i.test(existing)) return existing;
+    const id = crypto.randomUUID();
+    localStorage.setItem(key, id);
+    return id;
+  } catch { return 'browser'; }
+}
+
 export async function galleryFetch(path: string, options: RequestInit): Promise<Response> {
   if (!privateApi(path)) return fetch(path, options);
   const headers = new Headers(options.headers);
+  if (path.startsWith('/api/import/') && options.method === 'POST') {
+    headers.set('X-Lumina-Device', transferDevice());
+  }
   const proof = sessionProof();
   if (proof) headers.set(proofHeader, proof);
   const res = await fetch(path, { ...options, headers, redirect: 'error' });

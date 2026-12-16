@@ -27,6 +27,8 @@ import {
 import { classifyFile } from './formats.js';
 import { captureImportEntry, ImportSource } from './importSource.js';
 import { fileIdentity } from './hash.js';
+import { completeTransferRequests, pendingTransfers, TRANSFER_QUEUE, watchIgnored, type IngestedUnit } from './transferIngest.js';
+import { recordTransfer } from '../transferHistory.js';
 import {
   assertNotOverlappingRegisteredLibraries,
   executeLocalImport,
@@ -760,7 +762,7 @@ export class AutoIngestManager extends EventEmitter {
     try {
       const watcher = watch(sourcePath, {
         ignoreInitial: true,
-        ignored: /(^|[/\\])\../,
+        ignored: file => watchIgnored(sourcePath, file),
         depth: 8,
         awaitWriteFinish: {
           stabilityThreshold: this.awaitWriteStabilityMs,
@@ -774,6 +776,11 @@ export class AutoIngestManager extends EventEmitter {
       };
       watcher.on('add', trigger);
       watcher.on('change', trigger);
+      watcher.once('ready', () => {
+        // Resume a pending phone handoff even if the receiver committed while
+        // Lumina was stopped. Leave ordinary watch-only inbox behavior intact.
+        if (fs.existsSync(path.join(sourcePath, TRANSFER_QUEUE))) trigger();
+      });
       watcher.on('error', (err) => {
         console.warn(`[auto-ingest] Watcher ${id} error:`, err);
       });
@@ -944,7 +951,16 @@ export class AutoIngestManager extends EventEmitter {
           );
         }
 
+        const incoming = await pendingTransfers(source, activity.youngRelPaths);
+        const units = new Map<string, IngestedUnit>();
         const result = await executeLocalImport(this.db, this.cfg, this.scanner, {
+          onUnitImported: (rel, mediaId, duplicate, bytes, contentKey) => {
+            const key = rel.normalize('NFC');
+            if (incoming.paths.has(key)) units.set(key, { mediaId, duplicate, bytes, contentKey });
+          },
+          // A phone receipt names a particular library, so a matching file
+          // elsewhere cannot satisfy it or receive its album assignments.
+          duplicateScopeFor: rel => incoming.paths.has(rel.normalize('NFC')) ? [targetLibraryId] : undefined,
           sourcePath,
           source,
           targetLibraryId,
@@ -956,6 +972,23 @@ export class AutoIngestManager extends EventEmitter {
           excludeRelPaths: activity.youngRelPaths.size > 0 ? activity.youngRelPaths : undefined,
         });
 
+        const phone = await completeTransferRequests(
+          this.db, source, id, targetLibraryId, units, incoming,
+        );
+        const otherImported = result.importedCount - phone.imported;
+        const otherDuplicates = result.duplicateCount - phone.duplicates;
+        if (otherImported || otherDuplicates || result.errorCount) {
+          recordTransfer(this.db, {
+            source: 'inbox', watcherId: id, deviceName: String(row.name),
+            status: result.errorCount ? (otherImported || otherDuplicates ? 'partial' : 'failed') : 'success',
+            importedCount: otherImported, duplicateCount: otherDuplicates,
+            errorCount: result.errorCount, bytes: result.importedBytes - phone.bytes,
+          });
+        }
+        if (phone.failed) {
+          result.errors.push(`上传助手有 ${phone.failed} 项未能匹配原件或更新相册，请核对后重试`);
+          result.errorCount += phone.failed;
+        }
         const trashedDuplicateCount = result.trashedDuplicateCount ?? 0;
         if (result.importedCount > 0 || result.totalScanned > 0) {
           await cleanIngestDirectories(this.db, source, result.importedCount > 0 || trashedDuplicateCount > 0);
@@ -1026,7 +1059,7 @@ export class AutoIngestManager extends EventEmitter {
           });
         }
 
-        if (result.importedCount > 0 || trashedDuplicateCount > 0) {
+        if (result.importedCount > 0 || trashedDuplicateCount > 0 || phone.linked) {
           this.emit('ingested', {
             watcherId: id,
             targetLibraryId,
@@ -1049,6 +1082,10 @@ export class AutoIngestManager extends EventEmitter {
           errors: result.errors,
         };
       } catch (err) {
+        recordTransfer(this.db, {
+          source: 'inbox', watcherId: id, deviceName: String(row.name),
+          status: 'failed', importedCount: 0, duplicateCount: 0, errorCount: 1,
+        });
         if (isDiskFull(err)) diskSpace(this.cfg).reportFull();
         if (diskSpace(this.cfg).blocked) throw err;
         const msg = (err as Error).message || '自动入库失败';

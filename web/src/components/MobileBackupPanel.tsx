@@ -75,7 +75,7 @@ export const MobileBackupPanel: React.FC<{
 
   const act = useAsyncAction('操作失败');
   const { copiedKey, copy } = useCopyText();
-  const { browse, path: sourcePath, setPath: setSourcePath, loadDir } = useHostDirBrowser((m) => act.setError(m));
+  const { browse, browsing, path: sourcePath, setPath: setSourcePath, loadDir } = useHostDirBrowser((m) => act.setError(m));
   const flatFolders = useMemo(() => flattenFolderTrees(folderTrees), [folderTrees]);
 
   const loadWatchers = useCallback(async () => {
@@ -131,7 +131,7 @@ export const MobileBackupPanel: React.FC<{
     e.preventDefault();
     const trimmed = sourcePath.trim();
     const target = parseFolderKey(targetKey);
-    if (!trimmed || !target) return;
+    if (act.busy || browsing || !trimmed || !target) return;
     const res = await act.run(() => api.createIngestWatcher({
       name: name.trim() || undefined,
       sourcePath: trimmed,
@@ -390,7 +390,7 @@ export const MobileBackupPanel: React.FC<{
 
               <div className="flex items-center justify-between pt-1">
                 <span className="text-[11px] text-zinc-500">创建后仅监听新落盘文件；如需处理目录里已有照片，创建后点「立即入库」。</span>
-                <button type="submit" disabled={act.busy || !sourcePath.trim() || !targetKey} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium shrink-0">
+                <button type="submit" disabled={act.busy || browsing || !sourcePath.trim() || !targetKey} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium shrink-0">
                   {act.busy ? '保存中...' : '创建并开启监听'}
                 </button>
               </div>

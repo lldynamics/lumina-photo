@@ -163,6 +163,51 @@ test('a live pair must fit together on the destination before moving either sour
   assert.equal(await fs.readFile(video, 'utf8'), 'mov');
 });
 
+test('multipart returns committed receipts on 507 and retrying only unfinished files keeps each original once', async t => {
+  const { root, db, app } = await fixture(t);
+  const library = path.join(root, 'target');
+  await fs.mkdir(library);
+  db.prepare("INSERT INTO libraries (id,name,root_path,root_identity,created_at) VALUES (1,'test',?,?,'')").run(library, rootIdentity(library));
+  const jpeg = await sharp({ create: { width: 32, height: 32, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const upload = async (names: string[]) => {
+    const form = new FormData();
+    form.append('libraryId', '1');
+    form.append('skipDuplicates', '0');
+    for (const name of names) form.append('files', new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }), name);
+    const body = new Response(form);
+    return app.inject({
+      method: 'POST', url: '/api/import/upload',
+      payload: Buffer.from(await body.arrayBuffer()), headers: { 'content-type': body.headers.get('content-type')! },
+    });
+  };
+  // Identical hashes serialize the copies. Simulate a full target after the first commit.
+  const statfs = fs.statfs;
+  const mock = t.mock.method(fs, 'statfs', async (dir: string, options?: { bigint?: boolean }) => {
+    if (dir === library && db.prepare('SELECT id FROM media LIMIT 1').get()) {
+      return options?.bigint ? { bavail: 0n, bsize: 1n } : { bavail: 0, bsize: 1 };
+    }
+    return statfs(dir, options);
+  });
+  const names = ['file-b.jpg', 'file-a.jpg', 'file-c.jpg'];
+  const partial = await upload(names);
+  assert.equal(partial.statusCode, 507, partial.body);
+  const { partialResult } = partial.json();
+  assert.equal(partialResult?.importedCount, 1, partial.body);
+  assert.equal(partialResult.errorCount, 2);
+  const status = partialResult.fileResults.map((row: { status: string }) => row.status);
+  assert.equal(status.filter((s: string) => s === 'imported').length, 1);
+  assert.equal(status.filter((s: string) => s === 'failed').length, 2);
+  const completed = names.filter((_, i) => status[i] === 'imported');
+  assert.deepEqual(await fs.readdir(library), completed);
+  assert.equal(db.prepare("SELECT status FROM transfer_history WHERE source='web'").get()?.status, 'partial');
+  mock.mock.restore();
+  const retry = await upload(names.filter((_, i) => status[i] === 'failed'));
+  assert.equal(retry.statusCode, 200, retry.body);
+  assert.equal(retry.json().importedCount, 2);
+  assert.deepEqual((await fs.readdir(library)).sort(), names.sort());
+  for (const file of names) assert.deepEqual(await fs.readFile(path.join(library, file)), jpeg);
+});
+
 test('SQLite full rolls back the write and blocks the next mutation', async t => {
   const { db, app, space } = await fixture(t);
   db.exec('CREATE TABLE filled (bytes BLOB)');

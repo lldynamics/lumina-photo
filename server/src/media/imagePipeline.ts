@@ -116,6 +116,13 @@ const tempFileResult = (filePath: string) => ({
   cleanup: async () => { await fs.unlink(filePath).catch(() => {}); },
 });
 
+async function verifyRawPreview(file: string) {
+  // A truncated embedded JPEG can still have a readable header. Probe pixels
+  // at minimum size before choosing it over the next available source.
+  await sharp(file, { failOn: 'truncated', limitInputPixels: MAX_THUMB_PIXELS })
+    .resize(1, 1).raw().toBuffer();
+}
+
 async function convertWithSips(inputPath: string, output: string, maxDim: number) {
   const { stdout } = await execFileAsync('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', inputPath], { timeout: 10000 });
   const width = Number(/^\s*pixelWidth:\s*(\d+)\s*$/m.exec(stdout)?.[1]);
@@ -255,12 +262,19 @@ export async function decodeToSharpSource(
     ]) {
       try {
         await extract();
-        if (await fileExistsNonEmpty(tmpJpg)) return tempFileResult(tmpJpg);
-      } catch { /* try next extraction method */ }
+        await verifyRawPreview(tmpJpg);
+        return tempFileResult(tmpJpg);
+      } catch {
+        // An extractor can leave a partial output that prevents the next
+        // extractor from creating its file with exclusive access.
+        await fs.unlink(tmpJpg).catch(() => {});
+      }
     }
+    let nativeError: unknown;
     if (process.platform === 'darwin') {
       try {
         await convertWithSips(inputPath, tmpJpg, fullResolution ? Infinity : maxDim);
+        if (!(await fileExistsNonEmpty(tmpJpg))) throw new Error('sips 未生成 RAW 图像');
         if (fullResolution) {
           const metadata = await sharp(tmpJpg, { limitInputPixels: MAX_EDIT_PIXELS }).metadata();
           const tags = await exiftool.read(safeExifToolPath(inputPath));
@@ -269,15 +283,15 @@ export async function decodeToSharpSource(
           if (width > 0 && height > 0 && metadata.width * metadata.height < width * height) {
             throw new Error('RAW 解码结果小于原图，请下载原文件或使用完整的 RAW 解码器');
           }
-        }
+        } else await verifyRawPreview(tmpJpg);
         return tempFileResult(tmpJpg);
       } catch (err) {
-        await fs.unlink(tmpJpg).catch(() => {});
-        throw err;
+        // Some Bayer DNGs are unsupported by the macOS system decoder.
+        nativeError = err;
       }
     }
     await fs.unlink(tmpJpg).catch(() => {});
-    if (process.platform === 'linux') {
+    if (process.platform === 'linux' || process.platform === 'darwin') {
       const tiff = await makeTempFile(cfg, 'tiff');
       try {
         await execFileAsync('dcraw_emu', ['-w', '-T', '-Z', tiff, inputPath], { timeout: 30000 });
@@ -288,6 +302,7 @@ export async function decodeToSharpSource(
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
+    if (nativeError) throw nativeError;
     if (fullResolution) throw new Error('当前主机缺少全尺寸 RAW 解码器，请下载原文件或安装 LibRaw');
     throw new Error(`Unable to extract preview from RAW file: ${inputPath}`);
   }

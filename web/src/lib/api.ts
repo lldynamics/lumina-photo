@@ -1,4 +1,4 @@
-import { galleryFetch, sessionProof } from './gallerySession';
+import { galleryFetch, sessionProof, transferDevice } from './gallerySession';
 import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary, type DecodedThumbBatchItem } from '../../../server/src/timelineBinary';
 import type {
   AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
@@ -17,6 +17,7 @@ export class ApiHttpError extends Error {
   status: number;
   authRequired: boolean;
   folderLocked: boolean;
+  partialResult?: ImportResult;
   constructor(message: string, status: number, authRequired = false, folderLocked = false) {
     super(message);
     this.status = status;
@@ -140,7 +141,8 @@ export const api = {
   clearSystemCache: (targets: ClearCacheTarget[]) =>
     apiPost<ClearCacheResult>('/api/system/clear-cache', { targets }),
   getNetworkInfo: () => apiGet<NetworkInfo>('/api/system/network'),
-  browseDirs: (dirPath?: string) => apiGet<DirBrowseResponse>(`/api/system/browse-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`),
+  browseDirs: (dirPath?: string, signal?: AbortSignal) =>
+    apiGet<DirBrowseResponse>(`/api/system/browse-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`, signal),
 
   getLibraries: (signal?: AbortSignal) => apiGet<{ libraries: Library[] }>('/api/libraries', signal),
   addLibrary: (rootPath: string, name?: string) => apiPost<{ library: Library }>('/api/libraries', { rootPath, name }),
@@ -232,6 +234,12 @@ export const api = {
 
   checkImportDuplicates: (payload: ClientDuplicateCheckRequest, signal?: AbortSignal) =>
     apiPost<ClientDuplicateCheckResponse>('/api/import/check-duplicates', payload, signal),
+  getUploadCapacity: (target: {
+    libraryId: number; targetFolderPath: string; files?: { filename: string; relativeDir?: string }[];
+  }, signal: AbortSignal) =>
+    apiPost<{ freeBytes: number | null; reserveBytes: number; conflicts?: number[]; caseInsensitive?: boolean }>(
+      '/api/import/capacity', target, signal,
+    ),
   uploadImport: (formData: FormData): Promise<ImportResult & { stats: LibraryStats }> => api.uploadImportWithProgress(formData),
   uploadImportWithProgress: (
     formData: FormData,
@@ -247,6 +255,7 @@ export const api = {
       }
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/import/upload');
+      xhr.setRequestHeader('X-Lumina-Device', transferDevice());
       const proof = sessionProof();
       if (proof) xhr.setRequestHeader('Authorization', 'Lumina ' + proof);
       xhr.withCredentials = true;
@@ -268,12 +277,15 @@ export const api = {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(parsed as unknown as ImportResult & { stats: LibraryStats });
         } else {
-          reject(new ApiHttpError(
+          const error = new ApiHttpError(
             typeof parsed?.error === 'string' && parsed.error ? parsed.error : `上传失败 (${xhr.status})`,
             xhr.status,
             Boolean(parsed?.authRequired),
             Boolean(parsed?.folderLocked),
-          ));
+          );
+          const partial = parsed?.partialResult as ImportResult | undefined;
+          if (xhr.status === 507 && Array.isArray(partial?.fileResults)) error.partialResult = partial;
+          reject(error);
         }
       };
       xhr.onerror = () => { cleanup(); reject(new Error('网络中断，上传失败')); };
@@ -286,7 +298,8 @@ export const api = {
       xhr.send(formData);
     }),
 
-  previewLocalImport: (sourcePath: string) => apiPost<LocalImportPreview>('/api/import/local/preview', { sourcePath }),
+  previewLocalImport: (sourcePath: string, signal?: AbortSignal) =>
+    apiPost<LocalImportPreview>('/api/import/local/preview', { sourcePath }, signal),
   executeLocalImport: (payload: {
     sourcePath: string; targetLibraryId: number; targetFolderPath: string;
     structureMode: 'flat' | 'preserve' | 'by_month'; transferMode: 'copy' | 'move'; skipDuplicates: boolean;
@@ -296,7 +309,7 @@ export const api = {
     sourcePath: string; targetLibraryId: number; targetFolderPath: string;
     structureMode: 'flat' | 'preserve' | 'by_month'; transferMode: 'copy' | 'move'; skipDuplicates: boolean;
     albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean;
-  }) => apiPost<LocalImportProgress>('/api/import/local/start', payload),
+  }, signal?: AbortSignal) => apiPost<LocalImportProgress>('/api/import/local/start', payload, signal),
   getLocalImportJob: (jobId: string, signal?: AbortSignal) =>
     apiGet<LocalImportProgress>(`/api/import/local/jobs/${encodeURIComponent(jobId)}`, signal),
   cancelLocalImportJob: (jobId: string) =>
@@ -395,7 +408,7 @@ export const api = {
     companionId?: string,
     operationId?: string,
     signal?: AbortSignal,
-    opts?: { albumId?: number | null; tagPaths?: readonly string[]; autoIndexAi?: boolean },
+    opts?: { albumId?: number | null; tagPaths?: readonly string[]; autoIndexAi?: boolean; holdNameConflicts?: boolean },
   ) =>
     apiPost<ImportResult & { stats: LibraryStats }>(
       `/api/import/chunked/${encodeURIComponent(uploadId)}/complete`,
@@ -405,6 +418,7 @@ export const api = {
         ...(opts?.albumId ? { albumId: opts.albumId } : {}),
         ...(opts?.tagPaths?.length ? { tagPaths: opts.tagPaths } : {}),
         ...(opts?.autoIndexAi ? { autoIndexAi: true } : {}),
+        ...(opts?.holdNameConflicts ? { holdNameConflicts: true } : {}),
       },
       signal,
     ),

@@ -2,8 +2,29 @@ const CACHE_NAME = 'lumina-shell-v6';
 const SHARE_TARGET_CACHE = 'lumina-share-target-v1';
 const MAX_ASSET_CACHE_ENTRIES = 80;
 
+function expiredShare(name) {
+  if (!name.startsWith(SHARE_TARGET_CACHE + '-')) return false;
+  const match = /^(\d{13})-[a-f0-9-]{36}$/.exec(name.slice(SHARE_TARGET_CACHE.length + 1));
+  return match && Date.now() - Number(match[1]) > 24 * 3600_000;
+}
+
 function isHtml(response) {
   return response.headers.get('content-type')?.toLowerCase().startsWith('text/html');
+}
+
+async function readShell(request) {
+  try {
+    return await caches.match(request, { cacheName: CACHE_NAME });
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeShell(request, response, prune = false) {
+  const clone = response.clone();
+  const cache = await caches.open(CACHE_NAME);
+  await cache.put(request, clone);
+  if (prune) await pruneAssetCache(cache);
 }
 
 self.addEventListener('install', () => {
@@ -11,18 +32,18 @@ self.addEventListener('install', () => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k !== CACHE_NAME && k !== SHARE_TARGET_CACHE)
-            .map((k) => caches.delete(k)),
-        ),
-      )
-      .then(() => self.clients.claim()),
-  );
+  event.waitUntil((async () => {
+    try {
+      // CacheStorage belongs to the entire origin, not just this worker.
+      const keys = await caches.keys();
+      await Promise.all(keys
+        .filter((k) => (k !== CACHE_NAME && /^lumina-shell-v\d+$/.test(k)) || expiredShare(k))
+        .map((k) => caches.delete(k)));
+    } catch {
+      // Cache maintenance must not prevent online use.
+    }
+    await self.clients.claim();
+  })());
 });
 
 async function pruneAssetCache(cache) {
@@ -48,14 +69,21 @@ self.addEventListener('fetch', (event) => {
     ) {
       event.respondWith(
         (async () => {
+          const launch = `${self.location.origin}/?action=share-target&handoff=`;
+          let cacheName;
           try {
             const formData = await req.formData();
             const shared = formData
               .getAll('media')
               .filter((entry) => entry && typeof entry.arrayBuffer === 'function');
-            const cache = await caches.open(SHARE_TARGET_CACHE);
-            const existing = await cache.keys();
-            await Promise.all(existing.map((k) => cache.delete(k)));
+            if (!shared.length) return Response.redirect(launch + 'failed', 303);
+            // The first window may still be loading (or waiting for login)
+            // when another share arrives. Never replace another batch.
+            const handoff = `${Date.now()}-${crypto.randomUUID()}`;
+            cacheName = SHARE_TARGET_CACHE + '-' + handoff;
+            const expired = (await caches.keys()).filter(expiredShare);
+            await Promise.allSettled(expired.map(name => caches.delete(name)));
+            const cache = await caches.open(cacheName);
             const manifest = [];
             for (let i = 0; i < shared.length; i++) {
               const file = shared[i];
@@ -73,10 +101,12 @@ self.addEventListener('fetch', (event) => {
               '/__lumina_shared_manifest__',
               new Response(JSON.stringify(manifest), { headers: { 'Content-Type': 'application/json' } }),
             );
+            return Response.redirect(launch + handoff, 303);
           } catch {
-            // Fall through to open import modal even if cache handoff fails
+            // Storage can be unavailable altogether, including during cleanup.
+            try { if (cacheName) await caches.delete(cacheName); } catch { /* best effort */ }
+            return Response.redirect(launch + 'failed', 303);
           }
-          return Response.redirect(`${self.location.origin}/?action=share-target`, 303);
         })(),
       );
       return;
@@ -91,8 +121,9 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/') && !isPublicPwaIcon) return;
 
   const keepAlive = (promise) => {
+    const settled = promise.catch(() => {});
     if (typeof event.waitUntil === 'function') {
-      event.waitUntil(promise.catch(() => {}));
+      event.waitUntil(settled);
     }
   };
 
@@ -103,13 +134,12 @@ self.addEventListener('fetch', (event) => {
       fetch(req)
         .then((res) => {
           if (res.ok && res.status === 200 && isHtml(res) && !isPublicShareNav) {
-            const clone = res.clone();
-            keepAlive(caches.open(CACHE_NAME).then((c) => c.put('/', clone)));
+            keepAlive(writeShell('/', res));
           }
           return res;
         })
         .catch(async () => {
-          const cached = isPublicShareNav ? null : await caches.match('/');
+          const cached = isPublicShareNav ? null : await readShell('/');
           if (cached) return cached;
           return new Response('当前处于离线状态，无法连接到「自己用的一个相册」服务端。', {
             status: 503,
@@ -123,7 +153,7 @@ self.addEventListener('fetch', (event) => {
   // Fingerprinted Vite build assets are immutable -> cache-first with bounded cache size
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
-      caches.match(req).then(async (cached) => {
+      readShell(req).then(async (cached) => {
         // Previous builds could accidentally cache the app HTML for a missing script.
         if (cached && !isHtml(cached)) return cached;
         let res;
@@ -133,13 +163,7 @@ self.addEventListener('fetch', (event) => {
           return new Response('', { status: 503 });
         }
         if (res.ok && !isHtml(res)) {
-          const clone = res.clone();
-          keepAlive(
-            caches.open(CACHE_NAME).then(async (c) => {
-              await c.put(req, clone);
-              await pruneAssetCache(c);
-            }),
-          );
+          keepAlive(writeShell(req, res, true));
         }
         return res;
       }),
@@ -153,12 +177,11 @@ self.addEventListener('fetch', (event) => {
     isPublicPwaIcon
   ) {
     event.respondWith(
-      caches.match(req).then((cached) => {
+      readShell(req).then((cached) => {
         const fetched = fetch(req)
           .then((res) => {
             if (res.ok && !isHtml(res)) {
-              const clone = res.clone();
-              keepAlive(caches.open(CACHE_NAME).then((c) => c.put(req, clone)));
+              keepAlive(writeShell(req, res));
             }
             return res;
           })

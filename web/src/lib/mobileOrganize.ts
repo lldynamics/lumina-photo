@@ -178,6 +178,7 @@ export interface PwaLaunchAction {
 
 const ALLOWED_LAUNCH_SECTIONS = new Set(['all', 'inbox', 'favorites', 'folderAlbum']);
 export const SHARE_TARGET_CACHE_NAME = 'lumina-share-target-v1';
+const handoffPattern = /^(\d{13})-[a-f0-9-]{36}$/;
 
 export function parsePwaLaunchAction(search: string): PwaLaunchAction {
   if (!search || !search.includes('=')) return { section: null, action: null };
@@ -198,10 +199,15 @@ export function parsePwaLaunchAction(search: string): PwaLaunchAction {
   }
 }
 
-export async function consumeSharedTargetFiles(): Promise<File[]> {
+export async function consumeSharedTargetFiles(handoff: string | null = null): Promise<File[]> {
   if (typeof caches === 'undefined') return [];
+  // An old worker can still hand off through the original single cache.
+  const match = handoff !== null ? handoffPattern.exec(handoff) : null;
+  if (handoff !== null && !match) return [];
+  const name = handoff === null ? SHARE_TARGET_CACHE_NAME : SHARE_TARGET_CACHE_NAME + '-' + handoff;
   try {
-    const cache = await caches.open(SHARE_TARGET_CACHE_NAME);
+    if (match && Date.now() - Number(match[1]) > 24 * 3600_000) return [];
+    const cache = await caches.open(name);
     const manifestRes = await cache.match('/__lumina_shared_manifest__');
     if (!manifestRes) return [];
     const entries = (await manifestRes.json()) as Array<{
@@ -213,9 +219,9 @@ export async function consumeSharedTargetFiles(): Promise<File[]> {
     const files: File[] = [];
     if (Array.isArray(entries)) {
       for (const entry of entries) {
-        if (!entry || typeof entry.key !== 'string') continue;
+        if (!entry || typeof entry.key !== 'string') return [];
         const fileRes = await cache.match(entry.key);
-        if (!fileRes) continue;
+        if (!fileRes) return [];
         const blob = await fileRes.blob();
         files.push(
           new File([blob], entry.name || 'shared_media', {
@@ -225,16 +231,20 @@ export async function consumeSharedTargetFiles(): Promise<File[]> {
         );
       }
     }
-    await caches.delete(SHARE_TARGET_CACHE_NAME).catch(() => {});
     return files;
   } catch {
     return [];
+  } finally {
+    await caches.delete(name).catch(() => {});
   }
 }
 
 export async function clearSharedTargetCache(): Promise<void> {
   if (typeof caches === 'undefined') return;
   try {
-    await caches.delete(SHARE_TARGET_CACHE_NAME);
+    const prefix = SHARE_TARGET_CACHE_NAME + '-';
+    const keys = await caches.keys();
+    const batches = keys.filter(key => key.startsWith(prefix) && handoffPattern.test(key.slice(prefix.length)));
+    await Promise.allSettled([SHARE_TARGET_CACHE_NAME, ...batches].map(name => caches.delete(name)));
   } catch { /* ignore */ }
 }

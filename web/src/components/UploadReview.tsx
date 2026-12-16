@@ -1,0 +1,127 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { SearchCheck } from 'lucide-react';
+import { useUploadQueue } from '../context/UploadQueueContext';
+import { sourceKey } from '../lib/fileDrop';
+import type { FlatFolderOption } from '../lib/folderTree';
+import { formatBytes } from '../lib/format';
+import { extractRelativeDir } from '../lib/mediaFormats';
+import type { ImportResult, IngestStructureMode } from '../lib/types';
+import { reviewUploadDestinations, runUploadQueue } from '../lib/uploadEngine';
+import { BTN_SECONDARY, Notice } from './shared/ui';
+
+function previewPath(file: File, folder: FlatFolderOption, mode: IngestStructureMode) {
+  const sub = mode === 'by_month' ? 'YYYY/YYYY-MM' : mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '';
+  return [folder.libraryName, folder.folderPath, sub, file.name].filter(Boolean).join('/');
+}
+
+type Review = {
+  result: ImportResult;
+  newCount: number;
+  bytes: number;
+  saved: number;
+  freeBytes: number | null;
+  reserveBytes: number;
+  conflicts: string[] | null;
+};
+
+export function UploadReview({ folder }: { folder: FlatFolderOption }) {
+  const { pendingFiles, heldFiles, structureMode, skipDuplicates, holdNameConflicts, selecting } = useUploadQueue();
+  const files = useMemo(() => pendingFiles.filter(f => !heldFiles.has(f)), [pendingFiles, heldFiles]);
+  const [review, setReview] = useState<Review | null>(null);
+  const [progress, setProgress] = useState('');
+  const [error, setError] = useState('');
+  const active = useRef<AbortController | null>(null);
+  const { libraryId, folderPath: targetFolderPath } = folder;
+  const bytes = useMemo(() => files.reduce((total, file) => total + file.size, 0), [files]);
+
+  useEffect(() => {
+    setReview(null);
+    setProgress('');
+    setError('');
+    return () => { active.current?.abort(); active.current = null; };
+  }, [files, libraryId, targetFolderPath, structureMode, skipDuplicates]);
+
+  const inspect = async () => {
+    const controller = new AbortController();
+    active.current = controller;
+    const signal = controller.signal;
+    setProgress('正在预检…');
+    setError('');
+    setReview(null);
+    try {
+      const outcome = await runUploadQueue({
+        files, libraryId, targetFolderPath, structureMode, skipDuplicates, previewOnly: true, signal,
+        onProgress: state => { if (!signal.aborted) setProgress(state.detail); },
+      });
+      if (signal.aborted || outcome.aborted) return;
+      if (outcome.fatalError) throw new Error(outcome.fatalError);
+      setProgress('核对目标路径和空间…');
+      const skipped = new Set(outcome.succeededFiles);
+      const pending = files.filter(file => !skipped.has(file));
+      const capacity = await reviewUploadDestinations(pending, { libraryId, targetFolderPath }, structureMode, signal);
+      if (signal.aborted) return;
+      setReview({
+        ...capacity, result: outcome.result, saved: outcome.precheckSavedBytes,
+        newCount: pending.length,
+        bytes: bytes - outcome.precheckSavedBytes,
+      });
+    } catch (err) {
+      if (!signal.aborted) setError((err as Error).message || '预检失败');
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setProgress('');
+      }
+    }
+  };
+
+  if (!files.length) return <Notice tone="info">全部文件已单独暂停，请在待传列表中恢复。</Notice>;
+  const lowSpace = review && review.freeBytes !== null && review.freeBytes < review.bytes + review.reserveBytes;
+  return (
+    <section className="rounded-xl bg-zinc-50 dark:bg-zinc-800/60 p-3 text-xs space-y-2">
+      <div className="flex flex-wrap items-center gap-2 justify-between">
+        <div className="min-w-0">
+          <div className="font-medium">预计上传 {files.length} 个文件 · {formatBytes(bytes)}</div>
+          {heldFiles.size > 0 && <div className="text-zinc-500">另有 {heldFiles.size} 个文件已暂停</div>}
+        </div>
+        <button type="button" className={BTN_SECONDARY} disabled={selecting}
+          onClick={() => { if (progress) active.current?.abort(); else void inspect(); }}>
+          <SearchCheck className="size-3.5 inline mr-1" />{progress ? '取消预检' : '仅预检，不上传'}
+        </button>
+      </div>
+      <details>
+        <summary className="cursor-pointer break-all text-zinc-500 dark:text-zinc-400">路径预览 · {previewPath(files[0], folder, structureMode)}</summary>
+        <div className="mt-1 space-y-1 break-all text-[11px]">
+          {files.slice(1, 10).map((file, i) => <div key={i}>{previewPath(file, folder, structureMode)}</div>)}
+          {files.length > 10 && <div>仅展示前 10 个文件</div>}
+          <div>按拍摄年月归档时由服务端读取原片日期。最终名称可能因同名冲突而调整。</div>
+        </div>
+      </details>
+      {progress && <div role="status">{progress}</div>}
+      {error && <Notice tone="error">{error}</Notice>}
+      {review && (
+        <div className="space-y-2" role="status">
+          <div className="grid grid-cols-2 gap-2 tabular-nums">
+            <span>预检后待传 {review.newCount} 个文件</span>
+            <span>预计流量 {formatBytes(review.bytes)}</span>
+            <span>{skipDuplicates ? `重复 ${review.result.duplicateCount} 项（含队列内）` : '未启用查重'}</span>
+            <span>节省 {formatBytes(review.saved)}</span>
+            <span>目标盘剩余 {review.freeBytes === null ? '未知' : formatBytes(review.freeBytes)}</span>
+            <span>需保留 {formatBytes(review.reserveBytes)}</span>
+          </div>
+          {lowSpace && <Notice tone="warn">预计目标磁盘空间不足，请减少本次选择或释放空间。</Notice>}
+          {review.conflicts === null ? (
+            <div>{structureMode === 'by_month' ? '按拍摄年月归档时，上传后才能核对同名文件。' : '当前服务端将在上传时核对同名文件。'}</div>
+          ) : review.conflicts.length ? (
+            <Notice tone="warn">
+              预计有 {review.conflicts.length} 个同名冲突（含队列内）。{holdNameConflicts ? '冲突文件将留在失败列表。' : '冲突文件将自动改名。'}
+              <ul className="break-all">{review.conflicts.slice(0, 5).map((name, i) => <li key={i}>{name}</li>)}</ul>
+              {review.conflicts.length > 5 && <div>仅展示前 5 个冲突路径</div>}
+            </Notice>
+          ) : <div>未发现同名冲突</div>}
+          <div className="text-zinc-500">预检只发送指纹与文件信息。上传时会重新核对目标路径和可用空间。</div>
+        </div>
+      )}
+    </section>
+  );
+}

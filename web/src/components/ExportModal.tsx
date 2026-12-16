@@ -1,4 +1,4 @@
-import { selectionBatch } from '../../../server/src/exportSelection';
+import { localBatchDirectory, localExportDestination, selectionBatch } from '../../../server/src/exportSelection';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Download, FolderOutput, Package } from 'lucide-react';
 import { useAsyncAction, useHostDirBrowser } from '../hooks/useAsync';
@@ -43,12 +43,13 @@ export const ExportModal: React.FC<{
   const [includeLiveVideo, setIncludeLiveVideo] = useState(true);
   const [zipName, setZipName] = useState('自己用的一个相册导出');
   const [subfolderName, setSubfolderName] = useState('');
+  const [separateBatches, setSeparateBatches] = useState(true);
   const [skipExisting, setSkipExisting] = useState(true);
   const [localResult, setLocalResult] = useState<LocalExportResult | null>(null);
 
   const act = useAsyncAction('导出失败');
   const exportAbortRef = useRef<AbortController | null>(null);
-  const { browse, path: destPath, setPath: setDestPath, loadDir } = useHostDirBrowser(act.setError);
+  const { browse, browsing, path: destPath, setPath: setDestPath, loadDir } = useHostDirBrowser(act.setError);
 
   useEffect(() => () => { exportAbortRef.current?.abort(); }, []);
 
@@ -57,12 +58,20 @@ export const ExportModal: React.FC<{
     exportAbortRef.current?.abort();
     exportAbortRef.current = null;
     setBatchIndex(0);
+    setSeparateBatches(true);
     setZipName(target.defaultZipName || '自己用的一个相册导出');
     act.clearError(); setLocalResult(null); setSubfolderName('');
     if (!isAdmin) setTab('zip');
-    else void loadDir().catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, target, isAdmin]);
+
+  useEffect(() => {
+    if (open && isAdmin && tab === 'local' && !browse && !destPath) void loadDir();
+  }, [open, isAdmin, tab, browse, destPath, loadDir]);
+
+  useEffect(() => {
+    setLocalResult(null);
+  }, [quality, preserveFolders, includeLiveVideo, skipExisting, separateBatches, destPath, subfolderName]);
 
   if (!open || !target) return null;
 
@@ -73,6 +82,7 @@ export const ExportModal: React.FC<{
   };
 
   const multiple = batch && batch.count > 1;
+  const batchDirectory = localBatchDirectory(batch);
   const archiveName = (zipName.trim() || '自己用的一个相册导出') + (multiple ? `-${batch.index + 1}-of-${batch.count}` : '');
   const mediaIds = batch?.ids ?? target.mediaIds;
   const buildRequest = (extra: Partial<ExportRequest> = {}): ExportRequest => ({
@@ -107,9 +117,8 @@ export const ExportModal: React.FC<{
 
   const handleLocalExport = () => {
     const base = destPath.trim();
-    if (!base) return;
-    const sub = subfolderName.trim().replace(/[\\/\0]/g, '');
-    const finalDest = sub ? `${base.replace(/\/+$/, '')}/${sub}` : base;
+    if (act.busy || browsing || !base) return;
+    const finalDest = localExportDestination(base, subfolderName, separateBatches ? batchDirectory : '');
     setLocalResult(null);
     void act.run(async () => {
       exportAbortRef.current?.abort();
@@ -148,7 +157,8 @@ export const ExportModal: React.FC<{
       )}
       <UnderlineTabs
         value={tab}
-        onChange={setTab}
+        disabled={act.busy}
+        onChange={value => { setTab(value); act.clearError(); }}
         tabs={[
           { id: 'zip', label: '打包下载 ZIP（适合手机/跨设备）', icon: <Package className="w-3.5 h-3.5" />, activeClassName: 'border-indigo-600 text-indigo-600 dark:text-indigo-400' },
           { id: 'local', label: '导出到本地文件夹 / U 盘', icon: <FolderOutput className="w-3.5 h-3.5" />, activeClassName: 'border-indigo-600 text-indigo-600 dark:text-indigo-400', hidden: !isAdmin },
@@ -160,7 +170,7 @@ export const ExportModal: React.FC<{
           <div className="grid grid-cols-3 gap-2">
             {QUALITY_OPTIONS.map((q) => (
               <button
-                key={q.id} type="button" onClick={() => setQuality(q.id)}
+                key={q.id} type="button" disabled={act.busy} onClick={() => setQuality(q.id)}
                 className={`p-2.5 rounded-xl border text-left transition-colors ${
                   quality === q.id
                     ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200'
@@ -176,10 +186,10 @@ export const ExportModal: React.FC<{
 
         <div className="flex flex-wrap gap-4">
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={preserveFolders} onChange={(e) => setPreserveFolders(e.target.checked)} />保留相册树状文件夹结构
+            <input type="checkbox" disabled={act.busy} checked={preserveFolders} onChange={(e) => setPreserveFolders(e.target.checked)} />保留相册树状文件夹结构
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={includeLiveVideo} onChange={(e) => setIncludeLiveVideo(e.target.checked)} />同时导出实况照片的视频 (.mov)
+            <input type="checkbox" disabled={act.busy} checked={includeLiveVideo} onChange={(e) => setIncludeLiveVideo(e.target.checked)} />同时导出实况照片的视频 (.mov)
           </label>
         </div>
 
@@ -187,7 +197,7 @@ export const ExportModal: React.FC<{
           <div className="space-y-4 pt-1">
             <Field label="压缩包文件名">
               <div className="flex items-center gap-1.5">
-                <input value={zipName} onChange={(e) => setZipName(e.target.value)} className={`${INPUT_CLS} flex-1`} />
+                <input disabled={act.busy} value={zipName} onChange={(e) => setZipName(e.target.value)} className={`${INPUT_CLS} flex-1`} />
                 <span className="text-zinc-400">{multiple && `-${batch.index + 1}-of-${batch.count}`}.zip</span>
               </div>
             </Field>
@@ -201,21 +211,30 @@ export const ExportModal: React.FC<{
           </div>
         ) : (
           <div className="space-y-3 pt-1">
-            <Field label="选择导出目标文件夹">
-              <HostDirBrowser
-                browse={browse} onNavigate={(p) => { act.clearError(); void loadDir(p); }}
-                pathValue={destPath} onPathChange={setDestPath}
-                folderIconClass="w-3.5 h-3.5 text-indigo-500" listMaxHeightClass="max-h-36"
-              />
-            </Field>
+            <fieldset disabled={act.busy}>
+              <Field label="选择导出目标文件夹" extra={browsing && <span role="status">正在读取目录…</span>}>
+                <HostDirBrowser
+                  browse={browse} onNavigate={(p) => { act.clearError(); setLocalResult(null); void loadDir(p); }}
+                  pathValue={destPath} onPathChange={setDestPath}
+                  folderIconClass="w-3.5 h-3.5 text-indigo-500" listMaxHeightClass="max-h-36"
+                />
+              </Field>
+            </fieldset>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-              <input value={subfolderName} onChange={(e) => setSubfolderName(e.target.value)} placeholder="可选：新建子目录名（如 精选导出）" className={INPUT_CLS} />
+              <input disabled={act.busy} value={subfolderName} onChange={(e) => setSubfolderName(e.target.value)} placeholder="可选：新建子目录名（如 精选导出）" className={INPUT_CLS} />
               <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={skipExisting} onChange={(e) => setSkipExisting(e.target.checked)} />目标已存在同名文件时跳过
+                <input type="checkbox" disabled={act.busy} checked={skipExisting} onChange={(e) => setSkipExisting(e.target.checked)} />目标已存在同名文件时跳过
               </label>
             </div>
+            {batchDirectory && (
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={separateBatches} disabled={act.busy} onChange={e => setSeparateBatches(e.target.checked)} />
+                <span>分批保存到独立子目录（本批为 {batchDirectory}）{!separateBatches && skipExisting && '。当前后续批次的同名文件将被跳过。'}</span>
+              </label>
+            )}
             {localResult && (
-              <Notice tone="success" icon={<CheckCircle2 className="w-4 h-4 text-emerald-500" />}>
+              <Notice tone={localResult.errors.length ? 'warn' : 'success'} role="status"
+                icon={!localResult.errors.length && <CheckCircle2 className="w-4 h-4 text-emerald-500" />}>
                 <div className="font-semibold">
                   {localResult.errors.length ? '导出有遗漏，已导出' : '已导出'} {localResult.exportedCount} 项（共 {formatBytes(localResult.totalBytes)}）
                   {localResult.skippedExistingCount > 0 && `，跳过已存在 ${localResult.skippedExistingCount} 项`}
@@ -227,7 +246,7 @@ export const ExportModal: React.FC<{
             <Notice tone="error">{act.error}</Notice>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={handleClose} className={BTN_SECONDARY}>{act.busy ? '取消导出' : '关闭'}</button>
-              <button type="button" disabled={act.busy || !destPath.trim()} onClick={handleLocalExport} className="px-5 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+              <button type="button" disabled={act.busy || browsing || !destPath.trim()} onClick={handleLocalExport} className="px-5 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
                 {act.busy ? '正在导出...' : '立即导出到此目录'}
               </button>
             </div>

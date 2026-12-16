@@ -210,6 +210,15 @@ export function initSchema(db: DatabaseSync): void {
       );
       CREATE TABLE IF NOT EXISTS live_fingerprints (media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, motion_hash TEXT NOT NULL, mtime_ms REAL NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_live_fingerprints_motion_hash ON live_fingerprints(motion_hash);
+      CREATE TABLE IF NOT EXISTS transfer_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at INTEGER NOT NULL, source TEXT NOT NULL,
+        device_id TEXT NOT NULL, device_name TEXT NOT NULL, user_id INTEGER, user_name TEXT NOT NULL,
+        status TEXT NOT NULL, imported INTEGER NOT NULL, duplicates INTEGER NOT NULL,
+        errors INTEGER NOT NULL, bytes INTEGER NOT NULL, receipt TEXT, backup_verified INTEGER,
+        UNIQUE(source,device_id,receipt)
+      );
+      CREATE INDEX IF NOT EXISTS idx_transfer_user ON transfer_history(user_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_transfer_date ON transfer_history(recorded_at);
       CREATE TABLE IF NOT EXISTS import_receipts (operation TEXT NOT NULL, unit TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(operation, unit));
       CREATE INDEX IF NOT EXISTS idx_import_receipts_age ON import_receipts(created_at);
       CREATE TABLE IF NOT EXISTS folder_move_journal (

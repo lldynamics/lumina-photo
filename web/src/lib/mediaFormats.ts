@@ -1,4 +1,5 @@
 import { sourceKey } from './fileDrop';
+import { computeClientFullHashOffThread } from './uploadFingerprint';
 
 export const PHOTO_EXTS = new Set([
   'jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp', 'tif', 'tiff', 'heic', 'heif',
@@ -74,17 +75,44 @@ export function fileIdentitySignature(file: File, keyFn: (f: File) => string = s
   return `${keyFn(file)}\0${file.size}\0${file.lastModified}`;
 }
 
-export function filterAndDedupeFiles(
+// Reuse content checks for ambiguous camera filenames across selection and recovery.
+const selectionHashes = new WeakMap<File, string>();
+export const selectionHash = (file: File) => selectionHashes.get(file);
+export async function ensureSelectionHash(file: File, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const cached = selectionHashes.get(file);
+  if (cached) return cached;
+  try {
+    const hash = await computeClientFullHashOffThread(file, signal);
+    selectionHashes.set(file, hash);
+    return hash;
+  } catch {
+    signal?.throwIfAborted();
+    return null; // A read failure must never discard the file.
+  }
+}
+
+export async function filterAndDedupeFiles(
   existing: readonly File[],
   incoming: readonly File[],
   keyFn: (f: File) => string = sourceKey,
-): { files: File[]; skippedUnsupported: string[]; skippedDuplicatesInSelection: number } {
-  const seen = new Set(existing.map((f) => fileIdentitySignature(f, keyFn)));
+  signal?: AbortSignal,
+): Promise<{ files: File[]; skippedUnsupported: string[]; skippedDuplicatesInSelection: number }> {
+  // A camera can reuse filenames, byte lengths and timestamps. Hash only collisions.
+  const candidates = new Map<string, File[]>();
+  const hashes = new Map<string, Set<string>>();
+  for (const file of existing) {
+    const key = fileIdentitySignature(file, keyFn);
+    const bucket = candidates.get(key) ?? [];
+    bucket.push(file);
+    candidates.set(key, bucket);
+  }
   const files = [...existing];
   const skippedUnsupported: string[] = [];
   let skippedDuplicatesInSelection = 0;
 
   for (const file of incoming) {
+    signal?.throwIfAborted();
     const mediaType = classifyClientMedia(file.name);
     if (!mediaType) {
       if (!isIgnoredUploadName(file.name)) {
@@ -93,11 +121,26 @@ export function filterAndDedupeFiles(
       continue;
     }
     const sig = fileIdentitySignature(file, keyFn);
-    if (seen.has(sig)) {
-      skippedDuplicatesInSelection++;
-      continue;
+    const bucket = candidates.get(sig);
+    if (bucket) {
+      let known = hashes.get(sig);
+      if (!known) {
+        known = new Set<string>();
+        for (const candidate of bucket) {
+          const hash = await ensureSelectionHash(candidate, signal);
+          if (hash) known.add(hash);
+        }
+        hashes.set(sig, known);
+      }
+      const hash = await ensureSelectionHash(file, signal);
+      if (hash && known.has(hash)) {
+        skippedDuplicatesInSelection++;
+        continue;
+      }
+      if (hash) known.add(hash);
+    } else {
+      candidates.set(sig, [file]);
     }
-    seen.add(sig);
     files.push(file);
   }
 

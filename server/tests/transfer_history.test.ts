@@ -1,0 +1,56 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import Fastify from 'fastify';
+import { setRequestAuth } from '../src/routes/auth.js';
+import { initSchema } from '../src/db/schema.js';
+import { recordTransfer, registerTransferHistory } from '../src/transferHistory.js';
+
+test('upload history groups by device, pages, filters, isolates members and replaces reissued receipts', async t => {
+  const db = new DatabaseSync(':memory:');
+  initSchema(db);
+  initSchema(db);
+  const app = Fastify();
+  t.after(async () => { await app.close(); db.close(); });
+  let role: 'admin' | 'member' | 'viewer' = 'admin';
+  app.addHook('onRequest', async req => {
+    setRequestAuth(req, { authenticated: true, authRequired: true, hasPasscode: true, isLoopback: false,
+      requireOnLoopback: false, envManaged: false, currentUser: { role, id: 42, username: 'lin', displayName: 'lin', allowedLibraryIds: null } });
+  });
+  registerTransferHistory(app, db);
+  const base = { importedCount: 1, duplicateCount: 0, errorCount: 0, status: 'success' as const };
+  const phone = { ...base, deviceId: 'p1', source: 'iphone' as const, receiptId: 'private-id' };
+  recordTransfer(db, { ...phone, errorCount: 1, status: 'failed' });
+  recordTransfer(db, { ...phone, backupVerified: true });
+  for (let i = 0; i < 51; i++) recordTransfer(db, { ...base, source: 'web', userId: 42, userName: 'lin', deviceId: 'mac' });
+  recordTransfer(db, { ...base, source: 'local', userId: 43, userName: 'lee' });
+  const get = async (query = '') => app.inject({ method: 'GET', url: '/api/import/history?' + query });
+  const page = (await get()).json();
+  assert.equal(page.devices.length, 3);
+  assert.equal(page.entries.length, 50);
+  assert.equal((await get('before=' + page.next)).json().entries.length, 3);
+  const refreshed = Date.now() + 2000;
+  t.mock.method(Date, 'now', () => refreshed);
+  recordTransfer(db, { ...phone, deviceName: 'New phone name', backupVerified: true });
+  const recent = (await get()).json();
+  assert.equal(recent.entries[0].source, 'iphone');
+  assert.equal(recent.entries[0].recordedAt, refreshed);
+  assert.equal(recent.entries[0].deviceName, 'New phone name');
+  assert.equal(recent.devices[0].deviceName, 'New phone name');
+  assert.equal(recent.devices[0].lastSeen, refreshed);
+  assert.equal((await get('before=' + recent.next)).json().entries.length, 3);
+  const filtered = await get('device=p1&source=iphone');
+  assert.equal(filtered.json().entries.length, 1);
+  assert.equal(filtered.json().devices[0].errors, 0);
+  assert.ok(filtered.json().devices[0].lastBackup);
+  assert.ok(!filtered.body.includes('private-id'));
+  assert.equal((await get('user=lee')).json().entries.length, 1);
+  assert.equal((await get('until=100')).json().entries.length, 0);
+  assert.equal((await get('from=350&until=100')).statusCode, 400);
+  role = 'member';
+  assert.equal((await get('device=p1')).json().entries.length, 0);
+  assert.equal((await get()).json().devices.length, 0);
+  assert.equal((await get('source=local')).json().entries.length, 0);
+  role = 'viewer';
+  assert.equal((await get()).statusCode, 403);
+});

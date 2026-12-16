@@ -75,7 +75,13 @@ try {
   }
   const start = performance.now();
   let scanMs = 0;
-  const scan = scanner.queueLibraryScan(2).then(() => { scanMs = Math.round(performance.now() - start); });
+  let readyMs = 0;
+  const scan = scanner.queueLibraryScan(2).then(async () => {
+    scanMs = Math.round(performance.now() - start);
+    // Scans enqueue thumbnails in the background. Keep probing until both finish.
+    await scanner.processPendingThumbnails();
+    readyMs = Math.round(performance.now() - start);
+  });
   async function search() {
     for (let i = 2; i < rounds + 2; i++) {
       const before = performance.now();
@@ -92,7 +98,7 @@ try {
   await Promise.all([probe(), Promise.all([scan, search()]).finally(() => { running = false; })]);
   const ready = db.prepare('SELECT count(*) AS n FROM media WHERE library_id=2 AND thumb_ready=1 AND thumbhash IS NOT NULL').get();
   assert.equal(ready?.n, photos);
-  console.log(JSON.stringify({ size, photos, rounds, coldMs, scanMs, elapsedMs: Math.round(performance.now() - start),
+  console.log(JSON.stringify({ size, photos, rounds, coldMs, scanMs, readyMs, elapsedMs: Math.round(performance.now() - start),
     probe: stats(probes), searchPair: stats(searches), startMiB, peakMiB, endMiB: rss(),
     sha256: createHash('sha256').update(raw).digest('hex') }));
 } finally {

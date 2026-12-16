@@ -69,21 +69,45 @@ export function useCopyText(timeoutMs = 1800) {
 
 export function useHostDirBrowser(onError?: (msg: string) => void) {
   const [browse, setBrowse] = useState<DirBrowseResponse | null>(null);
-  const [path, setPath] = useState('');
+  const [path, setPathState] = useState('');
+  const [browsing, setBrowsing] = useState(false);
+  const request = useRef<AbortController | null>(null);
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
+  useEffect(() => () => request.current?.abort(), []);
+
+  const setPath = useCallback((value: string) => {
+    // An older directory listing must never overwrite a path typed by the user.
+    request.current?.abort();
+    setBrowsing(false);
+    setPathState(value);
+  }, []);
+
   const loadDir = useCallback(async (dirPath?: string, fallback = '无法读取目录') => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setBrowsing(true);
     try {
-      const res = await api.browseDirs(dirPath);
+      const res = await api.browseDirs(dirPath, controller.signal);
+      if (controller.signal.aborted) return;
       setBrowse(res);
-      if (res.currentPath) setPath(res.currentPath);
+      if (res.currentPath) setPathState(res.currentPath);
       return res;
     } catch (err) {
-      onErrorRef.current?.((err as Error)?.message || fallback);
+      if (!controller.signal.aborted) {
+        if (dirPath) setPathState('');
+        onErrorRef.current?.((err as Error)?.message || fallback);
+      }
       return undefined;
+    } finally {
+      if (!controller.signal.aborted) {
+        request.current = null;
+        setBrowsing(false);
+      }
     }
   }, []);
 
-  return { browse, setBrowse, path, setPath, loadDir };
+  return { browse, setBrowse, path, setPath, loadDir, browsing };
 }

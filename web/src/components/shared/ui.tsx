@@ -68,11 +68,12 @@ export function SegmentedControl<T extends string>({
 }
 
 export function UnderlineTabs<T extends string>({
-  tabs, value, onChange, className = '',
+  tabs, value, onChange, disabled = false, className = '',
 }: {
   tabs: ReadonlyArray<{ id: T; label: React.ReactNode; icon?: React.ReactNode; activeClassName?: string; hidden?: boolean }>;
   value: T;
   onChange: (next: T) => void;
+  disabled?: boolean;
   className?: string;
 }) {
   return (
@@ -81,7 +82,7 @@ export function UnderlineTabs<T extends string>({
         const active = value === t.id;
         return (
           <button
-            key={t.id} type="button" onClick={() => onChange(t.id)}
+            key={t.id} type="button" disabled={disabled} onClick={() => onChange(t.id)}
             className={`px-3 py-2 text-xs font-medium border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
               active ? (t.activeClassName ?? 'border-blue-600 text-blue-600 dark:text-blue-400') : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}

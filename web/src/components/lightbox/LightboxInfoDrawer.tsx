@@ -50,8 +50,9 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   onCloseDrawer, onCloseLightbox, onDetailUpdated, onApplyBatch, onApplySingleUpdate,
   onMoveToFolder, onSetFolderCover, onJumpToPerson, onFindVisualSimilar, onMutated, onNotify,
 }) => {
-  const [notesDraft, setNotesDraft] = useState(detail?.notes ?? '');
-  const [dateDraft, setDateDraft] = useState(detail ? toDatetimeLocalValue(detail.takenAt) : '');
+  const [notesDraft, setNotesDraft] = useState<string | null>(null);
+  const [dateDraft, setDateDraft] = useState<string | null>(null);
+  const savedDate = detail ? toDatetimeLocalValue(detail.takenAt) : '';
   const [tagInput, setTagInput] = useState('');
   const [peopleOptions, setPeopleOptions] = useState<PersonSummary[] | null>(null);
   const [reassignTargetId, setReassignTargetId] = useState('__new__');
@@ -61,10 +62,14 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   const sheetSwipeRef = useRef<{ y: number; active: boolean } | null>(null);
   const { copy } = useCopyText();
 
+  // Only clear an acknowledged draft. Another field or an earlier save may
+  // finish while the user is still typing.
   useEffect(() => {
-    setNotesDraft(detail?.notes ?? '');
-    setDateDraft(detail ? toDatetimeLocalValue(detail.takenAt) : '');
-  }, [detail?.id, detail?.notes, detail?.takenAt]);
+    setNotesDraft(draft => draft?.trim() === (detail?.notes ?? '') ? null : draft);
+  }, [detail?.notes]);
+  useEffect(() => {
+    setDateDraft(draft => draft === savedDate ? null : draft);
+  }, [savedDate]);
 
   useEffect(() => { setReassignNewName(''); }, [detail?.id]);
 
@@ -222,8 +227,12 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                 <div className="px-2.5 py-1.5 rounded-lg bg-zinc-800/80 border border-zinc-700/70 text-zinc-200 whitespace-pre-wrap">{detail.notes}</div>
               ) : (
                 <textarea
-                  rows={2} value={notesDraft} onChange={(e) => setNotesDraft(e.target.value)}
-                  onBlur={() => { if ((detail.notes ?? '') !== notesDraft) void onApplySingleUpdate({ notes: notesDraft }); }}
+                  rows={2} value={notesDraft ?? detail.notes ?? ''} onChange={(e) => setNotesDraft(e.target.value)}
+                  onBlur={() => {
+                    if (notesDraft !== null && (savingMeta || (detail.notes ?? '') !== notesDraft)) {
+                      void onApplySingleUpdate({ notes: notesDraft });
+                    }
+                  }}
                   placeholder="写点拍摄故事或关键词，方便日后搜索..." className={`${DARK_FIELD} focus:border-blue-500 resize-none`}
                 />
               )}
@@ -241,12 +250,12 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800">来源: {detail.timeSource}</span>
               </div>
               <div className="flex gap-1.5">
-                <input type="datetime-local" value={dateDraft} onChange={(e) => setDateDraft(e.target.value)} className={`${DARK_FIELD} flex-1 px-2`} />
+                <input type="datetime-local" value={dateDraft ?? savedDate} onChange={(e) => setDateDraft(e.target.value)} className={`${DARK_FIELD} flex-1 px-2`} />
                 <button
                   type="button" disabled={savingMeta}
                   onClick={() => {
-                    if (!dateDraft) return;
-                    const parsed = new Date(dateDraft);
+                    if (!(dateDraft ?? savedDate)) return;
+                    const parsed = new Date(dateDraft ?? savedDate);
                     if (!Number.isFinite(parsed.getTime())) { onNotify?.('请输入有效的日期与时间'); return; }
                     void onApplySingleUpdate({ takenAt: parsed.toISOString() });
                   }}

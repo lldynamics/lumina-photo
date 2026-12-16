@@ -23,12 +23,24 @@ export const UploadFloatingBar: React.FC = () => {
 
   const isLocalRunning = q.localJob?.status === 'running';
   const isPaused = !q.uploading && q.paused && q.pendingFiles.length > 0;
-  const hasFailed = !q.uploading && !isPaused && q.failedItems.length > 0;
-  const hasRecentDone = !q.uploading && !isPaused && !isLocalRunning && !q.floatingDismissed && Boolean(q.lastOutcome && !q.lastOutcome.aborted);
-
-  if (!q.uploading && !isPaused && !isLocalRunning && !hasFailed && !hasRecentDone) return null;
+  const hasFailed = !q.uploading && !isPaused && !q.floatingDismissed && (
+    q.failedItems.length > 0 || Boolean(q.lastOutcome?.fatalError)
+  );
+  const hasRecentDone = !q.uploading && !isPaused && !isLocalRunning && !q.floatingDismissed &&
+    Boolean(q.lastOutcome && !q.lastOutcome.aborted && !q.lastOutcome.fatalError);
 
   const openModal = () => ov.openImport();
+
+  if (q.checkpoint && !q.uploading && !q.floatingDismissed && !isLocalRunning) {
+    return (
+      <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-4 z-40 max-w-[calc(100vw-2rem)] rounded-2xl bg-white dark:bg-zinc-900 shadow-lg border border-blue-200 dark:border-blue-900 p-3 flex gap-3 items-center text-xs">
+        <button type="button" className="text-blue-600 dark:text-blue-400" onClick={openModal}>
+          上次有 {q.checkpoint.keys.length} 个文件待传 · 重新选择并恢复
+        </button>
+        <button type="button" aria-label="关闭恢复提示" onClick={() => q.setFloatingDismissed(true)}><X className="size-3.5" /></button>
+      </div>
+    );
+  }
 
   if (q.uploading && q.progress) {
     const speed = q.progress.bytesPerSec > 1024 ? `${formatBytes(q.progress.bytesPerSec)}/s` : '';
@@ -103,13 +115,15 @@ export const UploadFloatingBar: React.FC = () => {
             <div className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
               上传已暂停 · 剩余 {q.pendingFiles.length} 项
             </div>
-            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">已传分片已保留，点击一键续传</div>
+            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {q.heldFiles.size === q.pendingFiles.length ? '点击展开，选择要恢复的文件' : '继续时将核对已上传的分片'}
+            </div>
           </div>
         </button>
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => void q.resumeUpload()}
+            onClick={() => { if (q.heldFiles.size === q.pendingFiles.length) openModal(); else void q.resumeUpload(); }}
             title="继续断点续传"
             className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium inline-flex items-center gap-1"
           >
@@ -148,7 +162,8 @@ export const UploadFloatingBar: React.FC = () => {
                     : `本地导入中 (${q.localJob.processed}/${q.localJob.total})`}
               </div>
               <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                {q.localJob.currentFile || `新增 ${q.localJob.importedCount} · 重复 ${q.localJob.duplicateCount}`}
+                {q.localReconnecting ? '暂时无法获取进度，正在重新连接…' :
+                  q.localJob.currentFile || `新增 ${q.localJob.importedCount} · 重复 ${q.localJob.duplicateCount}`}
               </div>
             </div>
             <span className="tabular-nums font-medium text-blue-600 dark:text-blue-400">{pct}%</span>
@@ -180,9 +195,9 @@ export const UploadFloatingBar: React.FC = () => {
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           <div className="min-w-0">
             <div className="font-medium text-amber-950 dark:text-amber-200 truncate">
-              有 {q.failedItems.length} 项上传失败
+              {q.lastOutcome?.fatalError || `有 ${q.failedItems.length} 项上传失败`}
             </div>
-            <div className="text-[11px] text-amber-700 dark:text-amber-300/80">点击展开并一键仅重试失败项</div>
+            <div className="text-[11px] text-amber-700 dark:text-amber-300/80">点击展开查看详情</div>
           </div>
         </button>
         <button

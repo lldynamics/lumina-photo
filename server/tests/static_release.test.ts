@@ -52,6 +52,15 @@ test('a running server serves assets from the current web build and returns 404 
     assert.match(page.body, /index-current\.js/);
     assert.equal(page.headers['cache-control'], url.startsWith('/s/') ? 'private, no-store' : 'no-cache');
   }
+  for (const url of ['/s/', '/s/%E4%BB', '/s/' + 'a'.repeat(150)]) {
+    const invalid = await app.inject(url);
+    assert.ok([400, 414].includes(invalid.statusCode), url);
+    assert.match(invalid.body, /分享链接无效/);
+    assert.equal(invalid.headers['cache-control'], 'private, no-store');
+  }
+  const badApi = await app.inject('/api/public/shares/%E4%BB');
+  assert.equal(badApi.statusCode, 400);
+  assert.equal(badApi.json().code, 'FST_ERR_BAD_URL');
   assert.equal((await app.inject('/api/auth/status')).headers['cache-control'], 'private, no-store');
   assert.equal((await app.inject('/api/shares')).headers['cache-control'], 'private, no-store');
   const after = await app.inject('/assets/index-current.js');

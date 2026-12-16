@@ -61,6 +61,7 @@ import { LightboxActions } from './lightbox/LightboxActions';
 import { LightboxFaceOverlay } from './lightbox/LightboxFaceOverlay';
 import { LightboxInfoDrawer } from './lightbox/LightboxInfoDrawer';
 import { LightboxShortcutsOverlay } from './lightbox/LightboxShortcutsOverlay';
+import { enqueueMediaEdit, pendingMarks, type PendingEdit } from './lightbox/mediaEdits';
 
 interface LightboxProps {
   items: MediaItem[];
@@ -142,9 +143,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [detailRetry, setDetailRetry] = useState(0);
   const activeDetailId = useRef(currentId);
   activeDetailId.current = currentId;
+  const detailRequest = useRef<AbortController | null>(null);
   const detail = loadedDetail?.id === currentId ? loadedDetail : null;
   const setDetail = useCallback((value: MediaDetail | null) => {
-    if (!value || value.id === activeDetailId.current) setLoadedDetail(value);
+    if (value && value.id !== activeDetailId.current) return;
+    // A completed mutation supersedes any initial read still in flight.
+    detailRequest.current?.abort();
+    setDetailFailed(false);
+    setLoadedDetail(value);
   }, []);
 
   const [infoOpen, setInfoOpen] = useState(false);
@@ -203,7 +209,9 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [dismissDragY, setDismissDragY] = useState(0);
   const [swipeOffsetX, setSwipeOffsetX] = useState(0);
 
-  const [savingMeta, setSavingMeta] = useState(false);
+  const editQueue = useRef(new Map<number, Promise<unknown>>());
+  const [pendingEdits, setPendingEdits] = useState<PendingEdit[]>([]);
+  const { isFav, isOrg, rating, savingMeta } = pendingMarks(detail ?? currentItem, pendingEdits);
   const [editingFaceId, setEditingFaceId] = useState<number | null>(null);
   const [hoveredFaceId, setHoveredFaceId] = useState<number | null>(null);
   const [showFaceBoxes, setShowFaceBoxes] = useState(defaultShowFaceBoxes);
@@ -362,9 +370,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setDetailFailed(false);
     if (!currentItem || shareToken) return setDetail(null);
     const controller = new AbortController();
+    detailRequest.current = controller;
     api
       .getMediaDetail(currentItem.id, controller.signal)
-      .then((d) => !controller.signal.aborted && setDetail(d))
+      .then((d) => !controller.signal.aborted && d.id === activeDetailId.current && setLoadedDetail(d))
       .catch(() => !controller.signal.aborted && setDetailFailed(true));
     return () => controller.abort();
   }, [currentItem?.id, shareToken, detailRetry, setDetail]);
@@ -406,10 +415,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   const applySingleUpdate = useCallback(
     async (patch: MediaMetadataPatch) => {
-      if (!currentItem || shareToken) return;
-      setSavingMeta(true);
+      if (!currentItem || shareToken || readOnly || trashingIdsRef.current.has(currentItem.id)) return;
+      const edit = { id: currentItem.id, patch };
+      setPendingEdits(prev => [...prev, edit]);
       try {
-        const updated = await api.updateMedia(currentItem.id, patch);
+        const updated = await enqueueMediaEdit(editQueue.current, edit.id, () => api.updateMedia(edit.id, patch));
         setDetail(updated);
         onItemPatched?.(updated);
         const structural = patch.takenAt !== undefined || patch.estimatedDate !== undefined || patch.scanDate !== undefined;
@@ -417,24 +427,24 @@ export const Lightbox: React.FC<LightboxProps> = ({
       } catch (err) {
         onNotify?.((err as Error).message || '保存更改失败');
       } finally {
-        setSavingMeta(false);
+        setPendingEdits(prev => prev.filter(item => item !== edit));
       }
     },
-    [currentItem, shareToken, setDetail, onMutated, onItemPatched, onNotify],
+    [currentItem, shareToken, readOnly, setDetail, onMutated, onItemPatched, onNotify],
   );
 
   const applyBatch = useCallback(
     async (action: BatchActionType, extra?: { albumId?: number; tagPath?: string; rating?: number }) => {
-      if (!currentItem || shareToken) return;
+      if (!currentItem || shareToken || readOnly || trashingIdsRef.current.has(currentItem.id)) return;
       const targetId = currentItem.id;
-      if (action === 'trash') {
-        if (trashingIdsRef.current.has(targetId)) return;
-        trashingIdsRef.current.add(targetId);
-      }
+      if (action === 'trash') trashingIdsRef.current.add(targetId);
       const nextItem = action === 'trash' ? items[currentIndex + 1] ?? items[currentIndex - 1] ?? null : null;
       try {
-        const res = await api.batchMedia({ mediaIds: [targetId], action, ...extra });
-        if (action === 'trash') {
+        const { res, refreshed } = await enqueueMediaEdit(editQueue.current, targetId, async () => {
+          const res = await api.batchMedia({ mediaIds: [targetId], action, ...extra });
+          return { res, refreshed: action === 'trash' ? null : await api.getMediaDetail(targetId) };
+        });
+        if (!refreshed) {
           onItemTrashed?.(targetId);
           onMutated({ change: 'all', stats: res.stats });
           if (activeDetailId.current !== targetId) return;
@@ -442,7 +452,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
           else onClose();
           return;
         }
-        const refreshed = await api.getMediaDetail(targetId);
         setDetail(refreshed);
         onItemPatched?.(refreshed);
         onMutated({ change: batchCatalogChange(action), stats: res.stats });
@@ -452,7 +461,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         if (action === 'trash') trashingIdsRef.current.delete(targetId);
       }
     },
-    [currentItem, shareToken, items, currentIndex, setDetail, onMutated, onItemPatched, onItemTrashed, onChangeId, onClose, onNotify],
+    [currentItem, shareToken, readOnly, items, currentIndex, setDetail, onMutated, onItemPatched, onItemTrashed, onChangeId, onClose, onNotify],
   );
 
   const applyEditedResult = useCallback(
@@ -592,7 +601,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         void applySingleUpdate({ rating: Number(e.key) });
       } else if (!shareToken && !readOnly && key === 'f') {
         e.preventDefault();
-        void applySingleUpdate({ isFavorite: !(detail?.isFavorite ?? currentItem?.isFavorite ?? false) });
+        void applySingleUpdate({ isFavorite: !isFav });
       } else if (!shareToken && !readOnly && (key === 'x' || e.key === 'Backspace' || e.key === 'Delete')) {
         e.preventDefault();
         void applyBatch('trash');
@@ -613,15 +622,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [
     cropModeOpen, infoOpen, transformBusy, liveDownloadOpen, shortcutsOpen, onClose, goPrev, goNext,
     items.length, shareToken, readOnly, applySingleUpdate, applyBatch, handleRotate, openCropEditor,
-    adjustZoom, resetZoom, detail?.isFavorite, detail?.faces, currentItem?.isFavorite, currentItem?.mediaType,
+    adjustZoom, resetZoom, isFav, detail?.faces, currentItem?.mediaType,
   ]);
 
   const modalRef = useModalFocus(Boolean(currentItem));
   if (!currentItem) return null;
 
-  const isFav = detail?.isFavorite ?? currentItem.isFavorite;
-  const isOrg = detail?.isOrganized ?? currentItem.isOrganized;
-  const rating = detail?.rating ?? currentItem.rating;
   const effectiveMtime = detail?.mtimeMs ?? currentItem.mtimeMs;
   const canViewOriginal = !shareToken || allowDownload;
   const smFallbackSrc =
@@ -1416,6 +1422,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
       {infoOpen && !shareToken && (
         <LightboxInfoDrawer
+          key={currentItem.id}
           detail={detail}
           detailFailed={detailFailed}
           onRetryDetail={() => setDetailRetry((n) => n + 1)}

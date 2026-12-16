@@ -14,8 +14,14 @@ const MainAlbumApp = lazy(() =>
 );
 
 export function App() {
-  const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)/);
-  if (shareMatch) {
+  const pathname = window.location.pathname;
+  if (pathname === '/s' || pathname.startsWith('/s/')) {
+    const match = pathname.match(/^\/s\/([^/]+)\/?$/);
+    let token = '';
+    try { if (match) token = decodeURIComponent(match[1]); } catch { /* incomplete URL */ }
+    if (!token) {
+      return <div role="alert" className="h-screen flex items-center justify-center p-6 text-sm">分享链接无效，请联系分享者重新发送完整链接。</div>;
+    }
     return (
       <ErrorBoundary title="分享相册加载异常">
         <Suspense
@@ -25,7 +31,7 @@ export function App() {
             </div>
           }
         >
-          <PublicShareView token={decodeURIComponent(shareMatch[1])} />
+          <PublicShareView token={token} />
         </Suspense>
       </ErrorBoundary>
     );

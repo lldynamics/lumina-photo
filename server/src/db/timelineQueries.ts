@@ -238,17 +238,30 @@ export function readTimelineSkeleton(
   return { header: { version: 1, mode: 'full', groupBy, totalCount, buckets }, ids: ids.subarray(0, totalCount), ratios: ratios.subarray(0, totalCount) };
 }
 
-export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}): MediaItem[] {
+type TimelineItem = MediaItem & { contentKey?: string };
+const contentDigest = /^[a-f0-9]{64}$/i;
+
+export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}, includeContentKey = false): TimelineItem[] {
   const uniqueIds = Array.from(new Set(ids.filter((id) => Number.isInteger(id) && id > 0)));
   if (uniqueIds.length === 0) return [];
   const where = buildWhereClause(db, filter, ['m.id IN (SELECT value FROM json_each(?))'], [JSON.stringify(uniqueIds)]);
-  const rows = db.prepare(`SELECT ${MEDIA_ITEM_SELECT} FROM media m ${where.sql}`).all(...where.params) as Array<Record<string, unknown>>;
-  const byId = new Map<number, MediaItem>();
+  // Select only indexed digests within the same scoped query. A still alone
+  // cannot identify a Live Photo. Never read originals on a timeline request.
+  const extra = includeContentKey
+    ? ', m.full_hash, (SELECT motion_hash FROM live_fingerprints WHERE media_id = m.id) AS motion_hash'
+    : '';
+  const rows = db.prepare(`SELECT ${MEDIA_ITEM_SELECT}${extra} FROM media m ${where.sql}`).all(...where.params) as Array<Record<string, unknown>>;
+  const byId = new Map<number, TimelineItem>();
   for (const row of rows) {
-    const item = mapMediaRow(row);
+    const item: TimelineItem = mapMediaRow(row);
+    if (includeContentKey && !item.isMissing && typeof row.full_hash === 'string' && contentDigest.test(row.full_hash) &&
+        (!item.hasLivePhoto || (typeof row.motion_hash === 'string' && contentDigest.test(row.motion_hash)))) {
+      const contentKey = item.hasLivePhoto ? `${row.full_hash}:${row.motion_hash}` : row.full_hash;
+      item.contentKey = contentKey.toLowerCase();
+    }
     byId.set(item.id, item);
   }
-  return uniqueIds.map((id) => byId.get(id)).filter((x): x is MediaItem => Boolean(x));
+  return uniqueIds.map((id) => byId.get(id)).filter((x): x is TimelineItem => Boolean(x));
 }
 
 const DAY_BUCKET_KEY_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;

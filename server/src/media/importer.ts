@@ -9,7 +9,7 @@ import { insertMediaRecord, recomputeOrganizedFlag, syncMediaFtsBatch } from '..
 import type { ImportDuplicateInfo, ImportResult, LocalImportPreview, MediaType } from '../types.js';
 import { findDuplicateInLibrary } from './dedup.js';
 import { transferMediaFiles, type BoundTransferSources } from './fileTransfer.js';
-import { diskSpace, DISK_MESSAGE, isSpaceError } from '../services/diskSpace.js';
+import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from '../services/diskSpace.js';
 import { clearDeletedFoldersForActiveWrite, FolderOperationError, invalidateFolderTreeCache, normalizeFolderPath, resolveSafeFolderDir } from './folderAlbums.js';
 import { canonicalizeLibraryFolderPath, FolderPrivacyUnavailableError, getBlockingLockForFolder, isCaseInsensitiveDirectory } from './folderPrivacy.js';
 import { classifyFile, isIgnoredEntryName, livePairCandidates, type ClassifiedFile } from './formats.js';
@@ -317,7 +317,7 @@ export function assertNotOverlappingRegisteredLibraries(db: DatabaseSync, candid
   }
 }
 
-function resolveImportTargetLibrary(db: DatabaseSync, libraryId: number, targetFolderPath: string, unlockedKeys?: ReadonlySet<string>) {
+export function resolveImportTargetLibrary(db: DatabaseSync, libraryId: number, targetFolderPath: string, unlockedKeys?: ReadonlySet<string>) {
   const libRow = db.prepare('SELECT id, name, root_path, root_identity FROM libraries WHERE id = ?').get(libraryId) as
     | { id: number | bigint; name: string; root_path: string; root_identity: string | null }
     | undefined;
@@ -425,14 +425,15 @@ async function storeImportedUnit(
   contentKey: string,
   verifyVolumes: () => void,
   meta: Awaited<ReturnType<typeof extractMediaMetadata>>,
-  didRecord?: (bytes: number) => void,
-  transferOpts?: { ephemeralSource?: boolean; precomputedHashes?: ReadonlyArray<PrecomputedFileHash | undefined> },
+  didRecord?: (bytes: number, mediaId: number) => void,
+  transferOpts?: { ephemeralSource?: boolean; precomputedHashes?: ReadonlyArray<PrecomputedFileHash | undefined>; holdNameConflicts?: boolean },
   postAssign?: ImportPostAssignOptions,
 ) {
   verifyVolumes();
   const dir = resolveSafeFolderDir(root, folder);
   await fsPromises.mkdir(dir, { recursive: true });
   verifyVolumes();
+  const retained = retainedFileLookup(db, new Set());
   return transferMediaFiles(
     unit.bound?.entries[0] ?? unit.absPath,
     unit.bound?.entries[1] ?? unit.liveAbsPath,
@@ -465,17 +466,28 @@ async function storeImportedUnit(
         }
         applyPostImportAssignInTx(db, newId, postAssign);
         clearDeletedFoldersForActiveWrite(db, libraryId, folder);
-        didRecord?.(bytes);
+        didRecord?.(bytes, newId);
       });
       return bytes;
     },
-    retainedFileLookup(db, new Set()),
-    false,
+    (destination) => {
+      if (!retained(destination)) return false;
+      if (transferOpts?.holdNameConflicts) throw Object.assign(new Error('目标文件已存在'), { code: 'EEXIST' });
+      return true;
+    },
+    transferOpts?.holdNameConflicts ?? false,
     verifyVolumes,
     verifyVolumes,
     unit.bound,
     transferOpts,
   );
+}
+
+export class PartialUploadSpaceError extends Error {
+  readonly statusCode = 507;
+  constructor(message: string, readonly partialResult: ImportResult) {
+    super(message);
+  }
 }
 
 export async function importStagedUploads(
@@ -484,6 +496,8 @@ export async function importStagedUploads(
   scanner: ScanManager,
   opts: {
     stagingDir: string;
+    multipartFiles?: readonly { path: string; filename: string }[];
+    holdNameConflicts?: boolean;
     receipts?: {
       read: (unit: string) => { bytes: number; duplicate?: ImportDuplicateInfo } | null;
       save: (unit: string, value: { bytes: number; duplicate?: ImportDuplicateInfo }) => void;
@@ -502,6 +516,18 @@ export async function importStagedUploads(
 ): Promise<ImportResult> {
   const { libRow, baseTargetFolder } = resolveImportTargetLibrary(db, opts.libraryId, opts.targetFolderPath, opts.unlockedFolderKeys);
   const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(opts.stagingDir);
+  // Link each result to the server-chosen staging path. Filenames alone are not unique.
+  const indexByPath = new Map(opts.multipartFiles?.map((item, index) => [item.path, index]));
+  const fileResults: ImportResult['fileResults'] = opts.multipartFiles?.map((item, index) => (
+    { index, status: classifyFile(item.filename) ? 'failed' : 'unsupported' }
+  ));
+  const markUnit = (unit: StagedMediaUnit, status: 'imported' | 'duplicate' | 'failed', error?: string) => {
+    if (!fileResults) return;
+    for (const file of [unit.absPath, unit.liveAbsPath]) {
+      const index = file ? indexByPath.get(file) : undefined;
+      if (index !== undefined) fileResults[index] = { index, status, ...(error && { error }) };
+    }
+  };
   const structureMode: 'flat' | 'preserve' | 'by_month' =
     opts.structureMode === 'flat' || opts.structureMode === 'preserve' || opts.structureMode === 'by_month'
       ? opts.structureMode
@@ -511,6 +537,11 @@ export async function importStagedUploads(
   const duplicates: ImportDuplicateInfo[] = [];
   let importedCount = 0;
   let importedBytes = 0;
+  const result = (): ImportResult => ({
+    ...(fileResults && { fileResults }), totalScanned: units.length, importedCount,
+    duplicateCount: duplicates.length, skippedUnsupported: unsupportedCount, unsupportedFiles,
+    errorCount: errors.length, importedBytes, duplicates, errors,
+  });
 
   await scanner.withWatchSuppressed([opts.libraryId], async () => {
     let nextIdx = 0;
@@ -533,6 +564,7 @@ export async function importStagedUploads(
           if (saved) {
             if (saved.duplicate) duplicates.push(saved.duplicate);
             else { importedBytes += saved.bytes; importedCount++; }
+            markUnit(unit, saved.duplicate ? 'duplicate' : 'imported');
             continue;
           }
           const primaryPre = opts.precomputedHashes?.get(unit.absPath);
@@ -557,6 +589,7 @@ export async function importStagedUploads(
               existingLibrary: duplicateMatch.libraryName, existingPath: duplicateMatch.relPath,
             };
             duplicates.push(info);
+            markUnit(unit, 'duplicate');
             opts.receipts?.save(unit.relPath, { bytes: 0, duplicate: info });
             continue;
           }
@@ -565,8 +598,11 @@ export async function importStagedUploads(
           const destFolder = resolveArchiveDestFolder(
             db, opts.libraryId, libRow.root_path, baseTargetFolder, structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
           );
-          importedBytes += await storeImportedUnit(
-            db, unit, opts.libraryId, libRow.root_path, destFolder, 'copy', quickHash, contentKey,
+          const index = indexByPath.get(unit.absPath);
+          const originalName = index === undefined ? undefined : opts.multipartFiles?.[index]?.filename;
+          const bytes = await storeImportedUnit(
+            db, originalName ? { ...unit, filename: originalName } : unit,
+            opts.libraryId, libRow.root_path, destFolder, 'copy', quickHash, contentKey,
             () => {
               opts.assertTargetAllowed?.(destFolder);
               if (!rootAvailable(libRow.root_path, libRow.root_identity)) throw new Error('目标图库已断开');
@@ -575,17 +611,25 @@ export async function importStagedUploads(
             (bytes) => opts.receipts?.save(unit.relPath, { bytes }),
             {
               ephemeralSource: true,
+              holdNameConflicts: opts.holdNameConflicts,
               precomputedHashes: unit.liveAbsPath ? [trustedPrimary, trustedLive] : [trustedPrimary],
             },
             opts.postAssign,
           );
+          // Read the shared counter after the await, once this worker has committed.
+          importedBytes += bytes;
           importedCount++;
+          markUnit(unit, 'imported');
         } catch (err) {
           if (err instanceof FolderPrivacyUnavailableError || (err instanceof FolderOperationError && err.statusCode === 403) || isSpaceError(err)) {
             fatalError ??= err;
             break;
           }
-          errors.push(`${unit.relPath} — ${(err as Error).message}`);
+          const detail = opts.holdNameConflicts && (err as NodeJS.ErrnoException).code === 'EEXIST'
+            ? '目标已有同名文件，原文件未覆盖。可选择自动改名后重试。'
+            : (err as Error).message;
+          errors.push(`${unit.relPath} — ${detail}`);
+          markUnit(unit, 'failed', detail);
         } finally {
           release?.();
         }
@@ -593,13 +637,30 @@ export async function importStagedUploads(
     };
 
     await Promise.all(Array.from({ length: concurrency }, worker));
+    // Other workers can commit before the target volume fills. Keep HTTP 507
+    // so the queue stops, but return their receipts even with dedup disabled.
+    if (fileResults && isSpaceError(fatalError) && (importedCount || duplicates.length)) {
+      const full = isDiskFull(fatalError);
+      if (full) diskSpace(cfg).reportFull();
+      const message = full ? DISK_MESSAGE : (fatalError as Error).message;
+      for (const unit of units) {
+        const index = indexByPath.get(unit.absPath);
+        if (index === undefined || fileResults[index].status !== 'failed' || fileResults[index].error) continue;
+        markUnit(unit, 'failed', message);
+        errors.push(`${unit.relPath} — ${message}`);
+      }
+      throw new PartialUploadSpaceError(message, result());
+    }
     if (fatalError) throw fatalError;
   }).finally(() => {
     // Earlier units may have committed before space ran out.
     invalidateFolderTreeCache(libRow.root_path);
     if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
   });
-  return { totalScanned: units.length, importedCount, duplicateCount: duplicates.length, skippedUnsupported: unsupportedCount, unsupportedFiles, errorCount: errors.length, importedBytes, duplicates, errors };
+  for (const item of fileResults ?? []) {
+    if (item.status === 'failed' && !item.error) item.error = '未能读取或识别此文件';
+  }
+  return result();
 }
 
 export async function previewLocalImport(
@@ -700,6 +761,8 @@ export async function executeLocalImport(
     postAssign?: ImportPostAssignOptions;
     signal?: AbortSignal;
     onProgress?: (progress: LocalImportProgressSnapshot) => void;
+    onUnitImported?: (relPath: string, mediaId: number, duplicate: boolean, bytes: number, contentKey?: string) => void;
+    duplicateScopeFor?: (relPath: string) => number[] | undefined;
   },
 ): Promise<ImportResult> {
   opts.onProgress?.({
@@ -773,7 +836,8 @@ export async function executeLocalImport(
         const quickHash = await computeQuickHash(unit.absPath, unit.stat.size);
         release = await acquireImport(db, quickHash);
         const { contentKey, match: duplicateMatch } = await findDuplicateInLibrary(
-          db, unit.absPath, unit.stat.size, quickHash, unit.liveAbsPath, undefined, opts.unlockedFolderKeys, { skipFullHashIfNoCandidates: true },
+          db, unit.absPath, unit.stat.size, quickHash, unit.liveAbsPath,
+          opts.duplicateScopeFor?.(unit.relPath), opts.unlockedFolderKeys, { skipFullHashIfNoCandidates: true },
         );
         verifyVolumes();
         if (duplicateMatch && opts.skipDuplicates) {
@@ -781,6 +845,7 @@ export async function executeLocalImport(
             filename: unit.filename, sourcePath: unit.relPath, fileSize: unit.stat.size,
             existingMediaId: duplicateMatch.id, existingLibrary: duplicateMatch.libraryName, existingPath: duplicateMatch.relPath,
           });
+          opts.onUnitImported?.(unit.relPath, duplicateMatch.id, true, unit.stat.size + (unit.liveSize ?? 0), contentKey);
           if (opts.duplicateAction === 'trash' && opts.transferMode === 'move' && duplicateMatch.id > 0) {
             duplicateTrashUnits.push({ unit: discovered, hashes: contentKey.split(':'), existingMediaId: duplicateMatch.id });
           }
@@ -791,15 +856,18 @@ export async function executeLocalImport(
         const destFolder = resolveArchiveDestFolder(
           db, opts.targetLibraryId, libRow.root_path, baseTargetFolder, opts.structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
         );
-        importedBytes += await storeImportedUnit(
+        let mediaId = 0;
+        const bytes = await storeImportedUnit(
           db, unit, opts.targetLibraryId, libRow.root_path, destFolder, opts.transferMode, quickHash, contentKey,
           () => { verifyVolumes(); opts.assertTargetAllowed?.(destFolder); },
           meta,
-          undefined,
+          (_, id) => { mediaId = id; },
           undefined,
           opts.postAssign,
         );
+        importedBytes += bytes;
         importedCount++;
+        opts.onUnitImported?.(unit.relPath, mediaId, false, bytes);
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError || (err instanceof FolderOperationError && err.statusCode === 403)) throw err;
         if (isSpaceError(err)) throw err;

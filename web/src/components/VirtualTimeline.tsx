@@ -14,6 +14,8 @@ import { sharedSmallThumbCache } from '../lib/thumbCache';
 import {
   buildIdIndexMap,
   timelineGroupKey,
+  removeFallbackItem,
+  removeFromFallbackPages,
   buildStaticSkeleton,
   buildTimelineGeometryLayout,
   captureViewportAnchor,
@@ -61,7 +63,7 @@ export interface TimelineInlineMutation {
   seq: number;
   type: 'patch' | 'remove';
   id: number;
-  monthBucket?: string;
+  removedItem?: Pick<MediaItem, 'monthBucket' | 'dayBucket' | 'estimatedDate' | 'mediaType' | 'width' | 'height'>;
   patch?: Partial<MediaItem>;
 }
 
@@ -485,8 +487,27 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     if (inlineMutation.type === 'remove') {
       const removed = itemsByIdRef.current.get(inlineMutation.id) ??
         [...fallbackPagesMapRef.current.values()].find(rows => rows.some(r => r.id === inlineMutation.id))
-          ?.find(r => r.id === inlineMutation.id);
+          ?.find(r => r.id === inlineMutation.id) ?? inlineMutation.removedItem;
       const removedMediaType = removed?.mediaType;
+      if (removed && skeleton?.header.mode === 'fallback') {
+        const key = timelineGroupKey(removed, apiGroupBy);
+        const previousCount = skeleton.header.buckets.find(b => b.bucket === key)?.count ?? 0;
+        selectionRequestRef.current?.abort();
+        const cache = fallbackMonthSelectionsRef.current;
+        const ids = cache.get(key);
+        if (ids) cache.set(key, ids.filter(id => id !== inlineMutation.id));
+        for (const [page, request] of fallbackInFlightRef.current) {
+          if (!page.startsWith(key + '/')) continue;
+          request.abort();
+          fallbackInFlightRef.current.delete(page);
+        }
+        for (const page of fallbackMeasuredHeightsRef.current.keys()) {
+          if (page.startsWith(key + '/')) fallbackMeasuredHeightsRef.current.delete(page);
+        }
+        setFallbackPagesMap(prev => removeFromFallbackPages(prev, key, previousCount, inlineMutation.id));
+        // Page keys can stay identical even though their offsets now point at different items.
+        setRetryPage(n => n + 1);
+      }
       sharedSmallThumbCache.invalidateMedia(inlineMutation.id);
       setItemsById((prev) => {
         if (!prev.has(inlineMutation.id)) return prev;
@@ -502,25 +523,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             type: 'remove', id: inlineMutation.id, mediaType: removedMediaType,
           });
         }
-        const resolvedBucket = removed ? timelineGroupKey(removed, apiGroupBy) : inlineMutation.monthBucket;
-        if (!resolvedBucket) return prev;
-        return {
-          ...prev,
-          header: {
-            ...prev.header,
-            totalCount: Math.max(0, prev.header.totalCount - 1),
-            buckets: prev.header.buckets
-              .map((b) => (b.bucket === resolvedBucket ? { ...b, count: Math.max(0, b.count - 1) } : b))
-              .filter((b) => b.count > 0),
-          },
-        };
-      });
-
-      updateFallbackPages((k, list) => {
-        const filtered = list.filter((it) => it.id !== inlineMutation.id);
-        if (filtered.length === list.length) return null;
-        fallbackMeasuredHeightsRef.current.delete(k);
-        return filtered;
+        return removed ? removeFallbackItem(prev, removed, apiGroupBy) : prev;
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

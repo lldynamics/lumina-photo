@@ -227,9 +227,61 @@ test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, 
   });
   assert.equal(uploadRes.statusCode, 200, uploadRes.body);
   assert.equal(uploadRes.json().importedCount, 2);
+  const totalBytes = nestedImg1.length + nestedImg2.length;
+  assert.equal(uploadRes.json().importedBytes, totalBytes);
+  assert.equal(db.prepare("SELECT bytes FROM transfer_history WHERE source='web' ORDER BY id DESC LIMIT 1").get()?.bytes, totalBytes);
+  assert.deepEqual(uploadRes.json().fileResults, [
+    { index: 0, status: 'imported' }, { index: 1, status: 'imported' },
+  ]);
   assert.equal(fs.existsSync(path.join(libDir, 'open', 'Trip', 'Kyoto', 'kyoto.jpg')), true);
   // Traversal relativeDir was safely flattened into target folder (open/)
   assert.equal(fs.existsSync(path.join(libDir, 'open', 'flat_safe.jpg')), true);
+
+  const capacity = await ownerApp.inject({ method: 'POST', url: '/api/import/capacity', payload: { libraryId, targetFolderPath: 'open' } });
+  assert.equal(capacity.statusCode, 200);
+  assert.ok(capacity.json().freeBytes > 0);
+  assert.equal(capacity.json().reserveBytes, 1024 ** 3);
+  const lockedCapacity = await ownerApp.inject({ method: 'POST', url: '/api/import/capacity', payload: { libraryId, targetFolderPath: 'locked' } });
+  assert.equal(lockedCapacity.statusCode, 403);
+
+  // Preflight must see both indexed files and new files not yet scanned, without creating folders.
+  const checkNames = (targetFolderPath: string, files: { filename: string; relativeDir?: string }[]) =>
+    ownerApp.inject({ method: 'POST', url: '/api/import/capacity', payload: { libraryId, targetFolderPath, files } });
+  await fsPromises.writeFile(path.join(libDir, 'open', 'not-indexed.jpg'), nestedImg1);
+  const preflight = await checkNames('open', [
+    { filename: 'new.jpg', relativeDir: 'New/Folder' }, { filename: 'flat_safe.jpg' },
+    { filename: 'kyoto.jpg', relativeDir: 'Trip/Kyoto' }, { filename: 'not-indexed.jpg' },
+    { filename: 'kyoto.jpg' },
+  ]);
+  assert.equal(preflight.statusCode, 200, preflight.body);
+  assert.deepEqual(preflight.json().conflicts, [1, 2, 3]);
+  assert.equal(typeof preflight.json().caseInsensitive, 'boolean');
+  assert.equal(fs.existsSync(path.join(libDir, 'open', 'New')), false);
+  assert.equal((await checkNames('', [{ filename: 'photo.jpg', relativeDir: 'locked' }])).statusCode, 403);
+  assert.equal((await checkNames('open', Array(101).fill({ filename: 'new.jpg' }))).statusCode, 400);
+
+  // A single failed file must retain its multipart index even if discovery reorders files.
+  const conflict = buildMultipart(
+    [['libraryId', String(libraryId)], ['targetFolderPath', 'open'], ['holdNameConflicts', '1'], ['skipDuplicates', '0']],
+    [
+      { name: 'files', filename: 'flat_safe.jpg', contentType: 'image/jpeg', content: nestedImg1 },
+      { name: 'files', filename: 'aaa.jpg', contentType: 'image/jpeg', content: nestedImg2 },
+    ],
+  );
+  const partial = await ownerApp.inject({
+    method: 'POST', url: '/api/import/upload',
+    headers: { 'content-type': `multipart/form-data; boundary=${conflict.boundary}` }, payload: conflict.payload,
+  });
+  assert.equal(partial.statusCode, 200, partial.body);
+  assert.equal(partial.json().importedCount, 1);
+  assert.equal(partial.json().importedBytes, nestedImg2.length);
+  assert.equal(db.prepare("SELECT bytes FROM transfer_history WHERE source='web' ORDER BY id DESC LIMIT 1").get()?.bytes, nestedImg2.length);
+  assert.equal(partial.json().errorCount, 1);
+  assert.equal(partial.json().fileResults[0].status, 'failed');
+  assert.match(partial.json().fileResults[0].error, /同名/);
+  assert.deepEqual(partial.json().fileResults[1], { index: 1, status: 'imported' });
+  assert.deepEqual(await fsPromises.readFile(path.join(libDir, 'open', 'flat_safe.jpg')), nestedImg2);
+  assert.deepEqual(await fsPromises.readFile(path.join(libDir, 'open', 'aaa.jpg')), nestedImg2);
 
   // 3. Chunked upload DELETE cancellation cleans up temp chunks immediately
   const chunkPayload = await sharp({ create: { width: 120, height: 90, channels: 3, background: 'teal' } }).png().toBuffer();

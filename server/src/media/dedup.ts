@@ -169,6 +169,29 @@ async function storedIdentity(
   }
 }
 
+// Call only after resolving the ID within the requesting account or watcher's scope.
+// Reuse the duplicate checker's file validation and backfill only an unchanged scan revision.
+export async function verifyMediaIdentity(db: DatabaseSync, id: number, signal?: AbortSignal) {
+  const select = db.prepare(`SELECT m.id, m.library_id, m.rel_path, m.indexed_file_revision, m.full_hash,
+      m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, l.root_path, l.root_identity
+    FROM media m JOIN libraries l ON l.id=m.library_id
+    LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+    WHERE m.id=? AND m.deleted_at IS NULL AND m.missing_since IS NULL`);
+  const row = select.get(id);
+  if (!row?.indexed_file_revision) return null;
+  const identity = await storedIdentity(row, { signal });
+  if (!identity || signal?.aborted || (identity.backfillRevision && row.indexed_file_revision !== identity.backfillRevision)) return null;
+  const current = select.get(id);
+  if (!current || Object.keys(row).some(k => row[k] !== current[k])) return null;
+  if (identity.backfillHash) {
+    try {
+      db.prepare('UPDATE media SET full_hash=? WHERE id=? AND indexed_file_revision=? AND full_hash IS NULL')
+        .run(identity.backfillHash, id, row.indexed_file_revision);
+    } catch { /* A read-only catalog can still return the verified result. */ }
+  }
+  return identity.key;
+}
+
 const QUICK_HASH_RE = /^\d+:[0-9a-f]{32}$/;
 const FULL_HASH_RE = /^[0-9a-f]{64}$/;
 

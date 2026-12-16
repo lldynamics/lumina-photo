@@ -9,7 +9,7 @@ import {
   filterAndDedupeFiles,
   IMPORT_FILE_ACCEPT,
 } from '../src/lib/mediaFormats';
-import { clearSharedTargetCache, parsePwaLaunchAction, SHARE_TARGET_CACHE_NAME } from '../src/lib/mobileOrganize';
+import { clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction, SHARE_TARGET_CACHE_NAME } from '../src/lib/mobileOrganize';
 import {
   buildRegularBatches,
   clearAllUploadReceipts,
@@ -43,7 +43,7 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     assert.ok(IMPORT_FILE_ACCEPT.includes('.pef'));
   });
 
-  it('sanitizes relative folder paths and deduplicates repeated selections', () => {
+  it('sanitizes relative folder paths and deduplicates repeated selections', async () => {
     assert.equal(extractRelativeDir('Trip/Day 2/IMG_001.jpg'), 'Trip/Day 2');
     assert.equal(extractRelativeDir('IMG_001.jpg'), '');
     assert.equal(extractRelativeDir('../secret/IMG_001.jpg'), '');
@@ -56,10 +56,14 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
       makeFile('notes.pdf', 500, 'application/pdf', 1234),
       makeFile('.DS_Store', 10, '', 1234),
     ];
-    const res = filterAndDedupeFiles(existing, incoming);
+    const res = await filterAndDedupeFiles(existing, incoming);
     assert.deepEqual(res.files.map((f) => f.name), ['a.jpg', 'b.png']);
     assert.deepEqual(res.skippedUnsupported, ['notes.pdf']);
     assert.equal(res.skippedDuplicatesInSelection, 1);
+    const jpeg = (payload: string) => new File([payload], 'IMG_0001.jpg', { lastModified: 42 });
+    const sameMetadata = await filterAndDedupeFiles([jpeg('one')], [jpeg('two'), jpeg('one'), jpeg('two')]);
+    assert.deepEqual(await Promise.all(sameMetadata.files.map((f) => f.text())), ['one', 'two']);
+    assert.equal(sameMetadata.skippedDuplicatesInSelection, 2);
   });
 
   it('plans upload items without sending large unsupported files into chunked uploads and groups Live Photos', () => {
@@ -130,19 +134,19 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     const origin = 'https://lumina.test';
     const listeners = new Map<string, (event: unknown) => void>();
     const cacheStore = new Map<string, Response>();
+    let cacheName = '';
     runInNewContext(worker, {
       self: {
         location: { origin },
         addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb),
       },
-      URL,
-      Response,
+      URL, Response, crypto,
       caches: {
-        open: async () => ({
-          keys: async () => Array.from(cacheStore.keys()),
-          delete: async (k: string) => cacheStore.delete(k),
-          put: async (k: string, res: Response) => { cacheStore.set(k, res); },
-        }),
+        keys: async () => [],
+        open: async (name: string) => {
+          cacheName = name;
+          return { put: async (k: string, res: Response) => { cacheStore.set(k, res); } };
+        },
       },
       fetch: async () => new Response(''),
     });
@@ -163,6 +167,53 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     assert.equal(redirectRes.status, 303);
     assert.equal(cacheStore.has('/__lumina_shared_manifest__'), true);
     assert.equal(cacheStore.has('/__lumina_shared_file__/0'), true);
+    const handoff = new URL(redirectRes.headers.get('Location')!).searchParams.get('handoff');
+    assert.ok(handoff && handoff !== 'failed');
+    assert.equal(cacheName, SHARE_TARGET_CACHE_NAME + '-' + handoff);
+  });
+
+  it('isolates pending system shares and discards incomplete batches without touching another window', async () => {
+    const prefix = SHARE_TARGET_CACHE_NAME + '-';
+    const first = Date.now() + '-' + crypto.randomUUID();
+    const second = Date.now() + '-' + crypto.randomUUID();
+    const expired = (Date.now() - 25 * 3600_000) + '-' + crypto.randomUUID();
+    const stores = new Map<string, Map<string, Response>>();
+    const put = (name: string, file: string) => stores.set(name, new Map([
+      ['/__lumina_shared_manifest__', Response.json([{ key: '/0', name: file }, { key: '/1', name: 'second.mov' }])],
+      ['/0', new Response(file)], ['/1', new Response('motion')],
+    ]));
+    put(prefix + first, 'one.jpg');
+    put(prefix + second, 'two.jpg');
+    put(prefix + expired, 'expired.jpg');
+    put(SHARE_TARGET_CACHE_NAME, 'legacy.jpg');
+    stores.get(prefix + second)!.delete('/1');
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+    Object.defineProperty(globalThis, 'caches', { configurable: true, value: {
+      keys: async () => [...stores.keys()],
+      open: async (name: string) => ({ match: async (k: string) => stores.get(name)?.get(k)?.clone() }),
+      delete: async (name: string) => stores.delete(name),
+    } });
+    try {
+      assert.deepEqual(await consumeSharedTargetFiles('failed'), []);
+      assert.deepEqual(await consumeSharedTargetFiles(expired), []);
+      assert.equal(stores.has(prefix + expired), false);
+      assert.deepEqual(await consumeSharedTargetFiles(second), []);
+      assert.equal(stores.has(prefix + second), false);
+      assert.equal(stores.has(prefix + first), true);
+      const files = await consumeSharedTargetFiles(first);
+      assert.deepEqual(files.map(f => f.name), ['one.jpg', 'second.mov']);
+      assert.equal(await files[0].text(), 'one.jpg');
+      assert.equal(stores.has(prefix + first), false);
+      assert.equal((await consumeSharedTargetFiles())[0].name, 'legacy.jpg');
+      put(prefix + first, 'one.jpg');
+      put(prefix + second, 'two.jpg');
+      put(prefix + 'unrelated', 'other.jpg');
+      await clearSharedTargetCache();
+      assert.deepEqual([...stores.keys()], [prefix + 'unrelated']);
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'caches', previous);
+      else delete (globalThis as Record<string, unknown>).caches;
+    }
   });
 
   it('clears chunked upload receipts and PWA share-target cache cleanly on logout/relock', async () => {
@@ -191,7 +242,8 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     const origCaches = globalThis.caches;
     Object.defineProperty(globalThis, 'caches', {
       configurable: true,
-      value: { delete: async (name: string) => { deletedCaches.push(name); return true; } },
+      value: { keys: async () => [SHARE_TARGET_CACHE_NAME, 'unrelated'],
+        delete: async (name: string) => { deletedCaches.push(name); return true; } },
     });
     try {
       await clearSharedTargetCache();
@@ -257,6 +309,26 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
           err.status === 502 &&
           isRetryableUploadError(err) === true,
       );
+      nextStatus = 507;
+      nextBody = JSON.stringify({
+        error: '目标盘空间不足',
+        partialResult: {
+          totalScanned: 2, importedCount: 1, duplicateCount: 0, skippedUnsupported: 0,
+          unsupportedFiles: [], errorCount: 1, importedBytes: 5, errors: ['空间不足'], duplicates: [],
+          fileResults: [{ index: 0, status: 'failed', error: '空间不足' }, { index: 1, status: 'imported' }],
+        },
+      });
+      const acknowledged: string[] = [];
+      const outcome = await runUploadQueue({
+        files: [makeFile('first.jpg', 5), makeFile('second.jpg', 5), makeFile('later.mov', 5)],
+        libraryId: 1, structureMode: 'flat', skipDuplicates: false, targetFolderPath: '',
+        signal: new AbortController().signal, onProgress() {},
+        onAcknowledged: files => acknowledged.push(...files.map(file => file.name)),
+      });
+      assert.equal(outcome.fatalError, '目标盘空间不足');
+      assert.deepEqual(acknowledged, ['second.jpg']);
+      assert.equal(outcome.result.importedCount, 1);
+      assert.deepEqual(outcome.failedItems.map(item => item.label), ['first.jpg']);
     } finally {
       if (origXhr === undefined) delete (globalThis as Record<string, unknown>).XMLHttpRequest;
       else Object.defineProperty(globalThis, 'XMLHttpRequest', { configurable: true, value: origXhr });

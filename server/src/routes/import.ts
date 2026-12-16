@@ -11,18 +11,24 @@ import type { AppConfig } from '../config.js';
 import { toNumber } from '../db/connection.js';
 import { getLibraryStats } from '../db/queries.js';
 import { checkClientDuplicates } from '../media/dedup.js';
+import { resolveSafeFolderDir } from '../media/folderAlbums.js';
 import { FolderOperationError } from '../media/folderPath.js';
-import { canonicalizeLibraryFolderPathById, getBlockingLockForFolder, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { canonicalizeLibraryFolderPathById, getBlockingLockForFolder, getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
 import { classifyFile } from '../media/formats.js';
 import { fileRevision } from '../media/hash.js';
+import { retainedFileLookup } from '../media/libraryRoots.js';
 import {
   executeLocalImport,
   importStagedUploads,
+  PartialUploadSpaceError,
   previewLocalImport,
+  resolveImportTargetLibrary,
   type ImportPostAssignOptions,
   type PrecomputedFileHash,
 } from '../media/importer.js';
 import type { ScanManager } from '../media/scanner.js';
+import { DISK_RESERVE } from '../services/diskSpace.js';
+import { recordImportResult } from '../transferHistory.js';
 import type { ClientDuplicateCheckRequest, ImportDuplicateInfo, ImportResult, LocalImportProgress } from '../types.js';
 import { albumHasUnauthorizedMedia } from './albums.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, isLibraryAllowed } from './auth.js';
@@ -209,6 +215,56 @@ export function registerImportRoutes(
     }
   });
 
+  app.post<{ Body: {
+    libraryId: number; targetFolderPath: string;
+    files?: { filename: string; relativeDir?: string }[];
+  } }>('/api/import/capacity', async (req, reply) => {
+    try {
+      const { libraryId, folderPath } = resolveAndAuthorizeTarget(
+        req, req.body?.libraryId, req.body?.targetFolderPath ?? '', { missingLibMsg: '请选择目标图库' },
+      );
+      const { libRow } = resolveImportTargetLibrary(db, libraryId, folderPath, getUnlockedFolderKeys(req));
+      const files = req.body.files ?? [];
+      if (!Array.isArray(files) || files.length > 100) return reply.code(400).send({ error: '每次最多核对 100 个文件名' });
+      const base = resolveSafeFolderDir(libRow.root_path, folderPath);
+      const directories = new Map([['', { folder: folderPath, dir: base }]]);
+      const destinations = files.map(item => {
+        if (typeof item?.filename !== 'string' || !classifyFile(item.filename)) {
+          throw new FolderOperationError('请选择支持的媒体文件', 400);
+        }
+        const sub = sanitizeUploadRelativeDir(item.relativeDir);
+        let dest = directories.get(sub);
+        if (!dest) {
+          const { folderPath: folder } = resolveAndAuthorizeTarget(req, libraryId, path.posix.join(folderPath, sub));
+          dest = { folder, dir: resolveSafeFolderDir(libRow.root_path, folder) };
+          directories.set(sub, dest);
+        }
+        return path.join(dest.dir, sanitizeUploadFilename(item.filename));
+      });
+      const retained = destinations.length ? retainedFileLookup(db, new Set()) : null;
+      const occupied = await Promise.all(destinations.map(async file => {
+        if (retained?.(file)) return true;
+        try { await fsPromises.lstat(file); return true; }
+        catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw new FolderOperationError('无法核对目标目录中的同名文件', 409);
+        }
+      }));
+      const available = await fsPromises.statfs(base).catch(() => fsPromises.statfs(libRow.root_path).catch(() => null));
+      for (const { folder } of directories.values()) {
+        if (!importTargetStillCurrent(req, libraryId, folder)) return reply.code(403).send({ error: '导入权限已变化' });
+      }
+      return {
+        freeBytes: available && available.bsize > 0 ? available.bavail * available.bsize : null,
+        reserveBytes: DISK_RESERVE,
+        caseInsensitive: isCaseInsensitiveDirectory(libRow.root_path),
+        conflicts: occupied.flatMap((taken, index) => taken ? [index] : []),
+      };
+    } catch (err) {
+      return sendTargetAuthError(reply, err);
+    }
+  });
+
   app.post('/api/import/upload', async (req, reply) => {
     if (activeMultipart >= 4) return reply.code(429).send({ error: '上传请求过多，请稍后重试' });
     activeMultipart++;
@@ -223,6 +279,8 @@ export function registerImportRoutes(
     let rawAlbumId: string | undefined;
     let rawTagPaths: string | undefined;
     let fileCount = 0;
+    const multipartFiles: { path: string; filename: string }[] = [];
+    let holdNameConflicts = false;
     let sourceMtime = 0;
     let sourceRelativeDir = '';
     let fileMetaList: Array<{ mtimeMs?: number; relativeDir?: string }> | null = null;
@@ -254,6 +312,8 @@ export function registerImportRoutes(
             organizeByMonth = val === '1' || val === 'true';
           } else if (part.fieldname === 'skipDuplicates') {
             skipDuplicates = val !== '0' && val !== 'false';
+          } else if (part.fieldname === 'holdNameConflicts') {
+            holdNameConflicts = val === '1';
           } else if (part.fieldname === 'autoIndexAi') {
             autoIndexAi = val === '1' || val === 'true';
           } else if (part.fieldname === 'albumId' && val) {
@@ -339,6 +399,7 @@ export function registerImportRoutes(
           }
           sourceMtime = 0;
           sourceRelativeDir = '';
+          multipartFiles.push({ path: path.resolve(targetPath), filename: cleanName });
           fileCount++;
         }
       }
@@ -354,7 +415,7 @@ export function registerImportRoutes(
       const result = await importStagedUploads(db, cfg, scanner, {
         stagingDir, allowedLibraryIds: allowed, unlockedFolderKeys: unlocked,
         libraryId, targetFolderPath, organizeByMonth, structureMode, skipDuplicates,
-        precomputedHashes, postAssign,
+        precomputedHashes, postAssign, multipartFiles, holdNameConflicts,
         assertTargetAllowed: (folder) => {
           if (!importTargetStillCurrent(req, libraryId!, folder)) throw new FolderOperationError('导入权限已变化', 403);
         },
@@ -362,8 +423,16 @@ export function registerImportRoutes(
 
       if (!importTargetStillCurrent(req, libraryId, targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
       maybeTriggerAutoAi(req, autoIndexAi, result.importedCount);
+      recordImportResult(db, req, result, 'web');
       return resultWithStats(req, result);
     } catch (err) {
+      if (err instanceof PartialUploadSpaceError && libraryId && importTargetStillCurrent(req, libraryId, targetFolderPath)) {
+        const partial = err.partialResult;
+        recordImportResult(db, req, partial, 'web');
+        return reply.code(err.statusCode).send({
+          error: err.message, partialResult: { ...partial, duplicates: visibleDuplicates(req, partial.duplicates) },
+        });
+      }
       return sendTargetAuthError(reply, err, '导入失败');
     } finally {
       activeMultipart--;
@@ -430,6 +499,7 @@ export function registerImportRoutes(
       });
       if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) return reply.code(403).send({ error: '导入权限已变化' });
       maybeTriggerAutoAi(req, body.autoIndexAi === true, result.importedCount);
+      recordImportResult(db, req, result, 'local');
       return resultWithStats(req, result);
     } catch (err) {
       return sendRouteError(reply, err);
@@ -561,6 +631,7 @@ export function registerImportRoutes(
           currentFile: null,
         };
         maybeTriggerAutoAi(req, wantAutoAi, res.importedCount);
+        recordImportResult(db, req, res, 'local');
       })
       .catch((err) => {
         job.progress = {
@@ -1000,7 +1071,7 @@ export function registerImportRoutes(
     );
   });
 
-  app.post<{ Params: { uploadId: string }; Body: { companionId?: string; operationId?: string; albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean } }>(
+  app.post<{ Params: { uploadId: string }; Body: { companionId?: string; operationId?: string; albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean; holdNameConflicts?: boolean } }>(
     '/api/import/chunked/:uploadId/complete',
     async (req, reply) => {
       const { uploadId } = req.params;
@@ -1094,6 +1165,7 @@ export function registerImportRoutes(
           targetFolderPath: meta.targetFolderPath,
           organizeByMonth: meta.organizeByMonth,
           structureMode: meta.structureMode,
+          holdNameConflicts: req.body?.holdNameConflicts === true,
           skipDuplicates: meta.skipDuplicates,
           assertTargetAllowed: (folder) => {
             if (!importTargetStillCurrent(req, meta.libraryId, folder)) throw new FolderOperationError('导入权限已变化', 403);
@@ -1108,6 +1180,7 @@ export function registerImportRoutes(
         }
         if (!importTargetStillCurrent(req, meta.libraryId, canonicalTargetFolder)) return reply.code(403).send({ error: '导入权限已变化' });
         maybeTriggerAutoAi(req, req.body?.autoIndexAi === true, result.importedCount);
+        recordImportResult(db, req, result, 'web');
         return resultWithStats(req, result);
       } catch (err) {
         return sendTargetAuthError(reply, err, '分片合并导入失败');

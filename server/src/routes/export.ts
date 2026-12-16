@@ -7,15 +7,17 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber } from '../db/connection.js';
 import { buildScopedMediaFilter, buildWhereClause, sanitizeMediaFilterParams } from '../db/queries.js';
+import { createMacMetadataBatch, type MacMetadataWriter } from '../media/fileMetadata.js';
 import { transferMediaFiles } from '../media/fileTransfer.js';
 import { FolderOperationError, resolveSafeFolderDir } from '../media/folderAlbums.js';
 import { normalizeFolderPath } from '../media/folderPath.js';
-import { buildPrivacySqlCondition, getUnlockedFolderKeyList, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { buildPrivacySqlCondition, getUnlockedFolderKeyList, getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
 import { renderJpegExportBuffer } from '../media/imagePipeline.js';
 import { assertNotOverlappingRegisteredLibraries } from '../media/importer.js';
 import { rootAttachment, rootAvailable } from '../media/libraryRoots.js';
 import { appStorageExclusion, isPathWithinAllowedRoots, resolveSafeMediaPath } from '../media/osTrash.js';
 import { appendZipBuffer, appendZipFile } from '../media/zipEntries.js';
+import { requireFreeSpace } from '../services/diskSpace.js';
 import type { ExportQuality, ExportRequest, LocalExportResult, MediaFilterParams, MediaType } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
 import { parsePositiveIdArray, safeZipFilename, streamMediaZipArchive } from './routeUtils.js';
@@ -58,8 +60,11 @@ function resolveExportMediaList(
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
 ): ExportMediaRow[] {
+  // Local retries derive suffixes from row order. Capture dates are editable,
+  // so use stable IDs for a folder/filter and the caller's order for a selection.
+  const order = req.scope === 'selection' ? '' : req.skipExisting ? 'ORDER BY m.id DESC' : 'ORDER BY m.taken_at_ts DESC, m.id DESC';
   const queryExportRows = (whereSql: string, params: Array<string | number>) =>
-    db.prepare(`${EXPORT_MEDIA_SELECT} ${whereSql} ORDER BY m.taken_at_ts DESC, m.id DESC`).all(...params) as Array<Record<string, unknown>>;
+    db.prepare(`${EXPORT_MEDIA_SELECT} ${whereSql} ${order}`).all(...params) as Array<Record<string, unknown>>;
 
   let rows: Array<Record<string, unknown>> = [];
   const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'locked_only', unlockedKeys });
@@ -67,10 +72,15 @@ function resolveExportMediaList(
   if (req.scope === 'selection') {
     const ids = parsePositiveIdArray(req.mediaIds);
     if (ids.length === 0) return [];
-    rows = queryExportRows(`WHERE m.deleted_at IS NULL AND m.id IN (SELECT value FROM json_each(?)) ${scope.andSql}`, [
+    const selected = queryExportRows(`WHERE m.deleted_at IS NULL AND m.id IN (SELECT value FROM json_each(?)) ${scope.andSql}`, [
       JSON.stringify(ids),
       ...scope.params,
     ]);
+    const byId = new Map(selected.map(row => [toNumber(row.id), row]));
+    for (const id of ids) {
+      const row = byId.get(id);
+      if (row) rows.push(row);
+    }
   } else if (req.scope === 'folder') {
     const libraryId = Number(req.libraryId);
     if (!Number.isInteger(libraryId) || libraryId <= 0) return [];
@@ -167,18 +177,19 @@ async function verifyExportFile(root: string, rel: string, expectedSize: number 
   return file;
 }
 
+function exportFilename(item: ExportMediaRow, quality: ExportQuality) {
+  return quality === 'original' || item.mediaType === 'video' ? item.filename : `${path.parse(item.filename).name}.jpg`;
+}
+
 async function renderItemForExport(
   cfg: AppConfig,
   item: ExportMediaRow,
   absPath: string,
   quality: ExportQuality,
   checkAccess: () => void,
-): Promise<{ buffer: Buffer | null; exportFilename: string }> {
-  if (quality === 'original' || item.mediaType === 'video') {
-    return { buffer: null, exportFilename: item.filename };
-  }
-  const buffer = await renderJpegExportBuffer(cfg, absPath, item.ext, quality === 'high' ? 2048 : 1440, quality === 'high' ? 86 : 80, item.rootPath, checkAccess);
-  return { buffer, exportFilename: `${path.parse(item.filename).name}.jpg` };
+): Promise<Buffer | null> {
+  if (quality === 'original' || item.mediaType === 'video') return null;
+  return renderJpegExportBuffer(cfg, absPath, item.ext, quality === 'high' ? 2048 : 1440, quality === 'high' ? 86 : 80, item.rootPath, checkAccess);
 }
 
 export function registerExportRoutes(
@@ -253,7 +264,9 @@ export function registerExportRoutes(
       const workerCount = Math.min(12, items.length);
       let aborted = false;
       const onDisconnect = () => { aborted = true; };
-      req.raw.once('close', onDisconnect);
+      // IncomingMessage also closes after the POST body has been read normally.
+      // Only a closed response while preparing means the client went away.
+      reply.raw.once('close', onDisconnect);
       try {
         await Promise.all(
           Array.from({ length: workerCount }, async () => {
@@ -287,7 +300,7 @@ export function registerExportRoutes(
           }),
         );
       } finally {
-        req.raw.off('close', onDisconnect);
+        reply.raw.off('close', onDisconnect);
       }
       if (aborted || req.raw.aborted || reply.raw.destroyed) {
         return reply.code(499).send({ error: '导出准备已取消' });
@@ -354,11 +367,11 @@ export function registerExportRoutes(
         if (signal.aborted || raw.destroyed) return;
         check();
         const motionExt = job.req.includeLiveVideo && item.livePhotoRelPath ? path.extname(item.livePhotoRelPath) : undefined;
-        const entry = names.reserve(relDir, rendered.exportFilename, motionExt);
+        const entry = names.reserve(relDir, exportFilename(item, job.req.quality ?? 'original'), motionExt);
 
-        if (rendered.buffer) {
+        if (rendered) {
           const srcStat = await fsPromises.stat(absPath).catch(() => null);
-          await appendZipBuffer(archive, raw, rendered.buffer, entry.primary, srcStat ? srcStat.mtime : undefined);
+          await appendZipBuffer(archive, raw, rendered, entry.primary, srcStat ? srcStat.mtime : undefined);
         } else {
           await appendZipFile(archive, raw, absPath, entry.primary, item.fileSize, check, item.rootPath);
         }
@@ -410,45 +423,51 @@ export function registerExportRoutes(
       let totalBytes = 0;
       const errors = selectionWarnings(body, items.length);
       const includeDeleted = Boolean(body.scope === 'filter' && body.filter?.trashedOnly);
-      // Track filenames written within this batch so same-batch collisions auto-disambiguate instead of being skipped by skipExisting.
+      // Reserve a distinct name for each pair before copying. The same batch
+      // must pick the same names on retry, including when one source failed.
       const batchWrittenByDir = new Map<string, Set<string>>();
-      const reserveBatchFilename = (dir: string, filename: string, motionExt: string | null): { filename: string; collidedInBatch: boolean } => {
-        let used = batchWrittenByDir.get(dir);
+      const nextSuffix = new Map<string, number>();
+      const foldDirectories = body.skipExisting && isCaseInsensitiveDirectory(destRoot);
+      const nameKey = (name: string) => name.normalize('NFC').toLowerCase();
+      const reserveBatchFilename = (dir: string, filename: string, motionExt: string | null): string => {
+        // In automatic rename mode the serial copy loop finds the next free
+        // suffix on disk. Pre-suffixing here would produce "image (1) (1)".
+        if (!body.skipExisting) return filename;
+        const dirKey = foldDirectories ? nameKey(dir) : dir;
+        let used = batchWrittenByDir.get(dirKey);
         if (!used) {
           used = new Set<string>();
-          batchWrittenByDir.set(dir, used);
+          batchWrittenByDir.set(dirKey, used);
         }
         const parsed = path.parse(filename);
-        for (let i = 0; ; i++) {
+        const key = path.join(dirKey, nameKey(filename)) + '\0' + nameKey(motionExt ?? '');
+        for (let i = nextSuffix.get(key) ?? 0; ; i++) {
           const stem = i === 0 ? parsed.name : `${parsed.name} (${i})`;
           const primaryName = `${stem}${parsed.ext}`;
           const motionName = motionExt ? `${stem}${motionExt}` : null;
-          if (used.has(primaryName.toLowerCase()) || (motionName && used.has(motionName.toLowerCase()))) continue;
-          used.add(primaryName.toLowerCase());
-          if (motionName) used.add(motionName.toLowerCase());
-          return { filename: primaryName, collidedInBatch: i > 0 };
+          if (used.has(nameKey(primaryName)) || (motionName && used.has(nameKey(motionName)))) continue;
+          used.add(nameKey(primaryName));
+          if (motionName) used.add(nameKey(motionName));
+          nextSuffix.set(key, i + 1);
+          return primaryName;
         }
       };
 
-      let aborted = false;
-      const onDisconnect = () => { aborted = true; };
-      req.raw.once('close', onDisconnect);
-      try {
-      for (const item of items) {
-        if (aborted || req.raw.aborted || reply.raw.destroyed) {
-          errors.push('导出已取消');
-          break;
-        }
+      let accessChanged = false;
+      const exportOne = async (item: ExportMediaRow, macMetadataWriter?: MacMetadataWriter) => {
+        const warnings: string[] = [];
+        if (accessChanged) return warnings;
         const checkAccess = () => {
           if (!mediaAccessStillCurrent(req, item.id, includeDeleted)) throw new ExportAccessChanged('访问权限已变化，已停止导出');
         };
         try {
           checkAccess();
           verifyDestination();
+          const outDir = resolveSafeFolderDir(destRoot, computeRelativeExportDir(item, body));
+          const motionExt = body.includeLiveVideo && item.livePhotoRelPath ? path.extname(item.livePhotoRelPath) : null;
+          const reserved = reserveBatchFilename(outDir, exportFilename(item, body.quality ?? 'original'), motionExt);
           if (!rootAvailable(item.rootPath, item.rootIdentity)) throw new Error('图库原磁盘未连接');
           const absPath = await verifyExportFile(item.rootPath, item.relPath, item.fileSize);
-          const srcStat = await fsPromises.stat(absPath);
-          const outDir = resolveSafeFolderDir(destRoot, computeRelativeExportDir(item, body));
           await fsPromises.mkdir(outDir, { recursive: true });
           const rendered = await renderItemForExport(cfg, item, absPath, body.quality ?? 'original', checkAccess);
 
@@ -457,33 +476,31 @@ export function registerExportRoutes(
             try {
               live = await verifyExportFile(item.rootPath, item.livePhotoRelPath, item.liveSize);
             } catch {
-              errors.push(`${item.livePhotoRelPath}: 实况视频缺失、不可读或大小已变化`);
+              warnings.push(`${item.livePhotoRelPath}: 实况视频缺失、不可读或大小已变化`);
             }
           }
-
-          const motionExt = live ? path.extname(live) : null;
-          const reserved = reserveBatchFilename(outDir, rendered.exportFilename, motionExt);
 
           let temporary: string | undefined;
           try {
             let source = absPath;
-            if (rendered.buffer) {
+            if (rendered) {
+              const srcStat = await fsPromises.stat(absPath);
               temporary = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'export-'));
               source = path.join(temporary, 'image.jpg');
-              await fsPromises.writeFile(source, rendered.buffer);
+              await fsPromises.writeFile(source, rendered);
               await fsPromises.utimes(source, srcStat.atime, srcStat.mtime).catch(() => {});
             }
             const size = (await fsPromises.stat(source)).size + (live ? (await fsPromises.stat(live)).size : 0);
             await transferMediaFiles(
-              source, live, outDir, reserved.filename, 'copy',
+              source, live, outDir, reserved, 'copy',
               async () => { verifyDestination(); checkAccess(); },
-              undefined, body.skipExisting && !reserved.collidedInBatch, checkAccess,
+              undefined, body.skipExisting, checkAccess, undefined, undefined, { macMetadataWriter },
             );
             totalBytes += size;
           } catch (error) {
             if (body.skipExisting && (error as NodeJS.ErrnoException).code === 'EEXIST') {
               skippedExistingCount++;
-              continue;
+              return warnings;
             }
             throw error;
           } finally {
@@ -492,14 +509,37 @@ export function registerExportRoutes(
           exportedCount++;
         } catch (err) {
           if (err instanceof ExportAccessChanged) {
-            errors.push(err.message);
-            break;
-          }
-          errors.push(`${item.filename}: ${(err as Error).message}`);
+            if (!accessChanged) warnings.push(err.message);
+            accessChanged = true;
+          } else warnings.push(`${item.filename}: ${(err as Error).message}`);
         }
-      }
-      } finally {
-        req.raw.off('close', onDisconnect);
+        return warnings;
+      };
+
+      // Only group originals with deterministic names. Rendering and on-disk
+      // auto-renaming remain serial. Bound simultaneous handles and disk use.
+      const concurrency = process.platform === 'darwin' && body.skipExisting &&
+        (body.quality ?? 'original') === 'original' ? 12 : 1;
+      const bytesFor = (item: ExportMediaRow) => item.fileSize + (body.includeLiveVideo ? item.liveSize ?? 0 : 0);
+      for (let start = 0; start < items.length && !accessChanged;) {
+        if (req.raw.aborted || reply.raw.destroyed) {
+          errors.push('导出已取消');
+          break;
+        }
+        let end = start + 1;
+        let bytes = bytesFor(items[start]);
+        while (end < items.length && end - start < concurrency && bytes + bytesFor(items[end]) <= 32 * 1024 ** 2) {
+          bytes += bytesFor(items[end++]);
+        }
+        if (end - start > 1) {
+          // Near the reserve, fall back to the ordinary per-file capacity check.
+          try { await requireFreeSpace(destRoot, bytes); } catch { end = start + 1; }
+        }
+        const writer = end - start > 1 ? createMacMetadataBatch(end - start) : undefined;
+        // exportOne reserves the name synchronously, before its first await.
+        const results = await Promise.all(items.slice(start, end).map(item => exportOne(item, writer)));
+        for (const warnings of results) errors.push(...warnings);
+        start = end;
       }
 
       return { exportedCount, skippedExistingCount, totalBytes, destPath: destRoot, errors };

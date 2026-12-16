@@ -24,6 +24,7 @@ import {
   SIMILAR_CANDIDATE_LIMIT,
   SIMILAR_NEIGHBORS,
   verifyDuplicateGroupsInLibrary,
+  verifyMediaIdentity,
 } from '../media/dedup.js';
 import { cleanRetainedBackupsInLibraries, scanRetainedBackupsInLibraries } from '../media/folderAlbums.js';
 import { filterUnlockedMediaIds, getBlockingLockForFolder, getUnlockedFolderKeyList, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
@@ -261,7 +262,8 @@ export function registerTimelineRoutes(
     return reply.code(200).header('ETag', etag).type('application/octet-stream').send(payloadBuf);
   });
 
-  app.get<{ Querystring: TimelineQuery & { ids?: string } }>('/api/timeline/items', async (req, reply) => {
+  let identityReads = 0;
+  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string } }>('/api/timeline/items', async (req, reply) => {
     const { filter, lock } = scopedFilter(req);
     reply.header('Cache-Control', 'private, no-cache');
     if (lock) return sendLockedFolderReply(reply, lock);
@@ -273,7 +275,29 @@ export function registerTimelineRoutes(
     });
     if (!parsedIds) return;
 
-    const items = getMediaItemsByIds(db, parsedIds, filter);
+    const verify = req.query.contentKey === 'verify';
+    if (verify && parsedIds.length !== 1) return reply.code(400).send({ error: '每次仅可核验一项原件' });
+    // Only the inexpensive index lookup may return a cached key. An explicit
+    // verification must read both originals and omit the key on any mismatch.
+    let items = getMediaItemsByIds(db, parsedIds, filter, req.query.contentKey === '1');
+    if (verify && items.length && !items[0].isMissing && !items[0].deletedAt) {
+      if (identityReads >= 2) return reply.code(429).send({ error: '原件核验繁忙，请稍后重试' });
+      const ctrl = new AbortController();
+      const cancel = () => ctrl.abort();
+      reply.raw.once('close', cancel);
+      identityReads++;
+      try {
+        const key = await verifyMediaIdentity(db, items[0].id, ctrl.signal);
+        items = getMediaItemsByIds(db, parsedIds, filter);
+        if (key && items.length) items[0].contentKey = key;
+      } catch (error) {
+        if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
+        throw error;
+      } finally {
+        identityReads--;
+        reply.raw.off('close', cancel);
+      }
+    }
     if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
     return { items };
   });
@@ -311,7 +335,7 @@ export function registerTimelineRoutes(
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const ctrl = new AbortController();
       const onClose = () => ctrl.abort(new Error('请求已取消'));
-      req.raw.once('close', onClose);
+      reply.raw.once('close', onClose);
       try {
         const groups = await verifyDuplicateGroupsInLibrary(db, limit, getAllowedLibraryIds(req), ctrl.signal);
         if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
@@ -327,7 +351,7 @@ export function registerTimelineRoutes(
         if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
         throw err;
       } finally {
-        req.raw.off('close', onClose);
+        reply.raw.off('close', onClose);
       }
     }),
   );
@@ -339,7 +363,7 @@ export function registerTimelineRoutes(
       const allowed = getAllowedLibraryIds(req);
       const ctrl = new AbortController();
       const onClose = () => ctrl.abort(new Error('请求已取消'));
-      req.raw.once('close', onClose);
+      reply.raw.once('close', onClose);
       try {
         const groups = await findSimilarGroupsInLibraryAsync(db, maxDistance, limit, allowed, ctrl.signal);
         if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
@@ -362,7 +386,7 @@ export function registerTimelineRoutes(
         if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
         throw err;
       } finally {
-        req.raw.off('close', onClose);
+        reply.raw.off('close', onClose);
       }
     }),
   );

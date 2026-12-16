@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -259,6 +260,75 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
     assert.equal(viewerSkelRes.statusCode, 200);
     const viewerSkel = decodeTimelineSkeletonBinary(rawToArrayBuffer(viewerSkelRes.rawPayload));
     assert.deepEqual(Array.from(viewerSkel.ids), [publicId]);
+  });
+
+  it('verifies a single visible scan on demand, without reading hidden items or changing originals', async () => {
+    const read = (ids: string, key = 'verify') => app.inject({
+      method: 'GET', headers: { cookie: viewerCookie }, url: `/api/timeline/items?ids=${ids}&contentKey=${key}`,
+    });
+    const file = path.join(lib1Dir, 'landscape.jpg');
+    const before = await fsPromises.readFile(file);
+    const digest = createHash('sha256').update(before).digest('hex');
+    assert.equal((await read(`${publicId},${lockedId}`)).statusCode, 400);
+    for (const id of [lockedId, excludedId, lib2IdMedia]) {
+      assert.deepEqual((await read(String(id))).json().items, []);
+    }
+    db.prepare('UPDATE media SET full_hash=NULL WHERE id=?').run(publicId);
+    assert.equal((await read(String(publicId), '1')).json().items[0].contentKey, undefined);
+    assert.equal((await read(String(publicId))).json().items[0].contentKey, digest);
+    assert.equal((await read(String(publicId), '1')).json().items[0].contentKey, digest);
+    assert.deepEqual(await fsPromises.readFile(file), before);
+  });
+
+  it('exposes complete content keys only on request and only for visible timeline items', async () => {
+    const ids = [publicId, lockedId, excludedId, lib2IdMedia];
+    const read = async (suffix = '&contentKey=1') => {
+      const res = await app.inject({ method: 'GET', headers: { cookie: viewerCookie },
+        url: `/api/timeline/items?ids=${ids.join(',')}${suffix}` });
+      assert.equal(res.statusCode, 200);
+      assert.deepEqual(res.json().items.map((item: { id: number }) => item.id), [publicId]);
+      return res.json().items[0];
+    };
+    db.exec('SAVEPOINT mobile_keys');
+    try {
+      const still = 'a'.repeat(64), motion = 'b'.repeat(64);
+      for (const id of ids) db.prepare('UPDATE media SET full_hash=? WHERE id=?').run(still, id);
+      assert.equal((await read('')).contentKey, undefined);
+      assert.equal((await read()).contentKey, still);
+      db.prepare("UPDATE media SET live_photo_rel_path='pair.mov' WHERE id=?").run(publicId);
+      assert.equal((await read()).contentKey, undefined);
+      db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES (?,?,0)').run(publicId, motion);
+      assert.equal((await read()).contentKey, still + ':' + motion);
+      db.prepare('UPDATE media SET full_hash=NULL WHERE id=?').run(publicId);
+      assert.equal((await read()).contentKey, undefined);
+    } finally {
+      db.exec('ROLLBACK TO mobile_keys; RELEASE mobile_keys');
+    }
+  });
+
+  it('does not return an indexed key as verified after a file replacement or missing motion track', async () => {
+    const lookup = async (mode: '1' | 'verify') => {
+      const res = await app.inject({ method: 'GET', headers: { cookie: viewerCookie },
+        url: `/api/timeline/items?ids=${publicId}&contentKey=${mode}` });
+      assert.equal(res.statusCode, 200);
+      return res.json().items[0].contentKey;
+    };
+    const valid = createHash('sha256').update(await fsPromises.readFile(path.join(lib1Dir, 'landscape.jpg'))).digest('hex');
+    const outdated = 'c'.repeat(64);
+    db.exec('SAVEPOINT verify_cached_key');
+    try {
+      db.prepare('UPDATE media SET full_hash=? WHERE id=?').run(outdated, publicId);
+      assert.equal(await lookup('1'), outdated);
+      assert.equal(await lookup('verify'), undefined);
+      db.prepare('UPDATE media SET full_hash=? WHERE id=?').run(valid, publicId);
+      assert.equal(await lookup('verify'), valid);
+      db.prepare("UPDATE media SET live_photo_rel_path='missing.mov' WHERE id=?").run(publicId);
+      db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES (?,?,0)').run(publicId, outdated);
+      assert.equal(await lookup('1'), valid + ':' + outdated);
+      assert.equal(await lookup('verify'), undefined);
+    } finally {
+      db.exec('ROLLBACK TO verify_cached_key; RELEASE verify_cached_key');
+    }
   });
 
   it('serves GET /api/timeline/items and GET /api/media/thumbs/sm-batch with strict privacy, RBAC & pending fallback', async () => {

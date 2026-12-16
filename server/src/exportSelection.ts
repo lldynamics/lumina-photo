@@ -7,3 +7,14 @@ export function selectionBatch(ids: number[], requested: number) {
   const offset = index * EXPORT_SELECTION_LIMIT;
   return { count, index, offset, ids: count === 1 ? ids : ids.slice(offset, offset + EXPORT_SELECTION_LIMIT) };
 }
+
+export function localBatchDirectory(batch: ReturnType<typeof selectionBatch> | null) {
+  return batch && batch.count > 1 ? `batch-${batch.index + 1}-of-${batch.count}` : '';
+}
+
+/** The server resolves forward slashes on both POSIX and Windows hosts. */
+export function localExportDestination(base: string, subfolder: string, batchDirectory: string) {
+  const sub = subfolder.trim().replace(/[\\/\0]/g, '');
+  const suffix = [sub, batchDirectory].filter(Boolean).join('/');
+  return suffix ? `${base.replace(/\/+$/, '')}/${suffix}` : base;
+}
