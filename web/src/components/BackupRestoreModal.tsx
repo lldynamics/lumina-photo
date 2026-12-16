@@ -3,7 +3,8 @@ import { ArchiveRestore, CheckCircle2, DatabaseBackup, Download, HardDrive, Plus
 import { useAsyncAction } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { formatBytes, formatFullDateTime } from '../lib/format';
-import { galleryReadUrl } from '../lib/gallerySession';
+import { confirmRemoval, describeCoverage } from '../lib/backupReview';
+import { galleryReadUrl, sessionProof } from '../lib/gallerySession';
 import type { BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
 import { EmptyState, Notice } from './shared/ui';
@@ -16,7 +17,10 @@ export const BackupRestoreModal: React.FC<{
   embedded?: boolean;
 }> = ({ open, onClose, onRestored, onNotify, embedded = false }) => {
   const [summary, setSummary] = useState<BackupSummaryResponse | null>(null);
-  const [coverage, setCoverage] = useState<{ indexedCount?: number; identified: number; unverified: number } | null>(null);
+  const [coverage, setCoverage] = useState<string | null>(null);
+  const [review, setReview] = useState<{
+    archive: BackupSummaryResponse['backups'][number]; session: string | null; ready: boolean;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
@@ -57,13 +61,31 @@ export const BackupRestoreModal: React.FC<{
     return () => { alive = false; window.clearInterval(timer); };
   }, [open, loadSummary]);
 
+  // The timer only unlocks the confirmation button. It never issues a delete request.
+  useEffect(() => {
+    if (!review) return;
+    if (!open || !summary?.backups.includes(review.archive) || creating || restoringTarget || backupProgress?.active) {
+      setReview(null);
+      return;
+    }
+    const cancel = () => setReview(null);
+    window.addEventListener('storage', cancel);
+    const timer = review.ready ? undefined : window.setTimeout(() => {
+      setReview(current => current === review ? { ...review, ready: true } : current);
+    }, 3000);
+    return () => {
+      window.removeEventListener('storage', cancel);
+      window.clearTimeout(timer);
+    };
+  }, [review, open, summary, creating, restoringTarget, backupProgress?.active]);
+
   if (!open) return null;
 
   const handleCreate = async () => {
     setCreating(true); setCoverage(null); act.clearError();
     try {
       const res = await api.createBackup();
-      setSummary(res.summary); setCoverage(res.backup.identityCoverage ? { ...res.backup.identityCoverage, indexedCount: res.backup.indexedCount } : null);
+      setSummary(res.summary); setCoverage(describeCoverage(res.backup));
       onNotify(`已创建备份 ${res.backup.filename}`);
     } catch (err) {
       if ((err as Error).message === '已取消备份') onNotify('已取消整理数据备份');
@@ -185,7 +207,7 @@ export const BackupRestoreModal: React.FC<{
             <button type="button" disabled={!!restoringTarget} onClick={() => setPending(null)} className="px-3 py-2">取消</button>
           </section>
         )}
-        {coverage && <p role="status">本次备份共 {coverage.indexedCount ?? '—'} 条索引，其中 {coverage.identified + coverage.unverified} 条整理或实况记录需要单独核验指纹，已确认 {coverage.identified} 条，无法确认 {coverage.unverified} 条。其余索引不计入此统计。</p>}
+        {coverage && <p role="status">{coverage}</p>}
 
         {restoreResult && (
           <Notice tone="info">
@@ -215,25 +237,36 @@ export const BackupRestoreModal: React.FC<{
                     <div className="font-medium font-mono truncate">{b.filename}</div>
                     <div className="text-[11px] text-zinc-400">{formatFullDateTime(b.createdAt)} · {formatBytes(b.sizeBytes)}</div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <a href={galleryReadUrl(b.downloadUrl)} download={b.filename} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1">
                       <Download className="w-3 h-3 text-indigo-500" />下载
                     </a>
                     <button type="button" disabled={!!restoringTarget || creating} onClick={() => void merge(b.filename, true)} className="px-2.5 py-1 rounded-lg border border-amber-300 flex items-center gap-1 text-amber-700 dark:text-amber-300">
                       <ArchiveRestore className="w-3 h-3" />预览合并
                     </button>
-                    <button
-                      type="button" title="删除此备份文件"
-                      disabled={!!restoringTarget || pending?.source === b.filename || act.busy}
-                      onClick={() => {
-                        const recent = summary.backups.find(entry => entry.filename.startsWith('pre-restore-')) === b;
-                        if (!window.confirm(`永久删除备份「${b.filename}」？\n${formatFullDateTime(b.createdAt)}${recent ? ' · 这是最近的合并前快照' : ''}\n删除后无法撤销。`)) return;
-                        void act.run(async () => setSummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败');
-                      }}
-                      className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {review?.archive === b ? (
+                      <div className="flex items-center gap-2">
+                        <button type="button" className="px-2 py-2" onClick={() => setReview(null)}>取消</button>
+                        <button type="button" className="px-2 py-2 text-rose-600 disabled:opacity-60"
+                          disabled={!review.ready || act.busy || creating || !!restoringTarget || backupProgress?.active || pending?.source === b.filename}
+                          onClick={() => {
+                            setReview(null);
+                            if (!confirmRemoval(review, summary.backups, sessionProof, message => window.confirm(message))) return;
+                            void act.run(async () => setSummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败');
+                          }}>
+                          {review.ready ? '确认删除' : '请等待 3 秒'}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button" title="删除此备份文件" aria-label={`删除备份 ${b.filename}`}
+                        disabled={!!restoringTarget || creating || backupProgress?.active || pending?.source === b.filename || act.busy || !!review}
+                        onClick={() => setReview({ archive: b, session: sessionProof(), ready: false })}
+                        className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
