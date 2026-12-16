@@ -142,16 +142,17 @@ export function updatePerson(
     nameChanged = true;
   }
   if (patch.coverFaceId !== undefined) {
-    const validFace = db
-      .prepare(
-        `SELECT mf.id, m.library_id FROM media_faces mf JOIN media m ON m.id = mf.media_id
-         WHERE mf.id = ? AND mf.person_id = ? AND m.deleted_at IS NULL`,
-      )
-      .get(patch.coverFaceId, personId) as { id: number | bigint; library_id: number | bigint } | undefined;
-    if (validFace && (!Array.isArray(allowedLibraryIds) || allowedLibraryIds.includes(toNumber(validFace.library_id)))) {
-      sets.push('cover_face_id = ?');
-      params.push(patch.coverFaceId);
+    if (!Number.isSafeInteger(patch.coverFaceId) || patch.coverFaceId <= 0) {
+      throw new AiPermissionError('无效的人脸编号', 400);
     }
+    const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
+    const validFace = db.prepare(
+      `SELECT mf.id FROM media_faces mf JOIN media m ON m.id = mf.media_id
+       WHERE mf.id = ? AND mf.person_id = ? AND m.deleted_at IS NULL ${scope.andSql}`,
+    ).get(patch.coverFaceId, personId, ...scope.params);
+    if (!validFace) throw new AiPermissionError('人脸已变化或不可用，请刷新后重试', 409);
+    sets.push('cover_face_id = ?');
+    params.push(patch.coverFaceId);
   }
   if (typeof patch.isHidden === 'boolean') {
     sets.push('is_hidden = ?');
@@ -201,6 +202,46 @@ export function mergePeople(
 
   if (affectedMedia.size > 0) syncMediaFtsBatch(db, Array.from(affectedMedia));
   return true;
+}
+
+export function listPersonFaces(db: DatabaseSync, person: number, after: number,
+  allowed: number[] | null, unlocked: ReadonlySet<string>) {
+  const scope = buildScopedMediaFilter(db,'m',allowed,{kind:'global',unlockedKeys:unlocked});
+  const rows = db.prepare(`SELECT f.id,f.media_id AS mediaId FROM media_faces f JOIN media m ON m.id=f.media_id
+    WHERE f.person_id=? AND f.id>? AND m.deleted_at IS NULL ${scope.andSql} ORDER BY f.id LIMIT 121`)
+    .all(person,after,...scope.params);
+  return { faces: rows.slice(0,120), more: rows.length>120 };
+}
+
+// A set of mistaken assignments is one correction. Never commit a partial split
+// when a face moved, a folder was locked or a media item was removed meanwhile.
+export function movePersonFaces(db: DatabaseSync, from: number, ids: number[], to: number | null,
+  name: string, allowed: number[] | null, unlocked: ReadonlySet<string>) {
+  return withTransaction(db, () => {
+    assertPersonMutable(db,from,allowed,unlocked);
+    if (to !== null) assertPersonMutable(db,to,allowed,unlocked);
+    const chosen = JSON.stringify(ids);
+    const scope = buildScopedMediaFilter(db,'m',allowed,{kind:'global',unlockedKeys:unlocked});
+    const rows = db.prepare(`SELECT f.media_id FROM media_faces f JOIN media m ON m.id=f.media_id
+      WHERE f.person_id=? AND m.deleted_at IS NULL AND f.id IN (SELECT value FROM json_each(?)) ${scope.andSql}`).all(from,chosen,...scope.params);
+    if (!ids.length || from === to || rows.length !== ids.length)
+      throw new AiPermissionError('人物记录已变化，请刷新后重试',409);
+    const now = new Date().toISOString();
+    const personId = to ?? Number(db.prepare(`INSERT INTO people(name,cover_face_id,created_at,updated_at)
+      VALUES(?,?,?,?)`).run(name || null,ids[0],now,now).lastInsertRowid);
+    db.prepare('UPDATE media_faces SET person_id=? WHERE id IN (SELECT value FROM json_each(?))').run(personId,chosen);
+    if (!db.prepare('SELECT 1 FROM media_faces WHERE person_id=? LIMIT 1').get(from)) {
+      db.prepare('DELETE FROM people WHERE id=?').run(from);
+    } else {
+      db.prepare(`UPDATE people SET updated_at=?,cover_face_id=(
+        SELECT f.id FROM media_faces f JOIN media m ON m.id=f.media_id
+        WHERE f.person_id=? AND m.deleted_at IS NULL ORDER BY f.confidence DESC,f.id LIMIT 1)
+        WHERE id=? AND cover_face_id IN (SELECT value FROM json_each(?))`).run(now,from,from,chosen);
+    }
+    db.prepare('UPDATE people SET updated_at=?,cover_face_id=COALESCE(cover_face_id,?) WHERE id=?').run(now,ids[0],personId);
+    syncMediaFtsBatch(db,rows.map(row=>Number(row.media_id)));
+    return { personId, moved: rows.length };
+  });
 }
 
 export function reassignFace(

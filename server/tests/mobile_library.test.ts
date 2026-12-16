@@ -7,6 +7,9 @@ import { setRequestAuth } from '../src/routes/auth.js';
 import { registerMobileLibrary } from '../src/routes/mobileLibrary.js';
 import { registerFamilyAlbums } from '../src/routes/familyAlbums.js';
 import { registerSmartAlbumRoutes } from '../src/routes/smartAlbums.js';
+import { registerAiRoutes } from '../src/routes/ai.js';
+import { getPeople, listPersonFaces, movePersonFaces, updatePerson } from '../src/ai/peopleService.js';
+import type { AiManager } from '../src/ai/aiManager.js';
 
 function setup(t: TestContext) {
   const db = new DatabaseSync(':memory:');
@@ -34,6 +37,11 @@ function setup(t: TestContext) {
     setRequestAuth(req,{authenticated:true,authRequired:true,hasPasscode:true,isLoopback:false,requireOnLoopback:false,envManaged:false,
       currentUser:{role:id===3?'viewer':'member',id,username:'u'+id,displayName:'name'+id,allowedLibraryIds:id===2?[1]:null}});
   });
+  const ai = {
+    listPersonFaces:listPersonFaces.bind(null,db), movePersonFaces:movePersonFaces.bind(null,db),
+    updatePerson:updatePerson.bind(null,db), getPeople:getPeople.bind(null,db),
+  } as unknown as AiManager;
+  registerAiRoutes(app,ai,()=>true,()=>true);
   registerMobileLibrary(app,db,'.');
   registerFamilyAlbums(app,db);
   registerSmartAlbumRoutes(app,db);
@@ -177,4 +185,33 @@ test('NAS smart rules, calendar and camera totals react to new files and respect
   assert.deepEqual((await data('mobile/overview?year=2024')).months,[]);
   const space=await data('mobile/capacity');
   assert.ok(space.total>0 && space.free>=0 && space.total>=space.free);
+});
+
+test('person thumbnail, multi-face split and correction preserve covers and reject partial or inaccessible moves',async t=>{
+  const {send,db,as,data,lock}=setup(t);
+  db.exec(`INSERT INTO people(id,name,cover_face_id,created_at,updated_at) VALUES(1,'a',1,'',''),(2,'b',4,'',''),(3,'c',5,'','')`);
+  for(const [id,media,person] of [[1,1,1],[2,2,1],[3,2,1],[4,3,2],[5,4,3]])
+    db.prepare(`INSERT INTO media_faces(id,media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at)
+      VALUES(?,?,?,0,0,1,1,1,X'00','')`).run(id,media,person);
+  as(2); lock();
+  assert.equal((await data('people/1/faces')).faces.length,3);
+  assert.deepEqual((await data('people/2/faces')).faces,[]);
+  assert.deepEqual((await data('people/3/faces')).faces,[]);
+  assert.equal((await send('people/1',{coverFaceId:2},'PATCH')).json().person.coverFaceId,2);
+  assert.equal((await send('people/1',{coverFaceId:4},'PATCH')).statusCode,409);
+  assert.equal((await send('people/1',{coverFaceId:0},'PATCH')).statusCode,400);
+  assert.equal(db.prepare('SELECT cover_face_id FROM people WHERE id=1').get()!.cover_face_id,2);
+  const move = (faceIds:number[],targetPersonId?:number)=>send('people/1/move',targetPersonId?
+    {faceIds,targetPersonId}:{faceIds,newPersonName:'Split'});
+  assert.equal((await move([1,4])).statusCode,409);
+  assert.equal((await move([1],2)).statusCode,404);
+  assert.equal((await move([1],3)).statusCode,403);
+  assert.equal((await data('people/1/faces')).faces.length,3);
+  const split=await move([1,2]);
+  assert.equal(split.statusCode,200,split.body);
+  assert.equal(split.json().moved,2);
+  assert.equal(db.prepare('SELECT cover_face_id FROM people WHERE id=1').get()!.cover_face_id,3);
+  assert.equal((await move([3],split.json().personId)).statusCode,200);
+  assert.equal(db.prepare('SELECT id FROM people WHERE id=1').get(),undefined);
+  assert.equal((await data('people/'+split.json().personId+'/faces')).faces.length,3);
 });

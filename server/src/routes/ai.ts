@@ -160,6 +160,29 @@ export function registerAiRoutes(
     },
   );
 
+  app.get<{Params:{id:string};Querystring:{after?:string}}>('/api/people/:id/faces', async (req,reply) => {
+    const person = requirePositiveId(req.params.id,reply,'无效的人物 ID');
+    if (!person) return;
+    const after = Number(req.query.after ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) return reply.code(400).send({error:'无效的起始位置'});
+    return ai.listPersonFaces(person,after,getAllowedLibraryIds(req),getUnlockedFolderKeys(req));
+  });
+
+  app.post<{Params:{id:string};Body:{faceIds?:number[];targetPersonId?:number;newPersonName?:string}}>(
+    '/api/people/:id/move', async (req,reply) => {
+      const person = requirePositiveId(req.params.id,reply,'无效的人物 ID');
+      if (!person) return;
+      const {faceIds,targetPersonId,newPersonName} = req.body ?? {};
+      const name = typeof newPersonName === 'string' ? newPersonName.trim() : '';
+      if (!Array.isArray(faceIds) || !faceIds.length || faceIds.length>500 ||
+          faceIds.some(id=>!Number.isSafeInteger(id) || id<1) || new Set(faceIds).size!==faceIds.length ||
+          (targetPersonId === undefined ? !name || name.length>80 :
+            !Number.isSafeInteger(targetPersonId) || targetPersonId<1 || targetPersonId===person || !!name))
+        return reply.code(400).send({error:'请选择 1 至 500 张人脸和对应的人物'});
+      return ai.movePersonFaces(person,faceIds,targetPersonId ?? null,name,getAllowedLibraryIds(req),getUnlockedFolderKeys(req));
+    },
+  );
+
   app.post<{ Body: { sourcePersonIds?: number[]; targetPersonId?: number } }>('/api/people/merge', async (req, reply) => {
     const targetPersonId = requirePositiveId(req.body?.targetPersonId, reply, '请提供有效的源人物与目标人物 ID');
     if (!targetPersonId) return;

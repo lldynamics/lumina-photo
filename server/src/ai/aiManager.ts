@@ -46,6 +46,8 @@ import {
   getFaceMediaId,
   getPeople,
   mergePeople,
+  listPersonFaces,
+  movePersonFaces,
   reassignFace,
   updatePerson,
 } from './peopleService.js';
@@ -1251,6 +1253,15 @@ export class AiManager {
 
   mergePeople(sourcePersonIds: number[], targetPersonId: number, allowedLibraryIds?: number[] | null, unlockedKeys?: ReadonlySet<string>): boolean {
     return this.mutatePeople(() => mergePeople(this.db, sourcePersonIds, targetPersonId, allowedLibraryIds, unlockedKeys));
+  }
+
+  listPersonFaces(person: number, after: number, allowed: number[] | null, unlocked: ReadonlySet<string>) {
+    return listPersonFaces(this.db,person,after,allowed,unlocked);
+  }
+
+  movePersonFaces(from: number, ids: number[], to: number | null, name: string, allowed: number[] | null,
+    unlocked: ReadonlySet<string>) {
+    return this.mutatePeople(() => movePersonFaces(this.db,from,ids,to,name,allowed,unlocked));
   }
 
   reassignFace(
