@@ -10,6 +10,7 @@ import { formatBytes, svgToDataUrl } from '../lib/format';
 import type {
   IngestDuplicateAction, IngestStructureMode, IngestWatcher, LibraryFolderTree, TransferPairingResponse,
 } from '../lib/types';
+import TransferHistoryPanel from './TransferHistoryPanel';
 import { HostDirBrowser } from './shared/HostDirBrowser';
 import { EmptyState, Field, FolderSelect, Notice, SegmentedControl } from './shared/ui';
 
@@ -61,7 +62,7 @@ export const MobileBackupPanel: React.FC<{
     typeof window !== 'undefined' && window.location.protocol === 'https:' ? window.location.origin : '',
   );
   const [pairToken, setPairToken] = useState('');
-  const [pairWatcherId, setPairWatcherId] = useState<string>('');
+  const [pairWatcherId, setPairWatcherId] = useState<string | null>(null);
   const [pairing, setPairing] = useState<TransferPairingResponse | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
@@ -100,10 +101,11 @@ export const MobileBackupPanel: React.FC<{
   }, [flatFolders, targetKey]);
 
   useEffect(() => {
-    if (!pairWatcherId && watchers.length > 0) {
+    if (pairWatcherId === null && watchers.length > 0) {
       setPairWatcherId(String(watchers[0].id));
     } else if (pairWatcherId && !watchers.some((w) => String(w.id) === pairWatcherId)) {
-      setPairWatcherId(watchers[0] ? String(watchers[0].id) : '');
+      setPairWatcherId('');
+      setPairing(null);
     }
   }, [watchers, pairWatcherId]);
 
@@ -114,6 +116,7 @@ export const MobileBackupPanel: React.FC<{
     try {
       const res = await api.createTransferPairing({
         endpoint: pairEndpoint.trim(),
+        ...(window.location.protocol === 'https:' ? { galleryOrigin: window.location.origin } : {}),
         token: pairToken.trim() || undefined,
         generateToken: pairToken.trim().length === 0,
         watcherId: pairWatcherId ? Number(pairWatcherId) : null,
@@ -399,6 +402,8 @@ export const MobileBackupPanel: React.FC<{
         </>
       )}
 
+      <TransferHistoryPanel isAdmin />
+
       <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-950/20 overflow-hidden">
         <div className="px-4 py-3 border-b border-indigo-200/70 dark:border-indigo-500/25 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -419,7 +424,8 @@ export const MobileBackupPanel: React.FC<{
             <Field label="接收端受信任 HTTPS 地址">
               <input
                 value={pairEndpoint}
-                onChange={(e) => setPairEndpoint(e.target.value)}
+                disabled={pairingBusy}
+                onChange={(e) => { setPairing(null); setPairEndpoint(e.target.value); }}
                 placeholder="https://nas.example.com:18370"
                 className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
               />
@@ -428,15 +434,17 @@ export const MobileBackupPanel: React.FC<{
               <input
                 type="password"
                 value={pairToken}
-                onChange={(e) => setPairToken(e.target.value)}
+                disabled={pairingBusy}
+                onChange={(e) => { setPairing(null); setPairToken(e.target.value); }}
                 placeholder="留空自动生成，或填已有 32+ 位令牌"
                 className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
               />
             </Field>
             <Field label="联动自动收件箱（可选）">
               <select
-                value={pairWatcherId}
-                onChange={(e) => setPairWatcherId(e.target.value)}
+                value={pairWatcherId ?? ''}
+                disabled={pairingBusy}
+                onChange={(e) => { setPairing(null); setPairWatcherId(e.target.value); }}
                 className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none"
               >
                 <option value="">不绑定导出目录</option>
@@ -503,6 +511,11 @@ export const MobileBackupPanel: React.FC<{
                 </div>
                 <div className="space-y-1">
                   <div className="text-[11px] font-medium text-zinc-500">NAS 接收端环境变量（{pairing.exportDir ? `已绑定导出目录：${pairing.exportDir}` : '未绑定自动收件箱导出目录'}）</div>
+                  {pairing.exportDir && (
+                    <div className="text-[11px] text-zinc-500">
+                      改绑目标图库或文件夹后，请重新生成配对码，并用新的 <code>LUMINA_TRANSFER_TARGET_ID</code> 更新接收端配置。
+                    </div>
+                  )}
                   <pre className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto whitespace-pre-wrap break-all">
                     {pairing.envSnippet}
                   </pre>
@@ -534,15 +547,16 @@ export const MobileBackupPanel: React.FC<{
             <ol className="list-decimal list-inside space-y-2">
               <li>先在上方创建一个独立的<strong>自动收件箱目录</strong>（如 NAS 同卷上的中转目录，不与正式图库重叠）。</li>
               <li>在「Lumina iOS 上传助手 · 扫码配对」卡片填入受信任的 HTTPS 接收地址、选择该自动收件箱并点击<strong>生成配对二维码</strong>；复制生成的启动环境变量启动 <code>Lumina上传助手/nas/server.mjs</code>。</li>
-              <li>打开 iPhone 上的 <strong>Lumina 上传助手</strong> → 点「扫码配对」（或在模拟器点「从剪贴板导入」），点击「测试连接」确认独立备份卷在线后，选择「全部照片」或「一键全选所有相册」开始增量上传（大视频自动 4MB 分块锁屏续传）。</li>
-              <li>上传完成后，NAS 接收端自动通过 <code>LUMINA_TRANSFER_EXPORT_DIR</code> 输出带原文件名、实况配对和拍摄时间的原片，主相册自动收件箱会等待导出临时文件（<code>.lumina-export-*</code>）落盘稳定后秒级去重入库；在 iPhone 端确认独立备份核验通过后，即可安全批量清理本机照片。</li>
+              <li>在 iPhone 的 <strong>Lumina 上传助手</strong> 中扫码配对并测试连接，选择上传范围。大视频按 4 MiB 分块传输，中断后可续传。</li>
+              <li>启用收件箱后，主相册会把入库结果写回 <code>.lumina-transfer</code>。请让接收端和相册都能读写该目录。手机上的「待入库」表示仍在等待回执。</li>
+              <li>使用 HTTPS 打开此页面生成的配对码包含网页相册链接。清理前请在手机上重新核验原件和独立备份。若已开启 iCloud 照片，删除会同步到其他设备。</li>
             </ol>
           ) : guideTab === 'photosync' ? (
             <ol className="list-decimal list-inside space-y-2">
               <li>在主机或 NAS 开启 <strong>文件共享（SMB）</strong> 或 <strong>SSH/SFTP</strong>，将上方配置的收件箱目录设为可写共享目录。</li>
               <li>在 iPhone 安装 <strong>PhotoSync</strong>，添加该共享目录作为备份目标，开启「仅传输新照片」并保持<strong>原始格式（保留 HEIC 与实况 .MOV）</strong>。</li>
               <li>手机照片同步到收件箱后，本网站会自动等待传输完成、配对实况照片、SHA-256 去重并按年月移入正式图库，同时出现在「待整理」中方便单手快速挑片。</li>
-              <li>在手机 PWA 确认照片已正常显示后，回到 PhotoSync 点 <strong>「删除已传输照片」</strong>，最后清空 iPhone 相册的「最近删除」即可释放存储空间。</li>
+              <li>在手机 PWA 核对原件和实况视频，并另行验证独立备份。若开启 iCloud 照片，删除会同步到其他设备。</li>
             </ol>
           ) : guideTab === 'android' ? (
             <ol className="list-decimal list-inside space-y-2">
@@ -555,7 +569,7 @@ export const MobileBackupPanel: React.FC<{
             <ol className="list-decimal list-inside space-y-2">
               <li>用数据线把 iPhone 连到 Mac，打开系统自带的 <strong>「图像捕捉」</strong>，点击右上角 <code>⋯</code> 确认保留原格式。</li>
               <li>底部「导入到」选择上方配置的自动收件箱目录，点「全部下载」（先不要勾选自动删除）。</li>
-              <li>本网站会自动完成实况配对、SHA-256 查重并按月归档入库；确认时间轴照片完整后，回到「图像捕捉」将带绿色对勾的已导入项批量删除。</li>
+              <li>本网站会自动完成实况配对、SHA-256 查重并按月归档入库；请另行核对原件和独立备份。绿色对勾只表示导入结果。</li>
             </ol>
           )}
           <Notice tone="warn" className="text-[11px]">

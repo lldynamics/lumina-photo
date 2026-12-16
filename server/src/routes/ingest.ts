@@ -39,6 +39,18 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function galleryUrl(raw: unknown): URL | null {
+  if (typeof raw !== 'string' || raw.length > 512) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || (url.origin !== raw && url.origin + '/' !== raw)) return null;
+    url.searchParams.set('section', 'inbox');
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 export function registerIngestRoutes(app: FastifyInstance, autoIngest: AutoIngestManager): void {
   app.get('/api/ingest/watchers', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能管理自动收件箱')) return;
@@ -86,7 +98,12 @@ export function registerIngestRoutes(app: FastifyInstance, autoIngest: AutoInges
       return reply.code(400).send({ error: '访问令牌须为 32–256 位不含空白的 ASCII 字符' });
     }
 
+    const gallery = galleryUrl(req.body?.galleryOrigin);
+    if (req.body?.galleryOrigin !== undefined && !gallery) {
+      return reply.code(400).send({ error: '网页相册地址须为纯 HTTPS 来源地址' });
+    }
     let exportDir: string | null = null;
+    let targetId: string | null = null;
     if (req.body?.watcherId !== undefined && req.body?.watcherId !== null) {
       const id = Number(req.body.watcherId);
       const watcher = Number.isInteger(id) && id > 0
@@ -96,9 +113,21 @@ export function registerIngestRoutes(app: FastifyInstance, autoIngest: AutoInges
         return reply.code(404).send({ error: '所选自动收件箱规则不存在' });
       }
       exportDir = watcher.sourcePath;
+      targetId = crypto.createHash('sha256').update(JSON.stringify([
+        watcher.id, watcher.targetLibraryId, watcher.targetFolderPath,
+      ])).digest('hex');
+      if (gallery) {
+        gallery.searchParams.set('section', 'folderAlbum');
+        gallery.searchParams.set('libraryId', String(watcher.targetLibraryId));
+        gallery.searchParams.set('folderPath', watcher.targetFolderPath);
+      }
     }
 
-    const pairingUri = `lumina://transfer?endpoint=${encodeURIComponent(endpoint)}&token=${encodeURIComponent(token)}`;
+    const pairingUri = `lumina://transfer?endpoint=${encodeURIComponent(endpoint)}&token=${encodeURIComponent(token)}` +
+      (gallery ? `&gallery=${encodeURIComponent(gallery.href)}` : '');
+    if (pairingUri.length > 2300) {
+      return reply.code(400).send({ error: '配对链接过长，请缩短接收地址或目标文件夹路径' });
+    }
     const qrSvg = await QRCode.toString(pairingUri, { type: 'svg', margin: 1, width: 220 });
 
     const envLines = [
@@ -106,6 +135,7 @@ export function registerIngestRoutes(app: FastifyInstance, autoIngest: AutoInges
       `LUMINA_TRANSFER_INBOX='/path/to/transfer-inbox'`,
       `LUMINA_TRANSFER_BACKUP='/path/to/independent-backup'`,
       ...(exportDir ? [`LUMINA_TRANSFER_EXPORT_DIR=${shellQuote(exportDir)}`] : []),
+      ...(targetId ? [`LUMINA_TRANSFER_TARGET_ID=${shellQuote(targetId)}`] : []),
       'node nas/server.mjs',
     ];
 

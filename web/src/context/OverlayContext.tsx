@@ -12,10 +12,10 @@ import {
   type AppFolderPickerState,
   type AppShareTarget,
 } from '../lib/buildContextMenu';
-import { findFolderNode } from '../lib/folderTree';
+import { findFolderNode, flattenFolderTrees } from '../lib/folderTree';
 import type { FileDrop } from '../lib/fileDrop';
 import { formatBytes } from '../lib/format';
-import { clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction } from '../lib/mobileOrganize';
+import { clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction, transferLaunchFolder } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { clearAllUploadReceipts } from '../lib/uploadEngine';
 import type {
@@ -306,11 +306,17 @@ function useOverlayController() {
     if (catalog.authStatus?.authRequired && !catalog.authStatus.authenticated) return;
     const search = window.location.search;
     const launch = parsePwaLaunchAction(search);
+    const hasTarget = launch.section === 'folderAlbum' && new URLSearchParams(search).has('libraryId');
+    if (hasTarget && (!catalog.librariesLoaded || (catalog.libraries.length && !catalog.folderTrees.length))) return;
     launchHandledRef.current = true;
     if (!launch.section && !launch.action) return;
 
     try {
       const url = new URL(window.location.href);
+      if (hasTarget) {
+        url.searchParams.delete('libraryId');
+        url.searchParams.delete('folderPath');
+      }
       url.searchParams.delete('section');
       url.searchParams.delete('action');
       if (launch.action === 'share-target') url.searchParams.delete('handoff');
@@ -325,6 +331,12 @@ function useOverlayController() {
     if (launch.action === 'triage') {
       nav.selectMobileSection('inbox');
       if (catalog.canEdit) setTriageOpen(true);
+      return;
+    }
+    if (hasTarget) {
+      const folder = transferLaunchFolder(search, flattenFolderTrees(catalog.folderTrees));
+      if (folder) nav.selectFolderAlbum(folder.libraryId, folder.folderPath);
+      else catalog.showToast('上传目标不可用，请先检查图库或解锁文件夹');
       return;
     }
     if (launch.section) nav.selectMobileSection(launch.section);
@@ -342,7 +354,7 @@ function useOverlayController() {
         setImportModal({ defaultTarget: null, files });
       });
     }
-  }, [catalog.authChecked, catalog.authStatus, catalog.canEdit, catalog.isAdmin, nav, actions]);
+  }, [catalog.authChecked, catalog.authStatus, catalog.canEdit, catalog.isAdmin, catalog.librariesLoaded, catalog.libraries, catalog.folderTrees, nav, actions]);
 
   useNavHistory({
     section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,

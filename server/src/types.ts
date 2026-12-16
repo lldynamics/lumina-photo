@@ -1023,6 +1023,7 @@ export interface IngestRunResult {
 
 export interface TransferPairingRequest {
   endpoint: string;
+  galleryOrigin?: string;
   token?: string;
   generateToken?: boolean;
   watcherId?: number | null;

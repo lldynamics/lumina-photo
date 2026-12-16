@@ -221,6 +221,14 @@ export function parsePwaLaunchAction(search: string): PwaLaunchAction {
   }
 }
 
+export function transferLaunchFolder(search: string, folders: FlatFolderOption[]) {
+  const params = new URLSearchParams(search);
+  if (params.get('section') !== 'folderAlbum' || !params.has('libraryId')) return null;
+  const id = Number(params.get('libraryId'));
+  const path = params.get('folderPath') ?? '';
+  return folders.find(f => !f.isLockedSealed && f.libraryId === id && f.folderPath === path) ?? null;
+}
+
 export async function consumeSharedTargetFiles(handoff: string | null = null): Promise<File[]> {
   if (typeof caches === 'undefined') return [];
   // An old worker can still hand off through the original single cache.

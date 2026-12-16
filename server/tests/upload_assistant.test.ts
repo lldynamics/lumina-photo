@@ -681,8 +681,39 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
   const parsedUri = new URL(body.pairingUri);
   assert.equal(parsedUri.searchParams.get('endpoint'), 'https://nas.example.com:18370');
   assert.equal(parsedUri.searchParams.get('token'), body.token);
+  assert.equal(parsedUri.searchParams.has('gallery'), false);
   assert.ok(body.qrSvg.includes('<svg'));
   assert.equal(body.exportDir, fs.realpathSync(inboxDir));
   assert.ok(body.envSnippet.includes('LUMINA_TRANSFER_EXPORT_DIR='));
   assert.ok(body.envSnippet.includes(body.exportDir));
+  assert.match(body.envSnippet, /LUMINA_TRANSFER_TARGET_ID='[a-f0-9]{64}'/);
+
+  const pair = (galleryOrigin: string, id?: number) => ownerApp.inject({
+    method: 'POST', url: '/api/ingest/transfer-pairing',
+    payload: { endpoint: 'https://nas.example.com:18370/', galleryOrigin, watcherId: id },
+  });
+  for (const invalid of ['http://photo.test', 'https://a@photo.test', 'https://photo.test/path',
+    'https://photo.test?alert=1', 'https://photo.test#fragment', 'not a URL']) {
+    assert.equal((await pair(invalid)).statusCode, 400);
+  }
+  const galleryOrigin = 'https://photo.test:8443';
+  const unbound = (await pair(galleryOrigin)).json();
+  const inboxLink = new URL(unbound.pairingUri).searchParams.get('gallery');
+  assert.equal(inboxLink, galleryOrigin + '/?section=inbox');
+  assert.equal(unbound.envSnippet.includes('LUMINA_TRANSFER_TARGET_ID'), false);
+
+  const targetFolderPath = '家庭/旅行 & 春日';
+  await fsPromises.mkdir(path.join(libDir, targetFolderPath), { recursive: true });
+  autoIngest.updateWatcher(watcherId, { targetFolderPath });
+  const bound = (await pair(galleryOrigin, watcherId)).json();
+  const link = new URL(new URL(bound.pairingUri).searchParams.get('gallery')!);
+  assert.equal(link.origin, galleryOrigin);
+  assert.deepEqual(Object.fromEntries(link.searchParams), {
+    section: 'folderAlbum', libraryId: String(libId), folderPath: targetFolderPath,
+  });
+  assert.equal(link.href.includes(bound.token), false);
+  const extractTarget = (snippet: string) => snippet.match(/LUMINA_TRANSFER_TARGET_ID='([a-f0-9]{64})'/)?.[1];
+  assert.ok(extractTarget(bound.envSnippet));
+  assert.notEqual(extractTarget(body.envSnippet), extractTarget(bound.envSnippet));
+  assert.equal(extractTarget((await pair(galleryOrigin, watcherId)).json().envSnippet), extractTarget(bound.envSnippet));
 });
