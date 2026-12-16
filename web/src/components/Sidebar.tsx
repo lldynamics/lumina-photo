@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Camera, ChevronDown, ChevronRight, Clock, CopyCheck, Download, Film, Heart, HeartHandshake,
+  Camera, ChartColumn, ChevronDown, ChevronRight, Clock, CopyCheck, Download, Film, Heart, HeartHandshake,
   Image as ImageIcon, Inbox, MapPin, Pencil, PieChart, Plus, Smartphone,
   Sparkles, Star, Trash2, Upload, Users, X,
 } from 'lucide-react';
@@ -25,7 +25,7 @@ const SMART_ICONS: Record<string, { Icon: React.ComponentType<{ className?: stri
   clock: { Icon: Clock, color: 'text-sky-500' },
 };
 
-const TOOL_SECTIONS: NavSection[] = ['map', 'people', 'duplicates', 'storage'];
+const TOOL_SECTIONS: NavSection[] = ['map', 'people', 'insights', 'duplicates', 'storage'];
 
 export const Sidebar: React.FC = () => {
   const catalog = useCatalog();
@@ -135,7 +135,7 @@ export const Sidebar: React.FC = () => {
             <Upload className="w-3.5 h-3.5" />导入照片(查重)
           </button>
         )}
-        {nav.totalCount > 0 && nav.section !== 'family' && <button
+        {nav.totalCount > 0 && !['family', 'insights'].includes(nav.section) && <button
           type="button" onClick={() => { ov.openExportForCurrentView(); onCloseMobile(); }}
           className={`sm:hidden ${catalog.canEdit ? 'px-3' : 'flex-1 justify-center'} py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center gap-1 transition-colors`}
         >
@@ -161,6 +161,7 @@ export const Sidebar: React.FC = () => {
             <div className="space-y-1">
               {renderNavBtn('map', '足迹地图', <MapPin className="w-4 h-4" />)}
               {renderNavBtn('people', '人物相册', <Users className="w-4 h-4" />, aiStatus && aiStatus.peopleCount > 0 ? { text: aiStatus.peopleCount } : undefined)}
+              {renderNavBtn('insights', '图库统计与同步', <ChartColumn className="w-4 h-4" />)}
               {renderNavBtn('duplicates', '重复与相似挑片', <CopyCheck className="w-4 h-4" />)}
               {renderNavBtn('storage', '空间与大文件', <PieChart className="w-4 h-4" />)}
             </div>

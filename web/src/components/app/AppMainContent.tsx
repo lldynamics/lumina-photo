@@ -16,6 +16,7 @@ export type { ActiveFolderLockState } from '../../context/NavigationContext';
 
 const DuplicatesView = lazy(() => import('../DuplicatesView').then((m) => ({ default: m.DuplicatesView })));
 const FamilyView = lazy(() => import('../family/FamilyView'));
+const InsightsView = lazy(() => import('../insights/InsightsView'));
 const MapView = lazy(() => import('../MapView').then((m) => ({ default: m.MapView })));
 const PeopleView = lazy(() => import('../PeopleView').then((m) => ({ default: m.PeopleView })));
 const SemanticSearchView = lazy(() => import('../SemanticSearchView').then((m) => ({ default: m.SemanticSearchView })));
@@ -103,6 +104,8 @@ export const AppMainContent: React.FC = () => {
         </div>
       ) : nav.section === 'family' ? (
         <LazyView label="正在加载家庭相册…"><FamilyView key={scope} /></LazyView>
+      ) : nav.section === 'insights' ? (
+        <LazyView label="正在加载图库统计与同步…"><InsightsView key={scope} /></LazyView>
       ) : nav.section === 'map' ? (
         <LazyView label="正在加载地图视图...">
           <MapView

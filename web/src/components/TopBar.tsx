@@ -78,7 +78,7 @@ export const TopBar: React.FC = () => {
   );
 
   // Collection tools provide their own heading, filters and actions.
-  if (nav.section === 'family') return null;
+  if (nav.section === 'family' || nav.section === 'insights') return null;
 
   if (selectedCount > 0 || mobileSelectMode) {
     return (

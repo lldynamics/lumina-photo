@@ -82,6 +82,7 @@ export interface VirtualTimelineProps {
   inlineMutation?: TimelineInlineMutation | null;
   selectedIds: Set<number>;
   selectionModeOverride?: boolean;
+  browseOnly?: boolean;
   keyboardSelectionEnabled?: boolean;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
@@ -174,6 +175,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   inlineMutation,
   selectedIds,
   selectionModeOverride = false,
+  browseOnly = false,
   keyboardSelectionEnabled = false,
   onToggleSelect,
   onSelectMultiple,
@@ -1026,7 +1028,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   }, [apiGroupBy]);
 
   useEffect(() => {
-    if (!keyboardSelectionEnabled || shareToken) return;
+    if (!keyboardSelectionEnabled || shareToken || browseOnly) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && buckets.length) {
@@ -1044,7 +1046,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [keyboardSelectionEnabled, shareToken, buckets.length, isFullSkeletonMode, skeleton, collectFallbackSelection, selectedIds.size, onSelectMultiple, onClearSelection]);
+  }, [keyboardSelectionEnabled, shareToken, browseOnly, buckets.length, isFullSkeletonMode, skeleton, collectFallbackSelection, selectedIds.size, onSelectMultiple, onClearSelection]);
 
   const getContiguousLoadedRun = useCallback(
     (item: MediaItem): MediaItem[] => {
@@ -1281,7 +1283,8 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     [viewportHeight, gridWidth, rememberScroll],
   );
 
-  const selectionMode = selectionModeOverride || selectedIds.size > 0;
+  const canSelect = !shareToken && !browseOnly;
+  const selectionMode = canSelect && (selectionModeOverride || selectedIds.size > 0);
   const selectedIdsRef = useRef(selectedIds);
   selectedIdsRef.current = selectedIds;
   const fullLayoutRef = useRef(fullLayout);
@@ -1291,7 +1294,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const fallbackPositionsRef = useRef(fallbackBucketPositions);
   fallbackPositionsRef.current = fallbackBucketPositions;
   const onReplaceSelectionRef = useRef(onReplaceSelection);
-  onReplaceSelectionRef.current = onReplaceSelection;
+  onReplaceSelectionRef.current = canSelect ? onReplaceSelection : undefined;
 
   const { marqueeRect, handleMouseDownMarquee } = useTimelineMarquee({
     canvasRef, shareToken, selectedIdsRef, onReplaceSelectionRef, fullLayoutRef, skeletonRef, fallbackPositionsRef,
@@ -1332,7 +1335,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
           activeBucket={activeBucketOverlay.bucket}
           activeCount={activeBucketOverlay.count}
           isDayMode={activeGranularity === 'day'}
-          canSelectGroup={!shareToken && isFullSkeletonMode && activeBucketOverlay.itemEnd > activeBucketOverlay.itemStart}
+          canSelectGroup={canSelect && isFullSkeletonMode && activeBucketOverlay.itemEnd > activeBucketOverlay.itemStart}
           allGroupSelected={activeOverlayAllSelected}
           onToggleSelectGroup={() => {
             if (!skeleton || !isFullSkeletonMode) return;
@@ -1439,7 +1442,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             hasContextMenu={Boolean(onContextMenuTile)}
             onSelectMultiple={onSelectMultiple}
             onCollectFallbackSelection={collectFallbackSelection}
-            onSelectTile={handleSelectTile}
+            onSelectTile={canSelect ? handleSelectTile : undefined}
             onOpenTile={handleOpenTile}
             onContextMenuTile={handleContextMenuTile}
             onDragStartItem={handleDragStartItem}

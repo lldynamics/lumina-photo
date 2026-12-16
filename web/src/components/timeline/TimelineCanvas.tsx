@@ -58,7 +58,7 @@ interface TimelineCanvasProps {
   hasContextMenu: boolean;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onCollectFallbackSelection: (buckets: string[], cb: (ids: number[]) => void) => Promise<void>;
-  onSelectTile: (id: number, shiftKey: boolean) => void;
+  onSelectTile?: (id: number, shiftKey: boolean) => void;
   onOpenTile: (item: MediaItem) => void;
   onContextMenuTile: (e: React.MouseEvent, item: MediaItem) => void;
   onDragStartItem: (e: React.DragEvent, id: number) => void;
@@ -149,7 +149,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 count={span.bucket.count}
                 headerHeight={headerHeight}
                 top={span.top}
-                showSelectButton={!shareToken && count > 0}
+                showSelectButton={!!onSelectTile && count > 0}
                 allSelected={allSelected}
                 selectionMode={selectionMode}
                 isDayGranularity={isDayGranularity}
@@ -197,7 +197,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                   bucket={bp.bucket.bucket}
                   count={bp.bucket.count}
                   headerHeight={bp.headerHeight}
-                  showSelectButton={!shareToken && Boolean(items && items.length > 0)}
+                  showSelectButton={!!onSelectTile && Boolean(items && items.length > 0)}
                   allSelected={allBucketSelected}
                   selectionMode={selectionMode}
                   isDayGranularity={isDayGranularity}

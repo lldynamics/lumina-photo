@@ -21,7 +21,7 @@ const ShareModal = lazy(() => import('../ShareModal').then((m) => ({ default: m.
 const SmartAlbumModal = lazy(() => import('../SmartAlbumModal').then((m) => ({ default: m.SmartAlbumModal })));
 
 const STRUCTURAL_SECTIONS = new Set([
-  'favorites', 'inbox', 'smartAlbum', 'album', 'tag', 'people', 'storage', 'duplicates', 'family',
+  'favorites', 'inbox', 'smartAlbum', 'album', 'tag', 'people', 'storage', 'duplicates', 'family', 'insights',
 ]);
 
 export const AppOverlays: React.FC = () => {

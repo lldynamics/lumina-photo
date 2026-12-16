@@ -2,12 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { Images, Search } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
 import { useAsyncAction } from '../../hooks/useAsync';
-import type { MediaFilterParams } from '../../lib/types';
+import type { MediaFilterParams, MediaItem } from '../../lib/types';
 import { VirtualTimeline } from '../VirtualTimeline';
 import { ToolModal } from './CollectionTools';
 import { ErrorBanner } from './ModalShell';
 
-type PickerProps = { title: string; onAdd: (ids: number[]) => Promise<void>; existing: number[] };
+type PickerProps = { title: string } & (
+  | { onChoose: (item: MediaItem, items: MediaItem[]) => void; filter?: MediaFilterParams; onAdd?: never }
+  | { onChoose?: never; onAdd: (ids: number[]) => Promise<void>; existing: number[]; filter?: never }
+);
 
 export function MediaPicker(props: PickerProps) {
   const { reloadToken } = useCatalog();
@@ -16,7 +19,7 @@ export function MediaPicker(props: PickerProps) {
   const [type, setType] = useState<MediaFilterParams['mediaType']>();
   const [selected, setSelected] = useState(new Set<number>());
   const { busy, run, error, setError } = useAsyncAction();
-  const ids = props.existing;
+  const ids = props.onAdd ? props.existing : undefined;
   const existing = useMemo(() => new Set(ids), [ids]);
   const allSelected = useMemo(() => new Set([...existing, ...selected]), [existing, selected]);
   const toAdd = [...selected].filter(id => !existing.has(id));
@@ -24,10 +27,10 @@ export function MediaPicker(props: PickerProps) {
     const timer = window.setTimeout(() => setQuery(input.trim()), 250);
     return () => window.clearTimeout(timer);
   }, [input]);
-  const filter = useMemo(() => ({ search: query, mediaType: type }), [query, type]);
+  const filter = useMemo(() => ({ ...props.filter, search: query, mediaType: type }), [props.filter, query, type]);
 
   function change(items: number[], add: boolean) {
-    if (busy) return;
+    if (!props.onAdd || busy) return;
     const next = new Set(selected);
     for (const id of items) {
       if (existing.has(id)) continue;
@@ -40,7 +43,7 @@ export function MediaPicker(props: PickerProps) {
 
   return (
     <ToolModal title={props.title} large busy={busy} icon={<Images className="size-5 text-blue-500" />}
-      footer={<>
+      footer={props.onAdd && <>
         <ErrorBanner message={error} className="mb-2" />
         <div className="flex items-center justify-between gap-2">
           <button type="button" className="tool-btn" disabled={busy || !selected.size}
@@ -62,9 +65,9 @@ export function MediaPicker(props: PickerProps) {
         </select>
       </div>
       <VirtualTimeline filter={filter} density="compact" reloadToken={reloadToken}
-        selectedIds={allSelected} selectionModeOverride
+        selectedIds={allSelected} selectionModeOverride={!!props.onAdd} browseOnly={!!props.onChoose}
         onToggleSelect={id => change([id], !selected.has(id))} onSelectMultiple={change}
-        onOpenLightbox={item => change([item.id], !selected.has(item.id))}
+        onOpenLightbox={props.onChoose ?? (item => change([item.id], !selected.has(item.id)))}
         emptyTitle="没有符合条件的项目" emptySubtitle="试试其他关键词或媒体类型" />
     </ToolModal>
   );

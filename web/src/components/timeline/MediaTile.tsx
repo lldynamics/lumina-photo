@@ -23,7 +23,7 @@ export interface MediaTileProps {
   isHighlighted?: boolean;
   selectionMode: boolean;
   useBatchThumbCache: boolean;
-  onSelect: (id: number, shiftKey: boolean) => void;
+  onSelect?: (id: number, shiftKey: boolean) => void;
   onOpen: (item: MediaItem) => void;
   onContextMenuItem?: (e: React.MouseEvent, item: MediaItem) => void;
   onDragStartItem?: (e: React.DragEvent, id: number) => void;
@@ -132,7 +132,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
     return (
       <div
         data-media-tile="true"
-        draggable={!shareToken}
+        draggable={!!onSelect}
         onMouseEnter={canHoverVideo ? () => {
           clearTimer(hoverTimerRef);
           hoverTimerRef.current = window.setTimeout(() => setHoverPreview(true), 280);
@@ -141,13 +141,13 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           clearTimer(hoverTimerRef);
           setHoverPreview(false);
         } : undefined}
-        onDragStart={!shareToken && onDragStartItem ? (e) => onDragStartItem(e, item.id) : undefined}
+        onDragStart={onSelect && onDragStartItem ? (e) => onDragStartItem(e, item.id) : undefined}
         onContextMenu={!shareToken && onContextMenuItem ? (e) => {
           e.preventDefault();
           e.stopPropagation();
           if (!longPressFiredRef.current) onContextMenuItem(e, item);
         } : undefined}
-        onTouchStart={!shareToken ? (e) => {
+        onTouchStart={onSelect ? (e) => {
           if (e.touches.length !== 1 || selectionMode) {
             cancelLongPress();
             return;
@@ -167,7 +167,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             onSelect(item.id, false);
           }, 420);
         } : undefined}
-        onTouchMove={!shareToken ? (e) => {
+        onTouchMove={onSelect ? (e) => {
           if (!longPressStartRef.current || e.touches.length !== 1) {
             cancelLongPress();
             return;
@@ -176,8 +176,8 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           const dy = e.touches[0].clientY - longPressStartRef.current.y;
           if (Math.hypot(dx, dy) > 10) cancelLongPress();
         } : undefined}
-        onTouchEnd={!shareToken ? cancelLongPress : undefined}
-        onTouchCancel={!shareToken ? cancelLongPress : undefined}
+        onTouchEnd={onSelect ? cancelLongPress : undefined}
+        onTouchCancel={onSelect ? cancelLongPress : undefined}
         className={`group absolute overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800 cursor-pointer select-none transition-transform duration-150 ${
           isSelected
             ? 'ring-3 ring-blue-500 scale-[0.97]'
@@ -191,7 +191,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             longPressFiredRef.current = false;
             return;
           }
-          if (selectionMode || e.metaKey || e.ctrlKey || e.shiftKey) {
+          if (onSelect && (selectionMode || e.metaKey || e.ctrlKey || e.shiftKey)) {
             onSelect(item.id, e.shiftKey);
           } else {
             onOpen(item);
@@ -247,7 +247,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           />
         )}
 
-        {!shareToken && (
+        {onSelect && (
           <button
             type="button"
             aria-label={`选择 ${item.filename}`}

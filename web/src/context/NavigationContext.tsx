@@ -40,7 +40,7 @@ const INITIAL_NAV: NavDestination = {
 
 const RESTORABLE_SECTIONS = new Set<NavSection>([
   'all', 'inbox', 'favorites', 'folderAlbum', 'album', 'smartAlbum',
-  'map', 'people', 'storage', 'tag', 'duplicates', 'trash', 'family',
+  'map', 'people', 'storage', 'tag', 'duplicates', 'trash', 'family', 'insights',
 ]);
 
 function readInitialNavFromHistory(): NavDestination {
@@ -343,6 +343,7 @@ function useNavigationController() {
       case 'map': return '足迹地图';
       case 'people': return '人物相册';
       case 'family': return '家庭相册';
+      case 'insights': return '图库统计与同步';
       case 'semantic': return 'AI 语义搜图';
       case 'storage': return '空间与大文件';
       case 'trash': return '回收站';
@@ -375,7 +376,7 @@ function useNavigationController() {
   }, [nav.section, nav.activeFolder, catalog.folderTrees, currentFolderInfo]);
 
   const showOnboarding = catalog.librariesLoaded && catalog.libraries.length === 0 &&
-    !['trash', 'duplicates', 'map', 'storage', 'people', 'semantic', 'family'].includes(nav.section);
+    !['trash', 'duplicates', 'map', 'storage', 'people', 'semantic', 'family', 'insights'].includes(nav.section);
 
   return useMemo(() => ({
     ...nav, ...actions,

@@ -27,8 +27,10 @@ import { useNavigation } from './NavigationContext';
 import { useSelectionActions } from './SelectionContext';
 
 type ToolDialog =
-  | { kind: 'addSelection' | 'createFamily' | 'members' | 'addPhotos' }
-  | { kind: 'discussion'; mediaId: number };
+  | { kind: 'addSelection' | 'createFamily' | 'members' | 'addPhotos' | 'syncPicker' | 'syncLayout' }
+  | { kind: 'discussion'; mediaId: number }
+  | { kind: 'syncItem'; item: MediaItem; tab?: 'review' | 'progress' | 'adjust' | 'wall' }
+  | { kind: 'visit'; label: string; filter: MediaFilterParams };
 
 function useOverlayController() {
   const catalog = useCatalog();
@@ -212,7 +214,7 @@ function useOverlayController() {
         }),
       openExportForCurrentView: () => {
         const { catalog: cat, nav: n } = latestRef.current;
-        if (n.section === 'family') return;
+        if (n.section === 'family' || n.section === 'insights') return;
         if (n.section === 'semantic') {
           const ids = n.semanticResult?.items.map(({ media }) => media.id) ?? [];
           if (!ids.length || n.semanticLoading) return cat.showToast('请先取得搜索结果');
