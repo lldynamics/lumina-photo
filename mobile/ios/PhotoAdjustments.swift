@@ -1,0 +1,235 @@
+import CoreImage
+import Foundation
+
+struct Adjustments: Codable, Equatable, Sendable {
+    var turn = 0
+    var exposure = 0.0
+    var crop = 1.0
+    var x = 0.5
+    var y = 0.5
+    var ratio = "原比例"
+    var filter = "原色"
+
+    var brightness = 0.0
+    var contrast = 1.0
+    var saturation = 1.0
+    var warmth = 0.0
+    var vertical = 0.0
+    var horizontal = 0.0
+
+    var flipH = false
+    var flipV = false
+    var angle = 0.0
+    var highlights = 0.0
+    var shadows = 0.0
+    var sharpness = 0.0
+    var vignette = 0.0
+
+    init() {}
+
+    // Old presets only contain the crop, filter, rotation and exposure.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        turn = try values.decode(Int.self, forKey: .turn)
+        exposure = try values.decode(Double.self, forKey: .exposure)
+        crop = try values.decode(Double.self, forKey: .crop)
+        x = try values.decode(Double.self, forKey: .x)
+        y = try values.decode(Double.self, forKey: .y)
+        ratio = try values.decode(String.self, forKey: .ratio)
+        filter = try values.decode(String.self, forKey: .filter)
+        brightness = try values.decodeIfPresent(Double.self, forKey: .brightness) ?? 0
+        contrast = try values.decodeIfPresent(Double.self, forKey: .contrast) ?? 1
+        saturation = try values.decodeIfPresent(Double.self, forKey: .saturation) ?? 1
+        warmth = try values.decodeIfPresent(Double.self, forKey: .warmth) ?? 0
+        vertical = try values.decodeIfPresent(Double.self, forKey: .vertical) ?? 0
+        horizontal = try values.decodeIfPresent(Double.self, forKey: .horizontal) ?? 0
+        flipH = try values.decodeIfPresent(Bool.self, forKey: .flipH) ?? false
+        flipV = try values.decodeIfPresent(Bool.self, forKey: .flipV) ?? false
+        angle = try values.decodeIfPresent(Double.self, forKey: .angle) ?? 0
+        highlights = try values.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
+        shadows = try values.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        sharpness = try values.decodeIfPresent(Double.self, forKey: .sharpness) ?? 0
+        vignette = try values.decodeIfPresent(Double.self, forKey: .vignette) ?? 0
+        guard (0...3).contains(turn), (-2...2).contains(exposure), (0.25...1).contains(crop),
+              (0...1).contains(x), (0...1).contains(y), (0...2).contains(contrast), (0...2).contains(saturation),
+              (-45...45).contains(angle), (0...1).contains(sharpness), (0...1).contains(vignette),
+              [brightness, warmth, horizontal, vertical, highlights, shadows].allSatisfy({ (-1...1).contains($0) }),
+              ["原色", "黑白", "鲜明", "怀旧", "冷调"].contains(filter),
+              ["原比例", "方形", "横幅", "竖幅"].contains(ratio) else { throw GalleryError.invalid }
+    }
+
+    func colors(from source: Self) -> Self {
+        var result = self
+        result.exposure = source.exposure
+        result.filter = source.filter
+        result.brightness = source.brightness
+        result.contrast = source.contrast
+        result.saturation = source.saturation
+        result.warmth = source.warmth
+        result.highlights = source.highlights
+        result.shadows = source.shadows
+        result.sharpness = source.sharpness
+        result.vignette = source.vignette
+        return result
+    }
+
+    func normalizedCropBox(imageWidth: CGFloat, imageHeight: CGFloat) -> CGRect {
+        guard imageWidth > 0, imageHeight > 0 else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        var w = imageWidth * crop
+        var h = imageHeight * crop
+        if ratio != "原比例" {
+            let targetRatio: CGFloat = ratio == "方形" ? 1 : ratio == "横幅" ? 16 / 9 : 3 / 4
+            w = min(w, h * targetRatio)
+            h = w / targetRatio
+        }
+        let nw = min(1, max(0.01, w / imageWidth))
+        let nh = min(1, max(0.01, h / imageHeight))
+        let nx = (1 - nw) * x
+        let ny = (1 - nh) * y
+        return CGRect(x: nx, y: ny, width: nw, height: nh)
+    }
+
+    func store(_ key: String, defaults: UserDefaults = .standard, origin: EditVersion.Origin = .manual) throws {
+        try EditHistory.commit(self, key: key, origin: origin, defaults: defaults)
+    }
+
+    static func keys(_ item: GalleryItem, _ scope: UUID?) -> [String] {
+        let origin = item.local != nil ? "local" : scope?.uuidString ?? "offline"
+        let revisions = item.local.map { [$0.id] } ?? item.remote?.preferenceRevisions ?? [item.id]
+        return revisions.map { "adjust." + ReplicaState.digest(origin + $0) }
+    }
+
+    static func key(_ item: GalleryItem, _ scope: UUID?, defaults: UserDefaults = .standard,
+                    includeHistory: Bool = false) -> String {
+        EditHistory.resolve(keys(item, scope), defaults: defaults, includeHistory: includeHistory)
+    }
+
+    static func stored(_ key: String, defaults: UserDefaults = .standard) -> Self? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    static func read(_ key: String, defaults: UserDefaults = .standard) -> Self {
+        stored(key, defaults: defaults) ?? Self()
+    }
+}
+
+extension Adjustments {
+    func orientAndStraighten(_ image: CIImage) -> CIImage {
+        var frame = image
+        for _ in 0..<turn { frame = frame.oriented(.right) }
+        if flipH { frame = frame.oriented(.upMirrored) }
+        if flipV { frame = frame.oriented(.downMirrored) }
+        if abs(angle) > 0.05 {
+            let extent = frame.extent
+            let rad = -CGFloat(angle) * .pi / 180
+            let absCos = abs(cos(rad))
+            let absSin = abs(sin(rad))
+            // Auto-zoom to largest inscribed rectangle with the same aspect ratio so corners never clip blank.
+            let scaleW = (extent.width * absCos + extent.height * absSin) / max(1, extent.width)
+            let scaleH = (extent.width * absSin + extent.height * absCos) / max(1, extent.height)
+            let zoom = max(scaleW, scaleH)
+            let cx = extent.midX, cy = extent.midY
+            let transform = CGAffineTransform(translationX: cx, y: cy)
+                .scaledBy(x: zoom, y: zoom)
+                .rotated(by: rad)
+                .translatedBy(x: -cx, y: -cy)
+            frame = frame.transformed(by: transform).cropped(to: extent)
+        }
+        return straighten(frame)
+    }
+
+    // Rectify a bounded trapezoid inside the image, then restore the original
+    // canvas. The crop is applied afterwards and never includes transparent corners.
+    func straighten(_ image: CIImage) -> CIImage {
+        guard vertical != 0 || horizontal != 0 else { return image }
+        let r = image.extent
+        let top = max(0, vertical) * r.width * 0.24, bottom = max(0, -vertical) * r.width * 0.24
+        let left = max(0, horizontal) * r.height * 0.24, right = max(0, -horizontal) * r.height * 0.24
+        let corrected = image.applyingFilter("CIPerspectiveCorrection", parameters: [
+            "inputTopLeft": CIVector(x: r.minX + top, y: r.maxY - left),
+            "inputTopRight": CIVector(x: r.maxX - top, y: r.maxY - right),
+            "inputBottomLeft": CIVector(x: r.minX + bottom, y: r.minY + left),
+            "inputBottomRight": CIVector(x: r.maxX - bottom, y: r.minY + right),
+        ])
+        let size = corrected.extent
+        guard size.width > 0, size.height > 0, size.isFiniteRect else { return image }
+        return corrected.transformed(by: CGAffineTransform(translationX: -size.minX, y: -size.minY))
+            .clampedToExtent().transformed(by: CGAffineTransform(scaleX: r.width / size.width, y: r.height / size.height))
+            .transformed(by: CGAffineTransform(translationX: r.minX, y: r.minY)).cropped(to: r)
+    }
+
+    func tone(_ image: CIImage) -> CIImage {
+        var frame = image
+        if exposure != 0 { frame = frame.applyingFilter("CIExposureAdjust", parameters: ["inputEV": exposure]) }
+        if highlights != 0 || shadows != 0 {
+            frame = frame.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputHighlightAmount": max(0.3, min(1.0, 1.0 - highlights * 0.6)),
+                "inputShadowAmount": shadows * 0.75,
+            ])
+        }
+        if warmth != 0 {
+            frame = frame.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 6500 - warmth * 3000, y: 0)
+            ])
+        }
+        if brightness != 0 || contrast != 1 || saturation != 1 {
+            frame = frame.applyingFilter("CIColorControls", parameters: [
+                kCIInputBrightnessKey: brightness * 0.4, kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation,
+            ])
+        }
+        if sharpness > 0 {
+            frame = frame.applyingFilter("CISharpenLuminance", parameters: [
+                kCIInputSharpnessKey: sharpness * 1.2,
+            ])
+        }
+        if vignette > 0 {
+            frame = frame.applyingFilter("CIVignette", parameters: [
+                kCIInputIntensityKey: vignette * 1.4,
+                kCIInputRadiusKey: 1.8,
+            ])
+        }
+        let filters = ["黑白": "CIPhotoEffectMono", "鲜明": "CIPhotoEffectChrome",
+                       "怀旧": "CIPhotoEffectInstant", "冷调": "CIPhotoEffectProcess"]
+        if let name = filters[filter] { frame = frame.applyingFilter(name) }
+        return frame
+    }
+}
+
+private extension CGRect {
+    var isFiniteRect: Bool { !isInfinite && !isNull && width.isFinite && height.isFinite }
+}
+
+struct BatchAdjustments: Sendable, Identifiable {
+    let id = UUID()
+    private var previous = [String: Adjustments]()
+    private var applied = [String: Adjustments]()
+    var count: Int { applied.count }
+
+    static func apply(_ edit: Adjustments, to items: [GalleryItem], scope: UUID?, framing: Bool,
+                      defaults: UserDefaults = .standard) throws -> Self {
+        var changes = Self()
+        do {
+            for item in items where !item.video {
+                let key = Adjustments.key(item, scope, defaults: defaults, includeHistory: true)
+                let old = Adjustments.read(key, defaults: defaults)
+                let value = framing ? edit : old.colors(from: edit)
+                guard old != value else { continue }
+                changes.previous[key] = old
+                try value.store(key, defaults: defaults, origin: .batch)
+                changes.applied[key] = value
+            }
+            return changes
+        } catch {
+            try changes.undo(defaults: defaults)
+            throw error
+        }
+    }
+
+    // Preserve any newer individual changes made in another iPad window.
+    func undo(defaults: UserDefaults = .standard) throws {
+        for (key, old) in previous where Adjustments.read(key, defaults: defaults) == applied[key] {
+            try old.store(key, defaults: defaults, origin: .undo)
+        }
+    }
+}

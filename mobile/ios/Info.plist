@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.jinfang.luminatransfer.widget</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>luminagallery</string></array>
+		</dict>
+	</array>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleDisplayName</key>
+	<string>Lumina 相册</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>验证身份以解锁本机加密的私密相册。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>扫描 Lumina 网页端显示的配对二维码，快速填入 NAS 地址与上传令牌。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>浏览家中 NAS 的相册、恢复原件，并备份你选择的照片。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_https._tcp</string>
+		<string>_http._tcp</string>
+	</array>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>浏览、备份和管理你授权的照片与视频。只有在你确认删除或清理时，才向系统申请删除所选原件。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>将你选择的 NAS 原图、视频或实况照片保存到系统相册。</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+	</dict>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>仅在你设置指定 Wi-Fi 自动备份后，用于确认当前网络名称。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+		<string>audio</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.jinfang.luminatransfer.preview.backup</string>
+		<string>com.jinfang.luminatransfer.preview.download</string>
+	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

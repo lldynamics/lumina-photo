@@ -1,0 +1,1486 @@
+import SwiftUI
+import MapKit
+import Photos
+import PhotosUI
+import ImageIO
+import AVKit
+import os
+
+@MainActor
+final class ThumbnailMemoryCache {
+    static let shared = ThumbnailMemoryCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 96 * 1024 * 1024
+        c.countLimit = 800
+        return c
+    }()
+    private var warningTask: Task<Void, Never>?
+
+    private init() {
+        warningTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.didReceiveMemoryWarningNotification) {
+                self?.cache.removeAllObjects()
+            }
+        }
+    }
+
+    func key(item: GalleryItem, scope: UUID?, large: Bool, cover: Bool) -> String {
+        let tier = large ? "lg" : cover ? "cv" : "sm"
+        let owner = item.local != nil ? "local" : (scope?.uuidString ?? "anon")
+        return "\(owner)|\(tier)|\(item.revision)"
+    }
+
+    func remoteSmallKey(photo: RemotePhoto, scope: UUID) -> String {
+        let item = GalleryItem(local: nil, remote: photo)
+        return key(item: item, scope: scope, large: false, cover: false)
+    }
+
+    func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func insert(_ image: UIImage, for key: String) {
+        let cost: Int
+        if let cg = image.cgImage {
+            cost = max(1, cg.bytesPerRow * cg.height)
+        } else {
+            cost = max(1, Int(image.size.width * image.scale * image.size.height * image.scale * 4))
+        }
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    func clearAll() {
+        cache.removeAllObjects()
+    }
+
+    nonisolated static func decode(_ data: Data) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let img = UIImage(data: data) else { return nil }
+            return img.preparingForDisplay() ?? img
+        }.value
+    }
+}
+
+@MainActor
+final class ThumbnailBatchCoalescer {
+    static let shared = ThumbnailBatchCoalescer()
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<UIImage, Error>
+    }
+
+    private struct PendingRequest {
+        let photo: RemotePhoto
+        var waiters: [Waiter]
+    }
+
+    private var pendingByScope = [UUID: [Int: PendingRequest]]()
+    private var flushTasks = [UUID: Task<Void, Never>]()
+    private var unsupportedScopes = Set<UUID>()
+
+    func clear(scope: UUID) {
+        flushTasks.removeValue(forKey: scope)?.cancel()
+        if let dropped = pendingByScope.removeValue(forKey: scope) {
+            for req in dropped.values {
+                for waiter in req.waiters { waiter.continuation.resume(throwing: CancellationError()) }
+            }
+        }
+        unsupportedScopes.remove(scope)
+    }
+
+    func fetch(_ photo: RemotePhoto, store: GalleryStore, api: GalleryAPI) async throws -> UIImage {
+        let scope = api.session.scope
+        let memKey = ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope)
+        if let cached = ThumbnailMemoryCache.shared.image(for: memKey) {
+            return cached
+        }
+        if unsupportedScopes.contains(scope) {
+            return try await fetchSingle(photo, store: store, api: api)
+        }
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if var existing = pendingByScope[scope]?[photo.id] {
+                    existing.waiters.append(Waiter(id: waiterID, continuation: continuation))
+                    pendingByScope[scope, default: [:]][photo.id] = existing
+                } else {
+                    pendingByScope[scope, default: [:]][photo.id] = PendingRequest(
+                        photo: photo,
+                        waiters: [Waiter(id: waiterID, continuation: continuation)]
+                    )
+                }
+                if (pendingByScope[scope]?.count ?? 0) >= 48 {
+                    flushTasks.removeValue(forKey: scope)?.cancel()
+                    Task { @MainActor in await self.flush(scope: scope, store: store, api: api) }
+                } else if flushTasks[scope] == nil {
+                    flushTasks[scope] = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(18))
+                        self.flushTasks[scope] = nil
+                        await self.flush(scope: scope, store: store, api: api)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.cancelWaiter(scope: scope, photoID: photo.id, waiterID: waiterID)
+            }
+        }
+    }
+
+    func prefetch(_ photos: [RemotePhoto], store: GalleryStore) async {
+        guard !store.offline, let api = store.api else { return }
+        let scope = api.session.scope
+        let needed = photos.filter { photo in
+            let memKey = ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope)
+            return ThumbnailMemoryCache.shared.image(for: memKey) == nil
+        }.prefix(48)
+        guard !needed.isEmpty else { return }
+        if unsupportedScopes.contains(scope) {
+            for photo in needed.prefix(8) {
+                guard !Task.isCancelled, store.visibleScope == scope else { return }
+                _ = try? await fetchSingle(photo, store: store, api: api)
+            }
+            return
+        }
+        do {
+            let batch = try await api.thumbnailBatch(needed.map(\.id))
+            guard !Task.isCancelled, store.visibleScope == scope else { return }
+            let cache = store.cache
+            for photo in needed {
+                guard let entry = batch.items[photo.id], entry.status == "ok", let blob = entry.data else { continue }
+                if let decoded = await ThumbnailMemoryCache.decode(blob), store.visibleScope == scope {
+                    ThumbnailMemoryCache.shared.insert(
+                        decoded, for: ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope))
+                    if batch.persistAllowed && store.cacheEnabled, let cache {
+                        await cache.store(blob, key: photo.revision)
+                    }
+                }
+            }
+        } catch GalleryError.unavailable(404) {
+            unsupportedScopes.insert(scope)
+        } catch {
+            return
+        }
+    }
+
+    private func cancelWaiter(scope: UUID, photoID: Int, waiterID: UUID) {
+        guard var req = pendingByScope[scope]?[photoID] else { return }
+        guard let idx = req.waiters.firstIndex(where: { $0.id == waiterID }) else { return }
+        let removed = req.waiters.remove(at: idx)
+        if req.waiters.isEmpty {
+            pendingByScope[scope]?.removeValue(forKey: photoID)
+        } else {
+            pendingByScope[scope]?[photoID] = req
+        }
+        removed.continuation.resume(throwing: CancellationError())
+    }
+
+    private func flush(scope: UUID, store: GalleryStore, api: GalleryAPI) async {
+        guard let all = pendingByScope[scope], !all.isEmpty else { return }
+        let sliceKeys = Array(all.keys.prefix(48))
+        var batchReqs = [Int: PendingRequest]()
+        for id in sliceKeys {
+            if let req = pendingByScope[scope]?.removeValue(forKey: id) {
+                batchReqs[id] = req
+            }
+        }
+        if let remaining = pendingByScope[scope], !remaining.isEmpty, flushTasks[scope] == nil {
+            flushTasks[scope] = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(10))
+                self.flushTasks[scope] = nil
+                await self.flush(scope: scope, store: store, api: api)
+            }
+        }
+        do {
+            let result = try await api.thumbnailBatch(sliceKeys)
+            guard store.visibleScope == scope else {
+                for req in batchReqs.values {
+                    for w in req.waiters { w.continuation.resume(throwing: GalleryError.expired) }
+                }
+                return
+            }
+            let cache = store.cache
+            for (id, req) in batchReqs {
+                guard let entry = result.items[id] else {
+                    Task { @MainActor in await self.fallbackSingle(req, store: store, api: api) }
+                    continue
+                }
+                switch entry.status {
+                case "ok":
+                    if let blob = entry.data, let decoded = await ThumbnailMemoryCache.decode(blob) {
+                        guard store.visibleScope == scope else {
+                            for w in req.waiters { w.continuation.resume(throwing: GalleryError.expired) }
+                            continue
+                        }
+                        let memKey = ThumbnailMemoryCache.shared.remoteSmallKey(photo: req.photo, scope: scope)
+                        ThumbnailMemoryCache.shared.insert(decoded, for: memKey)
+                        if result.persistAllowed && store.cacheEnabled, let cache {
+                            await cache.store(blob, key: req.photo.revision)
+                        }
+                        for w in req.waiters { w.continuation.resume(returning: decoded) }
+                    } else {
+                        for w in req.waiters { w.continuation.resume(throwing: GalleryError.invalid) }
+                    }
+                case "denied":
+                    for w in req.waiters { w.continuation.resume(throwing: GalleryError.access) }
+                default:
+                    // pending or missing on server: trigger single-item endpoint (generates on demand).
+                    Task { @MainActor in await self.fallbackSingle(req, store: store, api: api) }
+                }
+            }
+        } catch GalleryError.unavailable(404) {
+            unsupportedScopes.insert(scope)
+            for req in batchReqs.values {
+                Task { @MainActor in await self.fallbackSingle(req, store: store, api: api) }
+            }
+        } catch {
+            for req in batchReqs.values {
+                for w in req.waiters { w.continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    private func fallbackSingle(_ req: PendingRequest, store: GalleryStore, api: GalleryAPI) async {
+        do {
+            let img = try await fetchSingle(req.photo, store: store, api: api)
+            for w in req.waiters { w.continuation.resume(returning: img) }
+        } catch {
+            for w in req.waiters { w.continuation.resume(throwing: error) }
+        }
+    }
+
+    private func fetchSingle(_ photo: RemotePhoto, store: GalleryStore, api: GalleryAPI) async throws -> UIImage {
+        let scope = api.session.scope
+        let (data, persistAllowed) = try await api.thumbnailData(photo, large: false)
+        guard store.visibleScope == scope else { throw GalleryError.expired }
+        guard let picture = await ThumbnailMemoryCache.decode(data) else { throw GalleryError.invalid }
+        guard store.visibleScope == scope else { throw GalleryError.expired }
+        ThumbnailMemoryCache.shared.insert(picture, for: ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope))
+        if persistAllowed && store.cacheEnabled, let cache = store.cache {
+            await cache.store(data, key: photo.revision)
+        }
+        return picture
+    }
+}
+
+@MainActor
+enum PhoneMedia {
+    static let manager = PHCachingImageManager()
+
+    static func image(id: String, large: Bool, cover: Bool, allowNetwork: Bool = false,
+                      smallSize: CGFloat = 360, progress: (@Sendable (Double) -> Void)? = nil) async -> UIImage? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = allowNetwork
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        if allowNetwork, let progress {
+            options.progressHandler = { value, _, _, _ in progress(value) }
+        }
+        let size = large ? CGSize(width: 2800, height: 2800) : cover ? CGSize(width: 900, height: 900) : CGSize(width: smallSize, height: smallSize)
+        let stream = AsyncStream<UIImage> { continuation in
+            let request = manager.requestImage(for: asset, targetSize: size, contentMode: large ? .aspectFit : .aspectFill, options: options) { image, _ in
+                if let image { continuation.yield(image) }
+                continuation.finish()
+            }
+            continuation.onTermination = { @Sendable reason in
+                if case .cancelled = reason { Task { @MainActor in manager.cancelImageRequest(request) } }
+            }
+        }
+        for await image in stream { return image }
+        return nil
+    }
+
+    static func player(id: String, allowNetwork: Bool = false,
+                       progress: (@Sendable (Double) -> Void)? = nil) async -> AVPlayerItem? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = allowNetwork
+        if allowNetwork, let progress {
+            options.progressHandler = { value, _, _, _ in progress(value) }
+        }
+        return await withCheckedContinuation { callback in
+            manager.requestPlayerItem(forVideo: asset, options: options) { item, _ in callback.resume(returning: item) }
+        }
+    }
+}
+
+struct GalleryImage: View {
+    @Environment(GalleryStore.self) private var store
+    let item: GalleryItem
+    var large = false
+    var cover = false
+    var tapped: () -> Void = {}
+    var zoomChanged: (Bool) -> Void = { _ in }
+    var zoomGroup: ZoomGroup?
+    var active = true
+    var qualityChanged: (Bool) -> Void = { _ in }
+    @State private var pixels = false
+    @State private var reading = false
+    @State private var pixelIssue: String?
+    @State private var reload = 0
+    @State private var progress = ImageProgress()
+    @State private var original: UIImage?
+    struct RenderKey: Equatable { let image:ObjectIdentifier?; let version:Int }
+    @State private var image: UIImage?
+    @State private var failed = false
+    @State private var adjusted: UIImage?
+    @State private var allowCloud = false
+    @State private var cloudProgress: Double?
+    @AppStorage("gallery.hdrDisplay") private var hdrDisplay = true
+
+    private var memoryKey: String {
+        ThumbnailMemoryCache.shared.key(item: item, scope: store.visibleScope, large: large, cover: cover)
+    }
+
+    private var baseImage: UIImage? {
+        if let image { return image }
+        if !large { return ThumbnailMemoryCache.shared.image(for: memoryKey) }
+        return nil
+    }
+
+    private var displayedImage: UIImage? {
+        original ?? adjusted ?? baseImage
+    }
+
+    private var loadTaskID: String {
+        "\(item.revision)-\(reload)-\(large)-\(store.offline)-\(store.cacheEnabled)-\(store.offlineGeneration)-\(allowCloud)"
+    }
+
+    var body: some View {
+        ZStack {
+            if let shown = displayedImage {
+                if large {
+                    ZoomImage(image: shown, tapped: tapped, zoomChanged: { zoom in
+                        zoomChanged(zoom)
+                        if !zoom && reading { pixels = false }
+                    }, group: zoomGroup, requestPixels: { if !item.video { pixels = true } },
+                              fullResolution: original != nil || item.video,
+                              enableLiveText: !item.video && active,
+                              hdrDisplay: hdrDisplay)
+                        .id(active)
+                        .overlay(alignment: .top) {
+                            if reading {
+                                ProgressView(progress.label, value: progress.fraction)
+                                    .frame(maxWidth: 210).padding().background(.thinMaterial, in: .rect(cornerRadius: 14))
+                            } else if let pixelIssue {
+                                Button(pixelIssue + " · 重试") { pixels = true }.font(.footnote)
+                                    .padding(10).background(.thinMaterial, in: Capsule())
+                            }
+                        }
+                } else {
+                    Color.clear.overlay { Image(uiImage: shown).resizable().scaledToFill() }.clipped()
+                }
+            } else if failed {
+                if large {
+                    ContentUnavailableView {
+                        Label("暂时无法显示", systemImage: "photo.badge.exclamationmark")
+                    } description: {
+                        Text(item.local != nil ? "照片可能仅保存在 iCloud，可按需下载查看。" : "请检查 NAS 连接后重试。")
+                    } actions: {
+                        if item.local != nil && !allowCloud {
+                            Button("从 iCloud 下载查看", systemImage: "icloud.and.arrow.down") {
+                                allowCloud = true
+                                reload += 1
+                            }.buttonStyle(.borderedProminent)
+                        }
+                        Button("重新载入", systemImage: "arrow.clockwise") { reload += 1 }
+                            .buttonStyle(.bordered)
+                    }
+                } else {
+                    Image(systemName: "icloud.slash").foregroundStyle(.secondary)
+                }
+            } else if large, let cloudProgress {
+                ProgressView("正在从 iCloud 下载 · \(Int(cloudProgress * 100))%", value: cloudProgress)
+                    .frame(maxWidth: 220)
+            } else if large {
+                ProgressView(allowCloud ? "正在从 iCloud 下载照片…" : "正在载入照片…")
+            } else {
+                Rectangle().fill(.quaternary).overlay { Image(systemName: "photo").foregroundStyle(.tertiary) }
+            }
+        }
+        .task(id: pixels) { await loadPixels() }
+        .onChange(of: store.editGeneration) { _, _ in pixels = false; original = nil }
+        .onChange(of: original != nil) { _, loaded in qualityChanged(loaded) }
+        .onChange(of: active) { _, current in
+            if !current { pixels = false; original = nil; pixelIssue = nil; allowCloud = false; cloudProgress = nil }
+        }
+        .onDisappear {
+            if original != nil { qualityChanged(false) }
+            pixels = false
+            original = nil
+        }
+        .background(large ? Color.black : Color(uiColor: .secondarySystemFill))
+        .task(id: RenderKey(image: baseImage.map(ObjectIdentifier.init), version: store.editGeneration)) {
+            await renderAdjusted()
+        }
+        .task(id: loadTaskID) { await loadImage() }
+    }
+
+    private func loadPixels() async {
+        guard large, pixels, !item.video else { reading = false; return }
+        reading = true
+        pixelIssue = nil
+        progress = ImageProgress()
+        defer { if !Task.isCancelled { reading = false } }
+        do {
+            let input = try await PictureSource.read(item, store: store, original: false, allowCloud: allowCloud, progress: progress.report)
+            let adjustments = Adjustments.read(Adjustments.key(item, store.visibleScope))
+            let result = adjustments == Adjustments() ? input : try await PictureRenderer.shared.render(input, edit: adjustments)
+            try Task.checkCancellation()
+            original = result
+        } catch {
+            if !Task.isCancelled { pixelIssue = "原图不可用，正在显示预览"; pixels = false }
+        }
+    }
+
+    private func renderAdjusted() async {
+        adjusted = nil
+        guard let base = baseImage, !item.video else { return }
+        let edit = Adjustments.read(Adjustments.key(item, store.visibleScope))
+        guard edit != Adjustments() else { return }
+        let result = try? await PictureRenderer.shared.render(base, edit: edit)
+        if !Task.isCancelled { adjusted = result }
+    }
+
+    private func loadImage() async {
+        let memKey = memoryKey
+        let cached = ThumbnailMemoryCache.shared.image(for: memKey)
+        if let cached {
+            image = cached
+            failed = false
+            if !large { return }
+        } else {
+            image = nil
+            failed = false
+        }
+        cloudProgress = nil
+        let allowNet = large && allowCloud
+        let progressCallback: (@Sendable (Double) -> Void)? = allowNet ? { @Sendable (value: Double) in
+            _ = Task { @MainActor in cloudProgress = value }
+        } : nil
+        if let local = item.local,
+           let result = await PhoneMedia.image(id: local.id, large: large, cover: cover, allowNetwork: allowNet, progress: progressCallback) {
+            if !Task.isCancelled {
+                cloudProgress = nil
+                image = result
+                if !large { ThumbnailMemoryCache.shared.insert(result, for: memKey) }
+            }
+            return
+        }
+        cloudProgress = nil
+        guard !Task.isCancelled, let photo = item.remote, let api = store.api, let cache = store.cache else {
+            failed = image == nil
+            return
+        }
+        if store.hasOfflineCopy(photo) {
+            let thumb = await OfflineFiles.shared.file(photo, session: api.session, thumbnail: true)
+            let origFile = photo.mediaType != "video" ? await OfflineFiles.shared.file(photo, session: api.session) : nil
+            if let file = large ? origFile ?? thumb : thumb ?? origFile {
+                let result = await Task.detached(priority: .userInitiated) { [large, cover] in
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: large ? 2800 : cover ? 900 : 360
+                    ]
+                    return CGImageSourceCreateWithURL(file as CFURL, nil)
+                        .flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, options as CFDictionary) }
+                        .map { img -> UIImage in
+                            let ui = UIImage(cgImage: img)
+                            return ui.preparingForDisplay() ?? ui
+                        }
+                }.value
+                guard !Task.isCancelled, store.visibleScope == api.session.scope else { return }
+                if let result {
+                    image = result
+                    if !large { ThumbnailMemoryCache.shared.insert(result, for: memKey) }
+                    return
+                }
+            }
+        }
+        let key = photo.revision
+        if image == nil, let data = await cache.read(key), !Task.isCancelled,
+           let decoded = await ThumbnailMemoryCache.decode(data), !Task.isCancelled {
+            image = decoded
+            if !large { ThumbnailMemoryCache.shared.insert(decoded, for: memKey) }
+        }
+        guard !Task.isCancelled else { return }
+        guard !store.offline, image == nil || large else { failed = image == nil; return }
+        do {
+            if !large && !cover {
+                let picture = try await ThumbnailBatchCoalescer.shared.fetch(photo, store: store, api: api)
+                guard !Task.isCancelled, store.api?.session.scope == api.session.scope else { return }
+                image = picture
+                ThumbnailMemoryCache.shared.insert(picture, for: memKey)
+            } else {
+                let (data, persistAllowed) = try await api.thumbnailData(photo, large: large)
+                guard !Task.isCancelled, store.api?.session.scope == api.session.scope,
+                      let picture = await ThumbnailMemoryCache.decode(data),
+                      !Task.isCancelled, store.api?.session.scope == api.session.scope else {
+                    failed = image == nil
+                    return
+                }
+                image = picture
+                if !large {
+                    ThumbnailMemoryCache.shared.insert(picture, for: memKey)
+                    if persistAllowed { await cache.store(data, key: key) }
+                }
+            }
+        } catch {
+            if case GalleryError.access = error { image = nil }
+            failed = image == nil
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+}
+
+func mediaDirectory() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "lumina-gallery-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    return directory
+}
+
+struct ViewerSelection: Identifiable {
+    let id: String
+    let items: [GalleryItem]
+    let index: Int
+}
+
+struct GalleryViewer: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(GalleryStore.self) private var store
+    let items: [GalleryItem]
+    @State private var index: Int
+    @State private var restoring = false
+    @State private var removal: RemovalPlan?
+    @State private var confirm = false
+    @State private var notice: String?
+    @State private var queued: String?
+    @EnvironmentObject private var work: UploadModel
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var chrome = true
+    @State private var zoomed = false
+    @State private var fullIndex: Int?
+    @State private var showInfo = false
+    @State private var editing = false
+    @State private var original = false
+    @State private var similar = false
+    @Environment(\.verticalSizeClass) private var vertical
+    @State private var motion = false
+    @State private var actions = GalleryActions()
+    private var current: GalleryItem { items[index] }
+
+    @State private var addToAlbum = false
+    @State private var chooseCover = false
+    @State private var showStatus = false
+    @State private var shareLinkTarget: ShareTarget?
+    @State private var showVaultImport = false
+    @State private var copying = false
+    @State private var dragOffset = CGSize.zero
+    @State private var holdingLive = false
+    @State private var scrubOrigin: Int?
+    private let album: AlbumLink?
+    private let moved: (String)->Void
+    private let closeWindow: (() -> Void)?
+    private let nativeZoomDismiss: Bool
+
+    init(selection: ViewerSelection, album: AlbumLink? = nil, closeWindow: (() -> Void)? = nil,
+         nativeZoomDismiss: Bool = false, moved: @escaping (String)->Void) {
+        self.closeWindow = closeWindow
+        self.album = album
+        self.nativeZoomDismiss = nativeZoomDismiss
+        self.moved = moved
+        items = selection.items
+        _index = State(initialValue: selection.index)
+    }
+
+    private func closeViewer() {
+        if let closeWindow { closeWindow() } else { dismiss() }
+    }
+    private var locked: Bool { restoring || actions.busy || copying }
+    private var dismissProgress: CGFloat {
+        dragOffset.height > 0 ? min(1, dragOffset.height / 240) : 0
+    }
+    private var draggingDown: Bool { dragOffset.height > 4 }
+    private var visible: Bool { (chrome || locked) && !draggingDown && !holdingLive }
+    private var transition: Animation? { reduced ? nil : .easeInOut(duration: 0.22) }
+
+    private var interactiveDismissGesture: some Gesture {
+        DragGesture(minimumDistance: 16)
+            .onChanged { value in
+                guard !zoomed, !locked, !holdingLive else { return }
+                // On iOS 18+ zoom transition, let the system handle downward drag-to-dismiss cleanly.
+                guard !nativeZoomDismiss else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if dragOffset == .zero {
+                    guard abs(dy) > abs(dx) * 1.35 else { return }
+                }
+                if dy > 0 {
+                    dragOffset = CGSize(width: dx * 0.35, height: dy)
+                }
+            }
+            .onEnded { value in
+                guard !zoomed, !locked else {
+                    dragOffset = .zero
+                    return
+                }
+                let dy = value.translation.height
+                let dx = value.translation.width
+                if !nativeZoomDismiss, dy > 105 || (dy > 40 && value.predictedEndTranslation.height > 200) {
+                    closeViewer()
+                    return
+                }
+                if dy < -75 && abs(dy) > abs(dx) * 1.6 && dragOffset == .zero {
+                    showInfo = true
+                }
+                if dragOffset != .zero {
+                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+                        dragOffset = .zero
+                    }
+                }
+            }
+    }
+
+    private var liveHoldGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.32)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { phase in
+                guard current.live, !current.video, !zoomed, !locked else { return }
+                if case .second(true, _) = phase, !holdingLive {
+                    holdingLive = true
+                    motion = true
+                }
+            }
+            .onEnded { _ in
+                if holdingLive {
+                    holdingLive = false
+                    motion = false
+                }
+            }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.opacity(max(0.06, 1 - Double(dismissProgress) * 0.88)).ignoresSafeArea()
+                TabView(selection: $index) {
+                    ForEach(max(0, index - 2)..<min(items.count, index + 3), id: \.self) { i in
+                        Group {
+                            if i == index && items[i].video { MoviePage(item: items[i], immersive: !chrome) { withAnimation(transition) { chrome.toggle() } } }
+                            else if i == index && motion {
+                                if let local = items[i].local { LivePlayback(id: local.id) }
+                                else { MoviePage(item: items[i], motion: true) }
+                            } else {
+                                GalleryImage(item: items[i], large: true, tapped: {
+                                    if index == i { withAnimation(transition) { chrome.toggle() } }
+                                }, zoomChanged: { if index == i { zoomed = $0 } }, active: i == index, qualityChanged: { loaded in
+                                    if loaded && index == i { fullIndex = i }
+                                    else if fullIndex == i { fullIndex = nil }
+                                })
+                            }
+                        }.tag(i)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .offset(dragOffset)
+                .scaleEffect(reduced ? 1 : max(0.76, 1 - dismissProgress * 0.22))
+                .overlay(alignment: .topLeading) {
+                    if holdingLive || (current.live && motion) {
+                        Label("实况", systemImage: "livephoto")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.leading, 16).padding(.top, 10)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .ignoresSafeArea(.container, edges: visible ? [] : .all)
+            .persistentSystemOverlays(visible ? .automatic : .hidden)
+            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .onKeyPress(.escape) { guard !locked else { return .ignored }; closeViewer(); return .handled }
+            .simultaneousGesture(current.live ? liveHoldGesture : nil)
+            .onChange(of:vertical,initial:true) { _, next in chrome = next != .compact }
+            .focusable()
+            .focusEffectDisabled()
+            .onKeyPress(.leftArrow) {
+                guard !locked, index > 0 else { return .ignored }
+                index -= 1; return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                guard !locked, index+1 < items.count else { return .ignored }
+                index += 1; return .handled
+            }
+            .onKeyPress(.space) {
+                guard !locked, current.live, !current.video else { return .ignored }
+                motion.toggle()
+                return .handled
+            }
+            .onKeyPress(.delete) {
+                guard !locked, !store.changingPhotos else { return .ignored }
+                motion = false
+                removal = RemovalPlan([current], session: store.api?.session, queue: work.libraryQueue)
+                return .handled
+            }
+            .onKeyPress(characters: CharacterSet(charactersIn: "fieFIE012345"), phases: .down) { press in
+                guard !locked, press.modifiers.isEmpty else { return .ignored }
+                let ch = press.characters.lowercased()
+                switch ch {
+                case "f":
+                    let local = current.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
+                    let nas = current.remote.map {
+                        store.sync.favoriteIDs?.contains($0.id) ?? actions.favorites["n:\($0.id)"] ?? $0.isFavorite
+                    } ?? false
+                    actions.favorite([current], value: !(local || nas), store: store, work: work,
+                                     both: current.local != nil && current.remote != nil)
+                    return .handled
+                case "i":
+                    showInfo.toggle()
+                    return .handled
+                case "e":
+                    guard !current.video else { return .ignored }
+                    editing = true
+                    return .handled
+                case "0", "1", "2", "3", "4", "5":
+                    guard let value = Int(ch), let remote = current.remote, store.api != nil, !store.offline else {
+                        return .ignored
+                    }
+                    Task { await quickRate(remote.id, value: value) }
+                    return .handled
+                default:
+                    return .ignored
+                }
+            }
+            .allowsHitTesting(!locked)
+            .accessibilityAction(.escape) { if !locked { closeViewer() } }
+            .simultaneousGesture(interactiveDismissGesture)
+            .onChange(of: index) { _, _ in zoomed = false; motion = false; holdingLive = false; moved(current.id) }
+            .task(id: current.id) {
+                let photo = current, scope = store.visibleScope
+                do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
+                if scope == store.visibleScope && !Task.isCancelled { store.remember([photo]) }
+            }
+            .navigationTitle(current.date == .distantPast ? "日期未知" : current.date.formatted(date: .abbreviated, time: .shortened))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(visible ? .visible : .hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("完成") { closeViewer() }.disabled(locked)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if locked { ProgressView() }
+                    else if current.live {
+                        Button(motion ? "停止实况" : "播放实况", systemImage: motion ? "stop.circle" : "livephoto") {
+                            motion.toggle()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    AirPlayButton().frame(width: 30, height: 30).accessibilityLabel("隔空播放")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("删除", systemImage: "trash", role: .destructive) {
+                        motion = false
+                        removal = RemovalPlan([current], session: store.api?.session, queue: work.libraryQueue)
+                    }.disabled(locked || store.changingPhotos)
+                }
+            }
+            .removalSheet($removal, onChange: closeViewer)
+            .onChange(of: store.changeGeneration) { _, _ in
+                guard removal == nil else { return }
+                if let id = current.remote?.id, store.trashedIDs.contains(id) { closeViewer() }
+                else if let id = current.local?.id, !store.local.contains(where: { $0.id == id }) { closeViewer() }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if visible { bottom.transition(.opacity) }
+            }
+            .sheet(isPresented: $addToAlbum) { AlbumStudio(items: [current]) }
+            .sheet(isPresented: $chooseCover) { CoverPicker(item: current) { queued = $0 } }
+            .sheet(isPresented: $showStatus) { StatusSheet(item: current) }
+            .sheet(item: $shareLinkTarget) { CreateShareLinkSheet(target: $0) }
+            .sheet(isPresented: $showVaultImport) {
+                QuickVaultImportSheet(items: [current]) { queued = $0 }
+            }
+            .fullScreenCover(isPresented:$editing) { PhotoStudio(item:current) }
+            .fullScreenCover(isPresented:$original) { PhotoStudio(item:current,original:true) }
+            .sheet(isPresented:$similar) { SimilarBrowser(reference:current) }
+            .sheet(isPresented: $showInfo) {
+                PhotoDetails(item: current).presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+            }
+            .alert("保存原件到系统相册？", isPresented: $confirm) {
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    if let remote = current.remote { Task { await restore(remote) } }
+                }
+            } message: {
+                Text("将从 NAS 下载「\(current.remote?.filename ?? "")」\(current.live ? "和实况视频" : "")，可能产生重复项目。")
+            }
+            .galleryToast($queued)
+            .alert("保存到相册", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+                Button("好") { notice = nil }
+            } message: { Text(notice ?? "") }
+        }
+        .preferredColorScheme(.dark).tint(Color(red:0.29,green:0.85,blue:0.8))
+        .interactiveDismissDisabled(locked)
+        #if targetEnvironment(simulator)
+        .task {
+            if let tab = ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"], ["editor", "wipe"].contains(tab) {
+                try? await Task.sleep(for:.milliseconds(800))
+                editing = true
+            }
+            if ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"] == "info" {
+                try? await Task.sleep(for: .milliseconds(950))
+                if !Task.isCancelled { showInfo = true }
+            }
+        }
+        #endif
+        .statusBarHidden(!visible)
+        .galleryPresentation(actions)
+    }
+
+    private var bottom: some View {
+        let compactLandscape = vertical == .compact
+        return VStack(spacing: compactLandscape ? 4 : 8) {
+            if !compactLandscape {
+                statusPill
+            }
+            if items.count > 1 && !compactLandscape {
+                filmstrip
+            }
+
+            HStack(spacing: compactLandscape ? 12 : 0) {
+                if compactLandscape {
+                    statusPill
+                    Spacer(minLength: 8)
+                }
+                Button("分享", systemImage: "square.and.arrow.up") { actions.share([current], store: store) }
+                if !compactLandscape { Spacer() }
+                favoriteControl
+                if !compactLandscape { Spacer() }
+                Button("信息", systemImage: "info.circle") { showInfo = true }
+                if !compactLandscape { Spacer() }
+                toolsMenu
+                if let remote = current.remote, current.local == nil {
+                    if !compactLandscape { Spacer() }
+                    Button("存到系统相册", systemImage: "square.and.arrow.down") { confirm = true }
+                        .disabled(store.offline || remote.isMissing == true)
+                }
+            }.buttonStyle(ViewerActionStyle(compact: compactLandscape)).labelStyle(.iconOnly)
+                .padding(.horizontal, compactLandscape ? 16 : 24)
+        }
+        .padding(.top, compactLandscape ? 6 : 14).padding(.bottom, compactLandscape ? 4 : 6)
+        .disabled(locked)
+        .background {
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black.opacity(0.62), location: 0.35),
+                    .init(color: .black.opacity(0.9), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    private var statusPill: some View {
+        HStack(spacing: 6) {
+            Button { showStatus = true } label: {
+                let signal = store.signal(current, work: work)
+                StatusGlyph(state: signal)
+                Text(signal.rawValue)
+            }.buttonStyle(.plain)
+            if !current.video && !motion {
+                Text(fullIndex == index ? "全分辨率" : current.local == nil && !store.hasOfflineCopy(current.remote) ? "NAS 预览" : "高清预览")
+            }
+            if let badge = current.rawBadge, !current.video {
+                Button { original = true } label: {
+                    Text(badge).font(.caption2.bold())
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.white.opacity(0.22), in: Capsule())
+                }.buttonStyle(.plain).accessibilityLabel("查看 \(badge) 原图")
+            }
+            if current.isHDR && !current.video {
+                Text("HDR").font(.caption2.bold())
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(.yellow.opacity(0.24), in: Capsule())
+            }
+            Text("· \(index + 1)/\(items.count)").monospacedDigit()
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.white.opacity(0.88))
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    private var toolsMenu: some View {
+        Menu {
+            if !current.video {
+                Button("编辑照片",systemImage:"slider.horizontal.3") { editing = true }
+                Button("查看原图",systemImage:"photo") { original = true }
+                WidgetExclusion(item: current)
+                Button("查找相似照片",systemImage:"rectangle.stack") { similar = true }
+                Button("复制图片", systemImage: "doc.on.doc") { copyPicture() }.keyboardShortcut("c")
+            }
+            Button("加入相册", systemImage: "rectangle.stack.badge.plus") { addToAlbum = true }
+            Button("加入私密相册", systemImage: "lock.fill") { showVaultImport = true }
+                .disabled(current.local == nil && (store.offline || current.remote?.isMissing == true))
+            if let remote = current.remote, store.api != nil, !store.offline {
+                Button("生成分享外链", systemImage: "link") {
+                    shareLinkTarget = .selection([remote.id], title: remote.filename)
+                }
+            }
+            Button("设为相册封面", systemImage: "photo.on.rectangle") {
+                if let album, !album.locked, album.members == nil,
+                   album.localID != nil || album.subset != nil || album.filter["albumId"] != nil {
+                    AlbumPreferences.cover(current, for: album, scope: store.visibleScope)
+                    queued = "已设为「\(album.title)」的封面"
+                } else { chooseCover = true }
+            }.disabled(current.video && current.local == nil && store.offline)
+        } label: { Label("照片工具", systemImage: "ellipsis.circle") }
+    }
+
+    private var filmstrip: some View {
+        let low = max(0, index - 60)
+        let high = min(items.count, index + 61)
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 4) {
+                    ForEach(low..<high, id: \.self) { i in
+                        let selected = index == i
+                        Button { index = i } label: {
+                            GalleryImage(item: items[i])
+                                .frame(width: selected ? 44 : 34, height: 42)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(.white, lineWidth: 2)
+                                    }
+                                }
+                                .opacity(selected ? 1 : 0.65)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("第 \(i+1) 项").accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(i)
+                    }
+                }.padding(.horizontal, 16)
+            }
+            .frame(height: 44)
+            .scrollIndicators(.hidden)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { value in
+                        guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
+                        if scrubOrigin == nil { scrubOrigin = index }
+                        let step = Int((-value.translation.width / 18).rounded())
+                        let target = max(0, min(items.count - 1, (scrubOrigin ?? index) + step))
+                        if target != index { index = target }
+                    }
+                    .onEnded { _ in scrubOrigin = nil }
+            )
+            .sensoryFeedback(.selection, trigger: scrubOrigin != nil ? index : -1)
+            .onChange(of: index, initial: true) { _, next in
+                withAnimation(scrubOrigin == nil ? transition : nil) {
+                    proxy.scrollTo(next, anchor: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var favoriteControl: some View {
+        let local = current.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
+        let nas = current.remote.map {
+            store.sync.favoriteIDs?.contains($0.id) ?? actions.favorites["n:\($0.id)"] ?? $0.isFavorite
+        } ?? false
+        let liked = local || nas
+        let hasBoth = current.local != nil && current.remote != nil
+        Button(liked ? "取消收藏" : "收藏", systemImage: liked ? "heart.fill" : "heart") {
+            actions.favorite([current], value: !liked, store: store, work: work, both: hasBoth)
+        }
+        .foregroundStyle(liked ? Color.pink : .white)
+        .symbolEffect(.bounce, value: liked)
+        .contextMenu {
+            if hasBoth {
+                Button(local ? "仅取消本机收藏" : "仅本机收藏", systemImage: "iphone") {
+                    actions.favorite([current], value: !local, store: store, work: work)
+                }
+                Button(nas ? "仅取消 NAS 收藏" : "仅 NAS 收藏", systemImage: "externaldrive") {
+                    actions.favorite([current], value: !nas, store: store, work: work, nas: true)
+                }
+            }
+        }
+    }
+
+    private func copyPicture() {
+        guard !copying else { return }
+        copying = true
+        let item = current, scope = store.visibleScope
+        Task {
+            defer { copying = false }
+            do {
+                let input = try await PictureSource.read(item, store: store, original: false)
+                let edit = Adjustments.read(Adjustments.key(item, scope))
+                let output = try await PictureRenderer.shared.render(input, edit: edit)
+                guard store.visibleScope == scope, item.id == current.id else { return }
+                UIPasteboard.general.image = output
+                queued = "已复制当前图片"
+            } catch { notice = error.localizedDescription }
+        }
+    }
+
+    private func quickRate(_ mediaID: Int, value: Int) async {
+        guard let api = store.api, !store.offline else { return }
+        do {
+            try await api.updateMetadata(mediaID, patch: MediaMetadataPatch(rating: value))
+            queued = value == 0 ? "已清除评分" : "已评 \(value) 星"
+        } catch {
+            notice = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+
+    private func restore(_ photo: RemotePhoto) async {
+        guard let api = store.api, !restoring else { return }
+        restoring = true
+        defer { restoring = false }
+        do {
+            try await store.downloads.add([photo])
+            queued = "已加入下载任务，可在相册页查看"
+        } catch {
+            notice = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+}
+
+private struct ViewerActionStyle: ButtonStyle {
+    var compact = false
+    func makeBody(configuration: Configuration) -> some View {
+        let side: CGFloat = compact ? 38 : 46
+        configuration.label.font(compact ? .callout : .title3).frame(width: side, height: side)
+            .background(.ultraThinMaterial, in: Circle())
+            .opacity(configuration.isPressed ? 0.72 : 1)
+    }
+}
+
+private struct LivePlayback: View {
+    let id: String
+    @State private var photo: PHLivePhoto?
+    @State private var failed = false
+    @State private var allowCloud = false
+    @State private var cloudProgress: Double?
+    @AppStorage("gallery.hdrDisplay") private var hdrDisplay = true
+    var body: some View {
+        Group {
+            if let photo { LiveView(photo: photo) }
+            else if failed {
+                ContentUnavailableView {
+                    Label("实况资源不在本机", systemImage: "livephoto.slash")
+                } description: {
+                    Text("实况视频可能仅保存在 iCloud。")
+                } actions: {
+                    if !allowCloud {
+                        Button("从 iCloud 下载实况", systemImage: "icloud.and.arrow.down") {
+                            failed = false
+                            allowCloud = true
+                        }.buttonStyle(.borderedProminent)
+                    }
+                }
+            } else if let cloudProgress {
+                ProgressView("正在下载实况 · \(Int(cloudProgress * 100))%", value: cloudProgress).frame(maxWidth: 220)
+            } else { ProgressView() }
+        }
+        .task(id: "\(id)-\(allowCloud)") {
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { failed = true; return }
+            let options = PHLivePhotoRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = allowCloud
+            if allowCloud {
+                options.progressHandler = { value, _, _, _ in
+                    Task { @MainActor in cloudProgress = value }
+                }
+            }
+            let stream = AsyncStream<PHLivePhoto> { continuation in
+                let request = PhoneMedia.manager.requestLivePhoto(for: asset, targetSize: CGSize(width: 1920, height: 1920),
+                                                                  contentMode: .aspectFit, options: options) { value, info in
+                    if (info?[PHImageResultIsDegradedKey] as? Bool) == true { return }
+                    if let value { continuation.yield(value) }
+                    continuation.finish()
+                }
+                continuation.onTermination = { @Sendable reason in
+                    if case .cancelled = reason { Task { @MainActor in PhoneMedia.manager.cancelImageRequest(request) } }
+                }
+            }
+            for await result in stream { cloudProgress = nil; photo = result; return }
+            cloudProgress = nil
+            failed = true
+        }
+    }
+
+    private struct LiveView: UIViewRepresentable {
+        let photo: PHLivePhoto
+        func makeUIView(context: Context) -> PHLivePhotoView {
+            let view = PHLivePhotoView()
+            view.contentMode = .scaleAspectFit
+            view.livePhoto = photo
+            view.startPlayback(with: .full)
+            return view
+        }
+        func updateUIView(_ view: PHLivePhotoView, context: Context) {}
+        static func dismantleUIView(_ view: PHLivePhotoView, coordinator: ()) { view.stopPlayback() }
+    }
+}
+
+struct PhotoDetails: View {
+    struct Detail: Decodable {
+        var width: Int?
+        var height: Int?
+        var cameraModel: String?
+        var lensModel: String?
+        var focalLength: String?
+        var shutterSpeed: String?
+        var aperture: String?
+        var iso: Int?
+        var notes: String?
+        var rating: Int?
+        var tags: [MediaTag]?
+        var estimatedDate: CaptureEstimate?
+        var estimateBasis: String?
+        var hasOriginalBackup: Bool?
+        var colorSpace: String?
+        var bitDepth: Int?
+        var hasGainMap: Bool?
+        var formatLabel: String?
+        mutating func update(_ info: CaptureInfo) {
+            cameraModel = info.camera ?? cameraModel
+            lensModel = info.lens ?? lensModel
+            focalLength = info.focalLength ?? focalLength
+            shutterSpeed = info.shutter ?? shutterSpeed
+            aperture = info.aperture ?? aperture
+            iso = info.iso ?? iso
+            colorSpace = info.colorSpace ?? colorSpace
+            bitDepth = info.bitDepth ?? bitDepth
+            if info.hasGainMap { hasGainMap = true }
+            formatLabel = info.formatLabel ?? formatLabel
+        }
+        var gpsLat: Double?
+        var gpsLng: Double?
+    }
+    @Environment(GalleryStore.self) private var store
+    @EnvironmentObject private var work: UploadModel
+    let item: GalleryItem
+    @State private var detail = Detail()
+    @State private var name: String?
+    @State private var bytes: Int64?
+    @State private var sizeHint = "计算中"
+    @State private var showingStatus = false
+    @State private var editingNotes = false
+    @State private var editingTags = false
+    @State private var editingDate = false
+    @State private var savingMeta = false
+    @State private var metaRefresh = 0
+    @State private var metaNotice: String?
+    @State private var histogram: HistogramData?
+    private var status: LibrarySignal { store.signal(item, work: work) }
+    private var canEditNAS: Bool { item.remote != nil && store.api != nil && !store.offline }
+    private var canEditDate: Bool { canEditNAS || (item.local != nil && store.canRead) }
+
+    private var statusValue: some View {
+        HStack(spacing: 5) {
+            StatusGlyph(state: status)
+            Text(status.rawValue).multilineTextAlignment(.leading)
+            Image(systemName: "chevron.forward").font(.caption)
+        }.foregroundStyle(.secondary)
+    }
+
+    var body: some View {
+        List {
+            if let lat = item.local?.latitude ?? detail.gpsLat, let lng = item.local?.longitude ?? detail.gpsLng {
+                Section("拍摄地点") {
+                    PlacePreview(lat:lat,lng:lng,title:item.remote?.locationName)
+                }
+            }
+            if canEditNAS {
+                Section("评分、备注与标签") {
+                    HStack {
+                        Text("评分")
+                        Spacer()
+                        StarRatingControl(rating: detail.rating ?? 0, disabled: savingMeta) { next in
+                            Task { await saveRating(next) }
+                        }
+                    }
+                    Button { editingNotes = true } label: {
+                        HStack(alignment: .top) {
+                            Text("备注").foregroundStyle(.primary)
+                            Spacer(minLength: 12)
+                            Text((detail.notes ?? "").isEmpty ? "添加备注…" : (detail.notes ?? ""))
+                                .foregroundStyle((detail.notes ?? "").isEmpty ? .tertiary : .secondary)
+                                .multilineTextAlignment(.trailing)
+                                .lineLimit(3)
+                        }
+                    }
+                    Button { editingTags = true } label: {
+                        HStack(alignment: .top) {
+                            Text("标签").foregroundStyle(.primary)
+                            Spacer(minLength: 12)
+                            let tagList = detail.tags ?? []
+                            if tagList.isEmpty {
+                                Text("添加标签…").foregroundStyle(.tertiary)
+                            } else {
+                                Text(tagList.map(\.path).joined(separator: "、"))
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.trailing)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    if let metaNotice {
+                        Text(metaNotice).font(.footnote).foregroundStyle(.orange)
+                    }
+                }
+            }
+            if let histogram, !item.video {
+                Section("色彩直方图") {
+                    RGBHistogramView(data: histogram)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                }
+            }
+            Section("详细信息") {
+                if let name = name ?? item.remote?.filename {
+                    HStack(spacing: 6) {
+                        Text(name).font(.headline).textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        if let badge = item.rawBadge ?? detail.formatLabel {
+                            Text(badge).font(.caption2.bold())
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.secondary.opacity(0.16), in: Capsule())
+                        }
+                        if item.isHDR || detail.hasGainMap == true {
+                            Text("HDR").font(.caption2.bold())
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.yellow.opacity(0.22), in: Capsule())
+                        }
+                    }
+                }
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("拍摄时间")
+                        if let est = detail.estimatedDate ?? item.remote?.estimatedDate {
+                            Text("估算年代：" + WallDate.title(est.key) + (detail.estimateBasis.map { " · " + $0 } ?? ""))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Text(item.date == .distantPast ? "未知" : item.date.formatted())
+                        .foregroundStyle(.secondary)
+                    if canEditDate {
+                        Button("修改") { editingDate = true }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.bordered)
+                    }
+                }
+                if let w = detail.width, let h = detail.height { LabeledContent("尺寸", value: "\(w) × \(h)") }
+                if let spec = formatSpec { LabeledContent("格式与色域", value: spec) }
+                if let camera = detail.cameraModel { LabeledContent("设备", value: camera) }
+                if let lens = detail.lensModel { LabeledContent("镜头", value: lens) }
+                if let focal = detail.focalLength { LabeledContent("焦距", value: focal) }
+                if let aperture = detail.aperture { LabeledContent("光圈", value: aperture) }
+                if let shutter = detail.shutterSpeed { LabeledContent("快门", value: shutter) }
+                if let iso = detail.iso { LabeledContent("ISO", value: String(iso)) }
+                if let location = item.remote?.locationName { LabeledContent("地点", value: location) }
+                else if let lat = detail.gpsLat, let lng = detail.gpsLng {
+                    LabeledContent("位置", value: String(format: "%.4f, %.4f", lat, lng))
+                }
+                LabeledContent(item.live ? "静态原件" : "文件大小", value: (bytes ?? item.remote?.fileSize).map(formatByteSize) ?? sizeHint)
+                Button { showingStatus = true } label: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            Text("照片状态").fixedSize()
+                            Spacer(minLength: 4)
+                            statusValue.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("照片状态")
+                            statusValue
+                        }
+                    }.accessibilityElement(children: .ignore)
+                        .accessibilityLabel("照片状态").accessibilityValue(status.rawValue)
+                }.sheet(isPresented: $showingStatus) { StatusSheet(item: item) }
+            }
+        }
+        .sheet(isPresented: $editingNotes) {
+            PhotoNotesSheet(text: detail.notes ?? "", saving: savingMeta) { value in
+                await saveNotes(value)
+            }
+        }
+        .sheet(isPresented: $editingTags) {
+            if let remote = item.remote {
+                TagPickerSheet(mediaIDs: [remote.id], selectedPaths: Set((detail.tags ?? []).map(\.path))) { _ in
+                    metaRefresh += 1
+                }
+            }
+        }
+        .sheet(isPresented: $editingDate) {
+            SingleDateEditorSheet(
+                item: item,
+                initialEstimate: detail.estimatedDate ?? item.remote?.estimatedDate,
+                initialBasis: detail.estimateBasis
+            ) {
+                metaRefresh += 1
+            }
+        }
+        .task(id: "\(item.id)-\(metaRefresh)") {
+            if let remote = item.remote, let api = store.api, !store.offline {
+                do { detail = try await api.get("media/\(remote.id)") }
+                catch { await store.handle(error, scope: api.session.scope) }
+            }
+            if let remote = item.remote, !item.video, let api = store.api,
+               let file = await OfflineFiles.shared.file(remote, session: api.session) {
+                let metadata = await Task.detached { CaptureInfo(CGImageSourceCreateWithURL(file as CFURL, nil)) }.value
+                if !Task.isCancelled { detail.update(metadata) }
+            }
+            guard let local = item.local else { sizeHint = "未知"; return }
+            let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard authorization == .authorized || authorization == .limited,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [local.id], options: nil).firstObject else {
+                sizeHint = "暂无权限"
+                return
+            }
+            detail.width = asset.pixelWidth
+            detail.height = asset.pixelHeight
+            detail.gpsLat = asset.location?.coordinate.latitude
+            detail.gpsLng = asset.location?.coordinate.longitude
+            guard let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == (local.video ? .video : .photo) }) else {
+                sizeHint = "未知"; return
+            }
+            name = UploadModel.resourceFilename(resource)
+            if !local.video {
+                let opts = PHImageRequestOptions()
+                opts.isNetworkAccessAllowed = false
+                opts.version = .original
+                let metadata: (Int, CaptureInfo)? = await withCheckedContinuation { continuation in
+                    PhoneMedia.manager.requestImageDataAndOrientation(for: asset, options: opts) { data, _, _, _ in
+                        guard let data else { continuation.resume(returning: nil); return }
+                        let source = CGImageSourceCreateWithData(data as CFData, nil)
+                        continuation.resume(returning: (data.count, CaptureInfo(source)))
+                    }
+                }
+                if let metadata { bytes = Int64(metadata.0); detail.update(metadata.1) }
+            } else if item.remote == nil {
+                let options = PHVideoRequestOptions()
+                options.version = .original
+                options.isNetworkAccessAllowed = false
+                bytes = await withCheckedContinuation { continuation in
+                    PhoneMedia.manager.requestAVAsset(forVideo: asset, options: options) { asset, _, _ in
+                        let size = (asset as? AVURLAsset).flatMap { try? $0.url.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+                        continuation.resume(returning: size.map(Int64.init))
+                    }
+                }
+            }
+            sizeHint = "本机原件不可用"
+        }
+        .task(id: item.revision) {
+            guard !item.video else { histogram = nil; return }
+            let scope = store.visibleScope
+            var sample: UIImage?
+            let smallKey = ThumbnailMemoryCache.shared.key(item: item, scope: scope, large: false, cover: false)
+            let coverKey = ThumbnailMemoryCache.shared.key(item: item, scope: scope, large: false, cover: true)
+            sample = ThumbnailMemoryCache.shared.image(for: coverKey) ?? ThumbnailMemoryCache.shared.image(for: smallKey)
+            if sample == nil, let local = item.local {
+                sample = await PhoneMedia.image(id: local.id, large: false, cover: false)
+            }
+            if sample == nil, let remote = item.remote, let cache = store.cache,
+               let cachedData = await cache.read(remote.revision) {
+                sample = await ThumbnailMemoryCache.decode(cachedData)
+            }
+            guard let sample, !Task.isCancelled else { return }
+            let computed = await Task.detached(priority: .utility) {
+                HistogramData.compute(image: sample, maxEdge: 192)
+            }.value
+            if !Task.isCancelled { histogram = computed }
+        }
+    }
+
+    private var formatSpec: String? {
+        var parts = [String]()
+        if let badge = item.rawBadge ?? detail.formatLabel { parts.append(badge) }
+        if let cs = detail.colorSpace { parts.append(cs) }
+        if let depth = detail.bitDepth { parts.append("\(depth)-bit") }
+        if item.isHDR || detail.hasGainMap == true { parts.append("HDR Gain Map") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func saveRating(_ value: Int) async {
+        guard let remote = item.remote, let api = store.api, !store.offline else { return }
+        savingMeta = true
+        metaNotice = nil
+        defer { savingMeta = false }
+        do {
+            try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(rating: value))
+            detail.rating = value
+        } catch {
+            metaNotice = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+
+    private func saveNotes(_ value: String) async -> String? {
+        guard let remote = item.remote, let api = store.api, !store.offline else { return "当前未连接 NAS。" }
+        savingMeta = true
+        defer { savingMeta = false }
+        do {
+            let trimmed = value.isEmpty ? nil : value
+            try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(notes: .some(trimmed)))
+            detail.notes = trimmed
+            return nil
+        } catch {
+            await store.handle(error, scope: api.session.scope)
+            return error.localizedDescription
+        }
+    }
+}
+
+extension GalleryStore {
+    func saveOriginal(_ photo: RemotePhoto, api: GalleryAPI,
+                      progress: @escaping ResourceProgress.Handler,
+                      willCommit: @MainActor () throws -> Void) async throws -> Int64 {
+            let directory = try mediaDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var asset = photo
+            if photo.identity == nil {
+                guard let checked = try await api.verifyIdentity(photo),
+                      checked.mediaType == photo.mediaType && checked.hasLivePhoto == photo.hasLivePhoto
+                else { throw GalleryError.mismatch }
+                asset = checked
+            }
+            let primary = try await api.original(asset, motion: false, directory: directory, progress: progress)
+            let pair = photo.hasLivePhoto ? try await api.original(asset, motion: true, directory: directory) { received, total in
+                progress(photo.fileSize + received, photo.fileSize + total)
+            } : nil
+            guard self.api?.session.scope == api.session.scope, api.session.expires > Date() else { throw GalleryError.expired }
+            let bytes = photo.fileSize + Int64((try pair?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            try Task.checkCancellation()
+            try willCommit()
+            let identifier = OSAllocatedUnfairLock<String?>(initialState: nil)
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                let createdID = request.placeholderForCreatedAsset?.localIdentifier
+                identifier.withLock { $0 = createdID }
+                request.creationDate = photo.date
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = (photo.filename as NSString).lastPathComponent
+                request.addResource(with: photo.mediaType == "video" ? .video : .photo, fileURL: primary, options: options)
+                if let pair { request.addResource(with: .pairedVideo, fileURL: pair, options: nil) }
+            }
+            if let id = identifier.withLock({ $0 }) {
+                await indexRestored(id, expected: asset)
+            }
+            return bytes
+    }
+}

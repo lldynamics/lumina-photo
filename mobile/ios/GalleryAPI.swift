@@ -1,0 +1,918 @@
+import Foundation
+import os
+import CryptoKit
+import Security
+
+struct NASAccount: Codable, Equatable, Sendable {
+    var id: Int?
+    let username: String?
+    let displayName: String
+    let role: String?
+    var allowedLibraryIds: [Int]?
+
+    func corresponds(to other: Self) -> Bool {
+        guard let username, !username.isEmpty, let role, !role.isEmpty,
+              id != nil || (username == "admin" && role == "admin") else { return false }
+        return id == other.id && username == other.username && role == other.role &&
+            allowedLibraryIds?.sorted() == other.allowedLibraryIds?.sorted()
+    }
+}
+
+struct NASAccess: Decodable, Sendable {
+    let authenticated: Bool
+    let currentUser: NASAccount?
+}
+
+struct NASProfiles: Codable, Sendable {
+    var sessions = [GallerySession]()
+    var selected: UUID?
+    var active: GallerySession? { sessions.first { $0.scope == selected } }
+
+    static func decode(_ data: Data) throws -> NASProfiles {
+        let decoder = JSONDecoder()
+        if let old = try? decoder.decode(GallerySession.self, from: data) {
+            return Self(sessions: [old], selected: old.scope)
+        }
+        return try decoder.decode(Self.self, from: data)
+    }
+    mutating func activate(_ session: GallerySession) {
+        if !sessions.contains(where: { $0.scope == session.scope }) { sessions.append(session) }
+        selected = session.scope
+    }
+    // Replace only the credentials. The scope binds downloads, caches, sync and local drafts.
+    @discardableResult
+    mutating func renew(_ old: GallerySession, confirmed: NASAccount, fresh: GallerySession,
+                        now: Date = Date()) throws -> GallerySession {
+        guard let index = sessions.firstIndex(of: old), old.expires > now else { throw GalleryError.expired }
+        guard old.origin == fresh.origin, old.username == confirmed.username, old.role == confirmed.role,
+              old.account?.corresponds(to: confirmed) != false,
+              let account = fresh.account, confirmed.corresponds(to: account),
+              fresh.username == account.username, fresh.role == account.role else { throw GalleryError.differentAccount }
+        guard fresh.expires > old.expires else { throw GalleryError.noExtension }
+        let next = GallerySession(origin: old.origin, displayName: fresh.displayName, cookie: fresh.cookie,
+                                  proof: fresh.proof, expires: fresh.expires, scope: old.scope,
+                                  username: fresh.username, role: fresh.role, account: account)
+        sessions[index] = next
+        return next
+    }
+
+    mutating func remove(_ scope: UUID) {
+        sessions.removeAll { $0.scope == scope }
+        if selected == scope { selected = nil }
+    }
+}
+
+enum GalleryKeychain {
+    private static var key: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.jinfang.luminatransfer.gallery",
+         kSecAttrAccount as String: "current-session"]
+    }
+
+    static func read() throws -> NASProfiles {
+        var query = key
+        query[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        if status == errSecItemNotFound { return NASProfiles() }
+        guard status == errSecSuccess, let data = value as? Data else { throw GalleryError.access }
+        return try NASProfiles.decode(data)
+    }
+
+    static func save(_ profiles: NASProfiles) throws {
+        if profiles.sessions.isEmpty {
+            let result = SecItemDelete(key as CFDictionary)
+            guard result == errSecSuccess || result == errSecItemNotFound else { throw GalleryError.access }
+            return
+        }
+        let attributes: [String: Any] = [
+            kSecValueData as String: try JSONEncoder().encode(profiles),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound, SecItemAdd(key.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess
+        else { throw GalleryError.access }
+    }
+}
+
+final class GalleryTransport: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = makeSession(forLogin: false)
+    static let login = makeSession(forLogin: true)
+
+    private static func makeSession(forLogin: Bool) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        if forLogin {
+            // Wait for the local network permission dialog without replaying the login POST.
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForResource = 30
+        }
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        return URLSession(configuration: config, delegate: GalleryTransport(), delegateQueue: nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+final class ResourceProgress: NSObject, URLSessionDownloadDelegate, Sendable {
+    typealias Handler = @Sendable (Int64, Int64) -> Void
+    let handler: Handler
+    private let lastUpdate = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
+    init(_ handler: @escaping Handler) { self.handler = handler }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let report = lastUpdate.withLock { previous in
+            guard totalBytesWritten == totalBytesExpectedToWrite || now - previous >= 0.1 else { return false }
+            previous = now
+            return true
+        }
+        if report { handler(totalBytesWritten, totalBytesExpectedToWrite) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+struct GalleryAPI: Sendable {
+    let session: GallerySession
+    var wifiOnly = false
+    var unlockCookie: String?
+
+    func authorizedRequest(_ path: String, query: [String: String] = [:]) throws -> URLRequest {
+        try session.request(path, query: query, extraCookie: unlockCookie)
+    }
+
+    private func downloadRequest(_ path: String, query: [String: String] = [:]) throws -> URLRequest {
+        var request = try authorizedRequest(path, query: query)
+        if wifiOnly { request.allowsCellularAccess = false }
+        return request
+    }
+
+    static func login(address: String, username: String, passcode: String) async throws -> GallerySession {
+        let url = try GallerySession.origin(address)
+        var req = URLRequest(url: url.appending(path: "api/auth/login"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(["username": username, "passcode": passcode])
+        let (data, response) = try await GalleryTransport.login.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
+        return try loginResponse(url: url, data: data, http: http)
+    }
+
+    static func loginResponse(url: URL, data: Data, http: HTTPURLResponse) throws -> GallerySession {
+        switch http.statusCode {
+        case 200: break
+        case 401: throw GalleryError.credentials
+        default: throw GalleryError.unavailable(http.statusCode)
+        }
+        // The HTTPS proxy isolates services on the same host by prefixing cookies.
+        // Keep the exact name for subsequent requests through that proxy.
+        let sessionNames = ["lumina_admin_session", "lumina_user_session",
+                            "LUM_lumina_admin_session", "LUM_lumina_user_session"]
+        guard let proof = http.value(forHTTPHeaderField: "x-lumina-session-proof"), !proof.isEmpty,
+              let raw = http.value(forHTTPHeaderField: "Set-Cookie"),
+              let cookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": raw], for: url).first(where: {
+                  sessionNames.contains($0.name) && !$0.value.isEmpty
+              }) else { throw GalleryError.incompleteSession }
+        struct Login: Decodable { let status: NASAccess }
+        let status = try JSONDecoder().decode(Login.self, from: data).status
+        guard status.authenticated, let user = status.currentUser else { throw GalleryError.incompleteSession }
+        return GallerySession(origin: url, displayName: user.displayName, cookie: "\(cookie.name)=\(cookie.value)",
+                              proof: proof, expires: cookie.expiresDate ?? Date().addingTimeInterval(86400), scope: UUID(),
+                              username: user.username, role: user.role, account: user)
+    }
+
+    private func check(_ response: URLResponse, mutation: Bool = false) throws {
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch code {
+        case 200: return
+        case 201, 204:
+            guard mutation else { throw GalleryError.invalid }
+        case 401: throw GalleryError.loginRejected(session.scope, session.expires)
+        case 403: throw GalleryError.access
+        default: throw GalleryError.unavailable(code)
+        }
+    }
+
+    func changeTrash(_ batch: TrashRequest) async throws -> TrashReply {
+        guard session.canManageTrash else { throw RemovalFailure.readOnly }
+        var request = try authorizedRequest("media/batch")
+        request.httpMethod = "POST"
+        request.timeoutInterval = 180
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(batch)
+        let (data, response) = try await GalleryTransport.shared.data(for: request)
+        return try trashResponse(data, response: response, action: batch.action)
+    }
+
+    func trashResponse(_ data: Data, response: URLResponse, action: TrashRequest.Action) throws -> TrashReply {
+        // The server returns structured, per-item failures with HTTP 409 when no restore succeeded.
+        if action == .restore, (response as? HTTPURLResponse)?.statusCode == 409,
+           let reply = try? JSONDecoder().decode(TrashReply.self, from: data),
+           reply.ok != true, reply.restoreIssues?.isEmpty == false {
+            return reply
+        }
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 400, 404: throw RemovalFailure.incompatible
+        case 409: throw RemovalFailure.changed
+        default: break
+        }
+        try check(response)
+        guard let reply = try? JSONDecoder().decode(TrashReply.self, from: data), reply.ok == true
+        else { throw RemovalFailure.receipt }
+        return reply
+    }
+
+    func favorite(_ id: Int, value: Bool) async throws {
+        var request = try authorizedRequest("media/\(id)")
+        request.httpMethod = "PATCH"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["isFavorite": value])
+        let (_, response) = try await GalleryTransport.shared.data(for: request)
+        try check(response, mutation: true)
+    }
+
+    func mutate<T: Encodable & Sendable>(_ path: String, _ body: T, method: String = "POST") async throws -> Data {
+        var req = try authorizedRequest(path)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response, mutation: true)
+        return data
+    }
+
+    func allItems(_ query: [String:String]) async throws -> [RemotePhoto] {
+        var page = try await selection(query)
+        var photos = [RemotePhoto]()
+        while page.remaining > 0 {
+            try Task.checkCancellation()
+            photos += try await items(page)
+            page.cursor += page.next.count
+        }
+        return photos
+    }
+
+    func logout() async {
+        guard var req = try? session.request("auth/logout") else { return }
+        req.httpMethod = "POST"
+        req.timeoutInterval = 6
+        _ = try? await GalleryTransport.shared.data(for: req)
+    }
+
+    func get<T: Decodable>(_ path: String, _ query: [String: String] = [:]) async throws -> T {
+        let req = try downloadRequest(path, query: query)
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response)
+        try Task.checkCancellation()
+        do { return try JSONDecoder().decode(T.self, from: data) }
+        catch { throw GalleryError.invalid }
+    }
+
+    // Read only the first bucket for automatic covers, including collages.
+    func cover(_ filter: [String: String], preferred: Int?) async throws -> (RemotePhoto?, Int) {
+        let (items, count) = try await covers(filter, preferred: preferred, count: 1)
+        return (items.first, count)
+    }
+
+    func covers(_ filter: [String: String], preferred: Int?, count: Int) async throws -> ([RemotePhoto], Int) {
+        struct Summary: Decodable {
+            struct Bucket: Decodable { let bucket: String }
+            let totalCount: Int
+            let buckets: [Bucket]
+        }
+        struct Batch: Decodable { let items: [RemotePhoto] }
+        let summary: Summary = try await get("timeline/buckets", filter)
+        guard let key = summary.buckets.first?.bucket, !key.isEmpty,
+              !key.contains("/"), !key.contains("..") else { return ([], summary.totalCount) }
+        if let preferred, let photo = try await items(GalleryPage(ids: [preferred], filter: filter)).first {
+            return ([photo], summary.totalCount)
+        }
+        var query = filter
+        query["limit"] = String(min(4, max(1, count)))
+        let page: Batch = try await get("timeline/bucket/" + key, query)
+        return (Array(page.items.prefix(4)), summary.totalCount)
+    }
+
+    func selection(_ filter: [String: String] = [:]) async throws -> GalleryPage {
+        struct Selection: Decodable {
+            struct Bucket: Decodable { let bucket: String?; let ids: [Int] }
+            let buckets: [Bucket]
+        }
+        let result: Selection = try await get("timeline/selection", filter)
+        var page = GalleryPage(ids: result.buckets.flatMap(\.ids), filter: filter)
+        for group in result.buckets {
+            if let month = group.bucket, let id = group.ids.first { page.months[month] = id }
+        }
+        return page
+    }
+
+    func verifyIdentity(_ photo: RemotePhoto) async throws -> RemotePhoto? {
+        struct Batch: Decodable { let items: [RemotePhoto] }
+        var req = try downloadRequest("timeline/items", query: ["ids": String(photo.id), "contentKey": "verify"])
+        req.timeoutInterval = 180
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response)
+        let batch = try JSONDecoder().decode(Batch.self, from: data)
+        guard batch.items.count == 1, let match = batch.items.first, photo.acceptsVerification(match),
+              match.deletedAt == nil else { return nil }
+        return match
+    }
+
+    func items(_ page: GalleryPage) async throws -> [RemotePhoto] {
+        struct Batch: Decodable { let items: [RemotePhoto] }
+        let ids = page.next
+        if ids.isEmpty { return [] }
+        var query = page.filter
+        query["ids"] = ids.map(String.init).joined(separator: ",")
+        query["contentKey"] = "1"
+        let result: Batch = try await get("timeline/items", query)
+        return result.items
+    }
+
+    func thumbnail(_ photo: RemotePhoto, large: Bool) async throws -> Data {
+        try await thumbnailData(photo, large: large).data
+    }
+
+    func thumbnailData(_ photo: RemotePhoto, large: Bool) async throws -> (data: Data, persistAllowed: Bool) {
+        let req = try downloadRequest("media/\(photo.id)/thumb/" + (large ? "lg" : "sm"))
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response)
+        guard response.mimeType?.hasPrefix("image/") == true else { throw GalleryError.invalid }
+        let persist = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Lumina-Persist-Allowed") != "0"
+        return (data, persist)
+    }
+
+    func thumbnailBatch(_ ids: [Int]) async throws -> ThumbBatchResult {
+        let unique = Array(ids.prefix(48))
+        guard !unique.isEmpty else { return ThumbBatchResult(items: [:], persistAllowed: true) }
+        let req = try downloadRequest("media/thumbs/sm-batch", query: ["ids": unique.map(String.init).joined(separator: ",")])
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response)
+        let persist = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Lumina-Persist-Allowed") != "0"
+        let decoded = try ThumbBatchCodec.decode(data)
+        var map = [Int: ThumbBatchItem]()
+        map.reserveCapacity(decoded.count)
+        for item in decoded { map[item.id] = item }
+        return ThumbBatchResult(items: map, persistAllowed: persist)
+    }
+
+    func videoPreview(_ photo: RemotePhoto, directory: URL) async throws -> URL {
+        guard photo.isMissing != true, photo.mediaType == "video" else { throw GalleryError.mismatch }
+        var req = try downloadRequest("media/\(photo.id)/video-preview")
+        req.timeoutInterval = 30
+        let (file, response) = try await GalleryTransport.shared.download(for: req)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 || code == 206 else {
+            try check(response)
+            throw GalleryError.invalid
+        }
+        let destination = directory.appending(path: "preview-\(photo.id).mp4")
+        try FileManager.default.moveItem(at: file, to: destination)
+        return destination
+    }
+
+    // Keep the file on disk even for multi-GB movies. Only a verified complete download reaches PhotoKit.
+    func original(_ selected: RemotePhoto, motion: Bool, directory: URL,
+                  progress: ResourceProgress.Handler? = nil) async throws -> URL {
+        let photo: RemotePhoto
+        if selected.identity != nil { photo = selected }
+        else if let fresh = try await verifyIdentity(selected) { photo = fresh }
+        else { throw GalleryError.mismatch }
+        guard !motion || photo.hasLivePhoto else { throw GalleryError.mismatch }
+        let path = "media/\(photo.id)/" + (motion ? "live-video" : "original")
+        var req = try downloadRequest(path, query: ["download": "1"])
+        req.timeoutInterval = 90
+        let (file, response) = try await GalleryTransport.shared.download(for: req, delegate: progress.map(ResourceProgress.init))
+        defer { try? FileManager.default.removeItem(at: file) }
+        try check(response)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw GalleryError.mismatch }
+        try Self.validate(file, photo: photo, motion: motion)
+        let ext = motion ? "mov" : (photo.filename as NSString).pathExtension
+        guard !ext.isEmpty, ext.count <= 12, ext.allSatisfy({ $0.isLetter || $0.isNumber }) else { throw GalleryError.invalid }
+        let destination = directory.appending(path: (motion ? "motion." : "original.") + ext)
+        try FileManager.default.moveItem(at: file, to: destination)
+        return destination
+    }
+
+    static func validate(_ file: URL, photo: RemotePhoto, motion: Bool) throws {
+        try Task.checkCancellation()
+        let bytes = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard bytes.isRegularFile == true, let size = bytes.fileSize, size > 0,
+              motion ? photo.hasLivePhoto : Int64(size) == photo.fileSize,
+              !photo.hasLivePhoto || photo.identity != nil else { throw GalleryError.mismatch }
+        if let content = photo.contentKey {
+            let hashes = content.components(separatedBy: ":")
+            guard photo.identity != nil, hashes.count > (motion ? 1 : 0) else { throw GalleryError.mismatch }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var sha = SHA256()
+            while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+                try Task.checkCancellation()
+                sha.update(data: data)
+            }
+            let digest = sha.finalize().map { String(format: "%02x", $0) }.joined()
+            guard digest == hashes[motion ? 1 : 0].lowercased() else { throw GalleryError.mismatch }
+        }
+    }
+}
+
+// Only explicitly enabled, account-specific previews survive a restart. Never persist originals.
+actor GalleryCache {
+    private let root: URL
+    private var enabled: Bool
+    private var writes = 0
+    private let capacity: Int
+
+    init(scope: UUID, enabled: Bool, directory: URL = .cachesDirectory, capacity: Int = 128 * 1024 * 1024) {
+        self.capacity = capacity
+        root = directory.appending(path: "LuminaGallery/" + scope.uuidString, directoryHint: .isDirectory)
+        self.enabled = enabled
+    }
+
+    func setEnabled(_ value: Bool) {
+        enabled = value
+        if !enabled { try? FileManager.default.removeItem(at: root) }
+    }
+
+    private func file(_ name: String) -> URL {
+        root.appending(path: SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined())
+    }
+
+    func hasPreview(_ key: String) -> Bool {
+        guard enabled, let size = try? file(key).resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+        return size > 0
+    }
+
+    func read(_ key: String) -> Data? {
+        guard enabled else { return nil }
+        return try? Data(contentsOf: file(key))
+    }
+
+    func store(_ data: Data, key: String) {
+        guard enabled, key == "index" || data.count < capacity else { return }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try data.write(to: file(key), options: [.atomic, .completeFileProtection])
+            writes += 1
+            if writes == 1 || writes % 32 == 0 || data.count > 1_000_000 { trim() }
+        } catch { return }
+    }
+
+    func snapshot(_ photos: [RemotePhoto]) {
+        if enabled, let data = try? JSONEncoder().encode(photos) { store(data, key: "index") }
+    }
+
+    func snapshot() -> [RemotePhoto] {
+        guard let data = read("index") else { return [] }
+        return (try? JSONDecoder().decode([RemotePhoto].self, from: data)) ?? []
+    }
+
+    // Only thumbnail blobs in this login's cache. Keep the offline index and
+    // separately downloaded originals intact, even if the device is offline.
+    func previews(clear: Bool = false) throws -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return 0 }
+        let index = file("index").lastPathComponent
+        let files = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                             options: .skipsHiddenFiles)
+        var bytes: Int64 = 0
+        for path in files {
+            let name = path.lastPathComponent
+            guard name != index, name.count == 64, name.allSatisfy(\.isHexDigit) else { continue }
+            let properties = try path.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard properties.isRegularFile == true else { continue }
+            if clear { try fm.removeItem(at: path) }
+            bytes += Int64(properties.fileSize ?? 0)
+        }
+        return bytes
+    }
+
+    private func trim() {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        let index = file("index").lastPathComponent
+        let urls = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))) ?? []
+        var size = 0
+        let files = urls.compactMap { url -> (URL, Int, Date)? in
+            let name = url.lastPathComponent
+            guard name != index, name.count == 64, name.allSatisfy(\.isHexDigit),
+                  let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true else { return nil }
+            size += info.fileSize ?? 0
+            return (url, info.fileSize ?? 0, info.contentModificationDate ?? .distantPast)
+        }
+        if size > capacity {
+            for (url, count, _) in files.sorted(by: { $0.2 < $1.2 }) where size > capacity {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    size -= count
+                } catch { continue }
+            }
+        }
+    }
+}
+
+struct ThumbBatchItem: Sendable, Equatable {
+    let id: Int
+    let mtimeMs: Double
+    let status: String
+    let data: Data?
+}
+
+struct ThumbBatchResult: Sendable {
+    let items: [Int: ThumbBatchItem]
+    let persistAllowed: Bool
+}
+
+enum ThumbBatchCodec {
+    static let magic: UInt32 = 0x3154_4d4c // ASCII "LMT1" little-endian
+
+    private struct Header: Decodable {
+        struct Entry: Decodable {
+            let id: Int
+            let mtimeMs: Double
+            let byteLength: Int
+            let status: String
+        }
+        let version: Int
+        let items: [Entry]
+    }
+
+    static func decode(_ data: Data) throws -> [ThumbBatchItem] {
+        guard data.count >= 8 else { throw GalleryError.invalid }
+        let bytes = [UInt8](data.prefix(8))
+        let foundMagic = UInt32(bytes[0]) | (UInt32(bytes[1]) << 8) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[3]) << 24)
+        guard foundMagic == magic else { throw GalleryError.invalid }
+        let headerLen = Int(UInt32(bytes[4]) | (UInt32(bytes[5]) << 8) | (UInt32(bytes[6]) << 16) | (UInt32(bytes[7]) << 24))
+        let headerEnd = 8 + headerLen
+        guard headerLen > 0, headerEnd <= data.count else { throw GalleryError.invalid }
+        let headerSlice = data.subdata(in: 8..<headerEnd)
+        let header: Header
+        do { header = try JSONDecoder().decode(Header.self, from: headerSlice) }
+        catch { throw GalleryError.invalid }
+        guard header.version == 1 else { throw GalleryError.invalid }
+
+        var offset = headerEnd
+        var out = [ThumbBatchItem]()
+        out.reserveCapacity(header.items.count)
+        let validStatuses: Set<String> = ["ok", "denied", "pending", "missing"]
+        for entry in header.items {
+            guard entry.id > 0, entry.mtimeMs.isFinite, entry.byteLength >= 0,
+                  validStatuses.contains(entry.status),
+                  (entry.status == "ok") == (entry.byteLength > 0) else {
+                throw GalleryError.invalid
+            }
+            if entry.status == "ok" {
+                guard entry.byteLength <= data.count - offset else { throw GalleryError.invalid }
+                let blob = data.subdata(in: offset..<(offset + entry.byteLength))
+                offset += entry.byteLength
+                out.append(ThumbBatchItem(id: entry.id, mtimeMs: entry.mtimeMs, status: entry.status, data: blob))
+            } else {
+                out.append(ThumbBatchItem(id: entry.id, mtimeMs: entry.mtimeMs, status: entry.status, data: nil))
+            }
+        }
+        guard offset == data.count else { throw GalleryError.invalid }
+        return out
+    }
+}
+
+struct MediaTag: Codable, Identifiable, Equatable, Sendable {
+    let id: Int
+    let path: String
+    var color: String?
+    var itemCount: Int?
+}
+
+struct HistoricalEstimatePayload: Codable, Equatable, Sendable {
+    var startYear: Int?
+    var endYear: Int?
+    var season: String?
+    var basis: String?
+
+    enum CodingKeys: String, CodingKey { case startYear, endYear, season, basis }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let startYear { try c.encode(startYear, forKey: .startYear) } else { try c.encodeNil(forKey: .startYear) }
+        if let endYear { try c.encode(endYear, forKey: .endYear) } else { try c.encodeNil(forKey: .endYear) }
+        if let season, !season.isEmpty { try c.encode(season, forKey: .season) } else { try c.encodeNil(forKey: .season) }
+        if let basis, !basis.isEmpty { try c.encode(basis, forKey: .basis) } else { try c.encodeNil(forKey: .basis) }
+    }
+}
+
+struct MediaMetadataPatch: Encodable, Sendable, Equatable {
+    var notes: String??
+    var rating: Int?
+    var takenAt: String?
+    var estimatedDate: HistoricalEstimatePayload??
+    var scanDate: String??
+
+    enum CodingKeys: String, CodingKey { case notes, rating, takenAt, estimatedDate, scanDate }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let notes {
+            if let value = notes { try c.encode(value, forKey: .notes) } else { try c.encodeNil(forKey: .notes) }
+        }
+        if let rating { try c.encode(rating, forKey: .rating) }
+        if let takenAt { try c.encode(takenAt, forKey: .takenAt) }
+        if let estimatedDate {
+            if let value = estimatedDate { try c.encode(value, forKey: .estimatedDate) } else { try c.encodeNil(forKey: .estimatedDate) }
+        }
+        if let scanDate {
+            if let value = scanDate { try c.encode(value, forKey: .scanDate) } else { try c.encodeNil(forKey: .scanDate) }
+        }
+    }
+}
+
+struct BatchDatePayload: Encodable, Sendable, Equatable {
+    let mediaIds: [Int]
+    let mode: String // "offset" | "set" | "keep"
+    var offsetMinutes: Int?
+    var takenAt: String?
+    var incrementSeconds: Int?
+    var estimatedDate: HistoricalEstimatePayload??
+
+    enum CodingKeys: String, CodingKey { case mediaIds, mode, offsetMinutes, takenAt, incrementSeconds, estimatedDate }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(mediaIds, forKey: .mediaIds)
+        try c.encode(mode, forKey: .mode)
+        if let offsetMinutes { try c.encode(offsetMinutes, forKey: .offsetMinutes) }
+        if let takenAt { try c.encode(takenAt, forKey: .takenAt) }
+        if let incrementSeconds { try c.encode(incrementSeconds, forKey: .incrementSeconds) }
+        if let estimatedDate {
+            if let value = estimatedDate { try c.encode(value, forKey: .estimatedDate) } else { try c.encodeNil(forKey: .estimatedDate) }
+        }
+    }
+}
+
+struct PublicShareRecord: Codable, Identifiable, Equatable, Sendable {
+    let id: Int
+    let token: String
+    let title: String
+    let shareType: String
+    var albumId: Int?
+    var libraryId: Int?
+    var folderPath: String?
+    var hasPasscode: Bool
+    var allowDownload: Bool
+    var stripExif: Bool
+    var expiresAt: String?
+    var createdAt: String
+    var itemCount: Int
+    var sharePath: String
+    var qrBaseUrl: String?
+
+    func resolvedURL(origin: URL) -> URL {
+        if let base = qrBaseUrl, let url = URL(string: base + sharePath) { return url }
+        return origin.appending(path: sharePath.hasPrefix("/") ? String(sharePath.dropFirst()) : sharePath)
+    }
+}
+
+struct CreateSharePayload: Encodable, Sendable, Equatable {
+    var title: String
+    var shareType: String // "album" | "selection" | "folder"
+    var albumId: Int?
+    var libraryId: Int?
+    var folderPath: String?
+    var mediaIds: [Int]?
+    var passcode: String?
+    var allowDownload = true
+    var stripExif = true
+    var expiresInHours: Int?
+}
+
+struct FolderUnlockResult: Sendable, Equatable {
+    let unlocked: Bool
+    let nextLockedPath: String?
+    let unlockCookie: String?
+}
+
+struct ServerCropRect: Encodable, Sendable, Equatable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
+struct ServerTransformPayload: Encodable, Sendable, Equatable {
+    let rotate: Int
+    let flipH: Bool
+    let flipV: Bool
+    let crop: ServerCropRect?
+    let saveMode: String // "replace" | "copy"
+}
+
+extension GalleryAPI {
+    func transformPhoto(_ id: Int, payload: ServerTransformPayload) async throws {
+        _ = try await mutate("media/\(id)/transform", payload)
+    }
+
+    func revertOriginalPhoto(_ id: Int) async throws {
+        _ = try await mutate("media/\(id)/revert-original", [String: String]())
+    }
+
+    func splitLivePhoto(_ id: Int) async throws {
+        _ = try await mutate("media/\(id)/split-live", [String: String]())
+    }
+}
+
+extension GalleryAPI {
+    func listShares() async throws -> [PublicShareRecord] {
+        struct Response: Decodable { let shares: [PublicShareRecord] }
+        let res: Response = try await get("shares")
+        return res.shares
+    }
+
+    func createShare(_ payload: CreateSharePayload) async throws -> PublicShareRecord {
+        struct Response: Decodable { let share: PublicShareRecord }
+        let data = try await mutate("shares", payload)
+        return try JSONDecoder().decode(Response.self, from: data).share
+    }
+
+    func deleteShare(id: Int) async throws {
+        var req = try authorizedRequest("shares/\(id)")
+        req.httpMethod = "DELETE"
+        let (_, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response, mutation: true)
+    }
+
+    func removeFromAlbum(albumId: String, mediaIds: [Int]) async throws {
+        for start in stride(from: 0, to: mediaIds.count, by: 200) {
+            let slice = Array(mediaIds[start..<min(start + 200, mediaIds.count)])
+            _ = try await mutate("albums/\(albumId)/media", ["mediaIds": slice], method: "DELETE")
+        }
+    }
+
+    func deleteAlbum(albumId: String) async throws {
+        var req = try authorizedRequest("albums/\(albumId)")
+        req.httpMethod = "DELETE"
+        let (_, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response, mutation: true)
+    }
+
+    func createFolder(libraryId: Int, parentPath: String, name: String) async throws {
+        struct Body: Encodable { let libraryId: Int; let parentPath: String; let name: String }
+        _ = try await mutate("folder-albums/create", Body(libraryId: libraryId, parentPath: parentPath, name: name))
+    }
+
+    func renameFolder(libraryId: Int, folderPath: String, newName: String) async throws {
+        struct Body: Encodable { let libraryId: Int; let folderPath: String; let newName: String }
+        _ = try await mutate("folder-albums/rename", Body(libraryId: libraryId, folderPath: folderPath, newName: newName))
+    }
+
+    func moveMediaToFolder(mediaIds: [Int], targetLibraryId: Int, targetFolderPath: String, copy: Bool) async throws {
+        struct Body: Encodable { let mediaIds: [Int]; let targetLibraryId: Int; let targetFolderPath: String; let mode: String }
+        _ = try await mutate(
+            "media/move-to-folder",
+            Body(mediaIds: mediaIds, targetLibraryId: targetLibraryId, targetFolderPath: targetFolderPath, mode: copy ? "copy" : "move")
+        )
+    }
+
+    static func extractFolderUnlockCookie(from response: HTTPURLResponse, url: URL) -> String? {
+        guard let raw = response.value(forHTTPHeaderField: "Set-Cookie") else { return nil }
+        let names = ["lumina_folder_unlocks", "LUM_lumina_folder_unlocks"]
+        guard let cookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": raw], for: url)
+            .first(where: { names.contains($0.name) }) else { return nil }
+        if cookie.value.isEmpty || (cookie.expiresDate.map { $0 <= Date() } == true) {
+            return ""
+        }
+        return "\(cookie.name)=\(cookie.value)"
+    }
+
+    func unlockFolder(libraryId: Int, folderPath: String, passcode: String) async throws -> FolderUnlockResult {
+        struct Body: Encodable { let libraryId: Int; let folderPath: String; let passcode: String }
+        struct Reply: Decodable {
+            struct NextLock: Decodable { let libraryId: Int; let folderPath: String }
+            let ok: Bool?
+            let unlocked: Bool?
+            let nextLockedBy: NextLock?
+            let error: String?
+        }
+        var req = try authorizedRequest("folder-privacy/unlock")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, passcode: passcode))
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
+        if http.statusCode == 401 {
+            let msg = (try? JSONDecoder().decode(Reply.self, from: data))?.error ?? "文件夹密码不正确。"
+            throw NSError(domain: "LuminaPrivacy", code: 401, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        try check(response, mutation: true)
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        let extracted = Self.extractFolderUnlockCookie(from: http, url: session.origin)
+        let resolvedCookie: String? = extracted == "" ? nil : (extracted ?? unlockCookie)
+        return FolderUnlockResult(
+            unlocked: reply.unlocked ?? true,
+            nextLockedPath: reply.nextLockedBy?.folderPath,
+            unlockCookie: resolvedCookie
+        )
+    }
+
+    func lockFolders(libraryId: Int? = nil, folderPath: String? = nil) async throws -> String? {
+        struct Body: Encodable { let libraryId: Int?; let folderPath: String?; let all: Bool }
+        var req = try authorizedRequest("folder-privacy/lock")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, all: libraryId == nil))
+        let (_, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response, mutation: true)
+        guard let http = response as? HTTPURLResponse else { return nil }
+        let extracted = Self.extractFolderUnlockCookie(from: http, url: session.origin)
+        return extracted == "" ? nil : extracted
+    }
+}
+
+extension GalleryAPI {
+    func updateMetadata(_ id: Int, patch: MediaMetadataPatch) async throws {
+        _ = try await mutate("media/\(id)", patch, method: "PATCH")
+    }
+
+    func batchDate(_ payload: BatchDatePayload) async throws {
+        _ = try await mutate("media/batch-date", payload, method: "POST")
+    }
+
+    func fetchTags() async throws -> [MediaTag] {
+        struct Response: Decodable { let tags: [MediaTag] }
+        let res: Response = try await get("tags")
+        return res.tags
+    }
+
+    func createTag(path: String, color: String? = nil) async throws -> [MediaTag] {
+        struct Body: Encodable { let path: String; let color: String? }
+        struct Response: Decodable { let tags: [MediaTag] }
+        let data = try await mutate("tags", Body(path: path, color: color))
+        return try JSONDecoder().decode(Response.self, from: data).tags
+    }
+
+    func updateTag(id: Int, path: String? = nil, color: String? = nil) async throws -> [MediaTag] {
+        struct Body: Encodable { let path: String?; let color: String? }
+        struct Response: Decodable { let tags: [MediaTag] }
+        let data = try await mutate("tags/\(id)", Body(path: path, color: color), method: "PATCH")
+        return try JSONDecoder().decode(Response.self, from: data).tags
+    }
+
+    func deleteTag(id: Int) async throws -> [MediaTag] {
+        struct Response: Decodable { let tags: [MediaTag] }
+        var req = try authorizedRequest("tags/\(id)")
+        req.httpMethod = "DELETE"
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try check(response, mutation: true)
+        return try JSONDecoder().decode(Response.self, from: data).tags
+    }
+
+    func batchTag(_ mediaIds: [Int], tagPath: String, remove: Bool = false) async throws {
+        struct Body: Encodable { let action: String; let mediaIds: [Int]; let tagPath: String }
+        _ = try await mutate("media/batch", Body(action: remove ? "removeTag" : "addTag", mediaIds: mediaIds, tagPath: tagPath))
+    }
+
+    func batchRate(_ mediaIds: [Int], rating: Int) async throws {
+        struct Body: Encodable { let action: String; let mediaIds: [Int]; let rating: Int }
+        _ = try await mutate("media/batch", Body(action: "rate", mediaIds: mediaIds, rating: rating))
+    }
+
+    func widgetPhotos(rules: WidgetFilter) async throws -> [GalleryItem] {
+        struct Days: Decodable {
+            struct Bucket: Decodable { let bucket: String?, ids: [Int] }
+            let buckets: [Bucket]
+        }
+        guard var filter = rules.query, session.scope == rules.scope else { throw GalleryError.access }
+        filter["groupBy"] = "day"
+        let selection: Days = try await get("timeline/selection", filter)
+        let calendar = Calendar(identifier: .gregorian)
+        let today = Date()
+        let wanted = Set((0..<7).compactMap { index -> String? in
+            guard let date = calendar.date(byAdding: .day, value: index, to: today) else { return nil }
+            return String(format: "-%02d-%02d", calendar.component(.month, from: date), calendar.component(.day, from: date))
+        })
+        // Prioritize anniversaries, then sample random photos from the full selection.
+        // Fetch more only when exclusions leave too few usable candidates.
+        var selected = [String: [Int]]()
+        for group in selection.buckets {
+            guard let day = group.bucket, day.count == 10 else { continue }
+            let key = String(day.suffix(6))
+            if wanted.contains(key) { selected[key, default: []].append(contentsOf: group.ids) }
+        }
+        var seen = Set<Int>()
+        let first = selected.values.flatMap { $0.shuffled().prefix(16) }
+        let ids = (first + selection.buckets.flatMap(\.ids).shuffled()).filter { seen.insert($0).inserted }
+        var page = GalleryPage(ids: ids, filter: filter)
+        var results = [GalleryItem]()
+        while page.remaining > 0 && results.count < 14 {
+            try Task.checkCancellation()
+            let photos = try await items(page)
+            results += photos.map { GalleryItem(local: nil, remote: $0) }.filter { rules.accepts($0, scope: session.scope) }
+            page.cursor += page.next.count
+        }
+        return results
+    }
+}

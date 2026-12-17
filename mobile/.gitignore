@@ -1,0 +1,16 @@
+.DS_Store
+*.log
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+build/
+DerivedData/
+xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+node_modules/
+tmp/
+.env
+.env.*

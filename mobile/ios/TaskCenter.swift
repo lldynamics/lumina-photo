@@ -1,0 +1,157 @@
+import SwiftUI
+
+private struct PendingWork {
+    let failures: Int
+    let conflicts: Int
+    let missing: Int
+    let downloads: Int
+    let expiring: [GallerySession]
+    let family: Int
+
+    @MainActor init(_ store: GalleryStore, _ work: UploadModel, now: Date) {
+        var failed = store.alerts.ingest
+        failed.formUnion(work.failures.map(\.id))
+        failed.formUnion(work.failedReceiptIDs)
+        failures = failed.count
+        conflicts = store.sync.enabled ? store.sync.conflicts.count : 0
+        missing = store.alerts.missing.count
+        downloads = store.downloads.jobs.lazy.filter { $0.phase == .failed }.count
+        expiring = store.profiles.sessions.filter { $0.expires.timeIntervalSince(now) <= 86400 && $0.expires > now }
+        family = store.familyNews.count
+    }
+
+    var needsAction: Bool { failures + conflicts + missing + downloads > 0 || !expiring.isEmpty }
+    var hasNews: Bool { needsAction || family > 0 }
+}
+
+struct TaskCenterButton: View {
+    @Environment(GalleryStore.self) private var store
+    @EnvironmentObject private var work: UploadModel
+    @Binding var presented: Bool
+
+    var body: some View {
+        let news = !store.alerts.ingest.isEmpty || !store.alerts.missing.isEmpty ||
+            !work.failures.isEmpty || !work.failedReceiptIDs.isEmpty ||
+            (store.sync.enabled && !store.sync.conflicts.isEmpty) || !store.familyNews.isEmpty ||
+            store.downloads.jobs.contains { $0.phase == .failed } ||
+            store.profiles.sessions.contains { $0.expires > store.retentionDate && $0.expires.timeIntervalSince(store.retentionDate) <= 86400 }
+        Button { presented = true } label: {
+            Image(systemName: news ? "bell.badge.fill" : "bell")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(news ? .red : Color.accentColor, Color.accentColor)
+        }
+        .accessibilityIdentifier("gallery.tasks")
+        .accessibilityLabel("待处理中心").accessibilityValue(news ? "有新动态" : "暂无提醒")
+        .keyboardShortcut("j", modifiers: [.command, .shift])
+    }
+}
+
+struct TaskCenter: View {
+    @Environment(GalleryStore.self) private var store
+    @EnvironmentObject private var work: UploadModel
+    @State private var transfer: TransferTab?
+    @State private var followUpIDs = Set<String>()
+
+    var body: some View {
+        let pending = PendingWork(store, work, now: store.retentionDate)
+        List {
+            if !pending.hasNews {
+                ContentUnavailableView("暂无待处理事项", systemImage: "checkmark.circle",
+                    description: Text("查看任务与回执可进一步核对备份进度。"))
+                    .listRowBackground(Color.clear)
+            }
+            if pending.needsAction {
+                Section("需要处理") {
+                    if pending.failures > 0 {
+                        Button {
+                            followUpIDs = store.alerts.ingest.union(work.failedReceiptIDs)
+                            transfer = .queue
+                        } label: {
+                            row("上传或入库失败", symbol: "exclamationmark.icloud", count: pending.failures)
+                        }
+                    }
+                    if pending.conflicts > 0 {
+                        NavigationLink { SyncSettings() } label: {
+                            row("跨设备同步冲突", symbol: "arrow.triangle.2.circlepath", count: pending.conflicts)
+                        }
+                    }
+                    if pending.missing > 0 {
+                        NavigationLink { MissingOriginals() } label: {
+                            row("NAS 原件缺失", symbol: "externaldrive.badge.exclamationmark", count: pending.missing)
+                        }
+                    }
+                    if pending.downloads > 0 {
+                        NavigationLink { OfflinePage() } label: {
+                            row("下载失败", symbol: "arrow.down.circle", count: pending.downloads)
+                        }
+                    }
+                    ForEach(pending.expiring, id: \.scope) { session in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(session.displayName + " · " + ConnectionSummary.destination(session.origin.absoluteString))
+                                .font(.headline)
+                            ExpiryNotice(session: session)
+                        }
+                    }
+                }
+            }
+            if pending.family > 0 {
+                Section("家庭动态") {
+                    NavigationLink { FamilyPage() } label: {
+                        row("有更新的家庭相册", symbol: "person.2", count: pending.family)
+                    }
+                }
+            }
+            Section {
+                Button("备份任务与回执", systemImage: "tray.full") {
+                    followUpIDs.removeAll()
+                    transfer = .queue
+                }
+                NavigationLink("NAS 管理与诊断") { NASManager() }
+                if store.api != nil { NavigationLink("下载与离线相册") { OfflinePage() } }
+            } footer: {
+                Text("按当前设备的任务、已加载的图库和回执统计。登录到期提醒包含所有已登录账号。")
+            }
+        }
+        .refreshable {
+            await store.refreshRemote()
+            await store.refreshFamilyNews()
+        }
+        .navigationTitle("待处理中心").navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $transfer) { TransferView(startAt: $0, followUpIDs: followUpIDs) }
+    }
+
+    private func row(_ name: String, symbol: String, count: Int) -> some View {
+        HStack {
+            Label(name, systemImage: symbol)
+            Spacer()
+            Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
+        }.accessibilityElement(children: .combine)
+    }
+}
+
+private struct MissingOriginals: View {
+    @Environment(GalleryStore.self) private var store
+    @State private var photo: GalleryItem?
+    var body: some View {
+        List {
+            Section {
+                Button("刷新图库", systemImage: "arrow.clockwise") { Task { await store.refreshRemote() } }
+                    .disabled(store.loadingRemote || store.api == nil)
+                NavigationLink("检查 NAS 连接") { NASManager() }
+                if let message = store.message { Text(message).foregroundStyle(.secondary) }
+            } footer: { Text("请保留现有副本。这里仅显示当前已加载且报告原件缺失的 NAS 项目。") }
+            if store.alerts.missing.isEmpty {
+                Text("当前列表中没有缺失项目").foregroundStyle(.secondary)
+            }
+            ForEach(store.alerts.missing) { item in
+                Button { photo = GalleryItem(local: nil, remote: item) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.filename)
+                        Text(item.date.formatted()).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }.navigationTitle("NAS 原件缺失")
+            .sheet(item: $photo) { StatusSheet(item: $0) }
+    }
+}

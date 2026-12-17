@@ -1,0 +1,323 @@
+import Photos
+import SwiftUI
+import WidgetKit
+
+@MainActor enum DailyCards {
+    private static let routeFile = URL.applicationSupportDirectory.appending(path: "WidgetRoutes.json")
+    private static var generation = UUID()
+
+    static var filter: WidgetFilter {
+        let prefs = UserDefaults.standard
+        return WidgetFilter(source: prefs.string(forKey: "widget.source") ?? "",
+                            skipScreenshots: prefs.object(forKey: "widget.noScreenshots") as? Bool ?? true,
+                            excluded: Set(prefs.stringArray(forKey: "widget.excluded") ?? []))
+    }
+
+    static func toggle(_ item: GalleryItem, scope: UUID?) {
+        let keys = WidgetFilter.keys(item, scope: scope)
+        var values = filter.excluded
+        if values.isDisjoint(with: keys) { values.formUnion(keys) } else { values.subtract(keys) }
+        let prefs = UserDefaults.standard
+        prefs.set(Array(values), forKey: "widget.excluded")
+        prefs.set(prefs.integer(forKey: "widget.photos.version") + 1, forKey: "widget.photos.version")
+    }
+
+    private static func routes() -> [WidgetFilter.Route] {
+        guard let data = try? Data(contentsOf: routeFile) else { return [] }
+        return (try? JSONDecoder().decode([WidgetFilter.Route].self, from: data)) ?? []
+    }
+
+    private static func localIDs(_ album: String) async -> Set<String>? {
+        guard !album.isEmpty else { return nil }
+        return await Task.detached {
+            let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard permission == .authorized || permission == .limited, album.hasPrefix("album:"),
+                  let group = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [String(album.dropFirst(6))],
+                                                                     options: nil).firstObject,
+                  group.assetCollectionSubtype != .smartAlbumAllHidden else { return [] }
+            let result = PHAsset.fetchAssets(in: group, options: UploadModel.mediaFetchOptions(kind: .all, dateRange: .all))
+            var ids = Set<String>()
+            result.enumerateObjects { photo, _, _ in if !photo.isHidden { ids.insert(photo.localIdentifier) } }
+            return ids
+        }.value
+    }
+
+    static func resolve(_ url: URL, store: GalleryStore) async throws -> GalleryItem {
+        let rules = filter
+        guard UserDefaults.standard.bool(forKey: "widget.photos.enabled"),
+              let route = routes().first(where: { $0.matches(url, filter: rules, scope: store.visibleScope) })
+        else { throw GalleryError.access }
+        let result: GalleryItem
+        if let query = rules.query {
+            guard let api = store.api, rules.scope == api.session.scope, !store.offline,
+                  route.id.hasPrefix("n:"), let id = Int(route.id.dropFirst(2)) else { throw GalleryError.access }
+            if let person = rules.person {
+                let people: Discovery.People = try await api.get("people")
+                guard people.people.contains(where: { !$0.isHidden && $0.id == person }) else { throw GalleryError.access }
+            }
+            guard let remote = try await api.items(GalleryPage(ids: [id], filter: query)).first,
+                  store.visibleScope == route.scope, remote.id == id else { throw GalleryError.access }
+            result = GalleryItem(local: nil, remote: remote)
+        } else {
+            guard store.canRead, route.id.hasPrefix("p:"),
+                  let local = store.local.first(where: { $0.id == String(route.id.dropFirst(2)) }) else { throw GalleryError.access }
+            let members = await localIDs(rules.source)
+            guard members?.contains(local.id) != false,
+                  PHPhotoLibrary.authorizationStatus(for: .readWrite) == store.status,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [local.id], options: nil).firstObject,
+                  !asset.isHidden else { throw GalleryError.access }
+            result = GalleryItem(local: local)
+        }
+        guard route.fingerprint == ReplicaState.digest(result.revision), UserDefaults.standard.bool(forKey: "widget.photos.enabled"),
+              filter.accepts(result, scope: store.visibleScope), filter.source == rules.source else { throw GalleryError.access }
+        return result
+    }
+
+    static func clearNAS() {
+        guard filter.scope != nil else { return }
+        generation = UUID()
+        TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
+        if let root = PhotoCard.root { try? FileManager.default.removeItem(at: root) }
+        try? FileManager.default.removeItem(at: routeFile)
+        reload()
+    }
+
+    static func reload() {
+        WidgetCenter.shared.reloadTimelines(ofKind: "LuminaHistory")
+        WidgetCenter.shared.reloadTimelines(ofKind: "LuminaChoice")
+    }
+
+    static func update(_ store: GalleryStore, enabled: Bool) async throws {
+        let ticket = UUID()
+        generation = ticket
+        let rules = filter
+        let scope = store.visibleScope
+        let fm = FileManager.default
+        try Task.checkCancellation()
+        TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
+        defer { reload() }
+        if !enabled { try? fm.removeItem(at: routeFile) }
+        guard let root = PhotoCard.root else {
+            if enabled { throw TransferError.unavailable }
+            return
+        }
+        try Task.checkCancellation()
+        if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
+        else if !enabled { return }
+        guard enabled else { return }
+        let candidates: [GalleryItem]
+        let title: String
+        let expires: Date?
+        if rules.query != nil {
+            guard let api = store.api, scope == rules.scope, !store.offline,
+                  api.session.expires > Date() else { throw GalleryError.access }
+            if let person = rules.person {
+                guard store.discovery.people.contains(where: { $0.id == "person\(person)" }) else { throw GalleryError.access }
+            } else if let album = rules.album {
+                guard store.albums.contains(where: { $0.id == "a\(album)" && !$0.locked }) else { throw GalleryError.access }
+            }
+            candidates = try await api.widgetPhotos(rules: rules)
+            try Task.checkCancellation()
+            title = rules.person == nil ? "相册精选" : "人物精选"
+            expires = api.session.expires
+        } else {
+            guard store.canRead else { throw GalleryError.access }
+            let members = await localIDs(rules.source)
+            candidates = await Task.detached(priority: .utility) { [photos = store.local] in
+                photos.compactMap { members?.contains($0.id) == false ? nil : GalleryItem(local: $0) }
+            }.value
+            title = members == nil ? "随机精选" : "相册精选"
+            expires = nil
+        }
+        let picks = await Task.detached(priority: .utility) {
+            let calendar = Calendar.current
+            let all = candidates.filter { rules.accepts($0, scope: scope) }
+            let dates = Dictionary(grouping: all) {
+                calendar.component(.month, from: $0.date) * 100 + calendar.component(.day, from: $0.date)
+            }
+            var output = [(Date, GalleryItem, Bool)]()
+            let examples = all.shuffled()
+            for i in 0..<7 {
+                guard let date = calendar.date(byAdding: .day, value: i, to: Date()) else { continue }
+                let key = calendar.component(.month, from: date) * 100 + calendar.component(.day, from: date)
+                let pastYears = (dates[key] ?? []).filter {
+                    calendar.component(.year, from: $0.date) < calendar.component(.year, from: date)
+                }.shuffled()
+                for item in pastYears.prefix(4) {
+                    output.append((date, item, true))
+                }
+                if !examples.isEmpty {
+                    let firstIdx = (i * 2) % examples.count
+                    output.append((date, examples[firstIdx], false))
+                    if examples.count > 1 {
+                        let secondIdx = (i * 2 + 1) % examples.count
+                        if secondIdx != firstIdx {
+                            output.append((date, examples[secondIdx], false))
+                        }
+                    }
+                }
+            }
+            return output
+        }.value
+        var cards = [Bool: [PhotoCard]]()
+        var registry = routes().filter { $0.source == rules.source && $0.expires > Date() }
+        var rendered = [String: Data]()
+        for (day, item, history) in picks {
+            try Task.checkCancellation()
+            guard ticket == generation, scope == store.visibleScope else { return }
+            if let expires, Calendar.current.startOfDay(for: day) >= expires { continue }
+            if rendered[item.id] == nil {
+                let image: UIImage?
+                if let p = item.local { image = await PhoneMedia.image(id: p.id, large: false, cover: true) }
+                else if let api = store.api, let remote = item.remote {
+                    image = UIImage(data: try await api.thumbnail(remote, large: true))
+                } else { continue }
+                guard let image, let thumb = await image.byPreparingThumbnail(ofSize: CGSize(width: 600, height: 600)),
+                      let jpeg = thumb.jpegData(compressionQuality: 0.78) else { continue }
+                rendered[item.id] = jpeg
+            }
+            guard let data = rendered[item.id] else { continue }
+            let label = history ? "\(Calendar.current.component(.year,from:item.date)) 年的今天" : title
+            let routeExpiry = history
+                ? min(expires ?? .distantFuture, day.addingTimeInterval(2 * 86400))
+                : min(expires ?? .distantFuture, Date().addingTimeInterval(8 * 86400))
+            let route = WidgetFilter.Route(token: UUID(), id: item.id, scope: item.remote == nil ? nil : scope,
+                                          source: rules.source, expires: routeExpiry,
+                                          fingerprint: ReplicaState.digest(item.revision))
+            registry.append(route)
+            cards[history, default: []].append(PhotoCard(day: day, title: label, data: data, token: route.token, expires: expires))
+        }
+        try Task.checkCancellation()
+        guard ticket == generation, scope == store.visibleScope,
+              UserDefaults.standard.bool(forKey: "widget.photos.enabled") else { return }
+        if let expires, expires <= Date() || expires != store.api?.session.expires { throw GalleryError.access }
+        try fm.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(Array(registry.suffix(224))).write(to: routeFile, options: [.atomic, .completeFileProtection])
+        guard !cards.isEmpty else { throw GalleryError.emptyCollection }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var dir = root
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try dir.setResourceValues(flags)
+        for (key, batch) in cards {
+            try PropertyListEncoder().encode(batch).write(to: root.appending(path: key ? "history" : "random"),
+                                                        options: [.atomic, .completeFileProtection])
+        }
+        TransferSnapshot.defaults?.set(0, forKey: PhotoCard.cycleKey(true))
+        TransferSnapshot.defaults?.set(0, forKey: PhotoCard.cycleKey(false))
+        TransferSnapshot.defaults?.set(true, forKey: PhotoCard.enabledKey)
+    }
+}
+
+struct WidgetExclusion: View {
+    @Environment(GalleryStore.self) private var store
+    @AppStorage("widget.photos.version") private var version = 0
+    let item: GalleryItem
+    var body: some View {
+        let _ = version
+        let keys = WidgetFilter.keys(item, scope: store.visibleScope)
+        let excluded = !DailyCards.filter.excluded.isDisjoint(with: keys)
+        Button(excluded ? "允许小组件展示" : "从小组件排除", systemImage: excluded ? "eye" : "eye.slash") {
+            DailyCards.toggle(item, scope: store.visibleScope)
+        }
+    }
+}
+
+struct PhotoWidgetSettings: View {
+    @AppStorage("widget.photos.enabled") private var enabled = false
+    @AppStorage("widget.photos.version") private var version = 0
+    @AppStorage("widget.source") private var source = ""
+    @AppStorage("widget.noScreenshots") private var screenshots = true
+    @Environment(GalleryStore.self) private var store
+    @State private var resetting = false
+    private var options: [(String, String)] {
+        var result = [("", "本机图库")]
+        result += store.localAlbums.compactMap { link in
+            link.localID.map { ("album:" + $0, "相册 · " + link.title) }
+        }
+        if let scope = store.visibleScope {
+            result += store.albums.filter { !$0.locked }.compactMap { link in
+                link.filter["albumId"].map { ("nasAlbum:\(scope.uuidString):\($0)", "NAS 相册 · " + link.title) }
+            }
+            result += store.discovery.people.compactMap { link in
+                link.filter["personId"].map { ("person:\(scope.uuidString):\($0)", "人物 · " + link.title) }
+            }
+        }
+        if !result.contains(where: { $0.0 == source }) { result.append((source, "来源暂不可用")) }
+        return result
+    }
+
+    var body: some View {
+        Section {
+            Toggle("桌面照片小组件", isOn: $enabled).disabled(!store.canRead && store.api == nil && !enabled)
+            if enabled {
+                Picker("选片范围", selection: $source) {
+                    ForEach(options, id: \.0) { pair in Text(pair.1).tag(pair.0) }
+                }
+                Toggle("排除截图", isOn: $screenshots)
+                Button("重新挑选照片") { version += 1 }
+                if !DailyCards.filter.excluded.isEmpty {
+                    Button("清空小组件排除名单") { resetting = true }
+                }
+            }
+            if let error = store.widgetIssue { Text(error).font(.footnote) }
+        } header: {
+            Text("往年今日与随机精选")
+        } footer: {
+            Text("在照片详情的「更多」中可单独排除照片。启用后会生成未来七天的桌面缩略图，选择 NAS 相册或人物时会从当前 NAS 读取。点击小组件可打开照片。关闭后清除共享缩略图，系统刷新可能延迟。")
+        }
+        .onChange(of: source) { _, _ in version += 1 }
+        .onChange(of: screenshots) { _, _ in version += 1 }
+        .confirmationDialog("允许小组件重新展示所有曾单独排除的照片？", isPresented: $resetting, titleVisibility: .visible) {
+            Button("清空名单", role: .destructive) {
+                UserDefaults.standard.removeObject(forKey: "widget.excluded")
+                version += 1
+            }
+        }
+    }
+}
+
+struct WidgetNavigation: ViewModifier {
+    let store: GalleryStore
+    let enabled: Bool
+    let version: Int
+    @State private var incoming: URL?
+    @State private var selection: ViewerSelection?
+    @State private var missing = false
+    private var sourceRevision: String {
+        guard enabled, DailyCards.filter.scope != nil else { return "" }
+        return "\(store.discovery.people.count)-\(store.albums.count)-\(store.loadingRemote)-\(store.api?.session.expires.timeIntervalSince1970 ?? 0)"
+    }
+    func body(content: Content) -> some View {
+        content
+            .onOpenURL { url in if url.scheme == "luminagallery", url.host == "card" { incoming = url } }
+            .task(id: "\(incoming?.absoluteString ?? "")-\(store.localReady)") {
+                guard store.localReady, let url = incoming else { return }
+                do {
+                    let item = try await DailyCards.resolve(url, store: store)
+                    try Task.checkCancellation()
+                    selection = ViewerSelection(id: item.id, items: [item], index: 0)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    missing = true
+                }
+                incoming = nil
+            }
+            .fullScreenCover(item: $selection) { choice in GalleryViewer(selection: choice, moved: { _ in }) }
+            .onChange(of: store.visibleScope) { _, _ in selection = nil }
+            .onChange(of: store.status) { _, _ in selection = nil }
+            .alert("照片暂时无法打开", isPresented: $missing) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text("照片可能已移除、被排除或不再可见。请在「我的」更新小组件。") }
+            .task(id: "\(enabled)-\(version)-\(store.localReady)-\(store.localGeneration)-\(store.canRead)-\(store.visibleScope?.uuidString ?? "")-\(sourceRevision)") {
+                guard store.localReady || !enabled else { return }
+                if enabled && DailyCards.filter.scope != nil && store.loadingRemote { return }
+                do {
+                    try await DailyCards.update(store, enabled: enabled)
+                    if !Task.isCancelled { store.widgetIssue = nil }
+                } catch GalleryError.emptyCollection { store.widgetIssue = "所选范围内没有可展示的照片。" }
+                catch GalleryError.access { if !Task.isCancelled { store.widgetIssue = "选片来源暂不可用，请检查照片权限或 NAS 账号。" } }
+                catch { if !Task.isCancelled { store.widgetIssue = "无法更新照片组件，请检查 App Group 签名和照片权限。" } }
+            }
+    }
+}

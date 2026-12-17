@@ -1,0 +1,347 @@
+import AVFoundation
+import Network
+import SwiftUI
+
+@MainActor @Observable
+final class LANPhotoBrowser {
+    struct DiscoveredServer: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let address: String
+    }
+
+    private(set) var servers = [DiscoveredServer]()
+    private(set) var scanning = false
+    private var browser: NWBrowser?
+    private var resolvers = [String: NetService]()
+    private var delegates = [String: ResolverDelegate]()
+
+    private final class ResolverDelegate: NSObject, NetServiceDelegate, @unchecked Sendable {
+        let onResolve: @Sendable (String, String, Int) -> Void
+        init(onResolve: @escaping @Sendable (String, String, Int) -> Void) { self.onResolve = onResolve }
+        func netServiceDidResolveAddress(_ sender: NetService) {
+            guard let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+                  !host.isEmpty, sender.port > 0 else { return }
+            onResolve(sender.name, host, sender.port)
+        }
+    }
+
+    func start() {
+        stop()
+        scanning = true
+        let params = NWParameters()
+        params.includePeerToPeer = false
+        let bonjour = NWBrowser(for: .bonjourWithTXTRecord(type: "_https._tcp", domain: "local."), using: params)
+        bonjour.browseResultsChangedHandler = { [weak self] results, _ in
+            var matches = [(name: String, type: String, domain: String)]()
+            for result in results {
+                guard case .service(let name, let type, let domain, _) = result.endpoint else { continue }
+                var isLumina = name.localizedCaseInsensitiveContains("lumina") || name.contains("相册")
+                if case .bonjour(let record) = result.metadata,
+                   let entry = record.getEntry(for: "app"),
+                   case .string(let val) = entry, val == "lumina-photo" {
+                    isLumina = true
+                }
+                if isLumina { matches.append((name, type, domain)) }
+            }
+            Task { @MainActor [weak self] in
+                self?.resolve(matches)
+            }
+        }
+        bonjour.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                Task { @MainActor [weak self] in self?.scanning = false }
+            }
+        }
+        browser = bonjour
+        bonjour.start(queue: DispatchQueue(label: "Lumina.lan.discovery"))
+    }
+
+    func stop() {
+        browser?.cancel()
+        browser = nil
+        for service in resolvers.values { service.stop() }
+        resolvers.removeAll()
+        delegates.removeAll()
+        scanning = false
+    }
+
+    private func resolve(_ matches: [(name: String, type: String, domain: String)]) {
+        let keys = Set(matches.map { "\($0.name)|\($0.domain)" })
+        servers.removeAll { !keys.contains($0.id) }
+        for (key, service) in resolvers where !keys.contains(key) {
+            service.stop()
+            resolvers.removeValue(forKey: key)
+            delegates.removeValue(forKey: key)
+        }
+        for match in matches {
+            let key = "\(match.name)|\(match.domain)"
+            guard resolvers[key] == nil else { continue }
+            let service = NetService(domain: match.domain, type: match.type, name: match.name)
+            let delegate = ResolverDelegate { [weak self] name, host, port in
+                let suffix = port == 443 ? "" : ":\(port)"
+                let origin = "https://\(host)\(suffix)"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let item = DiscoveredServer(id: key, name: name, address: origin)
+                    if let idx = self.servers.firstIndex(where: { $0.id == key }) {
+                        self.servers[idx] = item
+                    } else {
+                        self.servers.append(item)
+                    }
+                }
+            }
+            service.delegate = delegate
+            resolvers[key] = service
+            delegates[key] = delegate
+            service.resolve(withTimeout: 6)
+        }
+    }
+}
+
+private struct NASQRScanSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onFound: (String) -> Void
+    @State private var feedback = ""
+
+    private var cameraAvailable: Bool {
+        AVCaptureDevice.default(for: .video) != nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if cameraAvailable {
+                    QRScannerView { code in
+                        if let origin = GallerySession.parseScannedOrigin(code) {
+                            onFound(origin)
+                            dismiss()
+                        } else {
+                            feedback = "未识别到有效的 HTTPS 相册地址，请扫描 Lumina 网页端局域网访问或配对二维码。"
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: 360)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal)
+                } else {
+                    ContentUnavailableView("当前设备无可用相机", systemImage: "qrcode.viewfinder",
+                        description: Text("请手动输入 HTTPS 地址，或从局域网发现列表选择。"))
+                }
+                Text(feedback.isEmpty ? "对准网页相册「局域网访问」或「手机备份配对」二维码即可自动填入地址。" : feedback)
+                    .font(.footnote).foregroundStyle(feedback.isEmpty ? Color.secondary : Color.orange)
+                    .multilineTextAlignment(.center).padding(.horizontal)
+                Spacer()
+            }
+            .padding(.top)
+            .navigationTitle("扫码填入 NAS 地址").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+    }
+}
+
+struct NetworkSettingsButton: View {
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        Button("打开本应用设置", systemImage: "gearshape") {
+            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+        }.buttonStyle(.borderless)
+    }
+}
+
+struct NASManager: View {
+    @Environment(GalleryStore.self) private var store
+    @State private var address = ""
+    @State private var username = ""
+    @State private var passcode = ""
+    @State private var forgetting: GallerySession?
+    @State private var changing: GallerySession?
+    @State private var scanningQR = false
+    @State private var discovery = LANPhotoBrowser()
+    @AppStorage(CredentialStore.endpointKey) private var receiver = ""
+    @AppStorage("gallery.address") private var currentAddress = ""
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            devices.onChange(of: store.visibleScope) { _, _ in
+                if let api = store.api { currentAddress = api.session.origin.absoluteString }
+                proxy.scrollTo("nas.summary", anchor: .top)
+            }
+            .sheet(isPresented: $scanningQR) {
+                NASQRScanSheet { origin in address = origin }
+            }
+            .onAppear { discovery.start() }
+            .onDisappear { discovery.stop() }
+        }
+    }
+
+    private var devices: some View {
+        List {
+            Section { ConnectionSummary().id("nas.summary") }
+            if !store.profiles.sessions.isEmpty {
+                Section {
+                    ForEach(store.profiles.sessions, id: \.scope) { session in
+                        NASDevice(session: session, forget: { forgetting = session }, change: { changing = session })
+                    }
+                } header: { Text("已登录的设备") } footer: {
+                    Text("切换时保留各自的下载队列和离线相册。退出会移除该账号的离线内容、最近记录和回忆草稿。")
+                }
+            }
+            if !discovery.servers.isEmpty {
+                Section("局域网发现的 Lumina 相册") {
+                    ForEach(discovery.servers) { item in
+                        Button {
+                            address = item.address
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name).font(.headline).foregroundStyle(.primary)
+                                    Text(item.address).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("填入").font(.subheadline.weight(.medium))
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
+                HStack(spacing: 8) {
+                    TextField("https://photos.example.com", text: $address)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button { scanningQR = true } label: {
+                        Image(systemName: "qrcode.viewfinder").font(.title3)
+                    }.buttonStyle(.borderless).accessibilityLabel("扫码填入地址")
+                }
+                if address.isEmpty, let receiverOrigin = GallerySession.parseScannedOrigin(receiver) {
+                    Button("使用已配对主机：\(receiverOrigin)", systemImage: "arrow.turn.down.right") {
+                        address = receiverOrigin
+                    }.font(.footnote)
+                }
+                TextField("相册账号", text: $username)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.username)
+                SecureField("相册密码", text: $passcode).textContentType(.password)
+                Button {
+                    let password = passcode
+                    passcode = ""
+                    Task {
+                        await store.login(address: address, username: username, passcode: password)
+                        if store.message == nil { address = ""; username = "" }
+                    }
+                } label: {
+                    if store.signingIn { ProgressView() } else { Label("登录并切换", systemImage: "plus.circle") }
+                }.disabled(address.isEmpty || passcode.isEmpty || store.signingIn)
+                if let message = store.message {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    if TransferRules.isPermissionHint(message) { NetworkSettingsButton() }
+                }
+            } header: { Text(store.api == nil ? "登录 NAS 相册" : "添加 NAS") } footer: {
+                Text("支持手动输入 HTTPS 地址、扫描网页端二维码，或从上方局域网自动发现列表点选。切换相册不会变更「备份」中配对的接收端。")
+            }
+        }
+        .navigationTitle("NAS 管理")
+        .onAppear { if store.api == nil && address.isEmpty { address = currentAddress } }
+        .alert("切换浏览的图库？",
+            isPresented: Binding(get: { changing != nil }, set: { if !$0 { changing = nil } }),
+            presenting: changing) { session in
+            Button("浏览 \(session.displayName)") { Task { await store.selectProfile(session) } }
+            Button("取消", role: .cancel) {}
+        } message: { session in
+            Text("切换到 \(session.origin.absoluteString)，备份接收端保持不变（\(ConnectionSummary.destination(receiver))）。")
+        }
+        .confirmationDialog("退出此账号并移除它的离线内容、最近记录和回忆草稿？",
+            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+            titleVisibility: .visible, presenting: forgetting) { session in
+            Button("退出 \(session.displayName)", role: .destructive) { Task { await store.forget(session) } }
+        } message: { session in Text(session.origin.absoluteString) }
+    }
+}
+
+private struct NASDevice: View {
+    private struct Info: Decodable {
+        struct Stats: Decodable { let totalMedia: Int, totalBytes: Int64 }
+        let version: String, diskLevel: String, stats: Stats
+    }
+    private struct Capacity: Decodable { let total: Int64?, free: Int64? }
+    @Environment(GalleryStore.self) private var store
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let session: GallerySession
+    let forget: () -> Void
+    let change: () -> Void
+    @State private var info: Info?
+    @State private var capacity: Capacity?
+    @State private var diagnostic: String?
+    @State private var checking = false
+    private var current: Bool { store.visibleScope == session.scope }
+    private var last: Date? {
+        store.lastLibraryUpdate[session.scope] ?? UserDefaults.standard.object(forKey: "library.update." + session.scope.uuidString) as? Date
+    }
+    private func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "externaldrive.fill").foregroundStyle(.tint)
+                Text(session.displayName).font(.headline)
+                Spacer()
+                if current { Label("当前", systemImage: "checkmark.circle.fill").foregroundStyle(.tint) }
+            }
+            Text(session.origin.absoluteString).font(.subheadline).foregroundStyle(.secondary)
+            LabeledContent("最近刷新图库", value: last?.formatted(date: .abbreviated, time: .shortened) ?? "尚未刷新")
+            let sync = UserDefaults.standard.object(forKey: "sync.last." + session.scope.uuidString) as? Date
+            LabeledContent("最近跨设备同步", value: sync?.formatted(date: .abbreviated, time: .shortened) ?? "尚未同步")
+            if let info {
+                LabeledContent("图库 · \(info.stats.totalMedia) 项", value: size(info.stats.totalBytes))
+                if let total = capacity?.total, let free = capacity?.free, total > 0 {
+                    ProgressView(value: Double(max(0, total - free)), total: Double(total)).tint(.teal)
+                    LabeledContent("NAS 数据卷可用", value: "\(size(free)) / \(size(total))")
+                } else { Text("当前服务未返回数据卷容量。").foregroundStyle(.secondary) }
+                if ["blocked","warning"].contains(info.diskLevel) {
+                    Label(info.diskLevel == "blocked" ? "空间不足，写入已暂停" : "存储空间偏低", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
+            ExpiryNotice(session: session)
+            if let diagnostic { Text(diagnostic).font(.footnote).foregroundStyle(.secondary) }
+            if checking { ProgressView("检查 HTTPS 连接与账号…") }
+            let actions = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout())
+            actions {
+                if !current { Button("切换", action: change) }
+                Button("连接诊断") { Task { await check() } }
+                if !typeSize.isAccessibilitySize { Spacer() }
+                Button("退出", role: .destructive, action: forget).tint(.red)
+            }.buttonStyle(.bordered).disabled(store.signingIn || checking)
+        }
+        .font(.subheadline).padding(.vertical, 5)
+        .task(id: current ? session.expires : nil) { if current { await check() } }
+    }
+
+    private func check() async {
+        guard !checking else { return }
+        checking = true
+        info = nil
+        capacity = nil
+        diagnostic = nil
+        defer { checking = false }
+        let api = GalleryAPI(session: session)
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            let status: Info = try await api.get("system/info")
+            try Task.checkCancellation()
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            info = status
+            diagnostic = "连接正常 · \(elapsed) 毫秒 · Lumina \(status.version)"
+            capacity = try? await api.get("mobile/capacity")
+        } catch let error where session.invalidated(by: error) {
+            diagnostic = "此登录已过期，请重新登录。"
+            await store.forget(session, expired: true)
+        } catch let error as URLError {
+            switch error.code {
+            case .cannotFindHost, .dnsLookupFailed: diagnostic = "无法解析地址，请核对主机名或 DNS。"
+            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .secureConnectionFailed:
+                diagnostic = "HTTPS 证书验证失败，请检查 NAS 证书与域名。"
+            case .notConnectedToInternet: diagnostic = "当前设备没有网络连接。"
+            default: diagnostic = "请检查网络和 NAS 服务。\(error.localizedDescription)"
+            }
+        } catch { if !Task.isCancelled { diagnostic = error.localizedDescription } }
+    }
+}
