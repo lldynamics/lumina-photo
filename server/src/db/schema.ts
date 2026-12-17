@@ -1,3 +1,4 @@
+import { initWallIndexes } from './wallOrder.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { reverseGeocodeOffline } from '../media/geocoder.js';
 import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js';
@@ -162,6 +163,7 @@ export function initSchema(db: DatabaseSync): void {
          media_type, width, height, day_bucket, estimated_period, month_bucket, library_id, folder_path);`);
     }
 
+    initWallIndexes(db);
     db.exec(`
       DROP INDEX IF EXISTS idx_media_period_geom_cover;
       DROP INDEX IF EXISTS idx_media_period_timeline;

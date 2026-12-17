@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { wallWindow } from '../db/wallWindow.js';
 import { parsePeriodKey } from '../dateEstimate.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
@@ -154,6 +155,27 @@ export function registerTimelineRoutes(
       gate.completedAt = Date.now();
     }
   }
+
+  app.get<{ Querystring: TimelineQuery & { order?: string; first?: string; last?: string; anchor?: string; revision?: string } }>(
+    '/api/timeline/wall', async (req, reply) => {
+      const { filter, lock } = scopedFilter(req);
+      if (lock) return sendLockedFolderReply(reply, lock);
+      reply.header('Cache-Control', 'private, no-store');
+      const { order = 'capture', first, last, anchor, revision } = req.query;
+      const limit = Number(req.query.limit ?? 256), offset = Number(req.query.offset ?? 0);
+      const valid = (key: string) => typeof key === 'string' && (/^\d{4}-\d{2}-\d{2}$/.test(key) || !!parsePeriodKey(key));
+      if ((order !== 'capture' && order !== 'added' && order !== 'modified') ||
+          !Number.isSafeInteger(limit) || limit < 1 || limit > 256 || !Number.isSafeInteger(offset) || offset < 0 ||
+          (anchor !== undefined && (!Number.isSafeInteger(Number(anchor)) || Number(anchor) < 1)) ||
+          ((first !== undefined || last !== undefined) && (!first || !last || !valid(first) || !valid(last) || first < last))) {
+        return reply.code(400).send({ error: '时间线参数无效' });
+      }
+      const tag = crypto.createHash('sha256').update(JSON.stringify([skeletonEpoch, filter, order,
+        catalogRevision(db, ['media', 'privacy', 'albums', 'tags', 'people', 'search'])])).digest('hex');
+      if (revision && revision !== tag) return reply.code(409).send({ error: '照片已变化，请刷新时间线' });
+      return { revision: tag, ...wallWindow(db, filter, order, first && last ? { first, last, limit, offset } : undefined, Number(anchor)) };
+    },
+  );
 
   app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string; groupBy?: string } }>(
     '/api/timeline/selection',

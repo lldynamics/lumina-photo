@@ -609,6 +609,9 @@ describe('Originals, curation, shares and paging', () => {
       legacy.exec(`DROP TRIGGER set_${table}_stable; DROP INDEX idx_${table}_stable; ALTER TABLE ${table} DROP COLUMN stable_id`);
     }
     legacy.exec(`DROP INDEX idx_media_period_cover;
+      DROP INDEX idx_media_wall_capture;
+      DROP INDEX idx_media_wall_modified;
+      DROP INDEX idx_media_wall_added;
       ALTER TABLE media DROP COLUMN estimated_period; ALTER TABLE media DROP COLUMN estimate_basis;
       ALTER TABLE media DROP COLUMN scan_date; ALTER TABLE media DROP COLUMN manual_location;
       ALTER TABLE media DROP COLUMN legacy_date_check; ALTER TABLE media DROP COLUMN live_split;

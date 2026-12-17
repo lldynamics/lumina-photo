@@ -201,6 +201,49 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
     await fsPromises.rm(rootDir, { recursive: true, force: true });
   });
 
+  it('scopes the mobile day index, anchors and bounded pages for every order', async () => {
+    const get = (q: string, cookie = viewerCookie) => app.inject({ method: 'GET', url: '/api/timeline/wall?' + q, headers: { cookie } });
+    for (const order of ['added', 'modified', 'capture']) {
+      const index = (await get(`order=${order}&anchor=${publicId}`)).json();
+      assert.equal(index.days.length, 1);
+      assert.equal(index.days[0].count, 1);
+      assert.equal(index.days[0].sample, publicId);
+      assert.equal(index.rank, 0);
+      const query = `order=${order}&first=${index.anchorDay}&last=${index.anchorDay}&limit=1`;
+      const page = (await get(query + '&revision=' + index.revision)).json();
+      assert.deepEqual(page.items.map((p: {id: number}) => p.id), [publicId]);
+      assert.equal(page.items[0].wallDay, index.anchorDay);
+      assert.equal(page.items[0].wallOrder, order);
+      assert.deepEqual((await get(query + '&offset=1')).json().items, []);
+      assert.equal((await get(query + '&revision=old')).statusCode, 409);
+    }
+    assert.equal((await get('anchor=' + lockedId)).json().anchorDay, undefined);
+    for (const q of ['limit=257', 'offset=-1', 'order=invalid', 'first=bad', 'anchor=0']) assert.equal((await get(q)).statusCode, 400);
+  });
+
+  it('keeps estimated periods separate and invalidates the previous wall window', async () => {
+    const get = (query: string) => app.inject({
+      method: 'GET', url: '/api/timeline/wall?' + query, headers: { cookie: viewerCookie },
+    });
+    db.exec('SAVEPOINT wall_archive');
+    try {
+      const before = (await get('')).json();
+      const stamp = '1984~1988~winter';
+      db.prepare('UPDATE media SET estimated_period=?, is_favorite=1 WHERE id=?').run(stamp, publicId);
+      assert.equal((await get('revision=' + before.revision)).statusCode, 409);
+      const index = (await get('favorite=1')).json();
+      assert.deepEqual(index.days, [{stamp, count: 1, sample: publicId}]);
+      const read = (await get(`favorite=1&first=${stamp}&last=${stamp}&revision=${index.revision}`)).json();
+      assert.equal(read.items[0].id, publicId);
+      assert.deepEqual(read.items[0].estimatedDate, { startYear: 1984, endYear: 1988, season: 'winter' });
+      assert.equal(read.items[0].wallDay, stamp);
+      const exact = before.days[0].stamp;
+      assert.deepEqual((await get(`first=${exact}&last=${exact}`)).json().items, []);
+    } finally {
+      db.exec('ROLLBACK TO wall_archive; RELEASE wall_archive');
+    }
+  });
+
   it('serves binary timeline skeleton matching buckets, supports fallback mode, and enforces locked/excluded/viewer isolation', async () => {
     // 1. Admin global skeleton excludes locked & excluded folders, includes publicId + lib2IdMedia
     const skelRes = await app.inject({
