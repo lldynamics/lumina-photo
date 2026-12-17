@@ -1041,6 +1041,9 @@ describe('Originals, curation, shares and paging', () => {
     const filename = 'Screenshot-family.jpg';
     await photo(path.join(dir, filename));
     const id = media(await register(dir), filename);
+    // Scanning schedules thumbnail generation without waiting for it. Drain it
+    // before removing the inputs, or a late preview can make reindexing succeed.
+    await scanner.processPendingThumbnails();
     const config = createConfig({ dataDir: path.join(root, 'data') });
     db.prepare('UPDATE media SET is_screenshot=1 WHERE id=?').run(id);
     db.prepare("INSERT INTO media_ai_state(media_id,ocr_done,face_done,ocr_text,updated_at) VALUES (?,1,1,'旧文字','now')").run(id);
@@ -1050,6 +1053,7 @@ describe('Originals, curation, shares and paging', () => {
     await fs.rename(path.join(dir, filename), path.join(root, filename));
     for (const cachePath of [getSmallThumbPath(config, id), getLargeThumbPath(config, id)]) {
       await fs.rm(cachePath, { force: true });
+      await assert.rejects(fs.stat(cachePath), { code: 'ENOENT' });
     }
     for (const task of ['face', 'ocr']) {
       await post('/api/ai/start', {task, reindex: true});
