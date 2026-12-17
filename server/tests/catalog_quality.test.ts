@@ -236,10 +236,15 @@ test('near-duplicate groups keep sampled-hash matches and motion pairs', async t
   assert.equal(findSimilarGroupsInLibrary(db).length, 0);
   db.exec("UPDATE media SET live_photo_rel_path=id || '.mov'");
   assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
-  db.exec("INSERT INTO live_fingerprints VALUES (1,'motion-first',0), (2,'motion-second',0)");
+  db.exec("INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES (1,'motion-first',0), (2,'motion-second',0)");
   assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
   db.exec("UPDATE live_fingerprints SET motion_hash='motion-first'");
   assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+  // Equal bytes may belong to separate on-disk revisions after a rescan.
+  db.exec("UPDATE live_fingerprints SET file_revision='scan-' || media_id");
+  assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+  db.exec("UPDATE live_fingerprints SET motion_hash='motion-second' WHERE media_id=2");
+  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
 });
 
 test('cancelling and restarting a queued AI task invokes only the new job', { timeout: 5000 }, async t => {
