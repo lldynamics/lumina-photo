@@ -1,0 +1,260 @@
+import {createHash, randomUUID} from 'node:crypto';
+import {constants} from 'node:fs';
+import {mkdir, lstat, realpath, link, unlink, rename, open, writeFile, copyFile, utimes} from 'node:fs/promises';
+import {basename, extname, join} from 'node:path';
+
+function sanitizeSegment(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 120);
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
+}
+
+function splitNameAndExt(rawName, fallbackExt) {
+  const safe = sanitizeSegment(basename(typeof rawName === 'string' ? rawName : ''), '');
+  if (!safe) return {stem: 'IMG', ext: fallbackExt};
+  const ext = extname(safe);
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  return {
+    stem: sanitizeSegment(stem, 'IMG'),
+    ext: ext && ext.length <= 12 ? ext : fallbackExt,
+  };
+}
+
+function defaultExtForRole(role) {
+  switch (role) {
+    case 'photo':
+    case 'live-photo':
+    case 'adjustment-base-photo':
+    case 'adjusted-photo': return '.heic';
+    case 'video':
+    case 'live-video':
+    case 'adjustment-base-video':
+    case 'adjustment-base-paired-video':
+    case 'adjusted-video': return '.mov';
+    case 'raw-photo': return '.dng';
+    case 'adjustment-data': return '.aae';
+    default: return '.bin';
+  }
+}
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const failed = (status, message) => Object.assign(new Error(message), {status});
+const uuid = /^[a-f0-9-]{36}$/;
+
+async function directory(parent, name, expectedDev) {
+  const dir = join(parent, name);
+  await mkdir(dir, {mode: 0o700}).catch(err => {
+    if (err.code !== 'EEXIST') throw err;
+  });
+  const info = await lstat(dir);
+  if (!info.isDirectory() || info.dev !== expectedDev || await realpath(dir) !== dir) {
+    throw failed(503, 'Export directory unavailable');
+  }
+  return dir;
+}
+
+async function atomicJSON(dir, name, value) {
+  const temp = join(dir, '.' + randomUUID() + '.tmp');
+  try {
+    await writeFile(temp, JSON.stringify(value), {flag:'wx', mode:0o600});
+    await rename(temp, join(dir, name));
+  } finally {
+    await unlink(temp).catch(() => {});
+  }
+}
+
+async function loadJSON(file) {
+  let handle;
+  try {
+    if (await realpath(file) !== file) throw failed(503, 'Unexpected receipt path');
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > 256 * 1024) throw failed(503, 'Unexpected receipt');
+    return JSON.parse(await handle.readFile('utf8'));
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  } finally { await handle?.close(); }
+}
+
+async function stableId(root) {
+  const file = join(root, '.transfer-server.json');
+  const current = await loadJSON(file);
+  if (current && uuid.test(current.id)) return current.id;
+  if (current) throw new Error('Invalid transfer server identity');
+  const id = randomUUID();
+  await writeFile(file, JSON.stringify({id}), {flag:'wx', mode:0o600});
+  return id;
+}
+
+function albumPaths(body) {
+  const raw = body.albumPaths ?? (body.albumName ? [body.albumName] : []);
+  if (!Array.isArray(raw) || raw.length > 256) throw failed(400, 'Invalid albums');
+  return [...new Set(raw.map(item => {
+    if (typeof item !== 'string' || item.length > 1024) throw failed(400, 'Invalid album');
+    const parts = item.split('/');
+    if (parts.length > 16) throw failed(400, 'Album too deep');
+    return parts.map(name => sanitizeSegment(name, '未命名相册')).join('/');
+  }))].sort();
+}
+
+function fileName(r, primary, base, stem, index, all) {
+  if (r === primary) return stem + base.ext;
+  const suffix = r.role === 'live-video' ? '' : '_' + r.role;
+  const count = all.slice(0, index).filter(x => x.role === r.role).length;
+  // Preserve the base as a sidecar, so the gallery never imports an editing
+  // intermediate as a separate photo or as the motion half of another asset.
+  const ext = splitNameAndExt(r.filename, defaultExtForRole(r.role)).ext;
+  return stem + suffix + (count ? '_' + (count + 1) : '') + ext +
+    (r.role.startsWith('adjustment-base-') ? '.lumina-base' : '');
+}
+
+// Publish each original from a temporary name without overwriting unrelated files.
+// The queue request is visible only after the complete set (including motion) is ready.
+async function publish(resources, manifest, root, digestFile, checkSpace) {
+  const primary = resources.find(r => ['photo', 'video', 'live-photo'].includes(r.role));
+  const base = splitNameAndExt(manifest.filename || primary.filename, defaultExtForRole(primary.role));
+  const when = manifest.createdAt && new Date(manifest.createdAt);
+  const folder = manifest.albumName ? [sanitizeSegment(manifest.albumName, 'iPhone')]
+    : when ? [String(when.getUTCFullYear()), String(when.getUTCMonth()+1).padStart(2,'0')] : ['Unsorted'];
+  let dir = root.dir;
+  for (const part of folder) dir = await directory(dir, part, root.dev);
+
+  for (let n = 1; n <= 999; n++) {
+    const stem = n === 1 ? base.stem : base.stem + '_' + n;
+    const names = resources.map((r, i) => fileName(r, primary, base, stem, i, resources));
+    const missing = [];
+    let collision = false;
+    for (const [i, name] of names.entries()) {
+      const dest = join(dir, name);
+      const entry = await lstat(dest).catch(err => {
+        if (err.code !== 'ENOENT') throw err;
+        return null;
+      });
+      if (!entry) missing.push(i);
+      else if (await digestFile(dest, resources[i].bytes, root.dev) !== resources[i].sha256) {
+        collision = true;
+        break;
+      }
+    }
+    if (collision) continue;
+    if (!(await checkSpace(root.dir, missing.reduce((acc, i) => acc + resources[i].bytes, 0)))) {
+      throw failed(507, 'Insufficient export storage');
+    }
+    for (const i of missing) {
+      const tmp = join(dir, '.lumina-export-' + randomUUID());
+      const r = resources[i];
+      try {
+        await copyFile(r.sourcePath, tmp, constants.COPYFILE_EXCL);
+        if (when) await utimes(tmp, when, when);
+        const dest = join(dir, names[i]);
+        try {
+          await link(tmp, dest);
+        } catch (err) {
+          if (err.code === 'EEXIST') {
+            if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export filename taken');
+          } else if (['EPERM','ENOTSUP','EOPNOTSUPP','ENOSYS'].includes(err.code)) {
+            // SMB shares may disallow hard links. The top-level export marker blocks scans.
+            await copyFile(tmp, dest, constants.COPYFILE_EXCL);
+            if (when) await utimes(dest, when, when);
+          } else throw err;
+        }
+      } finally { await unlink(tmp).catch(() => {}); }
+    }
+    return names.map(name => [...folder, name].join('/'));
+  }
+  throw failed(409, 'No free export name');
+}
+
+export async function createReceiptStore({primary, manifestsRoot, exportRoot, digestFile, checkSpace, syntheticOnly, targetLabel}) {
+  const serverId = await stableId(primary);
+  const targetId = digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
+  const queue = exportRoot && await directory(exportRoot.dir, '.lumina-transfer', exportRoot.dev);
+  const replies = queue && await directory(queue, 'acks', exportRoot.dev);
+  const read = receiptId => loadJSON(join(manifestsRoot, receiptId + '.json'));
+
+  async function status(manifest) {
+    if (!queue) return 'disabled';
+    const reply = await loadJSON(join(replies, manifest.requestFile));
+    if (reply?.requestId === manifest.requestId && reply.receiptId === manifest.receiptId &&
+      ['imported','duplicate','failed'].includes(reply.ingestStatus)) return reply.ingestStatus;
+    return 'pending';
+  }
+  async function summary(manifest) {
+    return {
+      ok:true, manifestStored:true, receiptId:manifest.receiptId, exportedPaths:manifest.exportedPaths,
+      ingestStatus:await status(manifest), committedAt:manifest.committedAt,
+    };
+  }
+
+  async function commit(body, sources, cleanupEligibleRoleSet, backupVerified) {
+    const paths = albumPaths(body);
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0,128) : '';
+    const deviceName = typeof body.deviceName === 'string' ? body.deviceName.trim().slice(0,120) : '';
+    const created = Number(body.mtimeMs) > 0 ? new Date(Number(body.mtimeMs)) : new Date(body.createdAt ?? NaN);
+    const createdAt = Number.isFinite(created.getTime()) ? created.toISOString() : null;
+    const resources = sources.map(({sha256,bytes,role,filename}) => ({
+      sha256,bytes,role,...(typeof filename === 'string' ? {filename:filename.slice(0,255)} : {}),
+    }));
+    const receiptId = digest([targetId, deviceId, resources.map(r => r.role + ':' + r.sha256).sort()]);
+    const prev = await read(receiptId);
+    const attrs = {
+      receiptId, targetId, deviceId, deviceName, albumPaths:paths, favorite:body.favorite === true,
+      filename:typeof body.filename === 'string' ? body.filename.slice(0,255) : null,
+      albumName:typeof body.albumName === 'string' ? body.albumName.slice(0,120) : paths[0]?.split('/').at(-1) || null,
+      createdAt, resources, cleanupEligibleRoleSet, syntheticOnly,
+      backupVerified: !syntheticOnly && backupVerified,
+    };
+    const fingerprint = digest(attrs);
+    const previousStatus = prev && await status(prev);
+    const settled = previousStatus === 'imported' || previousStatus === 'duplicate';
+    if (prev?.fingerprint === fingerprint && previousStatus !== 'failed' &&
+        (settled || !queue || await loadJSON(join(queue, prev.requestFile)))) {
+      return summary(prev);
+    }
+
+    const requestId = randomUUID();
+    const requestFile = receiptId + '-' + requestId + '.json';
+    const manifest = {...attrs, fingerprint, requestId, requestFile, committedAt:new Date().toISOString(), exportedPaths:[]};
+    const marker = exportRoot && join(exportRoot.dir, '.lumina-export-' + requestId);
+    if (marker) await writeFile(marker, receiptId, {flag:'wx',mode:0o600});
+    try {
+      if (queue) {
+        // Metadata-only updates target the already linked receipt. Never copy a
+        // second original just because the asset joined a different album.
+        if (settled || (previousStatus === 'pending' && await loadJSON(join(queue, prev.requestFile)))) {
+          const oldByKey = new Map(prev.resources.map((r,i) => [r.role + r.sha256, prev.exportedPaths[i]]));
+          manifest.exportedPaths = resources.map(r => oldByKey.get(r.role + r.sha256));
+        } else {
+          manifest.exportedPaths = await publish(sources, manifest, exportRoot, digestFile, checkSpace);
+        }
+        await atomicJSON(queue, requestFile, manifest);
+      }
+      await atomicJSON(manifestsRoot, receiptId + '.json', manifest);
+      return summary(manifest);
+    } finally {
+      if (marker) await unlink(marker).catch(() => {});
+    }
+  }
+
+  // Serialize only publication, not hashing or data transfers. This makes two
+  // concurrent commits select distinct stems and collapse retries atomically.
+  let publishing = Promise.resolve();
+  return {
+    serverId, targetId,
+    async get(receiptId) {
+      const manifest = await read(receiptId);
+      return manifest?.targetId === targetId ? summary(manifest) : null;
+    },
+    commit(...args) {
+      const result = publishing.then(() => commit(...args));
+      publishing = result.catch(() => {});
+      return result;
+    },
+  };
+}

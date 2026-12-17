@@ -49,7 +49,7 @@ function validRequest(name: string, req: Request): boolean {
     Array.isArray(req.albumPaths) && req.albumPaths.length <= 256 &&
     req.albumPaths.every(x => typeof x === 'string' && x.length <= 1024 && x.split('/').length <= 16 &&
       x.split('/').every(y => y && y.length <= 120 && y !== '.' && y !== '..' && !/[\u0000-\u001f\u007f]/.test(y))) &&
-    Array.isArray(req.resources) && req.resources.length > 0 && req.resources.length <= 6 &&
+    Array.isArray(req.resources) && req.resources.length > 0 && req.resources.length <= 8 &&
     req.resources.every(r => typeof r?.role === 'string' && hashFormat.test(r.sha256) && Number.isSafeInteger(r.bytes) && r.bytes > 0) &&
     req.resources.filter(r => primary.has(r.role)).length === 1 &&
     req.resources.filter(r => r.role === 'live-video').length === Number(req.resources.some(r => r.role === 'live-photo')) &&
@@ -163,7 +163,8 @@ function matchUnits(
   const matches: Match[] = [];
   const motion = req.resources.find(r => r.role === 'live-video');
   for (const [i, part] of req.resources.entries()) {
-    if (['live-video','adjustment-data','sidecar'].includes(part.role)) continue;
+    if (['live-video', 'adjustment-data', 'sidecar', 'adjustment-base-photo',
+      'adjustment-base-video', 'adjustment-base-paired-video'].includes(part.role)) continue;
     const rel = req.exportedPaths[i].normalize('NFC');
     const unit = units.get(rel);
     const key = part.role === 'live-photo' ? part.sha256 + ':' + motion!.sha256 : part.sha256;
