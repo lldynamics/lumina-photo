@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/lumina-policy.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+{
+  cat ios/tests/resource-policy-fixtures.swift
+  printf '\n'
+  awk '/^func resourcePlan\(/{active=1} /^@MainActor/{active=0} active' ios/LuminaTransfer.swift
+} > "$scratch/main.swift"
+xcrun swift -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" "$scratch/main.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+    ios/SharedInbox.swift ios/tests/share-inbox-fixtures.swift -o "$scratch/share-inbox"
+"$scratch/share-inbox"
+awk '/^struct CardSchedule:/{active=1} active' ios/TransferShared.swift > "$scratch/schedule"
+{ printf 'import Foundation\n'; cat "$scratch/schedule"; } > "$scratch/schedule.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+    "$scratch/schedule.swift" ios/tests/widget-fixtures.swift -o "$scratch/widget"
+"$scratch/widget"
+# Exercise the production selection, scheduler and queue code against controlled
+# PhotoKit visibility and a synthetic worker. Keep this host-only and offline.
+{
+    printf 'import Foundation\n'
+    awk '/^struct AssetReadCheck:/{on=1} /^struct NASClient:/{on=0} on' ios/LuminaTransfer.swift
+    printf 'extension UploadModel {\n'
+    awk '/^    nonisolated static func asset\(/{on=1} on{print} on&&/^    }$/{exit}' ios/LuminaTransfer.swift
+    awk '/^    private func connectedStatus\(/{on=1} /^    private var width:/{on=0} on' ios/CoreEngine.swift
+    printf '}\n'
+    awk '/^final class ChunkUploadActivity /{print "@MainActor";on=1} on{print} on&&/^}$/{exit}' ios/LuminaTransfer.swift
+    printf 'extension TransferAutomation {\n'
+    awk '/^    private func retryLater\(/{on=1} on{print} on&&/^    }$/{exit}' ios/TransferAutomation.swift
+    awk '/^    func enqueueAutomatic\(/{on=1} on{print} on&&/^    }$/{exit}' ios/TransferAutomation.swift
+    awk '/^    func runAutomatic\(/{on=1} /^    func publish\(/{on=0} on' ios/TransferAutomation.swift
+    printf '}\n'
+} > "$scratch/transfer.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+    ios/CoreQueue.swift ios/TransferPolicy.swift ios/tests/transfer-fixtures.swift "$scratch/transfer.swift" -o "$scratch/transfer"
+"$scratch/transfer" "$scratch"
+for check in queue automation; do
+    case "$check" in
+        queue) module=CoreQueue ;;
+        automation) module=TransferPolicy ;;
+    esac
+    xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+        "ios/$module.swift" "ios/tests/$check-fixtures.swift" -o "$scratch/$check"
+    "$scratch/$check" "$@"
+done
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+    ios/CoreQueue.swift ios/GalleryCore.swift ios/SearchConditions.swift ios/SpaceAdvice.swift ios/TravelPack.swift ios/FamilyBallot.swift ios/EditHistory.swift ios/PhotoRemoval.swift ios/StudioArchive.swift ios/GalleryOrganization.swift ios/WallTimeline.swift ios/tests/timeline-fixtures.swift ios/GalleryPlus.swift ios/Replica.swift ios/CityIndex.swift ios/GalleryIntelligence.swift ios/GalleryAPI.swift ios/OfflineStorage.swift ios/PhotoAdjustments.swift ios/PhotoHistogram.swift ios/VaultArchive.swift ios/tests/plus-fixtures.swift ios/tests/offline-fixtures.swift ios/tests/gallery-workflow-fixtures.swift ios/tests/photo-removal-fixtures.swift ios/tests/round4-fixtures.swift ios/tests/gallery-fixtures.swift -o "$scratch/gallery"
+"$scratch/gallery" "$@"
+sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-ios" -sdk "$sdk" -target arm64-apple-ios17.0 -typecheck ios/*.swift
+for target in Widget Share; do
+    xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-ios" \
+        -sdk "$sdk" -target arm64-apple-ios17.0 -typecheck -application-extension ios/TransferShared.swift "ios/$target/"*.swift
+done

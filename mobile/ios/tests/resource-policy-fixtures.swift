@@ -1,0 +1,62 @@
+import Photos
+import UniformTypeIdentifiers
+
+let plain = [(PHAssetResourceType.photo,UTType.heic)]
+precondition(resourcePlan(media:.image,live:false,resources:plain)?.first?.1=="photo")
+precondition(resourcePlan(media:.image,live:false,resources:plain + [(.fullSizePhoto,.jpeg),(.adjustmentData,.data)]) == nil)
+precondition(resourcePlan(media:.image,live:false,resources:plain + [(.alternatePhoto,.rawImage)]) == nil)
+precondition(resourcePlan(media:.image,live:false,resources:[(.photo,.rawImage)]) == nil)
+precondition(resourcePlan(media:.image,live:false,resources:[(.photo,.gif)]) == nil)
+let live = [(PHAssetResourceType.pairedVideo,UTType.quickTimeMovie),(.photo,.heic)]
+precondition(resourcePlan(media:.image,live:true,resources:live)?.map(\.0)==[1,0])
+precondition(resourcePlan(media:.image,live:true,resources:plain)==nil)
+precondition(resourcePlan(media:.image,live:true,resources:live + [(.adjustmentData,.data)])==nil)
+precondition(resourcePlan(media:.video,live:false,resources:[(.video,.mpeg4Movie)])?.first?.1=="video")
+precondition(resourcePlan(media:.video,live:false,resources:[(.video,.mpeg4Movie),(.fullSizeVideo,.mpeg4Movie)])==nil)
+// Extended backupResourcePlan: unedited exact sets allow cleanup; edited/RAW/GIF allow backup ONLY (cleanupAllowed == false)
+let exactPhoto = backupResourcePlan(media:.image,live:false,resources:plain)
+precondition(exactPhoto?.cleanupAllowed == true && exactPhoto?.entries.map(\.role) == ["photo"])
+let editedPhoto = backupResourcePlan(media:.image,live:false,resources:plain + [(.fullSizePhoto,.jpeg),(.adjustmentData,.data)])
+precondition(editedPhoto?.cleanupAllowed == false && editedPhoto?.entries.map(\.role) == ["photo","adjusted-photo","adjustment-data"])
+let rawPlusJpg = backupResourcePlan(media:.image,live:false,resources:plain + [(.alternatePhoto,.rawImage)])
+precondition(rawPlusJpg?.cleanupAllowed == false && rawPlusJpg?.entries.map(\.role) == ["photo","raw-photo"])
+let pureRaw = backupResourcePlan(media:.image,live:false,resources:[(.photo,.rawImage)])
+precondition(pureRaw?.cleanupAllowed == false && pureRaw?.entries.map(\.role) == ["photo"])
+let gifPhoto = backupResourcePlan(media:.image,live:false,resources:[(.photo,.gif)])
+precondition(gifPhoto?.cleanupAllowed == false && gifPhoto?.entries.map(\.role) == ["photo"])
+let editedLive = backupResourcePlan(media:.image,live:true,resources:live + [(.fullSizePhoto,.heic),(.fullSizePairedVideo,.quickTimeMovie),(.adjustmentData,.data)])
+precondition(editedLive?.cleanupAllowed == false && editedLive?.entries.count == 5)
+let brokenLive = backupResourcePlan(media:.image,live:true,resources:plain)
+precondition(brokenLive == nil)
+let editedVideo = backupResourcePlan(media:.video,live:false,resources:[(.video,.mpeg4Movie),(.fullSizeVideo,.mpeg4Movie),(.adjustmentData,.data)])
+precondition(editedVideo?.cleanupAllowed == false && editedVideo?.entries.map(\.role) == ["video","adjusted-video","adjustment-data"])
+let allLive = live + [(.fullSizePhoto, .heic), (.fullSizePairedVideo, .quickTimeMovie), (.adjustmentData, .data),
+                      (.adjustmentBasePhoto, .jpeg), (.adjustmentBasePairedVideo, .quickTimeMovie)]
+let completeLive = backupResourcePlan(media: .image, live: true, resources: allLive)
+precondition(completeLive?.cleanupAllowed == false && completeLive?.entries.map(\.index).sorted() == Array(0..<7))
+precondition(completeLive?.entries.suffix(2).map(\.role) == ["adjustment-base-photo", "adjustment-base-paired-video"])
+let allStill = plain + [(.fullSizePhoto, .jpeg), (.adjustmentData, .data), (.adjustmentBasePhoto, .jpeg)]
+let allMovie = [(PHAssetResourceType.video, UTType.mpeg4Movie), (.fullSizeVideo, .quickTimeMovie),
+                (.adjustmentData, .data), (.adjustmentBaseVideo, .quickTimeMovie)]
+for (type, items, base) in [(PHAssetMediaType.video, allMovie, "adjustment-base-video"), (.image, allStill, "adjustment-base-photo")] {
+    let complete = backupResourcePlan(media: type, live: false, resources: items)
+    precondition(complete?.entries.count == 4 && complete?.entries.last?.role == base && complete?.cleanupAllowed == false)
+}
+precondition(backupResourcePlan(media: .image, live: true, resources: allLive + [(.alternatePhoto, .rawImage)])?.entries.count == 8)
+precondition(backupResourcePlan(media: .image, live: false, resources: plain + [(.audio, .audio)]) == nil)
+precondition(backupResourcePlan(media: .image, live: false, resources: allStill + [(.adjustmentData, .data)]) == nil)
+precondition(backupResourcePlan(media: .image, live: true, resources: allLive + [(.alternatePhoto, .rawImage), (.audio, .audio)]) == nil)
+print("Complete resource inventory: edited photo 4/4, movie 4/4, Live 7/7, Live+RAW 8/8, unsupported sets blocked")
+// Pairing string parser checks
+let parsedUrl = parsePairingString("lumina://transfer?endpoint=https%3A%2F%2Fnas.local%3A18370&token=0123456789abcdef0123456789abcdef")
+precondition(parsedUrl?.endpoint == "https://nas.local:18370" && parsedUrl?.token.count == 32)
+let parsedJson = parsePairingString("{\"endpoint\":\"https://nas.home\",\"token\":\"0123456789abcdef0123456789abcdef\"}")
+precondition(parsedJson?.endpoint == "https://nas.home")
+precondition(parsePairingString("lumina://transfer?endpoint=http://insecure.local&token=0123456789abcdef0123456789abcdef") == nil)
+print("21 synthetic PhotoKit resource-policy & pairing cases passed")
+let galleryLink = "https://photos.test/?section=folderAlbum&libraryId=7&folderPath=Summer"
+let galleryToken = String(repeating: "A", count: 48)
+let transferPair = "lumina://transfer?endpoint=https%3A%2F%2Fnas.test&token=\(galleryToken)&gallery=https%3A%2F%2Fphotos.test%2F%3Fsection%3DfolderAlbum%26libraryId%3D7%26folderPath%3DSummer"
+precondition(parsePairingString(transferPair)?.gallery == galleryLink)
+precondition(parsePairingString("{\"endpoint\":\"https://nas.test\",\"token\":\"\(galleryToken)\",\"gallery\":\"\(galleryLink)\"}")?.gallery == galleryLink)
+print("2 gallery pairing checks passed")
