@@ -1,5 +1,5 @@
 import { periodKey, validateHistoricalDate } from '../dateEstimate.js';
-import { recheckTrashRestoreFile, trashMedia, verifyTrashRestoreFile } from '../media/trashIdentity.js';
+import { changedTrashVersion, recheckTrashRestoreFile, trashMedia, verifyTrashRestoreFile } from '../media/trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from '../media/libraryRoots.js';
 import fs from 'node:fs';
 import fsPromises, { type FileHandle } from 'node:fs/promises';
@@ -14,6 +14,7 @@ import {
   cloneMediaRow,
   getLibraryStats,
   getMediaDetail,
+  getMediaItemsByIds,
   getMediaFilePaths,
   getOnlineMediaFilePaths,
   recomputeOrganizedFlag,
@@ -81,6 +82,26 @@ import type {
   TrashRestoreIssue,
 } from '../types.js';
 
+type SelectionVersion = {
+  id: number; libraryId: number; filename: string; mediaType: string; fileSize: number; mtimeMs: number;
+  contentKey: string; sourceVersion?: string; deletedAt?: string | null;
+};
+type MediaBatch = Omit<BatchActionRequest, 'action'> & {
+  action: BatchActionRequest['action'] | 'trashChecked' | 'restoreChecked';
+  expected?: SelectionVersion[];
+};
+
+function validSelection(ids: number[] | 'all_trashed', versions: SelectionVersion[] | undefined, restore: boolean): versions is SelectionVersion[] {
+  if (!Array.isArray(ids) || !ids.length || ids.length > 128 || !Array.isArray(versions) ||
+      versions.length !== ids.length || new Set(ids).size !== ids.length) return false;
+  return versions.every((row, i) => row && row.id === ids[i] && Number.isSafeInteger(row.id) && row.id > 0 &&
+    Number.isSafeInteger(row.libraryId) && row.libraryId > 0 && Number.isSafeInteger(row.fileSize) && row.fileSize > 0 &&
+    Number.isFinite(row.mtimeMs) && typeof row.filename === 'string' && typeof row.mediaType === 'string' &&
+    typeof row.contentKey === 'string' && /^[a-f0-9]{64}(:[a-f0-9]{64})?$/.test(row.contentKey) &&
+    (row.sourceVersion === undefined || (typeof row.sourceVersion === 'string' && /^[a-f0-9]{64}$/.test(row.sourceVersion))) &&
+    (restore ? typeof row.deletedAt === 'string' && !!row.deletedAt : row.deletedAt == null));
+}
+
 function historicalDateUpdate(body: HistoricalDatePatch, useExactDate: boolean) {
   const sets: string[] = [];
   const params: Array<string | null> = [];
@@ -138,6 +159,7 @@ export function registerMediaRoutes(
   ai?: AiManager,
   mediaAccessStillCurrent?: (req: FastifyRequest, id: number, includeDeleted?: boolean) => boolean,
   filterStillAccessibleMediaIds?: (req: FastifyRequest, ids: number[], includeDeleted?: boolean) => Set<number>,
+  readCurrentUnlocks = getUnlockedFolderKeys,
 ): void {
   const assertCurrentAccess = (req: FastifyRequest, id: number, includeDeleted = false) => {
     if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id, includeDeleted)) {
@@ -494,13 +516,42 @@ export function registerMediaRoutes(
   const purgingIds = new Set<number>();
   let restoresInProgress = 0;
 
-  app.post<{ Body: BatchActionRequest }>('/api/media/batch', async (req, reply) => {
-    const body = req.body;
-    if (!body) return reply.code(400).send({ error: '请求参数不能为空' });
+  app.post<{ Body: MediaBatch }>('/api/media/batch', async (req, reply) => {
+    const input = req.body;
+    if (!input) return reply.code(400).send({ error: '请求参数不能为空' });
 
     const nowIso = new Date().toISOString();
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
+    // Distinct actions make older servers reject a checked write instead of ignoring preconditions.
+    const checked = input.action === 'trashChecked' || input.action === 'restoreChecked';
+    const restoreChecked = input.action === 'restoreChecked';
+    const body = { ...input, action: checked ? (restoreChecked ? 'restore' : 'trash') : input.action };
+    let verifySelection: (() => void) | undefined;
+    if (checked) {
+      const expected = input.expected;
+      if (!validSelection(input.mediaIds, expected, restoreChecked)) {
+        return reply.code(400).send({ error: '缺少完整的原件版本，请刷新后重新选择' });
+      }
+      const ids = expected.map(item => item.id);
+      verifySelection = () => {
+        const rows = getMediaItemsByIds(db, ids, {
+          allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
+          includeUnlockedForSync: true, trashedOnly: restoreChecked,
+        }, true);
+        if (rows.length !== ids.length) changedTrashVersion();
+        for (const [i, row] of rows.entries()) {
+          const saved = expected[i];
+          if (row.id !== saved.id || row.libraryId !== saved.libraryId || row.filename !== saved.filename ||
+              row.mediaType !== saved.mediaType || row.fileSize !== saved.fileSize || row.mtimeMs !== saved.mtimeMs ||
+              row.contentKey !== saved.contentKey || (row.deletedAt ?? null) !== (saved.deletedAt ?? null) ||
+              (saved.sourceVersion !== undefined && row.sourceVersion !== saved.sourceVersion)) changedTrashVersion();
+        }
+      };
+      verifySelection();
+    } else if (input.expected !== undefined) {
+      return reply.code(400).send({ error: '版本条件仅用于已核验的回收站操作' });
+    }
 
     if (
       body.action === 'restore' &&
@@ -577,6 +628,7 @@ export function registerMediaRoutes(
         }
         const restoredIds: number[] = [];
         withTransaction(db, () => {
+          verifySelection?.();
           const restore = db.prepare(
             `UPDATE media AS m SET deleted_at=NULL, missing_since=NULL, updated_at=?
              WHERE m.id=? AND m.library_id=? AND m.rel_path=? AND m.live_photo_rel_path IS ?
@@ -603,6 +655,7 @@ export function registerMediaRoutes(
             if (changes) restoredIds.push(toNumber(row.id));
             else skip(row, 'changed');
           }
+          if (verifySelection && restoredIds.length !== input.expected?.length) changedTrashVersion();
           if (restoredIds.length) {
             recomputeOrganizedFlag(db, restoredIds);
             reconcilePeopleIntegrity(db);
@@ -634,7 +687,8 @@ export function registerMediaRoutes(
     const mediaIdsJson = JSON.stringify(mediaIds);
     try {
       if (body.action === 'trash') {
-        affected = await trashMedia(db, mediaIds, nowIso, (id) => assertCurrentAccess(req, id));
+        if (verifySelection && mediaIds.length !== input.expected?.length) changedTrashVersion();
+        affected = await trashMedia(db, mediaIds, nowIso, (id) => assertCurrentAccess(req, id), verifySelection, scanner.recheckDigestMismatch);
       }
       withTransaction(db, () => {
         const bulkUpdateMedia = (setClause: string, ...args: Array<string | number>) => {

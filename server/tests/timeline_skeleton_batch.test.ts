@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +17,9 @@ import { getTimelineSkeleton, syncMediaFtsBatch } from '../src/db/queries.js';
 import { SkeletonReader } from '../src/db/skeletonReader.js';
 import { initSchema } from '../src/db/schema.js';
 import { exiftool } from '../src/media/metadata.js';
+import { fileRevision } from '../src/media/hash.js';
 import { ScanManager } from '../src/media/scanner.js';
+import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import {
   decodeThumbBatchBinary,
@@ -278,6 +282,194 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
     assert.equal((await read(String(publicId))).json().items[0].contentKey, digest);
     assert.equal((await read(String(publicId), '1')).json().items[0].contentKey, digest);
     assert.deepEqual(await fsPromises.readFile(file), before);
+  });
+
+  it('recovers a verified replacement with an identical filesystem stamp without inheriting earlier edits', async () => {
+    const file = path.join(lib1Dir, 'stamp-collision.tiff');
+    const time = new Date('2025-03-01T00:00:00Z');
+    const pixels = Buffer.alloc(320 * 320 * 3, 80);
+    const encode = () => sharp(pixels, { raw: { width: 320, height: 320, channels: 3 } })
+      .tiff({ compression: 'none', predictor: 'none' }).toBuffer();
+    const original = await encode();
+    pixels.fill(230, 101000, 175000);
+    const replacement = await encode();
+    assert.equal(original.length, replacement.length);
+    const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+    assert.notEqual(digest(original), digest(replacement));
+    await fsPromises.writeFile(file, replacement);
+    await fsPromises.utimes(file, time, time);
+    const stamp = fileRevision(await fsPromises.stat(file, { bigint: true }));
+    // A one-second file clock can report the same stamp after an in-place write.
+    // Recreate this catalog state deterministically, including on fine-grained volumes.
+    const id = Number(db.prepare(`INSERT INTO media (library_id, rel_path, folder_path, filename, ext, media_type,
+      mime_type, file_size, mtime_ms, taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at, indexed_file_revision)
+      SELECT library_id, 'stamp-collision.tiff', '', 'stamp-collision.tiff', 'tiff', 'photo', 'image/tiff', ?, ?,
+        taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at, ? FROM media WHERE id=?`)
+      .run(original.length, time.getTime(), stamp, publicId).lastInsertRowid);
+    const read = async (mode: string) => {
+      const res = await app.inject({ headers: { cookie: adminCookie }, url: '/api/timeline/items?ids=' + id + '&contentKey=' + mode });
+      assert.equal(res.statusCode, 200);
+      return res.json().items[0];
+    };
+    const sync = async () => (await app.inject({ headers: { cookie: adminCookie }, url: '/api/mobile/sync?after=0' })).json();
+    const record = { kind: 'adjust', item: id, revision: 0, mtime: time.getTime(), bytes: original.length,
+      payload: JSON.stringify({ turn: 0, exposure: 1.5, x: 0.5, y: 0.5, crop: 1, ratio: '原比例', filter: '原色' }) };
+    try {
+      const first = await read('1');
+      assert.ok(first.sourceVersion);
+      const change = { ...record, sourceVersion: first.sourceVersion };
+      const post = () => app.inject({ method: 'POST', url: '/api/mobile/sync', headers: { cookie: adminCookie }, payload: { changes: [change] } });
+      assert.equal((await post()).statusCode, 200);
+      db.prepare('UPDATE media SET full_hash=? WHERE id=?').run(digest(original), id);
+      const cached = await read('1');
+      assert.equal(cached.contentKey, digest(original));
+      assert.equal(cached.sourceVersion, first.sourceVersion);
+      assert.ok((await sync()).changes.some((c: { item: number }) => c.item === id));
+      assert.equal((await read('verify')).contentKey, undefined);
+      await scanner.queueLibraryScan(lib1Id, { changedPaths: [file] });
+      const current = await read('verify');
+      assert.equal(current.contentKey, digest(replacement));
+      assert.ok(current.sourceVersion);
+      assert.notEqual(current.sourceVersion, first.sourceVersion);
+      assert.equal((await read('1')).contentKey, current.contentKey);
+      assert.equal((await sync()).changes.some((c: { item: number }) => c.item === id), false);
+      assert.equal((await post()).statusCode, 409);
+      const trash = (expected: unknown) => app.inject({ method: 'POST', url: '/api/media/batch',
+        headers: { cookie: adminCookie }, payload: { action: 'trashChecked', mediaIds: [id], expected: [expected] } });
+      assert.equal((await trash(cached)).statusCode, 409);
+      assert.equal((await read('1')).id, id);
+      assert.equal((await trash(current)).statusCode, 200);
+      assert.deepEqual(await fsPromises.readFile(file), replacement);
+    } finally {
+      await scanner.processPendingThumbnails();
+      db.prepare('DELETE FROM media WHERE id=?').run(id);
+      await fsPromises.rm(file, { force: true });
+    }
+  });
+
+  it('rechecks the Live companion when its bytes no longer match an unchanged scan stamp', async () => {
+    const still = path.join(lib1Dir, 'stamp-live.jpg');
+    const motion = path.join(lib1Dir, 'stamp-live.mov');
+    try {
+      await sharp({ create: { width: 160, height: 120, channels: 3, background: '#314352' } }).jpeg().toFile(still);
+      await promisify(execFile)(FFMPEG_BIN, [
+        '-y', '-f', 'lavfi', '-i', 'color=c=purple:s=160x120:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', motion,
+      ]);
+      const scan = () => scanner.queueLibraryScan(lib1Id, { changedPaths: [still, motion] });
+      await scan();
+      const id = Number(db.prepare("SELECT id FROM media WHERE library_id=? AND rel_path='stamp-live.jpg'").get(lib1Id)?.id);
+      assert.ok(id);
+      const get = async (mode: string) => {
+        const result = await app.inject({ headers: { cookie: adminCookie }, url: '/api/timeline/items?ids=' + id + '&contentKey=' + mode });
+        assert.equal(result.statusCode, 200);
+        return result.json().items[0];
+      };
+      const original = await get('verify');
+      assert.ok(original.hasLivePhoto);
+      const hash = createHash('sha256').update(await fsPromises.readFile(motion)).digest('hex');
+      assert.equal(original.contentKey.split(':')[1], hash);
+      // Simulate an obsolete cached digest while retaining the original stat fields.
+      db.prepare('UPDATE live_fingerprints SET motion_hash=? WHERE media_id=?').run('0'.repeat(64), id);
+      const cached = await get('1');
+      assert.equal(cached.contentKey.split(':')[1], '0'.repeat(64));
+      const pending = await get('verify');
+      assert.equal(pending.contentKey, undefined);
+      assert.equal(pending.sourceVersion, undefined);
+      await scan();
+      const refreshed = await get('verify');
+      assert.equal(refreshed.contentKey, original.contentKey);
+      assert.ok(refreshed.sourceVersion);
+      assert.notEqual(refreshed.sourceVersion, cached.sourceVersion);
+      assert.equal((await get('1')).contentKey, refreshed.contentKey);
+    } finally {
+      await scanner.processPendingThumbnails();
+      db.prepare("DELETE FROM media WHERE library_id=? AND rel_path IN ('stamp-live.jpg','stamp-live.mov')").run(lib1Id);
+      await fsPromises.rm(still, { force: true });
+      await fsPromises.rm(motion, { force: true });
+    }
+  });
+
+  it('binds checked trash and restore to the confirmed version and rechecks bytes including the Live track', async () => {
+    const file = path.join(lib1Dir, 'checked-still.jpg');
+    await fsPromises.copyFile(path.join(lib1Dir, 'landscape.jpg'), file);
+    const revision = fileRevision(await fsPromises.stat(file, { bigint: true }));
+    const checkedId = Number(db.prepare(`INSERT INTO media (library_id, rel_path, folder_path, filename, ext, media_type,
+      mime_type, file_size, mtime_ms, taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at, indexed_file_revision)
+      SELECT library_id, 'checked-still.jpg', folder_path, 'checked-still.jpg', ext, media_type, mime_type, file_size, ?,
+        taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at, ? FROM media WHERE id=?`)
+      .run(Math.round((await fsPromises.stat(file)).mtimeMs), revision, publicId).lastInsertRowid);
+    const motionFile = path.join(lib1Dir, 'checked-motion.mov');
+    const before = await fsPromises.readFile(file);
+    const stat = await fsPromises.stat(file);
+    const read = async (mode = '1', trash = false) => {
+      const res = await app.inject({ headers: { cookie: adminCookie }, url: `/api/timeline/items?ids=${checkedId}&contentKey=${mode}${trash ? '&trashed=1' : ''}` });
+      assert.equal(res.statusCode, 200);
+      return res.json().items[0];
+    };
+    const send = (action: string, expected?: unknown[], mediaIds = [checkedId]) =>
+      app.inject({ method: 'POST', url: '/api/media/batch', headers: { cookie: adminCookie }, payload: { action, mediaIds, expected } });
+    try {
+      db.prepare('UPDATE media SET full_hash=NULL WHERE id=?').run(checkedId);
+      const initial = await read();
+      assert.equal(initial.contentKey, undefined);
+      assert.match(initial.sourceVersion, /^[a-f0-9]{64}$/);
+      const checked = await read('verify');
+      assert.equal(checked.sourceVersion, initial.sourceVersion);
+      assert.equal(checked.contentKey, createHash('sha256').update(before).digest('hex'));
+      assert.equal((await send('trashChecked')).statusCode, 400);
+      assert.equal((await send('trashChecked', [initial])).statusCode, 400);
+      assert.equal((await send('trashChecked', [checked], [checkedId, checkedId])).statusCode, 400);
+      for (const change of [{ contentKey: 'a'.repeat(64) }, { sourceVersion: 'b'.repeat(64) },
+        { libraryId: lib2Id }, { filename: 'other.jpg' }, { mtimeMs: 1 }, { fileSize: 1 }]) {
+        assert.equal((await send('trashChecked', [{ ...checked, ...change }])).statusCode, 409);
+      }
+      // Simulate a replacement that a cached digest and a size/mtime check would miss.
+      const replacement = Buffer.from(before);
+      replacement[10] ^= 1;
+      await fsPromises.writeFile(file, replacement);
+      await fsPromises.utimes(file, stat.atime, stat.mtime);
+      assert.equal((await send('trashChecked', [checked])).statusCode, 409);
+      assert.equal((await read()).id, checkedId);
+      // Finish the replacement scan before restoring A for the independent Live test.
+      // The file may be written twice within a single filesystem clock tick.
+      await scanner.queueLibraryScan(lib1Id, { changedPaths: [file] });
+      await scanner.processPendingThumbnails();
+      const replacementRow = await read('verify');
+      assert.equal(replacementRow.contentKey, createHash('sha256').update(replacement).digest('hex'));
+      assert.notEqual(replacementRow.sourceVersion, checked.sourceVersion);
+      await fsPromises.writeFile(file, before);
+      await fsPromises.utimes(file, stat.atime, stat.mtime);
+      assert.equal((await read('verify')).contentKey, undefined);
+      await scanner.queueLibraryScan(lib1Id, { changedPaths: [file] });
+      await scanner.processPendingThumbnails();
+      assert.equal((await read('verify')).contentKey, checked.contentKey);
+      const motion = Buffer.from('synthetic motion');
+      await fsPromises.writeFile(motionFile, motion);
+      db.prepare("UPDATE media SET live_photo_rel_path='checked-motion.mov', live_photo_size=? WHERE id=?").run(motion.length, checkedId);
+      db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES (?,?,0)')
+        .run(checkedId, createHash('sha256').update(motion).digest('hex'));
+      const live = await read();
+      assert.equal(live.contentKey, checked.contentKey + ':' + createHash('sha256').update(motion).digest('hex'));
+      assert.equal((await send('trashChecked', [checked])).statusCode, 409);
+      await fsPromises.writeFile(motionFile, Buffer.alloc(motion.length));
+      assert.equal((await send('trashChecked', [live])).statusCode, 409);
+      await fsPromises.writeFile(motionFile, motion);
+      const result = await send('trashChecked', [live]);
+      assert.equal(result.statusCode, 200, result.body);
+      assert.equal(result.json().affected, 1);
+      const deleted = await read('1', true);
+      assert.equal(deleted.contentKey, live.contentKey);
+      assert.equal((await send('restoreChecked', [{ ...deleted, deletedAt: 'stale' }])).statusCode, 409);
+      assert.equal((await read('1', true)).deletedAt, deleted.deletedAt);
+      const restored = await send('restoreChecked', [deleted]);
+      assert.equal(restored.statusCode, 200, restored.body);
+      assert.deepEqual(restored.json().restoredIds, [checkedId]);
+      assert.equal((await read()).contentKey, live.contentKey);
+    } finally {
+      db.prepare('DELETE FROM media WHERE id=?').run(checkedId);
+      await fsPromises.rm(file, { force: true });
+      await fsPromises.rm(motionFile, { force: true });
+    }
   });
 
   it('exposes complete content keys only on request and only for visible timeline items', async () => {

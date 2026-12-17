@@ -3,7 +3,7 @@ import { statSync, type BigIntStats } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { withTransaction, toNumber } from '../db/connection.js';
 import type { TrashRestoreIssue } from '../types.js';
-import { computeQuickHash, fileIdentity } from './hash.js';
+import { type DigestMismatch, computeQuickHash, fileIdentity } from './hash.js';
 import { rootAvailable } from './libraryRoots.js';
 import { resolveSafeMediaPath } from './osTrash.js';
 
@@ -27,6 +27,7 @@ export async function verifyTrashRestoreFile(root: string, rel: string, expected
   size: number | null;
   quickHash?: string | null;
   mtimeMs?: number;
+  onMismatch?: (expected: string, observed: BigIntStats) => void;
 }): Promise<VerifiedRestoreFile | RestoreCheckFailure> {
   try {
     const file = resolveSafeMediaPath(root, rel);
@@ -35,7 +36,11 @@ export async function verifyTrashRestoreFile(root: string, rel: string, expected
     const revision = stamp(before);
     if (expected.hash) {
       const actual = await fileIdentity(file);
-      if (actual.hash !== expected.hash || stamp(actual.stat) !== revision) return 'changed';
+      if (stamp(actual.stat) !== revision) return 'changed';
+      if (actual.hash !== expected.hash) {
+        expected.onMismatch?.(expected.hash, actual.stat);
+        return 'changed';
+      }
     } else if (expected.size !== null && Number(before.size) !== expected.size) {
       return 'changed';
     } else if (expected.quickHash) {
@@ -91,17 +96,41 @@ interface TrashCandidate {
   motion_hash: string | null;
 }
 
-export async function trashMedia(db: DatabaseSync, ids: number[], now: string, assertAccess?: (id: number) => void) {
+export function changedTrashVersion(): never {
+  throw Object.assign(new Error('原件或回收站记录已变化，请刷新后重新选择'), { statusCode: 409 });
+}
+
+export async function trashMedia(db: DatabaseSync, ids: number[], now: string, assertAccess?: (id: number) => void,
+  verifySelection?: () => void, onMismatch?: DigestMismatch) {
   const rows = db.prepare(`SELECT m.id,m.library_id,m.rel_path,m.file_size,m.mtime_ms,m.quick_hash,m.full_hash,
     m.live_photo_rel_path,m.live_photo_size,lf.motion_hash,l.root_path,l.root_identity
     FROM media m JOIN libraries l ON l.id=m.library_id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
     WHERE m.id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL`).all(JSON.stringify(ids)) as unknown as TrashCandidate[];
-  const snapshots: Array<{ row: TrashCandidate; primary: string | null; motion: string | null }> = [];
+  if (verifySelection && rows.length !== ids.length) changedTrashVersion();
+  const snapshots: Array<{ row: TrashCandidate; primary: string | null; motion: string | null; files: VerifiedRestoreFile[] }> = [];
   for (const row of rows) {
     assertAccess?.(row.id);
     const root = row.root_path;
     let primary = row.full_hash, motion = row.motion_hash;
-    if (rootAvailable(root, row.root_identity)) {
+    const files: VerifiedRestoreFile[] = [];
+    if (verifySelection) {
+      // Re-read both originals even if the index has a complete key. Check the stamps
+      // again inside the transaction after the last asynchronous file read.
+      if (!primary || !rootAvailable(root, row.root_identity)) changedTrashVersion();
+      const photo = await verifyTrashRestoreFile(root, row.rel_path, {
+        hash: primary, size: row.file_size, onMismatch: (hash, stat) => onMismatch?.(row.id, 'primary', hash, stat),
+      });
+      if (typeof photo === 'string') changedTrashVersion();
+      files.push(photo);
+      if (row.live_photo_rel_path) {
+        if (!motion) changedTrashVersion();
+        const companion = await verifyTrashRestoreFile(root, row.live_photo_rel_path, {
+          hash: motion, size: row.live_photo_size, onMismatch: (hash, stat) => onMismatch?.(row.id, 'motion', hash, stat),
+        });
+        if (typeof companion === 'string') changedTrashVersion();
+        files.push(companion);
+      }
+    } else if (rootAvailable(root, row.root_identity)) {
       if (!primary) {
         try {
           const file = resolveSafeMediaPath(root, row.rel_path);
@@ -117,19 +146,25 @@ export async function trashMedia(db: DatabaseSync, ids: number[], now: string, a
         } catch { /* The absent companion remains protected. */ }
       }
     }
-    snapshots.push({ row, primary, motion });
+    snapshots.push({ row, primary, motion, files });
   }
   return withTransaction(db, () => {
+    verifySelection?.();
+    const sameRoot = verifySelection && db.prepare('SELECT 1 FROM libraries WHERE id=? AND root_path=? AND root_identity IS ?');
     const mark = db.prepare(`UPDATE media SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL
       AND library_id=? AND rel_path=? AND file_size=? AND mtime_ms=? AND live_photo_rel_path IS ?`);
     const put = db.prepare('INSERT INTO trash_fingerprints(media_id,primary_hash,motion_hash,had_motion) VALUES(?,?,?,?)');
     let changed = 0;
-    for (const {row, primary, motion} of snapshots) {
+    for (const {row, primary, motion, files} of snapshots) {
       assertAccess?.(row.id);
+      if (sameRoot && (!sameRoot.get(row.library_id, row.root_path, row.root_identity) ||
+          !rootAvailable(row.root_path, row.root_identity) ||
+          files.some(file => recheckTrashRestoreFile(row.root_path, file)))) changedTrashVersion();
       if (!mark.run(now,now,row.id,row.library_id,row.rel_path,row.file_size,row.mtime_ms,row.live_photo_rel_path).changes) continue;
       put.run(row.id,primary,motion,Number(row.live_photo_rel_path != null));
       changed++;
     }
+    if (verifySelection && changed !== ids.length) changedTrashVersion();
     return changed;
   });
 }

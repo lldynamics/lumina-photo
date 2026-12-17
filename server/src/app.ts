@@ -420,7 +420,7 @@ export async function buildApp(
     const current = getCurrentAccessSnapshot(req, false);
     return current.sameAsInitial && unlockedAtDispatch.every(key => current.unlocked.has(key));
   }, importTargetStillCurrent);
-  registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds);
+  registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds, readCurrentUnlocks);
   registerAlbumRoutes(app, db);
   registerFamilyAlbums(app, db);
   registerMobileLibrary(app, db, cfg.dataDir);
