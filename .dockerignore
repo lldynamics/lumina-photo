@@ -1,5 +1,6 @@
 .git
 .github
+mobile/
 .lumina-build
 dist
 desktop
