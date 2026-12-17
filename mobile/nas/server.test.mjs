@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,stat,rm,unlink,symlink,readdir} from 'node:fs/promises';
+import {readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -121,6 +122,39 @@ test('an interrupted whole-file transfer is not verified; a full retry stores on
   assert.equal((await verify()).complete,true);
   assert.equal((await (await fetch(dest,{method:'PUT',headers,body:bytes})).json()).alreadyPresent,true);
   assert.deepEqual(await readdir(objects),[entry.sha256]);
+});
+
+test('upload responses wait for staging files to be removed on success and mismatch', async t => {
+  const pending = [];
+  const replies = [];
+  // Inspect at the instant the server writes headers, before network timing
+  // can hide an outstanding unlink. Nothing waits or polls after the reply.
+  const {send,p} = await transferFixture(t,false, (req,res) => {
+    const writeHead = res.writeHead;
+    t.mock.method(res, 'writeHead', function (status, ...args) {
+      replies.push(status);
+      const objects = readdirSync(join(p,'objects'));
+      pending.push(...objects.filter(name => name.startsWith('.incoming-')));
+      for (const id of readdirSync(join(p,'.chunks'))) {
+        const parts = readdirSync(join(p,'.chunks',id));
+        pending.push(...parts.filter(name => name.startsWith('.part-')));
+      }
+      return writeHead.call(this,status,...args);
+    });
+  });
+  const path = 'objects/'+resource(data).sha256;
+  assert.equal((await (await send(path,Buffer.alloc(data.length),{},'PUT')).json()).error,'content_mismatch');
+  assert.equal((await (await send(path,data,{},'PUT')).json()).stored,true);
+  const bytes = Buffer.alloc(64*1024,9);
+  const meta = {...resource(bytes,'video'),chunkSize:bytes.length};
+  const {uploadId} = await (await send('uploads',meta)).json();
+  const part = 'uploads/'+uploadId+'/0';
+  assert.equal((await (await send(part,bytes,{'X-Chunk-SHA256':'0'.repeat(64)},'PUT')).json()).error,'chunk_hash_mismatch');
+  assert.equal((await (await send(part,bytes,{},'PUT')).json()).ok,true);
+  assert.equal((await (await send('uploads/'+uploadId+'/complete',{})).json()).stored,true);
+  assert.deepEqual(replies,[422,201,201,422,200,201]);
+  assert.deepEqual(pending,[]);
+  assert.deepEqual(await readFile(join(p,'objects',meta.sha256)),bytes);
 });
 
 test('status endpoint, disk space 507 guard, and auth 429 rate limiting',async(t)=>{
@@ -274,13 +308,14 @@ test('backup-only edited/RAW roles never become cleanupEligible, and commit expo
   assert.ok(Math.abs(exportedStat.mtimeMs-takenMs)<2000,'exported file mtime must match capture timestamp');
 });
 
-async function transferFixture(t, exportEnabled = true) {
+async function transferFixture(t, exportEnabled = true, observeRequest) {
   const root = await mkdtemp(join(tmpdir(),'lumina-v2-'));
   t.after(() => rm(root,{recursive:true,force:true}));
   const p = join(root,'inbox'), b = join(root,'backup'), exp = join(root,'export');
   for (const dir of [p,join(b,'objects'),exp]) await mkdir(dir,{recursive:true});
   const connect = async (targetLabel = '') => {
     const s = await receiver({primary:p,backup:b,exportDir:exportEnabled ? exp : undefined,token,syntheticOnly:true,targetLabel});
+    if (observeRequest) s.prependListener('request', observeRequest);
     s.listen(0,'127.0.0.1');
     await once(s,'listening');
     t.after(() => {s.closeAllConnections();s.close();});

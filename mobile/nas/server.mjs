@@ -37,6 +37,22 @@ const json = (res, code, body) => {
   res.end(JSON.stringify(body));
 };
 
+// A reply permits an immediate retry or merge. Retire the request's temporary
+// paths first, including on digest mismatch, while its session is reserved.
+async function finishUpload(res, paths, store) {
+  let result;
+  try {
+    result = await store();
+  } finally {
+    const cleanup = await Promise.allSettled(paths.map(file => unlink(file)));
+    for (const entry of cleanup) {
+      // A completed part was already renamed into place.
+      if (entry.status === 'rejected' && entry.reason.code !== 'ENOENT') throw entry.reason;
+    }
+  }
+  return json(res, ...result);
+}
+
 async function digestFile(filePath, bytes, dev, recent, forMetadataOnly = false) {
   let handle;
   try {
@@ -382,10 +398,6 @@ export async function receiver({
     if (jobs>=8) {req.resume(); return json(res,503,{error:'busy'});}
     jobs++;
     let release;
-    // A client can immediately retry a failed part as soon as it receives
-    // the response. Only unique temporary files are cleaned after that point.
-    const unlock = () => { release?.(); release = null; };
-    res.once('finish', unlock);
     try {
       const url=new URL(req.url,'http://localhost');
 
@@ -554,19 +566,16 @@ export async function receiver({
             cb(null, chunk);
           },
         });
-        try {
+        return await finishUpload(res, [tmpPart, tmpPart + '.sha256'], async () => {
           await pipeline(req, counter, createWriteStream(tmpPart, {flags: 'wx', mode: 0o600}));
-          if (received !== expected) return json(res, 422, {error: 'chunk_length_mismatch'});
+          if (received !== expected) return [422, {error: 'chunk_length_mismatch'}];
           const sha256 = chunkHasher.digest('hex');
-          if (clientHash && clientHash !== sha256) return json(res,422,{error:'chunk_hash_mismatch'});
+          if (clientHash && clientHash !== sha256) return [422, {error:'chunk_hash_mismatch'}];
           await writeFile(tmpPart + '.sha256', sha256, {flag:'wx', mode:0o600});
           await rename(tmpPart, finalPart);
           await rename(tmpPart + '.sha256', finalPart + '.sha256');
-          return json(res, 200, {ok: true, index, receivedBytes: received, sha256});
-        } finally {
-          await unlink(tmpPart).catch(() => {});
-          await unlink(tmpPart + '.sha256').catch(() => {});
-        }
+          return [200, {ok: true, index, receivedBytes: received, sha256}];
+        });
       }
 
       // Chunked upload complete: POST /v1/uploads/:uploadId/complete
@@ -613,7 +622,7 @@ export async function receiver({
             }
           }
         }
-        try {
+        return await finishUpload(res, [temp], async () => {
           await pipeline(chunks(), createWriteStream(temp, {flags:'wx',mode:0o600}));
           if (totalWritten !== meta.bytes || hasher.digest('hex') !== meta.sha256) {
             const valid = await listValidChunks(sessionDir, meta, true);
@@ -622,21 +631,19 @@ export async function receiver({
               // disagrees. Do not resume an unrecoverable set indefinitely.
               await rm(sessionDir, {recursive:true, force:true});
             }
-            return json(res, 422, {error: 'content_mismatch'});
+            return [422, {error: 'content_mismatch'}];
           }
           try {
             await link(temp, dest);
           } catch (err) {
             if (err.code !== 'EEXIST') throw err;
             if (await digestFile(dest, meta.bytes, ps.dev) !== meta.sha256) {
-              return json(res, 409, {error: 'existing_object_needs_review'});
+              return [409, {error: 'existing_object_needs_review'}];
             }
           }
           await rm(sessionDir, {recursive: true, force: true});
-          return json(res, 201, {stored: true, alreadyPresent: false});
-        } finally {
-          await unlink(temp).catch(() => {});
-        }
+          return [201, {stored: true, alreadyPresent: false}];
+        });
       }
 
       // Cancel chunked upload: DELETE /v1/uploads/:uploadId
@@ -672,16 +679,16 @@ export async function receiver({
           bytes+=chunk.length; if(bytes>length) return callback(new Error('too large'));
           h.update(chunk); callback(null,chunk);
         }});
-        try {
+        return await finishUpload(res, [temp], async () => {
           await pipeline(req,t,createWriteStream(temp,{flags:'wx',mode:0o600}));
-          if (bytes!==length || h.digest('hex')!==hash) return json(res,422,{error:'content_mismatch'});
+          if (bytes!==length || h.digest('hex')!==hash) return [422, {error:'content_mismatch'}];
           try { await link(temp,dest); }
           catch (err) {
             if (err.code!=='EEXIST') throw err;
-            if (await digestFile(dest,length,ps.dev)!==hash) return json(res,409,{error:'existing_object_needs_review'});
+            if (await digestFile(dest,length,ps.dev)!==hash) return [409, {error:'existing_object_needs_review'}];
           }
-          return json(res,201,{stored:true,alreadyPresent:false});
-        } finally {await unlink(temp).catch(err=>{if(err.code!=='ENOENT')throw err;});}
+          return [201, {stored:true,alreadyPresent:false}];
+        });
       }
 
       const receiptMatch = url.pathname.match(/^\/v1\/receipts\/([a-f0-9]{64})$/);
@@ -712,7 +719,7 @@ export async function receiver({
       req.resume(); return json(res,404,{error:'not_found'});
     } catch (err) {
       if (!res.headersSent && !res.destroyed) json(res,err.status??500,{error:err.status===400?'bad_request':'not_verified'});
-    } finally {unlock(); jobs--;}
+    } finally {release?.(); jobs--;}
   });
   server.once('close',()=>devices?.close());
   return server;
