@@ -5,6 +5,10 @@ import fs from 'node:fs/promises';
 const CHUNK_BYTES = 64 * 1024;
 export const COMPLETE_QUICK_HASH_MAX_BYTES = CHUNK_BYTES * 2;
 
+export type DigestMismatch = (
+  id: number, role: 'primary' | 'motion', expected: string, observed: BigIntStats,
+) => void;
+
 export function fileRevision(stat: BigIntStats): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/');
 }

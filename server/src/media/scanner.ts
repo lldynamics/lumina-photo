@@ -21,6 +21,7 @@ import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFi
 import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { appStorageExclusion, resolveSafeMediaPath } from './osTrash.js';
 import {
+  type DigestMismatch,
   COMPLETE_QUICK_HASH_MAX_BYTES,
   computeQuickHash,
   fileIdentity,
@@ -52,6 +53,7 @@ interface DiscoveredFile {
 interface PairedDiscoveredFile extends DiscoveredFile {
   motionHash?: string;
   motionMtime?: number;
+  motionRevision?: string;
   livePhotoRelPath: string | null;
   livePhotoSize: number | null;
 }
@@ -71,6 +73,7 @@ interface ExistingMediaSummary {
   legacyDateCheck: boolean;
   motionHash: string | null;
   motionMtime: number | null;
+  motionRevision: string | null;
   id: number;
   relPath: string;
   folderPath: string;
@@ -380,6 +383,33 @@ export class ScanManager extends EventEmitter {
       clearTimeout(timeout);
     }
   }
+
+  // On coarse file clocks an in-place replacement can keep even the inode and ctime.
+  // Invalidate only a proven mismatch that still has the exact recorded stamp and digest.
+  // Keep the hashes for scan reconciliation, but prevent reuse of their catalog keys.
+  readonly recheckDigestMismatch: DigestMismatch = (id, role, expected, observed) => {
+    const revision = fileRevision(observed);
+    const item = withTransaction(this.db, () => {
+      const row = this.db.prepare(`SELECT m.library_id, l.root_path, m.rel_path
+        FROM media m JOIN libraries l ON l.id=m.library_id
+        LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+        WHERE m.id=? AND m.deleted_at IS NULL AND m.missing_since IS NULL
+          AND m.indexed_file_revision IS NOT NULL AND ${role === 'primary'
+            ? 'm.full_hash=? AND m.indexed_file_revision=?'
+            : 'm.live_photo_rel_path IS NOT NULL AND lf.motion_hash=? AND lf.file_revision=?'}`)
+        .get(id, expected, revision);
+      if (!row) return;
+      // Persist a distinct mobile version even if the new scan produces the same stat tuple.
+      this.db.prepare(`UPDATE media SET indexed_file_key=NULL, indexed_file_revision=NULL,
+        source_epoch=':' || lower(hex(randomblob(16))), updated_at=? WHERE id=?`).run(new Date().toISOString(), id);
+      if (role === 'motion') this.db.prepare('UPDATE live_fingerprints SET file_revision=NULL WHERE media_id=?').run(id);
+      return row;
+    });
+    if (item) {
+      const file = resolveSafeMediaPath(String(item.root_path), String(item.rel_path));
+      void this.queueLibraryScan(toNumber(item.library_id), { changedPaths: [file] }).catch(() => {});
+    }
+  };
 
   queueLibraryScan(
     libraryId: number,
@@ -823,7 +853,7 @@ export class ScanManager extends EventEmitter {
         (fileKeyIno(prev?.fileKey) === String(photo.stat.ino) && prev?.fileSize === Number(photo.stat.size));
       const known = prev?.livePhotoRelPath === mov.relPath && prev.livePhotoSize === Number(mov.stat.size) &&
         prev.mtimeMs === Math.round(fileMtimeMs(photo.stat)) && photoKeyMatches &&
-        prev.motionMtime === fileMtimeMs(mov.stat) ? prev.motionHash : null;
+        prev.motionRevision === fileRevision(mov.stat) && prev.motionMtime === fileMtimeMs(mov.stat) ? prev.motionHash : null;
       const negCacheKey = `${photo.absPath}\0${fileRevision(photo.stat)}\0${fileRevision(mov.stat)}`;
       if (!known && this.nonLivePairCache.has(negCacheKey)) continue;
       candidates.push({ photo, mov, independentMovie, known, negCacheKey });
@@ -866,6 +896,7 @@ export class ScanManager extends EventEmitter {
         livePhotoSize: Number(matched.mov.stat.size),
         motionHash: matched.motionHash,
         motionMtime: fileMtimeMs(matched.mov.stat),
+        motionRevision: fileRevision(matched.mov.stat),
       });
     }
 
@@ -996,7 +1027,7 @@ export class ScanManager extends EventEmitter {
         `
         SELECT id, rel_path, folder_path, filename, file_size, media.mtime_ms, indexed_file_key, indexed_file_revision, created_at, live_split, legacy_date_check,
                quick_hash, full_hash, live_photo_rel_path, live_photo_size, deleted_at, missing_since, updated_at,
-               lf.motion_hash, lf.mtime_ms AS motion_mtime
+               lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision
         FROM media LEFT JOIN live_fingerprints lf ON lf.media_id=media.id
         WHERE library_id = ? ${scopedFiles ? 'AND rel_path IN (SELECT value FROM json_each(?))' : ''}
         `,
@@ -1017,6 +1048,7 @@ export class ScanManager extends EventEmitter {
       updated_at: string;
       motion_hash: string | null;
       motion_mtime: number | null;
+      motion_revision: string | null;
       indexed_file_key: string | null;
       indexed_file_revision: string | null;
       created_at: string;
@@ -1044,6 +1076,7 @@ export class ScanManager extends EventEmitter {
         legacyDateCheck: Boolean(r.legacy_date_check),
         motionHash: r.motion_hash,
         motionMtime: r.motion_mtime,
+        motionRevision: r.motion_revision,
         livePhotoRelPath: r.live_photo_rel_path,
         livePhotoSize:
           r.live_photo_size === null ? null : toNumber(r.live_photo_size),
@@ -1180,7 +1213,8 @@ export class ScanManager extends EventEmitter {
           }
           continue;
         }
-        if (f.motionHash && (f.motionHash !== prev?.motionHash || f.motionMtime !== prev?.motionMtime)) changedMotions.push(f);
+        if (f.motionHash && (f.motionHash !== prev?.motionHash || f.motionMtime !== prev?.motionMtime ||
+            f.motionRevision !== prev?.motionRevision)) changedMotions.push(f);
         if (prev) {
           if (prev.fileSize === Number(f.stat.size)) {
             const fileKey = `${f.stat.dev}:${f.stat.ino}`;
@@ -1666,10 +1700,12 @@ export class ScanManager extends EventEmitter {
 
     if (!stillMounted()) return;
     if (changedMotions.length) {
-      const remember = this.db.prepare(`INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms)
-        SELECT id,?,? FROM media WHERE library_id=? AND rel_path=? AND live_photo_rel_path=?`);
+      const remember = this.db.prepare(`INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision)
+        SELECT id,?,?,? FROM media WHERE library_id=? AND rel_path=? AND live_photo_rel_path=?
+          AND deleted_at IS NULL AND indexed_file_revision=?`);
       withTransaction(this.db, () => {
-        for (const f of changedMotions) remember.run(f.motionHash!, f.motionMtime!, libraryId, f.relPath, f.livePhotoRelPath);
+        for (const f of changedMotions) remember.run(f.motionHash!, f.motionMtime!, f.motionRevision!,
+          libraryId, f.relPath, f.livePhotoRelPath, fileRevision(f.stat));
       });
     }
     if (pendingPairs.length) {
@@ -1678,7 +1714,7 @@ export class ScanManager extends EventEmitter {
         AND indexed_file_revision=? AND deleted_at IS NULL`);
       const link = this.db.prepare(`UPDATE media SET live_photo_rel_path=?, live_photo_size=?, updated_at=?
         WHERE id=? AND media_type='photo' AND live_photo_rel_path IS NULL AND live_split=0`);
-      const remember = this.db.prepare(`INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES(?,?,?)`);
+      const remember = this.db.prepare(`INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(?,?,?,?)`);
       const remove = this.db.prepare('DELETE FROM media WHERE id=?');
       const removeFts = this.db.prepare('DELETE FROM media_fts WHERE rowid=?');
       withTransaction(this.db, () => {
@@ -1694,7 +1730,7 @@ export class ScanManager extends EventEmitter {
           if (!primary || toNumber(companion?.id) !== movieId) continue;
           const linked = link.run(movie.relPath, Number(movie.stat.size), new Date().toISOString(), primary.id);
           if (!linked.changes) continue;
-          remember.run(primary.id, motionHash, fileMtimeMs(movie.stat));
+          remember.run(primary.id, motionHash, fileMtimeMs(movie.stat), fileRevision(movie.stat));
           remove.run(movieId);
           removeFts.run(movieId);
           absorbed.push(movieId);
@@ -1892,7 +1928,7 @@ export class ScanManager extends EventEmitter {
         );
         const selectPending = this.db.prepare(`
           SELECT m.id, m.library_id, m.folder_path, l.root_path, l.root_identity, m.rel_path, m.filename,
-                 m.ext, m.media_type, m.duration_ms, m.mtime_ms, m.file_size, m.indexed_file_revision
+                 m.ext, m.media_type, m.duration_ms, m.mtime_ms, m.file_size, m.indexed_file_revision, m.source_epoch
           FROM media m INDEXED BY idx_media_pending_thumbs JOIN libraries l ON l.id = m.library_id
           WHERE m.thumb_ready = 0 AND m.deleted_at IS NULL AND m.missing_since IS NULL
             AND m.library_id NOT IN (SELECT value FROM json_each(?))
@@ -1952,6 +1988,7 @@ export class ScanManager extends EventEmitter {
             mtime_ms: number | bigint;
             file_size: number | bigint;
             indexed_file_revision: string | null;
+            source_epoch: string | null;
           }>;
 
           if (pending.length === 0) break;
@@ -2009,6 +2046,14 @@ export class ScanManager extends EventEmitter {
                   row.ext,
                   row.media_type,
                   row.duration_ms === null ? null : toNumber(row.duration_ms),
+                  // A file already known to change in place can be rewritten while
+                  // libvips is reading it. Use the existing checked, staged input.
+                  row.source_epoch && row.media_type === 'photo' ? {
+                    libraryRoot: row.root_path,
+                    checkAccess: () => {
+                      if (!rootAvailable(row.root_path, row.root_identity)) throw new Error('原件所在图库已断开');
+                    },
+                  } : undefined,
                 );
                 pendingWrites.push({
                   kind: 'ready',

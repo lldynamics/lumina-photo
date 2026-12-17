@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import Fastify from 'fastify';
 import { initSchema } from '../src/db/schema.js';
+import { setRequestUnlockedFolders, folderPrivacyKey } from '../src/media/folderPrivacy.js';
 import { setRequestAuth } from '../src/routes/auth.js';
 import { registerMobileLibrary } from '../src/routes/mobileLibrary.js';
 import { registerFamilyAlbums } from '../src/routes/familyAlbums.js';
@@ -32,8 +33,10 @@ function setup(t: TestContext) {
   const lock = () => db.exec(`INSERT INTO folder_privacy(library_id,folder_path,is_excluded,lock_passcode_hash,updated_at)
     VALUES(1,'private',0,'locked','')`);
   let id = 1;
+  const unlocked = new Set<string>();
   app.addHook('onRequest',async req => {
     if (id<0) return;
+    setRequestUnlockedFolders(req, new Set(unlocked));
     setRequestAuth(req,{authenticated:true,authRequired:true,hasPasscode:true,isLoopback:false,requireOnLoopback:false,envManaged:false,
       currentUser:{role:id===3?'viewer':'member',id,username:'u'+id,displayName:'name'+id,allowedLibraryIds:id===2?[1]:null}});
   });
@@ -49,7 +52,7 @@ function setup(t: TestContext) {
     app.inject({method,url:'/api/'+url,payload});
   const get = (url:string)=> app.inject('/api/'+url);
   const data = async (url:string) => {const r=await get(url);assert.equal(r.statusCode,200,r.body);return r.json();};
-  return {db,send,get,data,add,lock,as:(value:number)=>{id=value;}};
+  return {db,send,get,data,add,lock,unlocked,as:(value:number)=>{id=value;}};
 }
 
 test('family updates, authorized cover, reactions, pagination, removal and revocation', async t=>{
@@ -101,7 +104,7 @@ test('family updates, authorized cover, reactions, pagination, removal and revoc
 });
 
 test('account-scoped mobile changes reject stale versions and invisible, malformed or replaced items', async t=>{
-  const {db,send,data,as,get,lock}=setup(t);
+  const {db,send,data,as,get,lock,unlocked}=setup(t);
   const path='mobile/sync';
   const change={kind:'progress',item:2,revision:0,mtime:123,bytes:8,payload:'{"seconds":15}'};
   const layout={kind:'layout',item:0,revision:0,payload:'{"order":"","hidden":"","pins":[]}'};
@@ -127,6 +130,12 @@ test('account-scoped mobile changes reject stale versions and invisible, malform
   lock();
   assert.deepEqual((await data(path)).changes,[]);
   assert.equal((await post(review)).statusCode,409);
+  unlocked.add(folderPrivacyKey(1,'private'));
+  assert.equal((await data(path)).photos[0]?.id,4);
+  assert.equal((await post(review)).statusCode,200);
+  unlocked.clear();
+  assert.deepEqual((await data(path)).photos,[]);
+  assert.equal((await post(review)).statusCode,409);
   as(3);
   assert.equal((await post(layout)).statusCode,403);
   as(-1);
@@ -136,6 +145,77 @@ test('account-scoped mobile changes reject stale versions and invisible, malform
   assert.equal((await data(path)).changes.length,1);
   db.exec('DELETE FROM users WHERE id=1');
   assert.deepEqual((await data(path)).changes,[]);
+});
+
+test('mobile sync round-trips the full iOS adjustment payload and rejects out-of-range edit controls', async t => {
+  const {data,send} = setup(t);
+  const path = 'mobile/sync';
+  const settings = {turn:1,exposure:1.5,x:0.5,y:0.5,crop:0.75,ratio:'原比例',filter:'原色',
+    brightness:0,contrast:1,saturation:1,warmth:-1,vertical:1,horizontal:0,flipH:true,flipV:false,
+    angle:-45,highlights:0.4,shadows:-0.6,sharpness:1,vignette:0.25};
+  const post = (patch: object) => send(path,{changes:[{kind:'adjust',item:1,revision:0,mtime:123,bytes:8,
+    payload:JSON.stringify({...settings,...patch})}]});
+  for (const patch of [{flipH:1}, {flipV:'false'}, {angle:-46}, {angle:46}, {highlights:2},
+    {shadows:-2}, {sharpness:-1}, {vignette:1.01}, {unknown:0}]) {
+    assert.equal((await post(patch)).statusCode,400);
+  }
+  assert.equal((await post({})).statusCode,200);
+  const saved = await data(path);
+  assert.equal(saved.changes.length,1);
+  assert.deepEqual(JSON.parse(saved.changes[0].payload),settings);
+});
+
+test('upgrading a populated mobile catalog keeps edits, playback positions, layout and Live Photo revisions', async t => {
+  const {db, data} = setup(t);
+  // Recreate the previous mobile_state shape in this test's in-memory catalog.
+  db.exec(`ALTER TABLE mobile_state DROP COLUMN source_revision;
+    ALTER TABLE mobile_state DROP COLUMN content_key;
+    ALTER TABLE media DROP COLUMN source_epoch;
+    UPDATE media SET indexed_file_revision='original-' || id;
+    UPDATE media SET live_photo_rel_path='motion.mov', live_photo_size=20 WHERE id=1;`);
+  const photo = 'a'.repeat(64), motion = 'b'.repeat(64);
+  db.prepare('UPDATE media SET full_hash=? WHERE id=1').run(photo);
+  db.prepare("INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(1,?,123,'motion-A')").run(motion);
+  const old = db.prepare('INSERT INTO mobile_state(account,kind,item,payload,changed_ms) VALUES(1,?,?,?,10)');
+  const adjustment = JSON.stringify({turn:0,exposure:1.5,x:0.5,y:0.5,crop:1,ratio:'原比例',filter:'原色'});
+  old.run('adjust',1,adjustment);
+  old.run('progress',2,'{"seconds":15}');
+  old.run('layout',0,'{"order":"","hidden":"","pins":[]}');
+  const expected = db.prepare('SELECT revision,item,kind,payload FROM mobile_state ORDER BY revision').all()
+    .map(row => ({...row}));
+  initSchema(db);
+  initSchema(db);
+  const initial = await data('mobile/sync');
+  assert.deepEqual(initial.changes, expected);
+  assert.equal(initial.photos[0].contentKey, photo + ':' + motion);
+  db.prepare('UPDATE media SET full_hash=? WHERE id=2').run('c'.repeat(64));
+  assert.deepEqual((await data('mobile/sync')).changes, expected);
+  db.exec("UPDATE live_fingerprints SET file_revision='motion-B' WHERE media_id=1");
+  initSchema(db);
+  assert.deepEqual((await data('mobile/sync')).changes, expected.slice(1));
+  assert.equal(db.prepare('SELECT payload FROM mobile_state WHERE item=1').get()?.payload, adjustment);
+});
+
+test('lazy hashing retains adjustments while a same-size, same-mtime replacement isolates the previous revision', async t => {
+  const {db, data, send} = setup(t);
+  const path = 'mobile/sync';
+  db.exec("UPDATE media SET indexed_file_revision='scan-A',full_hash=NULL WHERE id=1");
+  const change = { kind:'adjust', item:1, revision:0, mtime:123, bytes:8,
+    payload:JSON.stringify({turn:0,exposure:1.5,x:0.5,y:0.5,crop:1,ratio:'原比例',filter:'原色'}) };
+  assert.equal((await send(path, {changes:[change]})).statusCode, 200);
+  const first = await data(path);
+  db.prepare('UPDATE media SET full_hash=? WHERE id=1').run('a'.repeat(64));
+  const hashed = await data(path);
+  assert.equal(hashed.photos[0].sourceVersion, first.photos[0].sourceVersion);
+  assert.equal(hashed.photos[0].contentKey, 'a'.repeat(64));
+  assert.equal(hashed.changes[0].payload, change.payload);
+  const stale = {...change, sourceVersion: hashed.photos[0].sourceVersion, revision: hashed.changes[0].revision};
+  assert.equal((await send(path, {changes:[{...stale,contentKey:'b'.repeat(64)}]})).statusCode, 409);
+  db.prepare("UPDATE media SET indexed_file_revision='scan-B',full_hash=? WHERE id=1").run('b'.repeat(64));
+  assert.deepEqual((await data(path)).changes, []);
+  assert.equal((await send(path, {changes:[stale]})).statusCode, 409);
+  assert.equal((await send(path, {changes:[change]})).json().result[0].conflict, false);
+  assert.notEqual((await data(path)).photos[0].sourceVersion, first.photos[0].sourceVersion);
 });
 
 test('sync pages keep one visible bookmark, preserve revisions and reject mismatched media types',async t=>{

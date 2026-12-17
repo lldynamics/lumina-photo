@@ -9,7 +9,7 @@ import type {
   DuplicateMediaItem,
   SimilarGroup,
 } from '../types.js';
-import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
+import { type DigestMismatch, COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
 import { rootAvailable } from './libraryRoots.js';
 import { resolveSafeMediaPath } from './osTrash.js';
 
@@ -90,7 +90,7 @@ export async function findDuplicateInLibrary(
 
 async function storedIdentity(
   row: Record<string, unknown>,
-  opts?: { allowRevisionFastPath?: boolean; signal?: AbortSignal },
+  opts?: { allowRevisionFastPath?: boolean; signal?: AbortSignal; onMismatch?: DigestMismatch },
 ) {
   try {
     opts?.signal?.throwIfAborted();
@@ -122,7 +122,10 @@ async function storedIdentity(
       }
     } else {
       const verified = await fileIdentity(primaryPath, false, opts?.signal);
-      if (recordedHash && recordedHash !== verified.hash) return null;
+      if (recordedHash && recordedHash !== verified.hash) {
+        opts?.onMismatch?.(toNumber(row.id), 'primary', recordedHash, verified.stat);
+        return null;
+      }
       hash = verified.hash;
       stat = verified.stat;
       freshlyHashed = !recordedHash;
@@ -143,6 +146,7 @@ async function storedIdentity(
           mst.nlink === 1n &&
           mst.mtimeNs % 1_000_000n !== 0n &&
           mAgeMs > 2000 &&
+          fileRevision(mst) === row.motion_revision &&
           Number(mst.size) === recordedMotionSize &&
           Math.abs(fileMtimeMs(mst) - recordedMotionMtime) < 0.001
         ) {
@@ -152,7 +156,10 @@ async function storedIdentity(
       }
       if (!motionHash || !motionStat) {
         const verifiedMotion = await fileIdentity(motionPath, false, opts?.signal);
-        if (recordedMotionHash && recordedMotionHash !== verifiedMotion.hash) return null;
+        if (recordedMotionHash && recordedMotionHash !== verifiedMotion.hash) {
+          opts?.onMismatch?.(toNumber(row.id), 'motion', recordedMotionHash, verifiedMotion.stat);
+          return null;
+        }
         motionHash = verifiedMotion.hash;
         motionStat = verifiedMotion.stat;
       }
@@ -171,7 +178,7 @@ async function storedIdentity(
 
 // Call only after resolving the ID within the requesting account or watcher's scope.
 // Reuse the duplicate checker's file validation and backfill only an unchanged scan revision.
-export async function verifyMediaIdentity(db: DatabaseSync, id: number, signal?: AbortSignal) {
+export async function verifyMediaIdentity(db: DatabaseSync, id: number, signal?: AbortSignal, onMismatch?: DigestMismatch) {
   const select = db.prepare(`SELECT m.id, m.library_id, m.rel_path, m.indexed_file_revision, m.full_hash,
       m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, l.root_path, l.root_identity
     FROM media m JOIN libraries l ON l.id=m.library_id
@@ -179,7 +186,7 @@ export async function verifyMediaIdentity(db: DatabaseSync, id: number, signal?:
     WHERE m.id=? AND m.deleted_at IS NULL AND m.missing_since IS NULL`);
   const row = select.get(id);
   if (!row?.indexed_file_revision) return null;
-  const identity = await storedIdentity(row, { signal });
+  const identity = await storedIdentity(row, { signal, onMismatch });
   if (!identity || signal?.aborted || (identity.backfillRevision && row.indexed_file_revision !== identity.backfillRevision)) return null;
   const current = select.get(id);
   if (!current || Object.keys(row).some(k => row[k] !== current[k])) return null;
@@ -361,7 +368,7 @@ export async function verifyDuplicateGroupsInLibrary(
     .all(...scope.params);
   const selectItems = db.prepare(
     `SELECT ${MEDIA_ITEM_SELECT}, m.rel_path, m.folder_path, m.full_hash, m.indexed_file_revision,
-            m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.mtime_ms AS motion_mtime,
+            m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision,
             l.root_path, l.root_identity, l.name AS library_name
      FROM media m
      JOIN libraries l ON l.id = m.library_id

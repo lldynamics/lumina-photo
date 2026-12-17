@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { buildPrivacySqlCondition } from '../media/folderPrivacy.js';
 import {
@@ -238,22 +239,39 @@ export function readTimelineSkeleton(
   return { header: { version: 1, mode: 'full', groupBy, totalCount, buckets }, ids: ids.subarray(0, totalCount), ratios: ratios.subarray(0, totalCount) };
 }
 
-type TimelineItem = MediaItem & { contentKey?: string };
+type TimelineItem = MediaItem & { contentKey?: string; sourceVersion?: string };
 const contentDigest = /^[a-f0-9]{64}$/i;
 
-export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}, includeContentKey = false): TimelineItem[] {
+export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}, includeContentKey = false, includeVersion = includeContentKey): TimelineItem[] {
   const uniqueIds = Array.from(new Set(ids.filter((id) => Number.isInteger(id) && id > 0)));
   if (uniqueIds.length === 0) return [];
   const where = buildWhereClause(db, filter, ['m.id IN (SELECT value FROM json_each(?))'], [JSON.stringify(uniqueIds)]);
   // Select only indexed digests within the same scoped query. A still alone
   // cannot identify a Live Photo. Never read originals on a timeline request.
-  const extra = includeContentKey
-    ? ', m.full_hash, (SELECT motion_hash FROM live_fingerprints WHERE media_id = m.id) AS motion_hash'
-    : '';
+  const extra = (includeVersion ? `, m.indexed_file_revision || coalesce(m.source_epoch,'') AS indexed_file_revision, m.source_epoch,
+    (SELECT file_revision FROM live_fingerprints WHERE media_id=m.id) AS motion_revision` : '') +
+    (includeContentKey ? filter.trashedOnly
+      ? `, COALESCE((SELECT primary_hash FROM trash_fingerprints WHERE media_id=m.id),m.full_hash) AS full_hash,
+        COALESCE((SELECT motion_hash FROM trash_fingerprints WHERE media_id=m.id),
+                 (SELECT motion_hash FROM live_fingerprints WHERE media_id=m.id)) AS motion_hash`
+      : ', m.full_hash, (SELECT motion_hash FROM live_fingerprints WHERE media_id=m.id) AS motion_hash'
+      : '');
   const rows = db.prepare(`SELECT ${MEDIA_ITEM_SELECT}${extra} FROM media m ${where.sql}`).all(...where.params) as Array<Record<string, unknown>>;
   const byId = new Map<number, TimelineItem>();
   for (const row of rows) {
     const item: TimelineItem = mapMediaRow(row);
+    // A verified collision is awaiting a fresh scan. Never serve the old digest.
+    if (row.source_epoch && !row.indexed_file_revision) {
+      byId.set(item.id, { ...item, isMissing: true });
+      continue;
+    }
+    // A scan revision is available before lazy hashing. Never expose device/inode information,
+    // or claim a stable revision for a pair if the companion has no recorded revision.
+    if (includeVersion && !item.isMissing && row.indexed_file_revision && (!item.hasLivePhoto || row.motion_revision)) {
+      item.sourceVersion = createHash('sha256').update(JSON.stringify([
+        item.libraryId, item.id, row.indexed_file_revision, item.hasLivePhoto ? row.motion_revision : null,
+      ])).digest('hex');
+    }
     if (includeContentKey && !item.isMissing && typeof row.full_hash === 'string' && contentDigest.test(row.full_hash) &&
         (!item.hasLivePhoto || (typeof row.motion_hash === 'string' && contentDigest.test(row.motion_hash)))) {
       const contentKey = item.hasLivePhoto ? `${row.full_hash}:${row.motion_hash}` : row.full_hash;

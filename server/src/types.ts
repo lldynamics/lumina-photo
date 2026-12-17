@@ -219,6 +219,8 @@ export interface ThumbBatchHeader {
 }
 
 export interface MediaFilterParams {
+  /** Internal mobile sync scope. Never parsed from a query or a saved rule. */
+  includeUnlockedForSync?: true;
   matchNone?: boolean;
   namedLocationOnly?: boolean;
   mediaType?: MediaType;

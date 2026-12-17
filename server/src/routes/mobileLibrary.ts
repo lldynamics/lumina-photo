@@ -13,6 +13,8 @@ interface Change {
   payload: string;
   mtime?: number;
   bytes?: number;
+  contentKey?: string;
+  sourceVersion?: string;
 }
 
 function account(req: FastifyRequest) {
@@ -41,12 +43,16 @@ function validate(change: Change): boolean {
       return keys('pending','kept','ignored') && typeof data.pending === 'boolean' &&
         [data.kept,data.ignored].every(arr=> Array.isArray(arr) && arr.every(s=>typeof s==='string' && /^[0-9a-f]{64}$/.test(s)));
     case 'adjust':
-      return keys('turn','exposure','crop','x','y','ratio','filter','brightness','contrast','saturation','warmth','vertical','horizontal') &&
+      return keys('turn','exposure','crop','x','y','ratio','filter','brightness','contrast','saturation','warmth','vertical','horizontal',
+        'flipH','flipV','angle','highlights','shadows','sharpness','vignette') &&
         Number.isInteger(data.turn) && number(data.turn,0,3) && number(data.exposure,-2,2) && number(data.crop,0.25,1) &&
         number(data.x,0,1) && number(data.y,0,1) && typeof data.ratio === 'string' &&
         ['原比例','方形','横幅','竖幅'].includes(data.ratio) && typeof data.filter === 'string' &&
         ['原色','黑白','鲜明','怀旧','冷调'].includes(data.filter) &&
-        ['brightness','warmth','vertical','horizontal'].every(k=>data[k] === undefined || number(data[k],-1,1)) &&
+        ['flipH','flipV'].every(k=>data[k] === undefined || typeof data[k] === 'boolean') &&
+        (data.angle === undefined || number(data.angle,-45,45)) &&
+        ['sharpness','vignette'].every(k=>data[k] === undefined || number(data[k],0,1)) &&
+        ['brightness','warmth','vertical','horizontal','highlights','shadows'].every(k=>data[k] === undefined || number(data[k],-1,1)) &&
         ['contrast','saturation'].every(k=>data[k] === undefined || number(data[k],0,2));
     default: return false;
   }
@@ -56,7 +62,7 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
   const scope = (req:FastifyRequest) => buildScopedMediaFilter(db,'m',getAllowedLibraryIds(req),
     {kind:'global', unlockedKeys:getUnlockedFolderKeys(req)});
   const items = (req:FastifyRequest, ids:number[]) => getMediaItemsByIds(db,ids,{
-    allowedLibraryIds:getAllowedLibraryIds(req) ?? undefined, unlockedFolderKeys:[...getUnlockedFolderKeys(req)],
+    includeUnlockedForSync:true, allowedLibraryIds:getAllowedLibraryIds(req) ?? undefined, unlockedFolderKeys:[...getUnlockedFolderKeys(req)],
   },true);
 
   app.get('/api/mobile/capacity', async req => {
@@ -87,6 +93,13 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
     return {months,devices,visits};
   });
 
+  // A newly available digest is not an edit. A replaced original, including the motion
+  // component, must not inherit a prior revision even when size and mtime are unchanged.
+  const sourceRevision = "json_array(m.indexed_file_revision || coalesce(m.source_epoch,''),m.live_photo_rel_path IS NOT NULL,lf.file_revision)";
+  const contentKey = `CASE WHEN m.live_photo_rel_path IS NULL THEN m.full_hash ELSE m.full_hash || ':' || lf.motion_hash END`;
+  const currentVersion = `(m.source_epoch IS NULL OR m.indexed_file_revision IS NOT NULL) AND s.source_revision=${sourceRevision} AND (s.content_key IS NULL OR s.content_key=${contentKey})`;
+  const joined = 'mobile_state s LEFT JOIN media m ON s.item=m.id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id';
+
   // One current version per account and key. Never send credentials, vault material,
   // local asset identifiers or a user's data to a different account.
   app.get<{Querystring:{after?:string}}>('/api/mobile/sync',async (req,reply) => {
@@ -94,9 +107,9 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
     const after = Number(req.query.after ?? 0);
     if (!Number.isSafeInteger(after) || after<0) return reply.code(400).send({error:'同步位置无效'});
     const allowed = scope(req);
-    const rows = db.prepare(`SELECT s.revision,s.item,s.kind,s.payload FROM mobile_state s
-      LEFT JOIN media m ON s.item=m.id WHERE s.account=? AND s.revision>? AND
-      (s.item=0 OR (m.id IS NOT NULL AND m.deleted_at IS NULL ${allowed.andSql})) ORDER BY s.revision LIMIT 129`)
+    const rows = db.prepare(`SELECT s.revision,s.item,s.kind,s.payload FROM ${joined}
+      WHERE s.account=? AND s.revision>? AND
+      (s.item=0 OR (m.id IS NOT NULL AND m.deleted_at IS NULL AND ${currentVersion} ${allowed.andSql})) ORDER BY s.revision LIMIT 129`)
       .all(user.id,after,...allowed.params);
     const changes = rows.slice(0,128);
     return {changes, more:rows.length>128, photos:items(req,changes.map(c=>Number(c.item))), readonly:user.readonly};
@@ -110,24 +123,29 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
         new Set(changes.map(c=>c.kind === 'wall' ? 'wall' : c.kind+':'+c.item)).size !== changes.length)
       return reply.code(400).send({error:'同步记录无效'});
     const photos = new Map(items(req,changes.map(c=>c.item)).map(p=>[p.id,p]));
-    if (changes.some(c=>c.item && (!photos.has(c.item) || photos.get(c.item)?.mtimeMs !== c.mtime || photos.get(c.item)?.fileSize !== c.bytes)))
+    if (changes.some(c=>c.item && (!photos.has(c.item) || photos.get(c.item)?.isMissing || photos.get(c.item)?.mtimeMs !== c.mtime || photos.get(c.item)?.fileSize !== c.bytes ||
+        (c.sourceVersion !== undefined && c.sourceVersion !== photos.get(c.item)?.sourceVersion) ||
+        (c.contentKey !== undefined && c.contentKey !== photos.get(c.item)?.contentKey))))
       return reply.code(409).send({error:'照片已更改或不可用，请刷新后再同步'});
     if (changes.some(c => (c.kind === 'progress' && photos.get(c.item)?.mediaType !== 'video') ||
         (c.kind === 'adjust' && photos.get(c.item)?.mediaType !== 'photo')))
       return reply.code(400).send({error:'记录与媒体类型不符'});
-    const read = db.prepare('SELECT revision,payload FROM mobile_state WHERE account=? AND kind=? AND item=?');
+    const read = db.prepare(`SELECT s.revision,s.payload FROM ${joined}
+      WHERE s.account=? AND s.kind=? AND s.item=? AND (s.item=0 OR (${currentVersion}))`);
     // A previous bookmark might have disappeared from this account's visible libraries.
     // Allow replacing it without exposing its item id, revision or payload.
     const allowed = scope(req);
-    const wall = db.prepare(`SELECT s.revision,s.payload,s.item FROM mobile_state s JOIN media m ON s.item=m.id
-      WHERE s.account=? AND s.kind='wall' AND m.deleted_at IS NULL ${allowed.andSql}`);
-    const write = db.prepare('INSERT OR REPLACE INTO mobile_state(account,kind,item,payload,changed_ms) VALUES(?,?,?,?,?)');
+    const wall = db.prepare(`SELECT s.revision,s.payload,s.item FROM ${joined}
+      WHERE s.account=? AND s.kind='wall' AND m.deleted_at IS NULL AND ${currentVersion} ${allowed.andSql}`);
+    const write = db.prepare(`INSERT OR REPLACE INTO mobile_state(account,kind,item,payload,changed_ms,source_revision,content_key)
+      SELECT ?,?,?,?, ?, ${sourceRevision}, ${contentKey} FROM (SELECT ? AS item) p
+      LEFT JOIN media m ON p.item=m.id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id`);
     const result = withTransaction(db,()=>changes.map(c=>{
       const current = c.kind === 'wall' ? wall.get(user.id,...allowed.params) : read.get(user.id,c.kind,c.item);
       const same = current?.payload === c.payload && (c.kind !== 'wall' || current.item === c.item);
       const conflict = !same && Number(current?.revision ?? 0) !== c.revision;
       const revision = conflict || same ? Number(current?.revision ?? 0) :
-        Number(write.run(user.id,c.kind,c.item,c.payload,Date.now()).lastInsertRowid);
+        Number(write.run(user.id,c.kind,c.item,c.payload,Date.now(),c.item).lastInsertRowid);
       return {kind:c.kind,item:c.item,revision,conflict};
     }));
     return {result};

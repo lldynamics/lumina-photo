@@ -256,7 +256,7 @@ export function buildWhereClause(
         })
       : buildPrivacySqlCondition(db, 'm', {
           kind: 'global',
-          ...(scopedCollectionView ? { unlockedKeys: filter.unlockedFolderKeys } : {}),
+          ...(scopedCollectionView || filter.includeUnlockedForSync ? { unlockedKeys: filter.unlockedFolderKeys } : {}),
         });
   if (privacyCond.clause) {
     clauses.push(privacyCond.clause);

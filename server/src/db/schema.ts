@@ -142,6 +142,7 @@ export function initSchema(db: DatabaseSync): void {
       ['missing_since', 'TEXT'],
       ['indexed_file_key', 'TEXT'],
       ['indexed_file_revision', 'TEXT'],
+      ['source_epoch', 'TEXT'],
     ] as const) addColumn('media', col, def);
     if (!hasColumn('media', 'legacy_date_check')) {
       db.exec(`ALTER TABLE media ADD COLUMN legacy_date_check INTEGER NOT NULL DEFAULT 0;
@@ -316,6 +317,17 @@ export function initSchema(db: DatabaseSync): void {
     `);
     if (!db.prepare('SELECT 1 FROM catalog_folders LIMIT 1').get() && db.prepare('SELECT 1 FROM media LIMIT 1').get()) {
       db.exec('INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) SELECT DISTINCT library_id, folder_path FROM media');
+    }
+    addColumn('live_fingerprints', 'file_revision', 'TEXT');
+    // Pin existing mobile settings to the scanned file pair, not the availability of a lazy hash.
+    if (!hasColumn('mobile_state', 'source_revision')) {
+      db.exec(`ALTER TABLE mobile_state ADD COLUMN source_revision TEXT;
+        ALTER TABLE mobile_state ADD COLUMN content_key TEXT;
+        UPDATE mobile_state AS s SET (source_revision,content_key) = (
+          SELECT json_array(m.indexed_file_revision,m.live_photo_rel_path IS NOT NULL,lf.file_revision),
+            CASE WHEN m.live_photo_rel_path IS NULL THEN m.full_hash ELSE m.full_hash || ':' || lf.motion_hash END
+          FROM media m LEFT JOIN live_fingerprints lf ON lf.media_id=m.id WHERE m.id=s.item
+        ) WHERE s.item>0;`);
     }
     addColumn('ingest_watchers', 'source_identity', 'TEXT');
     addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');

@@ -287,8 +287,8 @@ export function registerTimelineRoutes(
       reply.raw.once('close', cancel);
       identityReads++;
       try {
-        const key = await verifyMediaIdentity(db, items[0].id, ctrl.signal);
-        items = getMediaItemsByIds(db, parsedIds, filter);
+        const key = await verifyMediaIdentity(db, items[0].id, ctrl.signal, scanner?.recheckDigestMismatch);
+        items = getMediaItemsByIds(db, parsedIds, filter, false, true);
         if (key && items.length) items[0].contentKey = key;
       } catch (error) {
         if (ctrl.signal.aborted) return reply.code(499).send({ error: '请求已取消' });
