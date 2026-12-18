@@ -185,18 +185,12 @@ struct SingleDateEditorSheet: View {
 
     private func buildEstimate() throws -> HistoricalEstimatePayload? {
         if clearEstimate { return nil }
-        let start = Int(startYearText.trimmingCharacters(in: .whitespaces))
-        let endRaw = Int(endYearText.trimmingCharacters(in: .whitespaces))
-        let end = endRaw ?? start
-        let seasonVal = season == .none ? nil : season.rawValue
-        if start == nil && seasonVal == nil {
-            throw NSError(domain: "LuminaDate", code: 1, userInfo: [NSLocalizedDescriptionKey: "请至少填写年份或选择一个季节。"])
-        }
-        if let start, let end, (start < 1 || start > 9999 || end < start || end > 9999) {
-            throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "请填写有效的起止年份（结束年份不能早于起始年份）。"])
-        }
-        let cleanBasis = basis.trimmingCharacters(in: .whitespacesAndNewlines)
-        return HistoricalEstimatePayload(startYear: start, endYear: end, season: seasonVal, basis: cleanBasis.isEmpty ? nil : cleanBasis)
+        return try HistoricalEstimatePayload.validated(
+            startText: startYearText,
+            endText: endYearText,
+            season: season == .none ? nil : season.rawValue,
+            basis: basis
+        )
     }
 
     private func save() async {
@@ -480,17 +474,12 @@ struct BatchDateSheet: View {
                 if clearEstimate {
                     estimate = nil
                 } else {
-                    let start = Int(startYearText.trimmingCharacters(in: .whitespaces))
-                    let end = Int(endYearText.trimmingCharacters(in: .whitespaces)) ?? start
-                    let seasonVal = season == .none ? nil : season.rawValue
-                    if start == nil && seasonVal == nil {
-                        throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "请至少填写年份或选择一个季节。"])
-                    }
-                    if let start, let end, (start < 1 || start > 9999 || end < start || end > 9999) {
-                        throw NSError(domain: "LuminaDate", code: 3, userInfo: [NSLocalizedDescriptionKey: "请填写有效的年份范围。"])
-                    }
-                    let cleanBasis = basis.trimmingCharacters(in: .whitespacesAndNewlines)
-                    estimate = HistoricalEstimatePayload(startYear: start, endYear: end, season: seasonVal, basis: cleanBasis.isEmpty ? nil : cleanBasis)
+                    estimate = try HistoricalEstimatePayload.validated(
+                        startText: startYearText,
+                        endText: endYearText,
+                        season: season == .none ? nil : season.rawValue,
+                        basis: basis
+                    )
                 }
                 try await api.batchDate(BatchDatePayload(mediaIds: remoteIDs, mode: "keep", estimatedDate: .some(estimate)))
                 await store.refreshRemote()

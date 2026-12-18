@@ -541,6 +541,24 @@ enum GalleryFixtures {
         // Red bin ~ 200/4 = 50, Green bin ~ 64/4 = 16, Blue bin ~ 32/4 = 8
         precondition(midHist.red[50] > 0.9 && midHist.green[16] > 0.9 && midHist.blue[8] > 0.9)
         precondition(midHist.red[8] == 0 && midHist.blue[50] == 0)
-        print("Round 2 upgrades passed: RAW/HDR format detection and vImage RGB/Luma histogram")
+
+        // 3. HistoricalEstimatePayload server-parity validation (matches dateEstimate.ts)
+        let singleYear = try HistoricalEstimatePayload.validated(startText: "1996", endText: "", season: nil, basis: "背面字迹")
+        precondition(singleYear.startYear == 1996 && singleYear.endYear == 1996 && singleYear.season == nil && singleYear.basis == "背面字迹")
+        let seasonOnly = try HistoricalEstimatePayload.validated(startText: "", endText: "", season: "autumn", basis: "")
+        precondition(seasonOnly.startYear == nil && seasonOnly.endYear == nil && seasonOnly.season == "autumn" && seasonOnly.basis == nil)
+        for bad in [
+            ("", "1998", "spring", ""),
+            ("abc", "", nil, ""),
+            ("1999", "1995", nil, ""),
+            ("", "", nil, ""),
+            ("1996", "", nil, String(repeating: "a", count: 1001))
+        ] {
+            var threw = false
+            do { _ = try HistoricalEstimatePayload.validated(startText: bad.0, endText: bad.1, season: bad.2, basis: bad.3) }
+            catch { threw = true }
+            precondition(threw, "Expected invalid historical estimate to throw")
+        }
+        print("Round 2 upgrades passed: RAW/HDR format detection, vImage RGB/Luma histogram and historical date validation")
     }
 }

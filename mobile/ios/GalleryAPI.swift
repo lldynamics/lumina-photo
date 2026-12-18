@@ -606,6 +606,44 @@ struct HistoricalEstimatePayload: Codable, Equatable, Sendable {
         if let season, !season.isEmpty { try c.encode(season, forKey: .season) } else { try c.encodeNil(forKey: .season) }
         if let basis, !basis.isEmpty { try c.encode(basis, forKey: .basis) } else { try c.encodeNil(forKey: .basis) }
     }
+
+    static func validated(startText: String, endText: String, season: String?, basis: String) throws -> HistoricalEstimatePayload {
+        let cleanStart = startText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEnd = endText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var startYear: Int? = nil
+        var endYear: Int? = nil
+        if !cleanStart.isEmpty {
+            guard let parsed = Int(cleanStart), (1...9999).contains(parsed) else {
+                throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "起始年份需为 1–9999 之间的整数。"])
+            }
+            startYear = parsed
+        }
+        if !cleanEnd.isEmpty {
+            guard let parsed = Int(cleanEnd), (1...9999).contains(parsed) else {
+                throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "结束年份需为 1–9999 之间的整数。"])
+            }
+            endYear = parsed
+        }
+        if startYear == nil && endYear != nil {
+            throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "填写结束年份时请同时填写起始年份。"])
+        }
+        if let s = startYear {
+            let e = endYear ?? s
+            guard e >= s else {
+                throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "结束年份不能早于起始年份。"])
+            }
+            endYear = e
+        }
+        let cleanSeason = (season?.isEmpty == false) ? season : nil
+        if startYear == nil && cleanSeason == nil {
+            throw NSError(domain: "LuminaDate", code: 1, userInfo: [NSLocalizedDescriptionKey: "请至少填写年份或选择一个季节。"])
+        }
+        let cleanBasis = basis.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanBasis.count > 1000 {
+            throw NSError(domain: "LuminaDate", code: 3, userInfo: [NSLocalizedDescriptionKey: "判断依据最多可填写 1000 字。"])
+        }
+        return HistoricalEstimatePayload(startYear: startYear, endYear: endYear, season: cleanSeason, basis: cleanBasis.isEmpty ? nil : cleanBasis)
+    }
 }
 
 struct MediaMetadataPatch: Encodable, Sendable, Equatable {
