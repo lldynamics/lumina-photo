@@ -41,7 +41,7 @@ struct AlbumDropZone: ViewModifier {
 }
 
 enum SidebarTool: String, Hashable, Identifiable {
-    case tags, shares, offline
+    case tags, shares, offline, serverControl
     var id: String { rawValue }
 }
 
@@ -86,6 +86,7 @@ struct GallerySidebar: View {
                     Label("标签管理", systemImage: "tag").tag(SideDestination.tool(.tags))
                     Label("公开分享外链", systemImage: "link").tag(SideDestination.tool(.shares))
                     Label("下载与离线", systemImage: "arrow.down.circle").tag(SideDestination.tool(.offline))
+                    Label("NAS 控制台", systemImage: "server.rack").tag(SideDestination.tool(.serverControl))
                     if store.hasUnlockedFolders {
                         Button("重新锁定隐私目录", systemImage: "lock.fill") {
                             Task { await store.lockAllPrivacyFolders() }

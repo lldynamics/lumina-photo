@@ -156,6 +156,7 @@ struct NASManager: View {
     @State private var forgetting: GallerySession?
     @State private var changing: GallerySession?
     @State private var scanningQR = false
+    @State private var openControlCenter = false
     @State private var discovery = LANPhotoBrowser()
     @AppStorage(CredentialStore.endpointKey) private var receiver = ""
     @AppStorage("gallery.address") private var currentAddress = ""
@@ -169,6 +170,9 @@ struct NASManager: View {
             .sheet(isPresented: $scanningQR) {
                 NASQRScanSheet { origin in address = origin }
             }
+            .navigationDestination(isPresented: $openControlCenter) {
+                NASControlCenterView()
+            }
             .onAppear { discovery.start() }
             .onDisappear { discovery.stop() }
         }
@@ -180,7 +184,12 @@ struct NASManager: View {
             if !store.profiles.sessions.isEmpty {
                 Section {
                     ForEach(store.profiles.sessions, id: \.scope) { session in
-                        NASDevice(session: session, forget: { forgetting = session }, change: { changing = session })
+                        NASDevice(
+                            session: session,
+                            forget: { forgetting = session },
+                            change: { changing = session },
+                            openControl: { openControlCenter = true }
+                        )
                     }
                 } header: { Text("已登录的设备") } footer: {
                     Text("切换时保留各自的下载队列和离线相册。退出会移除该账号的离线内容、最近记录和回忆草稿。")
@@ -267,6 +276,7 @@ private struct NASDevice: View {
     let session: GallerySession
     let forget: () -> Void
     let change: () -> Void
+    let openControl: () -> Void
     @State private var info: Info?
     @State private var capacity: Capacity?
     @State private var diagnostic: String?
@@ -306,6 +316,9 @@ private struct NASDevice: View {
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout())
             actions {
                 if !current { Button("切换", action: change) }
+                if current {
+                    Button("控制台", action: openControl)
+                }
                 Button("连接诊断") { Task { await check() } }
                 if !typeSize.isAccessibilitySize { Spacer() }
                 Button("退出", role: .destructive, action: forget).tint(.red)

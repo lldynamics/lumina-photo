@@ -71,6 +71,7 @@ struct GalleryRoot: View {
                             case .tags: TagsManagerView()
                             case .shares: SharesManagerView()
                             case .offline: OfflinePage().id(store.visibleScope)
+                            case .serverControl: NASControlCenterView()
                             }
                         }.id("tool-\(sidebarTool.id)-\(store.visibleScope?.uuidString ?? "")")
                     } else {
@@ -804,6 +805,11 @@ private struct AccountHome: View {
                 ConnectionSummary()
                 Button(store.api == nil ? "连接 NAS 相册" : "管理 NAS 与连接诊断", systemImage: "externaldrive.connected.to.line.below") { nasManager = true }
                 if let api = store.api {
+                    NavigationLink {
+                        NASControlCenterView()
+                    } label: {
+                        Label("NAS 服务端控制台", systemImage: "server.rack")
+                    }
                     Button("跨设备同步", systemImage: "arrow.triangle.2.circlepath") { syncing = true }
                     NavigationLink("下载与离线相册") { OfflinePage().id(store.visibleScope) }
                     ExpiryNotice(session: api.session)

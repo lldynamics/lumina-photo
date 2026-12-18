@@ -116,11 +116,12 @@ struct AlbumCard: View {
         .sheet(isPresented: $unlocking) {
             FolderUnlockSheet(folder: link) {}
         }
-        .task(id: "\(link.id)-\(store.revision)-\(preferred)-\(collage)") {
+        .task(id: "\(link.id)-\(store.revision)-\(preferred)-\(link.serverCoverID ?? -1)-\(collage)") {
             covers = []; count = nil
             guard !link.locked else { return }
             let wanted = preferred
-            let limit = wanted.isEmpty && !portrait && collage ? 3 : 1
+            let serverCover = link.serverCoverID
+            let limit = wanted.isEmpty && serverCover == nil && !portrait && collage ? 3 : 1
             if let preview = link.preview {
                 let featured = preview.first { String($0.id) == wanted }
                 covers = (featured.map { [$0] } ?? Array(preview.prefix(limit))).map { GalleryItem(local: nil, remote: $0) }
@@ -159,7 +160,7 @@ struct AlbumCard: View {
                 if !Task.isCancelled { covers = result }
             } else if let api = store.api, !store.offline {
                 do {
-                    let (photos, total) = try await api.covers(link.filter, preferred: Int(wanted), count: limit)
+                    let (photos, total) = try await api.covers(link.filter, preferred: Int(wanted) ?? serverCover, count: limit)
                     if !Task.isCancelled && store.visibleScope == api.session.scope {
                         count = total
                         covers = photos.map { GalleryItem(local: nil, remote: $0) }
@@ -187,6 +188,9 @@ private struct CollectionGrid: View {
     @State private var shareTarget: ShareTarget?
     @State private var folderCreate: AlbumLink?
     @State private var folderRename: AlbumLink?
+    @State private var folderMove: AlbumLink?
+    @State private var folderDelete: AlbumLink?
+    @State private var folderPrivacy: AlbumLink?
     @State private var toast: String?
     @State private var errorMsg: String?
     private var pinned: Set<String> { Set(pins.split(separator: "\n").map(String.init)) }
@@ -208,6 +212,18 @@ private struct CollectionGrid: View {
         .sheet(item: $shareTarget) { CreateShareLinkSheet(target: $0) }
         .sheet(item: $folderCreate) { FolderManageSheet(folder: $0, mode: .createSubfolder) { toast = $0 } }
         .sheet(item: $folderRename) { FolderManageSheet(folder: $0, mode: .rename) { toast = $0 } }
+        .sheet(item: $folderMove) { FolderMoveSheet(folder: $0) { toast = $0 } }
+        .sheet(item: $folderDelete) { FolderDeleteSheet(folder: $0) { toast = $0 } }
+        .sheet(item: $folderPrivacy) { target in
+            if let lid = target.filter["libraryId"].flatMap(Int.init) {
+                FolderPrivacyRuleSheet(
+                    libraryId: lid,
+                    folderPath: target.filter["folderPath"] ?? "",
+                    title: target.title,
+                    existingRule: nil
+                ) { msg, _ in toast = msg }
+            }
+        }
         .confirmationDialog("删除相册「\(deletingAlbum?.title ?? "")」？",
                             isPresented: Binding(get: { deletingAlbum != nil }, set: { if !$0 { deletingAlbum = nil } }),
                             titleVisibility: .visible) {
@@ -279,6 +295,10 @@ private struct CollectionGrid: View {
                                 Button("新建子文件夹", systemImage: "folder.badge.plus") { folderCreate = link }
                                 if !path.isEmpty {
                                     Button("重命名文件夹", systemImage: "pencil") { folderRename = link }
+                                    Button("移动文件夹", systemImage: "folder.badge.gearshape") { folderMove = link }
+                                }
+                                if store.api?.session.isGlobalAdmin == true {
+                                    Button("隐私与隐藏设置", systemImage: "lock.shield") { folderPrivacy = link }
                                 }
                             }
                             if allowPin {
@@ -290,11 +310,29 @@ private struct CollectionGrid: View {
                             }
                             Button("恢复自动封面", systemImage: "photo") {
                                 UserDefaults.standard.removeObject(forKey: AlbumPreferences.key(link, store.visibleScope) + ".cover")
+                                if let lid = link.filter["libraryId"].flatMap(Int.init),
+                                   let api = store.api, !store.offline {
+                                    let path = link.filter["folderPath"] ?? ""
+                                    Task {
+                                        do {
+                                            try await api.setFolderCover(libraryId: lid, folderPath: path, coverMediaId: nil)
+                                            await store.refreshRemote()
+                                            toast = "已恢复「\(link.title)」默认封面"
+                                        } catch { errorMsg = error.localizedDescription }
+                                    }
+                                }
                             }
                             if link.editable || link.filter["albumId"] != nil {
                                 Divider()
                                 Button("删除相册", systemImage: "trash", role: .destructive) { deletingAlbum = link }
+                            } else if link.filter["libraryId"] != nil,
+                                      let path = link.filter["folderPath"], !path.isEmpty, !store.offline {
+                                Divider()
+                                Button("删除文件夹", systemImage: "trash", role: .destructive) { folderDelete = link }
                             }
+                        } else if link.filter["libraryId"] != nil, !store.offline,
+                                  store.api?.session.isGlobalAdmin == true {
+                            Button("隐私与隐藏设置", systemImage: "lock.shield") { folderPrivacy = link }
                         }
                     }
             }
@@ -365,6 +403,13 @@ struct AlbumsHome: View {
     @State private var create = false
     @State private var editingLayout = false
     @State private var unlockFolder: AlbumLink?
+    @State private var treeCreateFolder: AlbumLink?
+    @State private var treeRenameFolder: AlbumLink?
+    @State private var treeMoveFolder: AlbumLink?
+    @State private var treeDeleteFolder: AlbumLink?
+    @State private var treePrivacyFolder: AlbumLink?
+    @State private var treeShareTarget: ShareTarget?
+    @State private var treeToast: String?
     @AppStorage("albums.sections") private var order = ""
     @AppStorage("albums.hidden") private var hidden = ""
     @AppStorage("albums.list") private var list = false
@@ -523,6 +568,35 @@ struct AlbumsHome: View {
                                             }.buttonStyle(.plain)
                                         }
                                     }
+                                    .contextMenu {
+                                        if let lid = link.filter["libraryId"].flatMap(Int.init), !store.offline {
+                                            let path = link.filter["folderPath"] ?? ""
+                                            if link.locked {
+                                                Button("解锁文件夹", systemImage: "lock.open") { unlockFolder = link }
+                                                if store.api?.session.isGlobalAdmin == true {
+                                                    Button("隐私与隐藏设置", systemImage: "lock.shield") { treePrivacyFolder = link }
+                                                }
+                                            } else {
+                                                if !link.unlocked {
+                                                    Button("创建分享链接", systemImage: "link") {
+                                                        treeShareTarget = .folder(libraryId: lid, path: path, title: link.title)
+                                                    }
+                                                }
+                                                Button("新建子文件夹", systemImage: "folder.badge.plus") { treeCreateFolder = link }
+                                                if !path.isEmpty {
+                                                    Button("重命名文件夹", systemImage: "pencil") { treeRenameFolder = link }
+                                                    Button("移动文件夹", systemImage: "folder.badge.gearshape") { treeMoveFolder = link }
+                                                }
+                                                if store.api?.session.isGlobalAdmin == true {
+                                                    Button("隐私与隐藏设置", systemImage: "lock.shield") { treePrivacyFolder = link }
+                                                }
+                                                if !path.isEmpty {
+                                                    Divider()
+                                                    Button("删除文件夹", systemImage: "trash", role: .destructive) { treeDeleteFolder = link }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Divider().padding(.leading, CGFloat(min(link.depth, 6)) * 16 + 12)
                                 }
                             }
@@ -564,6 +638,22 @@ struct AlbumsHome: View {
         }
         .sheet(isPresented:$create) { AlbumStudio() }
         .sheet(item: $unlockFolder) { FolderUnlockSheet(folder: $0) {} }
+        .sheet(item: $treeShareTarget) { CreateShareLinkSheet(target: $0) }
+        .sheet(item: $treeCreateFolder) { FolderManageSheet(folder: $0, mode: .createSubfolder) { treeToast = $0 } }
+        .sheet(item: $treeRenameFolder) { FolderManageSheet(folder: $0, mode: .rename) { treeToast = $0 } }
+        .sheet(item: $treeMoveFolder) { FolderMoveSheet(folder: $0) { treeToast = $0 } }
+        .sheet(item: $treeDeleteFolder) { FolderDeleteSheet(folder: $0) { treeToast = $0 } }
+        .sheet(item: $treePrivacyFolder) { target in
+            if let lid = target.filter["libraryId"].flatMap(Int.init) {
+                FolderPrivacyRuleSheet(
+                    libraryId: lid,
+                    folderPath: target.filter["folderPath"] ?? "",
+                    title: target.title,
+                    existingRule: nil
+                ) { msg, _ in treeToast = msg }
+            }
+        }
+        .galleryToast($treeToast)
         .onAppear { nasPins = UserDefaults.standard.string(forKey: nasKey) ?? "" }
         .onChange(of: store.sync.layoutRevision) { _, _ in nasPins = UserDefaults.standard.string(forKey: nasKey) ?? "" }
         .onChange(of: nasPins) { _, value in

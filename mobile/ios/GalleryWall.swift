@@ -978,7 +978,22 @@ struct GalleryWall<Header: View, Footer: View>: View {
             if let album, !album.locked, album.members == nil {
                 Button("设为相册封面", systemImage: "photo") {
                     AlbumPreferences.cover(item, for: album, scope: store.visibleScope)
-                    actions.toast = "已设为「\(album.title)」的封面"
+                    if let lid = album.filter["libraryId"].flatMap(Int.init),
+                       let remote = item.remote,
+                       let api = store.api, !store.offline {
+                        let path = album.filter["folderPath"] ?? ""
+                        Task {
+                            do {
+                                try await api.setFolderCover(libraryId: lid, folderPath: path, coverMediaId: remote.id)
+                                await store.refreshRemote()
+                                actions.toast = "已同步设为「\(album.title)」的服务端封面"
+                            } catch {
+                                actions.toast = "已设为本机封面（服务端同步失败：\(error.localizedDescription)）"
+                            }
+                        }
+                    } else {
+                        actions.toast = "已设为「\(album.title)」的封面"
+                    }
                 }
             }
             if let album, AlbumMembershipActions.canRemoveFrom(album) {
