@@ -6,6 +6,51 @@ final class PhotoSync {
         let local: ReplicaEntry, server: ReplicaEntry
         let title: String
         var id: String { local.key }
+
+        static func summary(for entry: ReplicaEntry) -> String {
+            switch entry.kind {
+            case "wall":
+                if let wall: ReplicaState.Wall = try? entry.value() {
+                    return wall.source == "nas" ? "来源：仅 NAS" : "来源：全部照片"
+                }
+            case "progress":
+                if let progress: ReplicaState.Progress = try? entry.value() {
+                    let total = max(0, Int(progress.seconds.rounded()))
+                    let mins = total / 60
+                    let secs = total % 60
+                    return String(format: "播放至 %02d:%02d", mins, secs)
+                }
+            case "adjust":
+                if let edit: Adjustments = try? entry.value() {
+                    var parts = [String]()
+                    if edit.filter != "原色" { parts.append("滤镜 \(edit.filter)") }
+                    if edit.turn != 0 { parts.append("旋转 \(edit.turn * 90)°") }
+                    if edit.crop < 0.999 || edit.ratio != "原比例" { parts.append("裁剪 \(edit.ratio)") }
+                    if abs(edit.exposure) > 0.01 { parts.append(String(format: "曝光 %+.1f", edit.exposure)) }
+                    if abs(edit.brightness) > 0.01 { parts.append(String(format: "亮度 %+.1f", edit.brightness)) }
+                    if abs(edit.contrast - 1) > 0.01 { parts.append(String(format: "对比 %.2f", edit.contrast)) }
+                    if abs(edit.saturation - 1) > 0.01 { parts.append(String(format: "饱和 %.2f", edit.saturation)) }
+                    if abs(edit.warmth) > 0.01 { parts.append(String(format: "色温 %+.1f", edit.warmth)) }
+                    return parts.isEmpty ? "默认参数（未调整）" : parts.prefix(3).joined(separator: " · ")
+                }
+            case "review":
+                if let review: ReplicaState.Review = try? entry.value() {
+                    var parts = [String]()
+                    if review.pending { parts.append("待复核") }
+                    if !review.kept.isEmpty { parts.append("保留 \(review.kept.count) 组") }
+                    if !review.ignored.isEmpty { parts.append("忽略 \(review.ignored.count) 组") }
+                    return parts.isEmpty ? "未标记" : parts.joined(separator: " · ")
+                }
+            case "layout":
+                if let layout: ReplicaState.Layout = try? entry.value() {
+                    let hiddenCount = layout.hidden.split(separator: "|").count
+                    return "置顶 \(layout.pins.count) 项 · 隐藏 \(hiddenCount) 组"
+                }
+            default:
+                break
+            }
+            return "修订 #\(entry.revision)"
+        }
     }
     private struct Resolution { let conflict: Conflict; let useLocal: Bool }
     private var resolutions = [String: Resolution]()
@@ -76,6 +121,14 @@ final class PhotoSync {
 
     func resolve(_ conflict: Conflict, useLocal: Bool) {
         resolutions[conflict.id] = Resolution(conflict: conflict, useLocal: useLocal)
+        trigger += 1
+    }
+
+    func resolveAll(useLocal: Bool) {
+        guard !conflicts.isEmpty else { return }
+        for conflict in conflicts {
+            resolutions[conflict.id] = Resolution(conflict: conflict, useLocal: useLocal)
+        }
         trigger += 1
     }
 
@@ -397,17 +450,44 @@ struct SyncSettings: View {
                     }
                 }
                 if !sync.conflicts.isEmpty {
-                    Section("两端都已修改") {
+                    Section("两端都已修改（\(sync.conflicts.count) 项）") {
                         ForEach(sync.conflicts) { conflict in
+                            let matchedPhoto = conflict.local.item > 0
+                                ? store.remote.first(where: { $0.id == conflict.local.item })
+                                : nil
                             VStack(alignment: .leading, spacing: 10) {
-                                Text(conflict.title)
-                                HStack {
+                                HStack(alignment: .top, spacing: 10) {
+                                    if let matchedPhoto {
+                                        GalleryImage(item: GalleryItem(local: nil, remote: matchedPhoto))
+                                            .frame(width: 46, height: 46)
+                                            .clipShape(.rect(cornerRadius: 8))
+                                    }
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(conflict.title).font(.subheadline.weight(.semibold))
+                                        Text("本机：" + PhotoSync.Conflict.summary(for: conflict.local))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        Text("NAS：" + PhotoSync.Conflict.summary(for: conflict.server))
+                                            .font(.caption).foregroundStyle(.teal)
+                                    }
+                                }
+                                HStack(spacing: 10) {
                                     if api.session.role != "viewer" {
                                         Button("保留本机") { sync.resolve(conflict, useLocal: true) }
                                     }
                                     Button("采用 NAS") { sync.resolve(conflict, useLocal: false) }
                                 }.buttonStyle(.bordered).disabled(sync.running)
                             }
+                            .padding(.vertical, 4)
+                        }
+                        if sync.conflicts.count >= 2 {
+                            HStack(spacing: 10) {
+                                if api.session.role != "viewer" {
+                                    Button("全部保留本机") { sync.resolveAll(useLocal: true) }
+                                }
+                                Button("全部采用 NAS") { sync.resolveAll(useLocal: false) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(sync.running)
                         }
                     }
                 }
@@ -422,6 +502,7 @@ struct SyncSettings: View {
             } else { ConnectPrompt() }
         }
         .navigationTitle("跨设备同步")
+        .galleryOLEDBackground()
         .fullScreenCover(item: $selection) { choice in GalleryViewer(selection: choice, moved: { _ in }) }
         .confirmationDialog("开启当前 NAS 账号的跨设备同步？", isPresented: $confirm, titleVisibility: .visible) {
             Button("开启同步") { sync.setEnabled(true) }

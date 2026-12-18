@@ -73,6 +73,7 @@ struct GalleryRoot: View {
                     .badge(work.failures.count)
             }
             .galleryTabBarMinimize()
+            .modifier(BackupAccessory(open: { store.backupPage = .home }))
         } else {
             TabView(selection: $gallery.tab) {
                 photosPage
@@ -267,6 +268,8 @@ struct GalleryRoot: View {
 private struct PhotosHome: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.horizontalSizeClass) private var sizeClass
+    /// Matches GalleryRoot: only the iPad regular layout replaces the tab bar with a sidebar.
+    private var tablet: Bool { UIDevice.current.userInterfaceIdiom == .pad && sizeClass == .regular }
     @EnvironmentObject private var work: UploadModel
     let request: () -> Void
     let refresh: () async -> Void
@@ -404,7 +407,7 @@ private struct PhotosHome: View {
             if let api = store.api {
                 ExpiryNotice(session: api.session, compact: true).padding(.horizontal)
             }
-            BackupStrip { store.backupPage = .home }
+            BackupStrip(suppressed: BackupAccessory.supported && !tablet) { store.backupPage = .home }
             if !store.canRead && store.source != .nas &&
                 ((store.remote.isEmpty && store.savedOriginals.isEmpty) || store.source == .phone) {
                 LibraryWelcome(request: request)
@@ -833,12 +836,25 @@ private struct AccountBackupSection: View {
     var body: some View {
         Section {
             Button { store.backupPage = .home } label: {
-                HStack {
-                    Label("照片备份", systemImage: "icloud.and.arrow.up").font(.headline)
+                HStack(spacing: 12) {
+                    BackupRing(size: 36, idleSymbol: "icloud.and.arrow.up")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("照片备份").font(.headline).foregroundStyle(Color(uiColor: .label))
+                        Text(receiver.isEmpty
+                             ? "未配对接收端"
+                             : work.results.isEmpty
+                             ? automation.phase.rawValue
+                             : "\(automation.phase.rawValue) · 已核验 \(work.confirmedCount)/\(work.results.count)")
+                            .font(.caption)
+                            .foregroundStyle(Color(uiColor: .secondaryLabel))
+                            .lineLimit(1)
+                    }
                     Spacer()
-                    if receiver.isEmpty { Text("去配对").font(.subheadline) }
+                    if receiver.isEmpty { Text("去配对").font(.subheadline).foregroundStyle(.tint) }
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                 }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
             .accessibilityIdentifier("account.backup")
             if !receiver.isEmpty {

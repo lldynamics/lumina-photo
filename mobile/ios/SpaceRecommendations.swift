@@ -51,6 +51,7 @@ struct SpaceRecommendations: View {
             if let error = store.review.issue { Text(error).foregroundStyle(.secondary) }
         }
         .navigationTitle("智能整理建议").navigationBarTitleDisplayMode(.inline)
+        .galleryOLEDBackground()
         .task(id: key) { await update(key) }
         .safeAreaInset(edge: .bottom) {
             if !chosen.isEmpty && !checking {
@@ -84,8 +85,17 @@ struct SpaceRecommendations: View {
         return formatByteSize(total) + (n > 0 ? "，另 \(n) 项未知" : "")
     }
 
+    private func riskTint(_ risk: SpaceAdvice.Risk) -> Color {
+        switch risk {
+        case .lower: .green
+        case .review: .orange
+        case .high: .red
+        }
+    }
+
     private func suggestion(_ row: SpaceAdvice) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let riskColor = riskTint(row.risk)
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 12) {
                 Button {
                     let item = GalleryItem(local: row.photo)
@@ -108,9 +118,18 @@ struct SpaceRecommendations: View {
                 }.accessibilityLabel("选择复核").accessibilityValue(selected.contains(row.id) ? "已选" : "未选")
                     .accessibilityIdentifier("advice.pick." + row.id)
             }.buttonStyle(.borderless)
-            Label(row.risk.rawValue + " · " + row.backup.rawValue,
-                  systemImage: row.risk == .lower ? "checkmark.shield" : "exclamationmark.triangle")
-                .font(.subheadline.weight(.semibold))
+            HStack(spacing: 6) {
+                Label(row.risk.rawValue, systemImage: row.risk == .lower ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(riskColor)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(riskColor.opacity(0.12), in: Capsule())
+                Label(row.backup.rawValue, systemImage: row.backup.icon)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(row.backup.tint)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(row.backup.tint.opacity(0.1), in: Capsule())
+            }
             Text(row.caution).font(.footnote).foregroundStyle(.secondary)
             if let at = row.photo.checkedAt {
                 Text("回执核验 " + at.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)

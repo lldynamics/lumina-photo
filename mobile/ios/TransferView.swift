@@ -342,6 +342,7 @@ struct TransferView: View {
     @State private var pairMessage = ""
     @State private var pairing = false
     @State private var discoveryAttempt = 0
+    @State private var nasLogin = false
     @Environment(\.scenePhase) private var backupScenePhase
     @State private var devices: BackupDeviceList?
     @State private var revoking: BackupDeviceList.Device?
@@ -360,6 +361,8 @@ struct TransferView: View {
     @State private var receiptInfo: Receipt?
     @State private var confirm: Receipt?
     @State private var confirmBatchCleanup = false
+    @State private var openReceiptPage = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
 
     private var busy: Bool { pairing || work.running || work.preflighting || work.preparingQueue || selecting || manager.autoRunning || manager.shareBusy }
@@ -383,6 +386,17 @@ struct TransferView: View {
     private var cleanableReceipts: [Receipt] {
         let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
         return scopedReceipts.filter { $0.verifiedBackup && (!keepRecent || !$0.retainedForSafety(since: cutoff)) }
+    }
+
+    private var homePendingBackupCount: Int {
+        work.results.filter {
+            LibrarySignal.receipt($0) == .uploaded && !$0.syntheticOnly && (!$0.fromLocalCache || $0.remoteChecked == true)
+        }.count
+    }
+
+    private var homeCleanableReceipts: [Receipt] {
+        let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
+        return work.results.filter { $0.verifiedBackup && (!keepRecent || !$0.retainedForSafety(since: cutoff)) }
     }
 
     private var selectedCleanableReceipts: [Receipt] {
@@ -477,6 +491,10 @@ struct TransferView: View {
         }
         .task(id: discoveryAttempt) {
             if endpoint.isEmpty && !pairing { await discover() }
+        }
+        .onChange(of: GalleryStore.shared.api?.session.scope) { _, _ in
+            // Signing in from the pairing card can reveal a receiver to authorize.
+            if endpoint.isEmpty && !pairing { discoveryAttempt &+= 1 }
         }
         .onChange(of: backupScenePhase) { _, phase in
             if phase == .active && endpoint.isEmpty && !pairing && !pairMessage.isEmpty {
@@ -759,6 +777,7 @@ struct TransferView: View {
             if !work.history.isEmpty { recentHistory }
         }
         .navigationTitle("备份健康报告")
+        .galleryOLEDBackground()
         .task {
             if !busy && work.serverStatus == nil { await work.testConnection(endpoint: endpoint, token: token) }
             if work.serverStatus?.devicesSupported == true { await loadDevices() }
@@ -776,30 +795,115 @@ struct TransferView: View {
         return work.queue.isEmpty ? "查看记录" : "\(work.queue.count) 项待处理"
     }
 
+    private func backupMetricTile(title: String, count: Int, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Text("\(count)")
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(count > 0 ? tint : Color.primary)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .padding(.horizontal, 4)
+            .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title) \(count) 项")
+    }
+
+    private func pairingStep(_ number: Int, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(number)").font(.subheadline.weight(.bold)).monospacedDigit()
+                .foregroundStyle(.white).frame(width: 26, height: 26)
+                .background(GalleryPalette.actionFill, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("第 \(number) 步，\(title)。\(detail)")
+    }
+
     private var home: some View {
-        List {
+        let metricColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 2 : 4)
+        let cleanableBytesText = bytes(homeCleanableReceipts)
+        return List {
             Section {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 14) {
-                        BackupRing(size: 52)
-                        VStack(alignment: .leading, spacing: 5) {
+                        BackupRing(size: 52, idleSymbol: "icloud.and.arrow.up")
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(manager.phase.rawValue).font(.title3.bold()).accessibilityIdentifier("backup.phase")
                             Text(endpoint.isEmpty ? "通过相册登录授权，或扫描配对码" : clientTitle)
                                 .font(.subheadline).foregroundStyle(.secondary)
+                            if !endpoint.isEmpty {
+                                BackupConnection(work: work, fallback: "等待连接").font(.caption)
+                            }
                         }
                     }
                     if endpoint.isEmpty {
                         if let url = offeredEndpoint {
-                            Text(url).font(.footnote)
-                            Button("授权此设备备份到该 NAS") { Task { await enroll(url) } }.disabled(busy)
+                            Text(url).font(.footnote).foregroundStyle(.secondary)
+                            Button { Task { await enroll(url) } } label: {
+                                Label("授权此设备备份到该 NAS", systemImage: "checkmark.shield")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(busy)
                         }
                         if !pairMessage.isEmpty {
-                            Text(pairMessage).font(.footnote)
+                            Text(pairMessage).font(.footnote).foregroundStyle(.secondary)
                             if TransferRules.isPermissionHint(pairMessage) { NetworkSettingsButton() }
                             Button("重新查找接收端") { discoveryAttempt &+= 1 }.disabled(busy)
                         }
-                        Button("扫码配对") { sheet = .pairing }.galleryPrimaryAction().disabled(busy)
+                        Button { sheet = .pairing } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "qrcode.viewfinder")
+                                Text("扫码配对")
+                            }
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .galleryPrimaryAction()
+                        .controlSize(.regular)
+                        .disabled(busy)
+                        if GalleryStore.shared.api == nil {
+                            // Login-based pairing only appears after signing in; make that path visible.
+                            Button { nasLogin = true } label: {
+                                Label("登录 NAS 相册后自动配对", systemImage: "person.badge.key")
+                                    .font(.body.weight(.medium)).frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered).controlSize(.regular)
+                            .disabled(busy)
+                        }
                     } else {
+                        LazyVGrid(columns: metricColumns, spacing: 8) {
+                            backupMetricTile(title: "待传", count: work.queue.count, tint: .blue) {
+                                queueFilter = .active
+                                tab = .queue
+                            }
+                            backupMetricTile(title: "待核验", count: homePendingBackupCount, tint: .orange) {
+                                receiptFilter = .pendingBackup
+                                openReceiptPage = true
+                            }
+                            backupMetricTile(title: "可清理", count: homeCleanableReceipts.count, tint: .teal) {
+                                receiptFilter = .cleanable
+                                openReceiptPage = true
+                            }
+                            backupMetricTile(title: "失败", count: work.failures.count, tint: .red) {
+                                queueFilter = .failed
+                                tab = .queue
+                            }
+                        }
                         if work.running && work.progressTotal > 0 {
                             ProgressView(value: Double(work.progressDone), total: Double(work.progressTotal)) {
                                 Text("已处理 \(work.progressDone) / \(work.progressTotal) 项").monospacedDigit()
@@ -818,8 +922,19 @@ struct TransferView: View {
                         } else if !work.queue.isEmpty && !manager.rules.automatic.enabled {
                             Button("继续处理 \(work.queue.count) 项") { tab = .queue }
                         } else if !manager.rules.automatic.enabled {
-                            Button("开启自动备份") { mode = .allLibrary; automaticSetup = true; tab = .upload }.accessibilityIdentifier("backup.setup")
-                                .galleryPrimaryAction().disabled(busy)
+                            Button { mode = .allLibrary; automaticSetup = true; tab = .upload } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "icloud.and.arrow.up")
+                                    Text("开启自动备份")
+                                }
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .accessibilityIdentifier("backup.setup")
+                            .galleryPrimaryAction()
+                            .controlSize(.regular)
+                            .disabled(busy)
                         } else if manager.rules.suspended == true {
                             Button("继续自动备份") { manager.setSuspended(false) }.accessibilityIdentifier("backup.resume")
                         } else {
@@ -829,6 +944,13 @@ struct TransferView: View {
                 }.buttonStyle(.borderless).padding(.vertical, 10)
             }
             if !manager.pendingShares.isEmpty { shareInbox }
+            if endpoint.isEmpty {
+                Section {
+                    pairingStep(1, "在网页相册创建收件箱", "「手机备份」面板会生成接收地址和配对二维码。")
+                    pairingStep(2, "扫码，或登录后授权本机", "管理员账号登录后可直接发现接收端，无需手动输入。")
+                    pairingStep(3, "测试连接并开启自动备份", "默认仅在 Wi-Fi 且充电时上传，自动备份不会删除原件。")
+                } header: { Text("如何配对") }
+            }
             if !endpoint.isEmpty {
                 Section {
                     if manager.rules.automatic.enabled && manager.rules.suspended != true && !work.running {
@@ -838,7 +960,17 @@ struct TransferView: View {
                     Button { tab = .queue } label: {
                         LabeledContent("任务与回执", value: taskSummary)
                     }.accessibilityLabel("任务与回执").accessibilityValue(taskSummary).accessibilityIdentifier("backup.tasks")
-                    NavigationLink { receiptPage } label: { Label("管理存储与释放空间", systemImage: "internaldrive") }
+                    NavigationLink { receiptPage } label: {
+                        HStack {
+                            Label("管理存储与释放空间", systemImage: "internaldrive")
+                            Spacer()
+                            if !homeCleanableReceipts.isEmpty {
+                                Text(cleanableBytesText)
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                    }
                         .accessibilityIdentifier("backup.storage")
                     NavigationLink { health } label: { Label("备份健康报告", systemImage: "heart.text.square") }
                         .accessibilityIdentifier("backup.health")
@@ -847,14 +979,17 @@ struct TransferView: View {
             Section {
                 Button { tab = .settings } label: { Label("备份设置", systemImage: "gearshape") }
                     .accessibilityIdentifier("backup.settings")
-                if !manager.pendingShares.isEmpty { shareInbox }
-            if !endpoint.isEmpty {
+                if !endpoint.isEmpty {
                     Button { tab = .upload } label: { Label("选择范围或手动上传", systemImage: "photo.stack") }
                     if let gallery { Link("打开网页相册", destination: gallery) }
                 }
             }
             if !work.history.isEmpty { DisclosureGroup("最近任务") { recentHistory } }
-        }.refreshable {
+        }
+        .galleryOLEDBackground()
+        .navigationDestination(isPresented: $openReceiptPage) { receiptPage }
+        .navigationDestination(isPresented: $nasLogin) { NASManager().environment(GalleryStore.shared) }
+        .refreshable {
             manager.foreground()
             if !busy && !endpoint.isEmpty { await work.testConnection(endpoint: endpoint, token: token) }
         }
@@ -1105,6 +1240,7 @@ struct TransferView: View {
             }.disabled(busy)
             if !work.message.isEmpty { Text(work.message).font(.footnote) }
         }
+        .galleryOLEDBackground()
     }
 
     private var upload: some View {
@@ -1132,7 +1268,6 @@ struct TransferView: View {
                         ProgressView("正在核验…")
                         Button("停止预检") { work.cancelInspection() }
                     }
-                    if let report = work.preflight { PreflightSummary(report: report, status: work.serverStatus) }
                     if !work.queue.isEmpty {
                         Button("先处理未完成的 \(work.queue.count) 项") { tab = .queue }
                     } else {
@@ -1146,8 +1281,12 @@ struct TransferView: View {
                     }
                     if !work.message.isEmpty { Text(work.message).font(.footnote) }
                 }
+                if let report = work.preflight {
+                    PreflightSummary(report: report, status: work.serverStatus)
+                }
             }
         }
+        .galleryOLEDBackground()
         .confirmationDialog("确认本次选片范围", isPresented: Binding(
             get: { pendingSelection != nil }, set: { if !$0 { pendingSelection = nil } }),
             titleVisibility: .visible, presenting: pendingSelection) { approval in
@@ -1203,7 +1342,7 @@ struct TransferView: View {
                              : work.selectedAlbumIDs.isEmpty
                              ? "未选择（共 \(work.albums.count) 个相册）"
                              : "已选 \(work.selectedAlbumIDs.count) 个 · \(work.selectedAlbumsAssetCount) 项")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color(uiColor: .secondaryLabel))
                     }
                 }.disabled(work.running)
                 HStack {
@@ -1241,7 +1380,7 @@ struct TransferView: View {
             }
 
             if !automaticSetup { Toggle("仅传增量（跳过本机已同步项）", isOn: $work.incrementalOnly) }
-            Toggle("允许从 iCloud 拉取未下载原件（仅 Wi-Fi）", isOn: $work.allowICloudDownload)
+            Toggle("允许从 iCloud 拉取原件（仅 Wi-Fi）", isOn: $work.allowICloudDownload)
 
             Toggle("排除实况照片", isOn: Binding(get: { exclusions.omitLive == true }, set: { exclusions.omitLive = $0 }))
             Toggle("排除截图", isOn: $exclusions.omitScreenshots).accessibilityIdentifier("backup.screenshots")
@@ -1359,7 +1498,39 @@ struct TransferView: View {
                 }
             }
             if !work.history.isEmpty { recentHistory }
+            if work.queue.isEmpty && work.results.isEmpty && work.failures.isEmpty && work.history.isEmpty && !work.running {
+                Section {
+                    VStack(spacing: 12) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("暂无备份任务")
+                            .font(.headline)
+                        Text("前往「上传」选择照片，或开启自动增量备份。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button { tab = .upload } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "photo.stack")
+                                Text("选择上传范围")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(GalleryPalette.actionFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+                    .listRowBackground(Color.clear)
+                }
+            }
         }
+        .galleryOLEDBackground()
     }
 
     @ViewBuilder private var summary: some View {
@@ -1402,8 +1573,34 @@ struct TransferView: View {
         formatByteSize(receipts.reduce(Int64(0)) { $0 + Int64($1.totalBytes) })
     }
 
+    private func capacityMetricTile(title: String, size: String, count: Int, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(size)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(count > 0 ? tint : Color.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text("\(count) 项")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(count > 0 ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
     private var receiptPage: some View {
-        List {
+        let verifiedReceipts = scopedReceipts.filter { LibrarySignal.receipt($0) == .verified }
+        let pendingBackupReceipts = scopedReceipts.filter {
+            LibrarySignal.receipt($0) == .uploaded && !$0.syntheticOnly && (!$0.fromLocalCache || $0.remoteChecked == true)
+        }
+        let capacityColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 1 : 3)
+        return List {
             if let reviewIDs {
                 Section("智能整理 · 待复核 \(reviewIDs.count) 项") {
                     Button("读取并核验这些照片的回执", systemImage: "checkmark.shield") {
@@ -1429,9 +1626,12 @@ struct TransferView: View {
                 }
             }
             Section("原件容量 · 已载入结果") {
-                LabeledContent("已核验独立备份", value: bytes(scopedReceipts.filter { LibrarySignal.receipt($0) == .verified }))
-                LabeledContent("等待独立备份", value: bytes(scopedReceipts.filter { LibrarySignal.receipt($0) == .uploaded && !$0.syntheticOnly && (!$0.fromLocalCache || $0.remoteChecked == true) }))
-                LabeledContent("符合清理条件", value: bytes(cleanableReceipts))
+                LazyVGrid(columns: capacityColumns, spacing: 8) {
+                    capacityMetricTile(title: "已核验备份", size: bytes(verifiedReceipts), count: verifiedReceipts.count, tint: .green)
+                    capacityMetricTile(title: "待独立备份", size: bytes(pendingBackupReceipts), count: pendingBackupReceipts.count, tint: .orange)
+                    capacityMetricTile(title: "可清理原件", size: bytes(cleanableReceipts), count: cleanableReceipts.count, tint: .teal)
+                }
+                .padding(.vertical, 2)
                 Text("原件合计与手机实际可释放空间可能不同。缓存记录和测试数据不参与清理。").font(.footnote).foregroundStyle(.secondary)
                 Picker("原件大小", selection: $minSize) {
                     Text("全部").tag(0)
@@ -1447,7 +1647,41 @@ struct TransferView: View {
             if !work.message.isEmpty { Text(work.message).font(.footnote) }
             receiptList
         }
+        .galleryOLEDBackground()
         .navigationTitle("回执与清理")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !selectedCleanableReceipts.isEmpty {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("已选 \(selectedCleanableReceipts.count) 项")
+                                .font(.subheadline.weight(.semibold))
+                                .monospacedDigit()
+                            Text("原件约 \(formatByteSize(selectedCleanupBytes))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Spacer(minLength: 8)
+                        Button("清空") { selectedCleanupIDs.removeAll() }
+                            .buttonStyle(.bordered)
+                            .disabled(busy)
+                        Button(role: .destructive) {
+                            confirmBatchCleanup = true
+                        } label: {
+                            Label("复核并清理", systemImage: "trash")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(busy)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial)
+                }
+            }
+        }
         .sheet(item: $receiptInfo) { receipt in
             NavigationStack {
                 List {
@@ -1584,10 +1818,13 @@ struct TransferView: View {
                                 else { selectedCleanupIDs.insert(r.id) }
                             } label: {
                                 Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
                                     .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
-                                    .padding(.top, 10)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(isChecked ? "取消选择 \(r.label)" : "选择清理 \(r.label)")
                             .disabled(busy)
                         }
                         AssetThumbnailView(assetID: r.id)
@@ -1788,6 +2025,7 @@ struct BackupRing: View {
     @ObservedObject private var manager = TransferAutomation.shared
     @ObservedObject private var work = TransferAutomation.shared.work
     var size: CGFloat = 32
+    var idleSymbol: String = "person.fill"
     private var color: Color {
         switch manager.phase {
         case .verified: .green
@@ -1799,14 +2037,77 @@ struct BackupRing: View {
     var body: some View {
         let progress = Double(work.progressDone) / Double(max(1, work.progressTotal))
         ZStack {
-            Circle().stroke(color.opacity(0.18), lineWidth: 3)
+            Circle().stroke(color.opacity(0.18), lineWidth: 2.5)
             Circle().trim(from: 0, to: manager.phase == .sending ? min(1, max(0, progress)) : 1)
                 .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             Image(systemName: manager.phase == .attention ? "exclamationmark" :
-                    manager.phase == .verified ? "checkmark.shield.fill" : "person.fill")
-                .font(.system(size: size * 0.49, weight: .medium)).foregroundStyle(color)
+                    manager.phase == .verified ? "checkmark.shield.fill" : idleSymbol)
+                .font(.system(size: size * 0.44, weight: .medium)).foregroundStyle(color)
         }.frame(width: size, height: size).accessibilityHidden(true)
+    }
+}
+
+/// iOS 26.1 shows backup progress in the tab bar accessory, like a now-playing bar,
+/// instead of a strip inside the photo wall.
+struct BackupAccessory: ViewModifier {
+    @ObservedObject private var manager = TransferAutomation.shared
+    @ObservedObject private var work = TransferAutomation.shared.work
+    let open: () -> Void
+
+    static var supported: Bool {
+        if #available(iOS 26.1, *) { true } else { false }
+    }
+    @MainActor static func visible(work: UploadModel, manager: TransferAutomation) -> Bool {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"] == "accessory" { return true }
+        #endif
+        return work.running || manager.phase == .attention || manager.phase == .paused
+    }
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: Self.visible(work: work, manager: manager)) {
+                BackupAccessoryBar(open: open)
+            }
+        } else { content }
+    }
+}
+
+@available(iOS 26, *)
+private struct BackupAccessoryBar: View {
+    @ObservedObject private var manager = TransferAutomation.shared
+    @ObservedObject private var work = TransferAutomation.shared.work
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    let open: () -> Void
+
+    var body: some View {
+        let counting = work.running && work.progressTotal > 0
+        Button(action: open) {
+            HStack(spacing: 10) {
+                BackupRing(size: 24, idleSymbol: "icloud.and.arrow.up")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(manager.phase.rawValue).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    if counting && placement != .inline {
+                        Text("\(work.progressDone) / \(work.progressTotal)").font(.caption).monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                if counting && placement == .inline {
+                    Text("\(work.progressDone)/\(work.progressTotal)").font(.caption).monospacedDigit()
+                } else if !work.failures.isEmpty {
+                    Text("\(work.failures.count) 项失败").font(.caption.weight(.medium)).foregroundStyle(.orange)
+                }
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("照片备份")
+        .accessibilityValue(manager.phase.rawValue + (counting ? " \(work.progressDone) / \(work.progressTotal)" : ""))
+        .accessibilityIdentifier("gallery.backup.accessory")
     }
 }
 
@@ -1815,7 +2116,7 @@ struct BackupAvatar: View {
     @ObservedObject private var work = TransferAutomation.shared.work
     let open: () -> Void
     var body: some View {
-        Button(action: open) { BackupRing().frame(width: 40, height: 40) }
+        Button(action: open) { BackupRing(size: 28).frame(width: 36, height: 36) }
             .accessibilityLabel("照片备份")
             .accessibilityValue(manager.phase.rawValue + (work.running ? " \(work.progressDone) / \(work.progressTotal)" : ""))
             .accessibilityIdentifier("gallery.backup")
@@ -1825,9 +2126,11 @@ struct BackupAvatar: View {
 struct BackupStrip: View {
     @ObservedObject private var manager = TransferAutomation.shared
     @ObservedObject private var work = TransferAutomation.shared.work
+    /// The tab bar accessory already shows progress; skip the inline strip there.
+    var suppressed = false
     let open: () -> Void
     var body: some View {
-        if work.running || manager.phase == .attention || manager.phase == .paused {
+        if !suppressed && BackupAccessory.visible(work: work, manager: manager) {
             Button(action: open) {
                 VStack(spacing: 6) {
                     HStack {
