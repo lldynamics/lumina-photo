@@ -579,6 +579,7 @@ struct GalleryViewer: View {
     @State private var showVaultImport = false
     @State private var copying = false
     @State private var dragOffset = CGSize.zero
+    @State private var pullUpAmount: CGFloat = 0
     @State private var holdingLive = false
     @State private var scrubOrigin: Int?
     private let album: AlbumLink?
@@ -611,10 +612,15 @@ struct GalleryViewer: View {
         DragGesture(minimumDistance: 16)
             .onChanged { value in
                 guard !zoomed, !locked, !holdingLive else { return }
-                // On iOS 18+ zoom transition, let the system handle downward drag-to-dismiss cleanly.
-                guard !nativeZoomDismiss else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
+                if dy < -16 && abs(dy) > abs(dx) * 1.35 && dragOffset == .zero {
+                    pullUpAmount = min(64, -dy * 0.55)
+                    return
+                }
+                if pullUpAmount > 0 { pullUpAmount = 0 }
+                // On iOS 18+ zoom transition, let the system handle downward drag-to-dismiss cleanly.
+                guard !nativeZoomDismiss else { return }
                 if dragOffset == .zero {
                     guard abs(dy) > abs(dx) * 1.35 else { return }
                 }
@@ -625,10 +631,16 @@ struct GalleryViewer: View {
             .onEnded { value in
                 guard !zoomed, !locked else {
                     dragOffset = .zero
+                    pullUpAmount = 0
                     return
                 }
                 let dy = value.translation.height
                 let dx = value.translation.width
+                if pullUpAmount > 0 {
+                    withAnimation(reduced ? nil : .spring(response: 0.24, dampingFraction: 0.85)) {
+                        pullUpAmount = 0
+                    }
+                }
                 if !nativeZoomDismiss, dy > 105 || (dy > 40 && value.predictedEndTranslation.height > 200) {
                     closeViewer()
                     return
@@ -698,6 +710,19 @@ struct GalleryViewer: View {
                             .allowsHitTesting(false)
                     }
                 }
+                .overlay(alignment: .bottom) {
+                    if pullUpAmount > 10 && !showInfo {
+                        Label(pullUpAmount >= 40 ? "松手查看照片信息" : "上滑查看照片信息", systemImage: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 14)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                }
+                .sensoryFeedback(.selection, trigger: pullUpAmount >= 40)
             }
             .ignoresSafeArea(.container, edges: visible ? [] : .all)
             .persistentSystemOverlays(visible ? .automatic : .hidden)
@@ -758,7 +783,7 @@ struct GalleryViewer: View {
             .allowsHitTesting(!locked)
             .accessibilityAction(.escape) { if !locked { closeViewer() } }
             .simultaneousGesture(interactiveDismissGesture)
-            .onChange(of: index) { _, _ in zoomed = false; motion = false; holdingLive = false; moved(current.id) }
+            .onChange(of: index) { _, _ in zoomed = false; motion = false; holdingLive = false; pullUpAmount = 0; moved(current.id) }
             .task(id: current.id) {
                 let photo = current, scope = store.visibleScope
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
@@ -781,12 +806,6 @@ struct GalleryViewer: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     AirPlayButton().frame(width: 30, height: 30).accessibilityLabel("隔空播放")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("删除", systemImage: "trash", role: .destructive) {
-                        motion = false
-                        removal = RemovalPlan([current], session: store.api?.session, queue: work.libraryQueue)
-                    }.disabled(locked || store.changingPhotos)
                 }
             }
             .removalSheet($removal, onChange: closeViewer)
@@ -852,25 +871,42 @@ struct GalleryViewer: View {
                 filmstrip
             }
 
-            HStack(spacing: compactLandscape ? 12 : 0) {
-                if compactLandscape {
-                    statusPill
-                    Spacer(minLength: 8)
-                }
-                Button("分享", systemImage: "square.and.arrow.up") { actions.share([current], store: store) }
-                if !compactLandscape { Spacer() }
-                favoriteControl
-                if !compactLandscape { Spacer() }
-                Button("信息", systemImage: "info.circle") { showInfo = true }
-                if !compactLandscape { Spacer() }
-                toolsMenu
-                if let remote = current.remote, current.local == nil {
-                    if !compactLandscape { Spacer() }
-                    Button("存到系统相册", systemImage: "square.and.arrow.down") { confirm = true }
-                        .disabled(store.offline || remote.isMissing == true)
+            ViewerGlassContainer {
+                HStack(spacing: compactLandscape ? 10 : 0) {
+                    if compactLandscape {
+                        statusPill
+                        Spacer(minLength: 8)
+                    }
+                    // Share stands alone on the leading edge, like the system Photos viewer.
+                    Button("分享", systemImage: "square.and.arrow.up") { actions.share([current], store: store) }
+                        .viewerGroup(compact: compactLandscape)
+                    if !compactLandscape { Spacer(minLength: 8) }
+                    HStack(spacing: 0) {
+                        favoriteControl
+                        Button("信息", systemImage: "info.circle") { showInfo = true }
+                        if !current.video {
+                            Button("编辑", systemImage: "slider.horizontal.3") { editing = true }
+                        }
+                        if let remote = current.remote, current.local == nil {
+                            Button("存到系统相册", systemImage: "square.and.arrow.down") { confirm = true }
+                                .disabled(store.offline || remote.isMissing == true)
+                        }
+                    }.viewerGroup(compact: compactLandscape)
+                    if !compactLandscape { Spacer(minLength: 8) }
+                    HStack(spacing: 0) {
+                        toolsMenu
+                        Button {
+                            motion = false
+                            removal = RemovalPlan([current], session: store.api?.session, queue: work.libraryQueue)
+                        } label: {
+                            Label("删除", systemImage: "trash").foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+                        }
+                        .disabled(store.changingPhotos)
+                    }.viewerGroup(compact: compactLandscape)
                 }
             }.buttonStyle(ViewerActionStyle(compact: compactLandscape)).labelStyle(.iconOnly)
-                .padding(.horizontal, compactLandscape ? 16 : 24)
+                .frame(maxWidth: compactLandscape ? .infinity : 460)
+                .padding(.horizontal, compactLandscape ? 14 : 18)
         }
         .padding(.top, compactLandscape ? 6 : 14).padding(.bottom, compactLandscape ? 4 : 6)
         .disabled(locked)
@@ -889,15 +925,16 @@ struct GalleryViewer: View {
     }
 
     private var statusPill: some View {
-        HStack(spacing: 6) {
+        let signal = store.signal(current, work: work)
+        // Reduced preview quality is worth a word; full detail stays one tap away in the status sheet.
+        let preview = !current.video && !motion && fullIndex != index
+            && current.local == nil && !store.hasOfflineCopy(current.remote)
+        return HStack(spacing: 6) {
             Button { showStatus = true } label: {
-                let signal = store.signal(current, work: work)
                 StatusGlyph(state: signal)
-                Text(signal.rawValue)
-            }.buttonStyle(.plain)
-            if !current.video && !motion {
-                Text(fullIndex == index ? "全分辨率" : current.local == nil && !store.hasOfflineCopy(current.remote) ? "NAS 预览" : "高清预览")
-            }
+                if signal == .failed || signal == .missing { Text(signal.rawValue) }
+            }.buttonStyle(.plain).accessibilityLabel("照片状态，\(signal.rawValue)").accessibilityHint("查看原件位置与备份状态")
+            if preview { Text("NAS 预览") }
             if let badge = current.rawBadge, !current.video {
                 Button { original = true } label: {
                     Text(badge).font(.caption2.bold())
@@ -910,9 +947,11 @@ struct GalleryViewer: View {
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(.yellow.opacity(0.24), in: Capsule())
             }
-            Text("· \(index + 1)/\(items.count)").monospacedDigit()
+            Text("\(index + 1)/\(items.count)").monospacedDigit().foregroundStyle(.white.opacity(0.7))
         }
         .font(.caption.weight(.medium))
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
         .foregroundStyle(.white.opacity(0.88))
         .padding(.horizontal, 12).padding(.vertical, 5)
         .background(.ultraThinMaterial, in: Capsule())
@@ -963,49 +1002,53 @@ struct GalleryViewer: View {
     private var filmstrip: some View {
         let low = max(0, index - 60)
         let high = min(items.count, index + 61)
-        return ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 4) {
-                    ForEach(low..<high, id: \.self) { i in
-                        let selected = index == i
-                        Button { index = i } label: {
-                            GalleryImage(item: items[i])
-                                .frame(width: selected ? 44 : 34, height: 42)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .overlay {
-                                    if selected {
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(.white, lineWidth: 2)
+        return GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 4) {
+                        ForEach(low..<high, id: \.self) { i in
+                            let selected = index == i
+                            Button { index = i } label: {
+                                GalleryImage(item: items[i])
+                                    .frame(width: selected ? 44 : 34, height: 42)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay {
+                                        if selected {
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .strokeBorder(.white, lineWidth: 2)
+                                        }
                                     }
-                                }
-                                .opacity(selected ? 1 : 0.65)
+                                    .opacity(selected ? 1 : 0.65)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("第 \(i+1) 项").accessibilityAddTraits(selected ? .isSelected : [])
+                            .id(i)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("第 \(i+1) 项").accessibilityAddTraits(selected ? .isSelected : [])
-                        .id(i)
                     }
-                }.padding(.horizontal, 16)
-            }
-            .frame(height: 44)
-            .scrollIndicators(.hidden)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 10)
-                    .onChanged { value in
-                        guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
-                        if scrubOrigin == nil { scrubOrigin = index }
-                        let step = Int((-value.translation.width / 18).rounded())
-                        let target = max(0, min(items.count - 1, (scrubOrigin ?? index) + step))
-                        if target != index { index = target }
+                    .padding(.horizontal, 16)
+                    .frame(minWidth: geo.size.width)
+                }
+                .scrollIndicators(.hidden)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { value in
+                            guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
+                            if scrubOrigin == nil { scrubOrigin = index }
+                            let step = Int((-value.translation.width / 18).rounded())
+                            let target = max(0, min(items.count - 1, (scrubOrigin ?? index) + step))
+                            if target != index { index = target }
+                        }
+                        .onEnded { _ in scrubOrigin = nil }
+                )
+                .sensoryFeedback(.selection, trigger: scrubOrigin != nil ? index : -1)
+                .onChange(of: index, initial: true) { _, next in
+                    withAnimation(scrubOrigin == nil ? transition : nil) {
+                        proxy.scrollTo(next, anchor: .center)
                     }
-                    .onEnded { _ in scrubOrigin = nil }
-            )
-            .sensoryFeedback(.selection, trigger: scrubOrigin != nil ? index : -1)
-            .onChange(of: index, initial: true) { _, next in
-                withAnimation(scrubOrigin == nil ? transition : nil) {
-                    proxy.scrollTo(next, anchor: .center)
                 }
             }
         }
+        .frame(height: 44)
     }
 
     @ViewBuilder private var favoriteControl: some View {
@@ -1074,13 +1117,39 @@ struct GalleryViewer: View {
     }
 }
 
+/// Icon buttons inside a viewer action group. The group, not each button, draws the backdrop.
 private struct ViewerActionStyle: ButtonStyle {
     var compact = false
     func makeBody(configuration: Configuration) -> some View {
-        let side: CGFloat = compact ? 38 : 46
+        let side: CGFloat = compact ? 38 : 44
         configuration.label.font(compact ? .callout : .title3).frame(width: side, height: side)
-            .background(.ultraThinMaterial, in: Circle())
-            .opacity(configuration.isPressed ? 0.72 : 1)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+private struct ViewerGroupChrome: ViewModifier {
+    let compact: Bool
+    func body(content: Content) -> some View {
+        let padded = content.padding(.horizontal, compact ? 2 : 4)
+        if #available(iOS 26, *) {
+            padded.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            padded.background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+}
+
+private extension View {
+    func viewerGroup(compact: Bool) -> some View { modifier(ViewerGroupChrome(compact: compact)) }
+}
+
+/// Lets neighbouring Liquid Glass groups blend and morph together on iOS 26.
+private struct ViewerGlassContainer<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        if #available(iOS 26, *) { GlassEffectContainer(spacing: 12) { content() } }
+        else { content() }
     }
 }
 
@@ -1268,32 +1337,42 @@ struct PhotoDetails: View {
             }
             Section("详细信息") {
                 if let name = name ?? item.remote?.filename {
-                    HStack(spacing: 6) {
-                        Text(name).font(.headline).textSelection(.enabled)
-                        Spacer(minLength: 4)
-                        if let badge = item.rawBadge ?? detail.formatLabel {
-                            Text(badge).font(.caption2.bold())
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(.secondary.opacity(0.16), in: Capsule())
-                        }
-                        if item.isHDR || detail.hasGainMap == true {
-                            Text("HDR").font(.caption2.bold())
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(.yellow.opacity(0.22), in: Capsule())
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(name)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        if (item.rawBadge ?? detail.formatLabel) != nil || item.isHDR || detail.hasGainMap == true {
+                            HStack(spacing: 6) {
+                                if let badge = item.rawBadge ?? detail.formatLabel {
+                                    Text(badge).font(.caption2.bold())
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(.secondary.opacity(0.16), in: Capsule())
+                                }
+                                if item.isHDR || detail.hasGainMap == true {
+                                    Text("HDR").font(.caption2.bold())
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(.yellow.opacity(0.22), in: Capsule())
+                                }
+                            }
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("拍摄时间")
+                        Text(item.date == .distantPast ? "未知" : item.date.formatted(date: .numeric, time: .shortened))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                         if let est = detail.estimatedDate ?? item.remote?.estimatedDate {
                             Text("估算年代：" + WallDate.title(est.key) + (detail.estimateBasis.map { " · " + $0 } ?? ""))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    Spacer()
-                    Text(item.date == .distantPast ? "未知" : item.date.formatted())
-                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
                     if canEditDate {
                         Button("修改") { editingDate = true }
                             .font(.caption.weight(.medium))

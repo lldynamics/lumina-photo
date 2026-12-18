@@ -25,9 +25,6 @@ struct SelectionTools: View {
         }
         button("分享", "square.and.arrow.up", .share).disabled(selection.unavailable > 0)
         button("加入相册", "rectangle.stack.badge.plus", .album).disabled(!selection.canAdd)
-        Button(role: .destructive) { perform(.delete) } label: {
-            mark("删除", "trash").foregroundStyle(.red)
-        }
         Menu {
             if selection.stills.count >= 2 && selection.canCompare {
                 Button("批量调整照片", systemImage: "slider.horizontal.3") { perform(.adjust) }
@@ -57,6 +54,10 @@ struct SelectionTools: View {
                     .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(selection.unavailable > 0)
             }
         } label: { mark("更多", "ellipsis.circle") }
+        Divider().frame(height: 24)
+        Button(role: .destructive) { perform(.delete) } label: {
+            mark("删除", "trash").foregroundStyle(.red)
+        }
     }
 
     private func button(_ title: String, _ symbol: String, _ command: PhotoCommand) -> some View {

@@ -320,9 +320,11 @@ struct PhotoStudio: View {
                         if !original {
                             StudioControls(edit: $edit, framing: $includeFrame, category: $category,
                                            count: batch.count, filterPreviews: filterPreviews)
+                                .frame(maxWidth: 640)
                             footerActions
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -489,15 +491,16 @@ struct PhotoStudio: View {
             case .transformCopy, .transformReplace:
                 let baseW = CGFloat(input?.size.width ?? CGFloat(remote.width ?? 1000))
                 let baseH = CGFloat(input?.size.height ?? CGFloat(remote.height ?? 1000))
-                let rotatedW = edit.turn % 2 == 1 ? baseH : baseW
-                let rotatedH = edit.turn % 2 == 1 ? baseW : baseH
+                let turns = ((edit.turn % 4) + 4) % 4
+                let rotatedW = turns % 2 == 1 ? baseH : baseW
+                let rotatedH = turns % 2 == 1 ? baseW : baseH
                 let box = edit.normalizedCropBox(imageWidth: rotatedW, imageHeight: rotatedH)
                 let needsCrop = box.width < 0.999 || box.height < 0.999 || box.minX > 0.001 || box.minY > 0.001
                 let crop = needsCrop ? ServerCropRect(
                     x: Double(box.minX), y: Double(box.minY), width: Double(box.width), height: Double(box.height)
                 ) : nil
                 let payload = ServerTransformPayload(
-                    rotate: (edit.turn % 4) * 90,
+                    rotate: turns * 90,
                     flipH: edit.flipH,
                     flipV: edit.flipV,
                     crop: crop,

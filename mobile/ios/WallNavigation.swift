@@ -50,6 +50,7 @@ extension GalleryStore {
 
 struct WallRail: View {
     @Environment(GalleryStore.self) private var store
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilityReduceMotion) private var reduced
     let rail: RailScale
@@ -63,7 +64,8 @@ struct WallRail: View {
     @State private var active: Int?
     @State private var fine: (Int, CGFloat)?
     @State private var preview: GalleryItem?
-    @State private var visible = true
+    @State private var visible = false
+    @State private var armed = false
     @State private var y: CGFloat = 0
     @GestureState private var dragging = false
     private var hover: WallPeriod? {
@@ -79,7 +81,7 @@ struct WallRail: View {
     @ViewBuilder private func marks(_ month: String, _ height: CGFloat) -> some View {
         if let ruler = rail.ruler(current: month, height: height) {
             ZStack(alignment: .topTrailing) {
-                LinearGradient(colors: [.clear, .black.opacity(0.46)], startPoint: .leading, endPoint: .trailing)
+                LinearGradient(colors: [.clear, .black.opacity(scheme == .dark ? 0.42 : 0.24)], startPoint: .leading, endPoint: .trailing)
                     .mask(LinearGradient(stops: [
                         .init(color: .clear, location: 0), .init(color: .black, location: 0.06),
                         .init(color: .black, location: 0.94), .init(color: .clear, location: 1)
@@ -177,9 +179,13 @@ struct WallRail: View {
             if let hover, hover.covers.isEmpty, let id = hover.sample { preview = await store.wallPreview(id) }
         }
         .task(id: Activity(position: position, scrolling: scrolling, dragging: dragging)) {
+            if !armed {
+                armed = true
+                guard scrolling || dragging else { return }
+            }
             visible = true
             guard !scrolling && !dragging else { return }
-            do { try await Task.sleep(for:.milliseconds(1200)); visible = false } catch {}
+            do { try await Task.sleep(for: .milliseconds(1400)); visible = false } catch {}
         }
         .onChange(of:dragging) { _,isDragging in if !isDragging { active = nil; fine = nil } }
         .sensoryFeedback(.selection,trigger:hover?.id)

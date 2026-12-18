@@ -123,6 +123,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Namespace private var zoom
+    @Namespace private var scalePill
     @Environment(\.openWindow) private var openWindow
     @Environment(\.supportsMultipleWindows) private var multiwindow
     @AppStorage("gallery.tabletInspector") private var preferInspector = true
@@ -164,7 +165,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @AppStorage("wall.fold") private var fold = true
     @AppStorage("wall.events") private var showEvents = true
     @AppStorage("wall.trips") private var showTrips = true
-    @State private var frames = [String:CGRect]()
+    // Tile and header geometry is read only by gestures and jump alignment, never to draw.
+    // Keep it outside SwiftUI state: in selection mode every tile reports its frame on each
+    // scroll step, and a @State write there re-evaluated the whole wall per frame.
+    @State private var geometry = WallGeometry()
+    private var frames: [String: CGRect] { geometry.tiles }
+    private var headerFrames: [String: CGRect] { geometry.headers }
     @GestureState private var dragDirection: Axis?
     @State private var dragStart: Set<String>?
     @State private var box: CGRect?
@@ -205,7 +211,6 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var viewedID:String?
     @State private var scrollID: String?
     @State private var wallScrolling = false
-    @State private var headerFrames = [String: CGRect]()
     @State private var landingID: String?
     @State private var showingStart = true
     private var top: String? {
@@ -255,6 +260,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
         return rows[i].date
     }
     private var animation: Animation? { reduced ? nil : .snappy(duration: 0.27) }
+    /// While a backup runs, iOS 26.1 shows its progress bar above the tab bar. Step the scale
+    /// switch aside during scrolling so three floating layers don't stack over the photos.
+    private var sharesBottom: Bool {
+        home && work.running && BackupAccessory.supported
+            && !(UIDevice.current.userInterfaceIdiom == .pad && sizeClass == .regular)
+    }
 
     var body: some View {
         wallWithSheets
@@ -387,7 +398,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
             }
             .toolbar { controls }
             .toolbar(compact && !selecting && home && !inspect && scale == .all && !type.isAccessibilitySize ? .hidden : .automatic, for:.navigationBar)
-            .toolbarBackground(.ultraThinMaterial, for:.navigationBar)
+            .galleryLegacyBarBackground(.ultraThinMaterial)
+            .toolbar(selecting ? .hidden : .automatic, for: .tabBar)
             .sensoryFeedback(.selection, trigger: chosen.count)
             .sensoryFeedback(.selection, trigger: columns)
             .removalSheet($removal, onChange: finishSelection)
@@ -484,13 +496,14 @@ struct GalleryWall<Header: View, Footer: View>: View {
                                 Label("返回刚才位置",systemImage:"arrow.uturn.backward")
                             }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
                         }
-                        if !selecting && !rows.isEmpty && (!compact || scale != .all) {
+                        if !selecting && !rows.isEmpty && (!compact || scale != .all) && !(sharesBottom && wallScrolling && scale == .all) {
                             floatingScaleBar
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                     .padding(.bottom, 12)
                     .animation(reduced ? nil : .snappy(duration: 0.24), value: compact)
+                    .animation(reduced ? nil : .snappy(duration: 0.24), value: sharesBottom && wallScrolling)
                     .animation(reduced ? nil : .snappy(duration: 0.24), value: back?.id)
                 }
                 .task(id:back?.id) {
@@ -590,8 +603,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
                                grouped: home && groupDays ? grid : nil))
         .coordinateSpace(name: "photoWall")
         .simultaneousGesture(scale == .all && !selecting ? pinchGesture(viewport) : nil)
-        .onPreferenceChange(WallHeaderFrames.self) { headerFrames = $0 }
-        .onPreferenceChange(TileFrames.self) { frames = $0 }
+        .onPreferenceChange(WallHeaderFrames.self) { [geometry] in geometry.headers = $0 }
+        .onPreferenceChange(TileFrames.self) { [geometry] in geometry.tiles = $0 }
         .overlay(alignment: .topLeading) {
             if let box {
                 Rectangle().fill(.teal.opacity(0.16)).border(.teal)
@@ -670,7 +683,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     Image(systemName: isLiked ? "heart.fill" : "heart")
                         .foregroundStyle(isLiked ? Color.pink : Color.primary)
                         .frame(maxWidth: .infinity, minHeight: 32)
-                }.accessibilityLabel(isLiked ? "取消收藏" : "收藏")
+                }
+                .tint(isLiked ? .pink : nil)
+                .accessibilityLabel(isLiked ? "取消收藏" : "收藏")
                 if !focused.video {
                     Button { inspectorEditing = focused } label: {
                         Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 32)
@@ -690,7 +705,10 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 }
                 Button(role: .destructive) { requestRemoval([focused]) } label: {
                     Image(systemName: "trash").frame(maxWidth: .infinity, minHeight: 32)
-                }.disabled(store.changingPhotos || actions.busy).accessibilityLabel("删除")
+                }
+                .tint(.red)
+                .disabled(store.changingPhotos || actions.busy)
+                .accessibilityLabel("删除")
             }
             .buttonStyle(.bordered)
             .padding(.horizontal, 10).padding(.top, 8)
@@ -740,7 +758,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 HStack { rangeTitle(topDate, bounds) }.fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: 3) { rangeTitle(topDate, bounds) }
             }.padding(.horizontal, GalleryStyle.inset).padding(.vertical, 9)
-                .frame(maxWidth: .infinity, alignment: .leading).background(.regularMaterial)
+                .frame(maxWidth: .infinity, alignment: .leading).background(.background.opacity(0.94))
                 .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
         }
     }
@@ -764,7 +782,14 @@ struct GalleryWall<Header: View, Footer: View>: View {
                         .font(.subheadline.weight(active ? .semibold : .regular))
                         .foregroundStyle(active ? .white : .primary)
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(active ? GalleryPalette.actionFill : .clear, in: Capsule())
+                        .frame(minHeight: 36)
+                        .background {
+                            if active {
+                                Capsule()
+                                    .fill(GalleryPalette.actionFill)
+                                    .matchedGeometryEffect(id: "scale.active", in: scalePill)
+                            }
+                        }
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -772,9 +797,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
             }
         }
         .padding(4)
-        .background(.regularMaterial, in: Capsule())
-        .overlay { Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .galleryFloatingGlass(in: Capsule())
+        .sensoryFeedback(.selection, trigger: scale)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("时间视图")
     }
@@ -1220,7 +1244,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
     private func dayHeader(_ day: TimelineDay) -> some View {
         let trip = showTrips ? grid.feed?.trips[day.id] : nil
         let month = grid.byMonth[WallDate.month(day.id)]
-        return WallDayHeader(day:day,month:month?.caption(mixed:mixed) ?? "",
+        // A month holding only this day would repeat the day's own count.
+        let soleDay = month.map { $0.missing == 0 && $0.loaded == day.range.count } ?? true
+        return WallDayHeader(day:day,month:soleDay ? "" : month?.caption(mixed:mixed) ?? "",
                              partial:(grid.byStamp[day.id]?.missing ?? 0) > 0,
                              compact:compact && currentStamp == day.id,trip:trip?.count,showEvents:showEvents,
                              calendar:{ calendarOpen = true },select:{
@@ -1448,7 +1474,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
             }
         }.disabled(actions.busy).padding(.horizontal, GalleryStyle.inset).padding(.vertical, 6)
-            .frame(maxWidth: .infinity).background(.regularMaterial)
+            .modifier(SelectionBarChrome())
     }
 
     private var selectionMenu: some View {
@@ -1508,6 +1534,28 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 vaultItems = selected.items
                 vaultOpen = !vaultItems.isEmpty
             }
+        }
+    }
+}
+
+/// Written from preference callbacks and read from gestures, all on the main thread.
+private final class WallGeometry: @unchecked Sendable {
+    var tiles = [String: CGRect]()
+    var headers = [String: CGRect]()
+}
+
+private struct SelectionBarChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            // The tab bar hides while selecting, so float the actions where it was.
+            content
+                .frame(maxWidth: .infinity)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+                .padding(.horizontal, 12).padding(.bottom, 4)
+        } else {
+            content
+                .frame(maxWidth: .infinity).background(.regularMaterial)
+                .overlay(alignment: .top) { Divider() }
         }
     }
 }

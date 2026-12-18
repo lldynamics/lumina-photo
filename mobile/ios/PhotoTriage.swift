@@ -15,17 +15,40 @@ struct PhotoTriageSheet: View {
     @State private var reviewMode = false
     @State private var favoritesApplied = false
     @State private var feedbackCount = 0
+    @State private var confirmClose = false
 
     init(items: [GalleryItem], title: String = "快速整理") {
         self.title = title
         _deck = State(initialValue: TriageDeck(items: items))
     }
 
-    private var dragDirection: TriageDeck.Decision? {
-        if drag.width < -52 && abs(drag.width) > abs(drag.height) { return .trash }
-        if drag.width > 52 && abs(drag.width) > abs(drag.height) { return .keep }
-        if drag.height < -62 && abs(drag.height) > abs(drag.width) { return .favorite }
+    private var dragPreviewDirection: TriageDeck.Decision? {
+        if drag.width < -36 && abs(drag.width) > abs(drag.height) { return .trash }
+        if drag.width > 36 && abs(drag.width) > abs(drag.height) { return .keep }
+        if drag.height < -42 && abs(drag.height) > abs(drag.width) { return .favorite }
         return nil
+    }
+
+    private var dragProgress: Double {
+        min(1, max(abs(drag.width), max(0, -drag.height)) / 95)
+    }
+
+    private var crossedCommitThreshold: Bool {
+        (abs(drag.width) >= 95 && abs(drag.width) > abs(drag.height)) ||
+            (-drag.height >= 95 && abs(drag.height) > abs(drag.width))
+    }
+
+    private var thresholdColor: Color {
+        switch dragPreviewDirection {
+        case .keep: .green
+        case .trash: .red
+        case .favorite: .pink
+        case nil: .clear
+        }
+    }
+
+    private var hasPendingChanges: Bool {
+        !deck.finished && !reviewMode && (!deck.trashItems.isEmpty || !deck.favoriteItems.isEmpty)
     }
 
     var body: some View {
@@ -42,8 +65,13 @@ struct PhotoTriageSheet: View {
             }
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                if !deck.finished && !reviewMode && (!deck.trashItems.isEmpty || !deck.favoriteItems.isEmpty) {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        if hasPendingChanges { confirmClose = true }
+                        else { dismiss() }
+                    }
+                }
+                if hasPendingChanges {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("结算 (\(deck.trashItems.count + deck.favoriteItems.count))") {
                             reviewMode = true
@@ -51,12 +79,22 @@ struct PhotoTriageSheet: View {
                     }
                 }
             }
+            .confirmationDialog("尚未应用本轮整理结果", isPresented: $confirmClose, titleVisibility: .visible) {
+                Button("去结算（\(deck.trashItems.count + deck.favoriteItems.count) 项）") {
+                    reviewMode = true
+                }
+                Button("放弃并关闭", role: .destructive) { dismiss() }
+                Button("继续整理", role: .cancel) {}
+            } message: {
+                Text("已标记 \(deck.favoriteItems.count) 项收藏、\(deck.trashItems.count) 项待删。直接关闭将不会保存本轮标记。")
+            }
             .sheet(item: $addToAlbumItem) { AlbumStudio(items: [$0]) }
             .removalSheet($removal, onChange: {
                 if deck.favoriteItems.isEmpty || favoritesApplied { dismiss() }
             })
             .galleryPresentation(actions)
             .sensoryFeedback(.impact(weight: .light), trigger: feedbackCount)
+            .sensoryFeedback(.selection, trigger: crossedCommitThreshold)
         }
     }
 
@@ -84,16 +122,25 @@ struct PhotoTriageSheet: View {
                     }
                     if let current = deck.current {
                         card(current, size: geo.size)
+                            .overlay {
+                                if crossedCommitThreshold, dragPreviewDirection != nil {
+                                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                        .strokeBorder(thresholdColor, lineWidth: 3)
+                                }
+                            }
                             .overlay(alignment: .topLeading) {
-                                if dragDirection == .keep {
-                                    stamp("保留", color: .green, icon: "checkmark.circle.fill")
-                                } else if dragDirection == .favorite {
-                                    stamp("收藏", color: .pink, icon: "heart.fill")
+                                if dragPreviewDirection == .keep {
+                                    stamp(crossedCommitThreshold ? "松手保留" : "保留", color: .green, icon: "checkmark.circle.fill")
+                                        .opacity(max(0.35, dragProgress))
+                                } else if dragPreviewDirection == .favorite {
+                                    stamp(crossedCommitThreshold ? "松手收藏" : "收藏", color: .pink, icon: "heart.fill")
+                                        .opacity(max(0.35, dragProgress))
                                 }
                             }
                             .overlay(alignment: .topTrailing) {
-                                if dragDirection == .trash {
-                                    stamp("待删", color: .red, icon: "trash.fill")
+                                if dragPreviewDirection == .trash {
+                                    stamp(crossedCommitThreshold ? "松手待删" : "待删", color: .red, icon: "trash.fill")
+                                        .opacity(max(0.35, dragProgress))
                                 }
                             }
                             .offset(drag)
@@ -123,30 +170,37 @@ struct PhotoTriageSheet: View {
             }
             .padding(.horizontal, 14)
 
+            if deck.cursor < 2 {
+                Text("左滑待删 · 上滑收藏 · 右滑保留")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+            }
+
             if let current = deck.current {
                 Text(current.date == .distantPast ? "日期未知" : current.date.formatted(date: .abbreviated, time: .shortened))
                     .font(.footnote).foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 14) {
-                triageButton("撤销", symbol: "arrow.uturn.backward", color: .secondary) {
+            HStack(spacing: 8) {
+                triageButton("撤销", symbol: "arrow.uturn.backward", color: .secondary, highlighted: false) {
                     withAnimation(reduced ? nil : .snappy(duration: 0.2)) {
                         _ = deck.undo()
                         feedbackCount += 1
                     }
                 }.disabled(!deck.canUndo)
 
-                triageButton("待删", symbol: "trash.fill", color: .red) { commit(.trash) }
+                triageButton("待删", symbol: "trash.fill", color: .red, highlighted: dragPreviewDirection == .trash) { commit(.trash) }
 
-                triageButton("相册", symbol: "rectangle.stack.badge.plus", color: .teal) {
+                triageButton("相册", symbol: "rectangle.stack.badge.plus", color: .teal, highlighted: false) {
                     if let current = deck.current { addToAlbumItem = current }
                 }
 
-                triageButton("收藏", symbol: "heart.fill", color: .pink) { commit(.favorite) }
+                triageButton("收藏", symbol: "heart.fill", color: .pink, highlighted: dragPreviewDirection == .favorite) { commit(.favorite) }
 
-                triageButton("保留", symbol: "checkmark", color: .green) { commit(.keep) }
+                triageButton("保留", symbol: "checkmark", color: .green, highlighted: dragPreviewDirection == .keep) { commit(.keep) }
             }
-            .padding(.horizontal).padding(.bottom, 10)
+            .padding(.horizontal, 12).padding(.bottom, 10)
         }
         .padding(.top, 8)
     }
@@ -184,17 +238,22 @@ struct PhotoTriageSheet: View {
             .padding(18)
     }
 
-    private func triageButton(_ title: String, symbol: String, color: Color, action: @escaping () -> Void) -> some View {
+    private func triageButton(_ title: String, symbol: String, color: Color, highlighted: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: symbol)
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(color)
+                    .foregroundStyle(highlighted ? .white : color)
                     .frame(width: 50, height: 50)
-                    .background(color.opacity(0.13), in: Circle())
-                Text(title).font(.caption2).foregroundStyle(.secondary)
+                    .background(highlighted ? color : color.opacity(0.13), in: Circle())
+                    .scaleEffect(highlighted && !reduced ? 1.12 : 1)
+                Text(title).font(.caption2).foregroundStyle(highlighted ? color : .secondary)
             }
-        }.buttonStyle(.plain)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(reduced ? nil : .snappy(duration: 0.16), value: highlighted)
     }
 
     private func commit(_ decision: TriageDeck.Decision) {
@@ -239,5 +298,6 @@ struct PhotoTriageSheet: View {
                 }
             }
         }
+        .galleryOLEDBackground()
     }
 }
