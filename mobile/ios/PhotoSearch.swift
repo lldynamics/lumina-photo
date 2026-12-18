@@ -188,30 +188,15 @@ struct SearchOptions: View {
     @Bindable var model: PhotoSearch
     let years: [AlbumLink]
     var focus: FocusState<Bool>.Binding
+    /// The page supplies a system search field (iOS 26 search tab), so skip the inline one.
+    var nativeField = false
     @State private var smart: SmartRule?
     private var value: SearchPreset { model.draft }
     private var query: String { value.text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(value.mode == 2 ? "海边的日落" : value.mode == 1 ? "文件名、标签或地点" : "日期、场景、图片中的文字", text:
-                    Binding(get: { value.text }, set: { text in
-                        model.draft.text = text
-                        model.run(store, typing: true)
-                    }))
-                    .focused(focus).submitLabel(.search).onSubmit(submit).accessibilityIdentifier("explore.query")
-                if !value.title.isEmpty {
-                    Button("清空", systemImage: "xmark.circle.fill") {
-                        model.draft.text = ""; model.draft.facets = []; model.reset()
-                    }.labelStyle(.iconOnly).foregroundStyle(.secondary).frame(minWidth: 44, minHeight: 44)
-                }
-                Button("搜索", action: submit).disabled(value.title.isEmpty).frame(minHeight: 44)
-                    .fixedSize(horizontal: true, vertical: false)
-            }.disabled(!store.canRead && store.api == nil)
-                .padding(.horizontal, 13).padding(.vertical, 3)
-                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: GalleryStyle.corner))
+            if !nativeField { field }
             if store.api != nil {
                 Picker("搜索范围", selection: Binding(get: { value.mode }, set: { mode in
                     model.draft.mode = mode
@@ -243,7 +228,10 @@ struct SearchOptions: View {
                 suggestions
                 if value.title.isEmpty { journal }
             }
-            if (value.mode == 0 || value.mode == 3) && store.canRead {
+            // Progress is only news while recognition runs. Otherwise it lives in 图库分析, and the
+            // empty-result recovery below still offers to continue recognition.
+            if (value.mode == 0 || value.mode == 3) && store.canRead
+                && (store.insights.running || store.intelligence.running) {
                 NavigationLink {
                     InsightPanel()
                 } label: {
@@ -283,6 +271,27 @@ struct SearchOptions: View {
                 }
             }
         }
+    }
+
+    private var field: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(value.mode == 2 ? "海边的日落" : value.mode == 1 ? "文件名、标签或地点" : "日期、场景、图片中的文字", text:
+                Binding(get: { value.text }, set: { text in
+                    model.draft.text = text
+                    model.run(store, typing: true)
+                }))
+                .focused(focus).submitLabel(.search).onSubmit(submit).accessibilityIdentifier("explore.query")
+            if !value.title.isEmpty {
+                Button("清空", systemImage: "xmark.circle.fill") {
+                    model.draft.text = ""; model.draft.facets = []; model.reset()
+                }.labelStyle(.iconOnly).foregroundStyle(.secondary).frame(minWidth: 44, minHeight: 44)
+            }
+            Button("搜索", action: submit).disabled(value.title.isEmpty).frame(minHeight: 44)
+                .fixedSize(horizontal: true, vertical: false)
+        }.disabled(!store.canRead && store.api == nil)
+            .padding(.horizontal, 13).padding(.vertical, 3)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: GalleryStyle.corner))
     }
 
     private var textProgress: some View {

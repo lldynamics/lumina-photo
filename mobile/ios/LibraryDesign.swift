@@ -249,11 +249,12 @@ struct Chip: View {
     }
 }
 
+/// Shows only the conditions in effect. Choosing filters lives in `PhotoFilterMenu` in the
+/// navigation bar, so an unfiltered library starts with photos instead of a row of controls.
 struct PhotoFilters: View {
     @Binding var source: PhotoSource
     @Binding var favorites: Bool
     @Binding var filter: BackupFilter
-    @State private var choosing = false
 
     private var active: WallFilter { .init(source: source, favorites: favorites, status: filter) }
     private func reset() {
@@ -263,82 +264,74 @@ struct PhotoFilters: View {
     }
 
     var body: some View {
-        VStack(spacing: 3) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { sources; favoriteChip; statusChip }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 4) {
-                    sources
-                    HStack(spacing: 6) { favoriteChip; statusChip }
-                }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 4) { sources; favoriteChip; statusChip }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            if active.count > 0 {
-                ViewThatFits(in: .horizontal) {
-                    HStack { condition; Spacer(minLength: 4); clear }
-                    VStack(alignment: .leading, spacing: 0) { condition; clear }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.font(.subheadline)
-            }
-        }.padding(.horizontal, GalleryStyle.inset)
-            .sheet(isPresented: $choosing) {
-                NavigationStack {
-                    List {
-                        Section("备份与离线状态") {
-                            ForEach(BackupFilter.allCases, id: \.self) { choice in
-                                Button {
-                                    filter = choice
-                                    choosing = false
-                                } label: {
-                                    HStack {
-                                        Text(choice.label).foregroundStyle(.primary)
-                                        Spacer()
-                                        if filter == choice { Image(systemName: "checkmark").accessibilityHidden(true) }
-                                    }.contentShape(Rectangle())
-                                }.accessibilityAddTraits(filter == choice ? .isSelected : [])
-                            }
-                        }
-                        Section {
-                            Button("清除全部筛选") { reset(); choosing = false }.disabled(active.count == 0)
-                        } footer: {
-                            Text("仅本机表示没有上传记录，也没有匹配到 NAS 原件。匹配或上传成功都不能证明独立备份已经完成。")
-                        }
+        if active.count > 0 {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    if source != .all {
+                        Button { source = .all } label: { Chip(title: source.title, selected: true, remove: true) }
+                            .accessibilityLabel("移除条件，\(source.title)").accessibilityIdentifier("gallery.source")
                     }
-                    .navigationTitle("筛选照片").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { choosing = false } } }
-                }.presentationDetents([.large])
+                    if favorites {
+                        Button { favorites = false } label: {
+                            Chip(title: "收藏", selected: true, symbol: "heart.fill", remove: true)
+                        }.accessibilityLabel("移除条件，收藏").accessibilityIdentifier("gallery.favorites")
+                    }
+                    if filter != .all {
+                        Button { filter = .all } label: { Chip(title: filter.label, selected: true, remove: true) }
+                            .accessibilityLabel("移除条件，\(filter.label)")
+                    }
+                    if active.count > 1 {
+                        Button("清除筛选", action: reset).font(.subheadline).foregroundStyle(.tint)
+                            .frame(minHeight: 44).padding(.leading, 4)
+                    }
+                }.padding(.horizontal, GalleryStyle.inset)
             }
+            .scrollIndicators(.hidden)
+            .buttonStyle(.plain)
+            .transition(.opacity)
+        }
     }
+}
 
-    private var sources: some View {
+/// The navigation bar entry for source, favorites and backup status filters.
+struct PhotoFilterMenu: View {
+    @Binding var source: PhotoSource
+    @Binding var favorites: Bool
+    @Binding var filter: BackupFilter
+    @State private var explaining = false
+
+    private var active: WallFilter { .init(source: source, favorites: favorites, status: filter) }
+
+    var body: some View {
         Menu {
             Picker("照片来源", selection: $source) {
                 ForEach(PhotoSource.allCases, id: \.self) { item in Text(item.title).tag(item) }
+            }.pickerStyle(.inline)
+            Toggle(isOn: $favorites) { Label("仅显示收藏", systemImage: "heart") }
+            Picker(selection: $filter) {
+                ForEach(BackupFilter.allCases, id: \.self) { choice in Text(choice.label).tag(choice) }
+            } label: {
+                Label("备份与离线状态", systemImage: "checkmark.shield")
+                Text(filter.label)
+            }.pickerStyle(.menu)
+            Divider()
+            Button("状态说明", systemImage: "questionmark.circle") { explaining = true }
+            if active.count > 0 {
+                Button("清除全部筛选", systemImage: "xmark.circle", role: .destructive) {
+                    source = .all; favorites = false; filter = .all
+                }
             }
-        } label: { Chip(title: source.title, selected: source != .all, symbol: "chevron.down") }
-        .accessibilityLabel("照片来源").accessibilityValue(source.title).accessibilityIdentifier("gallery.source")
-    }
-    private var favoriteChip: some View {
-        Button { favorites.toggle() } label: {
-            Chip(title: "收藏", selected: favorites, symbol: favorites ? "heart.fill" : "heart")
-        }.accessibilityHint("只显示所选来源的收藏").accessibilityIdentifier("gallery.favorites")
-    }
-    private var statusChip: some View {
-        Button { choosing = true } label: {
-            Chip(title: active.count == 0 ? "筛选" : "筛选 \(active.count)", selected: filter != .all,
-                 symbol: "line.3.horizontal.decrease")
-        }.accessibilityValue(filter.label).accessibilityIdentifier("gallery.filter")
-    }
-    @ViewBuilder private var condition: some View {
-        if filter != .all {
-            Button { filter = .all } label: {
-                Label(filter.label, systemImage: "xmark.circle.fill").fixedSize(horizontal: false, vertical: true)
-            }.accessibilityLabel("移除条件，\(filter.label)").frame(minHeight: 44)
-        } else {
-            Text(favorites ? "已收藏的项目" : "仅显示" + source.rawValue + "项目").foregroundStyle(.secondary)
+        } label: {
+            Label(active.count == 0 ? "筛选" : "筛选 \(active.count)",
+                  systemImage: active.count == 0 ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
         }
-    }
-    private var clear: some View {
-        Button("清除筛选", action: reset).frame(minHeight: 44)
+        .accessibilityValue(active.count == 0 ? "未筛选" : "\(active.count) 个条件")
+        .accessibilityIdentifier("gallery.filter")
+        .alert("备份与离线状态", isPresented: $explaining) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("仅本机表示没有上传记录，也没有匹配到 NAS 原件。匹配或上传成功都不能证明独立备份已经完成。")
+        }
     }
 }
 
@@ -373,19 +366,40 @@ private struct ToastOverlay: ViewModifier {
     @Binding var message: String?
     @Environment(\.accessibilityReduceMotion) private var reduced
     func body(content: Content) -> some View {
-        content.overlay(alignment: .bottom) {
+        content.overlay(alignment: .top) {
             if let message {
-                Label(message, systemImage: "checkmark.circle.fill").font(.callout.weight(.medium))
-                    .padding(.horizontal, 18).padding(.vertical, 12).background(.regularMaterial, in: Capsule())
-                    .padding(.horizontal).padding(.bottom, 18).allowsHitTesting(false)
-                    .transition(.opacity)
+                Label(message, systemImage: "checkmark.circle.fill")
+                    .font(.callout.weight(.medium))
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    }
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .allowsHitTesting(false)
+                    .transition(reduced ? .opacity : .move(edge: .top).combined(with: .opacity))
                     .task(id: message) {
                         UIAccessibility.post(notification: .announcement, argument: message)
                         do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
                         if self.message == message { self.message = nil }
                     }
             }
-        }.animation(reduced ? nil : .easeInOut(duration: 0.18), value: message)
+        }.animation(reduced ? nil : .snappy(duration: 0.22), value: message)
+    }
+}
+
+private struct OLEDListBackground: ViewModifier {
+    @AppStorage("gallery.appearance") private var appearance = AppearanceMode.system
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(appearance.isOLED ? .hidden : .automatic)
+            .background(appearance.isOLED ? Color.black : Color.clear)
     }
 }
 
@@ -394,6 +408,29 @@ extension View {
         font(.title2.bold()).accessibilityAddTraits(.isHeader)
     }
     func galleryToast(_ message: Binding<String?>) -> some View { modifier(ToastOverlay(message: message)) }
+    func galleryOLEDBackground() -> some View { modifier(OLEDListBackground()) }
+
+    /// iOS 26 draws Liquid Glass bars with a scroll edge effect. A forced bar material would
+    /// replace it with an opaque band, so only older systems get the explicit background.
+    @ViewBuilder func galleryLegacyBarBackground(_ material: Material) -> some View {
+        if #available(iOS 26, *) { self } else { toolbarBackground(material, for: .navigationBar) }
+    }
+
+    /// Collapse the tab bar while scrolling down through content on iOS 26.
+    @ViewBuilder func galleryTabBarMinimize() -> some View {
+        if #available(iOS 26, *) { tabBarMinimizeBehavior(.onScrollDown) } else { self }
+    }
+
+    /// Floating controls over photos: Liquid Glass on iOS 26, a bordered material before it.
+    @ViewBuilder func galleryFloatingGlass<S: Shape>(in shape: S, interactive: Bool = true) -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else {
+            background(.regularMaterial, in: shape)
+                .overlay { shape.stroke(.primary.opacity(0.08), lineWidth: 0.5) }
+                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        }
+    }
 }
 
 enum WallBookmark {
@@ -436,19 +473,25 @@ struct WallDayHeader: View {
         if cal.isDateInYesterday(day.date) { return "昨天 " + day.date.formatted(.dateTime.weekday(.wide)) }
         if let prior = cal.date(byAdding:.day,value:-2,to:Date()), cal.isDate(prior,inSameDayAs:day.date) { return "前天" }
         if day.date == .distantPast { return WallDate.title(day.stamp) }
+        // The month row above already names the year and month. Repeat only what it lacks.
+        if showsMonth { return day.date.formatted(.dateTime.month().day().weekday(.abbreviated)) }
+        if cal.component(.year, from: day.date) == cal.component(.year, from: Date()) {
+            return day.date.formatted(.dateTime.month().day().weekday(.abbreviated))
+        }
         return day.date.formatted(.dateTime.year().month().day().weekday(.abbreviated))
     }
+    private var showsMonth: Bool { day.startsMonth && !compact && day.date != .distantPast }
     private var count: String {
         let label = compact || day.videos == 0 ? "\(day.range.count) 项" : "\(day.range.count-day.videos) 张 · \(day.videos) 视频"
         return (partial ? "已载 " : "") + label
     }
     var body: some View {
         VStack(alignment:.leading,spacing:4) {
-            if day.startsMonth && !compact && day.date != .distantPast {
+            if showsMonth {
                 HStack {
                     Button(WallDate.title(WallDate.month(day.stamp)),action:calendar).font(.title3.bold())
                     Spacer()
-                    Text(month).font(.caption).foregroundStyle(.secondary)
+                    if !month.isEmpty { Text(month).font(.caption).foregroundStyle(.secondary) }
                 }
             }
             ViewThatFits(in:.horizontal) {
@@ -459,8 +502,8 @@ struct WallDayHeader: View {
                 Button(action:showTrip) { Label("旅行片段 · 展开 \(trip) 项",systemImage:"map").font(.caption.bold()) }
             }
         }.font(.subheadline).buttonStyle(.plain)
-            .padding(.horizontal,GalleryStyle.inset).padding(.vertical,compact ? 4 : 8)
-            .frame(maxWidth:.infinity,alignment:.leading).background(.regularMaterial)
+            .padding(.horizontal,GalleryStyle.inset).padding(.vertical,compact ? 4 : 6)
+            .frame(maxWidth:.infinity,alignment:.leading).background(.background.opacity(0.94))
     }
     private var date: some View {
         Button(action:calendar) {
@@ -478,7 +521,9 @@ struct WallDayHeader: View {
                         event((day.range.lowerBound+bounds[i])..<(day.range.lowerBound+bounds[i+1]))
                     }
                 }
-            } label: { Label("\(day.events.count+1)",systemImage:"rectangle.stack").font(.caption) }
+            } label: {
+                Label("\(day.events.count+1) 个片段",systemImage:"rectangle.stack").font(.caption).foregroundStyle(.secondary)
+            }.accessibilityHint("按时间和地点查看当天的片段")
         }
         Button(count,action:select).font(.caption).foregroundStyle(.secondary).accessibilityHint("选择当天已加载项目")
     }

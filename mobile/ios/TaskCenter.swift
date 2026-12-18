@@ -117,6 +117,7 @@ struct TaskCenter: View {
             await store.refreshFamilyNews()
         }
         .navigationTitle("待处理中心").navigationBarTitleDisplayMode(.inline)
+        .galleryOLEDBackground()
         .sheet(item: $transfer) { TransferView(startAt: $0, followUpIDs: followUpIDs) }
     }
 
@@ -152,6 +153,7 @@ private struct MissingOriginals: View {
                 }
             }
         }.navigationTitle("NAS 原件缺失")
+            .galleryOLEDBackground()
             .sheet(item: $photo) { StatusSheet(item: $0) }
     }
 }

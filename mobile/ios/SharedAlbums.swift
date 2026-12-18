@@ -441,7 +441,34 @@ struct LibraryShortcuts: View {
   }
   @Environment(\.dynamicTypeSize) private var textSize
   var links: [SectionLink] = SectionLink.allCases
+  /// Grouped rows read as a quiet tool list (like 实用工具 in the system Photos app);
+  /// the grid suits a few prominent entries.
+  var list = false
   var body: some View {
+    if list {
+      VStack(spacing: 0) {
+        ForEach(links) { link in
+          NavigationLink { link.destination } label: {
+            HStack(spacing: 12) {
+              Image(systemName: link.icon).font(.body).foregroundStyle(.tint).frame(width: 26)
+              Text(link.rawValue).foregroundStyle(.primary)
+              if link == .family, !store.familyNews.isEmpty {
+                Circle().fill(.orange).frame(width: 8, height: 8).accessibilityLabel("有新照片")
+              }
+              Spacer(minLength: 4)
+              Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, GalleryStyle.inset).frame(minHeight: 48).contentShape(Rectangle())
+          }.buttonStyle(.plain)
+          if link != links.last { Divider().padding(.leading, GalleryStyle.inset + 38) }
+        }
+      }
+      .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: GalleryStyle.corner))
+    } else {
+      grid
+    }
+  }
+  private var grid: some View {
     LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilitySize ? 260 : 145), spacing: GalleryStyle.gutter)], spacing: GalleryStyle.gutter) {
       ForEach(links) { link in
         NavigationLink {

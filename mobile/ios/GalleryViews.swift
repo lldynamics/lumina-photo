@@ -40,21 +40,52 @@ struct GalleryRoot: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     private var wide: Bool { UIDevice.current.userInterfaceIdiom == .pad && sizeClass == .regular }
 
-    private var pages: some View {
+    private var photosPage: some View {
+        NavigationStack {
+            PhotosHome(request: { Task { await local(request: true) } }, refresh: { await refresh() })
+        }.id("photos-" + (store.visibleScope?.uuidString ?? ""))
+    }
+    private var albumsPage: some View {
+        NavigationStack { AlbumsHome() }.id("albums-" + (store.visibleScope?.uuidString ?? ""))
+    }
+    private var explorePage: some View {
+        NavigationStack { ExploreHome() }
+            // The search-role tab docks a field attached to its navigation stack in the tab bar.
+            .modifier(TabSearch(store: store))
+            .environment(\.exploreSearchHosted, ExploreSearch.native)
+            .id("explore-" + (store.visibleScope?.uuidString ?? ""))
+    }
+    private var accountPage: some View {
+        NavigationStack { AccountHome(request: { Task { await local(request: true) } }) }
+    }
+
+    @ViewBuilder private var pages: some View {
         @Bindable var gallery = store
-        return TabView(selection: $gallery.tab) {
-            NavigationStack {
-                PhotosHome(request: { Task { await local(request: true) } }, refresh: { await refresh() })
-            }.id("photos-" + (store.visibleScope?.uuidString ?? ""))
-            .tabItem { Label("照片", systemImage: "photo.on.rectangle.angled") }.tag(GalleryTab.photos)
-            NavigationStack { AlbumsHome() }.id("albums-" + (store.visibleScope?.uuidString ?? ""))
-                .tabItem { Label("相册", systemImage: "rectangle.stack") }.tag(GalleryTab.albums)
-                .badge(store.familyNews.count)
-            NavigationStack { ExploreHome() }.id("explore-" + (store.visibleScope?.uuidString ?? ""))
-                .tabItem { Label("探索", systemImage: "sparkle.magnifyingglass") }.tag(GalleryTab.discover)
-            NavigationStack { AccountHome(request: { Task { await local(request: true) } }) }
-                .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(GalleryTab.account)
-                .badge(work.failures.count)
+        if #available(iOS 18, *) {
+            TabView(selection: $gallery.tab) {
+                Tab("照片", systemImage: "photo.on.rectangle.angled", value: GalleryTab.photos) { photosPage }
+                Tab("相册", systemImage: "rectangle.stack", value: GalleryTab.albums) { albumsPage }
+                    .badge(store.familyNews.count)
+                // iOS 26 lifts the search role out of the bar and docks its search field at the bottom.
+                Tab("探索", systemImage: "sparkle.magnifyingglass", value: GalleryTab.discover,
+                    role: ExploreSearch.native ? TabRole.search : nil) { explorePage }
+                Tab("我的", systemImage: "person.crop.circle", value: GalleryTab.account) { accountPage }
+                    .badge(work.failures.count)
+            }
+            .galleryTabBarMinimize()
+        } else {
+            TabView(selection: $gallery.tab) {
+                photosPage
+                    .tabItem { Label("照片", systemImage: "photo.on.rectangle.angled") }.tag(GalleryTab.photos)
+                albumsPage
+                    .tabItem { Label("相册", systemImage: "rectangle.stack") }.tag(GalleryTab.albums)
+                    .badge(store.familyNews.count)
+                explorePage
+                    .tabItem { Label("探索", systemImage: "sparkle.magnifyingglass") }.tag(GalleryTab.discover)
+                accountPage
+                    .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(GalleryTab.account)
+                    .badge(work.failures.count)
+            }
         }
     }
 
@@ -109,13 +140,29 @@ struct GalleryRoot: View {
         .onChange(of: store.commandRefreshTick) { _, _ in
             Task { await refresh() }
         }
+        .onChange(of: store.tab) { _, tab in
+            sidebarTool = nil
+            if tab != .albums { albumID = nil }
+        }
+        .onChange(of: store.commandTabTick) { _, _ in
+            sidebarTool = nil
+            if store.tab == .albums { albumID = nil }
+        }
         .onOpenURL { url in
             guard url.scheme == "luminagallery" else { return }
             switch url.host {
-            case "discover", "memories", "search": store.tab = .discover
-            case "backup": store.backupPage = .home
-            case "albums": store.tab = .albums
-            case "photos": store.tab = .photos
+            case "discover", "memories", "search":
+                sidebarTool = nil
+                store.tab = .discover
+            case "backup":
+                store.backupPage = .home
+            case "albums":
+                sidebarTool = nil
+                albumID = nil
+                store.tab = .albums
+            case "photos":
+                sidebarTool = nil
+                store.tab = .photos
             default: break
             }
         }
@@ -137,7 +184,8 @@ struct GalleryRoot: View {
             case "settings": store.tab = .account; store.backupPage = .settings
             case "albums", "ledger", "travel", "year", "smart", "people", "insights", "private", "family", "space", "offline": store.tab = .albums
             case "explore", "search", "map", "topics", "story", "movie": store.tab = .discover
-            case "account", "nas", "sync": store.tab = .account
+            case "account", "nas", "sync", "appearance", "legend": store.tab = .account
+            case "searchfocus": store.openSearch()
             default: break
             }
             #endif
@@ -218,6 +266,7 @@ struct GalleryRoot: View {
 
 private struct PhotosHome: View {
     @Environment(GalleryStore.self) private var store
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @EnvironmentObject private var work: UploadModel
     let request: () -> Void
     let refresh: () async -> Void
@@ -390,8 +439,10 @@ private struct PhotosHome: View {
                 Text("已显示 \(rows.count) 项").font(.footnote).foregroundStyle(.secondary)
             }
         }
+        .animation(.snappy(duration: 0.22), value: choice.count)
         .navigationTitle("照片")
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(CompactTitleRemoval(active: sizeClass == .compact))
         .refreshable { await refresh() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -400,9 +451,15 @@ private struct PhotosHome: View {
                     BackupAvatar { store.backupPage = .home }
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("搜索", systemImage: "magnifyingglass") { searching = true }.keyboardShortcut("f")
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("搜索", systemImage: "magnifyingglass") {
+                    // iOS 26 keeps one search: the Explore tab's field docked in the tab bar.
+                    if ExploreSearch.native { store.openSearch() } else { searching = true }
+                }.keyboardShortcut("f")
                     .accessibilityIdentifier("gallery.search")
+                if store.canRead || store.api != nil {
+                    PhotoFilterMenu(source: $gallery.source, favorites: $favorites, filter: $filter)
+                }
             }
         }
         .onChange(of: store.tab) { _, tab in if tab != .photos { searching = false } }
@@ -509,6 +566,41 @@ private struct PhotosHome: View {
     }
 }
 
+/// iOS 26: a search field attached to the search tab's navigation stack docks in the tab bar while the search-role
+/// tab is selected. Explore reads the query and submissions back from the store.
+private struct TabSearch: ViewModifier {
+    @Bindable var store: GalleryStore
+    @FocusState private var focused: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .searchable(text: $store.exploreQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("日期、场景、图片中的文字"))
+                .searchFocused($focused)
+                .onSubmit(of: .search) { store.exploreSubmitTick &+= 1 }
+                .onChange(of: store.pendingSearchFocus, initial: true) { _, pending in
+                    guard pending else { return }
+                    store.pendingSearchFocus = false
+                    Task { @MainActor in
+                        // Let the tab switch settle before activating the field.
+                        try? await Task.sleep(for: .milliseconds(250))
+                        focused = true
+                    }
+                }
+        } else { content }
+    }
+}
+
+/// On iPhone the photos bar carries the task center, backup, search, filter, select and options
+/// controls. The selected tab already names the page, so give the space to the controls instead
+/// of a truncated title. The title stays set for accessibility and the iPad split view.
+private struct CompactTitleRemoval: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *), active { content.toolbar(removing: .title) }
+        else { content }
+    }
+}
+
 private struct LibraryWelcome: View {
     @Environment(GalleryStore.self) private var store
     let request: () -> Void
@@ -591,6 +683,10 @@ struct Tile: View {
 
     var body: some View {
         GalleryImage(item: item)
+            .overlay {
+                // Wash selected tiles so the choice reads at a glance, not only from the small check.
+                if selected == true { Color.white.opacity(0.22).allowsHitTesting(false) }
+            }
             .overlay(alignment: .topTrailing) {
                 if let selected {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -792,17 +888,16 @@ private struct AccountHome: View {
     @State private var confirmMatch = false
     @State private var nasManager = false
     @State private var syncing = false
-    @State private var showLegend = false
+    #if targetEnvironment(simulator)
+    @State private var previewPage: String?
+    #endif
     @AppStorage("gallery.appearance") private var appearance = AppearanceMode.system
-    @AppStorage("gallery.tileSpacing") private var spacingStyle = GridSpacingStyle.standard
-    @AppStorage("gallery.tileRadius") private var cornerStyle = TileCornerStyle.sharp
-    @AppStorage("gallery.hdrDisplay") private var hdrDisplay = true
 
     var body: some View {
         Form {
             AccountBackupSection()
             Section {
-                ConnectionSummary()
+                ConnectionSummary(showsReceiver: false)
                 Button(store.api == nil ? "连接 NAS 相册" : "管理 NAS 与连接诊断", systemImage: "externaldrive.connected.to.line.below") { nasManager = true }
                 if let api = store.api {
                     NavigationLink {
@@ -839,39 +934,36 @@ private struct AccountHome: View {
             }
             PhotoWidgetSettings()
             Section("图库与空间") {
-                NavigationLink("图库分析与智能整理") { InsightPanel() }
-                NavigationLink("空间管理"){SpacePanel()}
+                NavigationLink { InsightPanel() } label: { Label("图库分析与智能整理", systemImage: "sparkles.rectangle.stack") }
+                NavigationLink { SpacePanel() } label: { Label("空间管理", systemImage: "internaldrive") }
                 if let free = work.serverStatus?.primaryFreeBytes { LabeledContent("NAS 可用空间", value: formatByteSize(free)) }
                 if let free = work.serverStatus?.backupFreeBytes { LabeledContent("独立备份可用空间", value: formatByteSize(free)) }
             }
-            Section("外观与显示") {
-                Picker("外观模式", selection: $appearance) {
-                    ForEach(AppearanceMode.allCases) { Text($0.rawValue).tag($0) }
+            Section("设置") {
+                NavigationLink { AppearanceSettings() } label: {
+                    LabeledContent {
+                        Text(appearance.rawValue)
+                    } label: { Label("外观与显示", systemImage: "paintbrush") }
                 }
-                Picker("照片墙间距", selection: $spacingStyle) {
-                    ForEach(GridSpacingStyle.allCases) { Text($0.rawValue).tag($0) }
-                }
-                Picker("缩略图边角", selection: $cornerStyle) {
-                    ForEach(TileCornerStyle.allCases) { Text($0.rawValue).tag($0) }
-                }
-                Toggle("HDR 高动态范围显示", isOn: $hdrDisplay)
-            }
-            Section {
-                DisclosureGroup("照片状态标记说明", isExpanded: $showLegend) {
-                    ForEach([LibrarySignal.phone, .waiting, .paused, .sending, .uploaded, .verified, .matched, .nas, .offline, .failed, .missing], id: \.self) { signal in
-                        Label { Text(signal.rawValue) } icon: { StatusGlyph(state: signal) }
-                    }
-                }.font(.subheadline)
+                NavigationLink { StatusLegend() } label: { Label("照片状态标记说明", systemImage: "questionmark.circle") }
             }
         }
         .navigationTitle("我的")
+        .galleryOLEDBackground()
         .navigationDestination(isPresented: $nasManager) { NASManager() }
         .navigationDestination(isPresented: $syncing) { SyncSettings().id(store.visibleScope) }
+        #if targetEnvironment(simulator)
+        .navigationDestination(item: $previewPage) { page in
+            if page == "appearance" { AppearanceSettings() } else { StatusLegend() }
+        }
+        #endif
         #if targetEnvironment(simulator)
         .onAppear {
             switch ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"] {
             case "nas": nasManager = true
             case "sync": syncing = true
+            case "appearance": previewPage = "appearance"
+            case "legend": previewPage = "legend"
             default: break
             }
         }
@@ -882,6 +974,52 @@ private struct AccountHome: View {
         } message: {
             Text("逐项计算本机原件指纹，不上传照片或下载 iCloud 原件。对已加载且大小相符的候选照片，NAS 会按需读取原件补算指纹。")
         }
+    }
+}
+
+/// Low-frequency display preferences, moved off the main 「我的」 list.
+private struct AppearanceSettings: View {
+    @AppStorage("gallery.appearance") private var appearance = AppearanceMode.system
+    @AppStorage("gallery.tileSpacing") private var spacingStyle = GridSpacingStyle.standard
+    @AppStorage("gallery.tileRadius") private var cornerStyle = TileCornerStyle.sharp
+    @AppStorage("gallery.hdrDisplay") private var hdrDisplay = true
+    var body: some View {
+        Form {
+            Section {
+                Picker("外观模式", selection: $appearance) {
+                    ForEach(AppearanceMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+            } footer: { Text("「深色（纯黑 OLED）」在 OLED 屏幕上更省电，也更能衬托照片。") }
+            Section("照片墙") {
+                Picker("间距", selection: $spacingStyle) {
+                    ForEach(GridSpacingStyle.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Picker("缩略图边角", selection: $cornerStyle) {
+                    ForEach(TileCornerStyle.allCases) { Text($0.rawValue).tag($0) }
+                }
+            }
+            Section {
+                Toggle("HDR 高动态范围显示", isOn: $hdrDisplay)
+            } footer: { Text("关闭后按标准动态范围显示 HDR 照片和视频。") }
+        }
+        .navigationTitle("外观与显示").navigationBarTitleDisplayMode(.inline)
+        .galleryOLEDBackground()
+    }
+}
+
+private struct StatusLegend: View {
+    var body: some View {
+        List {
+            Section {
+                ForEach([LibrarySignal.phone, .waiting, .paused, .sending, .uploaded, .verified, .matched, .nas, .offline, .failed, .missing], id: \.self) { signal in
+                    Label { Text(signal.rawValue) } icon: { StatusGlyph(state: signal) }
+                }
+            } footer: {
+                Text("点按照片角标或大图下方的状态，可核对原件位置、上传回执与独立备份。")
+            }
+        }
+        .navigationTitle("照片状态标记").navigationBarTitleDisplayMode(.inline)
+        .galleryOLEDBackground()
     }
 }
 

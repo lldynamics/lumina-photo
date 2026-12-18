@@ -114,6 +114,20 @@ final class GalleryStore {
     var backupPage: TransferTab?
     var commandRefreshTick = 0
     var commandTriageTick = 0
+    var commandTabTick = 0
+    func selectTab(_ next: GalleryTab) {
+        tab = next
+        commandTabTick &+= 1
+    }
+    /// Set when another page asks Explore to open with its search field focused.
+    var pendingSearchFocus = false
+    /// iOS 26 hosts Explore's search field on the tab view. Explore mirrors these into its model.
+    var exploreQuery = ""
+    var exploreSubmitTick = 0
+    func openSearch() {
+        selectTab(.discover)
+        pendingSearchFocus = true
+    }
     var source = PhotoSource.all
     var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     var canRead: Bool { status == .authorized || status == .limited }

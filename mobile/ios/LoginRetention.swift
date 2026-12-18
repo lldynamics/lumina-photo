@@ -3,7 +3,8 @@ import SwiftUI
 struct ConnectionSummary: View {
     @Environment(GalleryStore.self) private var store
     @AppStorage(CredentialStore.endpointKey) private var receiver = ""
-
+    /// 「我的」 shows the receiver in its own backup section right above.
+    var showsReceiver = true
     static func destination(_ endpoint: String) -> String {
         guard let url = URL(string: endpoint), let name = url.host, !name.isEmpty else { return "尚未配对" }
         return name + (url.port.map { ":\($0)" } ?? "")
@@ -22,8 +23,10 @@ struct ConnectionSummary: View {
                 }
             } icon: { Image(systemName: "photo.stack").foregroundStyle(.tint) }
             .accessibilityElement(children: .combine)
-            Label("备份接收端 · \(Self.destination(receiver))", systemImage: "externaldrive.badge.icloud")
-                .font(.subheadline).foregroundStyle(.secondary)
+            if showsReceiver {
+                Label("备份接收端 · \(Self.destination(receiver))", systemImage: "externaldrive.badge.icloud")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
         }.padding(.vertical, 4)
     }
 }

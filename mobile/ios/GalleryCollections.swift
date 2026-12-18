@@ -393,6 +393,28 @@ private struct AlbumLayoutEditor: View {
     }
 }
 
+/// A quiet entry card for secondary destinations and empty-state actions on the albums page.
+private struct AlbumsRow: View {
+    let title: String
+    let subtitle: String
+    let symbol: String
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).font(.title3).foregroundStyle(.tint).frame(width: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline).foregroundStyle(Color(uiColor: .label))
+                Text(subtitle).font(.footnote).foregroundStyle(Color(uiColor: .secondaryLabel))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, GalleryStyle.inset).padding(.vertical, 12)
+        .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: GalleryStyle.corner))
+        .contentShape(Rectangle())
+    }
+}
+
 struct AlbumsHome: View {
     #if targetEnvironment(simulator)
     @State private var testPage:LibraryShortcuts.SectionLink?
@@ -454,13 +476,8 @@ struct AlbumsHome: View {
             let personal = group == .local
             if personal {
                 NavigationLink { SmartAlbums() } label: {
-                    HStack {
-                        Label("智能相册", systemImage: "wand.and.stars").font(.headline)
-                        Spacer()
-                        Text("按条件自动更新").font(.footnote).foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right").font(.caption)
-                    }.padding(GalleryStyle.inset).background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: GalleryStyle.corner))
-                }
+                    AlbumsRow(title: "智能相册", subtitle: "按条件自动更新", symbol: "wand.and.stars")
+                }.buttonStyle(.plain)
             }
             let items = store.localAlbums.filter {
                 ($0.symbol == "photo.stack") == personal && (!showPins || !localIDs.contains($0.id))
@@ -470,8 +487,8 @@ struct AlbumsHome: View {
                 CollectionGrid(links: items, pins: $pins)
             } else if personal && store.canRead && store.localAlbums.allSatisfy({ $0.symbol != "photo.stack" }) {
                 Button { create = true } label: {
-                    Label("创建我的第一个相册", systemImage: "plus.circle").frame(maxWidth: .infinity)
-                }.buttonStyle(.bordered).controlSize(.large)
+                    AlbumsRow(title: "新建相册", subtitle: "把照片收在一起，原件不会移动", symbol: "plus.rectangle.on.rectangle")
+                }.buttonStyle(.plain)
             }
         case .faces:
             let portraits = store.discovery.people
@@ -489,7 +506,7 @@ struct AlbumsHome: View {
             }
         case .utilities:
             Text(group.rawValue).galleryHeading()
-            LibraryShortcuts(links: [.insights, .space, .offline, .privateAlbum, .trash])
+            LibraryShortcuts(links: [.insights, .space, .offline, .privateAlbum, .trash], list: true)
         case .network:
             Text(group.rawValue).galleryHeading()
             if store.api != nil {
@@ -608,8 +625,9 @@ struct AlbumsHome: View {
                     if let message = store.message { Text(message).foregroundStyle(.secondary) }
                 } else {
                     NavigationLink { NASManager() } label: {
-                        Label("连接 NAS 相册", systemImage: "externaldrive.connected.to.line.below").frame(maxWidth: .infinity)
-                    }.buttonStyle(.bordered).controlSize(.large)
+                        AlbumsRow(title: "连接 NAS 相册", subtitle: "浏览家中 NAS 的图库、文件夹与家庭共享",
+                                  symbol: "externaldrive.connected.to.line.below")
+                    }.buttonStyle(.plain)
                 }
         }
     }
@@ -622,7 +640,7 @@ struct AlbumsHome: View {
         }
         .background(appearance.isOLED ? Color.black : Color.clear)
         .navigationTitle("相册")
-        .toolbarBackground(.thinMaterial, for: .navigationBar)
+        .galleryLegacyBarBackground(.thinMaterial)
         .sheet(isPresented: $editingLayout) { AlbumLayoutEditor() }
         #if targetEnvironment(simulator)
         .navigationDestination(item:$testPage){$0.destination}
@@ -666,19 +684,59 @@ struct AlbumsHome: View {
     }
 }
 
+enum ExploreSearch {
+    /// iOS 26 docks a search-role tab's field at the bottom of the screen. Use it for Explore
+    /// there; earlier systems keep the inline field and the search sheet on the photos page.
+    static var native: Bool {
+        if #available(iOS 26, *) { true } else { false }
+    }
+}
+
+extension EnvironmentValues {
+    /// True when the tab view owns Explore's search field (iPhone tab layout on iOS 26).
+    @Entry var exploreSearchHosted = false
+}
+
+private struct ExploreNativeSearch: ViewModifier {
+    let active: Bool
+    @Binding var text: String
+    let prompt: String
+    var focus: FocusState<Bool>.Binding
+    let submit: () -> Void
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *), active {
+            content
+                .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(prompt))
+                .searchFocused(focus)
+                .onSubmit(of: .search, submit)
+        } else { content }
+    }
+}
+
 struct ExploreHome: View {
     @Environment(GalleryStore.self) private var store
+    @Environment(\.exploreSearchHosted) private var hosted
     var searchOnly = false
     @FocusState private var focus: Bool
     @State private var search = PhotoSearch()
     @State private var customize = false
     @State private var categories = [AlbumLink]()
     @State private var years = [AlbumLink]()
+    private var native: Bool { ExploreSearch.native && !searchOnly }
+    private func apply(_ text: String) {
+        guard text != search.draft.text else { return }
+        search.draft.text = text
+        if text.isEmpty && search.draft.facets.isEmpty { search.reset() }
+        else { search.run(store, typing: true) }
+    }
+    private var prompt: String {
+        search.draft.mode == 2 ? "海边的日落" : search.draft.mode == 1 ? "文件名、标签或地点" : "日期、场景、图片中的文字"
+    }
     var body: some View {
         GalleryWall(grid: search.grid, nextPage: search.more > 0 ? { search.run(store, append: true) } : nil,
                     highlight: search.highlight) {
             LazyVStack(alignment: .leading, spacing: 16) {
-                SearchOptions(model: search, years: years, focus: $focus)
+                SearchOptions(model: search, years: years, focus: $focus, nativeField: native)
                 if !search.started && !search.loading && search.draft.title.isEmpty {
                     if !searchOnly {
                         SmartExplore(albumYears: years, categories: categories)
@@ -710,6 +768,22 @@ struct ExploreHome: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+        .modifier(ExploreNativeSearch(
+            active: native && !hosted,
+            text: Binding(get: { search.draft.text }, set: apply),
+            prompt: prompt, focus: $focus,
+            submit: { focus = false; search.run(store) }))
+        .onChange(of: store.exploreQuery) { _, text in if hosted { apply(text) } }
+        .onChange(of: store.exploreSubmitTick) { _, _ in if hosted { search.run(store) } }
+        .onChange(of: search.draft.text) { _, text in
+            // Suggestions and restored searches edit the draft; keep the docked field in step.
+            if hosted, store.exploreQuery != text { store.exploreQuery = text }
+        }
+        .onChange(of: store.pendingSearchFocus, initial: true) { _, pending in
+            guard pending, native, !hosted else { return }
+            store.pendingSearchFocus = false
+            focus = true
+        }
         .navigationTitle(searchOnly ? "搜索" : "探索")
         .toolbar {
             if !searchOnly && !search.started {
@@ -719,9 +793,13 @@ struct ExploreHome: View {
             }
         }
         .sheet(isPresented: $customize) { ExploreLayoutEditor() }
-        .navigationBarTitleDisplayMode(.inline)
+        // Browse pages (相册, 探索, 我的) share large titles; the search sheet stays compact.
+        .navigationBarTitleDisplayMode(searchOnly ? .inline : .large)
         .refreshable { await store.refreshRemote() }
-        .onAppear { search.restore(store); focus = searchOnly && !search.started }
+        .onAppear {
+            search.restore(store); focus = searchOnly && !search.started
+            if hosted { store.exploreQuery = search.draft.text }
+        }
         .onDisappear { search.cancel() }
         .onChange(of: store.status) { _, _ in search.reset() }
         .onChange(of: store.changeGeneration) { _, _ in
