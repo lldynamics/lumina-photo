@@ -353,6 +353,7 @@ enum GalleryFixtures {
         try await OfflineFixtures.check()
         try verifyPhaseUpgrades()
         try verifyRound2Upgrades()
+        try verifyRound6Upgrades()
         print("Gallery fixtures passed: identity, live pairs, merge, ordering, pagination, login, request encoding and offline cache isolation")
     }
 
@@ -560,5 +561,87 @@ enum GalleryFixtures {
             precondition(threw, "Expected invalid historical estimate to throw")
         }
         print("Round 2 upgrades passed: RAW/HDR format detection, vImage RGB/Luma histogram and historical date validation")
+    }
+
+    private static func verifyRound6Upgrades() throws {
+        // 1. Global admin role vs scoped admin vs member
+        let origin = URL(string: "https://nas.example.com")!
+        let globalAdmin = GallerySession(
+            origin: origin, displayName: "Admin", cookie: "s=1", proof: "p", expires: .distantFuture, scope: UUID(),
+            username: "admin", role: "admin",
+            account: NASAccount(id: 1, username: "admin", displayName: "Admin", role: "admin", allowedLibraryIds: nil)
+        )
+        precondition(globalAdmin.isGlobalAdmin)
+        let scopedAdmin = GallerySession(
+            origin: origin, displayName: "Scoped", cookie: "s=1", proof: "p", expires: .distantFuture, scope: UUID(),
+            username: "subadmin", role: "admin",
+            account: NASAccount(id: 2, username: "subadmin", displayName: "Scoped", role: "admin", allowedLibraryIds: [1])
+        )
+        precondition(!scopedAdmin.isGlobalAdmin)
+        let member = GallerySession(
+            origin: origin, displayName: "Member", cookie: "s=1", proof: "p", expires: .distantFuture, scope: UUID(),
+            username: "u", role: "member", account: nil
+        )
+        precondition(!member.isGlobalAdmin)
+
+        // 2. Folder move path guards
+        precondition(!NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "", targetLibraryId: 1, targetParentPath: "2026"))
+        precondition(!NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "2026/旅行", targetLibraryId: 1, targetParentPath: "2026/旅行"))
+        precondition(!NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "2026/旅行", targetLibraryId: 1, targetParentPath: "2026/旅行/京都"))
+        precondition(!NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "2026/旅行", targetLibraryId: 1, targetParentPath: "2026"))
+        precondition(NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "2026/旅行", targetLibraryId: 1, targetParentPath: ""))
+        precondition(NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "2026/旅行", targetLibraryId: 1, targetParentPath: "2025"))
+        precondition(NASFolderPathRules.canMoveFolder(sourceLibraryId: 1, sourcePath: "2026/旅行", targetLibraryId: 2, targetParentPath: "2026"))
+
+        // 3. Server JSON contract decoding: FolderTree coverMediaId, SystemInfo, AIStatus, Diagnostics, PurgeResult, PrivacyRule
+        let coverTreeJSON = """
+        {"libraries":[{"libraryId":1,"libraryName":"主库","folderPath":"","totalCount":8,"coverMediaId":42,"children":[
+            {"libraryId":1,"name":"京都","folderPath":"京都","totalCount":5,"coverMediaId":88,"children":[]}
+        ]}]}
+        """
+        let coverTree = try JSONDecoder().decode(FolderTree.self, from: Data(coverTreeJSON.utf8))
+        let coverLinks = coverTree.libraries.flatMap { $0.links(0) }
+        precondition(coverLinks[0].serverCoverID == 42 && coverLinks[1].serverCoverID == 88)
+
+        let aiJSON = """
+        {"enabled":true,"modelId":"clip-vit","totalPhotos":500,"peopleCount":12,"facesCount":180,"ocrWithTextCount":45,
+         "clipModel":{"modelId":"clip-vit","visionCached":true,"textCached":true,"cached":true,"sizeBytes":350000000,"downloading":false,"downloadProgress":null,"downloadMessage":null,"lastError":null},
+         "tasks":{
+           "clip":{"key":"clip","running":true,"paused":false,"modelLoaded":true,"processed":250,"total":500,"pending":250,"currentFile":"IMG_1.JPG","lastError":null,"downloadProgress":null,"downloadMessage":null},
+           "face":{"key":"face","running":false,"paused":false,"modelLoaded":false,"processed":500,"total":500,"pending":0,"currentFile":null,"lastError":null,"downloadProgress":null,"downloadMessage":null},
+           "ocr":{"key":"ocr","running":false,"paused":false,"modelLoaded":false,"processed":100,"total":100,"pending":0,"currentFile":null,"lastError":null,"downloadProgress":null,"downloadMessage":null}
+         }}
+        """
+        let ai = try JSONDecoder().decode(NASAiStatus.self, from: Data(aiJSON.utf8))
+        precondition(ai.anyRunning && abs(ai.tasks.clip.fraction - 0.5) < 0.001 && ai.peopleCount == 12)
+
+        let diagJSON = """
+        {"version":"1.2.3","commit":"abc1234","platform":"darwin","arch":"arm64","nodeVersion":"v24.0.0","inContainer":false,"uptimeSec":7320,"memoryRssMb":210,"trashMode":"os-trash",
+         "cacheBytes":{"thumbsSm":10485760,"thumbsLg":52428800,"videoPreviews":20971520},
+         "mediaTools":{"ffmpeg":true,"ffprobe":true,"heifConvert":false,"dcrawEmu":true,"sips":true,"hwEncoder":"videotoolbox"}}
+        """
+        let diag = try JSONDecoder().decode(NASSystemDiagnostics.self, from: Data(diagJSON.utf8))
+        precondition(diag.mediaTools.hwEncoder == "videotoolbox" && diag.cacheBytes.thumbsLg == 52428800)
+
+        let purgeJSON = """
+        {"purgedCount":3,"freedBytes":15728640,"errors":["a.jpg: 原位置文件内容已改变"]}
+        """
+        let purge = try JSONDecoder().decode(NASPurgeResult.self, from: Data(purgeJSON.utf8))
+        precondition(purge.purgedCount == 3 && purge.freedBytes == 15728640 && purge.errors.count == 1)
+
+        let ruleJSON = """
+        {"libraryId":1,"libraryName":"主库","folderPath":"私密","exclusionScope":"allPhotos","isExcluded":false,"isLocked":true,"isUnlocked":false,"lockUpdatedAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
+        """
+        let rule = try JSONDecoder().decode(NASFolderPrivacyRule.self, from: Data(ruleJSON.utf8))
+        precondition(rule.exclusionScope == .allPhotos && rule.isLocked && !rule.isUnlocked)
+
+        let privacyPatch = NASFolderPrivacyPatch(
+            libraryId: 1, folderPath: "私密", exclusionScope: .allPhotos,
+            lockAction: .set, currentPasscode: nil, newPasscode: "1234", forceAdminReset: nil
+        )
+        let encodedPatch = try JSONSerialization.jsonObject(with: JSONEncoder().encode(privacyPatch)) as! [String: Any]
+        precondition((encodedPatch["exclusionScope"] as? String) == "allPhotos" && (encodedPatch["lockAction"] as? String) == "set")
+
+        print("Round 6 upgrades passed: admin role check, folder move guards, cover sync, AI/diagnostics/purge/privacy contracts")
     }
 }

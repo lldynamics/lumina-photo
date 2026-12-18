@@ -304,6 +304,15 @@ struct GallerySession: Codable, Sendable, Equatable {
     var role: String?
     var account: NASAccount?
 
+    var isGlobalAdmin: Bool {
+        guard role == "admin" else { return false }
+        if let account {
+            if let accRole = account.role, accRole != "admin" { return false }
+            if account.allowedLibraryIds != nil { return false }
+        }
+        return true
+    }
+
     func invalidated(by error: Error, now: Date = Date()) -> Bool {
         switch error {
         case GalleryError.loginRejected(let id, let end): return scope == id && expires == end
@@ -408,6 +417,7 @@ struct AlbumLink: Identifiable, Sendable {
     var editable = false
     var smart: SmartRule?
     var preserveOrder = false
+    var serverCoverID: Int?
 
     func gallery(local: [LocalPhoto], remote: [RemotePhoto]) -> [GalleryItem] {
         guard preserveOrder, let ids else {
@@ -449,6 +459,7 @@ struct FolderTree: Decodable {
         let name: String?
         let folderPath: String?
         let totalCount: Int
+        let coverMediaId: Int?
         let isLocked: Bool?
         let effectiveLocked: Bool?
         let isUnlocked: Bool?
@@ -464,7 +475,7 @@ struct FolderTree: Decodable {
             let link = AlbumLink(id: "f\(libraryId):\(path)", title: libraryName ?? name ?? path, count: totalCount,
                                  symbol: symbol,
                                  filter: ["libraryId": String(libraryId), "folderPath": path, "includeSubfolders": "1"],
-                                 depth: depth, locked: sealed, unlocked: unlockedNow)
+                                 depth: depth, locked: sealed, unlocked: unlockedNow, serverCoverID: coverMediaId)
             return [link] + (sealed ? [] : children.flatMap { $0.links(depth + 1) })
         }
     }

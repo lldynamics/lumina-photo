@@ -241,13 +241,36 @@ struct GalleryAPI: Sendable {
         try check(response, mutation: true)
     }
 
+    private func serverErrorMessage(from data: Data) -> String? {
+        struct ErrorBody: Decodable { let error: String? }
+        guard let msg = try? JSONDecoder().decode(ErrorBody.self, from: data).error?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !msg.isEmpty else { return nil }
+        return msg
+    }
+
+    private func checkMutation(_ response: URLResponse, data: Data) throws {
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch code {
+        case 200, 201, 204: return
+        case 401: throw GalleryError.loginRejected(session.scope, session.expires)
+        case 400, 403, 404, 409, 429, 507:
+            if let message = serverErrorMessage(from: data) {
+                throw NSError(domain: "LuminaAPI", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            if code == 403 { throw GalleryError.access }
+            throw GalleryError.unavailable(code)
+        default:
+            throw GalleryError.unavailable(code)
+        }
+    }
+
     func mutate<T: Encodable & Sendable>(_ path: String, _ body: T, method: String = "POST") async throws -> Data {
         var req = try authorizedRequest(path)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await GalleryTransport.shared.data(for: req)
-        try check(response, mutation: true)
+        try checkMutation(response, data: data)
         return data
     }
 
@@ -348,17 +371,21 @@ struct GalleryAPI: Sendable {
         let (data, response) = try await GalleryTransport.shared.data(for: req)
         try check(response)
         guard response.mimeType?.hasPrefix("image/") == true else { throw GalleryError.invalid }
-        let persist = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Lumina-Persist-Allowed") != "0"
+        let http = response as? HTTPURLResponse
+        let noStore = http?.value(forHTTPHeaderField: "Cache-Control")?.lowercased().contains("no-store") == true
+        let persist = unlockCookie == nil && !noStore && http?.value(forHTTPHeaderField: "X-Lumina-Persist-Allowed") != "0"
         return (data, persist)
     }
 
     func thumbnailBatch(_ ids: [Int]) async throws -> ThumbBatchResult {
         let unique = Array(ids.prefix(48))
-        guard !unique.isEmpty else { return ThumbBatchResult(items: [:], persistAllowed: true) }
+        guard !unique.isEmpty else { return ThumbBatchResult(items: [:], persistAllowed: unlockCookie == nil) }
         let req = try downloadRequest("media/thumbs/sm-batch", query: ["ids": unique.map(String.init).joined(separator: ",")])
         let (data, response) = try await GalleryTransport.shared.data(for: req)
         try check(response)
-        let persist = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Lumina-Persist-Allowed") != "0"
+        let http = response as? HTTPURLResponse
+        let noStore = http?.value(forHTTPHeaderField: "Cache-Control")?.lowercased().contains("no-store") == true
+        let persist = unlockCookie == nil && !noStore && http?.value(forHTTPHeaderField: "X-Lumina-Persist-Allowed") != "0"
         let decoded = try ThumbBatchCodec.decode(data)
         var map = [Int: ThumbBatchItem]()
         map.reserveCapacity(decoded.count)
@@ -779,8 +806,8 @@ extension GalleryAPI {
     func deleteShare(id: Int) async throws {
         var req = try authorizedRequest("shares/\(id)")
         req.httpMethod = "DELETE"
-        let (_, response) = try await GalleryTransport.shared.data(for: req)
-        try check(response, mutation: true)
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
     }
 
     func removeFromAlbum(albumId: String, mediaIds: [Int]) async throws {
@@ -793,8 +820,8 @@ extension GalleryAPI {
     func deleteAlbum(albumId: String) async throws {
         var req = try authorizedRequest("albums/\(albumId)")
         req.httpMethod = "DELETE"
-        let (_, response) = try await GalleryTransport.shared.data(for: req)
-        try check(response, mutation: true)
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
     }
 
     func createFolder(libraryId: Int, parentPath: String, name: String) async throws {
@@ -802,9 +829,17 @@ extension GalleryAPI {
         _ = try await mutate("folder-albums/create", Body(libraryId: libraryId, parentPath: parentPath, name: name))
     }
 
-    func renameFolder(libraryId: Int, folderPath: String, newName: String) async throws {
+    @discardableResult
+    func renameFolder(libraryId: Int, folderPath: String, newName: String) async throws -> String? {
         struct Body: Encodable { let libraryId: Int; let folderPath: String; let newName: String }
-        _ = try await mutate("folder-albums/rename", Body(libraryId: libraryId, folderPath: folderPath, newName: newName))
+        var req = try authorizedRequest("folder-albums/rename")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, newName: newName))
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
+        guard let http = response as? HTTPURLResponse else { return nil }
+        return Self.extractFolderUnlockCookie(from: http, url: session.origin)
     }
 
     func moveMediaToFolder(mediaIds: [Int], targetLibraryId: Int, targetFolderPath: String, copy: Bool) async throws {
@@ -841,11 +876,12 @@ extension GalleryAPI {
         req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, passcode: passcode))
         let (data, response) = try await GalleryTransport.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
-        if http.statusCode == 401 {
-            let msg = (try? JSONDecoder().decode(Reply.self, from: data))?.error ?? "文件夹密码不正确。"
-            throw NSError(domain: "LuminaPrivacy", code: 401, userInfo: [NSLocalizedDescriptionKey: msg])
+        if [401, 409, 429].contains(http.statusCode) {
+            let fallback = http.statusCode == 429 ? "密码错误次数过多，请稍后再试。" : "文件夹密码不正确。"
+            let msg = (try? JSONDecoder().decode(Reply.self, from: data))?.error ?? fallback
+            throw NSError(domain: "LuminaPrivacy", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        try check(response, mutation: true)
+        try checkMutation(response, data: data)
         let reply = try JSONDecoder().decode(Reply.self, from: data)
         let extracted = Self.extractFolderUnlockCookie(from: http, url: session.origin)
         let resolvedCookie: String? = extracted == "" ? nil : (extracted ?? unlockCookie)
@@ -904,7 +940,7 @@ extension GalleryAPI {
         var req = try authorizedRequest("tags/\(id)")
         req.httpMethod = "DELETE"
         let (data, response) = try await GalleryTransport.shared.data(for: req)
-        try check(response, mutation: true)
+        try checkMutation(response, data: data)
         return try JSONDecoder().decode(Response.self, from: data).tags
     }
 
@@ -952,5 +988,401 @@ extension GalleryAPI {
             page.cursor += page.next.count
         }
         return results
+    }
+}
+
+// MARK: - Round 6: NAS Control Center, Trash Purge & Folder Lifecycle / Privacy Rules
+
+struct NASLibraryInfo: Decodable, Identifiable, Equatable, Sendable {
+    let id: Int
+    let name: String
+    let rootPath: String
+    let isReadonly: Bool
+    let isOnline: Bool?
+    let missingCount: Int?
+    let originalCount: Int?
+    let lastScanAt: String?
+    let itemCount: Int
+    let totalBytes: Int64
+}
+
+struct NASScanProgress: Decodable, Equatable, Sendable {
+    let status: String
+    let libraryId: Int?
+    let libraryName: String?
+    let scannedFiles: Int
+    let newFiles: Int
+    let updatedFiles: Int
+    let removedFiles: Int
+    let thumbnailsDone: Int
+    let thumbnailsTotal: Int
+    let currentFile: String?
+    let message: String?
+
+    var isActive: Bool { status != "idle" }
+}
+
+struct NASSystemInfoSnapshot: Decodable, Equatable, Sendable {
+    struct Stats: Decodable, Equatable, Sendable {
+        let totalMedia: Int
+        let photoCount: Int
+        let videoCount: Int
+        let favoriteCount: Int
+        let trashCount: Int
+        let trashBytes: Int64
+        let totalBytes: Int64
+    }
+    let diskLevel: String
+    let version: String
+    let platform: String
+    let arch: String
+    let hostname: String?
+    let stats: Stats
+    let scan: NASScanProgress
+}
+
+enum NASAiTaskKey: String, CaseIterable, Codable, Identifiable, Sendable {
+    case clip, face, ocr, all
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .clip: return "语义搜索（CLIP）"
+        case .face: return "人脸检测与聚类"
+        case .ocr: return "图文识别（OCR）"
+        case .all: return "全部 AI 索引"
+        }
+    }
+}
+
+struct NASAiTaskStatus: Decodable, Equatable, Sendable {
+    let key: String
+    let running: Bool
+    let paused: Bool
+    let modelLoaded: Bool
+    let processed: Int
+    let total: Int
+    let pending: Int
+    let currentFile: String?
+    let lastError: String?
+    let downloadProgress: Double?
+    let downloadMessage: String?
+
+    var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1, max(0, Double(processed) / Double(total)))
+    }
+}
+
+struct NASAiClipModelStatus: Decodable, Equatable, Sendable {
+    let modelId: String
+    let visionCached: Bool
+    let textCached: Bool
+    let cached: Bool
+    let sizeBytes: Int64
+    let downloading: Bool
+    let downloadProgress: Double?
+    let downloadMessage: String?
+    let lastError: String?
+}
+
+struct NASAiStatus: Decodable, Equatable, Sendable {
+    struct Tasks: Decodable, Equatable, Sendable {
+        let clip: NASAiTaskStatus
+        let face: NASAiTaskStatus
+        let ocr: NASAiTaskStatus
+    }
+    let enabled: Bool
+    let modelId: String
+    let clipModel: NASAiClipModelStatus
+    let totalPhotos: Int
+    let tasks: Tasks
+    let peopleCount: Int
+    let facesCount: Int
+    let ocrWithTextCount: Int
+
+    var anyRunning: Bool { tasks.clip.running || tasks.face.running || tasks.ocr.running || clipModel.downloading }
+}
+
+enum NASClearCacheTarget: String, CaseIterable, Codable, Identifiable, Sendable {
+    case thumbsLg
+    case videoPreviews
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .thumbsLg: return "大图缩略图缓存（thumbsLg）"
+        case .videoPreviews: return "视频悬浮预览缓存（videoPreviews）"
+        }
+    }
+}
+
+struct NASSystemDiagnostics: Decodable, Equatable, Sendable {
+    struct CacheBytes: Decodable, Equatable, Sendable {
+        let thumbsSm: Int64
+        let thumbsLg: Int64
+        let videoPreviews: Int64
+    }
+    struct MediaTools: Decodable, Equatable, Sendable {
+        let ffmpeg: Bool
+        let ffprobe: Bool
+        let heifConvert: Bool
+        let dcrawEmu: Bool
+        let sips: Bool
+        let hwEncoder: String?
+    }
+    let version: String
+    let commit: String?
+    let platform: String
+    let arch: String
+    let nodeVersion: String
+    let inContainer: Bool
+    let uptimeSec: Int
+    let memoryRssMb: Int
+    let trashMode: String
+    let cacheBytes: CacheBytes
+    let mediaTools: MediaTools
+}
+
+struct NASClearCacheResult: Decodable, Equatable, Sendable {
+    let freedBytes: Int64
+    let removedFiles: Int
+    let targets: [String]
+}
+
+struct NASPurgeResult: Decodable, Equatable, Sendable {
+    let purgedCount: Int
+    let freedBytes: Int64
+    let errors: [String]
+}
+
+struct NASFolderDeleteResult: Decodable, Equatable, Sendable {
+    let deletedFolder: String?
+    let trashedCount: Int?
+}
+
+enum NASFolderExclusionScope: String, CaseIterable, Codable, Identifiable, Sendable {
+    case none
+    case allPhotos
+    case global
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "正常显示"
+        case .allPhotos: return "仅隐藏于「全部照片」"
+        case .global: return "全局隐藏"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .none: return "在全部照片、搜索与文件夹中均正常可见。"
+        case .allPhotos: return "不出现在主照片墙中，仅在进入该文件夹时可见。"
+        case .global: return "在全站列表、搜索、回忆与目录中默认隐藏。"
+        }
+    }
+}
+
+enum NASFolderLockAction: String, Codable, Sendable {
+    case set, change, remove
+}
+
+struct NASFolderPrivacyRule: Decodable, Identifiable, Equatable, Sendable {
+    let libraryId: Int
+    let libraryName: String
+    let folderPath: String
+    let exclusionScope: NASFolderExclusionScope
+    let isExcluded: Bool
+    let isLocked: Bool
+    let isUnlocked: Bool
+    let lockUpdatedAt: String?
+    let updatedAt: String
+    var id: String { "\(libraryId)::\(folderPath)" }
+    var displayName: String { folderPath.isEmpty ? "\(libraryName)（根目录）" : folderPath }
+}
+
+struct NASFolderPrivacyPatch: Encodable, Equatable, Sendable {
+    let libraryId: Int
+    let folderPath: String
+    let exclusionScope: NASFolderExclusionScope?
+    let lockAction: NASFolderLockAction?
+    let currentPasscode: String?
+    let newPasscode: String?
+    let forceAdminReset: Bool?
+}
+
+struct NASFolderPrivacyUpdateResult: Equatable, Sendable {
+    let rules: [NASFolderPrivacyRule]
+    let unlockedCount: Int
+    let unlockCookie: String?
+}
+
+enum NASFolderPathRules {
+    static func parentPath(of folderPath: String) -> String {
+        guard let slash = folderPath.lastIndex(of: "/") else { return "" }
+        return String(folderPath[..<slash])
+    }
+
+    static func canMoveFolder(sourceLibraryId: Int, sourcePath: String, targetLibraryId: Int, targetParentPath: String) -> Bool {
+        let src = sourcePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let dst = targetParentPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !src.isEmpty else { return false }
+        if sourceLibraryId == targetLibraryId {
+            if dst == src { return false }
+            if dst.hasPrefix(src + "/") { return false }
+            if dst == parentPath(of: src) { return false }
+        }
+        return true
+    }
+}
+
+extension GalleryAPI {
+    func fetchLibraries() async throws -> [NASLibraryInfo] {
+        struct Response: Decodable { let libraries: [NASLibraryInfo] }
+        let res: Response = try await get("libraries")
+        return res.libraries
+    }
+
+    func fetchSystemInfo() async throws -> NASSystemInfoSnapshot {
+        try await get("system/info")
+    }
+
+    func scanLibrary(id: Int, verifyIndex: Bool = false, forcePrune: Bool = false) async throws {
+        var query = [String: String]()
+        if verifyIndex { query["verifyIndex"] = "1" }
+        if forcePrune { query["forcePrune"] = "1" }
+        var req = try authorizedRequest("libraries/\(id)/scan", query: query)
+        req.httpMethod = "POST"
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
+    }
+
+    func scanAllLibraries() async throws {
+        var req = try authorizedRequest("libraries/scan-all")
+        req.httpMethod = "POST"
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
+    }
+
+    func fetchAiStatus() async throws -> NASAiStatus {
+        try await get("ai/status")
+    }
+
+    func startAiTask(_ task: NASAiTaskKey, reindex: Bool = false) async throws -> NASAiStatus {
+        struct Body: Encodable { let task: String; let reindex: Bool }
+        let data = try await mutate("ai/start", Body(task: task.rawValue, reindex: reindex))
+        return try JSONDecoder().decode(NASAiStatus.self, from: data)
+    }
+
+    func stopAiTask(_ task: NASAiTaskKey) async throws -> NASAiStatus {
+        struct Body: Encodable { let task: String }
+        let data = try await mutate("ai/stop", Body(task: task.rawValue))
+        return try JSONDecoder().decode(NASAiStatus.self, from: data)
+    }
+
+    func fetchDiagnostics(refresh: Bool = false) async throws -> NASSystemDiagnostics {
+        var req = try authorizedRequest("system/diagnostics", query: refresh ? ["refresh": "1"] : [:])
+        req.httpMethod = "GET"
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
+        return try JSONDecoder().decode(NASSystemDiagnostics.self, from: data)
+    }
+
+    func clearServerCache(targets: [NASClearCacheTarget]) async throws -> NASClearCacheResult {
+        struct Body: Encodable { let targets: [String] }
+        let data = try await mutate("system/clear-cache", Body(targets: targets.map(\.rawValue)))
+        return try JSONDecoder().decode(NASClearCacheResult.self, from: data)
+    }
+
+    func purgeTrash(mediaIds: [Int]) async throws -> NASPurgeResult {
+        struct Body: Encodable { let mediaIds: [Int]; let confirm: Bool }
+        let data = try await mutate("media/purge", Body(mediaIds: mediaIds, confirm: true))
+        return try JSONDecoder().decode(NASPurgeResult.self, from: data)
+    }
+
+    func purgeAllTrash() async throws -> NASPurgeResult {
+        struct Body: Encodable { let mediaIds: String; let confirm: Bool }
+        let data = try await mutate("media/purge", Body(mediaIds: "all_trashed", confirm: true))
+        return try JSONDecoder().decode(NASPurgeResult.self, from: data)
+    }
+
+    func moveFolder(libraryId: Int, folderPath: String, targetLibraryId: Int, targetParentPath: String) async throws -> String? {
+        struct Body: Encodable {
+            let libraryId: Int
+            let folderPath: String
+            let targetLibraryId: Int
+            let targetParentPath: String
+        }
+        var req = try authorizedRequest("folder-albums/move-folder")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(
+            Body(libraryId: libraryId, folderPath: folderPath, targetLibraryId: targetLibraryId, targetParentPath: targetParentPath)
+        )
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
+        guard let http = response as? HTTPURLResponse else { return nil }
+        return Self.extractFolderUnlockCookie(from: http, url: session.origin)
+    }
+
+    func setFolderCover(libraryId: Int, folderPath: String, coverMediaId: Int?) async throws {
+        struct Body: Encodable {
+            let libraryId: Int
+            let folderPath: String
+            let coverMediaId: Int?
+            enum CodingKeys: String, CodingKey { case libraryId, folderPath, coverMediaId }
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(libraryId, forKey: .libraryId)
+                try container.encode(folderPath, forKey: .folderPath)
+                if let coverMediaId { try container.encode(coverMediaId, forKey: .coverMediaId) }
+                else { try container.encodeNil(forKey: .coverMediaId) }
+            }
+        }
+        _ = try await mutate("folder-albums/cover", Body(libraryId: libraryId, folderPath: folderPath, coverMediaId: coverMediaId))
+    }
+
+    func deleteFolder(libraryId: Int, folderPath: String, trashContents: Bool) async throws -> NASFolderDeleteResult {
+        struct Body: Encodable { let libraryId: Int; let folderPath: String; let mode: String }
+        let data = try await mutate(
+            "folder-albums/delete",
+            Body(libraryId: libraryId, folderPath: folderPath, mode: trashContents ? "trash_contents" : "empty_only")
+        )
+        return (try? JSONDecoder().decode(NASFolderDeleteResult.self, from: data))
+            ?? NASFolderDeleteResult(deletedFolder: folderPath, trashedCount: nil)
+    }
+
+    func fetchFolderPrivacyRules() async throws -> [NASFolderPrivacyRule] {
+        struct Response: Decodable { let rules: [NASFolderPrivacyRule] }
+        var req = try authorizedRequest("folder-privacy/rules")
+        req.httpMethod = "GET"
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        try checkMutation(response, data: data)
+        return try JSONDecoder().decode(Response.self, from: data).rules
+    }
+
+    func updateFolderPrivacyRule(_ patch: NASFolderPrivacyPatch) async throws -> NASFolderPrivacyUpdateResult {
+        struct Response: Decodable {
+            let rules: [NASFolderPrivacyRule]
+            let unlockedCount: Int?
+        }
+        struct ErrorBody: Decodable { let error: String? }
+        var req = try authorizedRequest("folder-privacy/rule")
+        req.httpMethod = "PUT"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(patch)
+        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+            if let msg = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error,
+               msg.contains("密码") {
+                throw NSError(domain: "LuminaPrivacy", code: 401, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+        }
+        try checkMutation(response, data: data)
+        let decoded = try JSONDecoder().decode(Response.self, from: data)
+        let extracted = (response as? HTTPURLResponse).flatMap { Self.extractFolderUnlockCookie(from: $0, url: session.origin) }
+        let resolvedCookie: String? = extracted == "" ? nil : (extracted ?? unlockCookie)
+        return NASFolderPrivacyUpdateResult(
+            rules: decoded.rules,
+            unlockedCount: decoded.unlockedCount ?? decoded.rules.filter(\.isUnlocked).count,
+            unlockCookie: resolvedCookie
+        )
     }
 }

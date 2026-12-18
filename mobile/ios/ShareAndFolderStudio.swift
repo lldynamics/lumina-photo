@@ -362,7 +362,9 @@ struct FolderManageSheet: View {
         defer { busy = false }
         do {
             if mode == .rename {
-                try await api.renameFolder(libraryId: libraryId, folderPath: folderPath, newName: clean)
+                if let rotatedCookie = try await api.renameFolder(libraryId: libraryId, folderPath: folderPath, newName: clean) {
+                    store.applyFolderUnlockCookie(rotatedCookie.isEmpty ? nil : rotatedCookie)
+                }
             } else {
                 try await api.createFolder(libraryId: libraryId, parentPath: folderPath, name: clean)
             }
