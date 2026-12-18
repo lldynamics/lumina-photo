@@ -31,7 +31,7 @@ private enum DownloadJournal {
 }
 
 @MainActor @Observable final class DownloadCenter {
-    static let identifier = "com.jinfang.luminatransfer.preview.download"
+    static let identifier = "com.lumina.photo.download"
     private weak var owner: GalleryStore?
     private var scope: UUID?
     private var monitor: NWPathMonitor?

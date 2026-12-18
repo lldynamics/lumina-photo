@@ -13,7 +13,7 @@ import CryptoKit
 @MainActor
 final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     static let shared = TransferAutomation()
-    static let taskID = "com.jinfang.luminatransfer.preview.backup"
+    static let taskID = "com.lumina.photo.backup"
     let work = UploadModel()
     private static let settingsKey = TransferRules.settingsKey
     @Published var rules: TransferRules {

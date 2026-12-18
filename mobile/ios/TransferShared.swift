@@ -11,7 +11,7 @@ struct TransferSnapshot: Codable, Hashable {
     var lastSuccess: Date?
     var date = Date()
     var fraction: Double { total == 0 ? 0 : min(1, Double(done) / Double(total)) }
-    static let group = "group.com.jinfang.luminatransfer.preview"
+    static let group = "group.com.lumina.photo"
     static let key = "transferProgress"
     static var defaults: UserDefaults? {
         guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil else { return nil }

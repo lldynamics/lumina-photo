@@ -1,6 +1,6 @@
 # Lumina 相册 · iOS 开发预览
 
-用原有的上传助手工程和应用标识浏览本机与 NAS 图库。无需登录即可查看已授权的本机照片，登录主相册也无需设置上传接收端。
+iOS 1.0（构建 4）使用 `LuminaTransfer.xcodeproj`，可浏览本机与 NAS 图库。无需登录即可查看已授权的本机照片，登录主相册也无需设置上传接收端。
 
 本目录包含 [Xcode 工程](LuminaTransfer.xcodeproj)、[应用源码](ios/) 和 [Node.js 上传接收器](nas/)。下文的命令均从 `mobile/` 执行。[主服务](../README.md)和接收器可以分开部署。当前仓库的主服务支持照片墙、版本核验、回收站、跨设备同步和二维码配对。家庭选片、组合搜索和登录后自动发现接收器需要另行提供对应接口，当前主服务未包含这些可选接口。
 
@@ -92,7 +92,7 @@
 1. 在 Lumina 的手机备份面板创建独立的自动收件箱，选择该收件箱和受信任的 HTTPS 接收地址，生成配对二维码和配置。使用 HTTPS 打开网页还能把相册链接带到手机。
 2. 接收器使用 Node.js 22 或更新版本。按配对页配置 `LUMINA_TRANSFER_TOKEN`、`LUMINA_TRANSFER_INBOX` 和 `LUMINA_TRANSFER_BACKUP`，再运行 `node nas/server.mjs`。服务默认监听 `127.0.0.1:18370`，设备通过受信任的 HTTPS 反向代理连接。主存储与独立备份须位于分开的挂载文件系统。备份服务需另行把原件复制到备份卷的 `objects/<SHA-256>`，接收器只核验独立副本。
 3. 需要网页入库时，还要设置配对页生成的 `LUMINA_TRANSFER_EXPORT_DIR` 和 `LUMINA_TRANSFER_TARGET_ID`。前者对应收件箱目录，须与接收器的主存储、备份和正式图库分开。接收器与相册服务都需要读写收件箱内的 `.lumina-transfer`。改绑图库或文件夹后重新生成配置、更新接收器并重新配对。
-4. 用 Xcode 打开 `LuminaTransfer.xcodeproj`。部署目标为 iOS 17 及以上。在自己的开发团队下为主程序、分享扩展和小组件配置签名，三个目标共用 `group.com.jinfang.luminatransfer.preview`。如改名，请同步调整标识符、授权文件和 `TransferShared.swift`。主程序使用后台处理、实时活动和 Wi-Fi 信息能力。
+4. 用 Xcode 打开 `LuminaTransfer.xcodeproj`。部署目标为 iOS 17 及以上。工程未预设签名团队。请为主程序、分享扩展和小组件选择同一开发团队。主程序使用 `com.lumina.photo`，三个目标共用 `group.com.lumina.photo`。使用自己的标识符时，请同步更新三个目标的 Bundle ID、两份授权文件和 `TransferShared.swift` 中的应用组，以及 `Info.plist`、`TransferAutomation.swift` 和 `DownloadCenter.swift` 中的后台任务标识。主程序使用后台处理、实时活动和 Wi-Fi 信息能力。
 5. 打开「我的 → 照片备份」，扫码或粘贴配对信息，在「配对与备份设置」测试连接和 1 MiB 上传样本。地址可以保存多组，配对令牌保存在钥匙串。切换地址或令牌会停用原来的自动备份计划。
 
 ### 可选的登录后配对

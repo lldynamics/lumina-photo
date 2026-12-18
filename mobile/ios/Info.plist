@@ -40,7 +40,6 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_https._tcp</string>
-		<string>_http._tcp</string>
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>浏览、备份和管理你授权的照片与视频。只有在你确认删除或清理时，才向系统申请删除所选原件。</string>
@@ -62,11 +61,13 @@
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.jinfang.luminatransfer.preview.backup</string>
-		<string>com.jinfang.luminatransfer.preview.download</string>
+		<string>com.lumina.photo.backup</string>
+		<string>com.lumina.photo.download</string>
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>UISupportedInterfaceOrientations~ipad</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
