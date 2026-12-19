@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -30,6 +30,26 @@ try { ffmpegStaticPath = require('ffmpeg-static'); }
 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error; }
 
 const ffprobeStaticPath = (ffprobeStatic as { path?: string })?.path ?? null;
+const appleSilicon = process.platform === 'darwin' && process.arch === 'arm64';
+let macProbe: string | undefined;
+if (appleSilicon) {
+  try { macProbe = require.resolve('@ffprobe-installer/darwin-arm64/ffprobe'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error; }
+}
+
+export function selectFfprobe(candidates: Array<string | null | undefined>): string | null {
+  for (const binary of new Set(candidates)) {
+    if (!binary || (path.isAbsolute(binary) && !fs.existsSync(binary))) continue;
+    // Some distributions put Intel executables in darwin/arm64. Check the
+    // actual native slice and version before accepting the path, even on
+    // machines where translation would otherwise hide a packaging error.
+    const result = spawnSync(appleSilicon ? '/usr/bin/arch' : binary,
+      appleSilicon ? ['-arm64', binary, '-version'] : ['-version'],
+      { encoding: 'utf8', timeout: 3000, windowsHide: true, killSignal: 'SIGKILL' });
+    if (result.status === 0 && /^ffprobe version\s/.test(result.stdout)) return binary;
+  }
+  return null;
+}
 
 export const FFMPEG_BIN = resolveBinary(
   process.env.FFMPEG_PATH,
@@ -37,11 +57,11 @@ export const FFMPEG_BIN = resolveBinary(
   'ffmpeg',
 );
 
-export const FFPROBE_BIN = resolveBinary(
-  process.env.FFPROBE_PATH,
-  [ffprobeStaticPath, '/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe', '/usr/bin/ffprobe'],
+export const FFPROBE_BIN = selectFfprobe([
+  process.env.FFPROBE_PATH, macProbe, ffprobeStaticPath,
+  '/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe', '/usr/bin/ffprobe',
   'ffprobe',
-);
+]);
 
 export interface VideoProbeInfo {
   width: number;
@@ -169,7 +189,7 @@ async function probeWithExifTool(filePath: string): Promise<VideoProbeInfo> {
 }
 
 export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
-  if (!probeExecutableAvailable) return probeWithExifTool(filePath);
+  if (!FFPROBE_BIN || !probeExecutableAvailable) return probeWithExifTool(filePath);
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync(
@@ -180,7 +200,10 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
   } catch (error) {
     const err = error as NodeJS.ErrnoException;
     if (!err.syscall?.startsWith('spawn')) throw error;
-    if (err.code === 'ENOENT' || err.code === 'EACCES') probeExecutableAvailable = false;
+    if (err.code === 'ENOENT' || err.code === 'EACCES' || err.errno === -86) {
+      probeExecutableAvailable = false;
+      toolsDiagCache = null;
+    }
     return probeWithExifTool(filePath);
   }
 
@@ -198,14 +221,13 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
 
   let width = Number(videoStream?.width ?? 0) || 0;
   let height = Number(videoStream?.height ?? 0) || 0;
-  let rotation = Number(videoTags.rotate ?? 0);
-  if (!Number.isFinite(rotation) || rotation === 0) {
-    rotation = 0;
-    if (Array.isArray(videoStream?.side_data_list)) {
-      const sd = (videoStream.side_data_list as Array<Record<string, unknown>>).find((d) => Number.isFinite(Number(d.rotation)));
-      if (sd) rotation = Number(sd.rotation);
-    }
-  }
+  // Older probes can emit both an inverse legacy rotate tag and the
+  // display matrix used by the decoder. Match the rendered poster.
+  const matrix = Array.isArray(videoStream?.side_data_list)
+    ? (videoStream.side_data_list as Array<Record<string, unknown>>).find(d => Number.isFinite(Number(d.rotation)))
+    : undefined;
+  const degrees = Number(matrix?.rotation ?? videoTags.rotate ?? 0);
+  const rotation = Number.isFinite(degrees) ? degrees : 0;
   if (Math.abs(rotation) % 180 === 90 && width > 0 && height > 0) [width, height] = [height, width];
 
   const durationSec = Number(videoStream?.duration ?? parsed.format?.duration ?? NaN);
@@ -826,12 +848,13 @@ export async function probeMediaTools(force = false): Promise<MediaToolsDiagnost
   const vaapiDevice = getVaapiDevicePath();
   const [ffmpeg, ffprobe, heifConvert, dcrawEmu, sips, hwEncoder] = await Promise.all([
     checkBinaryRunnable(FFMPEG_BIN, ['-version'], false),
-    checkBinaryRunnable(FFPROBE_BIN, ['-version'], false),
+    FFPROBE_BIN ? checkBinaryRunnable(FFPROBE_BIN, ['-version'], false) : Promise.resolve(false),
     process.platform === 'linux' ? checkBinaryRunnable('heif-convert', ['--version'], true) : Promise.resolve(false),
     process.platform === 'linux' ? checkBinaryRunnable('dcraw_emu', ['-h'], true) : Promise.resolve(false),
     process.platform === 'darwin' ? Promise.resolve(fs.existsSync('/usr/bin/sips')) : Promise.resolve(false),
     detectHardwareVideoEncoder().catch(() => null),
   ]);
+  probeExecutableAvailable = ffprobe;
   const value: MediaToolsDiagnostics = {
     ffmpeg,
     ffprobe,

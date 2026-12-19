@@ -282,7 +282,7 @@ LUMINA_PERF_INTERVAL_MS=3000 BENCH_ROUNDS=100 node --import ./benchmarks/macos-i
 | `LUMINA_AUTO_BACKUP_INTERVAL_HOURS` | `0`（关闭） | 定时自动元数据备份间隔小时数（范围 `1–720`，生成 `lumina-auto-backup-*.zip`） |
 | `LUMINA_AUTO_BACKUP_KEEP` | `7` | 定时自动元数据备份保留份数上限（范围 `1–50`，轮转清理不影响手动创建的备份） |
 | `LUMINA_PERF_INTERVAL_MS` | `0`（关闭） | 长测性能监测采样间隔毫秒数（范围 `1000–60000`，每周期向 stderr 输出 `lumina-perf` JSON 汇总指标） |
-| `FFMPEG_PATH` / `FFPROBE_PATH` | 内置静态二进制 | 可选覆盖指定系统自定义 `ffmpeg` / `ffprobe` 路径 |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | 内置静态二进制 | 可指定可执行文件的完整路径。启动会试运行 ffprobe，Apple Silicon 使用原生 arm64 版本。无可用内置版本时尝试系统路径，最后回退到 ExifTool。可在「运行与诊断」查看状态。 |
 
 > 已有图库如果在旧版本通过 `LUMINA_ADMIN_PASSCODE` 托管口令，升级时请先带此变量正常启动一次，让程序登记托管模式，再恢复登录自启。自启配置不保存明文口令，需从私有运行环境提供，或按上表切回数据库托管。Windows 自定义数据目录需使用具有私有访问控制的 NTFS 目录。
 

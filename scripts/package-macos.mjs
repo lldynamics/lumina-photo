@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +29,12 @@ if (!/^v24\.\d+\.\d+$/.test(nodeVersion) || nodeArch !== 'arm64') {
   throw new Error('请提供 Apple Silicon 版 Node.js 24 官方发行包。');
 }
 fs.accessSync(path.join(npm, 'bin', 'npm-cli.js'));
+
+// A system installation can mask a broken or wrong-architecture package.
+const serverRequire = createRequire(path.join(project, 'server', 'package.json'));
+const probe = serverRequire.resolve('@ffprobe-installer/darwin-arm64/ffprobe');
+const probeVersion = execFileSync('/usr/bin/arch', ['-arm64', probe, '-version'], { encoding: 'utf8', timeout: 5000 });
+if (!/^ffprobe version\s/.test(probeVersion)) throw new Error('Apple Silicon 版 ffprobe 启动自检失败');
 
 function copyFiles(paths, source, target) {
   for (const relative of paths) {

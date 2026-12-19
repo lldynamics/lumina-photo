@@ -318,7 +318,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {[
                           { label: 'FFmpeg（视频转码与封面）', ok: diagnostics.mediaTools.ffmpeg, detail: diagnostics.mediaTools.ffmpeg ? '可用' : '缺失' },
-                          { label: 'FFprobe（视频元数据探测）', ok: diagnostics.mediaTools.ffprobe, detail: diagnostics.mediaTools.ffprobe ? '可用' : '回退 ExifTool' },
+                          { label: 'FFprobe（视频元数据探测）', ok: diagnostics.mediaTools.ffprobe, detail: diagnostics.mediaTools.ffprobe ? '可用' : '已使用 ExifTool，部分视频信息可能缺失' },
                           {
                             label: '硬件视频编码加速',
                             ok: Boolean(diagnostics.mediaTools.hwEncoder),
