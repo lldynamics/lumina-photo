@@ -125,6 +125,30 @@ cd lumina-photo
 
 ### NAS 容器版
 
+快速启动使用内置 HTTPS。先准备照片目录、单独的应用数据目录和设备信任的证书。将证书链 `fullchain.pem` 与私钥 `private-key.pem` 放在项目、照片库和备份目录之外。证书 SAN 需包含实际访问的域名或 IP。用拥有数据目录、可读取两个证书文件的普通账号执行以下命令。已有部署请沿用原来的数据目录、账号和挂载设置。
+
+```bash
+# 在项目根目录执行，替换下面三个值
+export LUMINA_PHOTOS_DIR=/volume1/photos
+export LUMINA_CERTS_DIR=/volume1/private/lumina-certs
+export LUMINA_PUBLIC_ORIGIN=https://photos.example.com:3840
+export PUID="$(id -u)" PGID="$(id -g)"
+mkdir -p -m 700 ./data
+(
+  set -e
+  test -d "$LUMINA_PHOTOS_DIR" || { echo "请检查照片目录 $LUMINA_PHOTOS_DIR"; exit 1; }
+  for file in fullchain.pem private-key.pem; do
+    test -f "$LUMINA_CERTS_DIR/$file" && test -r "$LUMINA_CERTS_DIR/$file" && test -s "$LUMINA_CERTS_DIR/$file" ||
+      { echo "缺少或无法读取 $LUMINA_CERTS_DIR/$file"; exit 1; }
+  done
+  docker compose config --quiet
+  docker compose up -d --build --wait
+  docker compose ps
+)
+```
+
+使用支持 `bind.create_host_path` 和 `up --wait` 的 Docker Compose。示例只读挂载两个证书文件，检查缺失变量并拒绝自动创建空挂载目录。容器状态为 `healthy` 后打开 `LUMINA_PUBLIC_ORIGIN` 对应的地址。续签并替换证书文件后，用相同环境变量执行 `docker compose up -d --force-recreate --wait` 重新挂载。服务会核对有效期和主机名。排查失败可运行 `docker compose logs --tail=50 lumina-photo`。
+
 NAS 和 Mac 共用服务端及网页。仓库根目录提供标准多阶段 [Dockerfile](Dockerfile) 与 [docker-compose.yml](docker-compose.yml)（内置 Node.js 24、GNU coreutils、Python 3 ctypes、Perl、FFmpeg/FFprobe、`heif-convert`、`dcraw_emu` 与 VA-API 驱动，并通过 `/api/health` 健康检查）。
 
 - 如需通过更新包热更新已有容器，运行 `npm run package:nas` 会在 `dist/nas/` 生成带 SHA-256 清单的程序更新包；将包内的 `server/dist` 和 `web/dist` 分别只读挂载到对应目录即可保留原有图库、应用数据、证书和账号配置。服务端依赖有变动时需一并更新镜像，更新前请核对 `server/dist/build-info.json`。RAW 全尺寸编辑与转码不使用内嵌缩略预览。

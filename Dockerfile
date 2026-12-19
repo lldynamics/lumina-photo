@@ -48,6 +48,7 @@ RUN npm --prefix server ci --omit=dev && npm cache clean --force
 COPY --from=builder /build/server/dist ./server/dist
 COPY --from=builder /build/web/dist ./web/dist
 
+COPY scripts/container-health.mjs ./scripts/
 RUN mkdir -p /app/data /photos \
     && chown -R node:node /app /photos \
     && chmod 0700 /app/data
@@ -56,6 +57,6 @@ USER node
 EXPOSE 3840
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "const port=process.env.PORT||3840;const tls=Boolean(process.env.LUMINA_TLS_CERT);const mod=require(tls?'node:https':'node:http');const req=mod.request({host:'127.0.0.1',port,path:'/api/health',rejectUnauthorized:false,timeout:4000},res=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.end();"
+  CMD ["node", "scripts/container-health.mjs"]
 
 CMD ["node", "server/dist/index.js"]

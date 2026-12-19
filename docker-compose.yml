@@ -15,14 +15,10 @@ services:
       LUMINA_ALLOWED_ROOTS: "/photos"
       # NAS 独立回收目录（推荐挂载与照片库同一存储卷的独立目录如 /trash，或使用点目录 /photos/.lumina-trash）
       LUMINA_TRASH_DIR: "/photos/.lumina-trash"
-      # 对外 HTTPS 访问源地址（用于局域网扫码与外链分享；使用内置 TLS 或反向代理时推荐填写）
-      # LUMINA_PUBLIC_ORIGIN: "https://photos.example.com:3840"
-      # 内置 TLS 证书路径（若改由外部 Nginx/Caddy 反代提供 HTTPS，请注释下方两行并开启 LUMINA_TRUST_PROXY）
-      # LUMINA_TLS_CERT: "/app/certs/fullchain.pem"
-      # LUMINA_TLS_KEY: "/app/certs/private-key.pem"
-      # 仅当容器仅由同机可信 HTTPS 反向代理访问时开启：
-      # LUMINA_TRUST_PROXY: "1"
-      # LUMINA_ALLOW_INSECURE_LAN: "1"
+      # 先按 README 的 NAS 步骤准备三个变量和两个 PEM 文件。
+      LUMINA_PUBLIC_ORIGIN: "${LUMINA_PUBLIC_ORIGIN:?请设置证书覆盖的 HTTPS 访问地址，含端口}"
+      LUMINA_TLS_CERT: "/app/certs/fullchain.pem"
+      LUMINA_TLS_KEY: "/app/certs/private-key.pem"
       # 低功耗 NAS 可适当限制并发扫描数，并按需开启定时增量补扫（适合 SMB/NFS 挂载或海量目录）
       LUMINA_SCAN_CONCURRENCY: "2"
       LUMINA_SCAN_INTERVAL_MIN: "60"
@@ -37,11 +33,29 @@ services:
       # LUMINA_VAAPI_DEVICE: "/dev/dri/renderD128"
     volumes:
       # 应用数据目录（SQLite 索引、缩略图、离线 AI 模型、元数据备份）——请保持 0700 权限
-      - ./data:/app/data
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind:
+          create_host_path: false
       # 你的照片库目录（可按需挂载多个目录并在 LUMINA_ALLOWED_ROOTS 用冒号分隔）
-      - /path/to/your/photos:/photos
-      # 如需内置 HTTPS 证书，取消下一行注释：
-      # - /path/to/certs:/app/certs:ro
+      - type: bind
+        source: "${LUMINA_PHOTOS_DIR:?请设置宿主机照片目录的绝对路径}"
+        target: /photos
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${LUMINA_CERTS_DIR:?请设置包含 fullchain.pem 和 private-key.pem 的证书目录}/fullchain.pem"
+        target: /app/certs/fullchain.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${LUMINA_CERTS_DIR:?请设置证书目录}/private-key.pem"
+        target: /app/certs/private-key.pem
+        read_only: true
+        bind:
+          create_host_path: false
       # 如需通过 npm run package:nas 生成的更新包热覆盖程序代码，可只读挂载 dist：
       # - ./release/server/dist:/app/server/dist:ro
       # - ./release/web/dist:/app/web/dist:ro

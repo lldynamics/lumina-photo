@@ -118,6 +118,17 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const cert = overrides.tlsCertPath !== undefined ? overrides.tlsCertPath : process.env.LUMINA_TLS_CERT?.trim() || null;
   const key = overrides.tlsKeyPath !== undefined ? overrides.tlsKeyPath : process.env.LUMINA_TLS_KEY?.trim() || null;
   if (Boolean(cert) !== Boolean(key)) throw new Error('HTTPS 必须同时配置 LUMINA_TLS_CERT 和 LUMINA_TLS_KEY');
+  if (cert && key) {
+    for (const [variable, file] of [['LUMINA_TLS_CERT', cert], ['LUMINA_TLS_KEY', key]] as const) {
+      try {
+        const stat = fs.statSync(file);
+        if (!stat.isFile() || stat.size === 0) throw new Error('需要非空 PEM 文件');
+        fs.accessSync(file, fs.constants.R_OK);
+      } catch (cause) {
+        throw new Error(`无法读取 ${variable} 指定的文件 ${file}，请检查证书挂载路径和运行账号的读取权限`, { cause });
+      }
+    }
+  }
   const rawOrigin = overrides.publicOrigin !== undefined ? overrides.publicOrigin : process.env.LUMINA_PUBLIC_ORIGIN?.trim() || null;
   const host = overrides.host ?? (process.env.HOST || '127.0.0.1');
   const allowInsecureLan = overrides.allowInsecureLan ??

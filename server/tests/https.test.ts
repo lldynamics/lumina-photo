@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -91,6 +93,10 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   }
   assert.equal(generated.status, 0, 'temporary test certificate generation');
   const ca = await fs.readFile(cert);
+  const nas = { host: '0.0.0.0', tlsCertPath: cert, tlsKeyPath: key, publicOrigin: 'https://localhost:3840', allowInsecureLan: false };
+  assert.equal(createConfig(nas).host,'0.0.0.0');
+  assert.throws(() => createConfig({...nas, tlsCertPath: path.join(root, 'missing.pem')}), /LUMINA_TLS_CERT.*挂载/);
+  assert.throws(() => createConfig({...nas, tlsKeyPath: root}), /LUMINA_TLS_KEY.*挂载/);
   const cfg = createConfig({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1',
     tlsCertPath: cert, tlsKeyPath: key, publicOrigin: 'https://localhost:3840', adminPasscodeEnv: 'synthetic-pass' });
   if (process.platform === 'win32') await createPrivateWindowsTestDirectory(cfg.dataDir);
@@ -116,6 +122,10 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   const address = app.server.address();
   assert.ok(address && typeof address !== 'string');
   const port = address.port;
+  await promisify(execFile)(process.execPath, [fileURLToPath(new URL('../../scripts/container-health.mjs', import.meta.url))], {
+    env: { ...process.env, HOST: nas.host, PORT: String(port), LUMINA_TLS_CERT: cert, LUMINA_TLS_KEY: key },
+    timeout: 6000,
+  });
   if (process.platform === 'darwin') {
     const listener = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(process.pid), `-iTCP:${port}`, '-sTCP:LISTEN']);
     assert.equal(listener.status, 0, 'macOS launcher can identify this server listener');
