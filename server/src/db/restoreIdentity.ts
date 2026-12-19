@@ -365,6 +365,8 @@ export async function matchBackupMedia(
     }
   }
   const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 6));
+  const work = exactRowsToVerify.length + total;
+  const report = (processed: number) => onProgress?.(Math.floor(processed * total / work),total);
   if (exactRowsToVerify.length > 0) {
     let cursor = 0;
     let warmed = 0;
@@ -374,7 +376,7 @@ export async function matchBackupMedia(
         const row = exactRowsToVerify[cursor++];
         await verify(row);
         warmed++;
-        if (warmed % 16 === 0) onProgress?.(Math.min(warmed, total), total);
+        if (warmed % 16 === 0) report(warmed);
       }
     });
     await Promise.all(workers);
@@ -393,7 +395,7 @@ export async function matchBackupMedia(
       (key ? await verify(exact) === key : await legacyQuickMatch(old, exact));
     const candidates = exact && exactMatches ? [toNumber(exact.id)] : key ? await relocated(old, library, key) : [];
     done++;
-    if (done % 32 === 0 || done === total) onProgress?.(done, total);
+    if (done % 32 === 0 && done < total) report(exactRowsToVerify.length + done);
     if (!candidates.length) { missing++; continue; }
     if (candidates.length > 1) { ambiguous++; continue; }
     const target = candidates[0];
@@ -405,5 +407,6 @@ export async function matchBackupMedia(
     if (group.length === 1) mediaMap.set(group[0], target);
     else ambiguous += group.length;
   }
+  if (total) onProgress?.(total,total);
   return { libraryMap, mediaMap, missing, ambiguous };
 }

@@ -660,12 +660,15 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     await fsPromises.mkdir(idleRetDir, { recursive: true });
     await fsPromises.writeFile(path.join(activeRetDir, 'busy.jpg'), 'BUSY');
     await fsPromises.writeFile(path.join(lockedRetDir, 'vault_orig.jpg'), 'LOCKED');
-    await fsPromises.writeFile(path.join(idleRetDir, 'done.jpg'), 'IDLE');
+    // Only an independently verified online copy can make an idle directory disposable.
+    await fsPromises.copyFile(path.join(lib1Dir,'pub_v5.jpg'),path.join(idleRetDir, 'done.jpg'));
 
     await withActiveStagingPath(activeRetDir, async () => {
+      const preview = (await app.inject('/api/timeline/storage')).json();
       const cleanRes = await app.inject({
         method: 'POST',
         url: '/api/timeline/storage/clean-retained',
+        payload: {planId:preview.retainedPlanId},
       });
       assert.equal(cleanRes.statusCode, 200);
     });

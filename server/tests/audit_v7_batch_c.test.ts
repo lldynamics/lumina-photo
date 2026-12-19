@@ -85,7 +85,7 @@ test('Batch C: 7-chunk MIH finds exact distance-12/13 pairs (C1), exact dedup ba
   const skipRetainedRes = (await app.inject({ method: 'GET', url: '/api/timeline/storage?skipRetained=1' })).json();
   assert.equal(skipRetainedRes.retainedDirCount, undefined);
 
-  const cleanRes = (await app.inject({ method: 'POST', url: '/api/timeline/storage/clean-retained' })).json();
+  const cleanRes = (await app.inject({ method: 'POST', url: '/api/timeline/storage/clean-retained', payload:{planId:storageRes.retainedPlanId} })).json();
   assert.ok(cleanRes.cleanedCount >= 2);
   assert.equal(cleanRes.errors.length, 0);
 

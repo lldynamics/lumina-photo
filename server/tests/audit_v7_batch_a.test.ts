@@ -171,11 +171,13 @@ test('Batch A: failed/aborted backup restore cleans up orphaned pre-restore zip 
   // A5: Create backup, then abort restore mid-flight and verify zero pre-restore-*.zip orphans remain.
   const created = await createBackupArchive(cfg, db, 'lumina-backup');
   const zipPath = path.join(cfg.backupsDir, created.filename);
+  const {planId} = await restoreFromBackupZipFile(cfg,db,zipPath,ai,scanner,{preview:true});
   const controller = new AbortController();
   await assert.rejects(
     () =>
       restoreFromBackupZipFile(cfg, db, zipPath, ai, scanner, {
         preview: false,
+        planId,
         signal: controller.signal,
         onProgress: (p) => {
           if (p.phase === 'matching') controller.abort(new Error('cancelled'));

@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import {
   cleanStaleTempFiles,
   createConfig,
@@ -576,7 +576,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
     const restoreMetaRes = await app.inject({
       method: 'POST',
       url: '/api/backup/restore',
-      payload: { filename: backupFilename, confirm: true },
+      payload: { filename: backupFilename, confirm: true, planId: await backupPlan(app,backupFilename) },
     });
     assert.equal(restoreMetaRes.statusCode, 200);
     const restoreJson = restoreMetaRes.json() as BackupRestoreResult;

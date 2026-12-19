@@ -11,7 +11,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -281,7 +281,7 @@ describe('Tier 3 Features (Video Hover Preview, Chunked Upload Dedup, Backup & R
     const restoreRes = await app.inject({
       method: 'POST',
       url: '/api/backup/restore',
-      payload: { filename: backupFilename, confirm: true },
+      payload: { filename: backupFilename, confirm: true, planId: await backupPlan(app,backupFilename) },
     });
     assert.equal(restoreRes.statusCode, 200);
     const restoreBody = restoreRes.json() as BackupRestoreResult;

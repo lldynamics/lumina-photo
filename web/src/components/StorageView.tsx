@@ -35,7 +35,7 @@ export const StorageView: React.FC<{
   const [cleaningRetained, setCleaningRetained] = useState(false);
   const [trashing, setTrashing] = useState(false);
   const retainedReloadTokenRef = React.useRef<number | null>(null);
-  const retainedSnapshotRef = React.useRef<{ retainedBytes?: number; retainedDirCount?: number; unverifiedOriginals?: string[] } | null>(null);
+  const retainedSnapshotRef = React.useRef<{ retainedPlanId?: string; retainedBytes?: number; retainedDirCount?: number; unverifiedOriginals?: string[] } | null>(null);
 
   const runTrashIds = async (ids: number[]) => {
     if (ids.length === 0 || trashing) return;
@@ -68,6 +68,7 @@ export const StorageView: React.FC<{
         if (needRetained) {
           retainedReloadTokenRef.current = reloadToken;
           retainedSnapshotRef.current = {
+            retainedPlanId: res.retainedPlanId,
             retainedBytes: res.retainedBytes,
             retainedDirCount: res.retainedDirCount,
             unverifiedOriginals: res.unverifiedOriginals,
@@ -147,8 +148,8 @@ export const StorageView: React.FC<{
 
         {isAdmin && !!data?.unverifiedOriginals?.length && (
           <details className="rounded-xl border border-amber-400 p-3 text-xs">
-            <summary className="cursor-pointer">待核对的编辑留底 {data.unverifiedOriginals.length} 个，已排除在清理范围外</summary>
-            <p className="my-2">请保留这些目录，尝试合并编辑后的元数据备份以恢复母版关联。</p>
+            <summary className="cursor-pointer">待核对的留底 {data.unverifiedOriginals.length} 个，已排除在清理范围外</summary>
+            <p className="my-2">请保留这些目录，检查图库副本是否在线且内容一致。编辑母版可尝试通过元数据备份恢复关联。</p>
             <ul className="max-h-48 overflow-auto">{data.unverifiedOriginals.map(dir => <li key={dir} className="break-all">{dir}</li>)}</ul>
           </details>
         )}
@@ -159,17 +160,21 @@ export const StorageView: React.FC<{
               <span className="text-amber-700 dark:text-amber-300/80 ml-1.5">（共 {data?.retainedDirCount ?? 0} 个目录，用于「还原原图」的母版受保护）</span>
             </div>
             <button
-              type="button" disabled={cleaningRetained}
+              type="button" disabled={cleaningRetained || loading || !data?.retainedPlanId}
               onClick={async () => {
-                if (!confirm('将可清理的历史留底移入系统废纸篓吗？')) return;
+                if (!data?.retainedPlanId || !confirm(`将本次核验的 ${data.retainedDirCount} 个留底目录移入系统废纸篓吗？执行时会再次核对文件。`)) return;
                 setCleaningRetained(true);
                 try {
-                  const res = await api.cleanRetainedBackups();
+                  const res = await api.cleanRetainedBackups(data.retainedPlanId);
                   const summary = `已将 ${res.cleanedCount} 个留底目录移入系统废纸篓（${formatBytes(res.freedBytes)}）`;
                   onNotify?.(res.errors.length ? `${summary}，有 ${res.errors.length} 项清理失败` : summary);
                   onReloadRequest?.();
                 } catch (err) { onNotify?.((err as Error).message || '清理留底失败'); }
-                finally { setCleaningRetained(false); }
+                finally {
+                  retainedSnapshotRef.current = null;
+                  setRetrySeq(n => n+1);
+                  setCleaningRetained(false);
+                }
               }}
               className="px-3 py-1.5 rounded-xl text-xs font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
             >

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import sharp from 'sharp';
-import { buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -40,6 +40,12 @@ async function fixture(t: TestContext) {
   });
 
   async function post(url: string, payload?: Record<string, unknown>) {
+    if (url === '/api/backup/restore' && payload?.confirm && !payload.planId) {
+      payload = {...payload,planId:await backupPlan(app,String(payload.filename))};
+    }
+    if (url === '/api/timeline/storage/clean-retained' && !payload) {
+      payload = {planId:(await app.inject('/api/timeline/storage')).json().retainedPlanId};
+    }
     const response = await app.inject({ method: 'POST', url, payload });
     assert.ok(response.statusCode < 300, response.body);
     return response.json();
@@ -64,6 +70,46 @@ async function createPhoto(file: string) {
   await fs.writeFile(file, bytes);
   return bytes;
 }
+
+test('retained cleanup binds the displayed set and rechecks content and online copies', async t => {
+  const {root,db,app,post,register} = await fixture(t);
+  const lib = path.join(root,'library');
+  const a = path.join(lib,'a.jpg');
+  await createPhoto(a);
+  await createPhoto(path.join(lib,'b.jpg'));
+  await fs.mkdir(path.join(lib,'dest'));
+  const id = await register(lib);
+  const move = async (file: string) => post('/api/media/move-to-folder',{
+    mediaIds:[Number(db.prepare('SELECT id FROM media WHERE filename=?').get(file)?.id)],
+    targetLibraryId:id,targetFolderPath:'dest',mode:'move',
+  });
+  const preview = async () => (await app.inject('/api/timeline/storage')).json();
+  const clean = (planId?:string) => app.inject({method:'POST',url:'/api/timeline/storage/clean-retained',payload:{planId}});
+  const original = await fs.open(a,'r+');
+  try {
+    assert.equal((await move('a.jpg')).movedCount,1);
+    const plan = await preview();
+    assert.equal(plan.retainedDirCount,1);
+    await original.write(Buffer.from('changed'),0,7,0);
+    await original.sync();
+    assert.equal((await move('b.jpg')).movedCount,1);
+    assert.equal((await clean(plan.retainedPlanId)).statusCode,409);
+    assert.equal((await clean()).statusCode,409);
+    const remaining = () => fs.readdir(lib).then(rows => rows.filter(x => x.startsWith('.lumina-retained-original-')));
+    assert.equal((await remaining()).length,2);
+    const second = await preview();
+    assert.equal(second.retainedDirCount,1);
+    assert.equal(second.unverifiedOriginals.length,1);
+    await fs.rename(path.join(lib,'dest'),path.join(root,'offline'));
+    assert.equal((await clean(second.retainedPlanId)).statusCode,409);
+    assert.equal((await remaining()).length,2);
+    await fs.rename(path.join(root,'offline'),path.join(lib,'dest'));
+    const fresh = await preview();
+    assert.equal((await clean(fresh.retainedPlanId)).json().cleanedCount,1);
+    assert.equal((await clean(fresh.retainedPlanId)).statusCode,409);
+    assert.equal((await remaining()).length,1);
+  } finally { await original.close(); }
+});
 
 test('an adjustment follows verified moves and external renames with a new incremental sync revision', async t => {
   const {root,db,app,post,register,scanner} = await fixture(t);
@@ -174,7 +220,7 @@ test('normal storage cleanup preserves an editable master through individual and
   const storage = await app.inject('/api/timeline/storage');
   assert.equal(storage.statusCode, 200);
   assert.equal(storage.json().retainedDirCount, 1);
-  assert.equal((await post('/api/timeline/storage/clean-retained')).cleanedCount, 1);
+  assert.equal((await post('/api/timeline/storage/clean-retained',{planId:storage.json().retainedPlanId})).cleanedCount, 1);
   await assert.rejects(fs.access(disposable), { code: 'ENOENT' });
   assert.deepEqual(await fs.readFile(master), original);
   assert.equal(await fs.readFile(legacy, 'utf8'), 'Legacy file to check manually');
@@ -290,7 +336,7 @@ test('an accepted concurrent change aborts the merge and survives', async t => {
       assert.equal(saved.statusCode, 200);
     }
   });
-  const response = await app.inject({ method: 'POST', url: '/api/backup/restore', payload: { filename, confirm: true } });
+  const response = await app.inject({ method: 'POST', url: '/api/backup/restore', payload: { filename, confirm: true, planId:await backupPlan(app,filename) } });
   hook.mock.restore();
   assert.equal(response.statusCode, 409, response.body);
   assert.equal(db.prepare('SELECT notes FROM media').get()!.notes, 'during merge');

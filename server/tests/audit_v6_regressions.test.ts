@@ -9,7 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { cosineSimilarity, l2Normalize, VectorIndex } from '../src/ai/vectorMath.js';
-import { buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { getBucketPage } from '../src/db/queries.js';
@@ -636,7 +636,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
     const restoreRes = await app.inject({
       method: 'POST',
       url: '/api/backup/restore',
-      payload: { filename: 'case-conflict-restore.zip', confirm: true },
+      payload: { filename: 'case-conflict-restore.zip', confirm: true, planId: await backupPlan(app,'case-conflict-restore.zip') },
     });
     assert.equal(restoreRes.statusCode, 200, restoreRes.body);
 

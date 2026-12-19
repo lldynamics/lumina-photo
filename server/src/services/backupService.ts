@@ -1,4 +1,6 @@
 import { planPeople, restorePeopleAndFaces } from './restorePeople.js';
+import { catalogRevision } from '../db/catalogRevisions.js';
+import { previewPlans } from './previewPlans.js';
 import { diskSpace, requireFreeSpace } from './diskSpace.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -762,6 +764,27 @@ function restoreSmartAlbums(
 }
 
 export class MergeConflict extends Error {}
+const mergePlans = previewPlans();
+
+function mergeFingerprint(db: DatabaseSync, archive: string, matches: Map<number, number>, decisions: unknown[]) {
+  const digest = crypto.createHash('sha256');
+  const add = (value: unknown) => digest.update(JSON.stringify(value,(_k,v) => typeof v === 'bigint' ? String(v) : v));
+  add([archive,catalogRevision(db,['media','libraries','albums','tags','people','privacy','smartAlbums']),decisions]);
+  add([...matches]);
+  // Some edits (e.g. notes and OCR) do not affect the timeline revision.
+  // Stream their values in a deterministic order instead of holding a second
+  // copy of every metadata record while the user considers the preview.
+  const targets = db.prepare(`SELECT m.id,m.library_id,m.rel_path,m.indexed_file_revision,m.source_epoch,
+    m.live_photo_rel_path,lf.file_revision,m.notes,m.is_favorite,m.rating,m.location_name,m.manual_location,
+    m.taken_at,m.taken_at_ts,m.time_source,m.estimated_period,m.estimate_basis,m.scan_date,m.legacy_date_check,
+    m.live_split,m.manual_organized,m.is_organized,a.ocr_done,a.ocr_text
+    FROM media m LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+    LEFT JOIN media_ai_state a ON a.media_id=m.id
+    WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`);
+  for (const row of targets.iterate(JSON.stringify([...matches.values()]))) add(row);
+  for (const row of db.prepare('SELECT * FROM folder_covers ORDER BY library_id,folder_path').iterate()) add(row);
+  return digest.digest('hex');
+}
 
 export async function restoreFromBackupZipFile(
   cfg: AppConfig,
@@ -771,6 +794,7 @@ export async function restoreFromBackupZipFile(
   scanner?: ScanManager,
   options: {
     preview?: boolean;
+    planId?: string;
     splitPeople?: boolean;
     signal?: AbortSignal;
     onProgress?: (progress: BackupProgress) => void;
@@ -785,6 +809,7 @@ export async function restoreFromBackupZipFile(
   try {
     options.signal?.throwIfAborted();
     options.onProgress?.({ active: true, mode: 'restore', phase: 'restoring', done: 0, total: 0 });
+    const archive = await fileIdentity(zipPath,false,options.signal);
     const extracted = await extractZipEntryToFile(zipPath, 'lumina.db', tmpDbPath, options.signal);
     const dbSt = extracted ? await fsPromises.stat(tmpDbPath).catch(() => null) : null;
     if (!extracted || !dbSt || dbSt.size < 100) {
@@ -808,7 +833,6 @@ export async function restoreFromBackupZipFile(
 
     options.signal?.throwIfAborted();
     // Stop background AI tasks before mutating catalog/people/faces during restore
-    if (ai && !options.preview) await ai.stopAll();
     const sourceDb = backupDb;
     const runMerge = async (): Promise<BackupRestoreResult> => {
     // Separate commits and writes made through this connection both matter.
@@ -879,9 +903,38 @@ export async function restoreFromBackupZipFile(
     );
     options.signal?.throwIfAborted();
 
+    // A split creates a new motion ID. If the primary match is ambiguous,
+    // neither side may be applied to the still-paired item or a virtual ID.
+    const rejectedSplits = new Set<number>();
+    for (const [id, plan] of splitPlans) {
+      if (oldToLiveMediaId.get(plan.oldId) === id) continue;
+      rejectedSplits.add(id);
+      splitPlans.delete(id);
+    }
+    let skippedSplitParts = 0;
+    for (const [old, live] of oldToLiveMediaId) {
+      if (!rejectedSplits.has(Math.abs(live))) continue;
+      oldToLiveMediaId.delete(old);
+      skippedSplitParts++;
+    }
     const originals = await planOriginalRestore(db,
       readOptionalTable(sourceDb, tables, 'edit_originals', 'SELECT * FROM edit_originals'), oldToLiveMediaId, libraryMap);
     const peoplePlan = planPeople(db, backupFaces, oldToLiveMediaId);
+    if (fileRevision(await fsPromises.lstat(zipPath,{bigint:true})) !== fileRevision(archive.stat)) {
+      throw new MergeConflict('备份文件已变化，请重新预览');
+    }
+    const fingerprint = mergeFingerprint(db,archive.hash,oldToLiveMediaId,[
+      [...libraryMap],missing,ambiguous,skippedSplitParts,[...splitPlans.keys()],originals,
+      [...peoplePlan.conflicts],[...peoplePlan.conflictingPeople],
+      [...peoplePlan.matches].map(([old,live]) => [old.id,live.id,live.person_id]),
+    ]);
+    const checked = revision.get()!;
+    if (checked.local !== before.local || checked.external !== before.external) {
+      throw new MergeConflict('核对期间图库发生变化，已保留最新修改，请重新预览');
+    }
+    if (!options.preview && !mergePlans.consume(db,options.planId,fingerprint)) {
+      throw new MergeConflict(`预览已过期，或备份、图库、整理记录已变化。当前匹配 ${oldToLiveMediaId.size} 条，未找到 ${missing} 条，未写入任何记录。请重新预览。`);
+    }
     let restoredMediaMeta = 0;
     let restoredAlbums = 0;
     let albumConflicts = 0;
@@ -948,12 +1001,12 @@ export async function restoreFromBackupZipFile(
 
     if (!options.preview) {
       invalidateFolderTreeCache();
-      ai?.reloadVectorsFromDb();
       if (splitPlans.size) void scanner?.processPendingThumbnails().catch(() => {});
     }
 
     return {
       ok: true,
+      planId: options.preview ? mergePlans.issue(db,fingerprint) : undefined,
       restoredMediaMeta: options.preview ? oldToLiveMediaId.size : restoredMediaMeta,
       restoredOriginals: originals.plans.length,
       skippedOriginals: originals.skipped,
@@ -962,7 +1015,7 @@ export async function restoreFromBackupZipFile(
       preservedFaces: options.splitPeople ? 0 : Array.from(peoplePlan.matches.keys())
         .filter(face => peoplePlan.conflictingPeople.has(toNumber(face.person_id))).length,
       missingMedia: missing,
-      ambiguousMedia: ambiguous,
+      ambiguousMedia: ambiguous + skippedSplitParts,
       restoredAlbums,
       albumConflicts,
       restoredTags,
@@ -973,7 +1026,10 @@ export async function restoreFromBackupZipFile(
       safetyBackupFilename: safetyBackup?.filename ?? '',
     };
     };
-    return !options.preview && scanner ? await scanner.withThumbnailsPaused(runMerge) : await runMerge();
+    // Both requests must see a stable catalog. Background thumbnail or AI
+    // commits during preview would otherwise invalidate a freshly built plan.
+    const merge = () => scanner ? scanner.withThumbnailsPaused(runMerge) : runMerge();
+    return ai ? await ai.withTasksPaused(merge, options.signal) : await merge();
   } finally {
     try { backupDb?.close(); } catch { /* ignore */ }
     await Promise.all(['', '-wal', '-shm'].map((ext) => fsPromises.rm(`${tmpDbPath}${ext}`, { force: true }).catch(() => {})));

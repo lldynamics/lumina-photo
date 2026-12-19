@@ -775,6 +775,7 @@ export interface StorageBreakdownResponse {
   trashBytes: number;
   trashCount: number;
   retainedBytes?: number;
+  retainedPlanId?: string;
   retainedDirCount?: number;
   unverifiedOriginals?: string[];
   byLibrary: Array<{
@@ -929,6 +930,7 @@ export interface BackupSummaryResponse {
 
 export interface BackupRestoreResult {
   ok: boolean;
+  planId?: string;
   restoredMediaMeta: number;
   restoredOriginals: number;
   skippedOriginals: number;

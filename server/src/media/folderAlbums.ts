@@ -1,4 +1,7 @@
 import { snapshotPrimaryHash } from '../db/restoreIdentity.js';
+import { createHash } from 'node:crypto';
+import { previewPlans } from '../services/previewPlans.js';
+import { retainedSnapshot } from './retainedSnapshot.js';
 import { mobileMoveBinder } from '../db/mobileVersion.js';
 import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from '../db/privacyCaseFold.js';
 import { fileMtimeMs, fileRevision, isAppleDoubleFile } from './hash.js';
@@ -1178,6 +1181,7 @@ export async function computeDirectorySize(dirPath: string): Promise<number> {
 }
 
 export interface RetainedBackupDirInfo {
+  fingerprint: string;
   libraryId: number;
   folderPath: string;
   rootPath: string;
@@ -1185,6 +1189,12 @@ export interface RetainedBackupDirInfo {
   absPath: string;
   bytes: number;
   stat: fs.BigIntStats;
+}
+
+const retainedPlans = previewPlans();
+function retainedFingerprint(dirs: RetainedBackupDirInfo[]) {
+  const items = dirs.map(d => JSON.stringify([d.libraryId,d.rootIdentity,d.absPath,d.fingerprint])).sort();
+  return createHash('sha256').update(JSON.stringify(items)).digest('hex');
 }
 
 const CLEANABLE_RETAINED_DIR_PREFIXES = [
@@ -1208,7 +1218,9 @@ export async function scanRetainedBackupsInLibraries(
   allowedLibraryIds?: number[] | null,
   minAgeMs = 60_000,
   unlockedKeys?: ReadonlySet<string>,
+  publishPlan = true,
 ): Promise<{
+  retainedPlanId?: string;
   retainedBytes: number;
   retainedDirCount: number;
   unverifiedOriginals: string[];
@@ -1245,9 +1257,14 @@ export async function scanRetainedBackupsInLibraries(
       unverifiedOriginals.push(absPath);
       return;
     }
-    const bytes = await computeDirectorySize(absPath);
+    const snapshot = await retainedSnapshot(db,rootPath,absPath).catch(() => null);
+    if (!snapshot) {
+      unverifiedOriginals.push(absPath);
+      return;
+    }
+    const {bytes,fingerprint} = snapshot;
     if (bytes > 0) {
-      dirs.push({ libraryId, folderPath, rootPath, rootIdentity, absPath, bytes, stat });
+      dirs.push({ libraryId, folderPath, rootPath, rootIdentity, absPath, bytes, stat, fingerprint });
       retainedBytes += bytes;
     }
   };
@@ -1301,6 +1318,7 @@ export async function scanRetainedBackupsInLibraries(
   }
 
   return {
+    retainedPlanId: publishPlan ? retainedPlans.issue(db,retainedFingerprint(dirs)) : undefined,
     retainedBytes,
     retainedDirCount: dirs.length,
     unverifiedOriginals,
@@ -1311,6 +1329,7 @@ export async function scanRetainedBackupsInLibraries(
 export async function cleanRetainedBackupsInLibraries(
   db: DatabaseSync,
   scanner: ScanManager,
+  planId: string,
   minAgeMs = 60_000,
   unlockedKeys?: ReadonlySet<string>,
   assertAccess?: (libraryId: number, folderPath: string) => void,
@@ -1320,7 +1339,11 @@ export async function cleanRetainedBackupsInLibraries(
     null,
     minAgeMs,
     unlockedKeys,
+    false,
   );
+  if (!retainedPlans.consume(db,planId,retainedFingerprint(scanned.dirs))) {
+    throw new FolderOperationError('留底清单已过期、内容已变化或图库副本不可用，请重新核验',409);
+  }
   if (scanned.dirs.length === 0) {
     return { cleanedCount: 0, freedBytes: 0, errors: [] };
   }
@@ -1335,6 +1358,9 @@ export async function cleanRetainedBackupsInLibraries(
       allowedRoots,
       async (file) => {
         const info = dirByPath.get(file);
+        if (!info || (await retainedSnapshot(db,info.rootPath,file))?.fingerprint !== info.fingerprint) {
+          throw new Error('留底文件已变化或缺少在线副本，已保留，请重新核验');
+        }
         const current = await fsPromises.lstat(file, { bigint: true });
         if (
           !info ||

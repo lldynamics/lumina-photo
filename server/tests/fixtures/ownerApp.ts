@@ -3,6 +3,12 @@ import path from 'node:path';
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import { buildApp as buildGallery } from '../../src/app.js';
 
+export async function backupPlan(app: FastifyInstance, filename: string) {
+  const preview = await app.inject({method:'POST',url:'/api/backup/restore',payload:{filename,preview:true}});
+  if (preview.statusCode !== 200 || !preview.json().planId) throw new Error('Failed to preview backup: '+preview.body);
+  return preview.json().planId as string;
+}
+
 // Integration suites exercising private gallery operations act as the owner of
 // their temporary data directory. Member requests retain their own credentials.
 export async function buildApp(...args: Parameters<typeof buildGallery>): Promise<FastifyInstance> {

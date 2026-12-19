@@ -454,14 +454,16 @@ export function registerTimelineRoutes(
       });
       if (!isGlobalAdmin(req) || isTruthyQueryFlag(q.skipRetained)) return base;
       const retained = await scanRetainedBackupsInLibraries(db, null, 0, getUnlockedFolderKeys(req));
-      return { ...base, retainedBytes: retained.retainedBytes, retainedDirCount: retained.retainedDirCount, unverifiedOriginals: retained.unverifiedOriginals };
+      return { ...base, retainedPlanId: retained.retainedPlanId, retainedBytes: retained.retainedBytes, retainedDirCount: retained.retainedDirCount, unverifiedOriginals: retained.unverifiedOriginals };
     },
   );
 
-  app.post('/api/timeline/storage/clean-retained', async (req, reply) => {
+  app.post<{Body?: {planId?:string}}>('/api/timeline/storage/clean-retained', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可清理移动与旋转留底文件')) return;
     if (!scanner) return reply.code(503).send({ error: '扫描服务未就绪' });
-    return await cleanRetainedBackupsInLibraries(db, scanner, 0, getUnlockedFolderKeys(req), (id, folder) => {
+    const planId = req.body?.planId;
+    if (!planId || typeof planId !== 'string') return reply.code(409).send({error:'请先重新核验留底清单'});
+    return await cleanRetainedBackupsInLibraries(db, scanner, planId, 0, getUnlockedFolderKeys(req), (id, folder) => {
       if (folderAccessStillCurrent && !folderAccessStillCurrent(req, id, folder)) throw new Error('管理员权限或文件夹权限已变化');
     });
   });

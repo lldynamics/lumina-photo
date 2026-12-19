@@ -11,6 +11,7 @@ import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
 import { fileIdentity, computeQuickHash, fileRevision, fileMtimeMs } from '../src/media/hash.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
+import { createBackupArchive, restoreFromBackupZipFile } from '../src/services/backupService.js';
 
 async function setup(t: TestContext, overrides: AiManagerOverrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'lumina-v8-ai-'));
@@ -51,6 +52,24 @@ async function setup(t: TestContext, overrides: AiManagerOverrides = {}) {
   const assignment = (id: number) => db.prepare('SELECT person_id FROM media_faces WHERE id=?').get(id)?.person_id;
   return { db,cfg,ai,add,face,person,assignment };
 }
+
+for (const cancel of [true,false]) test('restore preserves AI search and status subscribers, cancelled=' + cancel, async t => {
+  const { db,cfg,ai,add } = await setup(t);
+  await add(1);
+  const archive = await createBackupArchive(cfg,db,'lumina-backup');
+  let signals = 0;
+  ai.onStatusChange(() => { signals++; });
+  const controller = new AbortController();
+  const restore = restoreFromBackupZipFile(cfg,db,path.join(cfg.backupsDir,archive.filename),ai,undefined,{
+    planId:(await restoreFromBackupZipFile(cfg,db,path.join(cfg.backupsDir,archive.filename),ai,undefined,{preview:true})).planId,
+    signal: controller.signal, onProgress: p => { if (cancel && p.phase === 'matching') controller.abort(); },
+  });
+  if (cancel) await assert.rejects(restore); else await restore;
+  const before = signals;
+  await ai.stopTask('ocr');
+  assert.ok(signals > before,'existing status subscription is alive');
+  assert.equal((await ai.semanticSearch('test')).query,'test');
+});
 
 for (const asyncMode of [false,true]) test('private centroids and assignments stay isolated across rule changes, async=' + asyncMode, async t => {
   const { db,add,face,person,assignment } = await setup(t);

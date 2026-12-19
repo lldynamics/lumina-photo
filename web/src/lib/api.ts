@@ -181,7 +181,7 @@ export const api = {
     apiGet<StorageBreakdownResponse>(`/api/timeline/storage${toQuery({
       type: params?.type, minMb: params?.minMb || undefined, screenshots: params?.screenshots, rawOnly: params?.rawOnly, limit: params?.limit || undefined, skipRetained: params?.skipRetained ? 1 : undefined,
     })}`, signal),
-  cleanRetainedBackups: () => apiPost<{ cleanedCount: number; freedBytes: number; errors: string[] }>('/api/timeline/storage/clean-retained'),
+  cleanRetainedBackups: (planId: string) => apiPost<{ cleanedCount: number; freedBytes: number; errors: string[] }>('/api/timeline/storage/clean-retained',{planId}),
 
   splitLivePhoto: (id: number) => apiPost<{ media: MediaDetail; videoIndexed: boolean }>(`/api/media/${id}/split-live`),
   getMediaDetail: (id: number, signal?: AbortSignal) => apiGet<MediaDetail>(`/api/media/${id}`, signal),
@@ -435,11 +435,12 @@ export const api = {
   cancelBackup: () => apiPost<{ ok: boolean }>('/api/backup/cancel', {}),
   createBackup: () => apiPost<{ backup: BackupArchiveItem; summary: BackupSummaryResponse }>('/api/backup/create', {}),
   deleteBackup: (filename: string) => apiDelete<{ ok: boolean; summary: BackupSummaryResponse }>(`/api/backup/${encodeURIComponent(filename)}`),
-  restoreBackupByFilename: (filename: string, preview = false, splitPeople = false) =>
-    apiPost<BackupRestoreResult>('/api/backup/restore', { filename, confirm: !preview, preview, splitPeople }),
-  restoreBackupFromFile: async (file: File, preview = false, splitPeople = false) => {
+  restoreBackupByFilename: (filename: string, preview = false, splitPeople = false, planId?:string) =>
+    apiPost<BackupRestoreResult>('/api/backup/restore', { filename, confirm: !preview, preview, splitPeople, planId }),
+  restoreBackupFromFile: async (file: File, preview = false, splitPeople = false, planId?:string) => {
     const fd = new FormData();
     fd.append(preview ? 'preview' : 'confirm', '1');
+    if (planId) fd.append('planId',planId);
     if (splitPeople) fd.append('splitPeople', '1');
     fd.append('file', file, file.name);
     return handleResponse<BackupRestoreResult>(await galleryFetch('/api/backup/restore', { method: 'POST', body: fd, credentials: 'same-origin' }));

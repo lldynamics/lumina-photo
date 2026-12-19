@@ -150,6 +150,7 @@ export function registerBackupRoutes(
       let confirmed = false;
       let preview = false;
       let splitPeople = false;
+      let planId: string | undefined;
 
       if (req.isMultipart()) {
         await fsPromises.mkdir(cfg.tmpDir, { recursive: true });
@@ -163,6 +164,7 @@ export function registerBackupRoutes(
         let fileCount = 0;
         for await (const part of req.parts()) {
           if (part.type === 'field') {
+            if (part.fieldname === 'planId') planId = String(part.value);
             if (part.fieldname === 'preview') preview = isTruthyQueryFlag(String(part.value));
             if (part.fieldname === 'splitPeople') splitPeople = isTruthyQueryFlag(String(part.value));
             if (part.fieldname === 'confirm') confirmed = isTruthyQueryFlag(String(part.value ?? '').trim());
@@ -179,7 +181,8 @@ export function registerBackupRoutes(
           }
         }
       } else {
-        const body = (req.body ?? {}) as { filename?: string; confirm?: boolean; preview?: boolean; splitPeople?: boolean };
+        const body = (req.body ?? {}) as { filename?: string; confirm?: boolean; preview?: boolean; splitPeople?: boolean; planId?: string };
+        if (typeof body.planId === 'string') planId = body.planId;
         confirmed = body.confirm === true;
         preview = body.preview === true;
         splitPeople = body.splitPeople === true;
@@ -190,12 +193,14 @@ export function registerBackupRoutes(
       }
 
       if (!preview && !confirmed) return reply.code(400).send({ error: '恢复元数据需要传入 confirm: true 二次确认' });
-      const zipStat = targetZipPath ? await fsPromises.stat(targetZipPath).catch(() => null) : null;
-      if (!targetZipPath || !zipStat || zipStat.size === 0) {
+      if (!preview && !planId) return reply.code(409).send({error:'请先预览备份，再确认合并'});
+      const zipStat = targetZipPath ? await fsPromises.lstat(targetZipPath).catch(() => null) : null;
+      if (!targetZipPath || !zipStat?.isFile() || zipStat.size === 0) {
         return reply.code(400).send({ error: '请提供有效的 .zip 备份文件或选择本地备份' });
       }
       return await restoreFromBackupZipFile(cfg, db, targetZipPath, ai, scanner, {
         preview,
+        planId,
         splitPeople,
         signal: job.controller.signal,
         onProgress: (progress) => { job.progress = { ...progress, mode: 'restore' }; },

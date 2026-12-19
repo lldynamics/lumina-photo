@@ -7,7 +7,7 @@ import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import { test, type TestContext } from 'node:test';
 import { ZipArchive } from 'archiver';
-import { buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { matchBackupLibraries, matchBackupMedia } from '../src/db/restoreIdentity.js';
@@ -18,9 +18,34 @@ import { rootIdentity } from '../src/media/libraryRoots.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { extractZipEntryToFile } from '../src/routes/backup.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
+import { previewPlans } from '../src/services/previewPlans.js';
 
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const indexedMtime = new Date('2025-10-14T00:00:00Z');
+
+test('preview confirmations are short-lived, single-use, bounded and tied to their database', t => {
+  const db = openDatabase(':memory:');
+  const other = openDatabase(':memory:');
+  t.after(() => { db.close(); other.close(); });
+  const plans = previewPlans();
+  let now = Date.now();
+  t.mock.method(Date,'now',() => now);
+  const valid = plans.issue(db,'stable');
+  assert.equal(plans.consume(other,valid,'stable'),false);
+  assert.equal(plans.consume(db,valid,'stable'),true);
+  assert.equal(plans.consume(db,valid,'stable'),false);
+  const changed = plans.issue(db,'old');
+  assert.equal(plans.consume(db,changed,'new'),false);
+  assert.equal(plans.consume(db,changed,'old'),false);
+  const expiring = plans.issue(db,'stable');
+  now += 15 * 60_000;
+  assert.equal(plans.consume(db,expiring,'stable'),false);
+  const first = plans.issue(db,'first');
+  const others = Array.from({length:32},() => plans.issue(db,'stable'));
+  assert.equal(plans.consume(db,first,'first'),false);
+  assert.equal(plans.consume(db,others[0],'stable'),true);
+  assert.equal(plans.consume(db,others.at(-1),'stable'),true);
+});
 
 async function fixture(t: TestContext) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-archive-identity-'));
@@ -31,7 +56,9 @@ async function fixture(t: TestContext) {
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
   const scanner = new ScanManager(db, cfg);
+  let closeApp: (() => Promise<void>) | undefined;
   t.after(async () => {
+    await closeApp?.();
     await scanner.stopAll();
     db.close();
     await fs.rm(root, { recursive: true, force: true });
@@ -73,13 +100,84 @@ async function fixture(t: TestContext) {
     return { filename, dbPath };
   };
   const restore = async (filename: string) => {
-    const response = await app.inject({ method: 'POST', url: '/api/backup/restore', payload: { filename, confirm: true } });
+    const response = await app.inject({ method: 'POST', url: '/api/backup/restore', payload: { filename, confirm: true, planId:await backupPlan(app,filename) } });
     assert.equal(response.statusCode, 200, response.body);
     return response.json();
   };
-  const close = async () => app.close();
-  return { db, cfg, add, createBackup, restore, close };
+  closeApp = () => app.close();
+  const close = async () => { await closeApp?.(); closeApp = undefined; };
+  return { db, cfg, app, library, add, createBackup, restore, close };
 }
+
+test('confirmation is bound to the archive, online matches and current notes, including repeated uploads', async t => {
+  const {db,cfg,app,library,add,createBackup} = await fixture(t);
+  for (let i=0; i<64; i++) await add('photo'+i+'.jpg',Buffer.from('image'+i),{indexedSha:true});
+  db.exec("UPDATE media SET notes='archived'");
+  const {filename} = await createBackup();
+  const url = '/api/backup/restore';
+  const preview = async () => {
+    const response = await app.inject({method:'POST',url,payload:{filename,preview:true}});
+    assert.equal(response.statusCode,200,response.body);
+    return response.json();
+  };
+  const confirm = (planId?:string) => app.inject({method:'POST',url,payload:{filename,confirm:true,planId}});
+  await fs.rename(library,library+'.offline');
+  const offline = await preview();
+  assert.equal(offline.restoredMediaMeta,0);
+  await fs.rename(library+'.offline',library);
+  db.exec("UPDATE media SET notes='recent'");
+  assert.equal((await confirm(offline.planId)).statusCode,409);
+  assert.equal((await confirm()).statusCode,409);
+  const online = await preview();
+  assert.equal(online.restoredMediaMeta,64);
+  db.exec("UPDATE media SET notes='edited after preview' WHERE id=(SELECT min(id) FROM media)");
+  assert.equal((await confirm(online.planId)).statusCode,409);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM media WHERE notes='edited after preview'").get()?.n,1);
+  const current = await preview();
+  const other = await createBackup();
+  const file = path.join(cfg.backupsDir,filename);
+  const original = await fs.readFile(file);
+  await fs.copyFile(path.join(cfg.backupsDir,other.filename),file);
+  assert.equal((await confirm(current.planId)).statusCode,409);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM media WHERE notes='archived'").get()?.n,0);
+  await fs.writeFile(file,original);
+  const fresh = await preview();
+  const merged = await confirm(fresh.planId);
+  assert.equal(merged.statusCode,200,merged.body);
+  assert.equal(merged.json().restoredMediaMeta,64);
+  assert.ok((await fs.stat(path.join(cfg.backupsDir,merged.json().safetyBackupFilename))).size>0);
+  assert.equal((await confirm(fresh.planId)).statusCode,409);
+  const upload = async (planId?:string) => {
+    const boundary = 'lumina-fixture';
+    const field = (name:string,value:string) => '--'+boundary+'\r\nContent-Disposition: form-data; name="'+name+'"\r\n\r\n'+value+'\r\n';
+    const head = (planId ? field('confirm','1')+field('planId',planId) : field('preview','1')) +
+      '--'+boundary+'\r\nContent-Disposition: form-data; name="file"; filename="copy.zip"\r\nContent-Type: application/zip\r\n\r\n';
+    return app.inject({method:'POST',url,headers:{'content-type':'multipart/form-data; boundary='+boundary},
+      payload:Buffer.concat([Buffer.from(head),original,Buffer.from('\r\n--'+boundary+'--\r\n')])});
+  };
+  const uploaded = (await upload()).json();
+  assert.ok(uploaded.planId);
+  assert.equal((await upload(uploaded.planId)).statusCode,200);
+});
+
+test('matching 64 exact paths does not report completion during preverification or move backwards', async t => {
+  const {db,library,add} = await fixture(t);
+  const records = [];
+  for (let i=0;i<64;i++) {
+    const bytes = Buffer.from('fixture'+i);
+    const rel_path = i+'.jpg';
+    const {id,quick} = await add(rel_path,bytes,{indexedSha:true});
+    records.push({id,library_id:1,rel_path,file_size:bytes.length,quick_hash:quick,fingerprint_id:id,primary_hash:digest(bytes)});
+  }
+  const steps:number[] = [];
+  const result = await matchBackupMedia(db,[{id:1,root_path:library}],records,new Map(),{
+    onProgress: (done,total) => {assert.equal(total,64);steps.push(done);},
+  });
+  assert.equal(result.mediaMap.size,64);
+  assert.equal(steps[0],0);
+  assert.equal(steps.at(-1),64);
+  assert.ok(steps.length>2 && steps.slice(0,-1).every((n,i)=>n<64 && n<=steps[i+1]),steps.join(','));
+});
 
 test('a backup preserves indexed primary and motion identities despite equal-length replacements', async t => {
   const { db, cfg, add, createBackup, restore, close } = await fixture(t);

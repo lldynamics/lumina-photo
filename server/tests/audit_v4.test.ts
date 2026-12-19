@@ -777,7 +777,8 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
 
     // Clear folder_privacy, then restore backup -> is_excluded=1 is restored!
     db.exec('DELETE FROM folder_privacy;');
-    await restoreFromBackupZipFile(cfg, db, zipPath, ai);
+    const {planId} = await restoreFromBackupZipFile(cfg, db, zipPath, ai, undefined, {preview:true});
+    await restoreFromBackupZipFile(cfg, db, zipPath, ai, undefined, {planId});
     const restoredFp = db
       .prepare(
         "SELECT is_excluded, lock_passcode_hash FROM folder_privacy WHERE library_id = ? AND folder_path = 'SomeExcluded'",

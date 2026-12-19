@@ -14,7 +14,7 @@ import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
-import { buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { dropCatalogArtifacts } from '../src/db/catalogArtifacts.mjs';
@@ -80,6 +80,9 @@ describe('Originals, curation, shares and paging', () => {
     return Number(db.prepare('SELECT id FROM media WHERE library_id = ? AND rel_path = ?').get(lib, rel)!.id);
   }
   async function post(url: string, payload: Record<string, unknown>, cookie?: string) {
+    if (url === '/api/backup/restore' && payload.confirm && !payload.planId) {
+      payload = {...payload,planId:await backupPlan(app,String(payload.filename))};
+    }
     const response = await app.inject({ method: 'POST', url, payload, headers: cookie ? { cookie } : {} });
     assert.ok(response.statusCode < 300, response.body);
     return response.json();
@@ -329,7 +332,7 @@ describe('Originals, curation, shares and paging', () => {
     db.exec(`CREATE TEMP TRIGGER fail_metadata_merge BEFORE UPDATE OF notes ON media
       BEGIN SELECT RAISE(ABORT, 'fixture metadata failure'); END`);
     const failed = await app.inject({ method: 'POST', url: '/api/backup/restore',
-      payload: { filename: backup.filename, confirm: true } });
+      payload: { filename: backup.filename, confirm: true, planId:await backupPlan(app,backup.filename) } });
     assert.equal(failed.statusCode, 400);
     assert.equal(db.prepare('SELECT count(*) n FROM media WHERE live_photo_rel_path IS NOT NULL').get()?.n, 1);
     assert.equal(db.prepare('SELECT 1 FROM media WHERE rel_path=?').get('event.mov'), undefined);

@@ -100,9 +100,11 @@ export const BackupRestoreModal: React.FC<{
     setRestoreResult(null);
     if (preview) { setPending(null); setSplitPeople(false); }
     try {
+      const planId = !preview && pending?.source === source ? pending.result.planId : undefined;
+      if (!preview && !planId) throw new Error('请重新预览备份后再确认合并');
       const result = typeof source === 'string'
-        ? await api.restoreBackupByFilename(source, preview, !preview && splitPeople)
-        : await api.restoreBackupFromFile(source, preview, !preview && splitPeople);
+        ? await api.restoreBackupByFilename(source, preview, !preview && splitPeople,planId)
+        : await api.restoreBackupFromFile(source, preview, !preview && splitPeople,planId);
       if (preview) {
         setPending({ source, result });
       } else {
@@ -113,6 +115,7 @@ export const BackupRestoreModal: React.FC<{
         onNotify('已合并元数据并保存合并前快照');
       }
     } catch (err) {
+      setPending(null);
       if ((err as Error).message === '已取消恢复') onNotify('已取消备份恢复');
       else act.setError((err as Error).message);
     }
@@ -178,7 +181,7 @@ export const BackupRestoreModal: React.FC<{
           {(creating || restoringTarget !== null || backupProgress?.active) && (
             <div role="status" className="w-full text-emerald-800 dark:text-emerald-200">
               {backupProgress?.phase === 'matching'
-                ? `核对照片指纹 ${backupProgress.done} / ${backupProgress.total}`
+                ? `核对与匹配照片 ${backupProgress.total ? Math.floor(100 * backupProgress.done / backupProgress.total) : 0}%`
                 : backupProgress?.phase === 'restoring'
                   ? '正在解压并校验备份数据库'
                   : backupProgress?.phase === 'fingerprinting'
