@@ -266,7 +266,9 @@ export const AiCenterModal: React.FC<{
 
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
-                    <span className="truncate">{task?.currentFile ? `正在分析: ${task.currentFile}` : card.extraText}</span>
+                    <span className="truncate">{task?.pendingClustering
+                      ? `已检测 ${processed + task.pendingClustering} 张，${task.pendingClustering} 张待分组`
+                      : task?.currentFile ? `正在分析: ${task.currentFile}` : card.extraText}</span>
                     <span className="tabular-nums shrink-0">{processed} / {total} ({pct}%)</span>
                   </div>
                   <div className="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">

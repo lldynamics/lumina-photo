@@ -5,7 +5,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { toNumber, withTransaction } from '../db/connection.js';
-import { repairPeopleCovers, syncMediaFtsBatch } from '../db/queries.js';
+import { catalogRevision } from '../db/catalogRevisions.js';
+import { buildScopedMediaFilter, repairPeopleCovers, syncMediaFtsBatch } from '../db/queries.js';
 import { bufferToFloat32, dotProduct, float32ToBuffer, l2Normalize, l2NormalizeInto } from './vectorMath.js';
 
 const require = createRequire(import.meta.url);
@@ -283,6 +284,7 @@ export interface PersonCentroid {
 
 export interface FaceCentroidCache {
   loaded: boolean;
+  revision?: string;
   centroids: Map<number, PersonCentroid>;
 }
 
@@ -290,12 +292,25 @@ export function createFaceCentroidCache(): FaceCentroidCache {
   return { loaded: false, centroids: new Map() };
 }
 
+const faceRevision = (db: DatabaseSync) => catalogRevision(db, ['privacy', 'people', 'media']);
+class FaceInputsChanged extends Error {
+  readonly statusCode = 409;
+  constructor() { super('人物或图库已变化，请稍后重试'); }
+}
+
+// A manual hide is a user decision, just like naming a person. Use the
+// same set of replaceable groups for planning and committing both passes.
+const replaceablePerson = "is_hidden = 0 AND COALESCE(TRIM(name), '') = ''";
+const unassignedFaces = (recluster?: boolean) => recluster
+  ? `AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE ${replaceablePerson}))`
+  : 'AND mf.person_id IS NULL';
+
 function loadWorkingCentroids(
   db: DatabaseSync,
   opts: { reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache },
 ): Map<number, PersonCentroid> {
   const workingCentroids = new Map<number, PersonCentroid>();
-  if (!opts.reclusterUnnamed && opts.centroidCache?.loaded) {
+  if (!opts.reclusterUnnamed && opts.centroidCache?.loaded && opts.centroidCache.revision === faceRevision(db)) {
     for (const [pid, c] of opts.centroidCache.centroids.entries()) {
       workingCentroids.set(pid, {
         personId: pid,
@@ -309,19 +324,19 @@ function loadWorkingCentroids(
   }
 
   const peopleWhere = opts.reclusterUnnamed
-    ? "AND p.name IS NOT NULL AND TRIM(p.name) != ''"
+    ? "AND (p.is_hidden = 1 OR COALESCE(TRIM(p.name), '') != '')"
     : '';
-  // Exclude trashed photos so soft-deleted faces never pollute active person centroids.
+  const scope = buildScopedMediaFilter(db, 'm');
   const existingRows = db
     .prepare(
       `SELECT p.id AS person_id, p.name AS person_name, mf.embedding
        FROM people p
        JOIN media_faces mf ON mf.person_id = p.id
        JOIN media m ON m.id = mf.media_id
-       WHERE m.deleted_at IS NULL ${peopleWhere}
+       WHERE m.deleted_at IS NULL ${scope.andSql} ${peopleWhere}
        ORDER BY p.id ASC`,
     )
-    .all() as Array<{ person_id: number | bigint; person_name: string | null; embedding: Uint8Array | null }>;
+    .iterate(...scope.params) as Iterable<{ person_id: number | bigint; person_name: string | null; embedding: Uint8Array | null }>;
 
   for (const row of existingRows) {
     if (!row.embedding) continue;
@@ -365,7 +380,7 @@ class PackedCentroidStore {
     if (this.dim === 0) this.dim = c.centroid.length;
     if (c.centroid.length !== this.dim) return idx;
     if (idx >= this.capacity) {
-      const nextCap = Math.max(64, this.capacity === 0 ? 64 : this.capacity * 2);
+      const nextCap = Math.max(64, idx + 1, this.capacity * 2);
       const nextFlat = new Float32Array(nextCap * this.dim);
       if (this.flat.length > 0) nextFlat.set(this.flat);
       this.flat = nextFlat;
@@ -422,6 +437,7 @@ class PackedCentroidStore {
 function persistClusterAssignments(
   db: DatabaseSync,
   opts: { reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache },
+  revision: string,
   workingCentroids: Map<number, PersonCentroid>,
   newPeopleDefs: Array<{ tempId: number; coverFaceId: number }>,
   faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }>,
@@ -431,24 +447,29 @@ function persistClusterAssignments(
   const ftsTouchMediaIds = new Set<number>();
   const tempToRealId = new Map<number, number>();
 
-  withTransaction(db, () => {
+  const nextRevision = withTransaction(db, () => {
+    // A user may have named, merged, moved, or locked a face while the
+    // asynchronous pass yielded. Never commit or cache that stale pass.
+    if (faceRevision(db) !== revision) throw new FaceInputsChanged();
+    const scope = buildScopedMediaFilter(db, 'm');
     const nowIso = new Date().toISOString();
     const touchedPersonIds = new Set<number>();
 
     if (opts.reclusterUnnamed) {
-      // Only reset active (non-deleted) media faces so trashed photos keep their person links on restore.
-      db.exec(`
+      // Preserve assignments on hidden and trashed photos for a future restore.
+      db.prepare(`
         UPDATE media_faces
         SET person_id = NULL
-        WHERE media_id IN (SELECT id FROM media WHERE deleted_at IS NULL)
-          AND person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = '');
-        DELETE FROM people
-        WHERE (name IS NULL OR TRIM(name) = '')
+        WHERE media_id IN (SELECT m.id FROM media m WHERE m.deleted_at IS NULL ${scope.andSql})
+          AND person_id IN (SELECT id FROM people WHERE ${replaceablePerson})`).run(...scope.params);
+      db.exec(`DELETE FROM people
+        WHERE ${replaceablePerson}
           AND NOT EXISTS (SELECT 1 FROM media_faces mf WHERE mf.person_id = people.id);
       `);
     }
 
-    const updFace = db.prepare('UPDATE media_faces SET person_id = ? WHERE id = ?');
+    const updFace = db.prepare(`UPDATE media_faces SET person_id = ? WHERE id = ? AND person_id IS NULL
+      AND EXISTS (SELECT 1 FROM media m WHERE m.id=media_faces.media_id AND m.deleted_at IS NULL ${scope.andSql})`);
     const insPerson = db.prepare('INSERT INTO people (name, cover_face_id, is_hidden, created_at, updated_at) VALUES (NULL, ?, 0, ?, ?)');
 
     for (const def of newPeopleDefs) {
@@ -459,21 +480,22 @@ function persistClusterAssignments(
     for (const assign of faceAssignments) {
       const realPid = assign.targetId < 0 ? tempToRealId.get(assign.targetId) : assign.targetId;
       if (realPid === undefined) continue;
-      if (toNumber(updFace.run(realPid, assign.faceId).changes) > 0) {
-        assignedFaces++;
-        if (assign.targetId > 0) touchedPersonIds.add(realPid);
-        if (assign.named) ftsTouchMediaIds.add(assign.mediaId);
-      }
+      if (toNumber(updFace.run(realPid, assign.faceId, ...scope.params).changes) === 0) throw new FaceInputsChanged();
+      assignedFaces++;
+      if (assign.targetId > 0) touchedPersonIds.add(realPid);
+      if (assign.named) ftsTouchMediaIds.add(assign.mediaId);
     }
 
     if (opts.reclusterUnnamed) {
       db.exec(
-        "DELETE FROM people WHERE (name IS NULL OR TRIM(name) = '') AND NOT EXISTS (SELECT 1 FROM media_faces mf WHERE mf.person_id = people.id);",
+        `DELETE FROM people WHERE ${replaceablePerson} AND NOT EXISTS (SELECT 1 FROM media_faces mf WHERE mf.person_id = people.id);`,
       );
       repairPeopleCovers(db, { nowIso });
     } else if (touchedPersonIds.size > 0) {
       repairPeopleCovers(db, { nowIso, personIds: touchedPersonIds });
     }
+    if (ftsTouchMediaIds.size) syncMediaFtsBatch(db, [...ftsTouchMediaIds]);
+    return faceRevision(db);
   });
 
   if (opts.centroidCache) {
@@ -484,10 +506,10 @@ function persistClusterAssignments(
       centroid.personId = realPid;
       opts.centroidCache.centroids.set(realPid, centroid);
     }
+    opts.centroidCache.revision = nextRevision;
     opts.centroidCache.loaded = true;
   }
 
-  if (ftsTouchMediaIds.size > 0) syncMediaFtsBatch(db, Array.from(ftsTouchMediaIds));
   return { assignedFaces, newPeople };
 }
 
@@ -495,18 +517,18 @@ export function clusterFaces(
   db: DatabaseSync,
   opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
 ): { assignedFaces: number; newPeople: number } {
+  const revision = faceRevision(db);
+  const scope = buildScopedMediaFilter(db, 'm');
   const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
-  const unassignedWhere = opts.reclusterUnnamed
-    ? "AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = ''))"
-    : 'AND mf.person_id IS NULL';
+  const unassignedWhere = unassignedFaces(opts.reclusterUnnamed);
   const unassigned = db
     .prepare(
       `SELECT mf.id, mf.media_id, mf.embedding FROM media_faces mf
        JOIN media m ON m.id = mf.media_id
-       WHERE m.deleted_at IS NULL ${unassignedWhere}
+       WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
        ORDER BY mf.confidence DESC, mf.id ASC`,
     )
-    .all() as Array<{ id: number | bigint; media_id: number | bigint; embedding: Uint8Array }>;
+    .all(...scope.params) as Array<{ id: number | bigint; media_id: number | bigint; embedding: Uint8Array }>;
 
   if (unassigned.length === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
 
@@ -542,7 +564,7 @@ export function clusterFaces(
     }
   }
 
-  return persistClusterAssignments(db, opts, workingCentroids, newPeopleDefs, faceAssignments);
+  return persistClusterAssignments(db, opts, revision, workingCentroids, newPeopleDefs, faceAssignments);
 }
 
 /**
@@ -554,18 +576,31 @@ export async function clusterFacesAsync(
   db: DatabaseSync,
   opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
 ): Promise<{ assignedFaces: number; newPeople: number }> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await clusterFacesPass(db, opts); }
+    catch (error) {
+      if (!(error instanceof FaceInputsChanged) || attempt >= 2) throw error;
+      if (opts.centroidCache) opts.centroidCache.loaded = false;
+    }
+  }
+}
+
+async function clusterFacesPass(
+  db: DatabaseSync,
+  opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
+): Promise<{ assignedFaces: number; newPeople: number }> {
+  const revision = faceRevision(db);
+  const scope = buildScopedMediaFilter(db, 'm');
   const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
-  const unassignedWhere = opts.reclusterUnnamed
-    ? "AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE name IS NULL OR TRIM(name) = ''))"
-    : 'AND mf.person_id IS NULL';
+  const unassignedWhere = unassignedFaces(opts.reclusterUnnamed);
 
   const countRow = db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM media_faces mf
        JOIN media m ON m.id = mf.media_id
-       WHERE m.deleted_at IS NULL ${unassignedWhere}`,
+       WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}`,
     )
-    .get() as { cnt: number | bigint };
+    .get(...scope.params) as { cnt: number | bigint };
   const totalUnassigned = toNumber(countRow.cnt);
   if (totalUnassigned === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
 
@@ -579,7 +614,7 @@ export async function clusterFacesAsync(
   const pageStmt = db.prepare(
     `SELECT mf.id, mf.media_id, mf.confidence, mf.embedding FROM media_faces mf
      JOIN media m ON m.id = mf.media_id
-     WHERE m.deleted_at IS NULL ${unassignedWhere}
+     WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
        AND (mf.confidence < ? OR (mf.confidence = ? AND mf.id > ?))
      ORDER BY mf.confidence DESC, mf.id ASC
      LIMIT ?`,
@@ -587,7 +622,7 @@ export async function clusterFacesAsync(
   const firstPageStmt = db.prepare(
     `SELECT mf.id, mf.media_id, mf.confidence, mf.embedding FROM media_faces mf
      JOIN media m ON m.id = mf.media_id
-     WHERE m.deleted_at IS NULL ${unassignedWhere}
+     WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
      ORDER BY mf.confidence DESC, mf.id ASC
      LIMIT ?`,
   );
@@ -599,8 +634,8 @@ export async function clusterFacesAsync(
   for (;;) {
     const rows = (
       cursorConfidence === null
-        ? firstPageStmt.all(PAGE_SIZE)
-        : pageStmt.all(cursorConfidence, cursorConfidence, cursorId, PAGE_SIZE)
+        ? firstPageStmt.all(...scope.params, PAGE_SIZE)
+        : pageStmt.all(...scope.params, cursorConfidence, cursorConfidence, cursorId, PAGE_SIZE)
     ) as Array<{ id: number | bigint; media_id: number | bigint; confidence: number; embedding: Uint8Array }>;
 
     if (rows.length === 0) break;
@@ -644,7 +679,7 @@ export async function clusterFacesAsync(
     sliceStart = performance.now();
   }
 
-  return persistClusterAssignments(db, opts, workingCentroids, newPeopleDefs, faceAssignments);
+  return persistClusterAssignments(db, opts, revision, workingCentroids, newPeopleDefs, faceAssignments);
 }
 
 export function serializeFaceEmbedding(vec: Float32Array): Buffer {

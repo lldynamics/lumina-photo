@@ -10,9 +10,10 @@ const mediaColumns = [
 
 const domains = {
   media: ['media'],
+  libraries: ['libraries', 'edit_originals'],
   albums: ['albums', 'album_media'],
   tags: ['tags', 'media_tags'],
-  people: ['media_faces'],
+  people: ['media_faces', 'people'],
   privacy: ['folder_privacy'],
   smartAlbums: ['smart_albums'],
   search: [],
@@ -24,23 +25,29 @@ export function initCatalogRevisions(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS catalog_revisions (
     domain TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;`);
+  const existing = db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?");
   const insert = db.prepare('INSERT OR IGNORE INTO catalog_revisions (domain) VALUES (?)');
   for (const [domain, tables] of Object.entries(domains)) {
     insert.run(domain);
     for (const table of tables) {
       const columns = table === 'media' ? mediaColumns
-        : table === 'media_faces' ? ['media_id', 'person_id'] : [];
+        : table === 'media_faces' ? ['media_id', 'person_id', 'embedding', 'confidence']
+        : table === 'people' ? ['name', 'is_hidden'] : [];
       for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
         const scopedUpdate = action === 'UPDATE' && columns.length > 0;
         const event = scopedUpdate ? `UPDATE OF ${columns.join(', ')}` : action;
         const when = scopedUpdate
           ? 'WHEN ' + columns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(' OR ')
           : '';
-        db.exec(`CREATE TRIGGER IF NOT EXISTS lumina_catalog_${table}_${action}
+        const name = `lumina_catalog_${table}_${action}`;
+        const ddl = `CREATE TRIGGER ${name}
           AFTER ${event} ON ${table} ${when}
           BEGIN
             UPDATE catalog_revisions SET revision = revision + 1 WHERE domain = '${domain}';
-          END;`);
+          END`;
+        if (existing.get(name)?.sql !== ddl) {
+          db.exec(`DROP TRIGGER IF EXISTS ${name}; ${ddl};`);
+        }
       }
     }
   }

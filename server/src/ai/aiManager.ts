@@ -140,6 +140,9 @@ export class AiManager {
   private hfMirror: 'official' | 'mirror' = 'official';
   private ocrScope: 'screenshots' | 'all' = 'screenshots';
   private stoppedAll = false;
+  private resumeAfterMaintenance: Set<AiTaskKey> | null = null;
+  private autoIndexDeferred = false;
+  private clusterQueue: Promise<void> = Promise.resolve();
   private executionChain: Promise<void> = Promise.resolve();
   private subscribers = new Set<(status: AiStatusResponse) => void>();
   private lastStatusEmitTs = 0;
@@ -164,7 +167,7 @@ export class AiManager {
     fetchedAt: number;
     byScope: Map<
       string,
-      { photos: number; clipDone: number; faceDone: number; ocrTotal: number; ocrDone: number; ocrWithText: number; faces: number; people: number }
+      { photos: number; clipDone: number; faceDone: number; pendingClustering: number; ocrTotal: number; ocrDone: number; ocrWithText: number; faces: number; people: number }
     >;
   } | null = null;
   private inFlightFaceThumbs = new Map<number, Promise<string | null>>();
@@ -434,7 +437,11 @@ export class AiManager {
         .get(...scope.params)!;
       const faces = this.db
         .prepare(
-          `SELECT COUNT(*) AS faces, COUNT(DISTINCT p.id) FILTER (WHERE p.is_hidden = 0) AS people
+          `SELECT COUNT(*) AS faces, COUNT(DISTINCT p.id) FILTER (WHERE p.is_hidden = 0) AS people,
+                  COUNT(DISTINCT mf.media_id) FILTER (WHERE mf.person_id IS NULL AND ${photo}
+                    AND length(mf.embedding) > 0
+                    AND EXISTS (SELECT 1 FROM media_ai_state a WHERE a.media_id = mf.media_id AND a.face_done = 1)
+                  ) AS pending_clustering
            FROM media_faces mf JOIN media m ON m.id = mf.media_id LEFT JOIN people p ON p.id = mf.person_id
            WHERE m.deleted_at IS NULL ${scope.andSql}`,
         )
@@ -444,6 +451,7 @@ export class AiManager {
         photos: toNumber(totals.photos),
         clipDone: toNumber(totals.clip_done),
         faceDone: toNumber(totals.face_done),
+        pendingClustering: toNumber(faces.pending_clustering),
         ocrTotal: toNumber(totals.ocr_total),
         ocrDone: toNumber(totals.ocr_done),
         ocrWithText: toNumber(totals.ocr_with_text),
@@ -523,7 +531,10 @@ export class AiManager {
       totalPhotos,
       tasks: {
         clip: buildTask('clip', counts.clipDone, totalPhotos, this.clipEngine.isLoaded()),
-        face: buildTask('face', counts.faceDone, totalPhotos, this.faceEngine.isLoaded()),
+        face: {
+          ...buildTask('face', counts.faceDone - counts.pendingClustering, totalPhotos, this.faceEngine.isLoaded()),
+          pendingClustering: counts.pendingClustering,
+        },
         ocr: buildTask('ocr', counts.ocrDone, counts.ocrTotal, this.ocrEngine.isLoaded()),
       },
       peopleCount: counts.people,
@@ -649,6 +660,10 @@ export class AiManager {
 
   async queueAutoIndexForNewMedia(now?: Date): Promise<AiTaskKey[]> {
     if (this.stoppedAll) return [];
+    if (this.resumeAfterMaintenance) {
+      this.autoIndexDeferred = true;
+      return [];
+    }
     if (this.cfg.aiQuietHours && !isWithinQuietHours(this.cfg.aiQuietHours, now)) {
       this.scheduleQuietHoursAutoIndex(now);
       return [];
@@ -676,6 +691,7 @@ export class AiManager {
     opts: { reindex?: boolean; allowedLibraryIds?: number[] | null } = {},
   ): Promise<AiStatusResponse> {
     if (this.stoppedAll) return this.getStatus(opts.allowedLibraryIds);
+    if (this.resumeAfterMaintenance) throw new AiPermissionError('正在恢复图库，请稍后重试', 409);
     const keys: AiTaskKey[] = task === 'all' ? ['ocr', 'face', 'clip'] : [task];
 
     for (const k of keys) {
@@ -735,6 +751,7 @@ export class AiManager {
     const waits: Promise<void>[] = [];
     for (const k of keys) {
       const state = this.tasks[k];
+      this.resumeAfterMaintenance?.delete(k);
       state.stopRequested = true;
       state.cancelIfQueued?.();
       if (state.promise) waits.push(state.promise);
@@ -855,7 +872,7 @@ export class AiManager {
     this.commitIfRevisionCurrent(mediaId, expected, (nowIso) => {
       const prevFaces = this.db
         .prepare(
-          `SELECT mf.id, mf.person_id, mf.box_x, mf.box_y, mf.box_w, mf.box_h, mf.embedding, p.name AS person_name
+          `SELECT mf.id, mf.person_id, mf.box_x, mf.box_y, mf.box_w, mf.box_h, mf.embedding, p.name AS person_name, p.is_hidden
            FROM media_faces mf LEFT JOIN people p ON p.id = mf.person_id WHERE mf.media_id = ?`,
         )
         .all(mediaId) as Array<{
@@ -867,12 +884,13 @@ export class AiManager {
         box_h: number;
         embedding: Uint8Array;
         person_name: string | null;
+        is_hidden: number | bigint | null;
       }>;
 
       const hadNamedPrev = prevFaces.some((pf) => Boolean(pf.person_name?.trim()));
       const remove = this.db.prepare('DELETE FROM media_faces WHERE id=? AND media_id=?');
       for (const previous of prevFaces) {
-        if (previous.person_name?.trim()) continue;
+        if (previous.person_name?.trim() || previous.is_hidden) continue;
         remove.run(previous.id, mediaId);
         staleFaceIds.push(toNumber(previous.id));
       }
@@ -883,7 +901,7 @@ export class AiManager {
         'INSERT INTO media_faces (media_id, person_id, box_x, box_y, box_w, box_h, confidence, embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
       const candidates = prevFaces
-        .filter((p) => p.person_id !== null && p.person_name?.trim())
+        .filter((p) => p.person_id !== null && (p.person_name?.trim() || p.is_hidden))
         .flatMap((p) => {
           const vector = bufferToFloat32(p.embedding);
           return faces.flatMap((face, index) => {
@@ -940,6 +958,11 @@ export class AiManager {
     const offlineLibraryIds = new Set<number>();
     let after: Pick<PendingAiMedia, 'id' | 'takenAtTs'> | null = null;
 
+    // A previous process may have committed detections and stopped before
+    // clustering. Catch up from SQLite even if no photo needs detection.
+    if (key === 'face' && !st.stopRequested && !this.stoppedAll && !space.blocked) {
+      await this.enqueueClustering(false);
+    }
     while (!st.stopRequested && !this.stoppedAll) {
       let batch = this.fetchPendingBatch(key, after, offlineLibraryIds, deferredIds);
       if (batch.length === 0 && after) batch = this.fetchPendingBatch(key, null, offlineLibraryIds, deferredIds);
@@ -988,11 +1011,12 @@ export class AiManager {
             this.markClipDone(item.id, vec, item);
           } else if (key === 'face') {
             const faces = await this.faceEngine.detectFaces(source.filePath);
+            await this.clusterQueue;
             this.markFaceDone(item.id, faces, item);
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
-              if (unprocessedFacesSinceCluster >= 40) {
-                await clusterFacesAsync(this.db, { centroidCache: this.faceCentroidCache });
+              if (unprocessedFacesSinceCluster >= 40 && !st.stopRequested && !this.stoppedAll) {
+                await this.enqueueClustering(false);
                 unprocessedFacesSinceCluster = 0;
               }
             }
@@ -1030,8 +1054,8 @@ export class AiManager {
       }
     }
 
-    if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked) {
-      await clusterFacesAsync(this.db, { centroidCache: this.faceCentroidCache });
+    if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked && !st.stopRequested && !this.stoppedAll) {
+      await this.enqueueClustering(false);
     }
     this.touchModelActivity();
   }
@@ -1274,9 +1298,21 @@ export class AiManager {
     return this.mutatePeople(() => reassignFace(this.db, faceId, targetPersonId, newPersonName, allowedLibraryIds, unlockedKeys), true);
   }
 
+  private enqueueClustering(reclusterUnnamed: boolean, threshold?: number) {
+    const task = this.clusterQueue.then(async () => {
+      if (this.stoppedAll) throw new AiPermissionError('服务正在关闭', 503);
+      if (reclusterUnnamed) this.invalidateFaceCentroidCache();
+      const result = await clusterFacesAsync(this.db, { threshold, reclusterUnnamed, centroidCache: this.faceCentroidCache });
+      this.statusCountsCache = null;
+      return result;
+    });
+    this.clusterQueue = task.then(() => {}, () => {});
+    return task;
+  }
+
   async reclusterUnnamedFaces(threshold?: number): Promise<{ assignedFaces: number; newPeople: number }> {
-    this.invalidateFaceCentroidCache();
-    const res = await clusterFacesAsync(this.db, { threshold, reclusterUnnamed: true, centroidCache: this.faceCentroidCache });
+    if (this.resumeAfterMaintenance || this.stoppedAll) throw new AiPermissionError('AI 服务正在维护', 409);
+    const res = await this.enqueueClustering(true, threshold);
     this.statusCountsCache = null;
     this.emitStatus(true);
     return res;
@@ -1301,6 +1337,66 @@ export class AiManager {
     );
   }
 
+  async withTasksPaused<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    if (this.stoppedAll || this.resumeAfterMaintenance) throw new AiPermissionError('AI 服务正在维护', 409);
+    const resume = new Set<AiTaskKey>();
+    this.resumeAfterMaintenance = resume;
+    const waitAbortable = (promise: Promise<unknown>): Promise<void> => {
+      if (!signal) return promise.then(() => undefined, () => undefined);
+      if (signal.aborted) return Promise.reject(signal.reason ?? Object.assign(new Error('操作已取消'), { name: 'AbortError' }));
+      return new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? Object.assign(new Error('操作已取消'), { name: 'AbortError' }));
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+          () => { signal.removeEventListener('abort', onAbort); resolve(); },
+          () => { signal.removeEventListener('abort', onAbort); resolve(); },
+        );
+      });
+    };
+    let drained = false;
+    try {
+      for (const key of ['clip', 'face', 'ocr'] as const) {
+        const state = this.tasks[key];
+        if (!state.running || state.stopRequested) continue;
+        resume.add(key);
+        state.stopRequested = true;
+        state.cancelIfQueued?.();
+      }
+      this.wakeThrottles();
+      await waitAbortable(this.executionChain);
+      await waitAbortable(this.clusterQueue);
+      drained = true;
+      signal?.throwIfAborted();
+      if (this.stoppedAll) throw new Error('服务正在关闭');
+      return await work();
+    } finally {
+      this.resumeAfterMaintenance = null;
+      const resumePaused = async () => {
+        if (this.stoppedAll) return;
+        try {
+          for (const key of resume) {
+            if (this.stoppedAll || this.resumeAfterMaintenance) break;
+            await this.startTask(key);
+          }
+          if (this.autoIndexDeferred && !this.stoppedAll && !this.resumeAfterMaintenance) {
+            this.autoIndexDeferred = false;
+            await this.queueAutoIndexForNewMedia();
+          }
+          this.emitStatus();
+        } catch (err) {
+          console.warn('[ai] post-maintenance resume failed:', err);
+        }
+      };
+      if (drained) {
+        this.reloadVectorsFromDb();
+        await resumePaused();
+      } else if (!this.stoppedAll && (resume.size > 0 || this.autoIndexDeferred)) {
+        void this.executionChain.then(resumePaused, resumePaused);
+      }
+    }
+  }
+
   async stopAll(): Promise<void> {
     this.stoppedAll = true;
     this.invalidateFaceCentroidCache();
@@ -1321,6 +1417,7 @@ export class AiManager {
       this.pendingEmitTimer = null;
     }
     await this.stopTask('all');
+    await this.clusterQueue;
     if (this.clipDownloadState.promise) await this.clipDownloadState.promise.catch(() => undefined);
     await Promise.allSettled([this.clipEngine.dispose(), this.faceEngine.dispose(), this.ocrEngine.dispose()]);
     this.subscribers.clear();

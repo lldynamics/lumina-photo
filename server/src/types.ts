@@ -826,6 +826,8 @@ export interface AiTaskStatus {
   processed: number;
   total: number;
   pending: number;
+  /** Photos already detected but still waiting for face grouping. Included in pending. */
+  pendingClustering?: number;
   currentFile: string | null;
   lastError: string | null;
   downloadProgress?: number | null;
