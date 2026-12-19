@@ -20,16 +20,19 @@ export const AdminLoginGate: React.FC<{
   const [memberMode, setMemberMode] = useState(Boolean(authStatus?.hasUsers));
   const { busy: submitting, error, setError, run } = useAsyncAction('验证失败');
 
+  const namedLogin = Boolean(authStatus?.usernameRequired);
+  const showUsername = namedLogin || memberMode;
   const adminPasscodeMissingOnLan = Boolean(!memberMode && authStatus && !authStatus.isLoopback && !authStatus.hasPasscode);
+  const localOwner = !memberMode && authStatus?.isLoopback && !authStatus.hasPasscode;
 
   return (
-    <div className="min-h-dvh safe-card flex items-center justify-center bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
+    <div className="min-h-screen flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (!passcode.trim()) return;
+          if (!passcode.trim() || (showUsername && !username.trim())) return;
           void run(async () => {
-            const res = await api.loginAdmin(passcode.trim(), memberMode ? username.trim() : undefined);
+            const res = await api.loginAdmin(passcode.trim(), showUsername ? username.trim() : undefined);
             onUnlocked(res.status);
           });
         }}
@@ -39,7 +42,7 @@ export const AdminLoginGate: React.FC<{
           <img src="/icon.svg?v=2" alt="自己用的一个相册" className="w-11 h-11 rounded-2xl shadow-md shrink-0" />
           <div>
             <h1 className="text-base font-semibold">自己用的一个相册 · 登录</h1>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">主相册已启用访问保护，请验证口令或成员账号</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">{namedLogin ? '请输入账号和密码' : memberMode ? '请使用家庭成员账号登录' : localOwner ? '本机管理员登录' : '管理员账号 · admin'}</p>
           </div>
         </div>
 
@@ -49,15 +52,15 @@ export const AdminLoginGate: React.FC<{
           </Notice>
         )}
 
-        {!memberMode && authStatus?.isLoopback && !authStatus.hasPasscode && (
-          <p className="text-xs">首次登录请使用相册数据目录中 .owner-access 文件的内容作为口令。默认位置为用户主目录下的 .lumina-photo 文件夹。</p>
+        {localOwner && (
+          <p className="text-xs">尚未设置管理员密码。请使用相册数据目录（默认 ~/.lumina-photo）中 .owner-access 文件的内容登录，再到「安全与成员」设置密码。</p>
         )}
 
-        {(authStatus?.hasUsers || memberMode) && (
+        {!namedLogin && (authStatus?.hasUsers || memberMode) && (
           <SegmentedControl
             fullWidth size="sm"
             value={memberMode ? 'member' : 'admin'}
-            onChange={(m) => { setMemberMode(m === 'member'); setError(null); }}
+            onChange={(m) => { setMemberMode(m === 'member'); setPasscode(''); setError(null); }}
             options={[
               { id: 'admin', label: '管理员口令' },
               { id: 'member', label: '家庭成员账号' },
@@ -67,17 +70,25 @@ export const AdminLoginGate: React.FC<{
 
         {adminPasscodeMissingOnLan ? (
           <Notice tone="warn">
-            尚未设置远程管理员口令。请切换至上方「家庭成员账号」使用成员用户名登录，或在相册主机本机浏览器（127.0.0.1）进入「安全与成员」设置管理员口令。
+            尚未设置远程管理员密码。{authStatus?.hasUsers && '可切换至「家庭成员账号」登录。'}请在相册主机本机浏览器（127.0.0.1）进入「安全与成员」设置管理员密码。
           </Notice>
         ) : (
           <div className="space-y-2.5">
-            {memberMode && (
-              <input type="text" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="成员用户名（如 mom）" className={`${INPUT_CLS} text-sm py-2.5 px-3.5`} />
+            {showUsername ? (
+              <>
+                <label className="block text-xs font-medium" htmlFor="album-username">{namedLogin ? '账号' : '成员用户名'}</label>
+                <input id="album-username" type="text" name="username" autoComplete="username" autoCapitalize="none"
+                  spellCheck={false} autoFocus value={username} onChange={e => setUsername(e.target.value)}
+                  placeholder={namedLogin ? '输入登录账号' : '成员用户名（如 mom）'} className={`${INPUT_CLS} text-sm py-2.5 px-3.5`} />
+              </>
+            ) : (
+              <input type="hidden" name="username" autoComplete="username" value="admin" />
             )}
-            <label className="block text-xs font-medium" htmlFor="album-passcode">{memberMode ? '成员访问口令' : '管理员口令 / PIN'}</label>
+            <label className="block text-xs font-medium" htmlFor="album-passcode">{namedLogin ? '密码' : memberMode ? '成员访问口令' : localOwner ? '本机管理员凭据' : '管理员密码'}</label>
             <input id="album-passcode"
-              type="password" autoFocus={!memberMode} value={passcode} onChange={(e) => setPasscode(e.target.value)}
-              placeholder={memberMode ? '输入成员访问口令...' : '输入管理员口令 / PIN...'}
+              name="password" autoComplete={localOwner ? 'off' : 'current-password'}
+              type="password" autoFocus={!showUsername} value={passcode} onChange={(e) => setPasscode(e.target.value)}
+              placeholder={namedLogin ? '输入密码' : memberMode ? '输入成员访问口令...' : localOwner ? '粘贴 .owner-access 中的内容' : '输入管理员密码'}
               className={`${INPUT_CLS} text-sm py-2.5 px-3.5`}
             />
           </div>
@@ -87,7 +98,7 @@ export const AdminLoginGate: React.FC<{
 
         <button
           type="submit"
-          disabled={submitting || adminPasscodeMissingOnLan || !passcode.trim() || (memberMode && !username.trim())}
+          disabled={submitting || adminPasscodeMissingOnLan || !passcode.trim() || (showUsername && !username.trim())}
           className="w-full py-2.5 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-1.5"
         >
           <Lock className="w-4 h-4" />{submitting ? '验证中...' : '解锁进入相册'}

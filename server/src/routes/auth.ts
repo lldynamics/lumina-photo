@@ -24,13 +24,17 @@ const SESSION_TTL_MS = SESSION_TTL_SEC * 1000;
 // Use the same scrypt work for a missing account to reduce username timing leaks.
 const DUMMY_PASSCODE_HASH = `${'0'.repeat(32)}:${'0'.repeat(64)}`;
 
-const ADMIN_USER_SUMMARY: NonNullable<AuthStatusResponse['currentUser']> = {
-  id: null,
-  username: 'admin',
-  displayName: '管理员',
-  role: 'admin',
-  allowedLibraryIds: null,
-};
+function adminSummary(db: DatabaseSync): SessionUser {
+  const username = getSetting(db, 'admin_username');
+  return { id: null, username: username ?? 'admin', displayName: username ?? '管理员', role: 'admin', allowedLibraryIds: null };
+}
+
+// Keep the internal null owner for cookies, folder locks and shares. Mobile clients
+// identify a named owner by the same reserved ID used by the mobile library.
+function clientStatus(status: AuthStatusResponse): AuthStatusResponse {
+  if (status.currentUser?.id !== null || !status.usernameRequired) return status;
+  return { ...status, currentUser: { ...status.currentUser, id: 0 } };
+}
 
 type SessionUser = NonNullable<AuthStatusResponse['currentUser']>;
 
@@ -354,7 +358,8 @@ export function evaluateAdminAuth(
     }
   }
 
-  const baseFlags = { hasPasscode, hasUsers, isLoopback, requireOnLoopback, envManaged };
+  const usernameRequired = hasPasscode && Boolean(getSetting(db, 'admin_username'));
+  const baseFlags = { hasPasscode, hasUsers, isLoopback, requireOnLoopback, envManaged, usernameRequired };
 
   const matchedUser = verifyUserSessionToken(req.cookies?.[USER_COOKIE_NAME], db, adminSecret)?.user;
   if (matchedUser) {
@@ -364,7 +369,7 @@ export function evaluateAdminAuth(
   const owner = ownerCredentials.get(cfg);
   const ownerHeader = req.headers['x-lumina-local-owner'];
   if (isLoopback && !requireOnLoopback && owner && typeof ownerHeader === 'string' && safeCompareHex(owner, ownerHeader)) {
-    return { ...baseFlags, authRequired: true, authenticated: true, currentUser: ADMIN_USER_SUMMARY };
+    return { ...baseFlags, authRequired: true, authenticated: true, currentUser: adminSummary(db) };
   }
 
   const hasValidAdminCookie = verifyAdminSessionToken(
@@ -378,7 +383,7 @@ export function evaluateAdminAuth(
     ...baseFlags,
     authRequired: true,
     authenticated: hasValidAdminCookie,
-    currentUser: hasValidAdminCookie ? ADMIN_USER_SUMMARY : null,
+    currentUser: hasValidAdminCookie ? adminSummary(db) : null,
   };
 }
 
@@ -452,13 +457,15 @@ export function registerAuthRoutes(
     }
   };
 
-  app.get('/api/auth/status', async (req) => evaluateAdminAuth(req, cfg, db, adminSecret));
+  app.get('/api/auth/status', async (req) => clientStatus(evaluateAdminAuth(req, cfg, db, adminSecret)));
 
   app.post<{ Body: { username?: string; passcode?: string } }>(
     '/api/auth/login',
     { bodyLimit: 8 * 1024 },
     async (req, reply) => {
       const rawUsername = String(req.body?.username ?? '').trim();
+      const adminName = getSetting(db, 'admin_username');
+      const requireName = adminName !== null && Boolean(cfg.adminPasscodeEnv || getSetting(db, 'admin_passcode_hash'));
       const clientIp = extractClientIp(req, cfg);
       const releaseIpAttempt = loginIpLimiter.reserve(`login-ip:${clientIp}`);
       if (!releaseIpAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
@@ -472,7 +479,7 @@ export function registerAuthRoutes(
       if (input.length > 256) return reply.code(401).send({ error: '访问口令不正确' });
       const cOpts = cookieOptions(req, cfg);
 
-      if (rawUsername && rawUsername.toLowerCase() !== 'admin') {
+      if ((!rawUsername && requireName) || (rawUsername && rawUsername.toLowerCase() !== (adminName ?? 'admin').toLowerCase())) {
         const userRow = db
           .prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1')
           .get(rawUsername) as Record<string, unknown> | undefined;
@@ -507,7 +514,7 @@ export function registerAuthRoutes(
       else if (storedHash) valid = await verifySecretAsync(input, storedHash);
 
       if (!valid || fingerprint !== computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret)) {
-        return reply.code(401).send({ error: '管理员访问口令不正确' });
+        return reply.code(401).send({ error: requireName ? '用户名或访问口令不正确' : '管理员访问口令不正确' });
       }
 
       releaseLoginAttempt();
@@ -515,7 +522,7 @@ export function registerAuthRoutes(
       const { token: adminToken } = signAdminSessionToken(sessionFingerprint, adminSecret);
       revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [USER_COOKIE_NAME], { fingerprint: sessionFingerprint });
       setSessionCookie(reply, ADMIN_COOKIE_NAME, adminToken, cOpts, adminSecret);
-      return { ok: true, status: { ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: ADMIN_USER_SUMMARY } };
+      return { ok: true, status: clientStatus({ ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: adminSummary(db) }) };
     },
   );
 
@@ -618,12 +625,12 @@ export function registerAuthRoutes(
 
       const updatedStatus = evaluateAdminAuth(req, cfg, db, adminSecret);
       if (issuedAdminCookie) {
-        return { ok: true, status: { ...updatedStatus, authenticated: true, currentUser: curStatus.currentUser ?? ADMIN_USER_SUMMARY } };
+        return { ok: true, status: clientStatus({ ...updatedStatus, authenticated: true, currentUser: curStatus.currentUser ?? adminSummary(db) }) };
       }
       if (clearedAdminCookie && !updatedStatus.isLoopback && !updatedStatus.currentUser) {
         return { ok: true, status: { ...updatedStatus, authenticated: false, currentUser: null } };
       }
-      return { ok: true, status: updatedStatus };
+      return { ok: true, status: clientStatus(updatedStatus) };
     },
   );
 
@@ -684,7 +691,9 @@ export function registerAuthRoutes(
     if (!validatePasscodeLength(passcode, reply, { tooShort: '成员登录口令至少需要 4 位字符', tooLong: '成员登录口令长度不能超过 256 位字符' })) {
       return;
     }
-    if (db.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)').get(username)) {
+    const nameTaken = () => username.toLowerCase() === getSetting(db, 'admin_username')?.toLowerCase() ||
+      db.prepare('SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)').get(username);
+    if (nameTaken()) {
       return reply.code(409).send({ error: '该用户名已存在' });
     }
 
@@ -694,7 +703,7 @@ export function registerAuthRoutes(
 
     const passcodeHash = await hashSecretAsync(passcode);
     if (!canManageUsersNow(req)) return reply.code(403).send({ error: '管理员权限已变化' });
-    if (db.prepare('SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)').get(username)) {
+    if (nameTaken()) {
       return reply.code(409).send({ error: '该用户名已存在' });
     }
     const nowIso = new Date().toISOString();

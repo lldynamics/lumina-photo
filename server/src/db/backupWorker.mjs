@@ -37,7 +37,7 @@ try {
     UPDATE folder_privacy SET lock_passcode_hash = NULL, lock_updated_at = NULL;
     DELETE FROM folder_privacy WHERE is_excluded = 0;
     DELETE FROM app_settings
-    WHERE key IN ('admin_passcode_hash', 'admin_require_on_loopback')
+    WHERE key IN ('admin_passcode_hash', 'admin_require_on_loopback', 'admin_username', 'admin_setup_pending')
        OR key LIKE '%passcode%'
        OR key LIKE '%secret%'
        OR key LIKE '%session%';

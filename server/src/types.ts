@@ -18,6 +18,7 @@ export interface AuthStatusResponse {
   authenticated: boolean;
   hasPasscode: boolean;
   hasUsers?: boolean;
+  usernameRequired?: boolean;
   isLoopback: boolean;
   requireOnLoopback: boolean;
   envManaged: boolean;
