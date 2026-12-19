@@ -56,6 +56,19 @@ const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../../', import.meta.url)),
 );
 
+const projectVersion = JSON.parse(fs.readFileSync(path.join(PROJECT_DIR, 'package.json'), 'utf8')).version;
+
+it('keeps the app, server, web and lockfile versions in sync', () => {
+  assert.match(projectVersion, /^\d+\.\d+\.\d+$/);
+  for (const project of ['server', 'web']) {
+    const read = (file: string) => JSON.parse(fs.readFileSync(path.join(PROJECT_DIR, project, file), 'utf8'));
+    const lock = read('package-lock.json');
+    assert.equal(read('package.json').version, projectVersion, project);
+    assert.equal(lock.version, projectVersion, project);
+    assert.equal(lock.packages[''].version, projectVersion, project);
+  }
+});
+
 function copyFixtureProject(destination: string): void {
   for (const relative of [
     'package.json', 'start-mac.command', 'scripts', 'desktop/macos', 'desktop/linux',
@@ -263,7 +276,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.equal(isAutostartEnabled({ platform: 'linux', homeDir: tempHome }), false);
 
     // Info.plist & Linux .desktop generator sanity
-    const infoPlist = buildInfoPlist('1.2.0');
+    const infoPlist = buildInfoPlist(projectVersion);
     assert.match(infoPlist, /<key>LSUIElement<\/key>\s*<true\/>/);
     assert.match(infoPlist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo\.dev<\/string>/);
     const launcher = buildLinuxLauncherDesktop({ projectDir: '/opt/photo dir' });
@@ -271,7 +284,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
   });
 
   it('keeps the macOS download bundle and its login entry separate from the development launcher', () => {
-    const infoPlist = buildInfoPlist('1.2.0', '14.0', true);
+    const infoPlist = buildInfoPlist(projectVersion, '14.0', true);
     assert.match(infoPlist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo<\/string>/);
     assert.match(infoPlist, /<key>LSMinimumSystemVersion<\/key>\s*<string>14\.0<\/string>/);
     const options = { platform: 'darwin', homeDir: tempHome, macosRelease: true };
@@ -653,6 +666,8 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       const installedDev = path.join(applicationsDir, '自己用的一个相册（开发版）.app');
       const installedPlist = fs.readFileSync(path.join(installedDev, 'Contents', 'Info.plist'), 'utf8');
       assert.match(installedPlist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.lumina\.photo\.dev<\/string>/);
+      assert.equal(installedPlist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1], projectVersion);
+      assert.equal(installedPlist.match(/<key>CFBundleVersion<\/key>\s*<string>([^<]+)<\/string>/)?.[1], projectVersion);
       assert.equal(fs.readFileSync(path.join(installedRelease, 'Contents', 'MacOS', 'LuminaTray'), 'utf8'),
         'original release launcher');
       assert.equal(fs.readFileSync(path.join(installedRelease, 'Contents', 'Resources', 'app', 'BUILD_COMMIT'), 'utf8'),

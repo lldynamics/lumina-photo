@@ -34,14 +34,11 @@ function loadSharp(projectDir) {
 }
 
 function readPackageVersion(projectDir) {
-  try {
-    const pkg = JSON.parse(
-      fs.readFileSync(path.join(projectDir, 'package.json'), 'utf8'),
-    );
-    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '1.2.0';
-  } catch {
-    return '1.2.0';
+  const { version } = JSON.parse(fs.readFileSync(path.join(projectDir, 'package.json'), 'utf8'));
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error('package.json 中的应用版本号无效。');
   }
+  return version;
 }
 
 function resolveCommand(candidates) {
