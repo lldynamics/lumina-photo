@@ -9,9 +9,11 @@ import { recordTransfer } from '../transferHistory.js';
 import { verifyMediaIdentity } from './dedup.js';
 import { getBlockingLockForFolder } from './folderPrivacy.js';
 import { captureImportEntry, type ImportSource } from './importSource.js';
+import type { StagedMediaUnit } from './importer.js';
+import { fileIdentity } from './hash.js';
 
 export const TRANSFER_QUEUE = '.lumina-transfer';
-const requestName = /^([a-f0-9]{64})-([a-f0-9-]{36})\.json$/;
+export const TRANSFER_REQUEST_NAME_RE = /^([a-f0-9]{64})-([a-f0-9-]{36})\.json$/;
 const hashFormat = /^[0-9a-f]{64}$/;
 const primary = new Set(['photo', 'video', 'live-photo']);
 
@@ -38,12 +40,12 @@ export interface IngestedUnit {
 export function watchIgnored(sourcePath: string, file: string): boolean {
   const relative = path.relative(sourcePath, file);
   if (relative === TRANSFER_QUEUE) return false;
-  if (path.dirname(relative) === TRANSFER_QUEUE) return !requestName.test(path.basename(file));
+  if (path.dirname(relative) === TRANSFER_QUEUE) return !TRANSFER_REQUEST_NAME_RE.test(path.basename(file));
   return /(^|[/\\])\./.test(relative);
 }
 
 function validRequest(name: string, req: Request): boolean {
-  const match = requestName.exec(name);
+  const match = TRANSFER_REQUEST_NAME_RE.exec(name);
   return !!match && req?.receiptId === match[1] && req.requestId === match[2] &&
     typeof req.deviceName === 'string' && typeof req.deviceId === 'string' &&
     Array.isArray(req.albumPaths) && req.albumPaths.length <= 256 &&
@@ -89,7 +91,7 @@ export async function pendingTransfers(source: ImportSource, young: Set<string>)
     const fresh = new Set([...young].map(rel => rel.normalize('NFC')));
     await source.withDirectory(TRANSFER_QUEUE, async dir => {
       for (const name of await readdir(dir)) {
-        if (!requestName.test(name)) continue;
+        if (!TRANSFER_REQUEST_NAME_RE.test(name)) continue;
         const request = await readPending(source, dir, name);
         if (!request) continue;
         const items = request.req.exportedPaths;
@@ -116,6 +118,77 @@ export async function pendingTransfers(source: ImportSource, young: Set<string>)
     });
   }
   return { pending, paths };
+}
+
+type Incoming = Awaited<ReturnType<typeof pendingTransfers>>;
+
+// Bind only complete phone resources. In particular, do not consume a lone
+// still if its motion track is arriving separately or was not paired.
+export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: number, incoming: Incoming) {
+  const byPath = new Map<string, PendingRequest[]>();
+  const held = new Set<string>();
+  for (const item of incoming.pending.values()) {
+    for (const [index, path] of item.req.exportedPaths.entries()) {
+      const role = item.req.resources[index].role;
+      if (!primary.has(role) && role !== 'live-video') continue;
+      const key = path.normalize('NFC');
+      const list = byPath.get(key) ?? [];
+      list.push(item);
+      byPath.set(key,list);
+    }
+  }
+  const expected = new Map<string,string>();
+  return {
+    async ready(unit: StagedMediaUnit, signal: AbortSignal) {
+      const key = unit.relPath.normalize('NFC');
+      const live = unit.liveRelPath?.normalize('NFC');
+      const requests = new Set([...(byPath.get(key) ?? []), ...(live ? byPath.get(live) ?? [] : [])]);
+      const hold = () => { for (const r of requests) held.add(r.name); return false; };
+      let contentKey: string | undefined;
+      for (const {req} of requests) {
+        const i = req.resources.findIndex(r => primary.has(r.role));
+        const j = req.resources.findIndex(r => r.role === 'live-video');
+        if (key !== req.exportedPaths[i].normalize('NFC') || unit.stat.size !== req.resources[i].bytes ||
+            live !== req.exportedPaths[j]?.normalize('NFC') || (j >= 0 && unit.liveSize !== req.resources[j].bytes)) return hold();
+        const digest = req.resources[i].sha256 + (j < 0 ? '' : ':' + req.resources[j].sha256);
+        if (contentKey && contentKey !== digest) return hold();
+        contentKey = digest;
+      }
+      if (!contentKey) return false;
+      const hash = (await fileIdentity(unit.absPath,false,signal)).hash;
+      const motion = unit.liveAbsPath ? ':' + (await fileIdentity(unit.liveAbsPath,false,signal)).hash : '';
+      if (hash + motion !== contentKey) return hold();
+      expected.set(key,contentKey);
+      return true;
+    },
+    // Called inside the same SQLite transaction as the media insert, before
+    // fileTransfer is allowed to move either source.
+    commit(unit: StagedMediaUnit, mediaId: number, duplicate: boolean, bytes: number, contentKey: string) {
+      const rel = unit.relPath.normalize('NFC');
+      if (expected.get(rel) !== contentKey) throw new Error('上传原件与回执不一致，已保留来源文件');
+      for (const {req} of byPath.get(rel) ?? []) {
+        const matches = matchUnits(db,watcherId,targetId,req,new Map([[rel,{mediaId,duplicate,bytes,contentKey}]]));
+        if (!matches?.length) throw new Error('手机上传目标已变化，已保留来源文件');
+        saveBindings(db,watcherId,req,matches);
+        const isCopy = matches.every(m => m.duplicate);
+        recordTransfer(db,{
+          source:'iphone', watcherId, receiptId:req.receiptId, deviceId:req.deviceId, deviceName:req.deviceName,
+          status:'partial', importedCount:Number(!isCopy), duplicateCount:Number(isCopy), errorCount:0, bytes:isCopy ? 0 : bytes,
+        });
+      }
+    },
+    deferIncomplete(units: Map<string, IngestedUnit>) {
+      // The manifest can be published before either half of a Live Photo.
+      // An existing binding, however, can be a legitimate metadata-only update.
+      const prior = db.prepare('SELECT 1 FROM transfer_ingest_bindings WHERE watcher_id=? AND receipt=? LIMIT 1');
+      for (const { name, req } of incoming.pending.values()) {
+        const rel = req.exportedPaths[req.resources.findIndex(r => primary.has(r.role))].normalize('NFC');
+        if (!units.has(rel) && !prior.get(watcherId,req.receiptId)) held.add(name);
+      }
+      for (const name of held) incoming.pending.delete(name);
+      return held.size;
+    },
+  };
 }
 
 // Keep phone albums separate from similarly named personal or shared collections.
@@ -155,6 +228,12 @@ function attachAlbums(db: DatabaseSync, watcherId: number, req: Request, ids: nu
 
 interface Match { id: number; duplicate: boolean; key: string; rel: string; bytes: number }
 
+function saveBindings(db: DatabaseSync, watcherId: number, req: Request, matches: Match[]) {
+  const bind = db.prepare(`INSERT OR REPLACE INTO transfer_ingest_bindings
+    (watcher_id,receipt,content_key,media_id,duplicate,request_id) VALUES (?,?,?,?,?,?)`);
+  for (const m of matches) bind.run(watcherId, req.receiptId, m.key, m.id, Number(m.duplicate),req.requestId);
+}
+
 // A request may only refer to an exact match from this import or to an item
 // previously tied to this receipt by this watcher. Never take a media ID from disk.
 function matchUnits(
@@ -168,7 +247,7 @@ function matchUnits(
     const rel = req.exportedPaths[i].normalize('NFC');
     const unit = units.get(rel);
     const key = part.role === 'live-photo' ? part.sha256 + ':' + motion!.sha256 : part.sha256;
-    const prior = db.prepare(`SELECT media_id,duplicate FROM transfer_ingest_bindings
+    const prior = db.prepare(`SELECT media_id,duplicate,request_id FROM transfer_ingest_bindings
         WHERE watcher_id=? AND receipt=? AND content_key=?`).get(watcherId, req.receiptId, key);
     const id = unit?.mediaId ?? toNumber(prior?.media_id);
     if (!id) return null;
@@ -181,7 +260,8 @@ function matchUnits(
     if ((unit?.contentKey || stored) !== key || toNumber(row.file_size) !== part.bytes ||
         (part.role === 'live-photo' && toNumber(row.live_photo_size) !== motion!.bytes)) return null;
     const bytes = toNumber(row.file_size) + toNumber(row.live_photo_size);
-    matches.push({ id, duplicate: unit?.duplicate ?? !!prior?.duplicate, key, rel, bytes });
+    const sameAttempt = prior?.request_id === req.requestId && toNumber(prior.media_id) === id;
+    matches.push({ id, duplicate: sameAttempt ? !!prior.duplicate : unit?.duplicate ?? !!prior?.duplicate, key, rel, bytes });
   }
   return matches.length ? matches : null;
 }
@@ -193,12 +273,6 @@ export async function completeTransferRequests(
   const stats = { imported: 0, duplicates: 0, bytes: 0, failed: 0, linked: 0 };
   if (!incoming.pending.size) return stats;
   await source.withDirectory(TRANSFER_QUEUE, async dir => {
-    db.exec(`CREATE TABLE IF NOT EXISTS transfer_ingest_bindings (
-      watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
-      receipt TEXT NOT NULL, content_key TEXT NOT NULL, duplicate INTEGER NOT NULL,
-      media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-      PRIMARY KEY (watcher_id,receipt,content_key)
-    )`);
     const seen = new Set<string>();
     await source.withDirectory(TRANSFER_QUEUE + '/acks', async acks => {
       for (const { name, st, digest, req } of incoming.pending.values()) {
@@ -224,11 +298,7 @@ export async function completeTransferRequests(
           try {
             // The import has already committed and may have moved the originals.
             // Keep its verified bindings even if a later album assignment fails.
-            withTransaction(db, () => {
-              const bind = db.prepare(`INSERT OR REPLACE INTO transfer_ingest_bindings
-                (watcher_id,receipt,content_key,media_id,duplicate) VALUES (?,?,?,?,?)`);
-              for (const m of matches) bind.run(watcherId, req.receiptId, m.key, m.id, Number(m.duplicate));
-            });
+            withTransaction(db, () => saveBindings(db,watcherId,req,matches!));
             withTransaction(db, () => attachAlbums(db, watcherId, req, matches.map(m => m.id)));
             ingestStatus = matches.every(m => m.duplicate) ? 'duplicate' : 'imported';
             stats.linked++;

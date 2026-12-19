@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import type { AutoIngestManager } from '../media/autoIngest.js';
 import type {
+  SourceCleanupRequest,
   IngestWatcherCreateRequest,
   IngestWatcherUpdateRequest,
   TransferPairingRequest,
@@ -51,7 +52,16 @@ function galleryUrl(raw: unknown): URL | null {
   }
 }
 
-export function registerIngestRoutes(app: FastifyInstance, autoIngest: AutoIngestManager): void {
+export function registerIngestRoutes(
+  app: FastifyInstance,
+  autoIngest: AutoIngestManager,
+  sessionStillCurrent?: (req: FastifyRequest) => boolean,
+): void {
+  const assertAllowed = (req: FastifyRequest) => {
+    if (sessionStillCurrent && !sessionStillCurrent(req)) {
+      throw Object.assign(new Error('访问权限已变化'), { statusCode: 403 });
+    }
+  };
   app.get('/api/ingest/watchers', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能管理自动收件箱')) return;
     return { watchers: autoIngest.listWatchers() };
@@ -83,6 +93,47 @@ export function registerIngestRoutes(app: FastifyInstance, autoIngest: AutoInges
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
     return await autoIngest.runWatcherNow(id, { ignoreMinAge: true });
+  });
+
+  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/cancel', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '需要管理员权限才能停止自动收件箱入库')) return;
+    const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
+    if (!id) return;
+    return autoIngest.cancelWatcherRun(id);
+  });
+
+  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/cleanup/preview', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '需要管理员权限才能核验收件箱清理')) return;
+    const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
+    if (!id) return;
+    reply.header('Cache-Control', 'private, no-store');
+    assertAllowed(req);
+    const preview = await autoIngest.previewWatcherCleanup(id, () => assertAllowed(req));
+    assertAllowed(req);
+    return preview;
+  });
+
+  app.post<{ Params: { id: string }; Body: SourceCleanupRequest }>('/api/ingest/watchers/:id/cleanup', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '需要管理员权限才能执行收件箱安全清理')) return;
+    const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
+    if (!id) return;
+    if (req.body?.confirm !== true) {
+      return reply.code(400).send({ error: '安全清理需要传入 confirm: true 二次确认' });
+    }
+    reply.header('Cache-Control', 'private, no-store');
+    assertAllowed(req);
+    const result = await autoIngest.cleanupWatcherSource(
+      id,
+      {
+        planId: req.body?.planId,
+        cleanDuplicates: req.body?.cleanDuplicates !== false,
+        cleanRetained: req.body?.cleanRetained !== false,
+        pruneEmptyDirs: req.body?.pruneEmptyDirs !== false,
+      },
+      () => assertAllowed(req),
+    );
+    assertAllowed(req);
+    return result;
   });
 
   app.post<{ Body: TransferPairingRequest }>('/api/ingest/transfer-pairing', async (req, reply) => {

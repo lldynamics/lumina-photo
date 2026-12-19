@@ -228,12 +228,16 @@ export class ImportSource {
 // checking that it is the same regular file that was read.
 export async function captureImportEntry(
   source: ImportSource, entry: string, expected: BigIntStats, hash: string,
-  consume?: (captured: string, stage: string) => Promise<void>,
+  consume?: (captured: string, stage: string, realCaptured: string) => Promise<void>,
 ) {
   const parent = path.dirname(entry);
   const { directory, stage } = await source.createStage(parent);
   try {
-    const captured = path.join(stage.path, path.basename(entry));
+    const named = await lstat(entry, { bigint: true });
+    if (!named.isFile() || named.nlink !== 1n || !sameImportObject(named, expected)) throw changed();
+    const base = path.basename(entry);
+    const captured = path.join(stage.path, base);
+    const realCaptured = path.join(directory, base);
     await atomicFileOps.renameNoReplace(entry, captured);
     try {
       const file = await source.pin(captured, expected);
@@ -241,7 +245,9 @@ export async function captureImportEntry(
         if (file.identity.mtimeNs !== expected.mtimeNs || file.identity.size !== expected.size ||
             (await fileIdentity(file.path)).hash !== hash) throw changed();
       } finally { await file.close(); }
-      if (consume) await consume(captured, stage.path);
+      const current = await lstat(captured, { bigint: true });
+      if (!current.isFile() || !sameImportObject(current, expected) || current.nlink !== 1n) throw changed();
+      if (consume) await consume(captured, stage.path, realCaptured);
       else {
         await syncDirectory(stage.path);
         await syncDirectory(parent);
@@ -254,6 +260,7 @@ export async function captureImportEntry(
   } finally {
     await stage.close();
     // rmdir only removes an empty directory, even when a writer races cleanup.
-    await rmdir(directory).catch(() => {});
+    const current = await lstat(directory, { bigint: true }).catch(() => null);
+    if (current?.isDirectory() && sameImportObject(current, stage.identity)) await rmdir(directory).catch(() => {});
   }
 }

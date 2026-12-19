@@ -420,12 +420,30 @@ test('auto-ingest imports settled photos immediately while deferring only newly-
   const past = new Date(Date.now() - 60_000);
   await fsPromises.utimes(settledPath, past, past);
 
+  // The settled file may be consumed only with an explicit completed handoff.
+  const queue = path.join(inboxDir,'.lumina-transfer');
+  await fsPromises.mkdir(queue);
+  const receiptId = crypto.createHash('sha256').update(buf1).digest('hex');
+  const requestId = crypto.randomUUID();
+  await fsPromises.writeFile(path.join(queue,receiptId + '-' + requestId + '.json'),JSON.stringify({
+    receiptId,requestId,deviceId:'fixture',deviceName:'Test',albumPaths:[],
+    resources:[{role:'photo',sha256:receiptId,bytes:buf1.length}],exportedPaths:[path.basename(settledPath)],
+  }));
+  // A pre-existing retained source may still have a writer. An unrelated
+  // phone receipt cannot authorize its removal, even for identical bytes.
+  const previous = path.join(inboxDir,'.lumina-retained-original-previous');
+  await fsPromises.mkdir(previous);
+  const unrelated = path.join(previous,path.basename(settledPath));
+  await fsPromises.writeFile(unrelated,buf1);
+  await fsPromises.utimes(unrelated,past,past);
   // Auto-trigger run (respects minFileAgeMs = 10_000): should import settled photo and leave young photo untouched!
   const partialRes = await autoIngest.runWatcherNow(watcherId, { isAutoTrigger: true, ignoreMinAge: false });
   assert.equal(partialRes.deferred ?? false, false);
   assert.equal(partialRes.importedCount, 1);
   assert.equal(fs.existsSync(settledPath), false);
   assert.equal(fs.existsSync(youngPath), true);
+  assert.deepEqual(await fsPromises.readFile(unrelated),buf1);
+  assert.equal(partialRes.cleanedRetainedCount,1);
 
   // Running again while only youngPath remains defers cleanly
   const deferRes = await autoIngest.runWatcherNow(watcherId, { isAutoTrigger: true, ignoreMinAge: false });

@@ -818,11 +818,31 @@ export class ScanManager extends EventEmitter {
     return { byDir, failedDirs, rootFailed, legacyMoves };
   }
 
+  private standaloneMovie?: ReturnType<DatabaseSync['prepare']>;
+
+  // The inbox and the scanner must both keep an independently curated movie.
+  canAbsorbMovie(id: number): boolean {
+    this.standaloneMovie ??= this.db.prepare(`SELECT 1 FROM media m WHERE m.id=? AND m.media_type='video'
+      AND m.deleted_at IS NULL AND m.notes IS NULL AND NOT m.is_favorite AND NOT m.rating AND NOT m.is_organized
+      AND NOT m.manual_location AND m.time_source!='manual' AND m.estimated_period IS NULL AND m.scan_date IS NULL
+      AND NOT EXISTS (SELECT 1 FROM family_items WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM mobile_state WHERE item=m.id)
+      AND NOT EXISTS (SELECT 1 FROM transfer_ingest_bindings WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM album_media WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM media_tags WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM albums WHERE cover_media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM folder_covers WHERE cover_media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM share_media WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM media_faces WHERE media_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM media_ai_state WHERE media_id=m.id AND ocr_text IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM media p WHERE p.library_id=m.library_id AND p.live_photo_rel_path=m.rel_path)`);
+    return Boolean(this.standaloneMovie.get(id));
+  }
+
   private async pairLivePhotos(
     filesInDir: DiscoveredFile[],
     existingMap: Map<string, ExistingMediaSummary>,
     pendingPairs: PendingLivePair[],
-    canAbsorbMovie: (id: number) => boolean,
   ): Promise<PairedDiscoveredFile[]> {
     const byStem = new Map<string, DiscoveredFile[]>();
     for (const f of filesInDir) {
@@ -847,7 +867,7 @@ export class ScanManager extends EventEmitter {
       const prev = existingMap.get(photo.relPath);
       if (prev?.liveSplit) continue;
       const independentMovie = prev?.livePhotoRelPath !== mov.relPath ? existingMap.get(mov.relPath) : undefined;
-      if (independentMovie && !canAbsorbMovie(independentMovie.id)) continue;
+      if (independentMovie && !this.canAbsorbMovie(independentMovie.id)) continue;
       const photoKeyMatches =
         prev?.fileKey === `${photo.stat.dev}:${photo.stat.ino}` ||
         (fileKeyIno(prev?.fileKey) === String(photo.stat.ino) && prev?.fileSize === Number(photo.stat.size));
@@ -1128,18 +1148,6 @@ export class ScanManager extends EventEmitter {
 
     const trashProof = this.db.prepare('SELECT primary_hash,motion_hash,primary_stamp,motion_stamp FROM trash_fingerprints WHERE media_id=?');
     const pendingPairs: PendingLivePair[] = [];
-    const standaloneMovie = this.db.prepare(`SELECT 1 FROM media m WHERE m.id=? AND m.media_type='video'
-      AND m.deleted_at IS NULL AND m.notes IS NULL AND NOT m.is_favorite AND NOT m.rating AND NOT m.is_organized
-      AND NOT m.manual_location AND m.time_source!='manual' AND m.estimated_period IS NULL AND m.scan_date IS NULL
-      AND NOT EXISTS (SELECT 1 FROM album_media WHERE media_id=m.id)
-      AND NOT EXISTS (SELECT 1 FROM media_tags WHERE media_id=m.id)
-      AND NOT EXISTS (SELECT 1 FROM albums WHERE cover_media_id=m.id)
-      AND NOT EXISTS (SELECT 1 FROM folder_covers WHERE cover_media_id=m.id)
-      AND NOT EXISTS (SELECT 1 FROM share_media WHERE media_id=m.id)
-      AND NOT EXISTS (SELECT 1 FROM media_faces WHERE media_id=m.id)
-      AND NOT EXISTS (SELECT 1 FROM media_ai_state WHERE media_id=m.id AND ocr_text IS NOT NULL)
-      AND NOT EXISTS (SELECT 1 FROM media p WHERE p.library_id=m.library_id AND p.live_photo_rel_path=m.rel_path)`);
-    const canAbsorbMovie = (id: number) => Boolean(standaloneMovie.get(id));
     const updateExistingMetaStmt = this.db.prepare(
       'UPDATE media SET indexed_file_key=?, indexed_file_revision=?, mtime_ms=?, live_photo_rel_path=?, live_photo_size=?, updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL',
     );
@@ -1181,7 +1189,7 @@ export class ScanManager extends EventEmitter {
       pendingMetaUpdates.length = 0;
     };
     for (const filesInDir of byDir.values()) {
-      const paired = await this.pairLivePhotos(filesInDir, existingMap, pendingPairs, canAbsorbMovie);
+      const paired = await this.pairLivePhotos(filesInDir, existingMap, pendingPairs);
       const independentMovies = new Set(paired.filter(file => file.classified.mediaType === 'video').map(file => file.relPath));
       for (const f of paired) {
         seenRelPaths.add(f.relPath);
@@ -1719,7 +1727,7 @@ export class ScanManager extends EventEmitter {
       const removeFts = this.db.prepare('DELETE FROM media_fts WHERE rowid=?');
       withTransaction(this.db, () => {
         for (const { photo, movie, movieId, motionHash } of pendingPairs) {
-          if (!canAbsorbMovie(movieId)) continue;
+          if (!this.canAbsorbMovie(movieId)) continue;
           const intact = (file: DiscoveredFile) => {
             const current = fs.lstatSync(file.absPath, { bigint: true, throwIfNoEntry: false });
             return current?.isFile() && fileRevision(current) === fileRevision(file.stat);

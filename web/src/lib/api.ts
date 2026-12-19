@@ -10,6 +10,7 @@ import type {
   MediaFilterParams, MediaItem, MediaMetadataPatch, MediaType, MemoriesResponse, MoveToFolderResult, NetworkInfo,
   PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgeRequest, PurgeResult,
   RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum, SoftwareUpdateStatus,
+  SourceCleanupPreview, SourceCleanupRequest, SourceCleanupResult,
   StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, TransferPairingRequest, TransferPairingResponse, UserRole,
 } from './types';
 
@@ -459,6 +460,11 @@ export const api = {
   updateIngestWatcher: (id: number, patch: IngestWatcherUpdateRequest) => apiPatch<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`, patch),
   deleteIngestWatcher: (id: number) => apiDelete<{ ok: boolean; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`),
   runIngestWatcher: (id: number) => apiPost<IngestRunResult>(`/api/ingest/watchers/${id}/run`, {}),
+  cancelIngestWatcher: (id: number) => apiPost<{ ok: boolean; cancelled: boolean }>(`/api/ingest/watchers/${id}/cancel`, {}),
+  previewIngestCleanup: (id: number, signal?: AbortSignal) =>
+    apiPost<SourceCleanupPreview>(`/api/ingest/watchers/${id}/cleanup/preview`, {}, signal),
+  executeIngestCleanup: (id: number, payload: SourceCleanupRequest) =>
+    apiPost<SourceCleanupResult & { watcher: IngestWatcher }>(`/api/ingest/watchers/${id}/cleanup`, payload),
   createTransferPairing: (payload: TransferPairingRequest) =>
     apiPost<TransferPairingResponse>('/api/ingest/transfer-pairing', payload),
 };

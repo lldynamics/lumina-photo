@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,8 +15,109 @@ import { rootIdentity } from '../src/media/libraryRoots.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { TRANSFER_QUEUE, watchIgnored } from '../src/media/transferIngest.js';
+import { diskSpace } from '../src/services/diskSpace.js';
+import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
 
 after(() => exiftool.end());
+
+test('phone receipts survive a second-item 507 and retry without losing assignments or double counting', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumina-phone-retry-'));
+  const library = join(root, 'Library');
+  const inbox = join(root, 'Inbox');
+  const queue = join(inbox, TRANSFER_QUEUE);
+  await mkdir(library);
+  await mkdir(queue,{recursive:true});
+  const cfg = createConfig({dataDir:join(root,'data'),port:0,allowedRoots:[root]});
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const scanner = new ScanManager(db,cfg);
+  const firstCfg = {...cfg};
+  const first = new AutoIngestManager(db,firstCfg,scanner,{minFileAgeMs:0});
+  const retry = new AutoIngestManager(db,cfg,scanner,{minFileAgeMs:0});
+  t.after(async () => {
+    await first.stopAll(); await retry.stopAll(); await scanner.stopAll(); db.close();
+    await rm(root,{recursive:true,force:true});
+  });
+  db.prepare("INSERT INTO libraries(id,name,root_path,root_identity,created_at) VALUES(1,'Library',?,?,'now')")
+    .run(library,rootIdentity(library));
+  const {id} = first.createWatcher({targetLibraryId:1,sourcePath:inbox,enabled:false,structureMode:'flat'});
+  const names: string[] = [];
+  for (const color of ['blue','red']) {
+    const file = color + '.jpg';
+    const photo = await sharp({create:{width:25,height:16,channels:3,background:color}}).jpeg().toBuffer();
+    const sha256 = createHash('sha256').update(photo).digest('hex');
+    const requestId = randomUUID();
+    const name = sha256 + '-' + requestId + '.json';
+    names.push(name);
+    await writeFile(join(inbox,file),photo);
+    await writeFile(join(queue,name),JSON.stringify({
+      receiptId:sha256,requestId,deviceId:'test',deviceName:'Fixture',favorite:true,
+      albumPaths:['Test'],resources:[{role:'photo',sha256,bytes:photo.length}],exportedPaths:[file],
+    }));
+  }
+  const check = t.mock.method(diskSpace(firstCfg),'check',async () => {
+    if (!db.prepare('SELECT id FROM media').get()) return 'ok';
+    diskSpace(firstCfg).reportFull();
+    return 'blocked';
+  });
+  await assert.rejects(first.runWatcherNow(id),{statusCode:507});
+  check.mock.restore();
+  await first.stopAll();
+  assert.equal(first.getWatcher(id)?.totalImported,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM transfer_ingest_bindings').get()?.n,1);
+  assert.equal(db.prepare('SELECT sum(imported) n FROM transfer_history').get()?.n,1);
+  // Simulate a fresh process after storage has been freed.
+  assert.equal((await retry.runWatcherNow(id)).errorCount,0);
+  assert.equal((await retry.runWatcherNow(id)).importedCount,0);
+  for (const name of names) {
+    assert.equal(JSON.parse(await readFile(join(queue,'acks',name),'utf8')).ingestStatus,'imported');
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM media').get()?.n,2);
+  assert.equal(db.prepare('SELECT count(*) n FROM media m JOIN album_media a ON a.media_id=m.id WHERE m.is_favorite=1').get()?.n,2);
+  assert.equal(db.prepare('SELECT sum(imported) n FROM transfer_history').get()?.n,2);
+  assert.equal(retry.getWatcher(id)?.totalImported,2);
+
+  await t.test('an incomplete Live Photo or same-size wrong motion track stays pending until both files match', async () => {
+    const still = await sharp({create:{width:60,height:40,channels:3,background:'orange'}}).jpeg().toBuffer();
+    const movie = join(root,'motion.mov');
+    await promisify(execFile)(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=teal:s=60x40:d=1','-c:v','libx264',movie]);
+    const video = await readFile(movie);
+    const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+    const receiptId = digest(still);
+    const requestId = randomUUID();
+    const name = receiptId + '-' + requestId + '.json';
+    await writeFile(join(queue,name), JSON.stringify({
+      receiptId, requestId, deviceId:'test', deviceName:'Test', albumPaths:[],
+      exportedPaths:['pair.jpg','pair.mov'], resources:[
+        {role:'live-photo',bytes:still.length,sha256:receiptId},
+        {role:'live-video',bytes:video.length,sha256:digest(video)},
+      ],
+    }));
+    const early = await retry.runWatcherNow(id,{isAutoTrigger:true});
+    assert.equal(early.deferred,true);
+    assert.ok(!(await readdir(join(queue,'acks'))).includes(name));
+    await writeFile(join(inbox,'pair.jpg'),still);
+    const wrong = Buffer.from(video);
+    wrong[wrong.length-1] ^= 1;
+    for (const data of [null,video.subarray(0,video.length >> 1),wrong]) {
+      if (data) await writeFile(join(inbox,'pair.mov'),data);
+      const run = await retry.runWatcherNow(id,{isAutoTrigger:true});
+      assert.equal(run.importedCount,0);
+      assert.equal(run.deferred,true);
+      assert.deepEqual(await readFile(join(inbox,'pair.jpg')),still);
+      assert.ok((await readdir(queue)).includes(name));
+    }
+    await writeFile(join(inbox,'pair.mov'),video);
+    const run = await retry.runWatcherNow(id,{isAutoTrigger:true});
+    assert.equal(run.importedCount,1);
+    assert.equal(run.errorCount,0);
+    assert.equal(JSON.parse(await readFile(join(queue,'acks',name),'utf8')).ingestStatus,'imported');
+    assert.deepEqual(await readFile(join(library,'pair.jpg')),still);
+    assert.deepEqual(await readFile(join(library,'pair.mov')),video);
+    assert.equal(db.prepare('SELECT count(*) n FROM media WHERE live_photo_rel_path IS NOT NULL').get()?.n,1);
+  });
+});
 
 test('iPhone handoff correlates the imported object, adds nested albums, and acknowledges metadata-only updates', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lumina-bridge-'));

@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import os from 'node:os';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -173,11 +175,68 @@ async function moveFileToDir(srcPath: string, destDir: string): Promise<void> {
   }
 }
 
+function formatXdgDeletionDate(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+async function resolveVerifiedRealStagedPath(pinnedFile: string, realStagedPath?: string): Promise<string | null> {
+  if (!realStagedPath || realStagedPath === pinnedFile) return null;
+  try {
+    const [pinnedStat, realStat] = await Promise.all([
+      fsPromises.lstat(pinnedFile, { bigint: true }),
+      fsPromises.lstat(realStagedPath, { bigint: true }),
+    ]);
+    if (
+      realStat.isFile() &&
+      realStat.nlink === 1n &&
+      realStat.dev === pinnedStat.dev &&
+      realStat.ino === pinnedStat.ino
+    ) {
+      return realStagedPath;
+    }
+  } catch { /* fall back to pinned path */ }
+  return null;
+}
+
 /** The caller has already captured and verified this entry in a pinned, private staging directory. */
-export async function trashCapturedImport(file: string): Promise<void> {
+export async function trashCapturedImport(file: string, originalPath?: string, realStagedPath?: string): Promise<void> {
   const testDir = process.env.LUMINA_TRASH_DIR;
-  if (testDir) await moveFileToDir(file, path.resolve(testDir));
-  else await trash([file], { glob: false });
+  if (testDir) {
+    await moveFileToDir(file, path.resolve(testDir));
+    return;
+  }
+  // On Linux, write XDG .trashinfo with the real original inbox path while moving via the pinned
+  // /proc/<pid>/fd path so "Restore from Trash" works without exposing a TOCTOU window.
+  if (process.platform === 'linux' && originalPath && path.isAbsolute(originalPath)) {
+    try {
+      const [fileStat, homeStat] = await Promise.all([
+        fsPromises.lstat(file, { bigint: true }),
+        fsPromises.lstat(os.homedir(), { bigint: true }),
+      ]);
+      if (fileStat.dev === homeStat.dev) {
+        const trashRoot = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash');
+        const filesDir = path.join(trashRoot, 'files');
+        const infoDir = path.join(trashRoot, 'info');
+        await fsPromises.mkdir(filesDir, { mode: 0o700, recursive: true });
+        await fsPromises.mkdir(infoDir, { mode: 0o700, recursive: true });
+        const id = crypto.randomUUID();
+        const infoPath = path.join(infoDir, `${id}.trashinfo`);
+        const destPath = path.join(filesDir, id);
+        const infoBody = `[Trash Info]\nPath=${encodeURI(originalPath)}\nDeletionDate=${formatXdgDeletionDate(new Date())}\n`;
+        await fsPromises.writeFile(infoPath, infoBody, { flag: 'wx', mode: 0o600 });
+        try {
+          await atomicFileOps.renameNoReplace(file, destPath);
+          return;
+        } catch (err) {
+          await fsPromises.rm(infoPath, { force: true }).catch(() => {});
+          if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+        }
+      }
+    } catch { /* fall through to trash library with verified non-ephemeral path */ }
+  }
+  const verifiedReal = await resolveVerifiedRealStagedPath(file, realStagedPath);
+  await trash([verifiedReal ?? file], { glob: false });
 }
 
 export async function moveFilesToOsTrash(

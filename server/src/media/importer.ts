@@ -7,14 +7,15 @@ import { toNumber, withTransaction } from '../db/connection.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
 import { insertMediaRecord, recomputeOrganizedFlag, syncMediaFtsBatch } from '../db/queries.js';
 import type { ImportDuplicateInfo, ImportResult, LocalImportPreview, MediaType } from '../types.js';
-import { findDuplicateInLibrary } from './dedup.js';
+import { findDuplicateInLibrary, verifyMediaIdentity } from './dedup.js';
 import { transferMediaFiles, type BoundTransferSources } from './fileTransfer.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from '../services/diskSpace.js';
 import { clearDeletedFoldersForActiveWrite, FolderOperationError, invalidateFolderTreeCache, normalizeFolderPath, resolveSafeFolderDir } from './folderAlbums.js';
 import { canonicalizeLibraryFolderPath, FolderPrivacyUnavailableError, getBlockingLockForFolder, isCaseInsensitiveDirectory } from './folderPrivacy.js';
 import { classifyFile, isIgnoredEntryName, livePairCandidates, type ClassifiedFile } from './formats.js';
-import { computeQuickHash, fileRevision } from './hash.js';
+import { computeQuickHash, fileMtimeMs, fileRevision } from './hash.js';
 import { captureImportEntry, ImportSource, type ImportPin } from './importSource.js';
+import { canonicalTarget, canonicalTargetBestEffort } from './canonicalPath.js';
 import { retainedFileLookup, rootAttachment, rootAvailable } from './libraryRoots.js';
 import { extractMediaMetadata, isLikelyLivePhotoPair } from './metadata.js';
 import { isPathWithinAllowedRoots, trashCapturedImport } from './osTrash.js';
@@ -30,7 +31,7 @@ interface UnitFileStat {
 
 const toUnitStat = (st: fs.BigIntStats): UnitFileStat => ({ size: Number(st.size), mtimeMs: Number(st.mtimeMs), mtime: st.mtime });
 
-interface StagedMediaUnit {
+export interface StagedMediaUnit {
   absPath: string;
   relPath: string;
   filename: string;
@@ -53,6 +54,7 @@ export interface PrecomputedFileHash {
 }
 
 export interface ImportPostAssignOptions {
+  assertAllowed?: () => void;
   albumId?: number | null;
   tagPaths?: readonly string[];
 }
@@ -68,7 +70,7 @@ export interface LocalImportProgressSnapshot {
   currentFile: string | null;
 }
 
-async function bindUnit(source: ImportSource, unit: StagedMediaUnit) {
+export async function bindUnit(source: ImportSource, unit: StagedMediaUnit) {
   const parent = path.posix.dirname(unit.relPath);
   const directory = await source.openDirectory(parent === '.' ? '' : parent);
   const entries = [unit.filename, ...(unit.liveAbsPath ? [path.basename(unit.liveAbsPath)] : [])].map((name) => path.join(directory.path, name));
@@ -89,7 +91,11 @@ async function bindUnit(source: ImportSource, unit: StagedMediaUnit) {
   }
 }
 
-async function discoverUnitsInDirectory(rootDir: string, source?: ImportSource) {
+export async function discoverUnitsInDirectory(
+  rootDir: string,
+  source?: ImportSource,
+  deferUnpaired?: (candidate: StagedMediaUnit) => Promise<boolean>,
+) {
   const rootResolved = path.resolve(rootDir);
   const byDir = new Map<
     string,
@@ -202,12 +208,22 @@ async function discoverUnitsInDirectory(rootDir: string, source?: ImportSource) 
         liveExt: path.extname(mov.filename),
         liveSize: mov.stat.size,
       };
-      const bound = source ? await bindUnit(source, pairUnit) : null;
-      let paired: boolean;
+      let paired = false;
       try {
-        paired = await isLikelyLivePhotoPair(bound?.unit.absPath ?? photo.absPath, bound?.unit.liveAbsPath ?? mov.absPath);
-      } finally {
-        await bound?.close();
+        const bound = source ? await bindUnit(source, pairUnit) : null;
+        try {
+          paired = await isLikelyLivePhotoPair(bound?.unit.absPath ?? photo.absPath, bound?.unit.liveAbsPath ?? mov.absPath);
+          // A partially delivered MOV may lack the metadata needed to pair
+          // it. Do not turn an undecidable pair into two standalone imports.
+          if (!paired && bound && await deferUnpaired?.(bound.unit)) {
+            consumed.add(mov.relPath);
+            consumed.add(photo.relPath);
+          }
+        } finally {
+          await bound?.close();
+        }
+      } catch (err) {
+        errors.push(`${photo.relPath} — ${(err as Error).message}`);
       }
       if (paired) {
         consumed.add(mov.relPath);
@@ -280,31 +296,11 @@ async function acquireImport(db: DatabaseSync, quickHash: string) {
   };
 }
 
-function resolveExistingPrefixRealPath(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  const trailing: string[] = [];
-  let cur = abs;
-  while (true) {
-    if (fs.existsSync(cur)) {
-      try {
-        const real = fs.realpathSync.native(cur);
-        return trailing.length > 0 ? path.join(real, ...trailing) : real;
-      } catch {
-        return abs;
-      }
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return abs;
-    trailing.unshift(path.basename(cur));
-    cur = parent;
-  }
-}
-
 export function assertNotOverlappingRegisteredLibraries(db: DatabaseSync, candidatePath: string, actionLabel = '外部目录'): void {
-  const candReal = resolveExistingPrefixRealPath(candidatePath);
+  const candReal = canonicalTarget(candidatePath);
   const libs = db.prepare('SELECT id, name, root_path FROM libraries').all() as Array<{ id: number | bigint; name: string; root_path: string }>;
   for (const lib of libs) {
-    const libReal = resolveExistingPrefixRealPath(String(lib.root_path));
+    const libReal = canonicalTargetBestEffort(String(lib.root_path));
     const fold = isCaseInsensitiveDirectory(libReal) || isCaseInsensitiveDirectory(candReal);
     const lhs = fold ? privacyCaseFold(candReal) : candReal;
     const rhs = fold ? privacyCaseFold(libReal) : libReal;
@@ -330,7 +326,7 @@ export function resolveImportTargetLibrary(db: DatabaseSync, libraryId: number, 
   return { libRow, baseTargetFolder };
 }
 
-async function validateLocalImportSource(db: DatabaseSync, sourcePathRaw: string, allowedRoots: string[], missingMsg: string) {
+export async function validateLocalImportSource(db: DatabaseSync, sourcePathRaw: string, allowedRoots: string[], missingMsg: string) {
   const sourcePath = path.resolve(sourcePathRaw.trim());
   if (!isPathWithinAllowedRoots(sourcePath, allowedRoots)) {
     throw new FolderOperationError('该来源目录不在允许访问的根目录白名单内', 403);
@@ -374,6 +370,7 @@ function applyPostImportAssignInTx(
   postAssign?: ImportPostAssignOptions,
 ): void {
   if (!postAssign) return;
+  postAssign.assertAllowed?.();
   const nowIso = new Date().toISOString();
   let touchedOrg = false;
   let touchedTags = false;
@@ -425,7 +422,7 @@ async function storeImportedUnit(
   contentKey: string,
   verifyVolumes: () => void,
   meta: Awaited<ReturnType<typeof extractMediaMetadata>>,
-  didRecord?: (bytes: number, mediaId: number) => void,
+  didRecord?: (bytes: number, mediaId: number, contentKey: string) => void,
   transferOpts?: { ephemeralSource?: boolean; precomputedHashes?: ReadonlyArray<PrecomputedFileHash | undefined>; holdNameConflicts?: boolean },
   postAssign?: ImportPostAssignOptions,
 ) {
@@ -450,7 +447,7 @@ async function storeImportedUnit(
         throw new Error('来源文件在导入期间发生变化');
       }
       const bigStat = await fsPromises.lstat(destPath, { bigint: true }).catch(() => null);
-      const liveStat = liveName ? await fsPromises.stat(path.join(dir, liveName)).catch(() => null) : null;
+      const liveStat = liveName ? await fsPromises.stat(path.join(dir, liveName), { bigint: true }).catch(() => null) : null;
       verifyVolumes();
       unit.bound?.check();
       const bytes = stat.size + (unit.liveSize ?? 0);
@@ -460,13 +457,13 @@ async function storeImportedUnit(
           meta, liveName ? path.posix.join(folder, liveName) : null, unit.liveSize, bigStat,
         );
         if (liveStat && verifiedHashes[1]) {
-          db.prepare('INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms) VALUES (?, ?, ?)').run(
-            newId, verifiedHashes[1], Math.round(liveStat.mtimeMs),
+          db.prepare('INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms, file_revision) VALUES (?, ?, ?, ?)').run(
+            newId, verifiedHashes[1], fileMtimeMs(liveStat), fileRevision(liveStat),
           );
         }
         applyPostImportAssignInTx(db, newId, postAssign);
         clearDeletedFoldersForActiveWrite(db, libraryId, folder);
-        didRecord?.(bytes, newId);
+        didRecord?.(bytes, newId, verifiedHashes.join(':'));
       });
       return bytes;
     },
@@ -505,6 +502,7 @@ export async function importStagedUploads(
     precomputedHashes?: ReadonlyMap<string, PrecomputedFileHash>;
     allowedLibraryIds?: number[] | null;
     unlockedFolderKeys?: ReadonlySet<string>;
+    duplicateStillVisible?: (id: number) => boolean;
     libraryId: number;
     targetFolderPath: string;
     organizeByMonth: boolean;
@@ -561,7 +559,7 @@ export async function importStagedUploads(
         try {
           opts.assertTargetAllowed?.(baseTargetFolder);
           const saved = opts.receipts?.read(unit.relPath);
-          if (saved) {
+          if (saved && (!saved.duplicate || opts.duplicateStillVisible?.(saved.duplicate.existingMediaId) !== false)) {
             if (saved.duplicate) duplicates.push(saved.duplicate);
             else { importedBytes += saved.bytes; importedCount++; }
             markUnit(unit, saved.duplicate ? 'duplicate' : 'imported');
@@ -583,7 +581,7 @@ export async function importStagedUploads(
               precomputedLiveFullHash: trustedLive?.hash,
             },
           );
-          if (duplicateMatch && opts.skipDuplicates) {
+          if (duplicateMatch && opts.skipDuplicates && opts.duplicateStillVisible?.(duplicateMatch.id) !== false) {
             const info: ImportDuplicateInfo = {
               filename: unit.filename, fileSize: unit.stat.size + (unit.liveSize ?? 0), existingMediaId: duplicateMatch.id,
               existingLibrary: duplicateMatch.libraryName, existingPath: duplicateMatch.relPath,
@@ -668,6 +666,7 @@ export async function previewLocalImport(
   sourcePathRaw: string,
   allowedRoots: string[] = [],
   unlockedFolderKeys?: ReadonlySet<string>,
+  duplicateStillVisible?: (id: number) => boolean,
 ): Promise<LocalImportPreview> {
   const sourcePath = await validateLocalImportSource(db, sourcePathRaw, allowedRoots, '待导入目录不存在或不可读取');
   await using source = new ImportSource(sourcePath);
@@ -688,22 +687,22 @@ export async function previewLocalImport(
     Array.from({ length: Math.min(4, units.length) }, async () => {
       while (nextUnitIdx < units.length) {
         const idx = nextUnitIdx++;
-        const pinned = await bindUnit(source, units[idx]);
+        const rawUnit = units[idx];
+        let pinned: Awaited<ReturnType<typeof bindUnit>> | null = null;
         try {
+          pinned = await bindUnit(source, rawUnit);
           const unit = pinned.unit;
           const uniqueInBatch = (sizeCounts.get(`${unit.stat.size}:${unit.liveAbsPath ? 1 : 0}`) ?? 0) <= 1;
-          try {
-            results[idx] = {
-              ok: true,
-              unit,
-              dedup: await findDuplicateInLibrary(db, unit.absPath, unit.stat.size, undefined, unit.liveAbsPath, undefined, unlockedFolderKeys, { skipFullHashIfNoCandidates: uniqueInBatch }),
-            };
-          } catch (err) {
-            if (err instanceof FolderPrivacyUnavailableError) throw err;
-            results[idx] = { ok: false, error: `${unit.relPath} — ${(err as Error).message}` };
-          }
+          results[idx] = {
+            ok: true,
+            unit,
+            dedup: await findDuplicateInLibrary(db, unit.absPath, unit.stat.size, undefined, unit.liveAbsPath, undefined, unlockedFolderKeys, { skipFullHashIfNoCandidates: uniqueInBatch }),
+          };
+        } catch (err) {
+          if (err instanceof FolderPrivacyUnavailableError) throw err;
+          results[idx] = { ok: false, error: `${rawUnit.relPath} — ${(err as Error).message}` };
         } finally {
-          await pinned.close();
+          await pinned?.close();
         }
       }
     }),
@@ -720,6 +719,7 @@ export async function previewLocalImport(
     if (!entry.ok) { errors.push(entry.error); continue; }
     const { unit, dedup } = entry;
     let match = dedup.match;
+    if (match && duplicateStillVisible && !duplicateStillVisible(match.id)) match = null;
     if (!match && dedup.contentKey) {
       const localMatch = seenInSource.get(dedup.contentKey);
       if (localMatch) {
@@ -756,11 +756,16 @@ export async function executeLocalImport(
     skipDuplicates: boolean;
     duplicateAction?: 'keep' | 'trash';
     unlockedFolderKeys?: ReadonlySet<string>;
+    duplicateStillVisible?: (id: number) => boolean;
     assertTargetAllowed?: (folder: string) => void;
     excludeRelPaths?: ReadonlySet<string>;
     postAssign?: ImportPostAssignOptions;
     signal?: AbortSignal;
     onProgress?: (progress: LocalImportProgressSnapshot) => void;
+    prepareUnit?: (unit: StagedMediaUnit) => Promise<'move' | 'copy' | 'skip'>;
+    deferUnpaired?: (candidate: StagedMediaUnit) => Promise<boolean>;
+    completeCopiedPair?: (unit: StagedMediaUnit, root: string, folder: string, check: () => void) => Promise<boolean>;
+    onUnitCommitting?: (unit: StagedMediaUnit, mediaId: number, duplicate: boolean, bytes: number, contentKey: string) => void;
     onUnitImported?: (relPath: string, mediaId: number, duplicate: boolean, bytes: number, contentKey?: string) => void;
     duplicateScopeFor?: (relPath: string) => number[] | undefined;
   },
@@ -794,7 +799,8 @@ export async function executeLocalImport(
   const source = opts.source ?? ownedSource!;
   if (!isPathWithinAllowedRoots(source.root, cfg.allowedRoots)) throw new FolderOperationError('来源目录已变化', 403);
   assertNotOverlappingRegisteredLibraries(db, source.root, '本地导入来源目录');
-  const discoveredAll = await discoverUnitsInDirectory(sourcePath, source);
+  opts.signal?.throwIfAborted();
+  const discoveredAll = await discoverUnitsInDirectory(sourcePath, source, opts.deferUnpaired);
   const { unsupportedCount, unsupportedFiles, errors } = discoveredAll;
   const units = opts.excludeRelPaths?.size
     ? discoveredAll.units.filter((u) => !opts.excludeRelPaths!.has(u.relPath) && !(u.liveRelPath && opts.excludeRelPaths!.has(u.liveRelPath)))
@@ -808,6 +814,7 @@ export async function executeLocalImport(
   let importedCount = 0;
   let importedBytes = 0;
   let trashedDuplicateCount = 0;
+  let skippedUnits = 0;
   let processed = 0;
   const emitProgress = (currentFile: string | null, phase: 'importing' | 'done' = 'importing') => {
     opts.onProgress?.({
@@ -833,6 +840,8 @@ export async function executeLocalImport(
       try {
         pinned = await bindUnit(source, discovered);
         const unit = pinned.unit;
+        const mode = await opts.prepareUnit?.(unit) ?? opts.transferMode;
+        if (mode === 'skip') { skippedUnits++; continue; }
         const quickHash = await computeQuickHash(unit.absPath, unit.stat.size);
         release = await acquireImport(db, quickHash);
         const { contentKey, match: duplicateMatch } = await findDuplicateInLibrary(
@@ -840,13 +849,18 @@ export async function executeLocalImport(
           opts.duplicateScopeFor?.(unit.relPath), opts.unlockedFolderKeys, { skipFullHashIfNoCandidates: true },
         );
         verifyVolumes();
-        if (duplicateMatch && opts.skipDuplicates) {
+        if (duplicateMatch && opts.skipDuplicates && opts.duplicateStillVisible?.(duplicateMatch.id) !== false) {
+          if (opts.onUnitCommitting) {
+            withTransaction(db, () => opts.onUnitCommitting!(
+              unit, duplicateMatch.id, true, unit.stat.size + (unit.liveSize ?? 0), contentKey,
+            ));
+          }
           duplicates.push({
             filename: unit.filename, sourcePath: unit.relPath, fileSize: unit.stat.size,
             existingMediaId: duplicateMatch.id, existingLibrary: duplicateMatch.libraryName, existingPath: duplicateMatch.relPath,
           });
           opts.onUnitImported?.(unit.relPath, duplicateMatch.id, true, unit.stat.size + (unit.liveSize ?? 0), contentKey);
-          if (opts.duplicateAction === 'trash' && opts.transferMode === 'move' && duplicateMatch.id > 0) {
+          if (opts.duplicateAction === 'trash' && mode === 'move' && duplicateMatch.id > 0) {
             duplicateTrashUnits.push({ unit: discovered, hashes: contentKey.split(':'), existingMediaId: duplicateMatch.id });
           }
           continue;
@@ -856,18 +870,29 @@ export async function executeLocalImport(
         const destFolder = resolveArchiveDestFolder(
           db, opts.targetLibraryId, libRow.root_path, baseTargetFolder, opts.structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
         );
+        if (mode === 'copy' && unit.liveAbsPath && await opts.completeCopiedPair?.(
+          unit, libRow.root_path, destFolder, verifyVolumes,
+        )) {
+          skippedUnits++;
+          continue;
+        }
         let mediaId = 0;
+        let verifiedKey = '';
         const bytes = await storeImportedUnit(
-          db, unit, opts.targetLibraryId, libRow.root_path, destFolder, opts.transferMode, quickHash, contentKey,
+          db, unit, opts.targetLibraryId, libRow.root_path, destFolder, mode, quickHash, contentKey,
           () => { verifyVolumes(); opts.assertTargetAllowed?.(destFolder); },
           meta,
-          (_, id) => { mediaId = id; },
+          (count, id, key) => {
+            opts.onUnitCommitting?.(unit, id, false, count, key);
+            mediaId = id;
+            verifiedKey = key;
+          },
           undefined,
           opts.postAssign,
         );
         importedBytes += bytes;
         importedCount++;
-        opts.onUnitImported?.(unit.relPath, mediaId, false, bytes);
+        opts.onUnitImported?.(unit.relPath, mediaId, false, bytes, verifiedKey);
       } catch (err) {
         if (err instanceof FolderPrivacyUnavailableError || (err instanceof FolderOperationError && err.statusCode === 403)) throw err;
         if (isSpaceError(err)) throw err;
@@ -881,9 +906,6 @@ export async function executeLocalImport(
     }
 
     if (duplicateTrashUnits.length > 0 && !opts.signal?.aborted) {
-      const checkExistingDupStmt = db.prepare(
-        'SELECT l.root_path, l.root_identity FROM media m JOIN libraries l ON l.id = m.library_id WHERE m.id = ? AND m.deleted_at IS NULL',
-      );
       for (const du of duplicateTrashUnits) {
         if (opts.signal?.aborted) break;
         if (await diskSpace(cfg).check() === 'blocked') throw new FolderOperationError(DISK_MESSAGE, 507);
@@ -895,11 +917,16 @@ export async function executeLocalImport(
           for (const [i, entry] of bound.entries.entries()) {
             verifyVolumes();
             bound.check();
-            const dupLib = checkExistingDupStmt.get(du.existingMediaId) as { root_path: string; root_identity: string | null } | undefined;
-            if (!dupLib || !rootAvailable(dupLib.root_path, dupLib.root_identity)) {
-              throw new Error('已匹配重复项所在图库当前不可用，已保留收件箱原文件');
-            }
-            await captureImportEntry(source, entry, bound.stats[i], du.hashes[i], trashCapturedImport);
+            await captureImportEntry(source, entry, bound.stats[i], du.hashes[i], async (captured, _stage, realCaptured) => {
+              const key = await verifyMediaIdentity(db, du.existingMediaId, opts.signal);
+              verifyVolumes();
+              bound.check();
+              if (key !== du.hashes.join(':') || opts.duplicateStillVisible?.(du.existingMediaId) === false) {
+                throw new Error('已匹配重复项已变化或不可用，已保留收件箱原文件');
+              }
+              const originalPath = i === 0 ? du.unit.absPath : (du.unit.liveAbsPath ?? du.unit.absPath);
+              await trashCapturedImport(captured, originalPath, realCaptured);
+            });
           }
           trashedDuplicateCount++;
         } catch (error) {
@@ -916,5 +943,5 @@ export async function executeLocalImport(
     if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
   });
   emitProgress(null, 'done');
-  return { totalScanned: units.length, importedCount, duplicateCount: duplicates.length, trashedDuplicateCount, skippedUnsupported: unsupportedCount, unsupportedFiles, errorCount: errors.length, importedBytes, duplicates, errors };
+  return { totalScanned: units.length - skippedUnits, importedCount, duplicateCount: duplicates.length, trashedDuplicateCount, skippedUnsupported: unsupportedCount, unsupportedFiles, errorCount: errors.length, importedBytes, duplicates, errors };
 }

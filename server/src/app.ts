@@ -92,6 +92,7 @@ const LOW_SPACE_EXCEPTIONS = new Set([
   'DELETE /api/ai/models/clip/cache', 'POST /api/timeline/storage/clean-retained',
   'POST /api/system/clear-cache', 'DELETE /api/import/chunked/:uploadId',
   'POST /api/import/local/jobs/:jobId/cancel',
+  'POST /api/ingest/watchers/:id/cancel',
   'POST /api/folder-privacy/lock', 'POST /api/folder-privacy/unlock', 'POST /api/export/prepare',
 ]);
 
@@ -407,7 +408,7 @@ export async function buildApp(
 
   registerSystemRoutes(app, cfg, db, scanner, lan, sessionStillCurrent, autoIngestManager);
   registerLibraryRoutes(app, cfg, db, scanner, aiManager, sessionStillCurrent, autoIngestManager);
-  registerIngestRoutes(app, autoIngestManager);
+  registerIngestRoutes(app, autoIngestManager, sessionStillCurrent);
   registerTransferHistory(app, db);
   registerFolderAlbumRoutes(app, cfg, db, scanner, adminSecret, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, sessionStillCurrent, aiManager);
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);

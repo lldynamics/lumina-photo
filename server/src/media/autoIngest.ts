@@ -1,13 +1,14 @@
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
+import { canonicalTargetBestEffort } from './canonicalPath.js';
 import fs from 'node:fs';
-import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { watch } from 'chokidar';
 import type { AppConfig } from '../config.js';
 import { diskSpace, isDiskFull } from '../services/diskSpace.js';
 import type { AiManager } from '../ai/aiManager.js';
-import { toNumber } from '../db/connection.js';
+import { toNumber, withTransaction } from '../db/connection.js';
 import type {
   IngestDuplicateAction,
   IngestRunLogItem,
@@ -15,7 +16,10 @@ import type {
   IngestStructureMode,
   IngestWatcher,
   IngestWatcherCreateRequest,
+  IngestWatcherProgress,
   IngestWatcherUpdateRequest,
+  SourceCleanupPreview,
+  SourceCleanupResult,
 } from '../types.js';
 import { FolderOperationError } from './folderAlbums.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
@@ -24,31 +28,36 @@ import {
   getBlockingLockForFolder,
   isCaseInsensitiveDirectory,
 } from './folderPrivacy.js';
-import { classifyFile } from './formats.js';
-import { captureImportEntry, ImportSource } from './importSource.js';
-import { fileIdentity } from './hash.js';
-import { completeTransferRequests, pendingTransfers, TRANSFER_QUEUE, watchIgnored, type IngestedUnit } from './transferIngest.js';
+import { ImportSource } from './importSource.js';
+import { completeInboxSnapshot, copiedSources } from './inboxDelivery.js';
+import {
+  cleanIngestDirectories,
+  executeSafeSourceCleanup,
+  handoffFileKey,
+  inspectSafeSourceCleanup,
+  inspectTransferActivity,
+  isActiveTransferEntry,
+} from './sourceCleanup.js';
+import {
+  completeTransferRequests,
+  pendingTransfers,
+  phoneDelivery,
+  TRANSFER_QUEUE,
+  TRANSFER_REQUEST_NAME_RE,
+  watchIgnored,
+  type IngestedUnit,
+} from './transferIngest.js';
 import { recordTransfer } from '../transferHistory.js';
 import {
   assertNotOverlappingRegisteredLibraries,
   executeLocalImport,
 } from './importer.js';
-import { rootAvailable, rootIdentity } from './libraryRoots.js';
+import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { isPathWithinAllowedRoots } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
 
-const ACTIVE_TRANSFER_PATTERNS = [
-  /\.(part|tmp|temp|crdownload|download|uploading|photosync|filepart|!ut|partial)$/i,
-  /^\.syncthing\./i,
-  /^\.lumina-export-/i,
-  /\.sb-[0-9a-f]+-[a-z0-9]+$/i,
-];
+export { cleanIngestDirectories, isActiveTransferEntry };
 
-export function isActiveTransferEntry(name: string): boolean {
-  return ACTIVE_TRANSFER_PATTERNS.some((re) => re.test(name));
-}
-
-const STALE_TEMP_FILE_MS = 24 * 3600_000;
 const MAX_AUTO_DEFER_RETRIES = 60;
 
 export function normalizePollIntervalSec(raw: unknown): number {
@@ -57,9 +66,9 @@ export function normalizePollIntervalSec(raw: unknown): number {
   return Math.min(3600, Math.max(30, Math.trunc(n)));
 }
 
-function pathsOverlap(aRaw: string, bRaw: string): boolean {
-  const aReal = fs.existsSync(aRaw) ? fs.realpathSync.native(aRaw) : path.resolve(aRaw);
-  const bReal = fs.existsSync(bRaw) ? fs.realpathSync.native(bRaw) : path.resolve(bRaw);
+export function pathsOverlap(aRaw: string, bRaw: string): boolean {
+  const aReal = canonicalTargetBestEffort(aRaw);
+  const bReal = canonicalTargetBestEffort(bRaw);
   const ci = isCaseInsensitiveDirectory(aReal) || isCaseInsensitiveDirectory(bReal);
   const a = ci ? privacyCaseFold(aReal) : aReal;
   const b = ci ? privacyCaseFold(bReal) : bReal;
@@ -98,116 +107,17 @@ export function assertNotOverlappingIngestWatchers(
   }
 }
 
-interface TransferActivityInspection {
-  tempDeferredReason: string | null;
-  youngRelPaths: Set<string>;
-  readyMediaCount: number;
-  newestYoungName: string | null;
-}
-
-async function inspectTransferActivity(
-  source: ImportSource,
-  minFileAgeMs: number,
-  ignoreStaleTemp = false,
-): Promise<TransferActivityInspection> {
-  const now = Date.now();
-  const youngRelPaths = new Set<string>();
-  const mediaByDir = new Map<string, Array<{ rel: string; name: string; stemLower: string; young: boolean }>>();
-  let newestYoungName: string | null = null;
-  let newestYoungMtime = -1;
-
-  const walk = async (dir: string, rel: string, depth: number): Promise<string | null> => {
-    if (depth > 10) return null;
-    const entries = await fsPromises
-      .readdir(dir, { withFileTypes: true })
-      .catch(() => []);
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const full = path.join(dir, entry.name);
-      if (isActiveTransferEntry(entry.name)) {
-        if (ignoreStaleTemp) {
-          const st = await fsPromises.lstat(full).catch(() => null);
-          if (st && now - st.mtimeMs >= STALE_TEMP_FILE_MS) {
-            continue;
-          }
-        }
-        return `检测到传输中的临时文件 (${entry.name})，已延后入库`;
-      }
-      if (entry.name.startsWith('.')) continue;
-      const child = rel ? rel + '/' + entry.name : entry.name;
-      if (entry.isDirectory()) {
-        source.rememberDirectory(child, await fsPromises.lstat(full, { bigint: true }));
-        const hit = await source.withDirectory(child, pinned => walk(pinned, child, depth + 1));
-        if (hit) return hit;
-      } else if (entry.isFile() && minFileAgeMs > 0 && classifyFile(entry.name)) {
-        const st = await fsPromises.lstat(full).catch(() => null);
-        const young = Boolean(st && now - st.mtimeMs < minFileAgeMs);
-        if (young && st && st.mtimeMs >= newestYoungMtime) {
-          newestYoungMtime = st.mtimeMs;
-          newestYoungName = entry.name;
-        }
-        const ext = path.extname(entry.name);
-        const stemLower = entry.name.slice(0, entry.name.length - ext.length).toLowerCase();
-        const list = mediaByDir.get(rel) ?? [];
-        list.push({ rel: child, name: entry.name, stemLower, young });
-        mediaByDir.set(rel, list);
-      }
+function countPendingTransferFilesSync(sourcePath: string): number {
+  try {
+    const entries = fs.readdirSync(path.join(sourcePath, TRANSFER_QUEUE), { withFileTypes: true });
+    let count = 0;
+    for (const ent of entries) {
+      if (ent.isFile() && TRANSFER_REQUEST_NAME_RE.test(ent.name)) count++;
     }
-    return null;
-  };
-  const tempDeferredReason = await source.withDirectory('', pinned => walk(pinned, '', 0));
-  if (tempDeferredReason) {
-    return { tempDeferredReason, youngRelPaths, readyMediaCount: 0, newestYoungName: null };
+    return count;
+  } catch {
+    return 0;
   }
-
-  let readyMediaCount = 0;
-  for (const files of mediaByDir.values()) {
-    const youngStems = new Set<string>();
-    for (const f of files) {
-      if (f.young) youngStems.add(f.stemLower);
-    }
-    for (const f of files) {
-      if (f.young || youngStems.has(f.stemLower)) youngRelPaths.add(f.rel);
-      else readyMediaCount++;
-    }
-  }
-  return { tempDeferredReason: null, youngRelPaths, readyMediaCount, newestYoungName };
-}
-
-async function cleanIngestDirectories(db: DatabaseSync, source: ImportSource, prune: boolean) {
-  const hasHash = db.prepare(`
-    SELECT 1 FROM media WHERE full_hash = ? AND deleted_at IS NULL
-    UNION ALL
-    SELECT 1 FROM live_fingerprints lf JOIN media m ON m.id = lf.media_id
-    WHERE lf.motion_hash = ? AND m.deleted_at IS NULL LIMIT 1`);
-  async function walk(dir: string, relative: string, depth: number): Promise<void> {
-    if (depth > 10) return;
-    for (const entry of await fsPromises.readdir(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const retained = entry.name.startsWith('.lumina-retained-original-');
-      if (!retained && entry.name.startsWith('.')) continue;
-      const name = path.join(dir, entry.name);
-      const child = relative ? relative + '/' + entry.name : entry.name;
-      const expected = await fsPromises.lstat(name, { bigint: true });
-      source.rememberDirectory(child, expected);
-      await source.withDirectory(child, async pinned => {
-        if (!retained) return walk(pinned, child, depth + 1);
-        for (const original of await fsPromises.readdir(pinned, { withFileTypes: true })) {
-          if (!original.isFile()) continue;
-          const file = path.join(pinned, original.name);
-          const st = await fsPromises.lstat(file, { bigint: true });
-          const pin = await source.pin(file, st);
-          let hash: string;
-          try { hash = (await fileIdentity(pin.path)).hash; } finally { await pin.close(); }
-          if (hasHash.get(hash, hash)) {
-            await captureImportEntry(source, file, st, hash, captured => fsPromises.unlink(captured));
-          }
-        }
-      });
-      if (retained || prune) await fsPromises.rmdir(name).catch(() => {});
-    }
-  }
-  await source.withDirectory('', dir => walk(dir, '', 0));
 }
 
 export interface AutoIngestEvent {
@@ -238,10 +148,16 @@ export class AutoIngestManager extends EventEmitter {
   private debounceTimers = new Map<number, NodeJS.Timeout>();
   private runningWatchers = new Set<number>();
   private runningPromises = new Map<number, Promise<unknown>>();
+  private runControllers = new Map<number, AbortController>();
+  private runProgress = new Map<number, IngestWatcherProgress>();
   private deferAttempts = new Map<number, number>();
   private rerunNeeded = new Set<number>();
   private mountRecoveryTimer?: NodeJS.Timeout;
   private closed = false;
+  private stopTask?: Promise<void>;
+  private draining = new Map<number, Promise<void>>();
+  private attachments = new Map<number, string>();
+  private closing = new Set<Promise<void>>();
 
   constructor(
     db: DatabaseSync,
@@ -370,9 +286,32 @@ export class AutoIngestManager extends EventEmitter {
     return byWatcher;
   }
 
+  private getKeptDuplicateCounts(): Map<number, number> {
+    const rows = this.db
+      .prepare('SELECT watcher_id, COUNT(*) AS cnt FROM ingest_kept_duplicates GROUP BY watcher_id')
+      .all() as Array<{ watcher_id: number | bigint; cnt: number | bigint }>;
+    const map = new Map<number, number>();
+    for (const r of rows) map.set(toNumber(r.watcher_id), toNumber(r.cnt));
+    return map;
+  }
+
+  private getKeptDuplicateCount(watcherId: number): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM ingest_kept_duplicates WHERE watcher_id = ?')
+      .get(watcherId) as { cnt?: number | bigint } | undefined;
+    return toNumber(row?.cnt);
+  }
+
+  private setRunProgress(id: number, patch: Partial<IngestWatcherProgress>): void {
+    const existing = this.runProgress.get(id);
+    if (!existing) return;
+    this.runProgress.set(id, { ...existing, ...patch });
+  }
+
   private mapWatcherRow(
     row: Record<string, unknown>,
     preloadedRuns?: IngestRunLogItem[],
+    preloadedKeptDuplicates?: number,
   ): IngestWatcher {
     const id = toNumber(row.id);
     const sourcePath = String(row.source_path);
@@ -403,6 +342,9 @@ export class AutoIngestManager extends EventEmitter {
       isSourceOnline,
       isTargetOnline,
       isRunning: this.runningWatchers.has(id),
+      keptDuplicateCount: preloadedKeptDuplicates ?? this.getKeptDuplicateCount(id),
+      pendingTransferCount: isSourceOnline ? countPendingTransferFilesSync(sourcePath) : 0,
+      progress: this.runProgress.get(id) ?? null,
       lastRunAt: row.last_run_at == null ? null : String(row.last_run_at),
       lastStatus: row.last_status == null ? null : String(row.last_status),
       lastError: row.last_error == null ? null : String(row.last_error),
@@ -439,7 +381,11 @@ export class AutoIngestManager extends EventEmitter {
       )
       .all() as Array<Record<string, unknown>>;
     const runsByWatcher = this.getRecentRunsByWatchers(10);
-    return rows.map((r) => this.mapWatcherRow(r, runsByWatcher.get(toNumber(r.id)) ?? []));
+    const keptByWatcher = this.getKeptDuplicateCounts();
+    return rows.map((r) => {
+      const wid = toNumber(r.id);
+      return this.mapWatcherRow(r, runsByWatcher.get(wid) ?? [], keptByWatcher.get(wid) ?? 0);
+    });
   }
 
   getWatcher(id: number): IngestWatcher | null {
@@ -650,34 +596,28 @@ export class AutoIngestManager extends EventEmitter {
     return this.getWatcher(id)!;
   }
 
-  async deleteWatcher(id: number): Promise<boolean> {
-    const existing = this.getWatcherRow(id);
-    if (!existing) return false;
-    await this.unwatchEntry(id);
+  private drainWatcher(id: number): Promise<void> {
+    const pending = this.draining.get(id);
+    if (pending) return pending;
     this.rerunNeeded.delete(id);
     this.deferAttempts.delete(id);
-    const inFlight = this.runningPromises.get(id);
-    if (inFlight) {
-      await inFlight.catch(() => {});
-    }
-    this.db.prepare('DELETE FROM ingest_watchers WHERE id = ?').run(id);
-    return true;
+    const close = this.unwatchEntry(id);
+    const task = Promise.allSettled([close, this.runningPromises.get(id)]).then(() => {
+      this.draining.delete(id);
+    });
+    this.draining.set(id, task);
+    return task;
+  }
+
+  async deleteWatcher(id: number): Promise<boolean> {
+    if (!this.getWatcherRow(id)) return false;
+    await this.drainWatcher(id);
+    return this.db.prepare('DELETE FROM ingest_watchers WHERE id = ?').run(id).changes > 0;
   }
 
   async stopWatchersForLibrary(libraryId: number): Promise<void> {
-    const rows = this.db
-      .prepare('SELECT id FROM ingest_watchers WHERE target_library_id = ?')
-      .all(libraryId) as Array<{ id: number | bigint }>;
-    for (const row of rows) {
-      const id = toNumber(row.id);
-      await this.unwatchEntry(id);
-      this.rerunNeeded.delete(id);
-      this.deferAttempts.delete(id);
-      const inFlight = this.runningPromises.get(id);
-      if (inFlight) {
-        await inFlight.catch(() => {});
-      }
-    }
+    const rows = this.db.prepare('SELECT id FROM ingest_watchers WHERE target_library_id = ?').all(libraryId);
+    await Promise.all(rows.map(row => this.drainWatcher(toNumber(row.id))));
   }
 
   startWatchers(): void {
@@ -705,7 +645,13 @@ export class AutoIngestManager extends EventEmitter {
       for (const row of rows) {
         const id = toNumber(row.id);
         const sourcePath = String(row.source_path);
-        if (!this.watchers.has(id) && fs.existsSync(sourcePath)) {
+        if (this.closed || this.draining.has(id)) continue;
+        const current = rootAttachment(sourcePath);
+        if (!current) {
+          if (this.watchers.has(id)) void this.unwatchEntry(id);
+          continue;
+        }
+        if (!this.watchers.has(id) || this.attachments.get(id) !== current) {
           this.watchEntry(id, sourcePath, toNumber(row.poll_interval_sec ?? 0));
           this.scheduleWatcherRun(id, this.settleDelayMs);
         }
@@ -757,8 +703,11 @@ export class AutoIngestManager extends EventEmitter {
   }
 
   private watchEntry(id: number, sourcePath: string, pollIntervalSec = 0): void {
+    if (this.closed || this.draining.has(id)) return;
     void this.unwatchEntry(id);
-    if (!fs.existsSync(sourcePath)) return;
+    const attachment = rootAttachment(sourcePath);
+    if (!attachment) return;
+    this.configurePollTimer(id, sourcePath, pollIntervalSec);
     try {
       const watcher = watch(sourcePath, {
         ignoreInitial: true,
@@ -770,25 +719,46 @@ export class AutoIngestManager extends EventEmitter {
         },
       });
       const trigger = () => {
-        if (this.closed) return;
+        if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+        // Remember an arrival before the debounce timer. On a network share
+        // a write finished during shutdown may never send another event.
+        if (!this.debounceTimers.has(id) && !this.runningWatchers.has(id)) {
+          try { this.markRetryPending(id); }
+          catch (err) {
+            if (isDiskFull(err)) diskSpace(this.cfg).reportFull();
+            else console.warn('[auto-ingest] Cannot persist pending scan:', err);
+          }
+        }
         this.deferAttempts.delete(id);
         this.scheduleWatcherRun(id);
       };
       watcher.on('add', trigger);
       watcher.on('change', trigger);
       watcher.once('ready', () => {
-        // Resume a pending phone handoff even if the receiver committed while
-        // Lumina was stopped. Leave ordinary watch-only inbox behavior intact.
-        if (fs.existsSync(path.join(sourcePath, TRANSFER_QUEUE))) trigger();
+        if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+        // Never sweep pre-existing files on a newly configured watch-only inbox.
+        if (this.getWatcherRow(id)?.retry_pending || countPendingTransferFilesSync(sourcePath)) trigger();
       });
+      const retire = () => {
+        if (this.closed || this.watchers.get(id) !== watcher) return;
+        void this.unwatchEntry(id);
+        this.configurePollTimer(id, sourcePath, pollIntervalSec);
+      };
+      watcher.on('unlinkDir', dir => { if (path.resolve(dir) === sourcePath) retire(); });
       watcher.on('error', (err) => {
+        if (this.watchers.get(id) !== watcher) return;
         console.warn(`[auto-ingest] Watcher ${id} error:`, err);
+        retire();
       });
       this.watchers.set(id, watcher);
-      this.configurePollTimer(id, sourcePath, pollIntervalSec);
+      this.attachments.set(id, attachment);
     } catch (err) {
       console.warn(`[auto-ingest] Unable to watch ${sourcePath}:`, err);
     }
+  }
+
+  private markRetryPending(id: number) {
+    this.db.prepare('UPDATE ingest_watchers SET retry_pending=1 WHERE id=? AND retry_pending=0 AND enabled=1').run(id);
   }
 
   private async unwatchEntry(id: number): Promise<void> {
@@ -805,16 +775,15 @@ export class AutoIngestManager extends EventEmitter {
     const existing = this.watchers.get(id);
     if (existing) {
       this.watchers.delete(id);
-      try {
-        await existing.close();
-      } catch {
-        // ignore close errors
-      }
+      this.attachments.delete(id);
+      const done = Promise.resolve().then(() => existing.close()).catch(() => {});
+      this.closing.add(done);
+      try { await done; } finally { this.closing.delete(done); }
     }
   }
 
   private scheduleWatcherRun(id: number, delayMs = this.settleDelayMs): void {
-    if (this.closed) return;
+    if (this.closed || this.draining.has(id)) return;
     if (this.runningWatchers.has(id)) {
       this.rerunNeeded.add(id);
       return;
@@ -833,7 +802,7 @@ export class AutoIngestManager extends EventEmitter {
 
   private async runWhenReady(id: number) {
     const blocked = await diskSpace(this.cfg).check() === 'blocked';
-    if (this.closed || !this.getWatcherRow(id)?.enabled) return;
+    if (this.closed || this.draining.has(id) || !this.getWatcherRow(id)?.enabled) return;
     if (blocked) return this.scheduleWatcherRun(id, 10_000);
     try {
       await this.runWatcherNow(id, { isAutoTrigger: true });
@@ -845,10 +814,158 @@ export class AutoIngestManager extends EventEmitter {
     }
   }
 
+  cancelWatcherRun(id: number): { ok: boolean; cancelled: boolean } {
+    if (!this.getWatcherRow(id)) {
+      throw new FolderOperationError('自动收件箱规则不存在', 404);
+    }
+    const controller = this.runControllers.get(id);
+    if (!controller) return { ok: true, cancelled: false };
+    controller.abort();
+    return { ok: true, cancelled: true };
+  }
+
+  async previewWatcherCleanup(
+    id: number,
+    checkAllowed?: () => void,
+  ): Promise<SourceCleanupPreview> {
+    if (this.closed || this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
+    const row = this.getWatcherRow(id);
+    if (!row) throw new FolderOperationError('自动收件箱规则不存在', 404);
+    if (this.runningWatchers.has(id)) {
+      throw new FolderOperationError('该自动收件箱正在执行入库或清理，请稍候', 409);
+    }
+    return await inspectSafeSourceCleanup(this.db, this.cfg, {
+      scope: String(id),
+      sourcePath: String(row.source_path),
+      expectedSourceIdentity: row.source_identity == null ? null : String(row.source_identity),
+      minFileAgeMs: this.minFileAgeMs,
+      checkAllowed,
+    });
+  }
+
+  private schedulePendingRun(id: number) {
+    if (this.rerunNeeded.has(id) && !this.closed) {
+      this.rerunNeeded.delete(id);
+      const stillEnabled = this.db
+        .prepare('SELECT enabled FROM ingest_watchers WHERE id = ?')
+        .get(id) as { enabled: number | bigint } | undefined;
+      if (stillEnabled && toNumber(stillEnabled.enabled) === 1) {
+        const attempts = this.deferAttempts.get(id) ?? 0;
+        const backoffDelay =
+          attempts > 0
+            ? Math.min(60_000, this.settleDelayMs * Math.pow(2, Math.min(attempts - 1, 4)))
+            : this.settleDelayMs;
+        this.scheduleWatcherRun(id, backoffDelay);
+      }
+    }
+  }
+
+  async cleanupWatcherSource(
+    id: number,
+    opts: { planId?: string; cleanDuplicates: boolean; cleanRetained: boolean; pruneEmptyDirs: boolean },
+    checkAllowed?: () => void,
+  ): Promise<SourceCleanupResult & { watcher: IngestWatcher }> {
+    if (this.closed || this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
+    const row = this.getWatcherRow(id);
+    if (!row) throw new FolderOperationError('自动收件箱规则不存在', 404);
+    if (this.runningWatchers.has(id)) {
+      throw new FolderOperationError('该自动收件箱正在执行入库或清理，请稍候', 409);
+    }
+
+    const sourcePath = String(row.source_path);
+    const controller = new AbortController();
+    const startedAt = new Date().toISOString();
+    this.runningWatchers.add(id);
+    this.runControllers.set(id, controller);
+    this.runProgress.set(id, {
+      phase: 'cleaning',
+      processed: 0,
+      total: 0,
+      importedCount: 0,
+      duplicateCount: 0,
+      errorCount: 0,
+      importedBytes: 0,
+      currentFile: null,
+      startedAt,
+    });
+
+    const task = (async (): Promise<SourceCleanupResult & { watcher: IngestWatcher }> => {
+      try {
+        const res = await executeSafeSourceCleanup(this.db, this.cfg, {
+          scope: String(id), planId: opts.planId,
+          sourcePath,
+          expectedSourceIdentity: row.source_identity == null ? null : String(row.source_identity),
+          minFileAgeMs: this.minFileAgeMs,
+          cleanDuplicates: opts.cleanDuplicates,
+          cleanRetained: opts.cleanRetained,
+          pruneEmptyDirs: opts.pruneEmptyDirs,
+          signal: controller.signal,
+          checkAllowed,
+        });
+
+        if (res.trashedFingerprints.length > 0) {
+          withTransaction(this.db, () => {
+            this.db
+              .prepare(
+                `DELETE FROM ingest_kept_duplicates
+                 WHERE watcher_id = ? AND fingerprint IN (SELECT value FROM json_each(?))`,
+              )
+              .run(id, JSON.stringify(res.trashedFingerprints));
+          });
+        }
+
+        const parts: string[] = [];
+        if (res.trashedDuplicateCount > 0) parts.push(`移入废纸篓 ${res.trashedDuplicateCount} 项重复`);
+        if (res.cleanedRetainedCount > 0) parts.push(`清理留底 ${res.cleanedRetainedCount} 项`);
+        if (res.removedEmptyDirCount > 0) parts.push(`移除 ${res.removedEmptyDirCount} 个空目录`);
+        if (res.errorCount > 0) parts.push(`异常 ${res.errorCount} 项`);
+
+        if (parts.length > 0) {
+          const doneIso = new Date().toISOString();
+          const statusText = `安全清理：${parts.join(' · ')}`;
+          const lastError = res.errors.length > 0 ? res.errors.slice(0, 3).join('；') : null;
+          this.db
+            .prepare(
+              `UPDATE ingest_watchers SET last_run_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+            )
+            .run(doneIso, statusText, lastError, doneIso, id);
+          this.recordRunLog(id, {
+            ranAt: doneIso,
+            status: statusText,
+            importedCount: 0,
+            duplicateCount: 0,
+            trashedDuplicateCount: res.trashedDuplicateCount,
+            errorCount: res.errorCount,
+            importedBytes: 0,
+            errorMessage: lastError,
+          });
+        }
+
+        const { trashedFingerprints: _ignored, ...publicResult } = res;
+        this.runProgress.delete(id);
+        const updated = this.getWatcher(id) ?? this.mapWatcherRow(row);
+        return {
+          ...publicResult,
+          watcher: { ...updated, isRunning: false, progress: null },
+        };
+      } finally {
+        this.runControllers.delete(id);
+        this.runProgress.delete(id);
+        this.runningWatchers.delete(id);
+        this.runningPromises.delete(id);
+        this.schedulePendingRun(id);
+      }
+    })();
+
+    this.runningPromises.set(id, task);
+    return task;
+  }
+
   async runWatcherNow(
     id: number,
     opts: { isAutoTrigger?: boolean; ignoreMinAge?: boolean } = {},
   ): Promise<IngestRunResult> {
+    if (this.closed || this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
     const row = this.getWatcherRow(id);
     if (!row) {
       throw new FolderOperationError('自动收件箱规则不存在', 404);
@@ -881,13 +998,28 @@ export class AutoIngestManager extends EventEmitter {
     const autoIndexAi =
       row.auto_index_ai === undefined ? true : toNumber(row.auto_index_ai) === 1;
 
+    const controller = new AbortController();
+    const nowIso = new Date().toISOString();
     this.runningWatchers.add(id);
+    this.runControllers.set(id, controller);
+    this.runProgress.set(id, {
+      phase: 'inspecting',
+      processed: 0,
+      total: 0,
+      importedCount: 0,
+      duplicateCount: 0,
+      errorCount: 0,
+      importedBytes: 0,
+      currentFile: null,
+      startedAt: nowIso,
+    });
     this.rerunNeeded.delete(id);
 
     const runPromise = (async (): Promise<IngestRunResult> => {
-      const nowIso = new Date().toISOString();
       let source: ImportSource | undefined;
+      let completed = 0, completedBytes = 0, ordinary = 0, ordinaryBytes = 0;
       try {
+        if (opts.isAutoTrigger && !row.retry_pending) this.markRetryPending(id);
         source = new ImportSource(sourcePath);
         const identity = await source.withDirectory('', pinned => Promise.resolve(rootIdentity(pinned)));
         if (sourcePath !== source.root || !identity || (row.source_identity && row.source_identity !== identity) ||
@@ -923,8 +1055,10 @@ export class AutoIngestManager extends EventEmitter {
               this.rerunNeeded.add(id);
             }
           }
+          this.runProgress.delete(id);
+          const updated = this.getWatcher(id) ?? this.mapWatcherRow(row);
           return {
-            watcher: this.getWatcher(id) ?? this.mapWatcherRow(row),
+            watcher: { ...updated, isRunning: false, progress: null },
             deferred: true,
             deferredReason,
             totalScanned: 0,
@@ -940,8 +1074,6 @@ export class AutoIngestManager extends EventEmitter {
 
         if (activity.youngRelPaths.size > 0 && !this.closed) {
           this.rerunNeeded.add(id);
-        } else {
-          this.deferAttempts.delete(id);
         }
 
         if (getBlockingLockForFolder(this.db, targetLibraryId, targetFolderPath)) {
@@ -952,10 +1084,67 @@ export class AutoIngestManager extends EventEmitter {
         }
 
         const incoming = await pendingTransfers(source, activity.youngRelPaths);
+        const delivery = phoneDelivery(this.db,id,targetLibraryId,incoming);
+        const copied = copiedSources(this.db, id, targetLibraryId, this.scanner);
+        const countImport = this.db.prepare('UPDATE ingest_watchers SET total_imported=total_imported+1 WHERE id=?');
+        let waiting = 0;
         const units = new Map<string, IngestedUnit>();
+        const handoffFiles = opts.isAutoTrigger ? new Map<string, string>() : undefined;
+        const retainedKeys = new Set<string>();
         const result = await executeLocalImport(this.db, this.cfg, this.scanner, {
+          signal: controller.signal,
+          completeCopiedPair: copied.completePair,
+          deferUnpaired: async candidate => {
+            // Each phone request is already held and counted by its manifest.
+            if (incoming.paths.has(candidate.relPath.normalize('NFC')) ||
+                (candidate.liveRelPath && incoming.paths.has(candidate.liveRelPath.normalize('NFC')))) return false;
+            if (await completeInboxSnapshot(candidate)) return false;
+            waiting++;
+            return true;
+          },
+          prepareUnit: async unit => {
+            const fromPhone = incoming.paths.has(unit.relPath.normalize('NFC')) ||
+              (unit.liveRelPath && incoming.paths.has(unit.liveRelPath.normalize('NFC')));
+            if (fromPhone) return await delivery.ready(unit,controller.signal) ? 'move' : 'skip';
+            if (opts.isAutoTrigger && copied.has(unit)) return 'skip';
+            if (await completeInboxSnapshot(unit)) return opts.isAutoTrigger ? 'copy' : 'move';
+            waiting++;
+            return 'skip';
+          },
+          onUnitCommitting: (unit,mediaId,duplicate,bytes,contentKey) => {
+            if (incoming.paths.has(unit.relPath.normalize('NFC'))) {
+              delivery.commit(unit,mediaId,duplicate,bytes,contentKey);
+              if (handoffFiles && !duplicate) {
+                const hashes = contentKey.split(':');
+                unit.bound?.stats.forEach((st, i) => handoffFiles.set(handoffFileKey(st), hashes[i]));
+              }
+            } else if (opts.isAutoTrigger && !duplicate) copied.remember(unit, mediaId);
+            // Commit the watcher total with this media row. A full database
+            // volume or a process exit may prevent all end-of-run writes.
+            if (!duplicate) countImport.run(id);
+          },
+          onProgress: (snap) => {
+            this.setRunProgress(id, {
+              phase: snap.phase === 'discovering' ? 'discovering' : 'importing',
+              processed: snap.processed,
+              total: snap.total,
+              importedCount: snap.importedCount,
+              duplicateCount: snap.duplicateCount,
+              errorCount: snap.errorCount,
+              importedBytes: snap.importedBytes,
+              currentFile: snap.currentFile,
+            });
+          },
           onUnitImported: (rel, mediaId, duplicate, bytes, contentKey) => {
             const key = rel.normalize('NFC');
+            if (!duplicate) {
+              completed++;
+              completedBytes += bytes;
+              if (!incoming.paths.has(key)) { ordinary++; ordinaryBytes += bytes; }
+            }
+            if (duplicate && (duplicateAction === 'keep' || (opts.isAutoTrigger && !incoming.paths.has(key)))) {
+              retainedKeys.add(createHash('sha256').update(JSON.stringify([rel,contentKey])).digest('hex'));
+            }
             if (incoming.paths.has(key)) units.set(key, { mediaId, duplicate, bytes, contentKey });
           },
           // A phone receipt names a particular library, so a matching file
@@ -972,11 +1161,46 @@ export class AutoIngestManager extends EventEmitter {
           excludeRelPaths: activity.youngRelPaths.size > 0 ? activity.youngRelPaths : undefined,
         });
 
+        const paired = await copied.reconcilePairs();
+        const wasCancelled = controller.signal.aborted;
+        waiting += delivery.deferIncomplete(units);
+        if (waiting && opts.isAutoTrigger && !wasCancelled && !this.closed) {
+          const attempts = (this.deferAttempts.get(id) ?? 0) + 1;
+          this.deferAttempts.set(id,attempts);
+          if (attempts <= MAX_AUTO_DEFER_RETRIES) this.rerunNeeded.add(id);
+        } else this.deferAttempts.delete(id);
+        const pendingReason = waiting ? `有 ${waiting} 项尚未写完、无法解码或与手机清单不符，已保留并等待复检`
+          : activity.youngRelPaths.size ? '文件仍在写入，等待写完后入库' : null;
+        this.setRunProgress(id, { phase: 'handoff', currentFile: null });
+        const incomingForAck = wasCancelled
+          ? {
+              paths: incoming.paths,
+              pending: new Map(
+                Array.from(incoming.pending.entries()).filter(([, item]) =>
+                  item.req.exportedPaths.some((rel) => units.has(rel.normalize('NFC'))),
+                ),
+              ),
+            }
+          : incoming;
         const phone = await completeTransferRequests(
-          this.db, source, id, targetLibraryId, units, incoming,
+          this.db, source, id, targetLibraryId, units, incomingForAck,
         );
         const otherImported = result.importedCount - phone.imported;
-        const otherDuplicates = result.duplicateCount - phone.duplicates;
+        // A kept duplicate remains in the inbox across polls and restarts.
+        // Count each arrival once, without storing source paths. Only retire
+        // fingerprints after a complete scan (including an empty inbox).
+        const newDuplicates = withTransaction(this.db, () => {
+          const keys = JSON.stringify([...retainedKeys]);
+          if (!wasCancelled && !result.errorCount && !activity.youngRelPaths.size && !waiting) {
+            if (opts.isAutoTrigger) copied.pruneMissing();
+            this.db.prepare(`DELETE FROM ingest_kept_duplicates WHERE watcher_id=?
+              AND fingerprint NOT IN (SELECT value FROM json_each(?))`).run(id, keys);
+          }
+          const added = toNumber(this.db.prepare(`INSERT OR IGNORE INTO ingest_kept_duplicates(watcher_id,fingerprint)
+            SELECT ?,value FROM json_each(?)`).run(id,keys).changes);
+          return result.duplicateCount - retainedKeys.size + added;
+        });
+        const otherDuplicates = Math.max(0, newDuplicates - phone.duplicates);
         if (otherImported || otherDuplicates || result.errorCount) {
           recordTransfer(this.db, {
             source: 'inbox', watcherId: id, deviceName: String(row.name),
@@ -990,13 +1214,52 @@ export class AutoIngestManager extends EventEmitter {
           result.errorCount += phone.failed;
         }
         const trashedDuplicateCount = result.trashedDuplicateCount ?? 0;
-        if (result.importedCount > 0 || result.totalScanned > 0) {
-          await cleanIngestDirectories(this.db, source, result.importedCount > 0 || trashedDuplicateCount > 0);
+        let cleanedRetainedCount = 0;
+        let removedEmptyDirCount = 0;
+        if (!wasCancelled) {
+          this.setRunProgress(id, { phase: 'cleaning', currentFile: null });
+          try {
+            const cleanupStats = await cleanIngestDirectories(
+              this.db,
+              source,
+              result.importedCount > 0 || trashedDuplicateCount > 0,
+              {
+                signal: controller.signal,
+                handoffFiles,
+                cleanRetained: !handoffFiles || (handoffFiles.size > 0 && phone.linked > 0 && !phone.failed),
+              },
+            );
+            cleanedRetainedCount = cleanupStats.cleanedRetainedCount;
+            removedEmptyDirCount = cleanupStats.removedEmptyDirCount;
+            for (const cleanupErr of cleanupStats.errors) {
+              result.errorCount++;
+              result.errors.push(`入库后清理未完成，原件已保留，请检查收件箱。 ${cleanupErr}`);
+            }
+          } catch (error) {
+            if (isDiskFull(error)) diskSpace(this.cfg).reportFull();
+            result.errorCount++;
+            result.errors.push(`入库后清理未完成，原件已保留，请检查收件箱。 ${(error as Error).message}`);
+          }
         }
 
         const summaryParts: string[] = [];
-        if (result.totalScanned === 0 && result.errorCount === 0) {
-          summaryParts.push('收件箱为空');
+        if (paired) summaryParts.push(`补齐实况照片 ${paired} 组`);
+        if (wasCancelled) {
+          summaryParts.push('已停止');
+          if (result.importedCount > 0) summaryParts.push(`新增 ${result.importedCount} 项`);
+          if (result.duplicateCount > 0) {
+            summaryParts.push(
+              trashedDuplicateCount > 0
+                ? `重复 ${result.duplicateCount} 项（已移废纸篓 ${trashedDuplicateCount} 项）`
+                : `跳过重复 ${result.duplicateCount} 项`,
+            );
+          }
+          if (result.errorCount > 0) summaryParts.push(`异常 ${result.errorCount} 项`);
+        } else if (result.totalScanned === 0 && result.errorCount === 0) {
+          if (phone.linked > 0) summaryParts.push(`已同步 ${phone.linked} 项手机相册与收藏`);
+          if (cleanedRetainedCount > 0) summaryParts.push(`清理留底 ${cleanedRetainedCount} 项`);
+          if (removedEmptyDirCount > 0) summaryParts.push(`移除 ${removedEmptyDirCount} 个空目录`);
+          if (!pendingReason && summaryParts.length === 0) summaryParts.push('没有待入库的新文件');
         } else {
           summaryParts.push(`新增 ${result.importedCount} 项`);
           if (result.duplicateCount > 0) {
@@ -1006,10 +1269,15 @@ export class AutoIngestManager extends EventEmitter {
                 : `跳过重复 ${result.duplicateCount} 项`,
             );
           }
+          if (cleanedRetainedCount > 0) {
+            summaryParts.push(`清理留底 ${cleanedRetainedCount} 项`);
+          }
           if (result.errorCount > 0) {
             summaryParts.push(`异常 ${result.errorCount} 项`);
           }
         }
+        if (pendingReason && !wasCancelled) summaryParts.push(pendingReason);
+        if (opts.isAutoTrigger && ordinary) summaryParts.push(`已保留 ${ordinary} 项收件箱原件`);
         const statusText = summaryParts.join(' · ');
         const lastError =
           result.errors.length > 0 ? result.errors.slice(0, 3).join('；') : null;
@@ -1020,8 +1288,8 @@ export class AutoIngestManager extends EventEmitter {
             `
             UPDATE ingest_watchers
             SET last_run_at = ?, last_status = ?, last_error = ?,
-                total_imported = total_imported + ?,
                 total_duplicates = total_duplicates + ?,
+                retry_pending = ?,
                 updated_at = ?
             WHERE id = ?
             `,
@@ -1030,22 +1298,27 @@ export class AutoIngestManager extends EventEmitter {
             doneIso,
             statusText,
             lastError,
-            result.importedCount,
-            result.duplicateCount,
+            newDuplicates,
+            Number(!wasCancelled && (this.rerunNeeded.has(id) || !!(opts.isAutoTrigger && pendingReason))),
             doneIso,
             id,
           );
 
         if (
           result.importedCount > 0 ||
-          result.duplicateCount > 0 ||
-          result.errorCount > 0
+          newDuplicates > 0 ||
+          result.errorCount > 0 ||
+          phone.linked > 0 ||
+          paired > 0 ||
+          cleanedRetainedCount > 0 ||
+          removedEmptyDirCount > 0 ||
+          wasCancelled
         ) {
           this.recordRunLog(id, {
             ranAt: doneIso,
             status: statusText,
             importedCount: result.importedCount,
-            duplicateCount: result.duplicateCount,
+            duplicateCount: newDuplicates,
             trashedDuplicateCount,
             errorCount: result.errorCount,
             importedBytes: result.importedBytes,
@@ -1053,13 +1326,13 @@ export class AutoIngestManager extends EventEmitter {
           });
         }
 
-        if (result.importedCount > 0 && autoIndexAi && this.ai) {
+        if ((result.importedCount > 0 || paired > 0) && autoIndexAi && this.ai) {
           void this.ai.queueAutoIndexForNewMedia().catch((aiErr) => {
             console.warn('[auto-ingest] Background AI indexing trigger failed:', aiErr);
           });
         }
 
-        if (result.importedCount > 0 || trashedDuplicateCount > 0 || phone.linked) {
+        if (result.importedCount > 0 || trashedDuplicateCount > 0 || phone.linked || paired) {
           this.emit('ingested', {
             watcherId: id,
             targetLibraryId,
@@ -1069,9 +1342,15 @@ export class AutoIngestManager extends EventEmitter {
           } satisfies AutoIngestEvent);
         }
 
+        this.runProgress.delete(id);
         const updated = this.getWatcher(id) ?? this.mapWatcherRow(row);
         return {
-          watcher: updated,
+          watcher: { ...updated, isRunning: false, progress: null },
+          cancelled: wasCancelled,
+          deferred: !!pendingReason && !wasCancelled && !result.totalScanned && !result.errorCount && !phone.linked,
+          deferredReason: pendingReason ?? undefined,
+          cleanedRetainedCount,
+          removedEmptyDirCount,
           totalScanned: result.totalScanned,
           importedCount: result.importedCount,
           duplicateCount: result.duplicateCount,
@@ -1084,26 +1363,27 @@ export class AutoIngestManager extends EventEmitter {
       } catch (err) {
         recordTransfer(this.db, {
           source: 'inbox', watcherId: id, deviceName: String(row.name),
-          status: 'failed', importedCount: 0, duplicateCount: 0, errorCount: 1,
+          status: completed ? 'partial' : 'failed', importedCount: ordinary, bytes: ordinaryBytes, duplicateCount: 0, errorCount: 1,
         });
         if (isDiskFull(err)) diskSpace(this.cfg).reportFull();
         if (diskSpace(this.cfg).blocked) throw err;
         const msg = (err as Error).message || '自动入库失败';
         const errIso = new Date().toISOString();
         try {
+          const partialStatus = completed ? `已入库 ${completed} 项，后续入库中断` : '执行失败';
           this.db
             .prepare(
               `UPDATE ingest_watchers SET last_run_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE id = ?`,
             )
-            .run(errIso, '执行失败', msg, errIso, id);
+            .run(errIso, partialStatus, msg, errIso, id);
           this.recordRunLog(id, {
             ranAt: errIso,
-            status: '执行失败',
-            importedCount: 0,
+            status: partialStatus,
+            importedCount: completed,
             duplicateCount: 0,
             trashedDuplicateCount: 0,
             errorCount: 1,
-            importedBytes: 0,
+            importedBytes: completedBytes,
             errorMessage: msg,
           });
         } catch {
@@ -1111,23 +1391,12 @@ export class AutoIngestManager extends EventEmitter {
         }
         throw err;
       } finally {
-        await source?.close();
+        await source?.close().catch(error => console.warn('[auto-ingest] Source close failed:', error));
+        this.runControllers.delete(id);
+        this.runProgress.delete(id);
         this.runningWatchers.delete(id);
         this.runningPromises.delete(id);
-        if (this.rerunNeeded.has(id) && !this.closed) {
-          this.rerunNeeded.delete(id);
-          const stillEnabled = this.db
-            .prepare('SELECT enabled FROM ingest_watchers WHERE id = ?')
-            .get(id) as { enabled: number | bigint } | undefined;
-          if (stillEnabled && toNumber(stillEnabled.enabled) === 1) {
-            const attempts = this.deferAttempts.get(id) ?? 0;
-            const backoffDelay =
-              attempts > 0
-                ? Math.min(60_000, this.settleDelayMs * Math.pow(2, Math.min(attempts - 1, 4)))
-                : this.settleDelayMs;
-            this.scheduleWatcherRun(id, backoffDelay);
-          }
-        }
+        this.schedulePendingRun(id);
       }
     })();
 
@@ -1135,8 +1404,12 @@ export class AutoIngestManager extends EventEmitter {
     return runPromise;
   }
 
-  async stopAll(): Promise<void> {
+  stopAll(): Promise<void> {
     this.closed = true;
+    return this.stopTask ??= this.drainAll();
+  }
+
+  private async drainAll(): Promise<void> {
     if (this.mountRecoveryTimer) {
       clearInterval(this.mountRecoveryTimer);
       this.mountRecoveryTimer = undefined;
@@ -1153,10 +1426,11 @@ export class AutoIngestManager extends EventEmitter {
     this.deferAttempts.clear();
     const closers: Array<Promise<void>> = [];
     for (const w of this.watchers.values()) {
-      closers.push(Promise.resolve(w.close()).catch(() => {}));
+      closers.push(Promise.resolve().then(() => w.close()).catch(() => {}));
     }
     this.watchers.clear();
-    await Promise.all(closers);
+    this.attachments.clear();
+    await Promise.all([...closers, ...this.closing, ...this.draining.values()]);
     if (this.runningPromises.size > 0) {
       await Promise.allSettled(Array.from(this.runningPromises.values()));
     }

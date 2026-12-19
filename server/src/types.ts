@@ -948,6 +948,69 @@ export interface BackupRestoreResult {
 export type IngestStructureMode = 'flat' | 'preserve' | 'by_month';
 export type IngestDuplicateAction = 'keep' | 'trash';
 
+export interface IngestWatcherProgress {
+  phase: 'inspecting' | 'discovering' | 'importing' | 'handoff' | 'cleaning';
+  processed: number;
+  total: number;
+  importedCount: number;
+  duplicateCount: number;
+  errorCount: number;
+  importedBytes: number;
+  currentFile: string | null;
+  startedAt: string;
+}
+
+export interface SourceCleanupCandidateItem {
+  relPath: string;
+  filename: string;
+  fileSize: number;
+  isLivePhoto: boolean;
+  existingMediaId: number;
+  existingLibrary: string;
+  existingPath: string;
+}
+
+export interface SourceCleanupPreview {
+  planId?: string;
+  sourcePath: string;
+  blockedByActiveTransfer: boolean;
+  activeTransferReason: string | null;
+  pendingTransferRequests: number;
+  youngFileCount: number;
+  verifiedDuplicateCount: number;
+  verifiedDuplicateBytes: number;
+  verifiedDuplicates: SourceCleanupCandidateItem[];
+  unbackedMediaCount: number;
+  unbackedMediaBytes: number;
+  verifiedRetainedCount: number;
+  verifiedRetainedBytes: number;
+  unverifiedRetainedCount: number;
+  unverifiedRetainedBytes: number;
+  emptyDirCount: number;
+  otherFileCount: number;
+  errors: string[];
+}
+
+export interface SourceCleanupRequest {
+  planId?: string;
+  confirm: boolean;
+  cleanDuplicates?: boolean;
+  cleanRetained?: boolean;
+  pruneEmptyDirs?: boolean;
+}
+
+export interface SourceCleanupResult {
+  trashedDuplicateCount: number;
+  trashedDuplicateBytes: number;
+  skippedDuplicateCount: number;
+  cleanedRetainedCount: number;
+  cleanedRetainedBytes: number;
+  unverifiedRetainedCount: number;
+  removedEmptyDirCount: number;
+  errorCount: number;
+  errors: string[];
+}
+
 export interface IngestRunLogItem {
   id: number;
   watcherId: number;
@@ -976,6 +1039,9 @@ export interface IngestWatcher {
   isSourceOnline: boolean;
   isTargetOnline: boolean;
   isRunning: boolean;
+  keptDuplicateCount?: number;
+  pendingTransferCount?: number;
+  progress?: IngestWatcherProgress | null;
   lastRunAt: string | null;
   lastStatus: string | null;
   lastError: string | null;
@@ -1013,6 +1079,9 @@ export interface IngestRunResult {
   watcher: IngestWatcher;
   deferred?: boolean;
   deferredReason?: string;
+  cancelled?: boolean;
+  cleanedRetainedCount?: number;
+  removedEmptyDirCount?: number;
   totalScanned: number;
   importedCount: number;
   duplicateCount: number;

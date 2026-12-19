@@ -299,6 +299,21 @@ export function initSchema(db: DatabaseSync): void {
         last_run_at TEXT, last_status TEXT, last_error TEXT, total_imported INTEGER NOT NULL DEFAULT 0,
         total_duplicates INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS transfer_ingest_bindings (
+        watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
+        receipt TEXT NOT NULL, content_key TEXT NOT NULL, duplicate INTEGER NOT NULL,
+        media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+        PRIMARY KEY (watcher_id,receipt,content_key)
+      );
+      CREATE INDEX IF NOT EXISTS transfer_binding_media ON transfer_ingest_bindings(media_id);
+      CREATE TABLE IF NOT EXISTS ingest_kept_duplicates (
+        watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL, PRIMARY KEY(watcher_id,fingerprint)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ingest_copied_sources (
+        watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
+        path_key TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(watcher_id,path_key)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS ingest_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, watcher_id INTEGER NOT NULL REFERENCES ingest_watchers(id) ON DELETE CASCADE,
         ran_at TEXT NOT NULL, status TEXT NOT NULL, imported_count INTEGER NOT NULL DEFAULT 0, duplicate_count INTEGER NOT NULL DEFAULT 0,
@@ -332,8 +347,12 @@ export function initSchema(db: DatabaseSync): void {
         ) WHERE s.item>0;`);
     }
     addColumn('ingest_watchers', 'source_identity', 'TEXT');
+    addColumn('transfer_ingest_bindings', 'request_id', 'TEXT');
     addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');
     addColumn('ingest_watchers', 'poll_interval_sec', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('ingest_watchers', 'retry_pending', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('ingest_copied_sources', 'media_id', 'INTEGER REFERENCES media(id) ON DELETE SET NULL');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_ingest_copied_media ON ingest_copied_sources(media_id)');
     initCatalogRevisions(db);
     initShortSearchIndex(db);
   });

@@ -1,0 +1,325 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, open, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext, after } from 'node:test';
+import sharp from 'sharp';
+import { createConfig, ensureDataDirs } from '../src/config.js';
+import { openDatabase } from '../src/db/connection.js';
+import { initSchema } from '../src/db/schema.js';
+import { verifyDuplicateGroupsInLibrary } from '../src/media/dedup.js';
+import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../src/media/hash.js';
+import { rootIdentity } from '../src/media/libraryRoots.js';
+import { exiftool } from '../src/media/metadata.js';
+import { ScanManager } from '../src/media/scanner.js';
+import { AutoIngestManager } from '../src/media/autoIngest.js';
+import { ImportSource } from '../src/media/importSource.js';
+import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
+
+after(() => exiftool.end());
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'lumina-scan-v8-'));
+  const lib = path.join(root, 'library');
+  await mkdir(lib);
+  const cfg = createConfig({ dataDir: path.join(root, 'data'), port: 0, allowedRoots: [root] });
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const manager = new ScanManager(db,cfg);
+  t.mock.method(manager,'processPendingThumbnails',async () => {});
+  t.after(async () => { await manager.stopAll(); db.close(); await rm(root, {recursive:true,force:true}); });
+  const identity = rootIdentity(lib)!;
+  db.prepare("INSERT INTO libraries (id,name,root_path,root_identity,created_at) VALUES (1,'Photos',?,?,'now')").run(lib,identity);
+  const photo = (name:string, background:string) =>
+    sharp({create:{width:17,height:12,channels:3,background}}).jpeg().toFile(path.join(lib,name));
+  const record = async (id:number, name:string, rel = name) => {
+    const file = path.join(lib,name);
+    const {stat: current, hash} = await fileIdentity(file);
+    const quick = await computeQuickHash(file, Number(current.size));
+    db.prepare(`INSERT INTO media(id,library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+      taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at,full_hash,quick_hash,indexed_file_revision,indexed_file_key)
+      VALUES (?,1,?,?,'jpg','photo','image/jpeg',?,?,'2026-01-01',1,'2026-01','2026-01-01','now','now',?,?,?,?)`)
+      .run(id,rel,name,Number(current.size),Math.round(fileMtimeMs(current)),hash,quick,fileRevision(current),current.dev+':'+current.ino);
+  };
+  const afterWalk = (callback: () => void) => {
+    const walker = manager as unknown as {walkLibrary(root: string): Promise<unknown>};
+    const original = walker.walkLibrary.bind(manager);
+    t.mock.method(walker,'walkLibrary',async (rootPath:string) => {
+      const result = await original(rootPath);
+      callback();
+      return result;
+    }, {times:1});
+  };
+  return {db,cfg,manager,lib,identity,photo,record,afterWalk};
+}
+
+async function inboxFixture(t: TestContext, watch = false) {
+  const base = await fixture(t);
+  const inbox = path.join(path.dirname(base.lib),'inbox');
+  await mkdir(inbox);
+  const ingest = new AutoIngestManager(base.db,base.cfg,base.manager,{minFileAgeMs:0,settleDelayMs:60000});
+  const {id} = ingest.createWatcher({targetLibraryId:1,sourcePath:inbox,structureMode:'flat',enabled:watch});
+  t.after(() => ingest.stopAll());
+  return {...base,inbox,ingest,id};
+}
+
+test('a long pause and a restart cannot consume an incomplete JPEG, even with automatic duplicate trash', async t => {
+  const {lib,inbox,ingest,db,cfg,manager,id} = await inboxFixture(t);
+  db.prepare("UPDATE ingest_watchers SET duplicate_action='trash' WHERE id=?").run(id);
+  const bytes = await sharp({create:{width:160,height:100,channels:3,background:'teal'}}).jpeg().toBuffer();
+  const file = path.join(inbox,'paused.jpg');
+  const handle = await open(file,'wx');
+  const half = bytes.length >> 1;
+  const next = new AutoIngestManager(db,cfg,manager,{minFileAgeMs:0});
+  t.after(() => next.stopAll());
+  try {
+    await handle.write(bytes.subarray(0,half));
+    await handle.sync();
+    await handle.utimes(1000000,1000000);
+    for (const runner of [ingest,next]) {
+      const result = await runner.runWatcherNow(id,{isAutoTrigger:true});
+      assert.equal(result.importedCount,0);
+      assert.equal(result.deferred,true);
+      assert.equal((await handle.stat()).nlink,1);
+      assert.equal(db.prepare('SELECT count(*) n FROM media').get()?.n,0);
+      if (runner === ingest) await runner.stopAll();
+    }
+    await handle.write(bytes.subarray(half));
+    await handle.sync();
+  } finally { await handle.close(); }
+  assert.equal((await next.runWatcherNow(id,{isAutoTrigger:true})).importedCount,1);
+  assert.equal((await next.runWatcherNow(id,{isAutoTrigger:true})).trashedDuplicateCount,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM media').get()?.n,1);
+  assert.deepEqual(await readFile(file),bytes);
+  assert.deepEqual(await readFile(path.join(lib,'paused.jpg')),bytes);
+  await sharp(path.join(lib,'paused.jpg')).raw().toBuffer();
+});
+
+test('watch-only inbox resumes a deferred write completed offline without another change event', async t => {
+  const {lib,inbox,ingest,db,cfg,manager,id} = await inboxFixture(t,true);
+  const bytes = await sharp({create:{width:80,height:50,channels:3,background:'orange'}}).jpeg().toBuffer();
+  const name = 'disconnected.jpg';
+  await writeFile(path.join(inbox,name),bytes.subarray(0,bytes.length >> 1));
+  assert.equal((await ingest.runWatcherNow(id,{isAutoTrigger:true})).deferred,true);
+  await ingest.stopAll();
+
+  const detached = inbox + '-offline';
+  await rename(inbox,detached);
+  const next = new AutoIngestManager(db,cfg,manager,{minFileAgeMs:0,settleDelayMs:40,awaitWriteStabilityMs:50});
+  try {
+    await next.syncWatchers();
+    await writeFile(path.join(detached,name),bytes);
+    await rename(detached,inbox);
+    await next.syncWatchers();
+    // A network share may send no event for work completed before attachment.
+    // Ignore any delayed local FSEvents, but keep the real watcher ready event.
+    const {watchers} = next as unknown as {watchers: Map<number,import('node:events').EventEmitter>};
+    const watcher = watchers.get(id)!;
+    watcher.removeAllListeners('add');
+    watcher.removeAllListeners('change');
+    const deadline = Date.now() + 5000;
+    while (!next.getWatcher(id)?.totalImported && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve,25));
+    }
+  } finally { await next.stopAll(); }
+  assert.equal(next.getWatcher(id)?.totalImported,1);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM media').get()?.n,1);
+  assert.deepEqual(await readFile(path.join(inbox,name)),bytes);
+  assert.deepEqual(await readFile(path.join(lib,name)),bytes);
+  assert.equal(db.prepare('SELECT retry_pending FROM ingest_watchers WHERE id=?').get(id)?.retry_pending,0);
+});
+
+test('automatic mixed ordinary drops copy settled files once and wait for young files', async t => {
+  const {lib,inbox,ingest,db,cfg,manager,id} = await inboxFixture(t);
+  await ingest.stopAll();
+  const runner = new AutoIngestManager(db,cfg,manager,{minFileAgeMs:10000});
+  t.after(() => runner.stopAll());
+  const old = path.join(inbox,'old.jpg'), young = path.join(inbox,'young.jpg');
+  const image = (background: string) => sharp({create:{width:50,height:40,channels:3,background}}).jpeg().toBuffer();
+  const red = await image('red'), blue = await image('blue');
+  await writeFile(old,red);
+  await utimes(old,1000000,1000000);
+  await writeFile(young,blue);
+  const run = () => runner.runWatcherNow(id,{isAutoTrigger:true});
+  assert.equal((await run()).importedCount,1);
+  assert.deepEqual(await readFile(old),red);
+  assert.deepEqual(await readFile(path.join(lib,'old.jpg')),red);
+  assert.deepEqual(await readFile(young),blue);
+  assert.equal((await run()).deferred,true);
+  await utimes(young,1000000,1000000);
+  assert.equal((await run()).importedCount,1);
+  assert.equal((await run()).duplicateCount,0);
+  assert.deepEqual(await readFile(path.join(lib,'young.jpg')),blue);
+  assert.equal(db.prepare('SELECT count(*) n FROM ingest_copied_sources').get()?.n,2);
+  await rm(old);
+  await run();
+  assert.equal(db.prepare('SELECT count(*) n FROM ingest_copied_sources').get()?.n,1);
+});
+
+async function livePhotoBytes(lib: string) {
+  const photo = await sharp({create:{width:80,height:60,channels:3,background:'teal'}}).jpeg().toBuffer();
+  const file = path.join(path.dirname(lib),'sample.mov');
+  execFileSync(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=teal:s=80x60:d=1','-c:v','libx264',file]);
+  return {photo,movie:await readFile(file)};
+}
+
+test('ordinary Live Photo with a partially written motion track waits for a complete pair', async t => {
+  const {lib,inbox,ingest,db,id} = await inboxFixture(t);
+  const {photo,movie} = await livePhotoBytes(lib);
+  const run = () => ingest.runWatcherNow(id,{isAutoTrigger:true});
+  await writeFile(path.join(inbox,'live.jpg'),photo);
+  await writeFile(path.join(inbox,'live.mov'),movie.subarray(0,movie.length >> 1));
+  const pending = await run();
+  assert.equal(pending.importedCount,0);
+  assert.equal(pending.deferred,true);
+  await writeFile(path.join(inbox,'live.mov'),movie);
+  assert.equal((await run()).importedCount,1);
+  assert.equal((await run()).importedCount,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM media').get()?.n,1);
+  assert.equal(db.prepare('SELECT live_photo_rel_path FROM media').get()?.live_photo_rel_path,'live.mov');
+  for (const dir of [lib,inbox]) {
+    assert.deepEqual(await readFile(path.join(dir,'live.jpg')),photo);
+    assert.deepEqual(await readFile(path.join(dir,'live.mov')),movie);
+  }
+});
+
+for (const first of ['jpg','mov'] as const) test('a late Live Photo companion completes one prior automatic copy, first=' + first, async t => {
+  const {lib,inbox,ingest,db,cfg,manager,id} = await inboxFixture(t);
+  const {photo,movie} = await livePhotoBytes(lib);
+  const parts = {jpg:photo,mov:movie};
+  const second = first === 'jpg' ? 'mov' : 'jpg';
+  await writeFile(path.join(inbox,'late.' + first),parts[first]);
+  const opts = {isAutoTrigger:true};
+  assert.equal((await ingest.runWatcherNow(id,opts)).importedCount,1);
+  const previous = db.prepare('SELECT id FROM media').get()!.id;
+  if (first === 'jpg') db.exec("UPDATE media SET notes='keep me',is_favorite=1");
+  await ingest.stopAll();
+  await writeFile(path.join(inbox,'late.' + second),parts[second]);
+  const next = new AutoIngestManager(db,cfg,manager,{minFileAgeMs:0});
+  t.after(() => next.stopAll());
+  const result = await next.runWatcherNow(id,opts);
+  assert.deepEqual(result.errors,[]);
+  assert.match(result.watcher.lastStatus ?? '', /补齐实况照片 1 组/);
+  assert.equal(db.prepare('SELECT count(*) n FROM media').get()?.n,1);
+  const pair = db.prepare('SELECT id,rel_path,live_photo_rel_path,notes,is_favorite FROM media').get()!;
+  assert.equal(pair.rel_path,'late.jpg');
+  assert.equal(pair.live_photo_rel_path,'late.mov');
+  if (first === 'jpg') {
+    assert.equal(pair.id,previous);
+    assert.equal(pair.notes,'keep me');
+    assert.equal(pair.is_favorite,1);
+  }
+  assert.equal((await next.runWatcherNow(id,opts)).importedCount,0);
+  assert.equal(next.getWatcher(id)?.totalImported,1);
+  assert.equal(db.prepare('SELECT sum(imported) n FROM transfer_history').get()?.n,1);
+  for (const dir of [lib,inbox]) {
+    assert.deepEqual(await readFile(path.join(dir,'late.jpg')),photo);
+    assert.deepEqual(await readFile(path.join(dir,'late.mov')),movie);
+  }
+});
+
+test('an interrupted late-pair scan resumes without recopying either part', async t => {
+  const {lib,inbox,ingest,db,manager,id} = await inboxFixture(t);
+  const {photo,movie} = await livePhotoBytes(lib);
+  const run = () => ingest.runWatcherNow(id,{isAutoTrigger:true});
+  await writeFile(path.join(inbox,'late.jpg'),photo);
+  await run();
+  await writeFile(path.join(inbox,'late.mov'),movie);
+  t.mock.method(manager,'queueLibraryScan',async () => { throw new Error('scan interrupted'); }, {times:1});
+  await assert.rejects(run(),/scan interrupted/);
+  const before = await stat(path.join(lib,'late.mov'));
+  const retried = await run();
+  assert.deepEqual(retried.errors,[]);
+  assert.equal(retried.watcher.totalImported,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM media').get()?.n,1);
+  assert.equal(db.prepare('SELECT live_photo_rel_path FROM media').get()?.live_photo_rel_path,'late.mov');
+  assert.equal((await stat(path.join(lib,'late.mov'))).ino,before.ino);
+  assert.deepEqual(await readFile(path.join(lib,'late.mov')),movie);
+});
+
+test('late pairing never absorbs a movie with independent user curation', async t => {
+  const {lib,inbox,ingest,db,manager,id} = await inboxFixture(t);
+  const {photo,movie} = await livePhotoBytes(lib);
+  const run = () => ingest.runWatcherNow(id,{isAutoTrigger:true});
+  await writeFile(path.join(inbox,'personal.mov'),movie);
+  assert.equal((await run()).importedCount,1);
+  db.exec("UPDATE media SET notes='independent', is_favorite=1");
+  await writeFile(path.join(inbox,'personal.jpg'),photo);
+  assert.equal((await run()).importedCount,1);
+  await manager.queueLibraryScan(1);
+  const preserved = db.prepare("SELECT * FROM media WHERE rel_path='personal.mov'").get()!;
+  assert.equal(preserved.notes,'independent');
+  assert.equal(preserved.is_favorite,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM media WHERE live_photo_rel_path IS NOT NULL").get()?.n,1);
+  assert.deepEqual(await readFile(path.join(lib,'personal.mov')),movie);
+});
+
+test('polling an unchanged kept duplicate does not grow statistics, even after restart', async t => {
+  const {lib,photo,record,inbox,ingest,db,cfg,manager,id} = await inboxFixture(t);
+  await photo('a.jpg','red');
+  await record(1,'a.jpg');
+  const copy = path.join(inbox,'copy.jpg');
+  await copyFile(path.join(lib,'a.jpg'),copy);
+  const opts = {isAutoTrigger:true,ignoreMinAge:true};
+  await ingest.runWatcherNow(id,opts);
+  await ingest.stopAll();
+  const next = new AutoIngestManager(db,cfg,manager);
+  t.after(() => next.stopAll());
+  const repeated = await next.runWatcherNow(id,opts);
+  assert.equal(repeated.watcher.totalDuplicates,1);
+  assert.equal(repeated.watcher.recentRuns?.length,1);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM transfer_history WHERE source='inbox'").get()?.n,1);
+  await rm(copy);
+  await next.runWatcherNow(id,opts);
+  await copyFile(path.join(lib,'a.jpg'),copy);
+  assert.equal((await next.runWatcherNow(id,opts)).watcher.totalDuplicates,2);
+});
+
+test('post-import cleanup errors retain the import receipt and an actionable warning', async t => {
+  const {inbox,ingest,db,id} = await inboxFixture(t);
+  await sharp({create:{width:9,height:10,channels:3,background:'green'}}).jpeg().toFile(path.join(inbox,'incoming.jpg'));
+  const run = ImportSource.prototype.withDirectory;
+  t.mock.method(ImportSource.prototype,'withDirectory',function(this:ImportSource,rel:string,callback:(root:string)=>Promise<unknown>){
+    if (rel.startsWith('.lumina-retained-original-')) throw new Error('cleanup unavailable');
+    return run.call(this,rel,callback);
+  });
+  const result = await ingest.runWatcherNow(id,{ignoreMinAge:true});
+  assert.equal(result.importedCount,1);
+  assert.equal(result.watcher.totalImported,1);
+  assert.equal(result.errorCount,1);
+  assert.match(result.errors.join(' '),/清理/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM media').get()?.n,1);
+});
+
+test('failed listeners are replaced and stale events cannot remove the new listener', async t => {
+  const {ingest,id} = await inboxFixture(t,true);
+  const internal = ingest as unknown as {
+    watchers: Map<number,import('node:events').EventEmitter>;
+    recoverMountedWatchers(): void;
+  };
+  const first = internal.watchers.get(id)!;
+  first.emit('error',new Error('simulated device change'));
+  internal.recoverMountedWatchers();
+  const second = internal.watchers.get(id);
+  assert.ok(second && first !== second);
+  first.emit('error',new Error('retired'));
+  assert.equal(internal.watchers.get(id),second);
+});
+
+test('concurrent stops wait for the same drain and later manual runs are denied', async t => {
+  const {ingest,id} = await inboxFixture(t);
+  const pending = Promise.withResolvers<void>();
+  const internal = ingest as unknown as { watchers: Map<number,{close():Promise<void>}> };
+  internal.watchers.set(id,{close:()=>pending.promise});
+  let finished = false;
+  const first = ingest.stopAll();
+  const second = ingest.stopAll().then(()=>{finished=true;});
+  await new Promise(resolve=>setImmediate(resolve));
+  const early = finished;
+  pending.resolve();
+  await Promise.all([first,second]);
+  assert.equal(early,false);
+  await assert.rejects(ingest.runWatcherNow(id),/停止/);
+});
