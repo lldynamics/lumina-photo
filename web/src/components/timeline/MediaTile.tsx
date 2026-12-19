@@ -200,7 +200,8 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       >
         <button
           type="button"
-          aria-label={`${selectionMode ? '选择' : '打开'} ${item.filename}`}
+          aria-label={`${selectionMode && onSelect ? '选择' : '打开'} ${item.filename}`}
+          aria-pressed={selectionMode && onSelect ? isSelected : undefined}
           className="absolute inset-0 h-full w-full focus-visible:outline focus-visible:outline-4 focus-visible:outline-offset-[-4px] focus-visible:outline-blue-500"
         >
           {thumbHashUrl && !hasInstantImage && (
@@ -247,7 +248,13 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           />
         )}
 
-        {onSelect && (
+        {onSelect && selectionMode && (
+          <span aria-hidden="true" className={`pointer-events-none absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border ${isSelected
+            ? 'bg-blue-600 border-blue-600 text-white shadow-sm' : 'bg-black/35 border-white/85 text-transparent group-hover:bg-black/55'}`}>
+            <Check className="w-3.5 h-3.5 stroke-[3]" />
+          </span>
+        )}
+        {onSelect && !selectionMode && (
           <button
             type="button"
             aria-label={`选择 ${item.filename}`}
@@ -259,9 +266,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-all ${
               isSelected
                 ? 'bg-blue-600 border-blue-600 text-white opacity-100 shadow-sm'
-                : selectionMode
-                  ? 'bg-black/35 border-white/85 text-transparent opacity-100 hover:bg-black/55'
-                  : 'bg-black/35 border-white/80 text-transparent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/55'
+                : 'bg-black/35 border-white/80 text-transparent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/55'
             }`}
           >
             <Check className="w-3.5 h-3.5 stroke-[3]" />

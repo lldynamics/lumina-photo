@@ -111,6 +111,33 @@ test('retained cleanup binds the displayed set and rechecks content and online c
   } finally { await original.close(); }
 });
 
+test('undo restores only the rows changed by one trash operation and refuses a later deletion of the same id', async t => {
+  const {root,db,app,post,register} = await fixture(t);
+  const lib = path.join(root,'library');
+  for (const name of ['a.jpg','b.jpg','c.jpg']) await createPhoto(path.join(lib,name));
+  await register(lib);
+  const [a,b,c] = db.prepare('SELECT id FROM media ORDER BY id').all().map(r=>Number(r.id));
+  const batch = '/api/media/batch';
+  const trash = (mediaIds:number[]) => post(batch,{mediaIds,action:'trash'});
+  const deleted = () => db.prepare('SELECT id FROM media WHERE deleted_at IS NOT NULL ORDER BY id').all().map(r=>r.id);
+  await trash([a]);
+  const second = await trash([a,b]);
+  assert.equal(second.affected,1);
+  assert.deepEqual(second.trashUndo?.mediaIds,[b]);
+  const undo = (proof:object) => app.inject({method:'POST',url:batch,payload:{action:'undoTrash',...proof}});
+  assert.equal((await undo(second.trashUndo)).json().affected,1);
+  assert.deepEqual(deleted(),[a]);
+  const third = await trash([b,c]);
+  const date = db.prepare('SELECT deleted_at FROM media WHERE id=?').get(c)!.deleted_at;
+  await post(batch,{mediaIds:[c],action:'restore'});
+  await trash([c]);
+  db.prepare('UPDATE media SET deleted_at=? WHERE id=?').run(date,c);
+  assert.equal((await undo(third.trashUndo)).statusCode,409);
+  assert.deepEqual(deleted(),[a,b,c]);
+  assert.equal((await undo({...third.trashUndo,mediaIds:[a]})).statusCode,409);
+  assert.equal((await undo({mediaIds:[a]})).statusCode,400);
+});
+
 test('an adjustment follows verified moves and external renames with a new incremental sync revision', async t => {
   const {root,db,app,post,register,scanner} = await fixture(t);
   const lib = path.join(root,'library');

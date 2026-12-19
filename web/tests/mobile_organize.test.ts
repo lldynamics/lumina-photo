@@ -7,6 +7,7 @@ import type { FlatFolderOption } from '../src/lib/folderTree';
 import {
   clampPanOffset,
   computeFocalZoomPan,
+  completeSelectionRange,
   expandSelectionRange,
   isDoubleTap,
   loadRecentFolderKeys,
@@ -264,6 +265,18 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
     assert.deepEqual(expandSelectionRange(ordered, new Set([30])), []);
     assert.deepEqual(expandSelectionRange(ordered, new Set([10, 20, 60])), [10, 20, 30, 40, 50, 60]);
     assert.deepEqual(expandSelectionRange([], new Set([1, 2])), []);
+  });
+
+  it('uses the server order across omitted pages and rejects stale or cancelled ranges', async () => {
+    const full = Array.from({length:512},(_,i)=>i+1);
+    const loaded = [...full.slice(0,128),...full.slice(384)];
+    const selection = new Set([121,397]);
+    const ctrl = new AbortController();
+    const range = await completeSelectionRange(loaded,selection,ctrl.signal,async () => full);
+    assert.deepEqual(range,full.slice(120,397));
+    assert.equal(range.length,277);
+    await assert.rejects(completeSelectionRange(loaded,selection,ctrl.signal,async()=>full.slice(0,396)),/变化/);
+    await assert.rejects(completeSelectionRange(loaded,selection,ctrl.signal,async()=>{ctrl.abort();return full;}),{name:'AbortError'});
   });
 
   it('serves cold-start hits from persistent thumb store, blocks locked-session writes, and wipes on clearAll/scope switch', async () => {

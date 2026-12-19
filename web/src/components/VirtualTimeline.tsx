@@ -9,6 +9,7 @@ import React, {
 import { Film } from 'lucide-react';
 import { api, ApiHttpError, buildFilterQuery } from '../lib/api';
 import { computeJustifiedLayout } from '../lib/justifiedLayout';
+import type { SelectionOrderLoader } from '../lib/mobileOrganize';
 import type { TimelineGranularity } from '../lib/preferences';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import {
@@ -92,7 +93,7 @@ export interface VirtualTimelineProps {
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
   onBucketsLoaded?: (buckets: TimelineBucket[], filter: MediaFilterParams, groupBy: 'month' | 'day') => void;
   onLoadedItemsChange?: (items: MediaItem[]) => void;
-  onOrderedIdsChange?: (ids: ArrayLike<number>) => void;
+  onOrderedIdsChange?: (ids: ArrayLike<number>, load?: SelectionOrderLoader) => void;
   onTotalCountChange?: (total: number) => void;
   initialAnchor?: ViewportAnchor | null;
   onAnchorChange?: (anchor: ViewportAnchor | null) => void;
@@ -1080,14 +1081,33 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   const orderedLoadedItemsRef = useRef(orderedLoadedItems);
   orderedLoadedItemsRef.current = orderedLoadedItems;
 
+  const loadSelectionOrder = useCallback<SelectionOrderLoader>(async (signal,selected) => {
+    const known = orderedLoadedItemsRef.current.filter(item => selected.has(item.id));
+    const keys = new Set(known.map(item => timelineGroupKey(item,apiGroupBy)));
+    const endpoints = buckets.filter(bucket => keys.has(bucket.bucket));
+    // Endpoints can outlive cached pages. Ask for the whole order if one of
+    // their buckets is no longer known, otherwise only fetch the span.
+    const span = known.length === selected.size && endpoints.length && endpoints.length === keys.size
+      ? buckets.slice(buckets.indexOf(endpoints[0]),buckets.indexOf(endpoints[endpoints.length-1])+1)
+      : buckets;
+    if (!span.length || committedFilterKeyRef.current !== filterKey) throw new Error('时间线正在刷新，请稍后再试');
+    const result = await api.getTimelineSelection(filterRef.current,[span[0].bucket,span[span.length-1].bucket],signal,apiGroupBy);
+    if (result.buckets.length !== span.length || result.buckets.some((page,i) =>
+      page.bucket !== span[i].bucket || page.ids.length !== span[i].count)) {
+      throw new Error('时间线已变化，请刷新后重新选择');
+    }
+    return result.buckets.flatMap(page => page.ids);
+  },[apiGroupBy,buckets,filterKey]);
+
   useEffect(() => {
     if (shareToken || !onOrderedIdsChange) return;
     if (isFullSkeletonMode && skeleton) {
       onOrderedIdsChange(skeleton.ids);
     } else {
-      onOrderedIdsChange(orderedLoadedItems.map((it) => it.id));
+      onOrderedIdsChange(orderedLoadedItems.map((it) => it.id),staticItems ? undefined : loadSelectionOrder);
     }
-  }, [shareToken, onOrderedIdsChange, isFullSkeletonMode, skeleton, orderedLoadedItems]);
+  }, [shareToken, onOrderedIdsChange, isFullSkeletonMode, skeleton, orderedLoadedItems,staticItems,loadSelectionOrder]);
+  useEffect(() => () => onOrderedIdsChange?.([]),[onOrderedIdsChange]);
 
   const handleSelectTile = useCallback(
     (id: number, shiftKey: boolean) => {

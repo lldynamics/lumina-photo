@@ -103,13 +103,30 @@ const MainAlbumGate = () => {
           </SelectionProvider>
         </NavigationProvider>
       )}
-      {catalog.toast && (
+      {catalog.toastState && (
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none fixed bottom-[calc(6.75rem+env(safe-area-inset-bottom))] lg:bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] truncate px-4 py-2 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium shadow-xl"
+          className="pointer-events-none fixed top-[calc(4rem+env(safe-area-inset-top))] lg:top-auto lg:bottom-6 inset-x-3 lg:inset-x-auto lg:left-1/2 lg:-translate-x-1/2 z-60 flex justify-center"
         >
-          {catalog.toast}
+          <div
+            className={`${catalog.toastState.action ? 'pointer-events-auto' : 'pointer-events-none'} flex items-center gap-2.5 max-w-[min(30rem,calc(100vw-1.5rem))] px-4 py-2.5 rounded-2xl bg-zinc-900/95 text-white dark:bg-zinc-100/95 dark:text-zinc-900 backdrop-blur-md text-xs font-medium shadow-xl leading-snug`}
+          >
+            <span className="line-clamp-2 break-words">{catalog.toastState.message}</span>
+            {catalog.toastState.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  const run = catalog.toastState?.action?.onClick;
+                  catalog.dismissToast();
+                  run?.();
+                }}
+                className="shrink-0 min-h-8 px-2.5 py-1 -my-1 rounded-lg bg-white/15 dark:bg-black/10 hover:bg-white/25 dark:hover:bg-black/20 text-blue-300 dark:text-blue-600 font-semibold transition-colors"
+              >
+                {catalog.toastState.action.label}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </>

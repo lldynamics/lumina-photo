@@ -87,7 +87,8 @@ type SelectionVersion = {
   contentKey: string; sourceVersion?: string; deletedAt?: string | null;
 };
 type MediaBatch = Omit<BatchActionRequest, 'action'> & {
-  action: BatchActionRequest['action'] | 'trashChecked' | 'restoreChecked';
+  action: BatchActionRequest['action'] | 'trashChecked' | 'restoreChecked' | 'undoTrash';
+  operationId?: string;
   expected?: SelectionVersion[];
 };
 
@@ -526,9 +527,24 @@ export function registerMediaRoutes(
     // Distinct actions make older servers reject a checked write instead of ignoring preconditions.
     const checked = input.action === 'trashChecked' || input.action === 'restoreChecked';
     const restoreChecked = input.action === 'restoreChecked';
-    const body = { ...input, action: checked ? (restoreChecked ? 'restore' : 'trash') : input.action };
+    const undo = input.action === 'undoTrash';
+    const body = { ...input, action: undo ? 'restore' : checked ? (restoreChecked ? 'restore' : 'trash') : input.action };
     let verifySelection: (() => void) | undefined;
-    if (checked) {
+    if (undo) {
+      const {mediaIds,operationId} = input;
+      if (!Array.isArray(mediaIds) || !mediaIds.length || new Set(mediaIds).size !== mediaIds.length ||
+          !mediaIds.every(id=>Number.isSafeInteger(id) && id>0) || typeof operationId !== 'string' ||
+          !/^[0-9a-f-]{36}$/.test(operationId) || input.expected !== undefined) {
+        return reply.code(400).send({error:'缺少本次移入回收站的记录'});
+      }
+      const selected = JSON.stringify(mediaIds);
+      const sameDeletion = db.prepare(`SELECT COUNT(*) AS n FROM trash_fingerprints t JOIN media m ON m.id=t.media_id
+        WHERE t.media_id IN (SELECT value FROM json_each(?)) AND t.operation_id=? AND m.deleted_at IS NOT NULL`);
+      verifySelection = () => {
+        if (toNumber(sameDeletion.get(selected,operationId)?.n) !== mediaIds.length) changedTrashVersion();
+      };
+      verifySelection();
+    } else if (checked) {
       const expected = input.expected;
       if (!validSelection(input.mediaIds, expected, restoreChecked)) {
         return reply.code(400).send({ error: '缺少完整的原件版本，请刷新后重新选择' });
@@ -655,7 +671,7 @@ export function registerMediaRoutes(
             if (changes) restoredIds.push(toNumber(row.id));
             else skip(row, 'changed');
           }
-          if (verifySelection && restoredIds.length !== input.expected?.length) changedTrashVersion();
+          if (verifySelection && restoredIds.length !== (undo ? requested.length : input.expected?.length)) changedTrashVersion();
           if (restoredIds.length) {
             recomputeOrganizedFlag(db, restoredIds);
             reconcilePeopleIntegrity(db);
@@ -684,11 +700,13 @@ export function registerMediaRoutes(
     if (!mediaIds) return;
 
     let affected = mediaIds.length;
+    let trashUndo: Awaited<ReturnType<typeof trashMedia>> | undefined;
     const mediaIdsJson = JSON.stringify(mediaIds);
     try {
       if (body.action === 'trash') {
         if (verifySelection && mediaIds.length !== input.expected?.length) changedTrashVersion();
-        affected = await trashMedia(db, mediaIds, nowIso, (id) => assertCurrentAccess(req, id), verifySelection, scanner.recheckDigestMismatch);
+        trashUndo = await trashMedia(db, mediaIds, nowIso, (id) => assertCurrentAccess(req, id), verifySelection, scanner.recheckDigestMismatch);
+        affected = trashUndo.mediaIds.length;
       }
       withTransaction(db, () => {
         const bulkUpdateMedia = (setClause: string, ...args: Array<string | number>) => {
@@ -769,7 +787,7 @@ export function registerMediaRoutes(
             throw Object.assign(new Error('不支持的批量操作'), { statusCode: 400 });
         }
 
-        recomputeOrganizedFlag(db, mediaIds);
+        recomputeOrganizedFlag(db, trashUndo?.mediaIds ?? mediaIds);
       });
     } catch (err) {
       return sendRouteError(reply, err);
@@ -777,10 +795,10 @@ export function registerMediaRoutes(
 
     if (body.action === 'trash') {
       invalidateFolderTreeCache();
-      ai?.removeMediaVectors(mediaIds);
+      ai?.removeMediaVectors(trashUndo?.mediaIds ?? []);
     }
 
-    return { ok: true, affected, stats: getLibraryStats(db, allowed, unlocked) };
+    return { ok: true, affected, trashUndo: affected ? trashUndo : undefined, stats: getLibraryStats(db, allowed, unlocked) };
   });
 
   app.post<{ Body: PurgeRequest }>('/api/media/purge', async (req, reply) => {

@@ -1,9 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TimelineInlineMutation } from '../components/VirtualTimeline';
-import { api } from '../lib/api';
+import { api, buildFilterQuery } from '../lib/api';
 import { batchCatalogChange } from '../lib/catalogRefresh';
 import { formatTrashRestoreResult } from '../lib/format';
-import { expandSelectionRange, recordRecentFolderKey } from '../lib/mobileOrganize';
+import { completeSelectionRange, recordRecentFolderKey, type SelectionOrderLoader } from '../lib/mobileOrganize';
 import type { BatchActionResult, BatchActionType, MediaItem } from '../lib/types';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
@@ -40,6 +40,9 @@ function useSelectionActionsController(deps: {
   const nav = useNavigation();
   const latestRef = useRef({ catalog, nav });
   latestRef.current = { catalog, nav };
+  const orderLoader = useRef<SelectionOrderLoader | undefined>(undefined);
+  const rangeRequest = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => rangeRequest.current?.abort(), [buildFilterQuery(nav.baseFilter), nav.section]);
 
   return useMemo(() => {
     const withBatchLock = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
@@ -65,6 +68,27 @@ function useSelectionActionsController(deps: {
       latestRef.current.catalog.showToast(formatTrashRestoreResult(result));
     };
 
+    const showTrashUndo = (result: BatchActionResult, message: string) => {
+      const { catalog: cat } = latestRef.current;
+      const receipt = result.trashUndo;
+      if (!receipt?.mediaIds.length) {
+        cat.showToast(result.affected ? message : '没有新的项目移入回收站');
+        return;
+      }
+      cat.showToast(message, {
+        action: { label: '撤销', onClick: () => {
+          void withBatchLock(async () => {
+            try {
+              const restored = await api.undoTrash(receipt);
+              cat.setStats(restored.stats);
+              cat.refreshCatalog('all', { updated: ['stats'] });
+              cat.showToast(formatTrashRestoreResult(restored));
+            } catch (err) { cat.showToast((err as Error).message || '撤销失败'); }
+          });
+        } },
+      });
+    };
+
     const runBatchOnIds = async (
       ids: number[], action: BatchActionType, extra?: { rating?: number; albumId?: number; tagPath?: string },
     ) => {
@@ -81,7 +105,10 @@ function useSelectionActionsController(deps: {
           }
           cat.refreshCatalog(batchCatalogChange(action), { updated: ['stats'] });
           const msg = BATCH_TOAST[action]?.(ids.length, res.affected, extra);
-          if (msg) cat.showToast(msg);
+          if (msg) {
+            if (action === 'trash') showTrashUndo(res,msg);
+            else cat.showToast(msg);
+          }
         } catch (err) {
           cat.showToast((err as Error).message || '批量操作失败');
         }
@@ -168,6 +195,8 @@ function useSelectionActionsController(deps: {
         });
       },
       handleClearSelection: () => {
+        rangeRequest.current?.abort();
+        deps.lastClickedIdRef.current = null;
         deps.setSelectedIds(new Set());
         deps.setMobileSelectMode(false);
       },
@@ -175,26 +204,27 @@ function useSelectionActionsController(deps: {
         deps.setMobileSelectMode(active);
         if (!active) deps.setSelectedIds(new Set());
       },
-      handleOrderedIdsChange: (ids: ArrayLike<number>) => {
+      handleOrderedIdsChange: (ids: ArrayLike<number>, load?: SelectionOrderLoader) => {
+        if (load !== orderLoader.current) rangeRequest.current?.abort();
         deps.orderedIdsRef.current = ids;
+        orderLoader.current = load;
       },
-      selectRangeBetweenSelection: () => {
-        const range = expandSelectionRange(deps.orderedIdsRef.current, deps.selectedIdsRef.current);
+      selectRangeBetweenSelection: () => withBatchLock(async () => {
+        const selection = deps.selectedIdsRef.current;
         const { catalog: cat } = latestRef.current;
-        if (range.length === 0) {
-          cat.showToast('请先选择区间首尾至少 2 张照片');
-          return;
-        }
-        const prevSize = deps.selectedIdsRef.current.size;
-        const next = new Set(deps.selectedIdsRef.current);
-        for (const id of range) next.add(id);
-        deps.setSelectedIds(next);
-        if (next.size > prevSize) {
-          cat.showToast(`已连选区间，共选中 ${next.size} 项`);
-        } else {
-          cat.showToast('当前选中项已是连续区间');
-        }
-      },
+        const request = new AbortController();
+        rangeRequest.current = request;
+        try {
+          const range = await completeSelectionRange(deps.orderedIdsRef.current,selection,request.signal,orderLoader.current);
+          if (request.signal.aborted || selection !== deps.selectedIdsRef.current) return;
+          if (!range.length) { cat.showToast('请先选择区间首尾至少 2 张照片'); return; }
+          const next = new Set(range);
+          deps.setSelectedIds(current => current === selection ? next : current);
+          cat.showToast(next.size > selection.size ? `已连选区间，共选中 ${next.size} 项` : '当前选中项已是连续区间');
+        } catch (err) {
+          if (!request.signal.aborted) cat.showToast((err as Error).message || '无法获取完整区间，已保留原选择');
+        } finally { if (rangeRequest.current === request) rangeRequest.current = null; }
+      }),
       handleLoadedItemsChange: (items: MediaItem[]) => {
         deps.loadedItemMapRef.current = new Map(items.map((it) => [it.id, it]));
       },
@@ -266,7 +296,7 @@ function useSelectionActionsController(deps: {
           const res = await api.batchMedia({ mediaIds: ids, action: 'trash' });
           cat.setStats(res.stats);
           cat.refreshCatalog('all', { updated: ['stats'] });
-          cat.showToast(toastMessage);
+          showTrashUndo(res,res.affected === ids.length ? toastMessage : `已将 ${res.affected} 项移入回收站`);
         } catch (err) { cat.showToast((err as Error).message || '移入回收站失败'); throw err; }
       },
       restoreAllTrash: async () => {
@@ -283,6 +313,8 @@ function useSelectionActionsController(deps: {
         });
       },
       clearSelectionAndCaches: () => {
+        rangeRequest.current?.abort();
+        orderLoader.current = undefined;
         deps.setSelectedIds(new Set());
         deps.setMobileSelectMode(false);
         deps.lastClickedIdRef.current = null;
@@ -319,12 +351,17 @@ export const SelectionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const mutationSeqRef = useRef(0);
   const batchBusyRef = useRef(false);
 
-  useEffect(() => {
-    setSelectedIds(new Set());
+  const scope = buildFilterQuery(nav.baseFilter);
+  useLayoutEffect(() => {
+    const empty = new Set<number>();
+    selectedIdsRef.current = empty;
+    setSelectedIds(empty);
     setMobileSelectMode(false);
     lastClickedIdRef.current = null;
+    loadedItemMapRef.current.clear();
     orderedIdsRef.current = [];
   }, [
+    scope,
     nav.section, nav.activeFolder?.libraryId, nav.activeFolder?.folderPath, nav.includeSubfolders,
     nav.activeAlbumId, nav.activePersonId, nav.activeSmartAlbumId, nav.activeTagPath,
     nav.mediaTypeFilter, nav.minRating, nav.screenshotsOnly, nav.debouncedSearch, nav.searchMode,

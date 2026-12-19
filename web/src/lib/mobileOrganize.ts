@@ -167,11 +167,24 @@ export function supportsWebFileShare(
   }
 }
 
-/**
- * Given an ordered sequence of media IDs and currently selected IDs, returns all IDs spanning
- * from the first selected item to the last selected item (inclusive).
- * Returns an empty array if fewer than 2 selected items appear in `orderedIds`.
- */
+export type SelectionOrderLoader = (signal: AbortSignal, selected: ReadonlySet<number>) => Promise<ArrayLike<number>>;
+
+export async function completeSelectionRange(
+  ordered: ArrayLike<number>, selected: ReadonlySet<number>, signal: AbortSignal, load?: SelectionOrderLoader,
+) {
+  if (selected.size < 2) return [];
+  signal.throwIfAborted();
+  const ids = load ? await load(signal,selected) : ordered;
+  signal.throwIfAborted();
+  const range = expandSelectionRange(ids,selected);
+  const found = new Set(range);
+  if (found.size !== range.length || [...selected].some(id => !found.has(id))) {
+    throw new Error('照片范围已变化，请刷新后重新选择');
+  }
+  return range;
+}
+
+/** Expand the inclusive range in a complete timeline, never just a cache of visible pages. */
 export function expandSelectionRange(
   orderedIds: ArrayLike<number>,
   selectedIds: ReadonlySet<number>,

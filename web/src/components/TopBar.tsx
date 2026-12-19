@@ -98,6 +98,7 @@ export const TopBar: React.FC = () => {
               <button
                 type="button"
                 onClick={sel.selectRangeBetweenSelection}
+                disabled={batchBusy}
                 className="px-2.5 py-1 rounded-lg text-xs font-medium bg-blue-600 text-white active:bg-blue-700"
               >
                 连选区间

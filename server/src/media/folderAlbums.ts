@@ -993,9 +993,10 @@ export async function deleteFolderAlbum(
 
   const nowIso = new Date().toISOString();
   const activeIds = active.map(row => toNumber(row.id));
-  const trashedMediaCount = await trashMedia(db, activeIds, nowIso, options.assertAccess);
+  const trashed = await trashMedia(db, activeIds, nowIso, options.assertAccess);
+  const trashedMediaCount = trashed.mediaIds.length;
   if (trashedMediaCount > 0) {
-    options.onTrashedIds?.(activeIds);
+    options.onTrashedIds?.(trashed.mediaIds);
   }
   const containsEditOriginal = createOriginalDirectoryGuard(db);
   let removedDir = false;

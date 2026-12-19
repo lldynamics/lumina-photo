@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MediaTile } from '../src/components/timeline/MediaTile';
+import { Field } from '../src/components/shared/ui';
 import { cropArea } from '../src/lib/adjustPreview';
 import { api, ApiHttpError } from '../src/lib/api';
 import { family, familyReadKey, lastSeen, markSeen, pendingItems } from '../src/lib/family';
@@ -28,6 +29,22 @@ test('single choice exposes only the open action while a multi-select tile still
   const multi = renderToStaticMarkup(createElement(MediaTile, { ...tile, selectionMode: true, isSelected: true, onSelect: () => {} }));
   assert.match(multi, /aria-pressed="true"/);
   assert.match(multi, /aria-label="选择 湖畔.jpg"/);
+  assert.equal(multi.match(/<button\b/g)?.length,1);
+  assert.equal(multi.match(/aria-label="选择 湖畔.jpg"/g)?.length,1);
+  const available = renderToStaticMarkup(createElement(MediaTile,{...tile,onSelect:()=>{}}));
+  assert.match(available,/aria-label="打开 湖畔.jpg"/);
+  assert.match(available,/aria-label="选择 湖畔.jpg"/);
+});
+
+test('fields label native controls, keep existing ids and distinguish repeated form rows', () => {
+  const form = renderToStaticMarkup(createElement('form',{},
+    ...['图标分类','媒体类型','最低评分','最近天数窗口','包含标签'].map((label,i) =>
+      createElement(Field,{key:i,label,children:createElement('select',{id:i===0?'icon':undefined})}))));
+  const labels = Array.from(form.matchAll(/<label[^>]*for="([^"]+)"/g),m=>m[1]);
+  const controls = Array.from(form.matchAll(/<select[^>]*id="([^"]+)"/g),m=>m[1]);
+  assert.equal(labels[0],'icon');
+  assert.equal(new Set(labels).size,5);
+  assert.deepEqual(controls,labels);
 });
 
 test('faces on one photo stay distinct when paging, reassigning, splitting and setting the cover', async t => {

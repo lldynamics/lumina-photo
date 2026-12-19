@@ -681,11 +681,17 @@ export interface TrashRestoreIssue {
   reason: 'offline' | 'missing' | 'system-trash' | 'changed' | 'unreadable';
 }
 
+export interface TrashUndo {
+  mediaIds: number[];
+  operationId: string;
+}
+
 export interface BatchActionResult {
   ok: boolean;
   affected: number;
   stats: LibraryStats;
   restoredIds?: number[];
+  trashUndo?: TrashUndo;
   restoreIssues?: TrashRestoreIssue[];
 }
 

@@ -348,6 +348,7 @@ export function initSchema(db: DatabaseSync): void {
     }
     addColumn('ingest_watchers', 'source_identity', 'TEXT');
     addColumn('transfer_ingest_bindings', 'request_id', 'TEXT');
+    addColumn('trash_fingerprints', 'operation_id', 'TEXT');
     addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');
     addColumn('ingest_watchers', 'poll_interval_sec', 'INTEGER NOT NULL DEFAULT 0');
     addColumn('ingest_watchers', 'retry_pending', 'INTEGER NOT NULL DEFAULT 0');

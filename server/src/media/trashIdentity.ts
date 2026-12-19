@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { statSync, type BigIntStats } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { withTransaction, toNumber } from '../db/connection.js';
@@ -153,19 +154,20 @@ export async function trashMedia(db: DatabaseSync, ids: number[], now: string, a
     const sameRoot = verifySelection && db.prepare('SELECT 1 FROM libraries WHERE id=? AND root_path=? AND root_identity IS ?');
     const mark = db.prepare(`UPDATE media SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL
       AND library_id=? AND rel_path=? AND file_size=? AND mtime_ms=? AND live_photo_rel_path IS ?`);
-    const put = db.prepare('INSERT INTO trash_fingerprints(media_id,primary_hash,motion_hash,had_motion) VALUES(?,?,?,?)');
-    let changed = 0;
+    const put = db.prepare('INSERT INTO trash_fingerprints(media_id,primary_hash,motion_hash,had_motion,operation_id) VALUES(?,?,?,?,?)');
+    const operationId = randomUUID();
+    const mediaIds: number[] = [];
     for (const {row, primary, motion, files} of snapshots) {
       assertAccess?.(row.id);
       if (sameRoot && (!sameRoot.get(row.library_id, row.root_path, row.root_identity) ||
           !rootAvailable(row.root_path, row.root_identity) ||
           files.some(file => recheckTrashRestoreFile(row.root_path, file)))) changedTrashVersion();
       if (!mark.run(now,now,row.id,row.library_id,row.rel_path,row.file_size,row.mtime_ms,row.live_photo_rel_path).changes) continue;
-      put.run(row.id,primary,motion,Number(row.live_photo_rel_path != null));
-      changed++;
+      put.run(row.id,primary,motion,Number(row.live_photo_rel_path != null),operationId);
+      mediaIds.push(row.id);
     }
-    if (verifySelection && changed !== ids.length) changedTrashVersion();
-    return changed;
+    if (verifySelection && mediaIds.length !== ids.length) changedTrashVersion();
+    return {mediaIds, operationId};
   });
 }
 

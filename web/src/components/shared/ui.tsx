@@ -118,16 +118,22 @@ export const Field: React.FC<{
   hint?: React.ReactNode;
   className?: string;
   children: React.ReactNode;
-}> = ({ label, extra, hint, className = '', children }) => (
-  <div className={`space-y-1 ${className}`}>
-    <div className="flex items-center justify-between gap-2">
-      <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">{label}</label>
-      {extra}
+}> = ({ label, extra, hint, className = '', children }) => {
+  const generated = React.useId();
+  const control = React.isValidElement<{id?:string}>(children) &&
+    (children.type === 'input' || children.type === 'select' || children.type === 'textarea') ? children : null;
+  const id = control ? control.props.id || generated : undefined;
+  return (
+    <div className={`space-y-1 ${className}`}>
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={id} className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">{label}</label>
+        {extra}
+      </div>
+      {control ? React.cloneElement(control,{id}) : children}
+      {hint && <div className="text-[11px] text-zinc-400">{hint}</div>}
     </div>
-    {children}
-    {hint && <div className="text-[11px] text-zinc-400">{hint}</div>}
-  </div>
-);
+  );
+};
 
 export const FolderSelect: React.FC<{
   options: FlatFolderOption[];

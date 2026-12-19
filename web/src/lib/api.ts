@@ -187,6 +187,8 @@ export const api = {
   getMediaDetail: (id: number, signal?: AbortSignal) => apiGet<MediaDetail>(`/api/media/${id}`, signal),
   updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}`, patch),
   batchMedia: (req: BatchActionRequest) => apiPost<BatchActionResult>('/api/media/batch', req),
+  undoTrash: (receipt: NonNullable<BatchActionResult['trashUndo']>) =>
+    apiPost<BatchActionResult>('/api/media/batch', { ...receipt, action:'undoTrash' }),
   batchDate: (req: BatchDateRequest) => apiPost<{ ok: boolean; affected: number }>('/api/media/batch-date', req),
   rotateMedia: (id: number, angle: 90 | 180 | 270) => apiPost<RotateMediaResult>(`/api/media/${id}/rotate`, { angle }),
   transformMedia: (id: number, payload: PhotoTransformRequest) => apiPost<PhotoTransformResult>(`/api/media/${id}/transform`, payload),

@@ -9,6 +9,17 @@ import {
 } from '../lib/preferences';
 import { createAppContext } from './createAppContext';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastState {
+  id: number;
+  message: string;
+  action?: ToastAction;
+}
+
 function useCatalogController() {
   const [sharedPreferences, setSharedPreferences] = useState<UserPreferences>(() => loadUserPreferences());
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(
@@ -50,7 +61,8 @@ function useCatalogController() {
   );
 
   const [privacyRefreshNonce, setPrivacyRefreshNonce] = useState(0);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<ToastState | null>(null);
+  const toastSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
@@ -61,13 +73,17 @@ function useCatalogController() {
   latestRef.current = { mapOwner, savedMapPreferences, darkMode };
 
   const actions = useMemo(() => {
-    const showToast = (msg: string) => {
-      setToast(msg);
+    const showToast = (msg: string, options?: { action?: ToastAction; durationMs?: number }) => {
+      toastSeqRef.current += 1;
+      const id = toastSeqRef.current;
+      const next: ToastState = { id, message: msg, action: options?.action };
+      setToastState(next);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      const durationMs = options?.durationMs ?? (options?.action ? 5500 : 3500);
       toastTimerRef.current = window.setTimeout(() => {
-        setToast((cur) => (cur === msg ? null : cur));
+        setToastState((cur) => (cur?.id === id ? null : cur));
         toastTimerRef.current = null;
-      }, 3500);
+      }, durationMs);
     };
 
     const updatePreferences = (patch: Partial<UserPreferences>) => {
@@ -96,7 +112,13 @@ function useCatalogController() {
 
     return {
       triggerReload,
-      dismissToast: () => setToast(null),
+      dismissToast: () => {
+        if (toastTimerRef.current !== null) {
+          window.clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = null;
+        }
+        setToastState(null);
+      },
       bumpPrivacyRefresh: () => setPrivacyRefreshNonce((n) => n + 1),
       showToast,
       updatePreferences,
@@ -133,9 +155,9 @@ function useCatalogController() {
 
   return useMemo(() => ({
     ...realtime, ...actions,
-    reloadToken, privacyRefreshNonce, preferences, darkMode, toast,
+    reloadToken, privacyRefreshNonce, preferences, darkMode, toast: toastState?.message ?? null, toastState,
     userRole: perms.userRole, canEdit: perms.canEdit, isAdmin: perms.isGlobalAdmin, canShareAlbum: perms.canShareAlbum,
-  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toast, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
+  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toastState, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
 }
 
 const [CatalogCtx, useCatalog] = createAppContext<ReturnType<typeof useCatalogController>>('useCatalog');

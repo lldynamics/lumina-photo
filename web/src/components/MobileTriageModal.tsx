@@ -16,7 +16,7 @@ import {
 } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { observeViewportChanges } from '../lib/viewport';
-import type { BatchActionType, LibraryFolderTree, MediaFilterParams, MediaItem, TimelineBucket } from '../lib/types';
+import type { BatchActionType, LibraryFolderTree, MediaFilterParams, MediaItem, TimelineBucket, TrashUndo } from '../lib/types';
 import { FolderTargetPickerContent } from './shared/SelectionPickers';
 
 interface MobileTriageModalProps {
@@ -37,7 +37,7 @@ interface MobileTriageModalProps {
 type UndoEntry =
   | { kind: 'organize'; item: MediaItem }
   | { kind: 'favorite'; item: MediaItem; prevFavorite: boolean }
-  | { kind: 'trash'; item: MediaItem }
+  | { kind: 'trash'; item: MediaItem; receipt?: TrashUndo }
   | { kind: 'rate'; item: MediaItem; prevRating: number }
   | { kind: 'skip'; item: MediaItem };
 
@@ -236,11 +236,14 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setBusy(true);
     if (action === 'rate') setRatingOpen(false);
     try {
-      await api.batchMedia({ mediaIds: [currentItem.id], action, rating: extra?.rating });
+      const result = await api.batchMedia({ mediaIds: [currentItem.id], action, rating: extra?.rating });
       mutatedRef.current = true;
-      pushUndo(undoEntry);
+      if (undoEntry.kind === 'trash') {
+        if (result.trashUndo) pushUndo({...undoEntry,receipt:result.trashUndo});
+        else if (!result.affected) onNotify('这张照片已经移入回收站');
+      } else pushUndo(undoEntry);
       setProcessedCount((c) => c + 1);
-      if (extra?.isTrash) setTrashedCount((c) => c + 1);
+      if (extra?.isTrash) setTrashedCount((c) => c + result.affected);
       advanceQueue();
     } catch (err) {
       onNotify((err as Error).message || failMsg);
@@ -277,7 +280,11 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setBusy(true);
     try {
       const undoMap: Record<Exclude<UndoEntry['kind'], 'skip'>, () => Promise<unknown>> = {
-        trash: () => api.batchMedia({ mediaIds: [last.item.id], action: 'restore' }).then(() => setTrashedCount((c) => Math.max(0, c - 1))),
+        trash: async () => {
+          if (last.kind !== 'trash' || !last.receipt) throw new Error('缺少本次删除记录，请在回收站确认');
+          await api.undoTrash(last.receipt);
+          setTrashedCount((c) => Math.max(0, c - 1));
+        },
         organize: () => api.batchMedia({ mediaIds: [last.item.id], action: 'unmarkOrganized' }),
         favorite: () => api.batchMedia({ mediaIds: [last.item.id], action: (last as Extract<UndoEntry, { kind: 'favorite' }>).prevFavorite ? 'favorite' : 'unfavorite' }),
         rate: () => api.batchMedia({ mediaIds: [last.item.id], action: 'rate', rating: (last as Extract<UndoEntry, { kind: 'rate' }>).prevRating }),
