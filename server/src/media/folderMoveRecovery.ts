@@ -8,7 +8,8 @@ import { atomicFileOps } from './atomicFile.js';
 
 const active = new Set<string>();
 
-export function folderMoveJournal(db: DatabaseSync, src: string, dest: string, sourceId: number, targetId: number) {
+type CopyObserver = (relative: string, stat: import('node:fs').BigIntStats, hash?: string) => void;
+export function folderMoveJournal(db: DatabaseSync, src: string, dest: string, sourceId: number, targetId: number, onCopy?: CopyObserver) {
   const id = randomUUID();
   let started = false;
   function finish(clean: boolean) {
@@ -32,7 +33,7 @@ export function folderMoveJournal(db: DatabaseSync, src: string, dest: string, s
     async copied(original: string, copy: string) {
       const identity = rootIdentity(copy);
       if (!identity) throw new Error('无法确认已复制的相册目录');
-      const [source, target] = await Promise.all([fingerprintTree(original), fingerprintTree(copy, true)]);
+      const [source, target] = await Promise.all([fingerprintTree(original), fingerprintTree(copy, true, onCopy)]);
       if (source.files !== target.files) throw new Error('目标相册内容与原件不符，已停止移动');
       db.prepare('UPDATE folder_move_journal SET copy_id=?,source_digest=?,copy_digest=? WHERE id=?')
         .run(identity,source.digest,target.digest,id);
@@ -59,7 +60,7 @@ const statEntry = (file: string) => fs.lstat(file).catch((err: NodeJS.ErrnoExcep
 
 // exFAT represents native macOS attributes in paired AppleDouble files. Compare normal
 // payloads across volumes and retain a separate exact inventory for each side of a recovery.
-async function fingerprintTree(dir: string, syncData = false) {
+async function fingerprintTree(dir: string, syncData = false, onCopy?: CopyObserver) {
   const files = createHash('sha256'), auxiliary = createHash('sha256');
   async function walk(base: string, relative: string) {
     const before = await fs.lstat(base, {bigint:true});
@@ -75,12 +76,14 @@ async function fingerprintTree(dir: string, syncData = false) {
         files.update(JSON.stringify([rel,'link',await fs.readlink(file)]) + '\n');
       } else if (stat.isFile()) {
         const appleDouble = name.startsWith('._') && siblings.has(name.slice(2)) && await isAppleDoubleFile(file);
-        const {hash} = await fileIdentity(file, syncData);
+        const { hash, stat: verified } = await fileIdentity(file, syncData);
+        onCopy?.(rel, verified, hash);
         (appleDouble ? auxiliary : files).update(JSON.stringify([rel,'file',hash]) + '\n');
       } else throw new Error('相册内有无法校验的文件 ' + rel);
     }
     if (syncData) await syncDirectory(base);
     const after = await fs.lstat(base, {bigint:true});
+    if (relative) onCopy?.(relative, after);
     if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs) {
       throw new Error('相册目录在校验期间发生变化');
     }

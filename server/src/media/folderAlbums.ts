@@ -1,5 +1,7 @@
 import { snapshotPrimaryHash } from '../db/restoreIdentity.js';
-import { COMPLETE_QUICK_HASH_MAX_BYTES, fileMtimeMs, fileRevision, isAppleDoubleFile } from './hash.js';
+import { mobileMoveBinder } from '../db/mobileVersion.js';
+import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from '../db/privacyCaseFold.js';
+import { fileMtimeMs, fileRevision, isAppleDoubleFile } from './hash.js';
 import { folderMoveJournal } from './folderMoveRecovery.js';
 import { trashMedia } from './trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from './libraryRoots.js';
@@ -734,12 +736,25 @@ async function relocateFolder(
   checkTarget();
   const sourceCi = isCaseInsensitiveDirectory(from.rootPath);
   const srcMatchCond = sourceCi ? ciCondition : condition;
-  const journal = folderMoveJournal(db, src, dest, sourceId, targetId);
+  const normalize = sourceCi ? privacyCaseFold : privacyExactPath;
+  const copied = new Map<string, { key: string; revision: string; mtime: number; hash?: string }>();
+  const originalDirs = new Set<string>();
+  const journal = folderMoveJournal(db, src, dest, sourceId, targetId, (rel, st, hash) => {
+    // Reuse the verified target inventory instead of rereading a large tree
+    // synchronously in the catalog transaction.
+    copied.set(normalize(rel), { key: `${st.dev}:${st.ino}`, revision: fileRevision(st), mtime: Math.round(fileMtimeMs(st)), hash });
+  });
   const copiedHashes: Array<{ id: number; relPath: string; quickHash: string; mtime: number; hash: string }> = [];
   const captureSourceHashes = async () => {
     const originals = db.prepare(`SELECT m.*,l.root_path,l.root_identity FROM media m JOIN libraries l ON l.id=m.library_id
       WHERE library_id=? AND ${srcMatchCond} AND deleted_at IS NULL AND full_hash IS NULL
-      AND quick_hash IS NOT NULL AND file_size>?`).all(sourceId, source, source, COMPLETE_QUICK_HASH_MAX_BYTES);
+      AND quick_hash IS NOT NULL`).all(sourceId, source, source);
+    const dirs = db.prepare(`SELECT rel_dir,revision FROM superseded_edits WHERE library_id=? AND ${srcMatchCond.replaceAll('folder_path','rel_dir')}`)
+      .all(sourceId,source,source);
+    for (const dir of dirs) {
+      const entry = await fsPromises.lstat(resolveSafeMediaPath(from.rootPath, String(dir.rel_dir)), { bigint: true }).catch(() => null);
+      if (entry?.isDirectory() && fileRevision(entry) === dir.revision) originalDirs.add(String(dir.rel_dir));
+    }
     for (const row of originals) {
       const hash = await snapshotPrimaryHash(row);
       if (hash) copiedHashes.push({ id: toNumber(row.id), relPath: String(row.rel_path),
@@ -759,6 +774,31 @@ async function relocateFolder(
         .all(sourceId, source, source).map(row => toNumber(row.id));
       const now = new Date().toISOString();
       const prefix = source + '/';
+      if (copiedFrom) {
+        const media = db.prepare(`SELECT m.id,m.rel_path,m.full_hash,m.live_photo_rel_path,lf.motion_hash
+          FROM media m LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+          WHERE m.library_id=? AND ${srcMatchCond}`).all(sourceId,source,source);
+        const refresh = db.prepare('UPDATE media SET indexed_file_key=?,indexed_file_revision=?,mtime_ms=COALESCE(?,mtime_ms) WHERE id=?');
+        const refreshLive = db.prepare('UPDATE live_fingerprints SET mtime_ms=COALESCE(?,mtime_ms),file_revision=? WHERE media_id=?');
+        const bindMobile = mobileMoveBinder(db);
+        for (const row of media) {
+          const destination = copied.get(normalize(replaceFolderPrefix(String(row.rel_path), '', source)));
+          const verified = destination?.hash && destination.hash === row.full_hash ? destination : undefined;
+          const liveDest = row.live_photo_rel_path ? copied.get(normalize(replaceFolderPrefix(String(row.live_photo_rel_path), '', source))) : undefined;
+          const liveVerified = liveDest?.hash && liveDest.hash === row.motion_hash ? liveDest : undefined;
+          const restoreMobile = bindMobile(toNumber(row.id),verified?.hash,liveVerified?.hash);
+          refresh.run(verified?.key ?? null, verified?.revision ?? null, verified?.mtime ?? null, row.id);
+          if (row.live_photo_rel_path && row.motion_hash) {
+            refreshLive.run(liveVerified?.mtime ?? null, liveVerified?.revision ?? null, row.id);
+          }
+          restoreMobile?.();
+        }
+        const updateDir = db.prepare('UPDATE superseded_edits SET revision=? WHERE library_id=? AND rel_dir=?');
+        for (const dir of originalDirs) {
+          const destination = copied.get(normalize(replaceFolderPrefix(dir, '', source)));
+          if (destination && !destination.hash) updateDir.run(destination.revision, sourceId, dir);
+        }
+      }
       const livePrefixExpr = sourceCi
         ? 'instr(lumina_privacy_fold(live_photo_rel_path), lumina_privacy_fold(?))=1'
         : 'instr(live_photo_rel_path, ?)=1';
@@ -1472,6 +1512,7 @@ export async function moveOrCopyMediaToFolder(
             const nowIso = new Date().toISOString();
             withTransaction(db, () => {
               checkAccess();
+              const restoreMobile = mobileMoveBinder(db)(id,indexedHash,verifiedHashes[1]);
               const update = updateMovedStmt.run(
                 targetLibraryId,
                 targetFolderPath,
@@ -1491,6 +1532,7 @@ export async function moveOrCopyMediaToFolder(
                   'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms) VALUES (?, ?, ?)',
                 ).run(id, verifiedHashes[1], Math.round(liveStat.mtimeMs));
               }
+              restoreMobile?.();
               clearDeletedFoldersForActiveWrite(db, targetLibraryId, targetFolderPath);
               syncMediaFts(db, id);
             });

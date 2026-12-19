@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,8 @@ import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
+import { atomicFileOps } from '../src/media/atomicFile.js';
+import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
 after(async () => { await exiftool.end(); });
@@ -61,6 +64,92 @@ async function createPhoto(file: string) {
   await fs.writeFile(file, bytes);
   return bytes;
 }
+
+test('an adjustment follows verified moves and external renames with a new incremental sync revision', async t => {
+  const {root,db,app,post,register,scanner} = await fixture(t);
+  const lib = path.join(root,'library');
+  await createPhoto(path.join(lib,'move.jpg'));
+  await fs.mkdir(path.join(lib,'dest'));
+  const libraryId = await register(lib);
+  const item = db.prepare('SELECT id,mtime_ms,file_size FROM media').get()!;
+  const payload = JSON.stringify({turn:0,exposure:1.5,x:0.5,y:0.5,crop:1,ratio:'原比例',filter:'原色'});
+  const sync = await post('/api/mobile/sync',{changes:[{
+    kind:'adjust',item:item.id,revision:0,mtime:item.mtime_ms,bytes:item.file_size,payload,
+  }]});
+  let revision = sync.result[0].revision;
+  const check = async () => {
+    const result = (await app.inject('/api/mobile/sync?after='+revision)).json();
+    assert.equal(result.changes.length,1);
+    assert.equal(result.changes[0].payload,payload);
+    assert.equal(result.changes[0].item,item.id);
+    assert.ok(result.changes[0].revision > revision);
+    revision = result.changes[0].revision;
+  };
+  const moved = await post('/api/media/move-to-folder',{mediaIds:[item.id],targetLibraryId:libraryId,targetFolderPath:'dest',mode:'move'});
+  assert.equal(moved.movedCount,1);
+  await check();
+  await fs.rename(path.join(lib,'dest','move.jpg'),path.join(lib,'new.jpg'));
+  await scanner.queueLibraryScan(libraryId);
+  await check();
+  await sharp({create:{width:48,height:32,channels:3,background:'blue'}}).jpeg().toFile(path.join(lib,'new.jpg'));
+  await scanner.queueLibraryScan(libraryId);
+  assert.deepEqual((await app.inject('/api/mobile/sync')).json().changes,[]);
+});
+
+test('a paired adjustment survives device number changes and a cross-volume folder copy but rejects changed motion', {
+  skip:process.platform==='win32',
+}, async t => {
+  const {root,db,app,post,register,scanner} = await fixture(t);
+  const lib = path.join(root,'library'), target = path.join(root,'target');
+  const album = path.join(lib,'pair');
+  await createPhoto(path.join(album,'still.jpg'));
+  execFileSync(FFMPEG_BIN,['-v','error','-f','lavfi','-i','color=red:s=160x120:d=1','-c:v','libx264',path.join(album,'still.mov')]);
+  await fs.mkdir(target);
+  const libraryId = await register(lib), targetLibraryId = await register(target);
+  const item = db.prepare('SELECT id,mtime_ms,file_size,live_photo_rel_path FROM media').get()!;
+  assert.equal(item.live_photo_rel_path,'pair/still.mov');
+  // Store the adjustment against the original device number. Both file
+  // revisions will be refreshed when that volume is mounted again.
+  db.exec(`UPDATE media SET indexed_file_key='999999999'||substr(indexed_file_key,instr(indexed_file_key,':')),
+    indexed_file_revision='999999999'||substr(indexed_file_revision,instr(indexed_file_revision,'/')), full_hash=NULL;
+    UPDATE live_fingerprints SET file_revision='999999999'||substr(file_revision,instr(file_revision,'/'))`);
+  const payload = JSON.stringify({turn:1,exposure:0,x:0.5,y:0.5,crop:1,ratio:'原比例',filter:'原色'});
+  const sync = await post('/api/mobile/sync',{changes:[{
+    kind:'adjust',item:item.id,revision:0,mtime:item.mtime_ms,bytes:item.file_size,payload,
+  }]});
+  let revision = sync.result[0].revision;
+  const read = async (after: number) => (await app.inject('/api/mobile/sync?after='+after)).json().changes;
+  const check = async () => {
+    const all = await read(0), incremental = await read(revision);
+    assert.equal(all.length,1);
+    assert.equal(all[0].payload,payload);
+    assert.equal(all[0].item,item.id);
+    assert.deepEqual(incremental,all);
+    revision = all[0].revision;
+  };
+  await scanner.queueLibraryScan(libraryId);
+  await check();
+  const original = atomicFileOps.renameNoReplace;
+  let attempts = 0;
+  t.mock.method(atomicFileOps,'renameNoReplace',async (from:string,to:string) => {
+    if (path.basename(from)==='pair' && path.basename(to)==='pair') {
+      attempts++;
+      throw Object.assign(new Error('test cross-device move'),{code:'EXDEV'});
+    }
+    return original(from,to);
+  });
+  await post('/api/folder-albums/move-folder',{libraryId,folderPath:'pair',targetLibraryId,targetParentPath:''});
+  assert.equal(attempts,1);
+  await check();
+  const movie = path.join(target,'pair','still.mov');
+  const bytes = await fs.readFile(movie);
+  const stat = await fs.stat(movie);
+  bytes[bytes.length - 1] ^= 1;
+  await fs.writeFile(movie,bytes);
+  await fs.utimes(movie,stat.atime,stat.mtime);
+  await scanner.queueLibraryScan(targetLibraryId);
+  assert.deepEqual(await read(0),[]);
+});
 
 test('normal storage cleanup preserves an editable master through individual and whole-folder moves', async (t) => {
   const { root, db, app, post, register } = await fixture(t);

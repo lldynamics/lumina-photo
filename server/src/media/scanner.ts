@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { watch } from 'chokidar';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { mobileMoveBinder } from '../db/mobileVersion.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from '../services/diskSpace.js';
 import { insertMediaRecord, reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
 import type { ScanProgressEvent } from '../types.js';
@@ -1149,8 +1150,12 @@ export class ScanManager extends EventEmitter {
     const trashProof = this.db.prepare('SELECT primary_hash,motion_hash,primary_stamp,motion_stamp FROM trash_fingerprints WHERE media_id=?');
     const pendingPairs: PendingLivePair[] = [];
     const updateExistingMetaStmt = this.db.prepare(
-      'UPDATE media SET indexed_file_key=?, indexed_file_revision=?, mtime_ms=?, live_photo_rel_path=?, live_photo_size=?, updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL',
+      `UPDATE media SET indexed_file_key=?, indexed_file_revision=?, mtime_ms=?, live_photo_rel_path=?, live_photo_size=?,
+        full_hash=COALESCE(full_hash,?), updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL`,
     );
+    const hasMobile = this.db.prepare('SELECT 1 FROM mobile_state WHERE item=? LIMIT 1');
+    const bindMobile = mobileMoveBinder(this.db);
+    const refreshMotion = this.db.prepare('UPDATE live_fingerprints SET file_revision=?, mtime_ms=? WHERE media_id=? AND motion_hash=?');
     const deleteLiveFpStmt = this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?');
     const pendingMetaUpdates: Array<{
       fileKey: string;
@@ -1162,27 +1167,36 @@ export class ScanManager extends EventEmitter {
       relPath: string;
       prevUpdatedAt: string;
       clearLiveFp: boolean;
+      mobileHash: string | null;
+      motionHash?: string;
+      motionRevision?: string;
+      motionMtime?: number;
     }> = [];
     const flushMetaUpdates = () => {
       if (pendingMetaUpdates.length === 0 || !stillMounted()) return;
       const nowIso = new Date().toISOString();
       withTransaction(this.db, () => {
         for (const u of pendingMetaUpdates) {
+          const restoreMobile = bindMobile(u.id,u.mobileHash,u.motionHash);
           const res = updateExistingMetaStmt.run(
             u.fileKey,
             u.revision,
             u.mtimeMs,
             u.livePhotoRelPath,
             u.livePhotoSize,
+            u.mobileHash,
             nowIso,
             u.id,
             libraryId,
             u.relPath,
             u.prevUpdatedAt,
           );
-          if (u.clearLiveFp && toNumber(res.changes) > 0) {
-            deleteLiveFpStmt.run(u.id);
+          if (!res.changes) continue;
+          if (u.clearLiveFp) deleteLiveFpStmt.run(u.id);
+          if (restoreMobile && u.motionHash && u.motionRevision && u.motionMtime !== undefined) {
+            refreshMotion.run(u.motionRevision,u.motionMtime,u.id,u.motionHash);
           }
+          restoreMobile?.();
         }
       });
       this.state.updatedFiles += pendingMetaUpdates.length;
@@ -1236,7 +1250,11 @@ export class ScanManager extends EventEmitter {
               !samePrimary &&
               prev.fileRevision !== null &&
               fileRevisionIgnoringDev(prev.fileRevision) === fileRevisionIgnoringDev(revision);
-            if (devOnlyChanged) {
+            const refreshMobile = prev.fileRevision !== null &&
+              (prev.fileRevision !== revision || (!!f.motionRevision && f.motionRevision !== prev.motionRevision)) &&
+              Boolean(hasMobile.get(prev.id));
+            let mobileHash: string | null = null;
+            if (devOnlyChanged && !(prev.fullHash && refreshMobile)) {
               samePrimary = prev.quickHash
                 ? (await computeQuickHash(f.absPath, prev.fileSize).catch(() => null)) === prev.quickHash
                 : true;
@@ -1250,6 +1268,17 @@ export class ScanManager extends EventEmitter {
               (Number(f.stat.size) <= COMPLETE_QUICK_HASH_MAX_BYTES || (reconnect && prev.mtimeMs === mtimeMs))
             ) {
               samePrimary = await computeQuickHash(f.absPath, Number(f.stat.size)).catch(() => null) === prev.quickHash;
+            }
+            // An unchanged indexed file or a verified remount may acquire a
+            // new device number. A sampled hash by itself is insufficient to
+            // carry an adjustment onto a different large file.
+            if (samePrimary && refreshMobile && (prev.livePhotoRelPath === null
+              ? !f.livePhotoRelPath : !!f.motionHash && prev.motionHash === f.motionHash)) {
+              if (prev.fullHash) mobileHash = prev.fullHash;
+              else if (prev.fileRevision === revision || (prev.quickHash && (devOnlyChanged || prev.fileSize <= COMPLETE_QUICK_HASH_MAX_BYTES))) {
+                const verified = await fileIdentity(f.absPath).catch(() => null);
+                if (verified && fileRevision(verified.stat) === revision) mobileHash = verified.hash;
+              }
             }
             if (samePrimary && prev.fileRevision !== revision) {
               const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
@@ -1276,8 +1305,12 @@ export class ScanManager extends EventEmitter {
                 f.livePhotoSize = prev.livePhotoSize;
               }
               if (prev.legacyDateCheck) legacyDates.push({ id: prev.id, file: f });
-              if (prev.fileRevision !== revision || prev.fileKey !== fileKey || prev.livePhotoRelPath !== f.livePhotoRelPath || prev.livePhotoSize !== f.livePhotoSize || prev.mtimeMs !== mtimeMs) {
+              if (mobileHash || prev.fileRevision !== revision || prev.fileKey !== fileKey || prev.livePhotoRelPath !== f.livePhotoRelPath || prev.livePhotoSize !== f.livePhotoSize || prev.mtimeMs !== mtimeMs) {
                 pendingMetaUpdates.push({
+                  mobileHash,
+                  motionHash:f.motionHash,
+                  motionRevision:f.motionRevision,
+                  motionMtime:f.motionMtime,
                   fileKey,
                   revision,
                   mtimeMs,
@@ -1416,6 +1449,7 @@ export class ScanManager extends EventEmitter {
       );
       if (this.stopping) return;
       const moves = new Map<number, { file: PairedDiscoveredFile; occupant: number | null; hash: string }>();
+      const deferredDestinations = new Set<string>();
       for (const vm of verifiedMoves) {
         if (vm) moves.set(vm.id, { file: vm.file, occupant: vm.occupant, hash: vm.hash });
       }
@@ -1449,11 +1483,33 @@ export class ScanManager extends EventEmitter {
         const moveEntries = [...moves.entries()];
         const moveStats = await mapWithConcurrency(moveEntries, 16, async ([id, entry]) => {
           const st = await fsPromises.lstat(entry.file.absPath, { bigint: true }).catch(() => null);
+          if (entry.file.livePhotoRelPath) {
+            const movie = resolveSafeMediaPath(rootPath,entry.file.livePhotoRelPath);
+            const live = await fsPromises.lstat(movie,{bigint:true}).catch(() => null);
+            if (!live?.isFile() || fileRevision(live) !== entry.file.motionRevision) return null;
+          }
           return st?.isFile() && fileRevision(st) === fileRevision(entry.file.stat) ? id : null;
         });
         const intactIds = new Set(moveStats.filter((id): id is number => id !== null));
-        for (const [id] of moveEntries) {
-          if (!intactIds.has(id)) moves.delete(id);
+        // Curation writes also advance updated_at. Compare the file identity
+        // instead, so an edit to notes, stars or favorites survives a rename.
+        const sourceUnchanged = this.db.prepare(`SELECT 1 FROM media m
+          LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+          WHERE m.id=? AND m.library_id=? AND m.rel_path=? AND m.deleted_at IS NULL
+            AND m.indexed_file_key IS ? AND m.indexed_file_revision IS ?
+            AND m.file_size=? AND m.mtime_ms=? AND m.quick_hash IS ?
+            AND (m.full_hash IS ? OR m.full_hash=?) AND m.live_split=?
+            AND m.live_photo_rel_path IS ? AND m.live_photo_size IS ?
+            AND lf.motion_hash IS ? AND lf.file_revision IS ?`);
+        const owner = this.db.prepare('SELECT id FROM media WHERE library_id=? AND rel_path=?');
+        for (const [id, move] of moveEntries) {
+          const previous = existingRowsById.get(id)!;
+          const current = owner.get(libraryId, move.file.relPath);
+          if (!intactIds.has(id) || !sourceUnchanged.get(id, libraryId, previous.relPath,
+            previous.fileKey,previous.fileRevision,previous.fileSize,previous.mtimeMs,previous.quickHash,
+            previous.fullHash,move.hash,Number(previous.liveSplit),previous.livePhotoRelPath,previous.livePhotoSize,
+            previous.motionHash,previous.motionRevision)
+            || (current ? toNumber(current.id) : null) !== move.occupant) moves.delete(id);
         }
         let pruned;
         do {
@@ -1465,9 +1521,18 @@ export class ScanManager extends EventEmitter {
             }
           }
         } while (pruned);
+        for (const [id, move] of moveEntries) {
+          if (moves.has(id)) continue;
+          // An identity changed after discovery. Do not insert a second row
+          // or mark the source missing while waiting for the next disk walk.
+          deferredDestinations.add(move.file.relPath);
+          deferredDestinations.add(existingRowsById.get(id)!.relPath);
+          missingById.delete(id);
+        }
         if (moves.size) {
           const nowIso = new Date().toISOString();
           withTransaction(this.db, () => {
+            const setMotion = this.db.prepare('INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(?,?,?,?)');
             const stage = this.db.prepare('UPDATE media SET rel_path=? WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL');
             for (const [id] of moves) {
               const previous = existingRowsById.get(id)!;
@@ -1476,11 +1541,16 @@ export class ScanManager extends EventEmitter {
               }
             }
             for (const [id, { file: f, hash }] of moves) {
+              const previous = existingRowsById.get(id)!;
+              const restoreMobile = previous.fullHash || previous.fileSize <= COMPLETE_QUICK_HASH_MAX_BYTES
+                ? bindMobile(id,hash,f.motionHash) : undefined;
               relocateStmt.run(f.relPath, f.folderPath, f.filename, Math.round(fileMtimeMs(f.stat)),
                 f.livePhotoRelPath, f.livePhotoSize, f.classified.isScreenshot ? 1 : 0, nowIso,
                 hash, `${f.stat.dev}:${f.stat.ino}`, fileRevision(f.stat), id);
               missingById.delete(id);
               if (!f.livePhotoRelPath) this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(id);
+              else if (f.motionHash && f.motionRevision) setMotion.run(id,f.motionHash,f.motionMtime!,f.motionRevision);
+              restoreMobile?.();
               if (f.folderPath) clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
             }
             syncMediaFtsBatch(this.db, [...moves.keys()]);
@@ -1490,7 +1560,7 @@ export class ScanManager extends EventEmitter {
       }
       const destinations = new Set([...moves.values()].map(move => move.file.relPath));
       for (const item of incoming) {
-        if (!destinations.has(item.file.relPath)) {
+        if (!destinations.has(item.file.relPath) && !deferredDestinations.has(item.file.relPath)) {
           needFullExtract.push({ ...item, existingId: item.existingId !== null && moves.has(item.existingId) ? null : item.existingId });
         }
       }

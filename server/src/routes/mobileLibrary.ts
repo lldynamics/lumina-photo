@@ -2,6 +2,7 @@ import { statfs } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { withTransaction } from '../db/connection.js';
+import { sourceRevision, contentKey, currentVersion } from '../db/mobileVersion.js';
 import { buildScopedMediaFilter, getMediaItemsByIds } from '../db/queries.js';
 import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
@@ -95,9 +96,6 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
 
   // A newly available digest is not an edit. A replaced original, including the motion
   // component, must not inherit a prior revision even when size and mtime are unchanged.
-  const sourceRevision = "json_array(m.indexed_file_revision || coalesce(m.source_epoch,''),m.live_photo_rel_path IS NOT NULL,lf.file_revision)";
-  const contentKey = `CASE WHEN m.live_photo_rel_path IS NULL THEN m.full_hash ELSE m.full_hash || ':' || lf.motion_hash END`;
-  const currentVersion = `(m.source_epoch IS NULL OR m.indexed_file_revision IS NOT NULL) AND s.source_revision=${sourceRevision} AND (s.content_key IS NULL OR s.content_key=${contentKey})`;
   const joined = 'mobile_state s LEFT JOIN media m ON s.item=m.id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id';
 
   // One current version per account and key. Never send credentials, vault material,

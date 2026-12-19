@@ -55,6 +55,50 @@ async function fixture(t: TestContext) {
   return {db,cfg,manager,lib,identity,photo,record,afterWalk};
 }
 
+test('an external rename preserves concurrent notes, favorites and the original id across later pruning', async t => {
+  const {db,manager,lib,photo,record,afterWalk} = await fixture(t);
+  await photo('old.jpg','green');
+  await record(17,'old.jpg');
+  await rename(path.join(lib,'old.jpg'),path.join(lib,'new.jpg'));
+  afterWalk(() => db.exec("UPDATE media SET notes='edited',rating=5,is_favorite=1,updated_at='new' WHERE id=17"));
+  for (let i=0;i<3;i++) {
+    await manager.queueLibraryScan(1,{forcePrune:true});
+    assert.deepEqual(db.prepare('SELECT id,rel_path,notes,rating,is_favorite,missing_since FROM media').all().map(row=>({...row})),
+      [{id:17,rel_path:'new.jpg',notes:'edited',rating:5,is_favorite:1,missing_since:null}]);
+  }
+});
+
+test('a concurrent identity change defers a rename without inserting a second identity', async t => {
+  const {db,manager,lib,photo,record,afterWalk} = await fixture(t);
+  await photo('old.jpg','blue');
+  await record(7,'old.jpg');
+  await rename(path.join(lib,'old.jpg'),path.join(lib,'new.jpg'));
+  afterWalk(() => db.exec("UPDATE media SET indexed_file_revision='changed',updated_at='other' WHERE id=7"));
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.deepEqual(db.prepare('SELECT id,rel_path,missing_since FROM media').all().map(row=>({...row})),
+    [{id:7,rel_path:'old.jpg',missing_since:null}]);
+});
+
+test('matching mtime and size are insufficient to reuse an old Live Photo fingerprint', async t => {
+  const {db,lib,photo,record} = await fixture(t);
+  await photo('one.jpg','teal');
+  await copyFile(path.join(lib,'one.jpg'),path.join(lib,'two.jpg'));
+  let saved = '';
+  for (const [i,name] of ['one','two'].entries()) {
+    await record(i+1,name+'.jpg');
+    const motion = path.join(lib,name+'.mov');
+    await writeFile(motion,i===0?'abcd':'1234');
+    await utimes(motion,123456.001234,123456.001234);
+    const identity = await fileIdentity(motion);
+    saved ||= identity.hash;
+    db.prepare('UPDATE media SET live_photo_rel_path=?, live_photo_size=4 WHERE id=?').run(name+'.mov',i+1);
+    db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES(?,?,?)').run(i+1,saved,fileMtimeMs(identity.stat));
+  }
+  assert.deepEqual(await verifyDuplicateGroupsInLibrary(db),[]);
+  await copyFile(path.join(lib,'one.mov'),path.join(lib,'two.mov'));
+  assert.equal((await verifyDuplicateGroupsInLibrary(db)).length,1);
+});
+
 async function inboxFixture(t: TestContext, watch = false) {
   const base = await fixture(t);
   const inbox = path.join(path.dirname(base.lib),'inbox');
