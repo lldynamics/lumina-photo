@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import type { AutoIngestManager } from '../media/autoIngest.js';
@@ -52,6 +54,35 @@ function galleryUrl(raw: unknown): URL | null {
   }
 }
 
+// The private file lets NAS installations rotate the pairing key without
+// embedding secrets in a container definition or a release directory.
+function configuredReceiver() {
+  const { LUMINA_DATA_DIR, LUMINA_TRANSFER_ENDPOINT, LUMINA_TRANSFER_PAIRING_KEY } = process.env;
+  if (LUMINA_TRANSFER_ENDPOINT !== undefined || LUMINA_TRANSFER_PAIRING_KEY !== undefined) {
+    const endpoint = validateTransferEndpoint(LUMINA_TRANSFER_ENDPOINT);
+    const key = LUMINA_TRANSFER_PAIRING_KEY ?? '';
+    return endpoint && TOKEN_ASCII_RE.test(key) ? { endpoint, key } : null;
+  }
+  if (!LUMINA_DATA_DIR || !path.isAbsolute(LUMINA_DATA_DIR) || !process.getuid) return null;
+  try {
+    const fd = fs.openSync(path.join(LUMINA_DATA_DIR, '.phone-pairing.json'),
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const info = fs.fstatSync(fd);
+      if (!info.isFile() || info.uid !== process.getuid() || info.nlink !== 1 ||
+          (info.mode & 0o077) !== 0 || info.size > 4096) return null;
+      const config = JSON.parse(fs.readFileSync(fd, 'utf8'));
+      const endpoint = validateTransferEndpoint(config.endpoint);
+      const key: unknown = config.key;
+      return endpoint && typeof key === 'string' && TOKEN_ASCII_RE.test(key) ? { endpoint, key } : null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function registerIngestRoutes(
   app: FastifyInstance,
   autoIngest: AutoIngestManager,
@@ -62,6 +93,26 @@ export function registerIngestRoutes(
       throw Object.assign(new Error('访问权限已变化'), { statusCode: 403 });
     }
   };
+  // One independently rotatable key per receiver. Never expose its master bearer.
+  app.get('/api/ingest/backup-service', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '需要管理员权限才能发现备份服务')) return;
+    reply.header('Cache-Control', 'private, no-store');
+    return { endpoint: configuredReceiver()?.endpoint ?? null };
+  });
+  app.post<{ Body: { endpoint?: string; model?: string } }>('/api/ingest/backup-device', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '需要管理员权限才能配对备份设备')) return;
+    reply.header('Cache-Control', 'private, no-store');
+    const service = configuredReceiver();
+    if (!service || req.body?.endpoint !== service.endpoint) {
+      return reply.code(409).send({ error: '备份服务未配置或目标已变化，请重新确认' });
+    }
+    const model = req.body.model;
+    if (model !== 'iPhone' && model !== 'iPad') return reply.code(400).send({ error: '未知设备类型' });
+    const identity = ['lb1', crypto.randomBytes(16).toString('hex'), model].join('.');
+    const signature = crypto.createHmac('sha256', service.key).update(identity).digest('hex');
+    return { endpoint: service.endpoint, token: identity + '.' + signature };
+  });
+
   app.get('/api/ingest/watchers', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能管理自动收件箱')) return;
     return { watchers: autoIngest.listWatchers() };

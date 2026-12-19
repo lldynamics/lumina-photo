@@ -684,6 +684,55 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
     payload: { endpoint: 'https://nas.local:18370' },
   })).statusCode, 403);
 
+  const original = { dir: process.env.LUMINA_DATA_DIR, endpoint: process.env.LUMINA_TRANSFER_ENDPOINT, key: process.env.LUMINA_TRANSFER_PAIRING_KEY };
+  try {
+    const endpoint = 'https://backup.example.com/transfer';
+    const key = crypto.randomBytes(32).toString('hex');
+    process.env.LUMINA_TRANSFER_ENDPOINT = endpoint + '/';
+    delete process.env.LUMINA_TRANSFER_PAIRING_KEY;
+    const discover = { method: 'GET', url: '/api/ingest/backup-service' } as const;
+    const register = { method: 'POST', url: '/api/ingest/backup-device', payload: { endpoint, model: 'iPhone' } } as const;
+    assert.equal((await ownerApp.inject(discover)).json().endpoint, null);
+    process.env.LUMINA_TRANSFER_PAIRING_KEY = key;
+    for (const request of [discover, register]) {
+      assert.equal((await ownerApp.inject({ ...request, headers: { cookie: memCookie } })).statusCode, 403);
+    }
+    assert.deepEqual((await ownerApp.inject(discover)).json(), { endpoint });
+    assert.equal((await ownerApp.inject({ ...register, payload: { ...register.payload, endpoint: 'https://other.test' } })).statusCode, 409);
+    const paired = await ownerApp.inject(register);
+    assert.equal(paired.headers['cache-control'], 'private, no-store');
+    const credential = paired.json().token;
+    assert.match(credential, /^lb1\.[a-f0-9]{32}\.iPhone\.[a-f0-9]{64}$/);
+    assert.notEqual(credential, (await ownerApp.inject(register)).json().token);
+    assert.equal(credential.split('.')[3], crypto.createHmac('sha256', key).update(credential.slice(0, -65)).digest('hex'));
+    assert.ok(!paired.body.includes(key));
+    const tablet = await ownerApp.inject({ ...register, payload: { endpoint, model: 'iPad' } });
+    assert.equal(tablet.statusCode, 200);
+    assert.match(tablet.json().token, /^lb1\.[a-f0-9]{32}\.iPad\.[a-f0-9]{64}$/);
+    if (process.platform !== 'win32') {
+      const file = path.join(dataDir, '.phone-pairing.json');
+      process.env.LUMINA_DATA_DIR = dataDir;
+      delete process.env.LUMINA_TRANSFER_ENDPOINT;
+      delete process.env.LUMINA_TRANSFER_PAIRING_KEY;
+      await fsPromises.writeFile(file, JSON.stringify({ endpoint, key }), { mode: 0o600 });
+      assert.deepEqual((await ownerApp.inject(discover)).json(), { endpoint });
+      assert.equal((await ownerApp.inject(register)).statusCode, 200);
+      await fsPromises.chmod(file, 0o644);
+      assert.equal((await ownerApp.inject(register)).statusCode, 409);
+      await fsPromises.chmod(file, 0o600);
+      await fsPromises.rename(file, file + '.saved');
+      await fsPromises.symlink(file + '.saved', file);
+      assert.equal((await ownerApp.inject(discover)).json().endpoint, null);
+    }
+  } finally {
+    if (original.dir === undefined) delete process.env.LUMINA_DATA_DIR;
+    else process.env.LUMINA_DATA_DIR = original.dir;
+    if (original.endpoint === undefined) delete process.env.LUMINA_TRANSFER_ENDPOINT;
+    else process.env.LUMINA_TRANSFER_ENDPOINT = original.endpoint;
+    if (original.key === undefined) delete process.env.LUMINA_TRANSFER_PAIRING_KEY;
+    else process.env.LUMINA_TRANSFER_PAIRING_KEY = original.key;
+  }
+
   // Valid admin request generates 48-char token, lumina://transfer URI, SVG QR, no-store header, and LUMINA_TRANSFER_EXPORT_DIR snippet
   const okRes = await ownerApp.inject({
     method: 'POST',
