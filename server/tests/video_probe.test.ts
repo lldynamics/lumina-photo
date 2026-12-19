@@ -38,7 +38,15 @@ for (const [ext, encoder, codec] of formats) test('video metadata and rendered p
   execFileSync(FFMPEG_BIN, ['-v','error','-f','lavfi','-i','color=teal:s=160x120:r=10:d=1',
     '-c:v',encoder,'-pix_fmt','yuv420p',raw]);
   if (ext === 'mov') {
-    execFileSync(FFMPEG_BIN, ['-v','error','-i',raw,'-c','copy','-metadata:s:v:0','rotate=90',file]);
+    // FFmpeg 7 accepts the legacy metadata flag but no longer writes a display
+    // matrix for it. Prefer the input option on builds that advertise it.
+    const help = execFileSync(FFMPEG_BIN, ['-hide_banner', '-h', 'full'], {
+      encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
+    });
+    const args = /(^|\s)-display_rotation\b/m.test(help)
+      ? ['-display_rotation', '90', '-i', raw, '-c', 'copy']
+      : ['-i', raw, '-c', 'copy', '-metadata:s:v:0', 'rotate=90'];
+    execFileSync(FFMPEG_BIN, ['-v', 'error', ...args, file]);
   }
   const info = await probeVideo(file);
   assert.equal(info.videoCodec,codec);
