@@ -78,6 +78,56 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
   assert.equal(db.prepare('SELECT sum(imported) n FROM transfer_history').get()?.n,2);
   assert.equal(retry.getWatcher(id)?.totalImported,2);
 
+  await t.test('edited phone assets bind every image separately but publish one verified receipt', async () => {
+    const photos = await Promise.all(['green', 'purple'].map(background =>
+      sharp({create:{width:55,height:39,channels:3,background}}).jpeg().toBuffer()));
+    const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+    const receiptId = digest(photos[0]);
+    const requestId = randomUUID();
+    const name = receiptId + '-' + requestId + '.json';
+    const exportedPaths = ['original.jpg', 'original_adjusted-photo.jpg', 'original.aae'];
+    const metadata = Buffer.from('<plist/>');
+    const resources = [...photos,metadata].map((data,index) => ({
+      role:['photo','adjusted-photo','adjustment-data'][index], sha256:digest(data), bytes:data.length,
+    }));
+    const request = { receiptId, requestId, deviceId:'test', deviceName:'Test', albumPaths:['Edited'], favorite:true,
+      resources, exportedPaths };
+    await writeFile(join(queue,name),JSON.stringify(request));
+    await writeFile(join(inbox,exportedPaths[0]),photos[0]);
+    await writeFile(join(inbox,exportedPaths[2]),metadata);
+    const incomplete = await retry.runWatcherNow(id);
+    assert.equal(incomplete.importedCount,1,JSON.stringify(incomplete.errors));
+    assert.ok(incomplete.deferredReason);
+    assert.equal(incomplete.errorCount,0);
+    assert.equal(db.prepare('SELECT count(*) n FROM transfer_ingest_bindings WHERE receipt=?').get(receiptId)?.n,1);
+    assert.equal(db.prepare('SELECT status FROM transfer_history WHERE receipt=?').get(receiptId)?.status,'partial');
+    assert.ok(!(await readdir(join(queue,'acks'))).includes(name));
+    assert.deepEqual(await readFile(join(library,exportedPaths[0])),photos[0]);
+    const wrong = Buffer.from(photos[1]);
+    wrong[wrong.length-1] ^= 1;
+    await writeFile(join(inbox,exportedPaths[1]),wrong);
+    const rejected = await retry.runWatcherNow(id);
+    assert.equal(rejected.deferred,true);
+    assert.ok(!(await readdir(join(queue,'acks'))).includes(name));
+    assert.deepEqual(await readFile(join(inbox,exportedPaths[1])),wrong);
+    assert.equal(db.prepare("SELECT count(*) n FROM albums WHERE name='Edited'").get()?.n,0);
+    await writeFile(join(inbox,exportedPaths[1]),photos[1]);
+    const completed = await retry.runWatcherNow(id);
+    assert.equal(completed.errorCount,0);
+    assert.equal(JSON.parse(await readFile(join(queue,'acks',name),'utf8')).ingestStatus,'imported');
+    assert.equal(db.prepare('SELECT count(*) n FROM transfer_ingest_bindings WHERE receipt=?').get(receiptId)?.n,2);
+    assert.deepEqual(await readFile(join(library,exportedPaths[1])),photos[1]);
+    assert.equal(db.prepare('SELECT count(*) n FROM transfer_history WHERE receipt=?').get(receiptId)?.n,1);
+    assert.equal(db.prepare('SELECT bytes FROM transfer_history WHERE receipt=?').get(receiptId)?.bytes,photos[0].length + photos[1].length);
+    const changed = randomUUID();
+    const update = receiptId + '-' + changed + '.json';
+    await writeFile(join(queue,update),JSON.stringify({...request, requestId:changed, albumPaths:['Edited','Trip']}));
+    assert.equal((await retry.runWatcherNow(id)).importedCount,0);
+    assert.equal(JSON.parse(await readFile(join(queue,'acks',update),'utf8')).ingestStatus,'imported');
+    assert.equal(db.prepare("SELECT count(*) n FROM media m JOIN album_media a ON a.media_id=m.id JOIN albums b ON b.id=a.album_id WHERE m.is_favorite=1 AND b.name IN ('Edited','Trip')").get()?.n,4);
+    assert.equal(db.prepare("SELECT count(*) n FROM transfer_history WHERE source='inbox' AND imported>0").get()?.n,0);
+  });
+
   await t.test('an incomplete Live Photo or same-size wrong motion track stays pending until both files match', async () => {
     const still = await sharp({create:{width:60,height:40,channels:3,background:'orange'}}).jpeg().toBuffer();
     const movie = join(root,'motion.mov');

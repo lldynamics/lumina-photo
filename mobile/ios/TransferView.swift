@@ -291,12 +291,50 @@ private enum Sheet: String, Identifiable {
     var id: String { rawValue }
 }
 
-private enum QueueFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case active = "待传"
-    case failed = "失败"
-    case paused = "已暂停"
-    var id: String { rawValue }
+struct BackupStatusGrid: View {
+    let counts: BackupCounts
+    let showQueue: (QueueFilter) -> Void
+    let showReceipts: (ReceiptStage) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
+        LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(QueueFilter.allCases.dropFirst()) { state in
+                backupMetricTile(title: state.rawValue, count: counts.tasks[state, default: 0],
+                                 tint: state == .failed ? .red : state == .paused ? .orange : .blue) {
+                    showQueue(state)
+                }
+            }
+            ForEach(ReceiptStage.allCases) { stage in
+                backupMetricTile(title: stage.rawValue, count: counts.receipts[stage, default: 0],
+                                 tint: stage == .verified ? .teal : stage == .ingestFailed ? .red : .orange) {
+                    showReceipts(stage)
+                }
+            }
+        }
+    }
+
+    private func backupMetricTile(title: String, count: Int, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Text("\(count)")
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(count > 0 ? tint : Color.primary)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2).minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .padding(.horizontal, 4)
+            .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title) \(count) 项")
+    }
 }
 
 struct TransferView: View {
@@ -388,12 +426,6 @@ struct TransferView: View {
         return scopedReceipts.filter { $0.verifiedBackup && (!keepRecent || !$0.retainedForSafety(since: cutoff)) }
     }
 
-    private var homePendingBackupCount: Int {
-        work.results.filter {
-            LibrarySignal.receipt($0) == .uploaded && !$0.syntheticOnly && (!$0.fromLocalCache || $0.remoteChecked == true)
-        }.count
-    }
-
     private var homeCleanableReceipts: [Receipt] {
         let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
         return work.results.filter { $0.verifiedBackup && (!keepRecent || !$0.retainedForSafety(since: cutoff)) }
@@ -411,7 +443,8 @@ struct TransferView: View {
         switch receiptFilter {
         case .all: return scopedReceipts
         case .cleanable: return cleanableReceipts
-        case .pendingBackup: return scopedReceipts.filter { LibrarySignal.receipt($0) == .uploaded && !$0.syntheticOnly && (!$0.fromLocalCache || $0.remoteChecked == true) }
+        case .ingest, .pendingBackup, .verified, .ingestFailed, .unconfirmed:
+            return scopedReceipts.filter { ReceiptFilter.forStage(.category($0)) == receiptFilter }
         case .skipped: return scopedReceipts.filter { $0.reused || $0.fromLocalCache }
         case .failed: return []
         }
@@ -795,27 +828,6 @@ struct TransferView: View {
         return work.queue.isEmpty ? "查看记录" : "\(work.queue.count) 项待处理"
     }
 
-    private func backupMetricTile(title: String, count: Int, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Text("\(count)")
-                    .font(.headline.monospacedDigit())
-                    .foregroundStyle(count > 0 ? tint : Color.primary)
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, minHeight: 54)
-            .padding(.horizontal, 4)
-            .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title) \(count) 项")
-    }
-
     private func pairingStep(_ number: Int, _ title: String, _ detail: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(number)").font(.subheadline.weight(.bold)).monospacedDigit()
@@ -833,7 +845,6 @@ struct TransferView: View {
     }
 
     private var home: some View {
-        let metricColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 2 : 4)
         let cleanableBytesText = bytes(homeCleanableReceipts)
         return List {
             Section {
@@ -886,24 +897,20 @@ struct TransferView: View {
                             .disabled(busy)
                         }
                     } else {
-                        LazyVGrid(columns: metricColumns, spacing: 8) {
-                            backupMetricTile(title: "待传", count: work.queue.count, tint: .blue) {
-                                queueFilter = .active
-                                tab = .queue
-                            }
-                            backupMetricTile(title: "待核验", count: homePendingBackupCount, tint: .orange) {
-                                receiptFilter = .pendingBackup
-                                openReceiptPage = true
-                            }
-                            backupMetricTile(title: "可清理", count: homeCleanableReceipts.count, tint: .teal) {
-                                receiptFilter = .cleanable
-                                openReceiptPage = true
-                            }
-                            backupMetricTile(title: "失败", count: work.failures.count, tint: .red) {
-                                queueFilter = .failed
-                                tab = .queue
-                            }
+                        BackupStatusGrid(counts: BackupCounts(queue: work.queue, results: work.results)) { state in
+                            queueLimit = 60
+                            queueFilter = state
+                            tab = .queue
+                        } showReceipts: { stage in
+                            minSize = 0
+                            shotYear = 0
+                            videosOnly = false
+                            selectedCleanupIDs.removeAll()
+                            receiptFilter = .forStage(stage)
+                            openReceiptPage = true
                         }
+                        Text("队列和已载入的回执分别统计，同一原件重试时可能同时出现在两处。独立备份仍需在清理前复核。")
+                            .font(.caption).foregroundStyle(.secondary)
                         if work.running && work.progressTotal > 0 {
                             ProgressView(value: Double(work.progressDone), total: Double(work.progressTotal)) {
                                 Text("已处理 \(work.progressDone) / \(work.progressTotal) 项").monospacedDigit()
@@ -1446,21 +1453,15 @@ struct TransferView: View {
                 if let gallery { Link("前往网页相册", destination: gallery) }
             }
             if !work.queue.isEmpty {
-                let filteredQueue = work.queue.filter { item in
-                    switch queueFilter {
-                    case .all: true
-                    case .active: item.state == .active || item.state == .waiting
-                    case .failed: item.state == .failed
-                    case .paused: item.state == .paused
-                    }
-                }
-                Section("待处理 \(work.queue.count) 项") {
+                let filteredQueue = work.queue.filter(queueFilter.matches)
+                Section("\(queueFilter.rawValue) \(filteredQueue.count) 项 · 队列共 \(work.queue.count) 项") {
                     Picker("队列筛选", selection: $queueFilter) {
                         ForEach(QueueFilter.allCases) { option in
                             Text(option.rawValue).tag(option)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    .onChange(of: queueFilter) { _, _ in queueLimit = 60 }
                     if filteredQueue.isEmpty {
                         Text("当前筛选下暂无队列项目。")
                             .font(.footnote)
@@ -1595,10 +1596,8 @@ struct TransferView: View {
     }
 
     private var receiptPage: some View {
-        let verifiedReceipts = scopedReceipts.filter { LibrarySignal.receipt($0) == .verified }
-        let pendingBackupReceipts = scopedReceipts.filter {
-            LibrarySignal.receipt($0) == .uploaded && !$0.syntheticOnly && (!$0.fromLocalCache || $0.remoteChecked == true)
-        }
+        let verifiedReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .verified }
+        let pendingBackupReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .pendingBackup }
         let capacityColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 1 : 3)
         return List {
             if let reviewIDs {
@@ -1749,8 +1748,17 @@ struct TransferView: View {
                         Text(f.rawValue).tag(f)
                     }
                 }
-                .pickerStyle(.segmented)
-                .onChange(of: receiptFilter) { _, _ in visibleLimit = 80 }
+                .pickerStyle(.menu)
+                .onChange(of: receiptFilter) { _, _ in
+                    visibleLimit = 80
+                    selectedCleanupIDs.removeAll()
+                }
+                if [.pendingBackup, .ingest, .ingestFailed, .unconfirmed].contains(receiptFilter), !filteredReceipts.isEmpty {
+                    Button("重新核验此组回执（\(filteredReceipts.count) 项）") {
+                        let ids = Set(filteredReceipts.map(\.id))
+                        useClient { client in Task { await work.refreshReceipts(client: client, limitedTo: ids) } }
+                    }.disabled(busy)
+                }
             }
 
             if !cleanableReceipts.isEmpty && [.all, .cleanable].contains(receiptFilter) {

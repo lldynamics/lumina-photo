@@ -17,6 +17,17 @@ awk '/^struct CardSchedule:/{active=1} active' ios/TransferShared.swift > "$scra
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
     "$scratch/schedule.swift" ios/tests/widget-fixtures.swift -o "$scratch/widget"
 "$scratch/widget"
+# Exercise the same observation bridge used by chunk progress, without
+# constructing a Photos library or activating any real upload worker.
+{
+    printf 'import Foundation\nimport Combine\nimport Observation\n'
+    awk '/^\/\/ MARK: - Upload Model/{on=1} /^    \/\/ Mutation of @Published arrays/{on=0} on' ios/LuminaTransfer.swift
+    awk '/^    var uploadedBytes: Int64 \{/{on=1} /^    @Published var uploadedItemCount/{on=0} on' ios/LuminaTransfer.swift
+    printf '}\n'
+} > "$scratch/meter.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+    "$scratch/meter.swift" ios/tests/meter-fixtures.swift -o "$scratch/meter"
+"$scratch/meter"
 # Exercise the production selection, scheduler and queue code against controlled
 # PhotoKit visibility and a synthetic worker. Keep this host-only and offline.
 {

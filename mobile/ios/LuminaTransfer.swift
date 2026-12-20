@@ -1,4 +1,6 @@
 import SwiftUI
+import Combine
+import Observation
 import PhotosUI
 import Photos
 import CryptoKit
@@ -90,7 +92,18 @@ struct AlbumChoice: Identifiable, Hashable, Sendable {
 enum ReceiptFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case cleanable = "可清理"
-    case pendingBackup = "待备份"
+    case ingest = "等待入库", pendingBackup = "待独立备份", verified = "已独立备份"
+    case ingestFailed = "入库或核验失败", unconfirmed = "待核验"
+
+    static func forStage(_ stage: ReceiptStage) -> Self {
+        switch stage {
+        case .ingest: .ingest
+        case .pendingBackup: .pendingBackup
+        case .verified: .verified
+        case .ingestFailed: .ingestFailed
+        case .unconfirmed: .unconfirmed
+        }
+    }
     case skipped = "已跳过"
     case failed = "失败"
     var id: String { rawValue }
@@ -836,13 +849,35 @@ func parsePairingString(_ raw: String) -> PairingPayload? {
 
 // MARK: - Upload Model
 
+// SwiftUI only tracks the fields a progress view reads. Chunk callbacks must
+// not invalidate the whole gallery through UploadModel.objectWillChange.
+@MainActor @Observable
+final class TransferMeter {
+    var done = 0
+    var total = 0
+    var cloud: Double?
+    var bytes: Int64 = 0
+    var rate: Double = 0
+    let speedSampled = PassthroughSubject<Void, Never>()
+}
+
 @MainActor
 final class UploadModel: ObservableObject {
     @Published var running = false
     @Published var message = ""
-    @Published var progressDone = 0
-    @Published var progressTotal = 0
-    @Published var iCloudDownloadProgress: Double? = nil
+    let meter = TransferMeter()
+    var progressDone: Int {
+        get { meter.done }
+        set { meter.done = newValue }
+    }
+    var progressTotal: Int {
+        get { meter.total }
+        set { meter.total = newValue }
+    }
+    var iCloudDownloadProgress: Double? {
+        get { meter.cloud }
+        set { meter.cloud = newValue }
+    }
     // Mutation of @Published arrays can copy the whole library for every receipt.
     // Notify explicitly and yield mutable storage for O(1) appends.
     private var received: [Receipt] = []
@@ -856,8 +891,14 @@ final class UploadModel: ObservableObject {
         get { failed }
         _modify { objectWillChange.send(); yield &failed }
     }
-    @Published var uploadedBytes: Int64 = 0
-    @Published var bytesPerSecond: Double = 0
+    var uploadedBytes: Int64 {
+        get { meter.bytes }
+        set { meter.bytes = newValue }
+    }
+    var bytesPerSecond: Double {
+        get { meter.rate }
+        set { meter.rate = newValue; meter.speedSampled.send() }
+    }
     @Published var uploadedItemCount = 0
     @Published var skippedRemoteCount = 0
     @Published var skippedCacheCount = 0

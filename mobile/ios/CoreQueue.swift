@@ -157,6 +157,60 @@ struct QueueEntry: Identifiable, Codable, Sendable {
     }
 }
 
+enum QueueFilter: String, CaseIterable, Identifiable {
+    case all = "全部", waiting = "等待上传", active = "上传中", paused = "已暂停", failed = "上传失败"
+    var id: String { rawValue }
+
+    static func category(_ item: QueueEntry) -> Self {
+        switch item.state {
+        case .waiting: .waiting
+        case .active: .active
+        case .paused: .paused
+        case .failed: .failed
+        }
+    }
+
+    func matches(_ item: QueueEntry) -> Bool { self == .all || self == Self.category(item) }
+}
+
+enum ReceiptStage: String, CaseIterable, Identifiable {
+    case ingest = "等待入库", pendingBackup = "待独立备份", verified = "已独立备份"
+    case ingestFailed = "入库或核验失败", unconfirmed = "待核验"
+    var id: String { rawValue }
+
+    static func category(_ item: Receipt) -> Self {
+        if item.ingestStatus == "failed" { return .ingestFailed }
+        guard !item.syntheticOnly, !item.fromLocalCache || item.remoteChecked == true,
+              item.hasCompleteInventory else { return .unconfirmed }
+        if item.ingestStatus == "pending" { return .ingest }
+        guard ["disabled", "imported", "duplicate"].contains(item.ingestStatus) else { return .unconfirmed }
+        return item.independentlyBacked ? .verified : .pendingBackup
+    }
+}
+
+enum SpaceWarning {
+    // This is an advisory threshold only. Transfer eligibility still uses the
+    // server's own reserve and the size of the actual selected originals.
+    static func phone(_ available: Int64?) -> Bool {
+        guard let available else { return false }
+        return available >= 0 && available < 1_000_000_000
+    }
+    static func nas(primary: Int64?, backup: Int64?, reserve: Int64?) -> Bool {
+        guard let reserve, reserve >= 0 else { return false }
+        return [primary, backup].compactMap { $0 }.contains { $0 >= 0 && $0 <= reserve }
+    }
+}
+
+struct BackupCounts {
+    var tasks = [QueueFilter: Int]()
+    var receipts = [ReceiptStage: Int]()
+
+    init(queue: some Sequence<QueueEntry>, results: some Sequence<Receipt>) {
+        for item in queue { tasks[.category(item), default: 0] += 1 }
+        for record in results { receipts[.category(record), default: 0] += 1 }
+    }
+}
+
 struct TransferHistory: Identifiable, Codable, Sendable {
     var id = UUID().uuidString
     var date = Date()

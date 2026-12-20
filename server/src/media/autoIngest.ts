@@ -1185,7 +1185,10 @@ export class AutoIngestManager extends EventEmitter {
         const phone = await completeTransferRequests(
           this.db, source, id, targetLibraryId, units, incomingForAck,
         );
-        const otherImported = result.importedCount - phone.imported;
+        // Even a partially delivered phone set already owns its committed
+        // media. A later retry completes its one receipt, never an inbox event.
+        const phoneUnits = [...units.values()];
+        const otherImported = result.importedCount - phoneUnits.filter(unit => !unit.duplicate).length;
         // A kept duplicate remains in the inbox across polls and restarts.
         // Count each arrival once, without storing source paths. Only retire
         // fingerprints after a complete scan (including an empty inbox).
@@ -1200,13 +1203,13 @@ export class AutoIngestManager extends EventEmitter {
             SELECT ?,value FROM json_each(?)`).run(id,keys).changes);
           return result.duplicateCount - retainedKeys.size + added;
         });
-        const otherDuplicates = Math.max(0, newDuplicates - phone.duplicates);
+        const otherDuplicates = Math.max(0, newDuplicates - phoneUnits.filter(unit => unit.duplicate).length);
         if (otherImported || otherDuplicates || result.errorCount) {
           recordTransfer(this.db, {
             source: 'inbox', watcherId: id, deviceName: String(row.name),
             status: result.errorCount ? (otherImported || otherDuplicates ? 'partial' : 'failed') : 'success',
             importedCount: otherImported, duplicateCount: otherDuplicates,
-            errorCount: result.errorCount, bytes: result.importedBytes - phone.bytes,
+            errorCount: result.errorCount, bytes: result.importedBytes - phoneUnits.reduce((n, unit) => unit.duplicate ? n : n + unit.bytes, 0),
           });
         }
         if (phone.failed) {

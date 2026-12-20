@@ -131,7 +131,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
                 Task { @MainActor in self?.conditionsChanged() }
             }.store(in: &subscription)
         }
-        work.objectWillChange.sink { [weak self] _ in
+        work.objectWillChange.merge(with: work.meter.speedSampled).sink { [weak self] _ in
             guard let self, Date().timeIntervalSince(self.lastActivity) > 3 else { return }
             self.lastActivity = Date()
             Task { @MainActor in self.publish() }

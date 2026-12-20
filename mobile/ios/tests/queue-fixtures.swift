@@ -3,6 +3,10 @@ import Foundation
 @main
 struct QueueFixtures {
     static func main() throws {
+        precondition(!SpaceWarning.phone(nil) && !SpaceWarning.phone(1_000_000_000) && SpaceWarning.phone(999_999_999))
+        precondition(!SpaceWarning.nas(primary: nil, backup: nil, reserve: 200))
+        precondition(SpaceWarning.nas(primary: 500, backup: 200, reserve: 200))
+        precondition(!SpaceWarning.nas(primary: 500, backup: 201, reserve: 200))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lumina-queue-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -61,6 +65,19 @@ struct QueueFixtures {
                               reused: false, fromLocalCache: false, cleanupAllowedByAsset: true,
                               backupVerified: true, serverEligible: true, syntheticOnly: false, ingestStatus: "imported",
                               receiptId: "xyz", createdAt: Date(), isVideo: true, scope: scope.key)
+        var waitingForIngest = receipt, waiting = receipt, ingestFailure = receipt
+        waitingForIngest.ingestStatus = "pending"
+        waiting.backupVerified = false
+        ingestFailure.ingestStatus = "failed"
+        let jobs = [first, second, third, failed]
+        let mixedRecords = [waitingForIngest, waiting, receipt, ingestFailure, receipt.cachedCopy()]
+        let counts = BackupCounts(queue: jobs, results: mixedRecords)
+        for state in QueueFilter.allCases.dropFirst() {
+            precondition(counts.tasks[state] == 1 && jobs.filter(state.matches).count == 1)
+        }
+        for state in ReceiptStage.allCases {
+            precondition(counts.receipts[state] == 1 && mixedRecords.filter { ReceiptStage.category($0) == state }.count == 1)
+        }
         precondition(receipt.verifiedBackup && !receipt.cachedCopy().verifiedBackup)
         precondition(!receipt.cachedCopy().backupVerified)
         let cutoff = Date(timeIntervalSince1970: 100)

@@ -16,6 +16,11 @@ export const TRANSFER_QUEUE = '.lumina-transfer';
 export const TRANSFER_REQUEST_NAME_RE = /^([a-f0-9]{64})-([a-f0-9-]{36})\.json$/;
 const hashFormat = /^[0-9a-f]{64}$/;
 const primary = new Set(['photo', 'video', 'live-photo']);
+// A phone receipt has one original, but may publish several independently
+// indexed resources. A Live Photo still and motion remain a single media unit.
+const indexed = new Set([...primary, 'adjusted-photo', 'adjusted-video', 'raw-photo']);
+const sidecars = new Set(['adjustment-data', 'sidecar', 'adjustment-base-photo',
+  'adjustment-base-video', 'adjustment-base-paired-video']);
 
 interface Resource { sha256: string; role: string; bytes: number }
 interface Request {
@@ -53,6 +58,7 @@ function validRequest(name: string, req: Request): boolean {
       x.split('/').every(y => y && y.length <= 120 && y !== '.' && y !== '..' && !/[\u0000-\u001f\u007f]/.test(y))) &&
     Array.isArray(req.resources) && req.resources.length > 0 && req.resources.length <= 8 &&
     req.resources.every(r => typeof r?.role === 'string' && hashFormat.test(r.sha256) && Number.isSafeInteger(r.bytes) && r.bytes > 0) &&
+    req.resources.every(r => indexed.has(r.role) || sidecars.has(r.role) || r.role === 'live-video') &&
     req.resources.filter(r => primary.has(r.role)).length === 1 &&
     req.resources.filter(r => r.role === 'live-video').length === Number(req.resources.some(r => r.role === 'live-photo')) &&
     Array.isArray(req.exportedPaths) && req.exportedPaths.length === req.resources.length &&
@@ -130,7 +136,7 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
   for (const item of incoming.pending.values()) {
     for (const [index, path] of item.req.exportedPaths.entries()) {
       const role = item.req.resources[index].role;
-      if (!primary.has(role) && role !== 'live-video') continue;
+      if (!indexed.has(role) && role !== 'live-video') continue;
       const key = path.normalize('NFC');
       const list = byPath.get(key) ?? [];
       list.push(item);
@@ -146,9 +152,10 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
       const hold = () => { for (const r of requests) held.add(r.name); return false; };
       let contentKey: string | undefined;
       for (const {req} of requests) {
-        const i = req.resources.findIndex(r => primary.has(r.role));
-        const j = req.resources.findIndex(r => r.role === 'live-video');
-        if (key !== req.exportedPaths[i].normalize('NFC') || unit.stat.size !== req.resources[i].bytes ||
+        const i = req.resources.findIndex((r,index) => indexed.has(r.role) && req.exportedPaths[index].normalize('NFC') === key);
+        if (i < 0) return hold();
+        const j = req.resources[i].role === 'live-photo' ? req.resources.findIndex(r => r.role === 'live-video') : -1;
+        if (unit.stat.size !== req.resources[i].bytes ||
             live !== req.exportedPaths[j]?.normalize('NFC') || (j >= 0 && unit.liveSize !== req.resources[j].bytes)) return hold();
         const digest = req.resources[i].sha256 + (j < 0 ? '' : ':' + req.resources[j].sha256);
         if (contentKey && contentKey !== digest) return hold();
@@ -167,7 +174,10 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
       const rel = unit.relPath.normalize('NFC');
       if (expected.get(rel) !== contentKey) throw new Error('上传原件与回执不一致，已保留来源文件');
       for (const {req} of byPath.get(rel) ?? []) {
-        const matches = matchUnits(db,watcherId,targetId,req,new Map([[rel,{mediaId,duplicate,bytes,contentKey}]]));
+        // Bind exactly the validated unit in this media transaction. Other
+        // originals/renders may not have been visited yet. The final receipt
+        // still requires the complete, verified set after all commits.
+        const matches = matchUnits(db,watcherId,targetId,req,new Map([[rel,{mediaId,duplicate,bytes,contentKey}]]),rel);
         if (!matches?.length) throw new Error('手机上传目标已变化，已保留来源文件');
         saveBindings(db,watcherId,req,matches);
         const isCopy = matches.every(m => m.duplicate);
@@ -180,10 +190,21 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
     deferIncomplete(units: Map<string, IngestedUnit>) {
       // The manifest can be published before either half of a Live Photo.
       // An existing binding, however, can be a legitimate metadata-only update.
-      const prior = db.prepare('SELECT 1 FROM transfer_ingest_bindings WHERE watcher_id=? AND receipt=? LIMIT 1');
+      const prior = db.prepare('SELECT content_key FROM transfer_ingest_bindings WHERE watcher_id=? AND receipt=?');
       for (const { name, req } of incoming.pending.values()) {
-        const rel = req.exportedPaths[req.resources.findIndex(r => primary.has(r.role))].normalize('NFC');
-        if (!units.has(rel) && !prior.get(watcherId,req.receiptId)) held.add(name);
+        const keys = new Set(req.resources.filter(r => indexed.has(r.role)).map(r => resourceKey(req,r)));
+        const bound = prior.all(watcherId,req.receiptId).map(row => String(row.content_key));
+        // A known receipt with conflicting content is a rejected update, not
+        // a new delivery waiting for a file. Let completeTransferRequests fail it.
+        if (bound.some(key => !keys.has(key))) continue;
+        for (const [index, part] of req.resources.entries()) {
+          if (!indexed.has(part.role)) continue;
+          const rel = req.exportedPaths[index].normalize('NFC');
+          if (!units.has(rel) && !bound.includes(resourceKey(req,part))) {
+            held.add(name);
+            break;
+          }
+        }
       }
       for (const name of held) incoming.pending.delete(name);
       return held.size;
@@ -234,19 +255,24 @@ function saveBindings(db: DatabaseSync, watcherId: number, req: Request, matches
   for (const m of matches) bind.run(watcherId, req.receiptId, m.key, m.id, Number(m.duplicate),req.requestId);
 }
 
+function resourceKey(req: Request, part: Resource): string {
+  if (part.role !== 'live-photo') return part.sha256;
+  return part.sha256 + ':' + req.resources.find(r => r.role === 'live-video')!.sha256;
+}
+
 // A request may only refer to an exact match from this import or to an item
 // previously tied to this receipt by this watcher. Never take a media ID from disk.
 function matchUnits(
-  db: DatabaseSync, watcherId: number, targetId: number, req: Request, units: Map<string, IngestedUnit>,
+  db: DatabaseSync, watcherId: number, targetId: number, req: Request, units: Map<string, IngestedUnit>, committing?: string,
 ): Match[] | null {
   const matches: Match[] = [];
   const motion = req.resources.find(r => r.role === 'live-video');
   for (const [i, part] of req.resources.entries()) {
-    if (['live-video', 'adjustment-data', 'sidecar', 'adjustment-base-photo',
-      'adjustment-base-video', 'adjustment-base-paired-video'].includes(part.role)) continue;
+    if (!indexed.has(part.role)) continue;
     const rel = req.exportedPaths[i].normalize('NFC');
+    if (committing !== undefined && committing !== rel) continue;
     const unit = units.get(rel);
-    const key = part.role === 'live-photo' ? part.sha256 + ':' + motion!.sha256 : part.sha256;
+    const key = resourceKey(req,part);
     const prior = db.prepare(`SELECT media_id,duplicate,request_id FROM transfer_ingest_bindings
         WHERE watcher_id=? AND receipt=? AND content_key=?`).get(watcherId, req.receiptId, key);
     const id = unit?.mediaId ?? toNumber(prior?.media_id);
@@ -321,8 +347,8 @@ export async function completeTransferRequests(
           await writeFile(temp, JSON.stringify({ receiptId, requestId, ingestStatus }), { flag: 'wx', mode: 0o600 });
           await rename(temp, path.join(acks, name));
         } finally { await unlink(temp).catch(() => {}); }
-        if (ingestStatus === 'imported' && bytes === 0) {
-          // Metadata-only updates reuse the original history record.
+        if (ingestStatus === 'imported') {
+          // Include earlier commits recovered after an interrupted multi-file delivery.
           bytes = (matches ?? []).reduce((sum, m) => sum + (m.duplicate ? 0 : m.bytes), 0);
         }
         recordTransfer(db, {
