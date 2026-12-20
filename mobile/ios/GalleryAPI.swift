@@ -367,7 +367,7 @@ struct GalleryAPI: Sendable {
 
     func verifyIdentity(_ photo: RemotePhoto) async throws -> RemotePhoto? {
         struct Batch: Decodable { let items: [RemotePhoto] }
-        var req = try downloadRequest("timeline/items", query: ["ids": String(photo.id), "contentKey": "verify"])
+        var req = try downloadRequest("timeline/items", query: ["ids": String(photo.id), "contentKey": "verify", "searchTags": "1"])
         req.timeoutInterval = 180
         let (data, response) = try await GalleryTransport.shared.data(for: req)
         try check(response)
@@ -384,6 +384,7 @@ struct GalleryAPI: Sendable {
         var query = page.filter
         query["ids"] = ids.map(String.init).joined(separator: ",")
         query["contentKey"] = "1"
+        query["searchTags"] = "1"
         let result: Batch = try await get("timeline/items", query)
         return result.items
     }
@@ -482,6 +483,16 @@ struct GalleryAPI: Sendable {
 
 // Only explicitly enabled, account-specific previews survive a restart. Never persist originals.
 actor GalleryCache {
+    func availability(_ matches: [RemotePhoto], saved: [Int:RemotePhoto]) throws -> [Int: OfflineAvailability] {
+        var result = [Int:OfflineAvailability]()
+        for photo in matches {
+            try Task.checkCancellation()
+            let hasThumb = saved[photo.id]?.canRepresent(photo) != true && hasPreview(photo.revision)
+            result[photo.id] = OfflineAvailability.resolve(photo, saved: saved, preview: hasThumb)
+        }
+        return result
+    }
+
     private let root: URL
     private var enabled: Bool
     private var writes = 0

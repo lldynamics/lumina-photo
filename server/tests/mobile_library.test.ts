@@ -7,6 +7,8 @@ import { setRequestUnlockedFolders, folderPrivacyKey } from '../src/media/folder
 import { setRequestAuth } from '../src/routes/auth.js';
 import { registerMobileLibrary } from '../src/routes/mobileLibrary.js';
 import { registerFamilyAlbums } from '../src/routes/familyAlbums.js';
+import { registerSearchConditions } from '../src/routes/searchConditions.js';
+import { withSearchTags } from '../src/routes/timeline.js';
 import { registerSmartAlbumRoutes } from '../src/routes/smartAlbums.js';
 import { registerAiRoutes } from '../src/routes/ai.js';
 import { getPeople, listPersonFaces, movePersonFaces, updatePerson } from '../src/ai/peopleService.js';
@@ -47,6 +49,7 @@ function setup(t: TestContext) {
   registerAiRoutes(app,ai,()=>true,()=>true);
   registerMobileLibrary(app,db,'.');
   registerFamilyAlbums(app,db);
+  registerSearchConditions(app, db);
   registerSmartAlbumRoutes(app,db);
   const send = (url:string,payload:Record<string,unknown>,method:'POST'|'PATCH'='POST') =>
     app.inject({method,url:'/api/'+url,payload});
@@ -294,4 +297,56 @@ test('person thumbnail, multi-face split and correction preserve covers and reje
   assert.equal((await move([3],split.json().personId)).statusCode,200);
   assert.equal(db.prepare('SELECT id FROM people WHERE id=1').get(),undefined);
   assert.equal((await data('people/'+split.json().personId+'/faces')).faces.length,3);
+});
+
+test('组合搜索按当前图库、相册、有效人脸、夜间时区、大小和截图来源取交集', async t => {
+  const { db, send, get, data, lock, as } = setup(t);
+  const find = (q: string) => data('mobile/search-conditions?' + q).then(r => r.ids);
+  await send('family', { name: 'Home' });
+  await send('family/1/items', { ids: [1,3,4] });
+  db.exec("UPDATE media SET taken_at_ts=1736157600000,location_name='浙江 · 杭州',is_screenshot=1 WHERE id IN (1,3,4)");
+  db.exec("UPDATE media SET file_size=1000000000,is_favorite=1,taken_at_ts=1736136000000 WHERE id=2");
+  db.exec("INSERT INTO albums(id,name,created_at,updated_at) VALUES(1,'A','','')");
+  db.exec("INSERT INTO album_media VALUES(1,1,'')");
+  db.exec("INSERT INTO people(id,name,created_at,updated_at) VALUES(1,'p','','')");
+  for (const id of [1,1,3,3,4,4]) {
+    db.prepare("INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at) VALUES(?,1,0,0,1,1,1,X'00','')").run(id);
+  }
+  lock();
+  assert.deepEqual(await find('city=杭州&group=1&family=1'), [1,3]);
+  // Batch location accepts city followed by a landmark. Search on the city
+  // component must agree with offline search and avoid similarly named places.
+  db.exec("UPDATE media SET location_name='杭州 · 西湖' WHERE id=1");
+  db.exec("UPDATE media SET location_name='浙江·杭州市·西湖区' WHERE id=3");
+  db.exec("UPDATE media SET location_name='宁波 · 杭州湾' WHERE id=2");
+  assert.deepEqual(await find('city=杭州'), [1,3]);
+  assert.deepEqual(await find('city=杭州市&group=1&family=1'), [1,3]);
+  assert.deepEqual(await find('album=in&unfavorited=1'), [1]);
+  assert.deepEqual(await find('album=out&minBytes=1000000000'), [2]);
+  assert.deepEqual(await find('screenshotsOrChat=1&album=out'), [3]);
+  db.exec("UPDATE media SET filename='mmexport42.jpg',is_screenshot=0 WHERE id=1");
+  as(2);
+  assert.deepEqual(await find('screenshotsOrChat=1'), [1]);
+  assert.deepEqual(await find('city=杭州&family=1'), []);
+  assert.deepEqual(await find('night=1&timeZone=Asia%2FShanghai&person=1'), [1]);
+  // 1 is at 10:00 UTC (18:00 Shanghai), 2 is at 04:00 UTC (12:00 Shanghai).
+  assert.deepEqual(await find('night=1&timeZone=UTC'), [2]);
+  assert.deepEqual(await find('night=1&timeZone=UTC&person=1'), []);
+  assert.deepEqual(await find('night=1&timeZone=Asia%2FShanghai'), [1]);
+  db.exec("UPDATE people SET is_hidden=1");
+  assert.deepEqual(await find('person=1'), []);
+  assert.deepEqual(await find('unfavorited=1'), [1]);
+  for (const q of ['', 'minBytes=-1','night=1&timeZone=bad-zone','timeZone=UTC','backup=1','group=2','city=a&city=b']) {
+    assert.equal((await get('mobile/search-conditions?'+q)).statusCode, 400);
+  }
+  as(-1);
+  assert.equal((await get('mobile/search-conditions?group=1')).statusCode,401);
+});
+
+test('offline search tags are scoped to the requested visible page and keep its order', t => {
+  const {db} = setup(t);
+  db.exec("INSERT INTO tags(id,path,created_at) VALUES(1,'旅行/杭州',''),(2,'家庭',''),(3,'无关','')");
+  db.exec("INSERT INTO media_tags VALUES(1,1),(2,1),(3,3)");
+  assert.deepEqual(withSearchTags(db,[{id:2},{id:1}]), [{id:2,searchTags:[]},{id:1,searchTags:['家庭','旅行/杭州']}]);
+  assert.deepEqual(withSearchTags(db,[]),[]);
 });

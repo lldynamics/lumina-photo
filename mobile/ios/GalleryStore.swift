@@ -797,6 +797,8 @@ final class GalleryStore {
             message = expired ? GalleryError.expired.localizedDescription : nil
         }
         SearchJournal.erase(scope)
+        do { try RuleBook.erase(scope) }
+        catch { message = "当前账号的动态搜索清除失败，请检查本机存储。" }
         favorites.forget(scope)
         for suffix in ["", ".start", ".end"] {
             UserDefaults.standard.removeObject(forKey: "travelPack." + scope.uuidString + suffix)
@@ -860,6 +862,25 @@ final class GalleryStore {
         do { try await OfflineFiles.shared.markFavorites(saved, scope: scope) }
         catch { if visibleScope == scope { message = "收藏已同步，离线相册的收藏记录暂未更新。" } }
     }
+
+    func offlineAfterSearchFailure(_ error: Error, session: GallerySession) async -> Bool {
+        guard let error = error as? URLError, [.notConnectedToInternet, .timedOut, .cannotConnectToHost,
+              .cannotFindHost, .networkConnectionLost, .dnsLookupFailed].contains(error.code),
+              api?.session == session, session.expires > Date(), !loadingRemote, !Task.isCancelled else { return false }
+        if offline { return true }
+        let current = version
+        let cached = await cache?.snapshot() ?? []
+        guard !Task.isCancelled, version == current, api?.session == session, !loadingRemote else { return false }
+        version += 1
+        offline = true
+        remote = cached.filter { !trashedIDs.contains($0.id) }
+        invalidateFavorites()
+        catalog = nil; addition = nil; more = 0; albums = []; folders = []; discovery = Discovery()
+        message = "NAS 离线，正在检索此账号已下载和已缓存的项目。"
+        revision += 1
+        return true
+    }
+
     func refreshRemote() async {
         guard let api else { return }
         version += 1

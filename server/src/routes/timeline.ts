@@ -35,7 +35,24 @@ import type { MediaFilterParams, MediaType } from '../types.js';
 import { getAllowedLibraryIds, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { isTruthyQueryFlag, parseCsvPositiveIds } from './routeUtils.js';
 
+// Enrich only the IDs already scoped by the timeline, in one lookup per
+// page. Avoid per-item queries and any tag data on the regular web feed.
+export function withSearchTags<T extends { id: number }>(db: DatabaseSync, items: T[]) {
+  if (!items.length) return [];
+  const tags = new Map<number, string[]>();
+  for (const row of db.prepare(
+    'SELECT mt.media_id, t.path FROM media_tags mt JOIN tags t ON t.id=mt.tag_id ' +
+    'WHERE mt.media_id IN (SELECT value FROM json_each(?)) ORDER BY mt.media_id,t.path',
+  ).iterate(JSON.stringify(items.map(i => i.id)))) {
+    const id = Number(row.media_id);
+    if (!tags.has(id)) tags.set(id, []);
+    tags.get(id)!.push(String(row.path));
+  }
+  return items.map(item => ({ ...item, searchTags: tags.get(item.id) ?? [] }));
+}
+
 export interface TimelineQuery {
+  searchTags?: string;
   matchNone?: string; limit?: string; offset?: string; cursor?: string; direction?: string; idsOnly?: string;
   type?: string; favorite?: string; inbox?: string; minRating?: string; albumId?: string; includeSubAlbums?: string;
   tagPath?: string; libraryId?: string; folderPath?: string; includeSubfolders?: string; search?: string;
@@ -174,7 +191,9 @@ export function registerTimelineRoutes(
       const tag = crypto.createHash('sha256').update(JSON.stringify([skeletonEpoch, filter, order,
         catalogRevision(db, ['media', 'privacy', 'albums', 'tags', 'people', 'search'])])).digest('hex');
       if (revision && revision !== tag) return reply.code(409).send({ error: '照片已变化，请刷新时间线' });
-      return { revision: tag, ...wallWindow(db, filter, order, first && last ? { first, last, limit, offset } : undefined, Number(anchor)) };
+      const window = wallWindow(db, filter, order, first && last ? { first, last, limit, offset } : undefined, Number(anchor));
+      if (window.items && req.query.searchTags === '1') return { revision: tag, items: withSearchTags(db, window.items) };
+      return { revision: tag, ...window };
     },
   );
 
@@ -328,7 +347,7 @@ export function registerTimelineRoutes(
       }
       return { items, editVersion: editPageVersion(items) };
     }
-    return { items };
+    return { items: req.query.searchTags === '1' ? withSearchTags(db, items) : items };
   });
 
   app.get<{ Params: { bucket: string }; Querystring: TimelineQuery }>('/api/timeline/bucket/:bucket', async (req, reply) => {

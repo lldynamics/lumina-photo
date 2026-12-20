@@ -125,6 +125,7 @@ private actor PhotoReader {
       result.digest = PhotoIdentity.key(
         video: photo.video, live: photo.live, parts: staged.items.map(\.part))
       result.bytes = staged.items.reduce(0) { $0 + Int64($1.part.bytes) }
+      result.filename = staged.items.first?.part.filename
     } else if photo.video {
       throw TransferError.unavailable
     }
@@ -269,7 +270,7 @@ struct InsightPanel: View {
       Section {
         NavigationLink("待复核列表 · \(store.review.choices.pending.count) 项") { PendingReview() }
         if !store.review.choices.hidden.isEmpty {
-          Button("恢复已忽略的相似组 · \(store.review.choices.hidden.count) 组") {
+          Button("恢复已忽略的照片组 · \(store.review.choices.hidden.count) 组") {
             store.review.edit { $0.hidden.removeAll() }
           }
         }

@@ -36,6 +36,7 @@ final class PhotoSearch {
     var history = SearchHistory()
     var grid = GridSnapshot()
     var highlight = [String: OCRHit]()
+    var availability = [Int: OfflineAvailability]()
     var missingFaceCounts = 0
     var loading = false
     var error: String?
@@ -76,6 +77,7 @@ final class PhotoSearch {
         page = nil
         grid = GridSnapshot()
         highlight = [:]
+        availability = [:]
         remote = []
         localHits = []
     }
@@ -108,7 +110,7 @@ final class PhotoSearch {
             guard !loading && (newer ? earlierPages : more) > 0 else { return }
         } else { reset() }
         let value = draft
-        guard !value.title.isEmpty, owner == store.visibleScope, !typing || value.mode == 0 else { return }
+        guard !value.title.isEmpty, owner == store.visibleScope, !typing || value.mode == 0 || (store.offline && value.mode != 2) else { return }
         if !append && !typing {
             history.record(value)
             persist()
@@ -125,7 +127,7 @@ final class PhotoSearch {
                     let albums = Dictionary(uniqueKeysWithValues: store.intelligence.localTopics.map { ($0.topic, $0.link.members ?? []) })
                     let membership = try await AlbumMembership.resolve(store.localAlbums, needed: parsed.conditions.needsAlbums)
                     let (ids, incomplete) = await Task.detached(priority: .userInitiated) { [local = store.local, index = store.insights.records] in
-                        let missing = parsed.conditions.group ? local.lazy.filter {
+                        let missing = parsed.conditions.needsFaces ? local.lazy.filter {
                             !$0.video && (index[$0.id]?.faceCount == nil || index[$0.id]?.modified != $0.modified)
                         }.count : 0
                         let ids = parsed.localIDs(local, albums: albums, index: index, membership: membership)
@@ -148,7 +150,11 @@ final class PhotoSearch {
                     }
                     return
                 }
-                guard let api, !store.offline else { throw TransferError.unavailable }
+                guard let api else { throw TransferError.unavailable }
+                if store.offline {
+                    try await showOffline(store, value: value, parsed: parsed, session: api.session)
+                    return
+                }
                 let refined: Set<Int>?
                 if !append && !parsed.conditions.remote.isEmpty {
                     struct Allowed: Decodable { let ids: [Int] }
@@ -185,12 +191,38 @@ final class PhotoSearch {
                 await display(store, value: value, parsed: parsed)
             } catch {
                 if Task.isCancelled { return }
+                if let api, await store.offlineAfterSearchFailure(error, session: api.session) {
+                    do { try await showOffline(store, value: value, parsed: PhotoQuery(value.text), session: api.session) }
+                    catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                    return
+                }
                 if case GalleryError.unavailable(404) = error, !PhotoQuery(value.text).conditions.remote.isEmpty {
                     self.error = "当前 NAS 不支持组合条件，请升级相册服务或仅查本机。"
                 } else { self.error = error.localizedDescription }
                 if let api { await store.handle(error, scope: api.session.scope) }
             }
         }
+    }
+
+    private func showOffline(_ store: GalleryStore, value: SearchPreset, parsed: PhotoQuery, session: GallerySession) async throws {
+        guard store.offline, session.scope == owner, store.api?.session == session,
+              session.expires > Date(), let cache = store.cache else { throw GalleryError.expired }
+        guard value.mode != 2, !parsed.requiresNAS, value.filter["personId"] == nil else {
+            error = "人物、相册归属和 AI 搜索需要连接 NAS。离线时可搜索日期、地点、文件名、标签和收藏。"
+            return
+        }
+        let saved = store.savedOriginals
+        guard let matches = await WallComputation.run({ [cached = store.remote, trashed = store.trashedIDs, pending = store.favorites.changes] in
+            try parsed.offline(cached: cached, saved: saved, trashed: trashed, location: value.filter["location"], pending: pending)
+        }) else { throw CancellationError() }
+        let labels = try await cache.availability(matches, saved: saved)
+        try Task.checkCancellation()
+        guard session.expires > Date(), store.api?.session == session, value == draft, store.offline else { return }
+        remote = matches
+        availability = labels
+        page = nil
+        checkedNAS = true
+        await display(store, value: value, parsed: parsed)
     }
 
     private func display(_ store: GalleryStore, value: SearchPreset, parsed: PhotoQuery) async {
@@ -233,7 +265,16 @@ struct SearchOptions: View {
                     Text("AI 语义").tag(2)
                 }.pickerStyle(.segmented)
             }
-            if value.mode != 0 {
+            if store.offline && value.mode != 0 {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("离线搜索 · 仅本账号已下载或已缓存的记录，标签和收藏以上次同步为准。")
+                    if !model.availability.isEmpty {
+                        Text([OfflineAvailability.original, .preview, .network].map { kind in
+                            "\(kind.rawValue) \(model.availability.values.filter { $0 == kind }.count)"
+                        }.joined(separator: " · "))
+                    }
+                }.font(.footnote).foregroundStyle(.secondary)
+            } else if value.mode != 0 {
                 Text(value.mode == 2 ? "提交到 NAS 的 AI 索引，最多 60 项。" : "点搜索才会将条件发送到当前 NAS。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -396,8 +437,13 @@ struct SearchOptions: View {
             if conditions.family {
                 Text("家人指本机相册名含「家人、家庭、全家、家族、Family」的项目，或 NAS 家庭共享相册中的项目。")
             }
-            if conditions.group {
-                Text("合照指识别到至少两张人脸的照片。")
+            if conditions.night { Text("晚上按本机时区 18 点至次日 6 点前筛选。") }
+            if conditions.minimumBytes != nil { Text("只纳入已知原件大小的项目，1 GB 按 10 亿字节计算。") }
+            if conditions.screenshotsOrChat {
+                Text("按截图标记、微信来源相册或已记录的文件名判断。微信来源相册不计入手动整理。")
+            }
+            if conditions.needsFaces {
+                Text(conditions.group ? "合照指识别到至少两张人脸的照片。" : "有人物指识别到至少一张人脸的照片。")
                 if model.missingFaceCounts > 0 && value.localScope {
                     NavigationLink("还有 \(model.missingFaceCounts) 张未识别人数，继续分析") { InsightPanel() }
                 }
@@ -411,7 +457,7 @@ struct SearchOptions: View {
     @ViewBuilder private var suggestions: some View {
         let part = value.text.last?.isWhitespace == true ? "" : String(query.split(whereSeparator: \.isWhitespace).last ?? "")
         let words = ["今天", "昨天", "上个月", "去年", "收藏", "实况", "视频", "截图", "最近3个月",
-                     "未加入相册", "未独立备份", "家人", "合照", "模糊", "过暗", "闭眼"]
+                     "未加入相册", "未独立备份", "未收藏", "晚上", "有人物", "1GB以上", "家人", "合照", "模糊", "过暗", "闭眼"]
             + years.map(\.title) + SceneTopic.allCases.map(\.rawValue)
         let existing = Set(value.tokens)
         let list = words.filter { !existing.contains($0) && (part.isEmpty || $0.localizedStandardContains(part)) }.prefix(14)

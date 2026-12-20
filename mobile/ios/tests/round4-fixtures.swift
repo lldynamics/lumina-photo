@@ -117,6 +117,30 @@ enum FourthRound {
         precondition(smart.matches(photos,topics:[:],index:records,now:now,calendar:calendar,membership:membership) == ["p:video"])
         let wrong = ["home": PhotoInsight(modified: 0, faceReady: true, faceCount: 2)]
         precondition(parse("合照").localIDs(photos, albums:[:], index:wrong).isEmpty)
+        precondition(matches("去年在杭州拍摄的家庭合照") == ["p:home"])
+        precondition(matches("最近三个月没有加入相册的视频") == ["p:video"])
+        let before2020 = parse("2020 年以前没有收藏的照片")
+        precondition(before2020.conditions.unfavorited && before2020.filter["dateTo"] == "2019-12-31")
+        let big = parse("已经备份但手机仍保留的 1GB 以上视频")
+        precondition(big.conditions.minimumBytes == 1_000_000_000 && big.conditions.backup == true && big.keywords.isEmpty)
+        let night = parse("拍摄于晚上、包含人物的照片")
+        precondition(night.conditions.night && night.conditions.person && night.keywords.isEmpty)
+        let unfiled = parse("尚未整理的截图和微信保存图片")
+        precondition(unfiled.conditions.screenshotsOrChat && unfiled.conditions.filed == false && unfiled.keywords.isEmpty)
+        let evening = calendar.date(from: DateComponents(year: 2019, month: 12, day: 31, hour: 18))!
+        let shot = LocalPhoto(id: "shot", date: evening, modified: 1, video: false, live: false, duration: 0, favorite: false, screenshot: true)
+        let chat = LocalPhoto(id: "chat", date: day(2020,1,1), modified: 1, video: false, live: false, duration: 0, favorite: false, originalName: "mmexport42.jpg")
+        let film = LocalPhoto(id: "film", date: now, modified: 1, video: true, live: false, duration: 12, favorite: false, backed: true, originalBytes: 1_000_000_000)
+        let mix = [shot,chat,film,clip]
+        precondition(big.localIDs(mix, albums: [:]) == ["p:film"])
+        precondition(before2020.localIDs(mix, albums: [:]) == ["p:shot"])
+        precondition(night.localIDs(mix, albums: [:], index:["shot":records["solo"]!]) == ["p:shot"])
+        precondition(unfiled.localIDs(mix, albums: [:], membership: membership) == ["p:shot","p:chat"])
+        precondition(unfiled.localIDs(mix, albums: [:], membership: AlbumMembership(filed:["chat"])) == ["p:shot"])
+        let bookmark = SmartRule(title:"大视频", search:SearchPreset(text:"已独立备份 1GB以上 视频"))
+        precondition(bookmark.matches(mix, topics:[:], index:[:]) == ["p:film"])
+        precondition(PhotoQuery("0.5GB 以上").conditions.minimumBytes == 500_000_000)
+        print("All six Chinese search examples, missing metadata, mixed sources, calendar and size boundaries passed")
         print("Combined search: family and group, city, dates, album membership, backups, chips and smart rules passed")
     }
 

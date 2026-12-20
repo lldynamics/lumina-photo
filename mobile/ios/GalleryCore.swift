@@ -77,6 +77,7 @@ struct RemotePhoto: Codable, Identifiable, Sendable {
     var wallDay: String?
     var wallTime: Double?
     var wallOrder: String?
+    var searchTags: [String]?
     /// Opaque scan revision. Unlike contentKey, it is already available before hashing.
     var sourceVersion: String?
 
@@ -764,6 +765,11 @@ struct PhotoQuery: Sendable {
             if ["今年","去年","前年"].contains(word) {
                 word = String(calendar.component(.year, from: today) - (word == "去年" ? 1 : word == "前年" ? 2 : 0))
             }
+            if word.hasSuffix("年以前"), let y = Int(word.dropLast(3)), (1001...9999).contains(y) {
+                filter["dateFrom"] = "1000-01-01"; filter["dateTo"] = "\(y - 1)-12-31"
+                terms.append(word)
+                continue
+            }
             let year = word.hasSuffix("年") ? String(word.dropLast()) : word
             if year.count == 4, let y = Int(year), (1000...9999).contains(y) {
                 filter["dateFrom"] = year + "-01-01"; filter["dateTo"] = year + "-12-31"
@@ -811,11 +817,63 @@ struct PhotoQuery: Sendable {
             let record = index[photo.id].flatMap { $0.modified == photo.modified ? $0 : nil }
             guard period?.contains(photo.date) != false, video == nil || photo.video == video,
                   !favorite || photo.favorite, !live || photo.live, !screenshot || photo.screenshot,
-                  conditions.includes(photo, record, membership: membership),
-                  keywords.allSatisfy({ record?.matches($0) == true }),
+                  conditions.includes(photo, record, membership: membership, calendar: calendar),
+                  keywords.allSatisfy({ record?.matches($0) == true || photo.originalName?.localizedStandardContains($0) == true }),
                   topics.allSatisfy({ group in group.contains { albums[$0]?.contains(id) == true || record?.scenes.contains($0) == true } }) else { return nil }
             return id
         })
+    }
+}
+
+enum OfflineAvailability: String, Sendable {
+    case original = "离线原图", preview = "仅缩略图", network = "需联网"
+
+    static func resolve(_ photo: RemotePhoto, saved: [Int:RemotePhoto], preview: Bool) -> Self {
+        if saved[photo.id]?.canRepresent(photo) == true { return .original }
+        return preview ? .preview : .network
+    }
+}
+
+extension PhotoQuery {
+    var requiresNAS: Bool { conditions.needsFaces || conditions.filed != nil || conditions.family }
+
+    func offline(cached: [RemotePhoto], saved: [Int:RemotePhoto], trashed: Set<Int>,
+                 location: String? = nil, pending: FavoriteLedger = FavoriteLedger()) throws -> [RemotePhoto] {
+        guard !requiresNAS, conditions.backup == nil else { throw GalleryError.invalid }
+        let period = SearchConditions.interval(filter, calendar)
+        let words = (filter["search"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+        var records = saved
+        for photo in cached {
+            try Task.checkCancellation()
+            var fresh = photo
+            if let copy = saved[photo.id], copy.canRepresent(photo), photo.searchTags == nil {
+                fresh.searchTags = copy.searchTags
+            }
+            records[photo.id] = fresh
+        }
+        for edit in pending.pending.values {
+            guard let photo = records[edit.id], edit.matches(photo) else { continue }
+            records[edit.id]?.isFavorite = edit.value
+        }
+        return try records.values.filter { photo in
+            try Task.checkCancellation()
+            guard !trashed.contains(photo.id), photo.deletedAt == nil,
+                  period?.contains(photo.date) != false,
+                  filter["type"].map({ $0 == photo.mediaType }) != false,
+                  filter["favorite"] != "1" || photo.isFavorite,
+                  !conditions.unfavorited || !photo.isFavorite,
+                  filter["hasLivePhotoOnly"] != "1" || photo.hasLivePhoto,
+                  filter["screenshots"] != "1" || photo.isScreenshot == true,
+                  !conditions.night || SearchConditions.atNight(photo.date, calendar: calendar),
+                  conditions.minimumBytes.map({ photo.fileSize >= $0 }) != false,
+                  location == nil || location == photo.locationName,
+                  !conditions.screenshotsOrChat || (photo.mediaType == "photo" &&
+                    (photo.isScreenshot == true || AlbumMembership.isWeChat(photo.filename))) else { return false }
+            let place = photo.locationName ?? ""
+            if let city = conditions.city, !SearchConditions.matchesCity(city, in: place) { return false }
+            let text = [photo.filename, place] + (photo.searchTags ?? [])
+            return words.allSatisfy { word in text.contains { $0.localizedStandardContains(word) } }
+        }.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 }
 
@@ -825,6 +883,7 @@ struct PhotoInsight: Sendable, Codable {
     var bytes: Int64 = 0
     var light = 0.5
     var sharpness = 10.0
+    var filename: String?
     var closed = false
     var ocrReady = false
     var faceReady = false
@@ -843,7 +902,7 @@ struct PhotoInsight: Sendable, Codable {
     func matches(_ term:String) -> Bool {
         let needle = term.replacingOccurrences(of:" ",with:"")
         return text.replacingOccurrences(of:" ",with:"").localizedStandardContains(needle)
-            || labels.contains(term) || problems.contains(term)
+            || labels.contains(term) || problems.contains(term) || filename?.localizedStandardContains(term) == true
     }
 }
 

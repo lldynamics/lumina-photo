@@ -92,6 +92,26 @@ enum OfflineFixtures {
         let after = try await disk.travel(album, api: api, cache: cache, offline: true)
         precondition(after.ready && !after.canRepair && after.bytes == 0 && after.verified == 3 && after.gaps.isEmpty)
         let catalog = try await disk.catalog(scope)
+        let manifest = try await disk.list(scope)[0].directory.appending(path: "album.json")
+        let untouched = try Data(contentsOf: manifest)
+        var queue = FavoriteLedger()
+        queue.put([first], value: true)
+        let pending = try PhotoQuery("收藏").offline(cached: [first], saved: catalog, trashed: [], pending: queue)
+        precondition(pending.map(\.id) == [first.id])
+        try await disk.markFavorites(queue.pending, scope: scope)
+        let reopened = try await OfflineFiles(directory: directory).catalog(scope)
+        precondition(reopened[first.id]?.isFavorite == true)
+        let otherUser = try await disk.catalog(UUID())
+        precondition(otherUser.isEmpty)
+        var replaced = first
+        replaced.sourceVersion = "another-original"
+        queue.put([replaced], value: false)
+        try await disk.markFavorites(queue.pending, scope: scope)
+        let kept = try await disk.catalog(scope)
+        precondition(kept[first.id]?.isFavorite == true)
+        let original = try Data(contentsOf: manifest)
+        precondition(original == untouched)
+        print("Offline favorites: pending search, durable receipt, changed original, account isolation and unmodified album manifest passed")
         let motion = await disk.file(catalog[2]!, session: api.session, motion: true)!
         try FileManager.default.removeItem(at: motion)
         let video = await disk.file(catalog[3]!, session: api.session)!

@@ -717,6 +717,8 @@ struct ExploreHome: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.exploreSearchHosted) private var hosted
     var searchOnly = false
+    var smartSearch: SearchPreset?
+    var smartScope: UUID?
     @FocusState private var focus: Bool
     @State private var search = PhotoSearch()
     @State private var customize = false
@@ -736,7 +738,7 @@ struct ExploreHome: View {
         GalleryWall(grid: search.grid, paging: ViewerPaging(snapshot: { search.grid }, available: { previous in
             (previous ? search.earlierPages : search.more) > 0
         }, load: { previous in await search.nextPage(store, newer: previous) }), bulk: search.selection(store), nextPage: search.more > 0 ? { search.run(store, append: true) } : nil,
-                    highlight: search.highlight) {
+                    highlight: search.highlight, availability: search.availability) {
             LazyVStack(alignment: .leading, spacing: 16) {
                 SearchOptions(model: search, years: years, focus: $focus, nativeField: native)
                 if !search.started && !search.loading && search.draft.title.isEmpty {
@@ -799,11 +801,27 @@ struct ExploreHome: View {
         .navigationBarTitleDisplayMode(searchOnly ? .inline : .large)
         .refreshable { await store.refreshRemote() }
         .onAppear {
-            search.restore(store); focus = searchOnly && !search.started
+            search.restore(store)
+            focus = searchOnly && !search.started && smartSearch == nil
+            if let smartSearch, smartScope == store.visibleScope, !search.started {
+                search.draft = smartSearch
+                search.run(store)
+            }
             if hosted { store.exploreQuery = search.draft.text }
         }
         .onDisappear { search.cancel() }
         .onChange(of: store.status) { _, _ in search.reset() }
+        .onChange(of: store.visibleScope) { _, _ in
+            search.reset(); search.draft = SearchPreset(); search.restore(store)
+        }
+        .onChange(of: store.offline) { _, offline in
+            if !search.loading && search.started && search.draft.mode != 0 {
+                if offline { search.run(store) } else { search.reset() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            if smartSearch != nil && smartScope == store.visibleScope && search.started { search.run(store) }
+        }
         .onChange(of: store.changeGeneration) { _, _ in
             if search.started || search.loading {
                 if search.draft.mode == 0 { search.run(store, typing: true) }

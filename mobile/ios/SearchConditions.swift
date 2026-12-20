@@ -3,6 +3,12 @@ import Foundation
 struct AlbumMembership: Sendable {
     var filed = Set<String>()
     var family = Set<String>()
+    var wechat = Set<String>()
+
+    static func isWeChat(_ text: String) -> Bool {
+        let name = text.lowercased()
+        return name.contains("微信") || name.contains("wechat") || name.hasPrefix("mmexport") || name.hasPrefix("wx_camera")
+    }
 
     static func familyName(_ name: String) -> Bool {
         ["家人", "家庭", "全家", "家族", "family"].contains { name.localizedCaseInsensitiveContains($0) }
@@ -15,7 +21,19 @@ struct SearchConditions: Sendable {
     var family = false
     var group = false
     var city: String?
-    var needsAlbums: Bool { filed != nil || family }
+    var unfavorited = false
+    var person = false
+    var night = false
+    var minimumBytes: Int64?
+    var screenshotsOrChat = false
+    var needsAlbums: Bool { filed != nil || family || screenshotsOrChat }
+    var needsFaces: Bool { group || person }
+
+    static func atNight(_ date: Date, calendar: Calendar) -> Bool {
+        guard date != .distantPast else { return false }
+        let hour = calendar.component(.hour, from: date)
+        return hour >= 18 || hour < 6
+    }
 
     var remote: [String: String] {
         var result = [String: String]()
@@ -23,6 +41,11 @@ struct SearchConditions: Sendable {
         if let city { result["city"] = city }
         if family { result["family"] = "1" }
         if group { result["group"] = "1" }
+        if person { result["person"] = "1" }
+        if night { result["night"] = "1"; result["timeZone"] = TimeZone.current.identifier }
+        if unfavorited { result["unfavorited"] = "1" }
+        if let minimumBytes { result["minBytes"] = String(minimumBytes) }
+        if screenshotsOrChat { result["screenshotsOrChat"] = "1" }
         return result
     }
 
@@ -34,7 +57,12 @@ struct SearchConditions: Sendable {
         case "已独立备份": backup = true
         case "家人": family = true
         case "合照": group = true
+        case "未收藏": unfavorited = true
+        case "有人物": person = true
+        case "晚上": night = true
+        case "截图或微信图片": screenshotsOrChat = true
         default:
+            if let value = Self.bytes(word) { minimumBytes = value; return true }
             let place = word.hasSuffix("市") ? String(word.dropLast()) : word
             guard CityIndex.names.contains(place) else { return false }
             city = place
@@ -42,20 +70,49 @@ struct SearchConditions: Sendable {
         return true
     }
 
-    func includes(_ photo: LocalPhoto, _ record: PhotoInsight?, membership: AlbumMembership?) -> Bool {
+    static func matchesCity(_ city: String, in place: String) -> Bool {
+        let name = city.replacingOccurrences(of: " ", with: "")
+        let key = name.hasSuffix("市") ? String(name.dropLast()) : name
+        guard !key.isEmpty else { return false }
+        let components = "·" + place.replacingOccurrences(of: " ", with: "") + "·"
+        return components.contains("·\(key)·") || components.contains("·\(key)市·")
+    }
+
+    func includes(_ photo: LocalPhoto, _ record: PhotoInsight?, membership: AlbumMembership?, calendar: Calendar = .current) -> Bool {
+        if unfavorited && photo.favorite { return false }
+        if night && !Self.atNight(photo.date, calendar: calendar) { return false }
+        if let minimumBytes, max(photo.originalBytes ?? 0, record?.bytes ?? 0) < minimumBytes { return false }
+        if screenshotsOrChat && (photo.video || (!photo.screenshot && membership?.wechat.contains(photo.id) != true &&
+            !AlbumMembership.isWeChat(record?.filename ?? photo.originalName ?? ""))) { return false }
         if let backup, (photo.backed && !photo.ingestFailed) != backup { return false }
         if let filed, membership?.filed.contains(photo.id) != filed { return false }
         if family && membership?.family.contains(photo.id) != true { return false }
-        if group && (photo.video || record?.faceReady != true || (record?.faceCount ?? 0) < 2) { return false }
+        if needsFaces && (photo.video || record?.faceReady != true || (record?.faceCount ?? 0) < (group ? 2 : 1)) { return false }
         if let city {
             guard let y = photo.latitude, let x = photo.longitude, let place = CityIndex.lookup(y, x),
-                  place == city || place.hasSuffix(" · " + city) else { return false }
+                  Self.matchesCity(city, in: place) else { return false }
         }
         return true
     }
 
+    // GB/MB follow decimal units. Reject invalid or unrepresentable input
+    // instead of broadening a size filter to include every photo.
+    private static func bytes(_ word: String) -> Int64? {
+        for (unit, multiplier) in [("GB以上", 1e9), ("MB以上", 1e6)] where word.hasSuffix(unit) {
+            if let value = Double(word.dropLast(unit.count)), value > 0, value.isFinite,
+               let bytes = Int64(exactly: (value * multiplier).rounded(.up)) { return bytes }
+        }
+        return nil
+    }
+
     // Longest phrases first so a negative condition cannot turn into a positive one.
     private static let replacements: [([String], String)] = [
+        (["截图和微信保存图片","截图或微信保存图片","截图和微信图片","截图或微信图片"],"截图或微信图片"),
+        (["尚未整理","还没有整理","没有整理","未整理"],"未加入相册"),
+        (["没有收藏","尚未收藏","未收藏"],"未收藏"),
+        (["已备份但手机仍保留","已经备份但手机仍保留","手机仍保留的已备份","已经备份","已备份"],"已独立备份"),
+        (["拍摄于晚上","晚上拍摄","夜间","晚上"],"晚上"),
+        (["包含人物","有人物","含有人脸"],"有人物"),
         (["还没有加入相册","还没加入相册","没有加入相册","没加入相册","未加入任何相册","未加入相册","未入相册","未归档"],"未加入相册"),
         (["已经加入相册","已加入相册","已归档"],"已加入相册"),
         (["还没有独立备份","还没独立备份","尚未独立备份","没有独立备份","没独立备份","未独立备份"],"未独立备份"),
@@ -76,9 +133,13 @@ struct SearchConditions: Sendable {
         return tens * 10 + units
     }
     static func normalize(_ input: String) -> String {
-        let input = input.replacingOccurrences(of: "最近半年", with: "最近6个月")
-        var text = input
-        var structured = false
+        let original = input.replacingOccurrences(of: "最近半年", with: "最近6个月")
+        var text = original.replacingOccurrences(of: #"([0-9]{4})\s*年\s*(?:以前|之前)"#,
+            with: " $1年以前 ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?i)([0-9]+(?:\.[0-9]+)?)\s*GB\s*以上"#, with: " $1GB以上 ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?i)([0-9]+(?:\.[0-9]+)?)\s*MB\s*以上"#, with: " $1MB以上 ", options: .regularExpression)
+        var structured = text != original
+        let input = text
         let matches = duration?.matches(in: input, range: NSRange(input.startIndex..., in: input)) ?? []
         for item in matches.reversed() {
             guard let span = Range(item.range, in: input), let amount = Range(item.range(at: 1), in: input),
@@ -95,6 +156,7 @@ struct SearchConditions: Sendable {
             }
         }
         guard structured else { return text }
+        text = text.replacingOccurrences(of: "[、，,。]", with: " ", options: .regularExpression)
         return text.split(whereSeparator: \.isWhitespace).compactMap { part -> String? in
             var word = String(part)
             for prefix in ["但还","并且","但是","同时","以及","但","且","的","在"] where word.hasPrefix(prefix) {

@@ -212,7 +212,9 @@ extension GalleryAPI {
             }
             return batch
         }
-        let result: Batch = try await get("timeline/wall", catalog.query(range))
+        var query = try catalog.query(range)
+        query["searchTags"] = "1"
+        let result: Batch = try await get("timeline/wall", query)
         guard result.items.count == range.count, Set(result.items.map(\.id)).count == range.count,
               result.items.enumerated().allSatisfy({ i, photo in
                 photo.wallOrder == catalog.order.rawValue && photo.wallDay == catalog.stamp(at: range.lowerBound + i)

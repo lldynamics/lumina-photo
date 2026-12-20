@@ -258,6 +258,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     var bulk: SelectionSource?
     var nextPage: (() -> Void)?
     var highlight: [String: OCRHit] = [:]
+    var availability: [Int: OfflineAvailability] = [:]
     @ViewBuilder let header: () -> Header
     @ViewBuilder let footer: () -> Footer
 
@@ -1100,16 +1101,44 @@ struct GalleryWall<Header: View, Footer: View>: View {
         }
     }
 
+    @ViewBuilder private func caption(_ item: GalleryItem) -> some View {
+        if let id = item.remote?.id, let label = availability[id] {
+            Text(label.rawValue).font(.caption2.weight(.semibold)).lineLimit(1)
+                .foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 2)
+                .background(.black.opacity(0.7), in: Capsule()).padding(3)
+        } else if let hit = highlight[item.id] {
+            OCRCaption(hit: hit)
+        }
+    }
+
+    private func accessibleState(_ item: GalleryItem) -> String {
+        let text = item.remote.flatMap { availability[$0.id]?.rawValue } ?? store.signal(item, work: work).rawValue
+        return text + (item.favorite ? "，已收藏" : "")
+    }
+
+    private func tilePreview(_ item: GalleryItem) -> some View {
+        // UIKit presents previews in a separate hosting hierarchy.
+        let ratio = max(0.1, min(10, item.aspect))
+        let width: CGFloat = sizeClass == .regular ? 344 : 292
+        let height: CGFloat = sizeClass == .regular ? 414 : 334
+        return Group {
+            if item.video {
+                VideoHoverPreview(item: item)
+            } else {
+                GalleryImage(item: item, cover: true)
+            }
+        }
+        .environment(store)
+        .frame(width: min(width, height * ratio), height: min(height, width / ratio))
+        .clipped().accessibilityHidden(true)
+    }
+
     private func tile(_ item: GalleryItem) -> some View {
                 Button { tap(item) } label: {
                     Color.clear.aspectRatio(masonry ? item.aspect : 1, contentMode: .fit)
                         .overlay { Tile(item: item, selected: selecting ? chosen.contains(item.id) : nil) }
                         .clipShape(RoundedRectangle(cornerRadius: cornerStyle.radius, style: .continuous))
-                        .overlay(alignment: .bottom) {
-                            if let hit = highlight[item.id] {
-                                OCRCaption(hit: hit)
-                            }
-                        }
+                        .overlay(alignment: .bottom) { caption(item) }
                         .contentShape([.interaction, .accessibility], Rectangle())
                         .galleryZoomSource(item.id, namespace: zoom, radius: cornerStyle.radius)
                 }
@@ -1134,27 +1163,14 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 .disabled(actions.busy)
                 .accessibilityIdentifier("gallery.tile")
                 .accessibilityLabel(item.wallMediaLabel + " " + (item.date == .distantPast ? "日期未知" : item.date.formatted()))
-                .accessibilityValue(store.signal(item, work: work).rawValue + (item.favorite ? "，已收藏" : ""))
+                .accessibilityValue(accessibleState(item))
                 .accessibilityAction(named: "查看照片状态") { statusItem = item }
                 .accessibilityAction(named: "删除") { requestRemoval([item]) }
                 .accessibilityAddTraits(chosen.contains(item.id) ? .isSelected : [])
                 .contextMenu {
                     tileMenu(item)
                 } preview: {
-                    // UIKit presents previews in a separate hosting hierarchy.
-                    let ratio = max(0.1, min(10, item.aspect))
-                    let width: CGFloat = sizeClass == .regular ? 344 : 292
-                    let height: CGFloat = sizeClass == .regular ? 414 : 334
-                    Group {
-                        if item.video {
-                            VideoHoverPreview(item: item)
-                        } else {
-                            GalleryImage(item: item, cover: true)
-                        }
-                    }
-                    .environment(store)
-                    .frame(width: min(width, height * ratio), height: min(height, width / ratio))
-                    .clipped().accessibilityHidden(true)
+                    tilePreview(item)
                 }
                 .onAppear {
                     if viewer == nil, pending == nil, let nextPage, let i = grid.index[item.id], i >= grid.threshold,

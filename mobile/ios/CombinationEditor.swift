@@ -14,7 +14,8 @@ extension AlbumMembership {
                 if let members = link.members {
                     for member in members where member.hasPrefix("p:") {
                         let local = String(member.dropFirst(2))
-                        result.filed.insert(local)
+                        if isWeChat(link.title) { result.wechat.insert(local) }
+                        else { result.filed.insert(local) }
                         if familyName(link.title) { result.family.insert(local) }
                     }
                     continue
@@ -22,13 +23,14 @@ extension AlbumMembership {
                 guard let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject
                 else { throw GalleryError.mismatch }
                 let family = familyName(album.localizedTitle ?? link.title)
+                let chat = isWeChat(album.localizedTitle ?? link.title)
                 let options = PHFetchOptions()
                 options.includeAllBurstAssets = true
                 let assets = PHAsset.fetchAssets(in: album, options: options)
                 for offset in 0..<assets.count {
                     if offset.isMultiple(of: 256) { try Task.checkCancellation() }
                     let identifier = assets.object(at: offset).localIdentifier
-                    result.filed.insert(identifier)
+                    if chat { result.wechat.insert(identifier) } else { result.filed.insert(identifier) }
                     if family { result.family.insert(identifier) }
                 }
             }
@@ -82,6 +84,7 @@ struct ConditionEditor: View {
                     } footer: { Text("可填日期、城市或识别词，也可以用空格组合多个条件。") }
                     quick("时间", ["昨天","上个月","去年","今年","最近7天","最近3个月","最近半年"])
                     quick("内容", ["照片","视频","实况","截图","收藏","家人","合照"])
+                    quick("进阶", ["2020年以前","未收藏","晚上","有人物","1GB以上","截图或微信图片"])
                     quick("整理与备份", ["未加入相册","已加入相册","未独立备份","已独立备份"])
                 }
             }

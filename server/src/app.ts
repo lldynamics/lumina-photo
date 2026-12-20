@@ -33,6 +33,7 @@ import type { ScanManager } from './media/scanner.js';
 import { registerAiRoutes } from './routes/ai.js';
 import { registerMobileLibrary } from './routes/mobileLibrary.js';
 import { registerFamilyAlbums } from './routes/familyAlbums.js';
+import { registerSearchConditions } from './routes/searchConditions.js';
 import { registerAlbumRoutes } from './routes/albums.js';
 import {
   configureAdminCredential,
@@ -424,6 +425,7 @@ export async function buildApp(
   registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds, readCurrentUnlocks);
   registerAlbumRoutes(app, db);
   registerFamilyAlbums(app, db);
+  registerSearchConditions(app, db);
   registerMobileLibrary(app, db, cfg.dataDir);
   registerSmartAlbumRoutes(app, db);
   registerTagRoutes(app, db);

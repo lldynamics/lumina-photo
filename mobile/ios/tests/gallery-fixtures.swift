@@ -145,6 +145,28 @@ enum GalleryFixtures {
         precondition(BackupFilter.missing.allows(missingRow, failedIDs: [], running: []))
         precondition(!BackupFilter.verified.allows(missingRow, failedIDs: [], running: []))
         let onlyLocal = GalleryItem(local: local)
+        let download = RemotePhoto(id: 99, filename: "IMG_517.HEIC", mediaType: "photo", takenAtTs: 1710000000000,
+            fileSize: 12, mtimeMs: 1, hasLivePhoto: false, isFavorite: true, durationMs: nil,
+            locationName: "浙江 · 杭州", contentKey: a, isMissing: false, searchTags: ["旅行/西湖", "家人"])
+        let savedIndex = [download.id:download]
+        let places = ["杭州 · 西湖", "浙江·杭州市·西湖区", "宁波 · 杭州湾"].enumerated().map { i, place in
+            RemotePhoto(id: 500 + i, filename: "sample.jpg", mediaType: "photo", takenAtTs: 1710000000000,
+                        fileSize: 12, mtimeMs: 1, hasLivePhoto: false, isFavorite: false, durationMs: nil,
+                        locationName: place, contentKey: nil, isMissing: false)
+        }
+        let cityResults = try PhotoQuery("杭州市").offline(cached: places, saved: [:], trashed: [])
+        precondition(cityResults.map(\.id) == [500,501])
+        for query in ["2024-03","杭州","img_517","西湖","收藏","2024 杭州 西湖 收藏 img"] {
+            let matches = try PhotoQuery(query).offline(cached: [download], saved: savedIndex, trashed: [])
+            precondition(matches.map(\.id) == [99], query)
+        }
+        let deleted = try PhotoQuery("杭州").offline(cached: [], saved: savedIndex, trashed: [99])
+        let wrong = try PhotoQuery("未收藏").offline(cached: [download], saved: savedIndex, trashed: [])
+        precondition(deleted.isEmpty && wrong.isEmpty)
+        precondition(OfflineAvailability.resolve(download, saved: savedIndex, preview: true) == .original)
+        precondition(OfflineAvailability.resolve(remote[1], saved: savedIndex, preview: true) == .preview)
+        precondition(OfflineAvailability.resolve(remote[1], saved: savedIndex, preview: false) == .network)
+        print("Offline search: date, location, filename, tags, favorites, de-duplication, trash and three availability states passed")
         let onlyNAS = GalleryItem(local: nil, remote: remote[0])
         precondition(LibrarySignal.resolve(onlyNAS) == .nas && LibrarySignal.resolve(onlyNAS, saved: true) == .offline)
         precondition(LibrarySignal.resolve(onlyLocal) == .phone)
