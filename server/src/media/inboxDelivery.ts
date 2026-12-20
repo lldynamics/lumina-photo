@@ -47,7 +47,7 @@ export async function completeInboxSnapshot(unit: StagedMediaUnit) {
   const {ext} = unit.classified;
   try {
     if (['jpg','jpeg','png','webp','gif'].includes(ext)) {
-      await sharp(unit.absPath, {failOn:'warning'}).resize(16,16,{fit:'inside'}).raw().toBuffer();
+      await sharp(unit.absPath, {failOn:ext === 'jpg' || ext === 'jpeg' ? 'error' : 'warning'}).resize(16,16,{fit:'inside'}).raw().toBuffer();
     } else if (['mov','mp4','m4v','3gp','heic','heif','avif'].includes(ext)) {
       if (!await completeBoxes(unit.absPath,unit.stat.size,unit.classified.mediaType === 'video')) return false;
     }

@@ -18,7 +18,9 @@ import {
   invalidateFolderTreeCache,
 } from './folderAlbums.js';
 import { FolderPrivacyUnavailableError, isPathCoveredByRule, listFolderPrivacyRules } from './folderPrivacy.js';
-import { livePairCandidates, classifyFile, isIgnoredEntryName, type ClassifiedFile } from './formats.js';
+import { type DiscoveredFile, type WatchScope, isConfirmedAbsentAsync, mapWithConcurrency,
+  toPosixRel, watchScope, walkLibrary } from './libraryWalk.js';
+import { livePairCandidates, isIgnoredEntryName } from './formats.js';
 import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { appStorageExclusion, resolveSafeMediaPath } from './osTrash.js';
 import {
@@ -40,16 +42,6 @@ import {
 import { extractMediaMetadata, isLikelyLivePhotoPair, readPhotoDateForMigration } from './metadata.js';
 
 export const LEGACY_MOVE_RECOVERY_MESSAGE = '发现旧版暂存的原相册，请在图库目录中显示隐藏文件并核对';
-
-interface DiscoveredFile {
-  absPath: string;
-  relPath: string;
-  folderPath: string;
-  filename: string;
-  stemLower: string;
-  classified: ClassifiedFile;
-  stat: fs.BigIntStats;
-}
 
 interface PairedDiscoveredFile extends DiscoveredFile {
   motionHash?: string;
@@ -95,64 +87,6 @@ interface ScanOptions {
   verifyIndex?: boolean;
   beforeScan?: () => boolean | Promise<boolean>;
   changedPaths?: string[];
-}
-
-interface WatchScope {
-  folder: string;
-  stems: Set<string>;
-}
-
-function mediaStem(filename: string): string {
-  return path.parse(filename).name.toLowerCase();
-}
-
-function toPosixRel(rel: string): string {
-  return rel.split(path.sep).join('/');
-}
-
-async function isConfirmedAbsentAsync(
-  rootPath: string, realRoot: string, relPath: string, seen?: ReadonlySet<string>,
-): Promise<boolean> {
-  const file = path.join(rootPath, relPath);
-  try {
-    const st = await fsPromises.lstat(file);
-    if (!st.isFile()) return false;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR';
-  }
-  // A case-insensitive lookup can still open an old spelling. Require the
-  // actual name from this disk walk before treating its old row as absent.
-  const canonical = await fsPromises.realpath(file).catch(() => null);
-  if (!canonical) return false;
-  const actual = toPosixRel(path.relative(realRoot, canonical));
-  return actual !== relPath && (!seen || seen.has(actual));
-}
-
-function isSubdirIgnored(name: string): boolean {
-  if (!name) return true;
-  if (name.startsWith('.')) return true;
-  return isIgnoredEntryName(name);
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const count = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: count }, async () => {
-      while (cursor < items.length) {
-        const idx = cursor++;
-        results[idx] = await worker(items[idx], idx);
-      }
-    }),
-  );
-  return results;
 }
 
 export class ScanManager extends EventEmitter {
@@ -717,133 +651,12 @@ export class ScanManager extends EventEmitter {
     await this.thumbnailJob;
   }
 
-  private async watchScope(libraryId: number, rootPath: string, paths: string[]): Promise<WatchScope | undefined> {
-    const reserved = appStorageExclusion(rootPath, this.cfg);
-    const realRoot = await fsPromises.realpath(rootPath);
-    const elsewhere = this.db.prepare(`SELECT 1 FROM media WHERE library_id=? AND indexed_file_key=?
-      AND rel_path<>? AND deleted_at IS NULL LIMIT 1`);
-    const sameContent = this.db.prepare(`SELECT rel_path FROM media WHERE quick_hash=? AND file_size=?
-      AND library_id=? AND rel_path<>? AND deleted_at IS NULL LIMIT 33`);
-    const existing = this.db.prepare('SELECT indexed_file_key FROM media WHERE library_id=? AND rel_path=?');
-    let scope: WatchScope | undefined;
-    for (const file of paths) {
-      const rel = toPosixRel(path.relative(rootPath, file));
-      if (reserved?.(rel)) continue;
-      const parts = rel.split('/');
-      if (!rel || parts.some(isSubdirIgnored) || path.isAbsolute(rel)) return;
-      const realFile = await fsPromises.realpath(file).catch(() => null);
-      // Missing entries, directories, symlinks and moves need a complete reconciliation.
-      if (!realFile || toPosixRel(path.relative(realRoot, realFile)) !== rel) return;
-      const stat = await fsPromises.lstat(file).catch(() => null);
-      if (!stat?.isFile()) return;
-      const name = parts.pop()!;
-      const folder = parts.join('/');
-      if (scope && scope.folder !== folder) return;
-      scope ??= { folder, stems: new Set() };
-      if (!classifyFile(name)) continue;
-      scope.stems.add(mediaStem(name));
-      const fileKey = `${stat.dev}:${stat.ino}`;
-      if (existing.get(libraryId, rel)?.indexed_file_key === fileKey) continue;
-      if (stat.ino && elsewhere.get(libraryId, fileKey, rel)) return;
-      // A cross-volume move can change the inode and deliver the destination event first.
-      const quick = await computeQuickHash(file, stat.size).catch(() => null);
-      if (!quick) return;
-      const matches = sameContent.all(quick, stat.size, libraryId, rel);
-      if (matches.length > 32) return;
-      for (const row of matches) {
-        if (await isConfirmedAbsentAsync(rootPath, realRoot, String(row.rel_path))) return;
-      }
-    }
-    return scope;
+  private watchScope(libraryId: number, rootPath: string, paths: string[]) {
+    return watchScope(this.db, this.cfg, libraryId, rootPath, paths);
   }
 
-  private async walkLibrary(rootPath: string, scope?: WatchScope): Promise<{
-    byDir: Map<string, DiscoveredFile[]>;
-    failedDirs: string[];
-    legacyMoves: string[];
-    rootFailed: boolean;
-  }> {
-    const byDir = new Map<string, DiscoveredFile[]>();
-    const failedDirs: string[] = [];
-    const legacyMoves: string[] = [];
-    const journaled = this.db.prepare('SELECT 1 FROM folder_move_journal WHERE staging=?');
-    const rootResolved = path.resolve(rootPath);
-    const reserved = appStorageExclusion(rootPath, this.cfg);
-    let rootFailed = false;
-
-    // Share the same four directory slots across the whole tree. Recursive
-    // per-directory pools otherwise multiply the number of outstanding stats.
-    const dirs = [{ abs: scope ? path.join(rootResolved, scope.folder) : rootResolved, rel: scope?.folder ?? '' }];
-    const walk = async (absDir: string, relDir: string) => {
-      if (this.stopping || reserved?.(relDir)) return;
-      let dirents: fs.Dirent[];
-      try {
-        dirents = await fsPromises.readdir(absDir, { withFileTypes: true });
-      } catch (err) {
-        console.warn(`[scanner] Cannot read directory "${absDir}":`, (err as Error).message);
-        if (relDir === '') {
-          rootFailed = true;
-        } else {
-          failedDirs.push(relDir);
-        }
-        return;
-      }
-
-      const fileDirents: Array<{ name: string; classified: ClassifiedFile }> = [];
-      for (const d of dirents) {
-        if (this.stopping) return;
-        if (d.isSymbolicLink() || reserved?.(relDir ? relDir + '/' + d.name : d.name)) continue;
-        if (d.isDirectory()) {
-          if (scope) continue;
-          const nextAbs = path.join(absDir, d.name);
-          const nextRel = relDir ? `${relDir}/${d.name}` : d.name;
-          if (isSubdirIgnored(d.name)) {
-            if (/^\.lumina-move-[a-z0-9]{6}$/i.test(d.name) &&
-                !journaled.get(await fsPromises.realpath(nextAbs).catch(() => nextAbs)) &&
-                (await fsPromises.lstat(path.join(nextAbs,'original')).catch(() => null))?.isDirectory()) {
-              legacyMoves.push(nextRel + '/original');
-            }
-            continue;
-          }
-          dirs.push({ abs: nextAbs, rel: nextRel });
-        } else if (d.isFile()) {
-          if (scope && !scope.stems.has(mediaStem(d.name))) continue;
-          const classified = classifyFile(d.name);
-          if (!classified) continue;
-          fileDirents.push({ name: d.name, classified });
-        }
-      }
-      if (this.stopping) return;
-      if (fileDirents.length > 0) {
-        const list = byDir.get(relDir) ?? [];
-        await mapWithConcurrency(fileDirents, 16, async ({ name, classified }) => {
-          if (this.stopping) return;
-          const absFile = path.join(absDir, name);
-          const stat = await fsPromises.lstat(absFile, { bigint: true }).catch(() => null);
-          if (!stat || !stat.isFile()) return;
-          const relFile = toPosixRel(path.relative(rootResolved, absFile));
-          const ext = path.extname(name);
-          const stemLower = name
-            .slice(0, name.length - ext.length)
-            .toLowerCase();
-          list.push({
-            absPath: absFile,
-            relPath: relFile,
-            folderPath: relDir,
-            filename: name,
-            stemLower,
-            classified,
-            stat,
-          });
-        });
-        if (list.length > 0) byDir.set(relDir, list);
-      }
-    };
-
-    while (dirs.length && !this.stopping) {
-      await Promise.all(dirs.splice(-4).map(dir => walk(dir.abs, dir.rel)));
-    }
-    return { byDir, failedDirs, rootFailed, legacyMoves };
+  private walkLibrary(rootPath: string, scope?: WatchScope) {
+    return walkLibrary(this.db, this.cfg, () => this.stopping, rootPath, scope);
   }
 
   private standaloneMovie?: ReturnType<DatabaseSync['prepare']>;
@@ -1939,9 +1752,10 @@ export class ScanManager extends EventEmitter {
       const now = new Date().toISOString();
       const MISSING_TX_CHUNK = 200;
       for (let off = 0; off < confirmedMissing.length; off += MISSING_TX_CHUNK) {
-        if (!stillMounted()) break;
+        if (this.activeSuppressions.has(libraryId) || !stillMounted()) break;
         const chunk = confirmedMissing.slice(off, off + MISSING_TX_CHUNK);
         withTransaction(this.db, () => {
+          if (this.activeSuppressions.has(libraryId)) return;
           let chunkPruned = 0;
           for (const row of chunk) {
             // The disk walk yielded to file and curation operations. Check the exact
@@ -2123,10 +1937,12 @@ export class ScanManager extends EventEmitter {
           FROM media m INDEXED BY idx_media_pending_thumbs JOIN libraries l ON l.id = m.library_id
           WHERE m.thumb_ready = 0 AND m.deleted_at IS NULL AND m.missing_since IS NULL
             AND m.library_id NOT IN (SELECT value FROM json_each(?))
+            AND m.id NOT IN (SELECT value FROM json_each(?))
           ORDER BY m.taken_at_ts DESC, m.id DESC
           LIMIT ?
         `);
 
+        const retryLater: number[] = [];
         const skippedOfflineLibraryIds = new Set<number>();
         const THUMB_DB_FLUSH_SIZE = 16;
         type PendingThumbWrite =
@@ -2165,7 +1981,8 @@ export class ScanManager extends EventEmitter {
         };
 
         while (!this.stopping && !space.blocked && this.thumbPauseCount === 0) {
-          const pending = selectPending.all(JSON.stringify([...skippedOfflineLibraryIds]), BATCH_SIZE) as Array<{
+          if (retryLater.length >= 512) break;
+          const pending = selectPending.all(JSON.stringify([...skippedOfflineLibraryIds]), JSON.stringify(retryLater), BATCH_SIZE) as Array<{
             id: number | bigint;
             library_id: number | bigint;
             folder_path: string;
@@ -2263,7 +2080,11 @@ export class ScanManager extends EventEmitter {
                   `[thumbs] Failed thumbnail for media ${mediaId} (${row.rel_path}):`,
                   (err as Error).message,
                 );
-                if (rootAvailable(row.root_path, row.root_identity)) {
+                const failure = err as NodeJS.ErrnoException & { killed?: boolean };
+                if (failure.killed || ['EIO','ESTALE','EBUSY','ETIMEDOUT','EAGAIN','EMFILE','ENFILE','ENOENT'].includes(failure.code ?? '') ||
+                    /timed? out|timeout|超时|input file is missing/i.test(failure.message)) {
+                  retryLater.push(mediaId);
+                } else if (rootAvailable(row.root_path, row.root_identity)) {
                   pendingWrites.push({ kind: 'attempted', params: revisionParams });
                 } else {
                   skippedOfflineLibraryIds.add(rowLibId);

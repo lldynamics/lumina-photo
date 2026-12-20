@@ -996,11 +996,28 @@ export async function deleteFolderAlbum(
 
   const nowIso = new Date().toISOString();
   const activeIds = active.map(row => toNumber(row.id));
-  const trashed = await trashMedia(db, activeIds, nowIso, options.assertAccess);
+  // Commit the folder marker with the media. Even if a later OS trash
+  // operation fails, the catalog remains restorable with its privacy rules.
+  const markFolder = (count: number) => {
+    if (count !== activeIds.length) throw new FolderOperationError('相册内容已变化，请刷新后重试', 409);
+    if (mode !== 'trash_contents') return;
+    options.assertAccess?.();
+    db.prepare(
+      `
+      INSERT INTO deleted_folders (library_id, folder_path, deleted_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(library_id, folder_path) DO UPDATE SET deleted_at = excluded.deleted_at
+      `,
+    ).run(libraryId, folderPath, nowIso);
+    db.prepare(
+      `DELETE FROM folder_covers WHERE library_id = ? AND ${condition}`,
+    ).run(libraryId, folderPath, folderPath);
+  };
+  const trashed = await trashMedia(db, activeIds, nowIso, options.assertAccess,
+    undefined, undefined, undefined, markFolder);
   const trashedMediaCount = trashed.mediaIds.length;
-  if (trashedMediaCount > 0) {
-    options.onTrashedIds?.(trashed.mediaIds);
-  }
+  invalidateFolderTreeCache(lib.rootPath);
+  if (trashedMediaCount > 0) options.onTrashedIds?.(trashed.mediaIds);
   const containsEditOriginal = createOriginalDirectoryGuard(db);
   let removedDir = false;
   let stillHasFiles = false;
@@ -1035,21 +1052,6 @@ export async function deleteFolderAlbum(
     ).run(libraryId, folderPath, folderPath);
     db.prepare(
       `DELETE FROM deleted_folders WHERE library_id = ? AND ${condition}`,
-    ).run(libraryId, folderPath, folderPath);
-  } else if (mode === 'trash_contents' || trashedMediaCount > 0) {
-    // Soft-deleted media remain on disk inside absDir until Recycle Bin purge/restore
-    db.prepare(
-      `
-      INSERT INTO deleted_folders (library_id, folder_path, deleted_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(library_id, folder_path) DO UPDATE SET deleted_at = excluded.deleted_at
-      `,
-    ).run(libraryId, folderPath, nowIso);
-    db.prepare(
-      `DELETE FROM folder_covers WHERE library_id = ? AND ${condition}`,
-    ).run(libraryId, folderPath, folderPath);
-    db.prepare(
-      `DELETE FROM folder_privacy WHERE library_id = ? AND ${condition} AND lock_passcode_hash IS NULL`,
     ).run(libraryId, folderPath, folderPath);
   }
   invalidateFolderTreeCache(lib.rootPath);

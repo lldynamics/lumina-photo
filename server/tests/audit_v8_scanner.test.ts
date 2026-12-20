@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, open, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext, after } from 'node:test';
@@ -501,4 +502,92 @@ test('concurrent stops wait for the same drain and later manual runs are denied'
   await Promise.all([first,second]);
   assert.equal(early,false);
   await assert.rejects(ingest.runWatcherNow(id),/停止/);
+});
+
+test('late folder suppression protects a previously missing row during absence confirmation', async t => {
+  const {db,manager,lib,photo,record,afterWalk} = await fixture(t);
+  await photo('gone.jpg','red');
+  await record(1,'gone.jpg');
+  await rm(path.join(lib,'gone.jpg'));
+  db.exec("UPDATE media SET missing_since='earlier' WHERE id=1");
+  const fs = (await import('node:fs/promises')).default;
+  let suppressed = false;
+  const lstat = fs.lstat;
+  afterWalk(() => {
+    t.mock.method(fs,'lstat',async (file: string, ...args: []) => {
+      if (file === path.join(lib,'gone.jpg') && !suppressed) {
+        manager.beginWatchSuppression(1);
+        suppressed = true;
+      }
+      return lstat(file,...args);
+    });
+  });
+  try {
+    await manager.queueLibraryScan(1,{forcePrune:true});
+    assert.ok(suppressed);
+    assert.equal(db.prepare('SELECT missing_since FROM media WHERE id=1').get()?.missing_since,'earlier');
+  } finally { if (suppressed) manager.endWatchSuppression(1); }
+});
+
+test('folder trash rolls back with its marker and preserves exclusion while originals remain', async t => {
+  const {deleteFolderAlbum} = await import('../src/media/folderAlbums.js');
+  const {db,manager,lib,photo,record} = await fixture(t);
+  await mkdir(path.join(lib,'private'));
+  await photo('private/one.jpg','blue');
+  await record(1,'private/one.jpg');
+  db.exec("UPDATE media SET folder_path='private', filename='one.jpg' WHERE id=1");
+  db.exec("INSERT INTO folder_privacy(library_id,folder_path,is_excluded,updated_at) VALUES(1,'private',1,'now')");
+  db.exec("CREATE TRIGGER fail_marker BEFORE INSERT ON deleted_folders BEGIN SELECT RAISE(ABORT,'marker failed'); END");
+  const trash = () => deleteFolderAlbum(db,manager,1,'private','trash_contents');
+  await assert.rejects(trash(),/marker failed/);
+  assert.equal(db.prepare('SELECT deleted_at FROM media WHERE id=1').get()?.deleted_at,null);
+  db.exec('DROP TRIGGER fail_marker');
+  assert.deepEqual(await trash(),{trashedMediaCount:1,removedDir:false});
+  assert.equal(db.prepare('SELECT folder_path FROM deleted_folders').get()?.folder_path,'private');
+  assert.equal(db.prepare('SELECT is_excluded FROM folder_privacy').get()?.is_excluded,1);
+});
+
+test('case-only folder rename recovery follows the database commit across both rename steps', async t => {
+  const {db,lib} = await fixture(t);
+  const {folderMoveJournal,recoverFolderMoves} = await import('../src/media/folderMoveRecovery.js');
+  const src = path.join(lib, 'Album');
+  const dest = path.join(lib, 'album');
+  const hop = path.join(lib, '.lumina-case-rename-test');
+  await mkdir(src);
+  await writeFile(path.join(src, '原件.jpg'), 'original');
+  for (const stage of ['hidden', 'renamed', 'committed']) {
+    const journal = folderMoveJournal(db, src, dest, 1, 1);
+    journal.startCaseRename(hop);
+    await rename(src, hop);
+    if (stage !== 'hidden') await rename(hop, dest);
+    if (stage === 'committed') journal.commit();
+    journal.finish(false);
+    assert.deepEqual(await recoverFolderMoves(db, 1), [1]);
+    const expected = stage === 'committed' ? 'album' : 'Album';
+    assert.deepEqual(await fs.promises.readdir(lib), [expected]);
+    assert.equal(await readFile(path.join(lib, expected, '原件.jpg'), 'utf8'), 'original');
+    assert.deepEqual(await recoverFolderMoves(db, 1), []);
+  }
+});
+
+test('transient thumbnail I/O failure stays pending for the next pass without spinning', async t => {
+  const {db,manager,lib,photo,record} = await fixture(t);
+  await photo('retry.jpg','navy');
+  await record(1,'retry.jpg');
+  const original = fs.lstatSync;
+  let attempts = 0;
+  const mock = t.mock.method(fs,'lstatSync', (...args: Parameters<typeof original>) => {
+    if (args[0] === path.join(lib,'retry.jpg')) {
+      attempts++;
+      throw Object.assign(new Error('temporary disk error'), {code:'EIO'});
+    }
+    return original(...args);
+  });
+  const ready = () => Number(db.prepare('SELECT thumb_ready FROM media WHERE id=1').get()?.thumb_ready);
+  await ScanManager.prototype.processPendingThumbnails.call(manager);
+  assert.equal(attempts,1);
+  assert.equal(ready(),0);
+  mock.mock.restore();
+  await ScanManager.prototype.processPendingThumbnails.call(manager);
+  assert.equal(ready(),1);
 });

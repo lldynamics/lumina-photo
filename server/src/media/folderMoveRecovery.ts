@@ -20,6 +20,16 @@ export function folderMoveJournal(db: DatabaseSync, src: string, dest: string, s
   }
   return {
     get started() { return started; },
+    startCaseRename(hop: string) {
+      const parent = rootIdentity(path.dirname(src));
+      const original = rootIdentity(src);
+      if (!parent || !original) throw new Error('无法确认原相册所在磁盘');
+      db.prepare(`INSERT INTO folder_move_journal
+        (id,owner_pid,source_id,target_id,src,dest,staging,target_stage,src_parent_id,dest_parent_id,stage_id,target_stage_id,reservation_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,process.pid,sourceId,targetId,src,dest,hop,hop,parent,parent,original,original,'case-only');
+      active.add(id);
+      started = true;
+    },
     start(staging: string, targetStage: string, hasReservation = true) {
       const identities = [path.dirname(src), path.dirname(dest), staging, targetStage].map(rootIdentity);
       const reservation = hasReservation ? rootIdentity(dest) : '';
@@ -119,6 +129,24 @@ async function recover(move: PendingMove, onRestore?: (name: string) => void) {
   const {src, dest, staging, target_stage: targetStage} = move;
   const sourceOnline = () => rootAvailable(path.dirname(src),move.src_parent_id);
   const targetOnline = () => rootAvailable(path.dirname(dest),move.dest_parent_id);
+  if (move.reservation_id === 'case-only') {
+    const parent = path.dirname(src);
+    if (!sourceOnline() || path.dirname(dest) !== parent || path.dirname(staging) !== parent ||
+        !path.basename(staging).startsWith('.lumina-case-rename-')) return false;
+    const expected = move.committed ? dest : src;
+    const other = move.committed ? src : dest;
+    const owns = async (name: string) => (await statEntry(name))?.isDirectory() && rootAvailable(name, move.stage_id);
+    if (!await owns(staging)) {
+      const names = (await fs.readdir(parent)).map(entry => entry.normalize());
+      if (names.includes(path.basename(expected).normalize()) && await owns(expected)) return true;
+      if (!names.includes(path.basename(other).normalize()) || !await owns(other)) return false;
+      await atomicFileOps.renameNoReplace(other, staging);
+    }
+    if (!sourceOnline() || !await owns(staging)) return false;
+    await atomicFileOps.renameNoReplace(staging, expected);
+    await syncDirectory(parent);
+    return Boolean(await owns(expected));
+  }
   const parked = path.join(staging,'original');
   let restored = src;
   let keptOriginal = false;

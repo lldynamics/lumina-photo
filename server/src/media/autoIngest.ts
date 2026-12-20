@@ -1365,11 +1365,12 @@ export class AutoIngestManager extends EventEmitter {
           errors: result.errors,
         };
       } catch (err) {
+        // Trip the guard before even a best-effort history write.
+        if (isDiskFull(err)) diskSpace(this.cfg).reportFull();
         recordTransfer(this.db, {
           source: 'inbox', watcherId: id, deviceName: String(row.name),
           status: completed ? 'partial' : 'failed', importedCount: ordinary, bytes: ordinaryBytes, duplicateCount: 0, errorCount: 1,
         });
-        if (isDiskFull(err)) diskSpace(this.cfg).reportFull();
         if (diskSpace(this.cfg).blocked) throw err;
         const msg = (err as Error).message || '自动入库失败';
         const errIso = new Date().toISOString();

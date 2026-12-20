@@ -47,8 +47,8 @@ except AttributeError:
     sys.exit(125)
 rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 rename.restype = ctypes.c_int
-rc = rename(-100, os.fsencode(os.environ['LUMINA_ATOMIC_SOURCE']), -100,
-            os.fsencode(os.environ['LUMINA_ATOMIC_DEST']), int(os.environ['LUMINA_ATOMIC_FLAGS']))
+rc = rename(-100, os.environb[b'LUMINA_ATOMIC_SOURCE'], -100,
+            os.environb[b'LUMINA_ATOMIC_DEST'], int(os.environ['LUMINA_ATOMIC_FLAGS']))
 if rc != 0:
     sys.exit(min(125, ctypes.get_errno()))
 `;
@@ -67,7 +67,7 @@ for line in sys.stdin:
     if not line:
         continue
     req = json.loads(line)
-    rc = rename(-100, os.fsencode(req['src']), -100, os.fsencode(req['dst']), int(req['flags']))
+    rc = rename(-100, req['src'].encode('utf-8', 'surrogateescape'), -100, req['dst'].encode('utf-8', 'surrogateescape'), int(req['flags']))
     err = 0 if rc == 0 else min(125, ctypes.get_errno())
     sys.stdout.write(json.dumps({'id': req['id'], 'errno': err}) + '\n')
     sys.stdout.flush()

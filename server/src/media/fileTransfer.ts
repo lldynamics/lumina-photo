@@ -432,6 +432,7 @@ export async function moveDirectoryAndRecord(
     const releaseHop = acquireActiveStagingPath(hop);
     try {
       checkAccess();
+      journal?.startCaseRename(hop);
       await atomicFileOps.renameNoReplace(src, hop);
       try {
         await atomicFileOps.renameNoReplace(hop, dest);
@@ -454,7 +455,9 @@ export async function moveDirectoryAndRecord(
       }
       return;
     } finally {
-      releaseHop();
+      try {
+        if (journal?.started) await journal.reconcile();
+      } finally { releaseHop(); }
     }
   }
 

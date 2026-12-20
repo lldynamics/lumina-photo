@@ -102,7 +102,8 @@ export function changedTrashVersion(): never {
 }
 
 export async function trashMedia(db: DatabaseSync, ids: number[], now: string, assertAccess?: (id: number) => void,
-  verifySelection?: () => void, onMismatch?: DigestMismatch, keepers?: ReadonlySet<number>) {
+  verifySelection?: () => void, onMismatch?: DigestMismatch, keepers?: ReadonlySet<number>,
+  onMarked?: (count: number) => void) {
   // Verify the retained copy just as strictly as the copies being discarded.
   const examined = keepers ? [...ids, ...keepers] : ids;
   const rows = db.prepare(`SELECT m.id,m.library_id,m.rel_path,m.file_size,m.mtime_ms,m.quick_hash,m.full_hash,
@@ -174,6 +175,7 @@ export async function trashMedia(db: DatabaseSync, ids: number[], now: string, a
       mediaIds.push(row.id);
     }
     if (verifySelection && mediaIds.length !== ids.length) changedTrashVersion();
+    onMarked?.(mediaIds.length);
     return {mediaIds, operationId};
   });
 }

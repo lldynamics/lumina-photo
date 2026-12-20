@@ -441,7 +441,7 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: { maxDistance?: string; limit?: string } }>('/api/timeline/similar', (req, reply) =>
     withScanGate(simGate, 3000, '相似照片分析正在运行或刚刚完成，请稍后重试', req, reply, async () => {
-      const maxDistance = Math.min(16, Math.max(1, Number(req.query.maxDistance) || 8));
+      const maxDistance = Math.min(13, Math.max(1, Number(req.query.maxDistance) || 8));
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const allowed = getAllowedLibraryIds(req);
       const ctrl = new AbortController();

@@ -49,7 +49,7 @@ export async function findDuplicateInLibrary(
   const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'locked_only', unlockedKeys });
   const candidates = db
     .prepare(
-      `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, lf.motion_hash
+      `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision
        FROM media m JOIN libraries l ON l.id = m.library_id
        LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
        WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
@@ -218,7 +218,7 @@ export async function checkClientDuplicates(
        AND m.live_photo_rel_path IS NULL ${scope.andSql}`,
   );
   const selectLiveCandidates = db.prepare(
-    `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, m.live_photo_size, lf.motion_hash
+    `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision
      FROM media m JOIN libraries l ON l.id = m.library_id
      LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
      WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
