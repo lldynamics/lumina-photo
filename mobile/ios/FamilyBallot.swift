@@ -16,6 +16,7 @@ struct FamilyCatalog: Codable, Sendable {
         var coverId: Int?
         var activity: Bool?
         var picks: Bool?
+        var annual: Bool?
         var itemCount: Int?
         var count: Int { itemCount ?? ids.count }
 
@@ -153,5 +154,24 @@ struct FamilyBallot: Decodable, Sendable {
         if let existing = projects.first(where: { $0.kind == kind }) { return existing }
         let selected = ranked.lazy.filter { kind == .trip || !$0.video }.prefix(kind.limit).map(\.id)
         return Project(kind: kind, title: String((album + " · " + kind.title).prefix(60)), ids: Array(selected))
+    }
+}
+
+struct FamilyYears: Decodable, Sendable {
+    struct Year: Decodable, Identifiable, Sendable {
+        let year: Int
+        let ids: [Int]
+        var id: Int { year }
+    }
+    let years: [Year]
+
+    func validated() throws -> [Year] {
+        var photos = Set<Int>(), yearsSeen = Set<Int>()
+        for page in years {
+            guard (1000...9999).contains(page.year), yearsSeen.insert(page.year).inserted,
+                  !page.ids.isEmpty, page.ids.allSatisfy({ $0 > 0 && photos.insert($0).inserted })
+            else { throw GalleryError.mismatch }
+        }
+        return years.sorted { $0.year > $1.year }
     }
 }

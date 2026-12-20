@@ -42,7 +42,7 @@ struct FamilyPage: View {
                     Text("\(album.count) 项 · " + (album.role == "owner" ? "创建者" : album.role == "add" ? "可添加" : "只读"))
                       .font(.caption).foregroundStyle(.secondary)
                     if store.familyNews[album.id] != nil {
-                      Text("有新照片").font(.caption2.bold()).foregroundStyle(.tint)
+                      Text(store.familyLabels[album.id] ?? "有新动态").font(.caption2.bold()).foregroundStyle(.tint)
                         .padding(.horizontal, 7).padding(.vertical, 3).background(.teal.opacity(0.12), in: Capsule())
                     }
                   }
@@ -107,6 +107,12 @@ private struct FamilyDetail: View {
             link: AlbumLink(
               id: "family\(album.id)", title: album.name, count: album.ids.count,
               symbol: "person.2", ids: album.ids))
+        }
+        if album.annual == true {
+          NavigationLink {
+            FamilyYearAlbums(album: album)
+          } label: { Label("家庭年度相册", systemImage: "calendar") }
+          .accessibilityIdentifier("family.years")
         }
         if album.picks == true {
           NavigationLink {
@@ -453,7 +459,7 @@ struct LibraryShortcuts: View {
               Image(systemName: link.icon).font(.body).foregroundStyle(.tint).frame(width: 26)
               Text(link.rawValue).foregroundStyle(.primary)
               if link == .family, !store.familyNews.isEmpty {
-                Circle().fill(.orange).frame(width: 8, height: 8).accessibilityLabel("有新照片")
+                Circle().fill(.orange).frame(width: 8, height: 8).accessibilityLabel("有新照片或互动")
               }
               Spacer(minLength: 4)
               Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
@@ -478,7 +484,7 @@ struct LibraryShortcuts: View {
             Image(systemName: link.icon).font(.title3).frame(width: 26)
             Text(link.rawValue).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
             if link == .family, !store.familyNews.isEmpty {
-              Circle().fill(.orange).frame(width: 8, height: 8).accessibilityLabel("有新照片")
+              Circle().fill(.orange).frame(width: 8, height: 8).accessibilityLabel("有新照片或互动")
             }
             Spacer(minLength: 1)
           }.padding(.horizontal, GalleryStyle.gutter).padding(.vertical, 9).frame(minHeight: 50)

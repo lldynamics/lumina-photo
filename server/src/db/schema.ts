@@ -240,6 +240,36 @@ export function initSchema(db: DatabaseSync): void {
         album INTEGER PRIMARY KEY, media_id INTEGER NOT NULL,
         FOREIGN KEY(album,media_id) REFERENCES family_items(album,media_id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS family_polls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, album INTEGER NOT NULL UNIQUE REFERENCES family_albums(id) ON DELETE CASCADE,
+        closes_ms INTEGER NOT NULL, UNIQUE(id,album)
+      );
+      CREATE TABLE IF NOT EXISTS family_votes (
+        poll INTEGER NOT NULL, album INTEGER NOT NULL, media_id INTEGER NOT NULL, actor INTEGER NOT NULL,
+        PRIMARY KEY(poll,media_id,actor), FOREIGN KEY(poll,album) REFERENCES family_polls(id,album) ON DELETE CASCADE,
+        FOREIGN KEY(album,media_id) REFERENCES family_items(album,media_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS family_votes_item ON family_votes(album,media_id);
+      CREATE TABLE IF NOT EXISTS family_projects (
+        album INTEGER NOT NULL REFERENCES family_albums(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('trip','movie')), version INTEGER NOT NULL,
+        title TEXT NOT NULL, settings TEXT NOT NULL, PRIMARY KEY(album,kind)
+      );
+      CREATE TABLE IF NOT EXISTS family_pages (
+        album INTEGER NOT NULL, kind TEXT NOT NULL, position INTEGER NOT NULL, media_id INTEGER NOT NULL,
+        PRIMARY KEY(album,kind,position), UNIQUE(album,kind,media_id),
+        FOREIGN KEY(album,kind) REFERENCES family_projects(album,kind) ON DELETE CASCADE,
+        FOREIGN KEY(album,media_id) REFERENCES family_items(album,media_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS family_pages_item ON family_pages(album,media_id);
+      CREATE TRIGGER IF NOT EXISTS family_project_prune_empty AFTER DELETE ON family_pages
+        WHEN NOT EXISTS (SELECT 1 FROM family_pages WHERE album=OLD.album AND kind=OLD.kind)
+        BEGIN DELETE FROM family_projects WHERE album=OLD.album AND kind=OLD.kind; END;
+      CREATE TRIGGER IF NOT EXISTS family_vote_removed AFTER DELETE ON family_roles
+        WHEN NOT EXISTS (SELECT 1 FROM family_albums WHERE id=OLD.album AND owner=OLD.user_id)
+        BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=OLD.user_id; END;
+      CREATE TRIGGER IF NOT EXISTS family_vote_readonly AFTER UPDATE OF role ON family_roles WHEN NEW.role='read'
+        BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=OLD.user_id; END;
       CREATE TABLE IF NOT EXISTS mobile_state (
         revision INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL, kind TEXT NOT NULL,
         item INTEGER NOT NULL, payload TEXT NOT NULL, changed_ms INTEGER NOT NULL, UNIQUE(account,kind,item)

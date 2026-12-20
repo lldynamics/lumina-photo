@@ -13,6 +13,8 @@ import { MediaPicker } from '../shared/MediaPicker';
 import { ErrorBanner } from '../shared/ModalShell';
 import { FamilyActivity } from './FamilyActivity';
 import { MemberModal } from './MemberModal';
+import { confirmDiscardCut, FamilyPicks } from './FamilyPicks';
+import { familyNotice } from '../../lib/familyPicks';
 
 function CreateModal({ created }: { created: (id: number) => void }) {
   const [name, setName] = useState('');
@@ -90,8 +92,33 @@ function AlbumGrid({ album, refresh }: { album: FamilyAlbum; refresh: number }) 
   );
 }
 
-function AlbumDetail({ album, reload }: { album: FamilyAlbum; reload: () => void }) {
-  const [feed, setFeed] = useState(false);
+function AnnualAlbums({album, refresh}: {album: FamilyAlbum; refresh: number}) {
+  const {data, error, reload} = useResource('years/' + album.id + '/' + refresh, signal => family.years(album.id, signal));
+  useRefreshOnReturn(reload, 45000);
+  const [selected, select] = useState(0);
+  if (!data) return <LoadNotice error={error} retry={reload} />;
+  const year = data.years.find(y => y.year === selected) ?? data.years[0];
+  if (!year) return <p className="tool-muted py-6 text-center">暂无带拍摄年份的照片</p>;
+  return <>
+    <div className="flex gap-2 mb-3 overflow-x-auto">
+      {data.years.map(y => <button type="button" key={y.year} aria-pressed={year.year === y.year}
+        className={year.year === y.year ? 'tool-primary shrink-0' : 'tool-btn shrink-0'}
+        onClick={() => select(y.year)}>{y.year} 年 · {y.ids.length} 项</button>)}
+    </div>
+    <p className="tool-muted mb-3">按可见项目的拍摄年份自动更新。无需复制或移动照片。</p>
+    <AlbumGrid key={year.year} album={{...album, ids: year.ids}} refresh={refresh} />
+  </>;
+}
+
+function AlbumDetail({ album, reload, dirty, setDirty }: {
+  album: FamilyAlbum; reload: () => void; dirty: boolean; setDirty: (changed: boolean) => void;
+}) {
+  const [tab, setTab] = useState<'photos' | 'activity' | 'picks' | 'years'>('photos');
+  const switchTab = (next: typeof tab) => {
+    if (next === tab || (dirty && !confirmDiscardCut())) return;
+    setDirty(false);
+    setTab(next);
+  };
   const { reloadToken, showToast } = useCatalog();
   const { toolDialog, setToolDialog } = useOverlay();
   const owner = album.role === 'owner';
@@ -110,18 +137,22 @@ function AlbumDetail({ album, reload }: { album: FamilyAlbum; reload: () => void
           {owner && <button type="button" className="tool-icon px-2 text-sm" onClick={() => setToolDialog({ kind: 'members' })}>
             <Users />成员 ({album.members.length})</button>}
         </div>
-        <div className="tool-tabs mb-3 max-w-md">
-          <button type="button" aria-pressed={!feed} onClick={() => setFeed(false)}><Images className="size-4" />照片</button>
-          <button type="button" aria-pressed={feed} onClick={() => setFeed(true)}><MessagesSquare className="size-4" />动态</button>
+        <div className="tool-tabs mb-3 max-w-xl flex-wrap">
+          <button type="button" aria-pressed={tab === 'photos'} onClick={() => switchTab('photos')}><Images className="size-4" />照片</button>
+          {album.annual && <button type="button" aria-pressed={tab === 'years'} onClick={() => switchTab('years')}>年度相册</button>}
+          {album.picks && <button type="button" aria-pressed={tab === 'picks'} onClick={() => switchTab('picks')}>共同选片</button>}
+          <button type="button" aria-pressed={tab === 'activity'} onClick={() => switchTab('activity')}><MessagesSquare className="size-4" />动态</button>
         </div>
-        {feed ? <FamilyActivity album={album} reload={reload} /> : <AlbumGrid album={album} refresh={reloadToken} />}
+        {tab === 'activity' ? <FamilyActivity album={album} reload={reload} /> :
+          tab === 'years' && album.annual ? <AnnualAlbums album={album} refresh={reloadToken} /> :
+          tab === 'picks' && album.picks ? <FamilyPicks album={album} dirty={dirty} setDirty={setDirty} /> : <AlbumGrid album={album} refresh={reloadToken} />}
       </div>
       {toolDialog?.kind === 'members' && owner && <MemberModal album={album} reload={reload} />}
       {toolDialog?.kind === 'addPhotos' && edit && <MediaPicker title="添加照片或视频" existing={album.ids}
         onAdd={async ids => {
           await family.add(album.id, ids);
           setToolDialog(null);
-          setFeed(false);
+          if (!dirty) setTab('photos');
           reload();
           showToast('已添加 ' + ids.length + ' 项');
         }} />}
@@ -135,25 +166,27 @@ export default function FamilyView() {
   const { activeAlbumId, selectFamily } = useNavigation();
   const { toolDialog, setToolDialog } = useOverlay();
   const user = authStatus?.currentUser?.id;
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => { setDirty(false); }, [activeAlbumId, user]);
   const { data, error, loading, reload } = useResource('family', async signal => {
     // Read the notification cursor first so additions made during the album
     // request cannot be acknowledged before the photo list contains them.
     const { updates } = await family.updates(signal);
     const result = await family.albums(signal);
-    return { ...result, updates: new Map(updates.map(u => [u.album, u.latest])) };
+    return { ...result, updates: new Map(updates.map(u => [u.album, u])) };
   });
   useRefreshOnReturn(reload, 45000);
   useEffect(() => { if (reloadToken) reload(); }, [reloadToken, reload]);
   const album = data?.albums.find(a => a.id === activeAlbumId);
   useEffect(() => {
-    if (album && data) markSeen(familyReadKey(user, album.id), data.updates.get(album.id) ?? 0);
+    if (album && data) markSeen(familyReadKey(user, album.id), data.updates.get(album.id)?.latest ?? 0);
     if ((!loading && activeAlbumId && !album) || (error && !data)) setToolDialog(null);
   }, [album, user, data, activeAlbumId, setToolDialog, error, loading]);
 
   return (
     <>
       <CollectionHeader title={album?.name ?? '家庭相册'} busy={loading} reload={reload}
-        back={activeAlbumId ? () => selectFamily(null) : undefined}>
+        back={activeAlbumId ? () => { if (!dirty || confirmDiscardCut()) selectFamily(null); } : undefined}>
         {album && album.role !== 'read' ? (
           <button type="button" className="tool-primary" onClick={() => setToolDialog({ kind: 'addPhotos' })}><Plus />添加</button>
         ) : !activeAlbumId && data?.canCreate && (
@@ -162,7 +195,7 @@ export default function FamilyView() {
       </CollectionHeader>
       <section key={activeAlbumId ?? 'list'} aria-label="家庭相册内容" className="@container flex-1 min-h-0 overflow-y-auto">
         {!data ? <LoadNotice error={error} retry={reload} /> : activeAlbumId ? (
-          album ? <AlbumDetail album={album} reload={reload} /> :
+          album ? <AlbumDetail key={String(user) + "/" + album.id} album={album} reload={reload} dirty={dirty} setDirty={setDirty} /> :
             <div className="text-center p-6"><p className="text-sm mb-4">相册已不可用或你已不再是成员</p>
               <button type="button" className="tool-btn" onClick={() => selectFamily(null)}>查看其他相册</button></div>
         ) : data.albums.length ? (
@@ -172,8 +205,8 @@ export default function FamilyView() {
                 <div className="relative grid place-items-center rounded-2xl overflow-hidden aspect-[5/4] bg-gradient-to-br from-rose-100 to-amber-50 dark:from-rose-950 dark:to-zinc-800">
                   {a.coverId ? <img className="w-full h-full object-cover motion-safe:transition-transform group-hover:scale-105"
                     loading="lazy" src={mediaThumbLgUrl(a.coverId)} alt="" /> : <HeartHandshake className="size-10 text-rose-400" />}
-                  {(data.updates.get(a.id) ?? 0) > lastSeen(familyReadKey(user, a.id)) &&
-                    <span className="absolute top-2 left-2 rounded-full px-2 py-1 bg-blue-600 text-white text-xs">有新照片</span>}
+                  {familyNotice(data.updates.get(a.id), lastSeen(familyReadKey(user, a.id))) &&
+                    <span className="absolute top-2 left-2 rounded-full px-2 py-1 bg-blue-600 text-white text-xs">{familyNotice(data.updates.get(a.id), lastSeen(familyReadKey(user, a.id)))}</span>}
                 </div>
                 <span className="block truncate text-sm font-semibold mt-2">{a.name}</span>
                 <span className="tool-muted">{a.ids.length.toLocaleString()} 项 · {roleLabels[a.role]}</span>

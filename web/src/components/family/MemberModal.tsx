@@ -39,7 +39,7 @@ export function MemberModal({ album, reload }: { album: FamilyAlbum; reload: () 
       <div className="min-h-0 overflow-y-auto p-4 space-y-4 text-sm">
         <form className="space-y-2" onSubmit={e => { e.preventDefault(); if (username.trim() && !duplicate) void save(username, role, true); }}>
           <h3 className="font-medium break-all">{album.name}</h3>
-          <p className="tool-muted">输入已有账号的用户名。成员只能看到有权访问的照片。「可添加」还允许点赞和评论。</p>
+          <p className="tool-muted">输入已有账号的用户名。成员只能看到有权访问的照片。「可添加」还允许点赞、评论、投票和共同制作。</p>
           <div className="flex gap-2">
             <input aria-label="成员用户名" placeholder="成员用户名" autoComplete="off" autoCapitalize="none" autoCorrect="off"
               className="tool-field flex-1" value={username} onChange={e => setUsername(e.target.value)} disabled={busy} />

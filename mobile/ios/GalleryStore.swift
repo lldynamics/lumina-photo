@@ -209,6 +209,7 @@ final class GalleryStore {
     var albums = [AlbumLink]()
     var discovery = Discovery()
     var familyNews = [Int: Int]()
+    var familyLabels = [Int: String]()
     var familyCovers = [Int: Int]()
     var api: GalleryAPI?
     var hasUnlockedFolders: Bool { api?.unlockCookie?.isEmpty == false }
@@ -752,7 +753,7 @@ final class GalleryStore {
         if analysis.request == .match || analysis.request == .combined { analysis.stop(pause: false) }
         intelligence.resetRemote()
         if let scope = visibleScope { PhotoWindows.shared.dismissRemote(scope) }
-        familyNews = [:]
+        familyNews = [:]; familyLabels = [:]
         familyCovers = [:]
         studioIssue = nil
         DailyCards.clearNAS()

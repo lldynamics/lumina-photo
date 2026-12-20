@@ -11,6 +11,13 @@ enum FourthRound {
     }
 
     static func familyPaging() async throws {
+        let years = try FamilyYears(years:[.init(year:2024, ids:[4]),.init(year:2026, ids:[66,67])]).validated()
+        precondition(years.map(\.year) == [2026,2024] && years[0].ids == [66,67])
+        do {
+            _ = try FamilyYears(years:[.init(year:2025, ids:[4]),.init(year:2026, ids:[4])]).validated()
+            preconditionFailure("a photo cannot occur in two family years")
+        } catch GalleryError.mismatch {}
+        print("Annual family albums: reverse chronological order and duplicated/stale membership passed")
         let summary = FamilyCatalog.Album(id: 3, name: "旅行", role: "owner", ids: [], members: [], itemCount: 4)
         let legacy = FamilyCatalog.Album(id: 1, name: "家人", role: "read", ids: [7], members: [])
         let catalog = try await FamilyCatalog.list { before in

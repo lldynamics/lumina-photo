@@ -1,5 +1,7 @@
 import { apiGet, apiPost } from './api';
 
+import type { Ballot, FamilyCut, FamilyUpdate } from './familyPicks';
+
 export type MemberRole = 'read' | 'add';
 export interface FamilyAlbum {
   id: number;
@@ -7,6 +9,8 @@ export interface FamilyAlbum {
   role: 'owner' | MemberRole;
   ids: number[];
   coverId: number | null;
+  picks?: boolean;
+  annual?: boolean;
   members: { username: string; role: MemberRole }[];
 }
 export interface FamilyEvent {
@@ -28,7 +32,15 @@ export interface Activity {
 export const roleLabels = { owner: '创建者', add: '可添加', read: '只读' };
 export const family = {
   albums: (signal: AbortSignal) => apiGet<{ albums: FamilyAlbum[]; canCreate: boolean }>('/api/family', signal),
-  updates: (signal: AbortSignal) => apiGet<{ updates: { album: number; latest: number }[] }>('/api/family/updates', signal),
+  updates: (signal: AbortSignal) => apiGet<{ updates: FamilyUpdate[] }>('/api/family/updates?interactions=1', signal),
+  years: (id: number, signal: AbortSignal) => apiGet<{years: {year: number; ids: number[]}[]}>('/api/family/' + id + '/years', signal),
+  picks: (id: number, signal: AbortSignal) => apiGet<Ballot>('/api/family/' + id + '/picks', signal),
+  vote: (id: number, poll: number, mediaId: number, selected: boolean) =>
+    apiPost('/api/family/' + id + '/picks/vote', {poll, mediaId, selected}),
+  deadline: (id: number, closes: number, previous: number) =>
+    apiPost('/api/family/' + id + '/picks/deadline', {closes, previous}),
+  save: (id: number, project: FamilyCut) =>
+    apiPost<{version: number}>('/api/family/' + id + '/picks/project', project),
   create: (name: string) => apiPost<{ id: number }>('/api/family', { name: name.trim() }),
   member: (id: number, username: string, role: MemberRole | 'remove') =>
     apiPost('/api/family/' + id + '/member', { username: username.trim(), role }),

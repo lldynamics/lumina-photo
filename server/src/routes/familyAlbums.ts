@@ -2,9 +2,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildScopedMediaFilter } from '../db/queries.js';
 import { withTransaction } from '../db/connection.js';
-import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
 import { parsePositiveIdArray } from './routeUtils.js';
+import { registerFamilyPicks } from './familyPicks.js';
 
 // Family membership grants access to the collection only. Library and folder
 // permissions still apply to each photo, including after membership changes.
@@ -16,7 +16,8 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     return { id: user.id ?? 0, readonly: user.role === 'viewer' };
   };
   function visible(req: FastifyRequest, ids: number[]) {
-    const scope = buildScopedMediaFilter(db,'m',getAllowedLibraryIds(req),{kind:'global',unlockedKeys:getUnlockedFolderKeys(req)});
+    if (!ids.length) return [];
+    const scope = buildScopedMediaFilter(db,'m',getAllowedLibraryIds(req));
     return db.prepare(`SELECT m.id FROM media m WHERE m.deleted_at IS NULL AND m.id IN (SELECT value FROM json_each(?))
       ${scope.andSql} ORDER BY m.taken_at_ts DESC,m.id DESC`)
       .all(JSON.stringify(ids),...scope.params).map(row => Number(row.id));
@@ -30,14 +31,19 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
       VALUES(?,?,?,?,?,?)`).run(album, media, actor, Date.now(), kind, message);
   }
 
-  // Poll only for additions by other members. A client acknowledges the newest
-  // visible id after opening the corresponding album, independently per device.
-  app.get('/api/family/updates', async req => {
+  registerFamilyPicks(app, db, {account, membership, visible});
+
+  // Retain the additions-only response for older clients. New clients can
+  // opt in to visible reactions and comments using the same monotone cursor.
+  app.get<{Querystring:{interactions?:string}}>('/api/family/updates', async (req,reply) => {
+    reply.header('Cache-Control','private, no-store');
+    const interactions = req.query.interactions === '1';
     const { id } = account(req);
-    const scope = buildScopedMediaFilter(db, 'm', getAllowedLibraryIds(req), {kind:'global', unlockedKeys:getUnlockedFolderKeys(req)});
-    const updates = db.prepare(`SELECT e.album, MAX(e.id) AS latest FROM family_events e
+    const scope = buildScopedMediaFilter(db, 'm', getAllowedLibraryIds(req));
+    const updates = db.prepare(`SELECT e.album, MAX(e.id) AS latest
+      ${interactions ? ", MAX(CASE WHEN e.kind='add' THEN e.id END) AS added, MAX(CASE WHEN e.kind<>'add' THEN e.id END) AS reacted" : ""} FROM family_events e
       JOIN family_albums a ON a.id=e.album JOIN media m ON m.id=e.media_id
-      WHERE e.kind='add' AND e.actor<>? AND m.deleted_at IS NULL AND (a.owner=? OR EXISTS
+      WHERE ${interactions ? '' : "e.kind='add' AND "} e.actor<>? AND m.deleted_at IS NULL AND (a.owner=? OR EXISTS
         (SELECT 1 FROM family_roles r WHERE r.album=a.id AND r.user_id=?))
       ${scope.andSql} GROUP BY e.album`).all(id,id,id,...scope.params);
     return { updates };
@@ -54,7 +60,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
       const shown = visible(req,ids);
       const cover = db.prepare('SELECT media_id FROM family_covers WHERE album=?').get(a.id);
       const coverId = cover && shown.includes(Number(cover.media_id)) ? cover.media_id : (shown[0] ?? null);
-      return { id: a.id, name: a.name, ids: shown, role, members, coverId, activity: true };
+      return { id: a.id, name: a.name, ids: shown, role, members, coverId, activity: true, picks: true, annual: true };
     }) };
   });
   app.post<{Body: {name?: string}}>('/api/family', async (req, reply) => {
@@ -115,7 +121,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
       likes = Number(stats.total);
       liked = !!stats.liked;
     }
-    const scope = buildScopedMediaFilter(db, 'm', getAllowedLibraryIds(req), {kind:'global',unlockedKeys:getUnlockedFolderKeys(req)});
+    const scope = buildScopedMediaFilter(db, 'm', getAllowedLibraryIds(req));
     const rows = db.prepare(`SELECT e.id,e.media_id AS mediaId,e.kind,e.message,e.created_ms AS created,
       e.actor=? AS mine,CASE WHEN e.actor=0 THEN '管理员' ELSE COALESCE(NULLIF(u.display_name,''),u.username,'已注销成员') END AS author
       FROM family_events e JOIN media m ON m.id=e.media_id LEFT JOIN users u ON u.id=e.actor

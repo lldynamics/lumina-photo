@@ -5,22 +5,28 @@ extension GalleryStore {
 
     func refreshFamilyNews() async {
         struct Feed: Decodable {
-            struct Update: Decodable { let album: Int, latest: Int }
+            struct Update: Decodable { let album: Int, latest: Int; let added: Int?, reacted: Int? }
             let updates: [Update]
         }
         guard let api, !offline else { return }
         let scope = api.session.scope
         do {
-            let result: Feed = try await api.get("family/updates")
+            let result: Feed = try await api.get("family/updates", ["interactions": "1"])
             guard !Task.isCancelled, visibleScope == scope else { return }
-            var news = [Int: Int]()
-            for update in result.updates where update.latest > UserDefaults.standard.integer(forKey: newsKey(scope, update.album)) {
+            var news = [Int: Int](), labels = [Int: String]()
+            for update in result.updates {
+                let read = UserDefaults.standard.integer(forKey: newsKey(scope, update.album))
+                guard update.latest > read else { continue }
                 news[update.album] = update.latest
+                let photo = (update.added ?? 0) > read
+                let activity = (update.reacted ?? 0) > read
+                labels[update.album] = activity ? (photo ? "新照片和互动" : "有新互动") : "有新照片"
             }
             familyNews = news
+            familyLabels = labels
         } catch {
             if visibleScope == scope, !Task.isCancelled {
-                familyNews = [:]
+                familyNews = [:]; familyLabels = [:]
                 await handle(error, scope: scope)
             }
         }
@@ -28,6 +34,7 @@ extension GalleryStore {
 
     func acknowledgeFamily(_ id: Int, scope: UUID) {
         guard scope == visibleScope, let latest = familyNews.removeValue(forKey: id) else { return }
+        familyLabels[id] = nil
         UserDefaults.standard.set(latest, forKey: newsKey(scope, id))
     }
 }
@@ -204,6 +211,65 @@ struct FamilyActivity: View {
             feed = nil
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
+        }
+    }
+}
+
+struct FamilyYearAlbums: View {
+    @Environment(GalleryStore.self) private var store
+    let album: FamilyCatalog.Album
+    @State private var years = [FamilyYears.Year]()
+    @State private var issue: String?
+    @State private var busy = true
+    @State private var request = UUID()
+
+    var body: some View {
+        List {
+            if busy { ProgressView("正在按拍摄年份整理…") }
+            else if let issue {
+                Text(issue).foregroundStyle(.secondary)
+                Button("重新加载") { request = UUID() }
+            } else if years.isEmpty {
+                ContentUnavailableView("暂无带拍摄日期的照片", systemImage: "calendar")
+            } else {
+                Section {
+                    ForEach(years) { year in
+                        let title = "\(year.year) 年 · \(album.name)"
+                        NavigationLink {
+                            AlbumPhotos(link: AlbumLink(id: "family.\(album.id).\(year.year)", title: title,
+                                                        count: year.ids.count, symbol: "calendar", ids: year.ids))
+                        } label: {
+                            HStack {
+                                if let cover = year.ids.first {
+                                    NASArtwork(path: "media/\(cover)/thumb/sm").frame(width: 76, height: 66)
+                                        .clipShape(.rect(cornerRadius: 9))
+                                }
+                                Text(String(year.year) + " 年").font(.headline)
+                                Spacer()
+                                Text("\(year.ids.count) 项").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("根据此家庭相册中可查看的项目自动生成。新增、移出和改期会更新年度相册，原件只保留一份。")
+                }
+            }
+        }.navigationTitle("家庭年度相册")
+        .refreshable { request = UUID() }
+        .task(id: request) {
+            guard let api = store.api, !store.offline else { issue = "请连接 NAS 后重试。"; busy = false; return }
+            issue = nil; busy = true; years = []
+            defer { if !Task.isCancelled { busy = false } }
+            do {
+                let value: FamilyYears = try await api.get("family/\(album.id)/years")
+                try Task.checkCancellation()
+                guard store.api?.session == api.session else { return }
+                years = try value.validated()
+            } catch {
+                guard !Task.isCancelled else { return }
+                issue = error.localizedDescription
+                await store.handle(error, scope: api.session.scope)
+            }
         }
     }
 }
