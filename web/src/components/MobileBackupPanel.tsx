@@ -107,13 +107,20 @@ export const MobileBackupPanel: React.FC<{
   const { browse, browsing, path: sourcePath, setPath: setSourcePath, loadDir } = useHostDirBrowser((m) => act.setError(m));
   const flatFolders = useMemo(() => flattenFolderTrees(folderTrees), [folderTrees]);
 
-  useEffect(() => () => { cleanupAbortRef.current?.abort(); }, []);
+  const watcherRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => { cleanupAbortRef.current?.abort(); watcherRequest.current?.abort(); }, []);
 
   const loadWatchers = useCallback(async (silent = false) => {
+    if (silent && watcherRequest.current) return;
+    watcherRequest.current?.abort();
+    const controller = new AbortController();
+    watcherRequest.current = controller;
     if (!silent) setLoading(true);
     const res = silent
-      ? await api.getIngestWatchers().catch(() => null)
-      : await act.run(() => api.getIngestWatchers(), '加载自动收件箱失败');
+      ? await api.getIngestWatchers(controller.signal).catch(() => null)
+      : await act.run(() => api.getIngestWatchers(controller.signal), '加载自动收件箱失败');
+    if (controller.signal.aborted) return;
+    watcherRequest.current = null;
     if (res) {
       setWatchers(res.watchers);
       if (!silent && res.watchers.length === 0) setShowCreateForm(true);
@@ -168,6 +175,7 @@ export const MobileBackupPanel: React.FC<{
   const closeCleanupPanel = useCallback(() => {
     cleanupAbortRef.current?.abort();
     cleanupAbortRef.current = null;
+    setCleanupExecuting(false);
     setCleanupWatcherId(null);
     setCleanupPreview(null);
     setCleanupLoading(false);
@@ -179,6 +187,8 @@ export const MobileBackupPanel: React.FC<{
     cleanupAbortRef.current?.abort();
     const controller = new AbortController();
     cleanupAbortRef.current = controller;
+    setCleanupExecuting(false);
+    setCleanupPreview(null);
     setCleanupWatcherId(watcherId);
     setCleanupLoading(true);
     setCleanupError(null);
@@ -200,6 +210,9 @@ export const MobileBackupPanel: React.FC<{
   }, []);
 
   const executeWatcherCleanup = async (watcherId: number, opts: CleanupSelection) => {
+    if (cleanupAbortRef.current) return;
+    const controller = new AbortController();
+    cleanupAbortRef.current = controller;
     setCleanupExecuting(true);
     setCleanupError(null);
     try {
@@ -209,20 +222,26 @@ export const MobileBackupPanel: React.FC<{
         cleanDuplicates: opts.cleanDuplicates,
         cleanRetained: opts.cleanRetained,
         pruneEmptyDirs: opts.pruneEmptyDirs,
-      });
+      }, controller.signal);
+      if (controller.signal.aborted) return;
       setWatchers((prev) => prev.map((x) => (x.id === watcherId ? res.watcher : x)));
       setCleanupResult(res);
       setHistoryRefreshKey((k) => k + 1);
       onNotify(formatCleanupResult(res));
       // Refresh preview after cleanup so counts accurately reflect remaining items.
-      const fresh = await api.previewIngestCleanup(watcherId).catch(() => null);
-      setCleanupPreview(fresh);
+      const fresh = await api.previewIngestCleanup(watcherId, controller.signal).catch(() => null);
+      if (!controller.signal.aborted) setCleanupPreview(fresh);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setCleanupPreview(null);
       await loadWatchers(true);
+      if (controller.signal.aborted) return;
       setCleanupError((err as Error).message || '执行收件箱安全清理失败');
     } finally {
-      setCleanupExecuting(false);
+      if (cleanupAbortRef.current === controller) {
+        cleanupAbortRef.current = null;
+        setCleanupExecuting(false);
+      }
     }
   };
 

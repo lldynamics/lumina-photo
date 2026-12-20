@@ -164,12 +164,19 @@ export const ImportModal: React.FC<{
   const clearLocalCleanup = () => {
     localCleanupAbort.current?.abort();
     localCleanupAbort.current = null;
+    setLocalCleanupExecuting(false);
     setLocalCleanupOpen(false);
     setLocalCleanupPreview(null);
     setLocalCleanupLoading(false);
     setLocalCleanupError(null);
     setLocalCleanupResult(null);
   };
+  React.useLayoutEffect(() => {
+    clearLocalCleanup();
+    previewRequest.current?.abort();
+    setPreviewing(false);
+    setPreview(null);
+  }, [open, sourcePath, targetKey, tab]);
   const clearPreview = () => {
     previewRequest.current?.abort();
     setPreviewing(false);
@@ -210,6 +217,9 @@ export const ImportModal: React.FC<{
   const runLocalCleanup = async (opts: CleanupSelection) => {
     const trimmed = sourcePath.trim();
     if (!trimmed) return;
+    if (localCleanupAbort.current) return;
+    const controller = new AbortController();
+    localCleanupAbort.current = controller;
     setLocalCleanupExecuting(true);
     setLocalCleanupError(null);
     try {
@@ -219,15 +229,20 @@ export const ImportModal: React.FC<{
         cleanDuplicates: opts.cleanDuplicates,
         cleanRetained: opts.cleanRetained,
         pruneEmptyDirs: opts.pruneEmptyDirs,
-      });
+      }, controller.signal);
+      if (controller.signal.aborted) return;
       setLocalCleanupResult(res);
-      const fresh = await api.previewLocalCleanup(trimmed).catch(() => null);
-      setLocalCleanupPreview(fresh);
+      const fresh = await api.previewLocalCleanup(trimmed, controller.signal).catch(() => null);
+      if (!controller.signal.aborted) setLocalCleanupPreview(fresh);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setLocalCleanupPreview(null);
       setLocalCleanupError((err as Error).message || '执行源目录安全清理失败');
     } finally {
-      setLocalCleanupExecuting(false);
+      if (localCleanupAbort.current === controller) {
+        localCleanupAbort.current = null;
+        setLocalCleanupExecuting(false);
+      }
     }
   };
 

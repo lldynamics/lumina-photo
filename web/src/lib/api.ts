@@ -339,8 +339,8 @@ export const api = {
     apiPost<{ ok: boolean; job: LocalImportProgress }>(`/api/import/local/jobs/${encodeURIComponent(jobId)}/cancel`, {}),
   previewLocalCleanup: (sourcePath: string, signal?: AbortSignal) =>
     apiPost<SourceCleanupPreview>('/api/import/local/cleanup/preview', { sourcePath }, signal),
-  executeLocalCleanup: (sourcePath: string, payload: SourceCleanupRequest) =>
-    apiPost<SourceCleanupResult>('/api/import/local/cleanup', { sourcePath, ...payload }),
+  executeLocalCleanup: (sourcePath: string, payload: SourceCleanupRequest, signal?: AbortSignal) =>
+    apiPost<SourceCleanupResult>('/api/import/local/cleanup', { sourcePath, ...payload }, signal),
 
   prepareZipExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<{ jobId: string; downloadUrl: string; count: number; warnings: string[] }>('/api/export/prepare', payload, signal),
   executeLocalExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<LocalExportResult>('/api/export/local', payload, signal),
@@ -481,7 +481,7 @@ export const api = {
     apiPost<{ ok: boolean; libraries: LibraryFolderTree[] }>('/api/folder-privacy/lock', payload ?? { all: true }),
 
   getBackupService: () => apiGet<{ endpoint: string | null }>('/api/ingest/backup-service'),
-  getIngestWatchers: () => apiGet<{ watchers: IngestWatcher[] }>('/api/ingest/watchers'),
+  getIngestWatchers: (signal?: AbortSignal) => apiGet<{ watchers: IngestWatcher[] }>('/api/ingest/watchers', signal),
   createIngestWatcher: (payload: IngestWatcherCreateRequest) => apiPost<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>('/api/ingest/watchers', payload),
   updateIngestWatcher: (id: number, patch: IngestWatcherUpdateRequest) => apiPatch<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`, patch),
   deleteIngestWatcher: (id: number) => apiDelete<{ ok: boolean; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`),
@@ -489,8 +489,8 @@ export const api = {
   cancelIngestWatcher: (id: number) => apiPost<{ ok: boolean; cancelled: boolean }>(`/api/ingest/watchers/${id}/cancel`, {}),
   previewIngestCleanup: (id: number, signal?: AbortSignal) =>
     apiPost<SourceCleanupPreview>(`/api/ingest/watchers/${id}/cleanup/preview`, {}, signal),
-  executeIngestCleanup: (id: number, payload: SourceCleanupRequest) =>
-    apiPost<SourceCleanupResult & { watcher: IngestWatcher }>(`/api/ingest/watchers/${id}/cleanup`, payload),
+  executeIngestCleanup: (id: number, payload: SourceCleanupRequest, signal?: AbortSignal) =>
+    apiPost<SourceCleanupResult & { watcher: IngestWatcher }>(`/api/ingest/watchers/${id}/cleanup`, payload, signal),
   createTransferPairing: (payload: TransferPairingRequest) =>
     apiPost<TransferPairingResponse>('/api/ingest/transfer-pairing', payload),
 };

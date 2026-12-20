@@ -131,3 +131,32 @@ test('the service worker recovers from HTML cached at a Vite script URL', async 
   await requestAsset();
   assert.equal(cachedWrites, 1);
 });
+
+test('system shares reject foreign origins and oversized bodies before staging', async () => {
+  const worker = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+  const origin = 'https://lumina.test';
+  const listeners = new Map<string, (event: unknown) => void>();
+  runInNewContext(worker, {
+    self: { location: {origin}, addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb) },
+    URL, Response, TransformStream, crypto,
+    caches: { keys:async () => [],open:async () => ({put:async () => {}}) },
+  });
+  async function share(from: string | null, count: number, size?: number) {
+    const form = new FormData();
+    for (let i=0;i<count;i++) form.append('media',new File(['x'],'x.jpg'));
+    const headers = new Headers();
+    if (from) headers.set('origin',from);
+    if (size) headers.set('content-length',String(size));
+    const result = Promise.withResolvers<Response>();
+    listeners.get('fetch')!({request:new Request(origin+'/?action=share-target',{method:'POST',body:form,headers}),respondWith:result.resolve});
+    return result.promise;
+  }
+  assert.equal((await share('https://other.test',1)).status,403);
+  assert.equal((await share(origin,101)).status,413);
+  assert.equal((await share(origin,1,1024**3)).status,413);
+  for (const from of [null,'null',origin]) {
+    const res = await share(from,1);
+    assert.equal(res.status,303);
+    assert.match(res.headers.get('location')!,/handoff=\d{13}-/);
+  }
+});

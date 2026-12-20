@@ -225,3 +225,34 @@ test('createIndexedDbThumbStore serializes ensureScope after overlapping clear()
   await putDone;
   assert.ok(data.has('scope-b::42'));
 });
+
+test('invalidating a single tile retires only that member of an older fetch and IDB write', async () => {
+  const pending = [Promise.withResolvers<ReturnType<typeof record>[]>(), Promise.withResolvers<ReturnType<typeof record>[]>()];
+  const written: number[] = [];
+  let calls = 0;
+  const cache = new SmallThumbCache({
+    createObjectUrl: bytes => 'blob:' + bytes[0], revokeObjectUrl: () => {},
+    fetchBatch: () => pending[calls++].promise,
+    persistentStore: {
+      async getMany() { return []; },
+      async putMany(_, rows) { written.push(...rows.map(r => r.id)); },
+      async clear() {}, async delete() {},
+    },
+  });
+  cache.setScope('member');
+  cache.setPersistenceAllowed(true);
+  cache.requestBatch([item(1),item(2)]);
+  await settle();
+  cache.invalidateMedia(1);
+  cache.requestBatch([item(1)]);
+  await settle();
+  pending[0].resolve([record(1),record(2)]);
+  await settle();
+  assert.equal(cache.getObjectUrl(1,100), null);
+  assert.equal(cache.getStats().inFlightCount, 1);
+  assert.deepEqual(written,[2]);
+  pending[1].resolve([{...record(1), bytes: new Uint8Array([9])}]);
+  await settle();
+  assert.equal(cache.getObjectUrl(1,100),'blob:9');
+  assert.deepEqual(written,[2,1]);
+});

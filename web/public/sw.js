@@ -1,5 +1,7 @@
 const CACHE_NAME = 'lumina-shell-v6';
 const SHARE_TARGET_CACHE = 'lumina-share-target-v1';
+const MAX_SHARE_BYTES = 512 * 1024 ** 2;
+const MAX_SHARE_FILES = 100;
 const MAX_ASSET_CACHE_ENTRIES = 80;
 
 function expiredShare(name) {
@@ -72,10 +74,29 @@ self.addEventListener('fetch', (event) => {
           const launch = `${self.location.origin}/?action=share-target&handoff=`;
           let cacheName;
           try {
-            const formData = await req.formData();
+            const origin = req.headers?.get('origin');
+            if (origin && origin !== 'null' && origin !== self.location.origin) return new Response(null, { status: 403 });
+            const limit = MAX_SHARE_BYTES + 1024 ** 2;
+            if (Number(req.headers?.get('content-length')) > limit) return new Response(null, { status: 413 });
+            // Bound parsing even when the sender did not supply Content-Length.
+            let body = req;
+            if (req.body && typeof TransformStream !== 'undefined') {
+              let received = 0;
+              body = new Response(req.body.pipeThrough(new TransformStream({
+                transform(chunk, controller) {
+                  received += chunk.byteLength;
+                  if (received > limit) throw new Error('Share too large');
+                  controller.enqueue(chunk);
+                },
+              })), { headers: req.headers });
+            }
+            const formData = await body.formData();
             const shared = formData
               .getAll('media')
               .filter((entry) => entry && typeof entry.arrayBuffer === 'function');
+            if (shared.length > MAX_SHARE_FILES || shared.reduce((n, file) => n + file.size, 0) > MAX_SHARE_BYTES) {
+              return new Response(null, { status: 413 });
+            }
             if (!shared.length) return Response.redirect(launch + 'failed', 303);
             // The first window may still be loading (or waiting for login)
             // when another share arrives. Never replace another batch.

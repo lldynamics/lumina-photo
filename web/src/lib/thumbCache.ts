@@ -48,7 +48,7 @@ export function makeThumbKey(id: number, mtimeMs?: number): string {
 
 interface ActiveBatchFlight {
   controller: AbortController;
-  ids: number[];
+  ids: Set<number>;
   minIndex: number;
   maxIndex: number;
 }
@@ -301,6 +301,10 @@ export class SmallThumbCache {
   }
 
   invalidateMedia(id: number): void {
+    // Membership is per flight. A replacement request may start immediately,
+    // and an older flight can neither publish nor clear the newer request.
+    for (const flight of this.activeFlights) flight.ids.delete(id);
+    this.inFlightIds.delete(id);
     const prevKey = this.idToKey.get(id);
     const removed = prevKey ? this.removeKey(prevKey) : null;
     this.pendingById.delete(id);
@@ -474,7 +478,7 @@ export class SmallThumbCache {
       const controller = new AbortController();
       const flight: ActiveBatchFlight = {
         controller,
-        ids,
+        ids: new Set(ids),
         minIndex,
         maxIndex,
       };
@@ -483,11 +487,12 @@ export class SmallThumbCache {
       const finishFlight = () => {
         // Only clear inFlightIds if this flight wasn't already retired by abortOutsideRange / abortAllInFlight
         if (this.activeFlights.delete(flight)) {
-          for (const id of ids) this.inFlightIds.delete(id);
+          for (const id of flight.ids) this.inFlightIds.delete(id);
         }
       };
 
       const fetchNetworkIds = (netIds: number[]) => {
+        netIds = netIds.filter(id => flight.ids.has(id));
         if (netIds.length === 0) {
           finishFlight();
           return;
@@ -500,6 +505,7 @@ export class SmallThumbCache {
             const toPersist: PersistedThumbRecord[] = [];
             let addedAny = false;
             for (const res of decoded) {
+              if (!flight.ids.has(res.id)) continue;
               const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
               const requestedMtime = reqMtimeById.get(res.id);
               if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
@@ -526,11 +532,12 @@ export class SmallThumbCache {
             if (toPersist.length > 0 && this.persistenceAllowed && this.persistentStore && activeScope && activeScope === this.scopeKey && myEpoch === this.epoch) {
               const write = () => {
                 if (this.persistenceAllowed && this.persistentStore && activeScope === this.scopeKey && myEpoch === this.epoch) {
-                  void this.persistentStore.putMany(activeScope, toPersist);
+                  const current = toPersist.filter(rec => flight.ids.has(rec.id));
+                  if (current.length) void this.persistentStore.putMany(activeScope, current);
                 }
               };
               if (ensurePromise) {
-                void ensurePromise.then((ok) => { if (ok) write(); });
+                return ensurePromise.then((ok) => { if (ok) write(); });
               } else {
                 write();
               }
@@ -542,6 +549,7 @@ export class SmallThumbCache {
             const changedIds: number[] = [];
             const expiresAt = Date.now() + SmallThumbCache.TRANSIENT_PENDING_TTL_MS;
             for (const s of netSlice) {
+              if (!flight.ids.has(s.id)) continue;
               this.markPending(s.id, s.mtimeMs, expiresAt);
               changedIds.push(s.id);
             }
@@ -561,6 +569,7 @@ export class SmallThumbCache {
             const hitIds = new Set<number>();
             const changedIds: number[] = [];
             for (const rec of persisted) {
+              if (!flight.ids.has(rec.id)) continue;
               const requestedMtime = reqMtimeById.get(rec.id);
               if (requestedMtime !== undefined && rec.mtimeMs !== requestedMtime) continue;
               const idx = indexById.get(rec.id) ?? this.viewportCenterIndex;
