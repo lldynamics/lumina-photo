@@ -1,8 +1,25 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct StudioDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    let data: Data
+    init(_ data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents, data.count <= StudioPlan.limit else {
+            throw StudioFailure.invalidPlan
+        }
+        self.data = data
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
 
 struct StudioSnapshot: Sendable {
     var history = StudioHistory()
     var movies = [MovieRecord]()
+    var partial = false
     var assets = [StudioReference: GalleryItem]()
 
     static func resolve(_ references: [StudioReference], local: [LocalPhoto], remote: [RemotePhoto],
@@ -23,10 +40,10 @@ struct StudioSnapshot: Sendable {
     static func load(scope: UUID?, remember: Bool, local: [LocalPhoto], remote: [RemotePhoto],
                      saved: [Int: RemotePhoto]) async throws -> Self {
         let history = remember ? try await StudioArchive.shared.history(scope) : StudioHistory()
-        let movies = try await StudioArchive.shared.movies(scope)
+        let (movies, partial) = try await StudioArchive.shared.visibleList(scope)
         let refs = history.viewed + history.edited + movies.compactMap { $0.settings.slides.first }
         let assets = await resolve(refs, local: local, remote: remote, saved: saved, scope: scope)
-        return Self(history: history, movies: movies, assets: assets)
+        return Self(history: history, movies: movies, partial: partial, assets: assets)
     }
 }
 
@@ -60,6 +77,13 @@ struct StudioResume: View {
     @State private var movie: RestoredMovie?
     @State private var opening: UUID?
     @State private var removing: MovieRecord?
+    @State private var exporting: MovieRecord?
+    @State private var document: StudioDocument?
+    @State private var saveDocument = false
+    @State private var importing = false
+    @State private var incoming: StudioPlan?
+    @State private var importScope: UUID?
+    @State private var fileBusy = false
     @State private var issue: String?
     @State private var loading = false
     @State private var extra = [StudioReference: GalleryItem]()
@@ -70,7 +94,8 @@ struct StudioResume: View {
 
     @ViewBuilder var body: some View {
         if module == .drafts {
-            if !snapshot.movies.isEmpty { drafts }
+            drafts
+            if snapshot.partial { Text(StudioFailure.unreadable.localizedDescription).font(.footnote).foregroundStyle(.orange) }
         } else if !items.isEmpty || refs.contains(where: { $0.remote != nil }) {
             recent
         }
@@ -125,33 +150,89 @@ struct StudioResume: View {
 
     private var drafts: some View {
         VStack(alignment: .leading, spacing: GalleryStyle.gutter) {
-            Text(module.rawValue).galleryHeading()
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: GalleryStyle.gutter) {
-                    ForEach(snapshot.movies) { item in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Button { open(item) } label: {
-                                CoverArt(item: item.settings.slides.first.flatMap { snapshot.assets[$0] },
-                                         title: item.title, subtitle: "\(item.settings.slides.count) 张 · \(item.duration) 秒",
-                                         symbol: "film.stack", ratio: 1.85)
-                            }.buttonStyle(.plain).disabled(opening != nil)
-                                .accessibilityHint("继续编辑回忆草稿")
-                            HStack {
-                                if opening == item.id { ProgressView() }
-                                else { Button("继续制作") { open(item) }.disabled(opening != nil) }
-                                Spacer()
-                                Menu {
-                                    Button("删除草稿", systemImage: "trash", role: .destructive) { removing = item }
-                                } label: {
-                                    Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
-                                }.disabled(opening != nil).accessibilityLabel(item.title + "的草稿操作")
-                            }.font(.subheadline.weight(.medium))
-                        }.frame(width: type.isAccessibilitySize ? 306 : 238)
-                    }
+            HStack {
+                if !snapshot.movies.isEmpty {
+                    Text(module.rawValue).galleryHeading()
+                    Spacer()
                 }
-            }.scrollIndicators(.hidden)
+                Button("恢复编辑方案", systemImage: "doc.badge.arrow.up") {
+                    importScope = store.visibleScope
+                    importing = true
+                }.font(.subheadline).accessibilityIdentifier("movie.restorePlan")
+                if fileBusy { ProgressView() }
+            }
+            if !snapshot.movies.isEmpty { projectStrip }
             if let issue { Text(issue).font(.footnote).foregroundStyle(.secondary) }
         }
+        .disabled(fileBusy)
+        .fileExporter(isPresented: $saveDocument, document: document, contentType: .json,
+                      defaultFilename: "Lumina-回忆方案") { result in
+            document = nil
+            if case .failure(let error) = result { fileError(error) }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+            do { readPlan(try result.get()) } catch { fileError(error) }
+        }
+        .confirmationDialog("将编辑方案保存到文件？", isPresented: Binding(
+            get: { exporting != nil }, set: { if !$0 { exporting = nil } }
+        ), titleVisibility: .visible, presenting: exporting) { item in
+            Button("选择保存位置") { exportPlan(item) }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("文件包含标题、照片标识、顺序和制作参数，不含照片和配乐。请妥善保存，恢复时需访问原照片。" +
+                 (item.deviceOnly ? "" : "请使用同一 NAS 账号恢复。"))
+        }
+        .confirmationDialog("将编辑方案恢复为新草稿？", isPresented: Binding(
+            get: { incoming != nil }, set: { if !$0 { incoming = nil } }
+        ), titleVisibility: .visible, presenting: incoming) { plan in
+            Button("核对照片并新建草稿") { restorePlan(plan) }
+            Button("取消", role: .cancel) {}
+        } message: { plan in
+            Text("「\(plan.project.title)」· \(plan.project.settings.slides.count) 张。不会替换已有草稿。" +
+                 (plan.project.deviceOnly ? "" : "需要联网核对 NAS 照片。") +
+                 (plan.project.settings.sound == "自选音频" ? "请重新选择原配乐文件。" : ""))
+        }
+        .onChange(of: store.visibleScope) { _, _ in
+            document = nil; saveDocument = false; exporting = nil; incoming = nil
+            importing = false; removing = nil; movie = nil; issue = nil
+        }
+    }
+
+    private var projectStrip: some View {
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: GalleryStyle.gutter) {
+                ForEach(snapshot.movies) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button { open(item) } label: {
+                            CoverArt(item: item.settings.slides.first.flatMap { snapshot.assets[$0] },
+                                     title: item.title, subtitle: "\(item.deviceOnly ? "本机" : "账号") · \(item.settings.slides.count) 张 · \(item.duration) 秒",
+                                     symbol: "film.stack", ratio: 1.85)
+                        }.buttonStyle(.plain).disabled(opening != nil)
+                            .accessibilityHint("继续编辑回忆草稿")
+                        HStack {
+                            if opening == item.id { ProgressView() }
+                            else { Button("继续制作") { open(item) }.disabled(opening != nil) }
+                            Spacer()
+                            Menu {
+                                Button("导出编辑方案到文件", systemImage: "square.and.arrow.up") { exporting = item }
+                                Button("保存编辑方案副本", systemImage: "doc.on.doc") {
+                                    let scope = store.visibleScope
+                                    Task {
+                                        do {
+                                            try await StudioArchive.shared.duplicate(item, account: scope)
+                                            store.studioGeneration += 1
+                                        } catch { issue = error.localizedDescription }
+                                    }
+                                }
+                                Button("删除草稿", systemImage: "trash", role: .destructive) { removing = item }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                            }.disabled(opening != nil).accessibilityLabel(item.title + "的草稿操作")
+                        }.font(.subheadline.weight(.medium))
+                    }.frame(width: type.isAccessibilitySize ? 306 : 238)
+                }
+            }
+        }.scrollIndicators(.hidden)
         .sheet(item: $movie) { ResumeEditor($0) }
         .confirmationDialog("只删除本机草稿和随附配乐，原始照片与已导出的视频都会保留。",
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -160,7 +241,7 @@ struct StudioResume: View {
                 let scope = store.visibleScope
                 Task {
                     do {
-                        try await StudioArchive.shared.delete(project.id, scope: scope)
+                        try await StudioArchive.shared.delete(project.id, scope: project.storageScope(scope))
                         store.studioGeneration += 1
                     } catch { issue = error.localizedDescription }
                 }
@@ -169,11 +250,67 @@ struct StudioResume: View {
         .onChange(of: store.status) { _, _ in movie = nil }
     }
 
-    private func lookup(_ options: [StudioReference], required: [StudioReference]) async throws -> [StudioReference: GalleryItem] {
+    private func fileError(_ error: Error) {
+        if (error as? CocoaError)?.code != .userCancelled { issue = error.localizedDescription }
+    }
+
+    private func exportPlan(_ item: MovieRecord) {
+        let session = store.api?.session
+        fileBusy = true
+        issue = nil
+        Task {
+            defer { fileBusy = false }
+            do {
+                let bytes = try await StudioArchive.shared.exportPlan(item, session: session)
+                guard session == store.api?.session else { return }
+                document = StudioDocument(bytes)
+                saveDocument = true
+            } catch { fileError(error) }
+        }
+    }
+
+    private func readPlan(_ url: URL) {
+        let session = store.api?.session
+        guard importScope == session?.scope else { return }
+        fileBusy = true
+        issue = nil
+        Task {
+            defer { fileBusy = false }
+            do {
+                let plan = try await Task.detached(priority: .userInitiated) {
+                    try StudioPlan.read(url, session: session)
+                }.value
+                guard session == store.api?.session else { return }
+                incoming = plan
+            } catch { fileError(error) }
+        }
+    }
+
+    private func restorePlan(_ plan: StudioPlan) {
+        let session = store.api?.session
+        guard importScope == session?.scope else { return }
+        fileBusy = true
+        issue = nil
+        Task {
+            defer { fileBusy = false }
+            do {
+                let refs = plan.project.settings.slides
+                let assets = try await lookup(refs, required: refs, fresh: !plan.project.deviceOnly)
+                guard session == store.api?.session else { return }
+                try await StudioArchive.shared.restorePlan(plan, assets: assets, session: session)
+                guard session == store.api?.session else { return }
+                store.studioGeneration += 1
+                issue = "已恢复为新草稿，原有草稿和照片均已保留。"
+            } catch { fileError(error) }
+        }
+    }
+
+    private func lookup(_ options: [StudioReference], required: [StudioReference], fresh: Bool = false) async throws -> [StudioReference: GalleryItem] {
         let scope = store.visibleScope
         let generation = store.localGeneration
-        var assets = await StudioSnapshot.resolve(options, local: store.local, remote: store.remote,
-                                                  saved: store.savedOriginals, scope: scope)
+        if fresh && (store.offline || store.api == nil) { throw GalleryError.access }
+        var assets = await StudioSnapshot.resolve(options, local: store.local, remote: fresh ? [] : store.remote,
+                                                  saved: fresh ? [:] : store.savedOriginals, scope: scope)
         let missing = required.filter { assets[$0] == nil }.compactMap(\.remote)
         if let api = store.api, scope == api.session.scope, !store.offline, !missing.isEmpty {
             do {
@@ -208,7 +345,7 @@ struct StudioResume: View {
                 if draft.trackID != nil {
                     let copy = try ShareBatch()
                     do {
-                        if let file = try await StudioArchive.shared.copyMusic(item.id, scope: scope, into: copy.directory) {
+                        if let file = try await StudioArchive.shared.copyMusic(item.id, scope: item.storageScope(scope), into: copy.directory) {
                             copy.files = [file]
                             music = copy
                         }

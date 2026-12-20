@@ -45,7 +45,7 @@ struct MovieRecord: Identifiable, Codable, Sendable {
         let hd: Bool
         let sound: String
         let fade: Bool
-        let track: UUID?
+        var track: UUID?
 
         init(_ draft: StoryDraft) {
             title = String(draft.title.prefix(60))
@@ -59,9 +59,9 @@ struct MovieRecord: Identifiable, Codable, Sendable {
         }
     }
 
-    let id: UUID
-    let updated: Date
-    let settings: Settings
+    private(set) var id: UUID
+    private(set) var updated: Date
+    private(set) var settings: Settings
     private(set) var choices: [StudioReference]
     var audioExtension: String?
     var title: String { settings.title.isEmpty ? "未命名回忆" : settings.title }
@@ -72,6 +72,32 @@ struct MovieRecord: Identifiable, Codable, Sendable {
         self.updated = updated
         settings = Settings(draft)
         choices = options.filter { !$0.video }.map(StudioReference.init)
+    }
+
+    // The picker can include NAS photos which are not on the current timeline.
+    // Never move those references or their titles to a device-wide archive.
+    var deviceOnly: Bool {
+        !settings.slides.isEmpty && (settings.slides + choices).allSatisfy {
+            $0.local != nil && $0.remote == nil && $0.revision == nil
+        }
+    }
+
+    func storageScope(_ account: UUID?) -> UUID? { deviceOnly ? nil : account }
+
+    func copyForEditing() -> Self {
+        var next = self
+        next.id = UUID()
+        next.updated = Date()
+        return next
+    }
+
+    // Audio is a separate user-selected file. An exported plan never carries
+    // that file, its name, a media URL, or a reusable project identifier.
+    func portableCopy() -> Self {
+        var copy = copyForEditing()
+        copy.settings.track = nil
+        copy.audioExtension = nil
+        return copy
     }
 
     // A partially loaded library can temporarily hide unselected photos from the picker.
@@ -95,12 +121,88 @@ struct MovieRecord: Identifiable, Codable, Sendable {
     }
 }
 
+/// Explicitly exported references and editing parameters. Account identity
+/// checks prevent accidental imports into the wrong library. Authorization and
+/// version checks still run against the current library before saving a copy.
+struct StudioPlan: Codable, Sendable {
+    private let format: String
+    private let owner: String?
+    let project: MovieRecord
+    private static let current = "lumina.story.v1"
+    static let limit = 8 * 1024 * 1024
+
+    private static func identity(_ session: GallerySession?) throws -> String {
+        guard let session, session.expires > Date(), let host = session.origin.host,
+              let account = session.account, account.corresponds(to: account),
+              let name = account.username, let role = account.role,
+              session.username == name, session.role == role else { throw StudioFailure.owner }
+        let fields = [session.origin.scheme ?? "", host.lowercased(), String(session.origin.port ?? 443),
+                      account.id.map(String.init) ?? "", name, role,
+                      account.allowedLibraryIds?.sorted().map(String.init).joined(separator: ",") ?? "all"]
+        return ReplicaState.digest(fields.map { "\($0.utf8.count):\($0)" }.joined())
+    }
+
+    static func export(_ record: MovieRecord, session: GallerySession?) throws -> Data {
+        let owner = record.deviceOnly ? nil : try identity(session)
+        let plan = StudioPlan(format: current, owner: owner, project: record.portableCopy())
+        _ = try plan.validate(session: session)
+        let data = try JSONEncoder().encode(plan)
+        guard data.count <= limit else { throw StudioFailure.planSize }
+        return data
+    }
+
+    static func decode(_ data: Data, session: GallerySession?) throws -> Self {
+        guard data.count <= limit else { throw StudioFailure.planSize }
+        guard let plan = try? JSONDecoder().decode(Self.self, from: data) else { throw StudioFailure.invalidPlan }
+        _ = try plan.validate(session: session)
+        return plan
+    }
+
+    static func read(_ url: URL, session: GallerySession?) throws -> Self {
+        guard url.isFileURL else { throw StudioFailure.invalidPlan }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard info.isRegularFile == true, let length = info.fileSize, length > 0 else { throw StudioFailure.invalidPlan }
+        guard length <= limit else { throw StudioFailure.planSize }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let bytes = try handle.read(upToCount: limit + 1), bytes.count == length else { throw StudioFailure.invalidPlan }
+        return try decode(bytes, session: session)
+    }
+
+    fileprivate func validate(session: GallerySession?) throws -> MovieRecord {
+        let edit = project.settings
+        guard format == Self.current, edit.title.count <= 60, !edit.slides.isEmpty,
+              (2...8).contains(edit.seconds), edit.track == nil, project.audioExtension == nil,
+              ["舒缓", "轻快", "无配乐", "自选音频"].contains(edit.sound),
+              Set(edit.slides).count == edit.slides.count else { throw StudioFailure.invalidPlan }
+        for ref in edit.slides + project.choices {
+            if let local = ref.local {
+                guard !local.isEmpty, local.utf8.count <= 1024, ref.remote == nil, ref.revision == nil else {
+                    throw StudioFailure.invalidPlan
+                }
+            } else {
+                guard let id = ref.remote, id > 0, let revision = ref.revision,
+                      revision.hasPrefix("\(id)-"), revision.utf8.count <= 1024 else { throw StudioFailure.invalidPlan }
+            }
+        }
+        let expected = project.deviceOnly ? nil : try Self.identity(session)
+        guard owner == expected else { throw StudioFailure.owner }
+        return project.portableCopy()
+    }
+}
+
 enum StudioFailure: LocalizedError {
-    case missing(Int), audio, obsolete
+    case missing(Int), audio, obsolete, unreadable, owner, invalidPlan, planSize
     var errorDescription: String? {
         switch self {
+        case .owner: "请登录原 NAS 账号，并确认服务器地址和图库权限与导出时一致。"
+        case .invalidPlan: "无法识别此回忆方案，未更改已有草稿。"
+        case .planSize: "编辑方案超过 8 MB，请减少备选照片后重试。"
         case .missing(let count): "有 \(count) 张照片不可用或已变更。请检查照片权限和 NAS 连接后重试，原草稿已保留。"
         case .audio: "配乐暂时不可用，请重新选择音频或切换配乐。"
+        case .unreadable: "部分草稿无法读取，原记录和配乐已保留。请解锁设备并检查存储后重试。"
         case .obsolete: "该草稿已删除或已在其他窗口更新，请重新打开。"
         }
     }
@@ -153,17 +255,108 @@ actor StudioArchive {
         if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
     }
 
-    func movies(_ scope: UUID?) throws -> [MovieRecord] {
+    func movieList(_ scope: UUID?) throws -> (items: [MovieRecord], partial: Bool) {
         try validate(scope)
         let root = folder(scope)
-        guard files.fileExists(atPath: root.path) else { return [] }
+        guard files.fileExists(atPath: root.path) else { return ([], false) }
         var entries = [MovieRecord]()
+        var partial = false
         for dir in try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-            guard let id = UUID(uuidString: dir.lastPathComponent),
-                  let item = try? read(id, scope: scope) else { continue }
-            entries.append(item)
+            guard let id = UUID(uuidString: dir.lastPathComponent) else { continue }
+            do { entries.append(try read(id, scope: scope)) }
+            catch { partial = true }
         }
-        return entries.sorted { $0.updated > $1.updated }
+        return (entries.sorted { $0.updated > $1.updated }, partial)
+    }
+
+    func movies(_ scope: UUID?) throws -> [MovieRecord] { try movieList(scope).items }
+
+    // Move the whole directory within Application Support. A failed move leaves
+    // both the original project and its music intact. Never replace a saved edit.
+    private func preserveDeviceDrafts(_ scope: UUID) throws {
+        let root = folder(scope)
+        guard files.fileExists(atPath: root.path) else { return }
+        // Preserve every readable local project even if another project is
+        // corrupt. Never remove a directory whose contents could not be read.
+        let projects = try movieList(scope)
+        for project in projects.items where project.deviceOnly {
+            let local = folder(nil)
+            try prepare(local)
+            let name = project.id.uuidString
+            let old = folder(scope).appending(path: name, directoryHint: .isDirectory)
+            let destination = local.appending(path: name, directoryHint: .isDirectory)
+            if files.fileExists(atPath: destination.path) {
+                let duplicate = project.copyForEditing()
+                try save(duplicate, audio: audio(project, at: old), scope: nil)
+                try files.removeItem(at: old)
+            } else {
+                try files.moveItem(at: old, to: destination)
+            }
+        }
+        if projects.partial { throw StudioFailure.unreadable }
+    }
+
+    func visibleList(_ scope: UUID?) throws -> (items: [MovieRecord], partial: Bool) {
+        if let scope {
+            do { try preserveDeviceDrafts(scope) }
+            catch StudioFailure.unreadable { /* list readable projects and surface a warning */ }
+        }
+        let local = try movieList(nil)
+        let safe = local.items.filter(\.deviceOnly)
+        guard let scope else { return (safe, local.partial) }
+        let account = try movieList(scope)
+        return ((safe + account.items).sorted { $0.updated > $1.updated }, local.partial || account.partial)
+    }
+
+    func visibleMovies(_ scope: UUID?) throws -> [MovieRecord] { try visibleList(scope).items }
+
+    @discardableResult
+    func saveForEditing(_ item: MovieRecord, audio: URL?, account: UUID?) throws -> Bool {
+        let destination = item.storageScope(account)
+        guard destination != nil || item.deviceOnly else { throw GalleryError.expired }
+        // An existing mixed project stays scoped even if not all picker assets
+        // could be resolved at reopen time.
+        if let account {
+            try validate(account)
+            let url = folder(account).appending(path: item.id.uuidString).appending(path: "draft.json")
+            if files.fileExists(atPath: url.path) {
+                let previous = try read(item.id, scope: account)
+                if !previous.deviceOnly {
+                    try save(item, audio: audio, scope: account)
+                    return false
+                }
+                try preserveDeviceDrafts(account)
+            }
+        }
+        try save(item, audio: audio, scope: destination)
+        return destination == nil
+    }
+
+    func exportPlan(_ item: MovieRecord, session: GallerySession?) throws -> Data {
+        guard item.deviceOnly || session != nil else { throw StudioFailure.owner }
+        let stored = try read(item.id, scope: item.storageScope(session?.scope))
+        guard stored.updated == item.updated else { throw StudioFailure.obsolete }
+        return try StudioPlan.export(stored, session: session)
+    }
+
+    func restorePlan(_ plan: StudioPlan, assets: [StudioReference: GalleryItem], session: GallerySession?) throws {
+        let item = try plan.validate(session: session)
+        // Require every slide to match its original reference, in particular
+        // when the same numeric NAS ID now represents different bytes.
+        for ref in item.settings.slides {
+            guard let row = assets[ref], StudioReference(row) == ref, row.remote?.isMissing != true,
+                  row.remote?.deletedAt == nil else { throw StudioFailure.missing(1) }
+        }
+        _ = try item.restore(assets)
+        try save(item, audio: nil, scope: item.storageScope(session?.scope))
+    }
+
+    func duplicate(_ item: MovieRecord, account: UUID?) throws {
+        let owner = item.storageScope(account)
+        let stored = try read(item.id, scope: owner)
+        guard stored.updated == item.updated else { throw StudioFailure.obsolete }
+        let dir = folder(owner).appending(path: item.id.uuidString)
+        try save(stored.copyForEditing(), audio: audio(stored, at: dir), scope: owner)
     }
 
     private func read(_ id: UUID, scope: UUID?) throws -> MovieRecord {
@@ -232,6 +425,9 @@ actor StudioArchive {
     }
 
     func erase(_ scope: UUID) throws {
+        guard !expired.contains(scope) else { return }
+        // This also covers expiry at launch, before Explore has ever opened.
+        try preserveDeviceDrafts(scope)
         expired.insert(scope)
         let url = folder(scope)
         if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }

@@ -192,7 +192,7 @@ struct NASManager: View {
                         )
                     }
                 } header: { Text("已登录的设备") } footer: {
-                    Text("切换时保留各自的下载队列和离线相册。退出会移除该账号的离线内容、最近记录和回忆草稿。")
+                    Text("切换时保留各自的下载队列和离线相册。退出会移除该账号的离线内容、最近记录和账号草稿，纯本机草稿保留。")
                 }
             }
             if !discovery.servers.isEmpty {
@@ -257,7 +257,7 @@ struct NASManager: View {
         } message: { session in
             Text("切换到 \(session.origin.absoluteString)，备份接收端保持不变（\(ConnectionSummary.destination(receiver))）。")
         }
-        .confirmationDialog("退出此账号并移除它的离线内容、最近记录和回忆草稿？",
+        .confirmationDialog("退出并移除该账号的离线内容、最近记录和账号草稿？纯本机草稿保留。",
             isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
             titleVisibility: .visible, presenting: forgetting) { session in
             Button("退出 \(session.displayName)", role: .destructive) { Task { await store.forget(session) } }

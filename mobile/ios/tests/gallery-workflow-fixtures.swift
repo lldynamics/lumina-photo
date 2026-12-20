@@ -132,6 +132,67 @@ enum GalleryWorkflowFixtures {
         print("Renewal account, permissions, origin, expiration, inactive scope, stale requests and offline counts passed")
     }
 
+    private static func portablePlans(_ item: MovieRecord, assets: [StudioReference:GalleryItem],
+                                      directory: URL, audio: URL) async throws {
+        let folder = directory.appending(path: "plans")
+        let archive = StudioArchive(directory: folder)
+        func login(_ user: Int = 7, host: String = "media.invalid", allowed: [Int] = [3,4], age: Double = 1000) -> GallerySession {
+            let account = NASAccount(id: user, username: "synthetic-login", displayName: "owner", role: "member",
+                                     allowedLibraryIds: allowed)
+            return GallerySession(origin: URL(string: "https://\(host)")!, displayName: "Synthetic owner",
+                                  cookie: "temporary-cookie", proof: "temporary-proof", expires: Date().addingTimeInterval(age),
+                                  scope: UUID(), username: account.username, role: account.role, account: account)
+        }
+        let first = login()
+        try await archive.save(item, audio: audio, scope: first.scope)
+        let data = try await archive.exportPlan(item, session: first)
+        let text = String(decoding: data, as: UTF8.self)
+        for excluded in [first.cookie, first.proof, first.displayName, first.scope.uuidString, "media.invalid",
+                         "synthetic-login", audio.lastPathComponent, item.settings.track!.uuidString, item.id.uuidString] {
+            precondition(!text.contains(excluded))
+        }
+        let url = folder.appending(path: "travel.json")
+        try data.write(to: url)
+        try await archive.erase(first.scope)
+        let signedIn = login(allowed: [4,3])
+        let plan = try StudioPlan.read(url, session: signedIn)
+        precondition(plan.project.settings.track == nil && plan.project.settings.sound == "自选音频")
+        for invalid in [nil, login(8), login(host:"other.invalid"), login(allowed:[3]), login(age:-10)] {
+            do { _ = try StudioPlan.decode(data, session: invalid); preconditionFailure("different library") }
+            catch StudioFailure.owner {}
+        }
+        do { try await archive.restorePlan(plan, assets: assets, session: login(9)); preconditionFailure("account switched") }
+        catch StudioFailure.owner {}
+        do { try await archive.restorePlan(plan, assets: [:], session: signedIn); preconditionFailure("missing photos") }
+        catch StudioFailure.missing {}
+        var wrong = assets
+        let refs = item.settings.slides
+        wrong[refs[0]] = assets[refs[1]]
+        do { try await archive.restorePlan(plan, assets: wrong, session: signedIn); preconditionFailure("replaced slide") }
+        catch StudioFailure.missing {}
+        let empty = try await archive.movies(signedIn.scope)
+        precondition(empty.isEmpty)
+        try await archive.restorePlan(plan, assets: assets, session: signedIn)
+        try await archive.restorePlan(plan, assets: assets, session: signedIn)
+        let copies = try await archive.movies(signedIn.scope)
+        precondition(copies.count == 2 && Set(copies.map(\.id)).count == 2)
+        precondition(copies.allSatisfy { $0.id != item.id && $0.settings == item.portableCopy().settings && $0.choices == item.choices })
+        let local = assets.values.filter { $0.local != nil }
+        let phone = MovieRecord(StoryDraft(title: "本机", slides: local), options: local)
+        let file = try StudioPlan.export(phone, session: nil)
+        let imported = try StudioPlan.decode(file, session: nil)
+        try await archive.restorePlan(imported, assets: assets, session: nil)
+        let deviceProjects = try await archive.movies(nil)
+        precondition(deviceProjects.count == 1 && deviceProjects.first?.settings == phone.settings)
+        for bad in [Data(data.dropLast()), Data("{}".utf8), Data(text.replacingOccurrences(of: "lumina.story.v1", with: "v2").utf8)] {
+            do { _ = try StudioPlan.decode(bad, session: signedIn); preconditionFailure("malformed plan") }
+            catch StudioFailure.invalidPlan {}
+        }
+        do { _ = try StudioPlan.decode(Data(count: StudioPlan.limit + 1), session: nil); preconditionFailure("oversize") }
+        catch StudioFailure.planSize {}
+        print("Portable plans: saved file, sign out and re-login, original order and edits, missing assets, scope and size checks passed")
+    }
+
     private static func studio(_ photos: [GalleryItem], movie: GalleryItem) async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -167,6 +228,7 @@ enum GalleryWorkflowFixtures {
         let restoredAudio = try Data(contentsOf: music!)
         precondition(restoredAudio == bytes)
         let lookup = Dictionary(uniqueKeysWithValues: zip(refs, photos))
+        try await portablePlans(entry, assets: lookup, directory: dir, audio: music!)
         let (result, choices) = try list[0].restore(lookup)
         precondition(result.slides.map(\.id) == draft.slides.map(\.id) && choices.map(\.id) == photos.map(\.id))
         do { _ = try list[0].restore([refs[0]: photos[0]]); preconditionFailure("missing slides") }
@@ -196,10 +258,62 @@ enum GalleryWorkflowFixtures {
         try await next.delete(draft.id, scope: account)
         do { try await next.save(entry, audio: music, scope: account); preconditionFailure("deleted draft") }
         catch StudioFailure.obsolete {}
+        let localPhotos = photos.filter { $0.local != nil }
+        var device = draft
+        device.slides = localPhotos
+        device.id = UUID()
+        let localDraft = MovieRecord(device, options: localPhotos)
+        precondition(localDraft.deviceOnly)
+        try await next.saveForEditing(localDraft, audio: music, account: other)
+        var old = device
+        old.id = UUID()
+        try await next.save(MovieRecord(old, options: localPhotos), audio: music, scope: other)
+        var mixed = old
+        mixed.id = UUID()
+        mixed.slides.append(photos.first { $0.local == nil }!)
+        let combo = MovieRecord(mixed, options: mixed.slides)
+        precondition(!combo.deviceOnly)
+        try await next.saveForEditing(combo, audio: music, account: other)
+        let accountDrafts = try await next.movies(other)
+        precondition(accountDrafts.count == 2 && accountDrafts.filter { !$0.deviceOnly }.count == 1)
         try await next.record(refs, editing: false, scope: other)
         try await next.erase(other)
+        let survivors = try await next.visibleMovies(nil)
+        precondition(Set(survivors.map(\.id)) == [old.id, device.id])
+        let exportFolder = dir.appending(path: "restored")
+        try FileManager.default.createDirectory(at: exportFolder, withIntermediateDirectories: true)
+        let track = try await next.copyMusic(old.id, scope: nil, into: exportFolder)
+        let data = try Data(contentsOf: track!)
+        precondition(data == bytes && survivors.allSatisfy { $0.settings == localDraft.settings })
+        try await next.duplicate(survivors[0], account: account)
+        let copies = try await next.visibleMovies(account)
+        precondition(copies.count == 3 && Set(copies.map(\.id)).count == 3 && copies.allSatisfy(\.deviceOnly))
         do { try await next.record(refs, editing: true, scope: other); preconditionFailure("late write") }
         catch GalleryError.expired {}
+        // A bad entry must not hide or destroy a good one during a migration.
+        let damaged = UUID()
+        var third = device
+        third.id = UUID()
+        try await next.save(MovieRecord(third, options: localPhotos), audio: music, scope: damaged)
+        let bad = dir.appending(path: "LuminaStudio/\(damaged.uuidString)/\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: true)
+        let broken = bad.appending(path: "draft.json")
+        let raw = Data("unreadable".utf8)
+        try raw.write(to: broken)
+        do { try await next.erase(damaged); preconditionFailure("do not erase unreadable drafts") }
+        catch StudioFailure.unreadable {}
+        let partial = try await next.visibleList(damaged)
+        let stillLocal = try await next.visibleMovies(nil)
+        let unchanged = try Data(contentsOf: broken)
+        precondition(partial.partial && unchanged == raw && stillLocal.contains { $0.id == third.id })
+        let collision = UUID()
+        try await next.save(localDraft, audio: music, scope: collision)
+        let duplicates = try await next.visibleMovies(collision)
+        precondition(duplicates.count == stillLocal.count + 1 && Set(duplicates.map(\.id)).count == duplicates.count)
+        try await next.erase(collision)
+        let check = try await next.visibleMovies(nil)
+        precondition(check.count == duplicates.count && check.allSatisfy(\.deviceOnly))
+        print("Draft recovery: unreadable legacy record preserved, remaining local drafts and same-ID music migrated")
         print("Recent activity, scope isolation, movie reopen, cover, music, missing assets, atomic replacement and deletion passed")
     }
 }

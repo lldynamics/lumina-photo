@@ -206,6 +206,7 @@ struct StoryExportPage: View {
   @State private var discard = false
   @State private var saveJob: Task<Void, Never>?
   @State private var saveID = UUID()
+  @State private var deviceOnly = false
   private var settings: MovieRecord.Settings { MovieRecord.Settings(draft) }
   private var needsAudio: Bool { draft.sound == "自选音频" && musicFile == nil }
   @State private var exportFailed = false
@@ -290,7 +291,7 @@ struct StoryExportPage: View {
             Button("放弃未保存的修改并关闭", role: .destructive) { discard = true }
           }
         } else if !frozen {
-          Label(saving || saved != settings ? "正在保存草稿…" : "草稿已保存在本机，可从「探索」继续",
+          Label(saving || saved != settings ? "正在保存草稿…" : (deviceOnly ? "本机草稿已保存，退出账号仍可继续" : "账号草稿已保存，到期前请续期或导出成片"),
                 systemImage: saving || saved != settings ? "clock" : "checkmark.circle")
             .font(.footnote).foregroundStyle(.secondary)
         }
@@ -371,9 +372,10 @@ struct StoryExportPage: View {
         let track = music?.files.first
         let record = await Task.detached(priority: .utility) { MovieRecord(snapshot, options: candidates) }.value
         try Task.checkCancellation()
-        try await StudioArchive.shared.save(record, audio: track, scope: scope)
+        let onDevice = try await StudioArchive.shared.saveForEditing(record, audio: track, account: scope)
         guard stamp == saveID, scope == store.visibleScope else { return }
         store.studioGeneration += 1
+        deviceOnly = onDevice
         saved = record.settings
         if close && settings == record.settings { dismiss() }
       } catch {

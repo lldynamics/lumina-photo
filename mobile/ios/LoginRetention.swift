@@ -36,6 +36,8 @@ struct ExpiryNotice: View {
     @Environment(\.colorScheme) private var theme
     let session: GallerySession
     var compact = false
+    @State private var drafts: Int?
+    @State private var draftIssue = false
     @State private var footprint: OfflineFootprint?
     @State private var renewing = false
     @State private var problem = false
@@ -57,14 +59,24 @@ struct ExpiryNotice: View {
                           systemImage: soon ? "exclamationmark.triangle" : "clock")
                         .foregroundStyle(soon ? (theme == .dark ? Color.orange : Color(red: 0.65, green: 0.29, blue: 0.03)) : Color.secondary)
                     Text(impact).fontWeight(.medium)
-                    Text("到期或退出会清除该账号的离线内容、最近记录和回忆草稿。").foregroundStyle(.secondary)
+                    if let drafts, drafts > 0 {
+                        Text("有 \(drafts) 份账号草稿受影响。请在「探索」导出成片，或把编辑方案保存到文件。").fontWeight(.medium)
+                    }
+                    if draftIssue { Text("部分草稿无法读取，请在「探索」核对可用的编辑方案。").foregroundStyle(.orange) }
+                    Text("到期或退出将清除本账号的离线内容、最近记录和账号草稿。纯本机草稿会保留。").foregroundStyle(.secondary)
                     Button("提前续期", systemImage: "arrow.clockwise.circle") { renewing = true }
                         .font(.subheadline.weight(.semibold)).buttonStyle(.bordered)
                         .disabled(store.signingIn || store.retentionDate >= session.expires)
                 }.font(.footnote).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .task(id: "\(session.scope)-\(store.offlineGeneration)") {
+                .task(id: "\(session.scope)-\(store.offlineGeneration)-\(store.studioGeneration)") {
+                    drafts = nil
                     problem = false
+                    draftIssue = false
+                    if let list = try? await StudioArchive.shared.movieList(session.scope), !Task.isCancelled {
+                        drafts = list.items.filter { !$0.deviceOnly }.count
+                        draftIssue = list.partial
+                    } else if !Task.isCancelled { draftIssue = true }
                     do {
                         let summary = try await OfflineFiles.shared.footprint(session.scope)
                         if !Task.isCancelled { footprint = summary }
