@@ -401,7 +401,7 @@ private struct PhotosHome: View {
 
     var body: some View {
         @Bindable var gallery = store
-        GalleryWall(grid: grid, home: true, paging: viewerPaging, nextPage: remaining > 0 && choice.pagesNAS ? {
+        GalleryWall(grid: grid, home: true, paging: viewerPaging, bulk: bulkSource, nextPage: remaining > 0 && choice.pagesNAS ? {
             Task { await store.loadMore(favorites: favorites) }
         } : nil) {
             if store.canRead || store.api != nil {
@@ -498,6 +498,37 @@ private struct PhotosHome: View {
     }
 
     @State private var viewerLoading = false
+
+    private var bulkSource: SelectionSource {
+        let limited = store.offline && choice.pagesNAS
+        let name = [choice.source.title, favorites ? "收藏" : "", filter == .all ? "" : filter.label,
+                    order.label, limited ? "仅离线可检索范围" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        return SelectionSource(title: name) { span, progress in
+            let scope = store.visibleScope, key = sourceKey
+            let selection = choice, sort = order, local = store.local
+            guard problem == nil || limited else { throw TransferError.unavailable }
+            if selection.pagesNAS && !store.offline, let api = store.api {
+                guard let catalog = store.wallIndex(selection.favorites), catalog.order == sort else {
+                    throw TransferError.unavailable
+                }
+                let range = selection.status == .all ? span : SelectionSpan(.all, start: .now, end: .now)
+                let remote = try await api.complete(catalog, span: range, progress: progress)
+                guard scope == store.visibleScope, key == sourceKey,
+                      store.wallIndex(selection.favorites)?.revision == catalog.revision else { throw GalleryError.invalid }
+                let states = filter.dependsOnQueue ? work.libraryQueue : [:], saved = store.savedOriginals
+                guard let items = await WallComputation.run({
+                    let merged = try GalleryItem.combined(local: local, remote: remote, sort: false, check: Task.checkCancellation)
+                    let filtered = try WallComputation.select(merged, filter: selection, queue: states, saved: saved)
+                    let selection = try span.filter(filtered, order: sort, wall: true)
+                    return WallFeed.build(selection, order: sort, phone: false, records: [:], catalog: nil).items
+                }) else { throw CancellationError() }
+                guard scope == store.visibleScope, key == sourceKey else { throw GalleryError.invalid }
+                return items
+            }
+            let items = rows
+            return try await Task.detached { try span.filter(items, order: sort, phone: selection.source == .phone, wall: true) }.value
+        }
+    }
 
     private var viewerPaging: ViewerPaging {
         ViewerPaging(snapshot: { grid }, available: { previous in
@@ -746,7 +777,18 @@ struct AlbumPhotos: View {
         GalleryWall(grid: grid, album: link, paging: ViewerPaging(snapshot: { grid }, available: { previous in
             guard let page else { return false }
             return previous ? page.start > 0 : page.remaining > 0
-        }, load: { previous in await load(more: true, newer: previous) }), nextPage: (page?.remaining ?? 0) > 0 ? {
+        }, load: { previous in await load(more: true, newer: previous) }), bulk: SelectionSource(title: link.title + " · 拍摄时间") { span, progress in
+            guard !loading, problem == nil else { throw TransferError.unavailable }
+            if let page {
+                guard let api = store.api, !store.offline else { throw TransferError.unavailable }
+                let all = try await api.complete(page, progress: progress)
+                guard store.visibleScope == api.session.scope else { throw GalleryError.expired }
+                return try await Task.detached { [local = store.local, link] in
+                    try span.filter(link.gallery(local: local, remote: all))
+                }.value
+            }
+            return try await Task.detached { [rows] in try span.filter(rows) }.value
+        }, nextPage: (page?.remaining ?? 0) > 0 ? {
             if !loading { Task { await load(more: true) } }
         } : nil) {
             if let problem {

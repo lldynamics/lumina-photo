@@ -735,7 +735,7 @@ struct ExploreHome: View {
     var body: some View {
         GalleryWall(grid: search.grid, paging: ViewerPaging(snapshot: { search.grid }, available: { previous in
             (previous ? search.earlierPages : search.more) > 0
-        }, load: { previous in await search.nextPage(store, newer: previous) }), nextPage: search.more > 0 ? { search.run(store, append: true) } : nil,
+        }, load: { previous in await search.nextPage(store, newer: previous) }), bulk: search.selection(store), nextPage: search.more > 0 ? { search.run(store, append: true) } : nil,
                     highlight: search.highlight) {
             LazyVStack(alignment: .leading, spacing: 16) {
                 SearchOptions(model: search, years: years, focus: $focus, nativeField: native)

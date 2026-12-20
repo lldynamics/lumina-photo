@@ -635,3 +635,135 @@ struct RailScale {
         return min(range.upperBound - 1, range.lowerBound + Int(withinYear * Double(range.count)))
     }
 }
+
+/// Use the same day keys as the wall. Unknown/estimated dates have their own
+/// keys and must never leak into a precise calendar interval.
+struct SelectionSpan: Equatable, Sendable {
+    enum Unit: String, CaseIterable, Sendable { case day = "日", month = "月", year = "年", range = "区间", all = "全部" }
+    let unit: Unit
+    let first: String
+    let last: String
+
+    init(_ unit: Unit, start: Date, end: Date) {
+        self.unit = unit
+        let key = WallDate.key(start)
+        let prefix = String(key.prefix(unit == .year ? 4 : 7))
+        switch unit {
+        case .day: first = key; last = key
+        case .month: first = prefix + "-01"; last = prefix + "-31"
+        case .year: first = prefix + "-01-01"; last = prefix + "-12-31"
+        case .range: first = min(key, WallDate.key(end)); last = max(key, WallDate.key(end))
+        case .all: first = ""; last = ""
+        }
+    }
+
+    var label: String {
+        switch unit {
+        case .day: WallDate.title(first)
+        case .month: WallDate.title(String(first.prefix(7)))
+        case .year: WallDate.title(String(first.prefix(4)))
+        case .range: WallDate.title(first) + " – " + WallDate.title(last)
+        case .all: "全部结果（含日期未知）"
+        }
+    }
+
+    func includes(_ key: String) -> Bool {
+        unit == .all || (key != WallDate.unknown && !key.contains("~") && key >= first && key <= last)
+    }
+
+    func filter(_ items: [GalleryItem], order: WallOrder = .capture, phone: Bool = false,
+                wall: Bool = false) throws -> [GalleryItem] {
+        if unit == .all { return items }
+        return try items.filter { item in
+            try Task.checkCancellation()
+            if wall && !phone, let remote = item.remote {
+                if remote.wallOrder == order.rawValue, let stamp = remote.wallDay { return includes(stamp) }
+                if order == .capture && remote.estimatedDate != nil { return false }
+            }
+            let date = wall ? WallFeed.time(item, order: order, phone: phone) : item.date
+            return includes(WallDate.key(date))
+        }
+    }
+
+    func windows(_ catalog: WallCatalog) -> [Range<Int>] {
+        var pages = [Range<Int>]()
+        for day in catalog.days where includes(day.stamp) {
+            guard let range = catalog.ranges[day.stamp] else { continue }
+            var cursor = range.lowerBound
+            if let last = pages.last, last.upperBound == cursor, last.count < 256 {
+                cursor += min(range.count, 256 - last.count)
+                pages[pages.count - 1] = last.lowerBound..<cursor
+            }
+            while cursor < range.upperBound {
+                let next = cursor + min(256, range.upperBound - cursor)
+                pages.append(cursor..<next)
+                cursor = next
+            }
+        }
+        return pages
+    }
+}
+
+struct SelectionPreview: Sendable {
+    let items: [GalleryItem]
+    let local: Int
+    let nas: Int
+    let videos: Int
+    var shared: Int { local + nas - items.count }
+    init(_ items: [GalleryItem]) throws {
+        var ids = Set<String>(), device = Set<String>(), server = Set<Int>(), videos = 0
+        for item in items {
+            try Task.checkCancellation()
+            guard ids.insert(item.id).inserted else { throw GalleryError.invalid }
+            if let id = item.local?.id, !device.insert(id).inserted { throw GalleryError.invalid }
+            if let id = item.remote?.id, !server.insert(id).inserted { throw GalleryError.invalid }
+            if item.video { videos += 1 }
+        }
+        self.items = items
+        self.local = device.count
+        self.nas = server.count
+        self.videos = videos
+    }
+}
+
+typealias SelectionProgress = @MainActor @Sendable (Int, Int) -> Void
+
+extension GalleryAPI {
+    /// Freeze ordered IDs before loading metadata. A stale or partial response
+    /// must not silently reduce the selection, even on a legacy NAS.
+    func complete(_ page: GalleryPage, progress: SelectionProgress) async throws -> [RemotePhoto] {
+        var cursor = GalleryPage(ids: page.ids, filter: page.filter)
+        var result = [RemotePhoto]()
+        guard Set(page.ids).count == page.ids.count else { throw GalleryError.invalid }
+        while cursor.remaining > 0 {
+            try Task.checkCancellation()
+            let expected = cursor.next
+            let batch = try await items(cursor)
+            guard batch.count == expected.count, Set(batch.map(\.id)) == Set(expected) else { throw GalleryError.invalid }
+            let byID = Dictionary(uniqueKeysWithValues: batch.map { ($0.id, $0) })
+            result += expected.compactMap { byID[$0] }
+            cursor.cursor += expected.count
+            await progress(cursor.cursor, page.ids.count)
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    func complete(_ catalog: WallCatalog, span: SelectionSpan, progress: SelectionProgress) async throws -> [RemotePhoto] {
+        let ranges = span.windows(catalog)
+        let total = ranges.reduce(0) { $0 + $1.count }
+        var result = [RemotePhoto]()
+        var seen = Set<Int>()
+        for range in ranges {
+            try Task.checkCancellation()
+            let batch = try await window(catalog, range: range)
+            guard batch.count == range.count, batch.allSatisfy({ seen.insert($0.id).inserted }),
+                  catalog.legacy.map({ Set($0[range]) == Set(batch.map(\.id)) }) != false
+            else { throw GalleryError.invalid }
+            result += batch
+            await progress(result.count, total)
+        }
+        try Task.checkCancellation()
+        return result
+    }
+}

@@ -187,6 +187,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var keyboardBase = Set<String>()
     @State private var confirmDownload = false
     @State private var chooseDay = false
+    @State private var rangeRequest: RangeRequest?
+    @State private var acrossPages = [GalleryItem]()
     @State private var pinch = 1.0
     @State private var initialColumns: Int?
     @State private var restoredKey = ""
@@ -253,6 +255,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     var album: AlbumLink?
     var home = false
     var paging: ViewerPaging?
+    var bulk: SelectionSource?
     var nextPage: (() -> Void)?
     var highlight: [String: OCRHit] = [:]
     @ViewBuilder let header: () -> Header
@@ -304,6 +307,15 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 Text("仅从当前相册移除关联，不会删除手机或 NAS 中的照片原件。")
             }
             .fullScreenCover(isPresented:$compare) { PhotoCompare(photos:selectedItems) }
+            .sheet(item: $rangeRequest) { request in
+                RangeSelectionSheet(source: rangeSource, request: request) { result in
+                    guard grid.revision == request.revision else { return }
+                    resetKeyboardRange()
+                    acrossPages = result
+                    chosen = Set(result.map(\.id))
+                    selecting = true
+                }
+            }
             .sheet(isPresented:$chooseDay,onDismiss:{ rangeStart = nil }) {
                 if home {
                     WallDayPicker(days:grid.timeline,choose:{ range in
@@ -352,7 +364,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             #endif
             .task(id: PeriodKey(scale: scale, revision: grid.revision)) {
                 let rows = rows, scale = scale
-                chosen = chosen.filter { grid.index[$0] != nil }
+                if acrossPages.isEmpty { chosen = chosen.filter { grid.index[$0] != nil } }
                 guard !home, scale != .all else { periods = []; return }
                 let next = await Task.detached { Period.make(rows, scale: scale) }.value
                 if !Task.isCancelled { periods = next }
@@ -360,7 +372,14 @@ struct GalleryWall<Header: View, Footer: View>: View {
             .onChange(of: store.status) { _, _ in
                 viewer = nil; cachedLanes = []; inspect = false; excerptSheet = nil; preheater.stop(); finishSelection()
             }
-            .onChange(of: grid.revision) { _,_ in excerptSheet = nil }
+            .onChange(of: grid.revision) { _,_ in
+                excerptSheet = nil
+                if rangeRequest != nil || !acrossPages.isEmpty {
+                    rangeRequest = nil
+                    finishSelection()
+                    actions.toast = "照片列表已更新，请重新核对选择范围"
+                }
+            }
             .onChange(of: rows.isEmpty) { _, empty in if empty { finishSelection() } }
             .onChange(of: store.source) { _, _ in finishSelection(); top = nil; compact = false }
             .onChange(of: favorites) { _, _ in if home { finishSelection(); top = nil; compact = false } }
@@ -900,7 +919,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         }
         .onKeyPress("a", phases: .down) { press in
             guard press.modifiers == .command else { return .ignored }
-            selecting = true; chosen = Set(grid.index.keys)
+            beginRange(.all)
             resetKeyboardRange()
             return .handled
         }
@@ -991,7 +1010,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         store.albumDrop = nil
         guard !actions.busy, drop.payloads.allSatisfy({ $0.grid == grid.revision }) else { return }
         let ids = Set(drop.payloads.flatMap(\.ids))
-        let matches = ids.compactMap { grid.index[$0] }.sorted().map { rows[$0] }
+        let matches = selectedRows(ids)
         guard !matches.isEmpty, matches.count == ids.count else { return }
         let local = drop.target.localID != nil
         guard local || (store.api != nil && !store.offline) else {
@@ -1283,9 +1302,16 @@ struct GalleryWall<Header: View, Footer: View>: View {
                              partial:(grid.byStamp[day.id]?.missing ?? 0) > 0,
                              compact:compact && currentStamp == day.id,trip:trip?.count,showEvents:showEvents,
                              calendar:{ calendarOpen = true },select:{
-                                 selecting = true
-                                 chosen.formUnion(rows[day.range].map(\.id))
-                             },range:{ rangeStart = day.id; chooseDay = true },showTrip:{
+                                 if day.date != .distantPast && (grid.byStamp[day.id]?.missing ?? 0) > 0 {
+                                     beginRange(.day, day.date)
+                                 } else {
+                                     selecting = true
+                                     chosen.formUnion(rows[day.range].map(\.id))
+                                 }
+                             },range:{
+                                 if day.date != .distantPast { beginRange(.range, day.date) }
+                                 else { rangeStart = day.id; chooseDay = true }
+                             },showTrip:{
                                  if let trip { excerpt(trip,"旅行片段") }
                              },event:{ excerpt($0,WallDate.title(day.id)) })
     }
@@ -1486,10 +1512,32 @@ struct GalleryWall<Header: View, Footer: View>: View {
         }
     }
 
-    private func finishSelection() { resetKeyboardRange(); selecting = false; chosen.removeAll(); boxMode = false; dragStart = nil; box = nil }
-    private var selectedItems: [GalleryItem] {
-        chosen.compactMap { grid.index[$0] }.sorted().map { rows[$0] }
+    private func beginRange(_ unit: SelectionSpan.Unit, _ date: Date? = nil) {
+        let anchor = date ?? topDate ?? Date()
+        rangeRequest = RangeRequest(date: anchor == .distantPast ? Date() : anchor, unit: unit, revision: grid.revision)
     }
+
+    private var rangeSource: SelectionSource {
+        bulk ?? SelectionSource(title: "当前照片 · 拍摄时间") { [rows] span, _ in
+            try await Task.detached { try span.filter(rows) }.value
+        }
+    }
+
+    private func finishSelection() {
+        resetKeyboardRange()
+        selecting = false; chosen.removeAll(); acrossPages = []; boxMode = false; dragStart = nil; box = nil
+    }
+
+    private func selectedRows(_ ids: Set<String>) -> [GalleryItem] {
+        if acrossPages.isEmpty { return ids.compactMap { grid.index[$0] }.sorted().map { rows[$0] } }
+        // Keep full-scope matches, including any other half of a matched pair
+        // that was outside the original 256-row page.
+        var remaining = ids
+        let bulk = acrossPages.filter { remaining.remove($0.id) != nil }
+        return bulk + remaining.compactMap { grid.index[$0] }.sorted().map { rows[$0] }
+    }
+
+    private var selectedItems: [GalleryItem] { selectedRows(chosen) }
 
     private var available: PhotoSelection {
         PhotoSelection(selectedItems, online: store.api != nil && !store.offline, saved: store.savedOriginals)
@@ -1514,16 +1562,19 @@ struct GalleryWall<Header: View, Footer: View>: View {
     private var selectionMenu: some View {
         HStack(spacing: 8) {
             Menu {
-                Button("全选已加载项目") { chosen = Set(grid.index.keys) }.keyboardShortcut("a")
-                Button("按日期选择") { chooseDay = true }
+                Button("跨页选择日期或范围", systemImage: "calendar") { beginRange(.day) }
+                Button("选择全部结果", systemImage: "checkmark.rectangle.stack") { beginRange(.all) }.keyboardShortcut("a")
+                    .accessibilityIdentifier("bulk.all")
+                Button("全选已加载项目") { acrossPages = []; chosen = Set(grid.index.keys) }
+                Button("按已加载日期选择") { chooseDay = true }
                 if sizeClass == .regular { Toggle("显示相册拖放栏", isOn: $dropShelf) }
-                Button("反选") { chosen = Set(grid.index.keys).subtracting(chosen) }
+                Button("反选已加载项目") { acrossPages = []; chosen = Set(grid.index.keys).subtracting(chosen) }
                 Toggle("框选模式",isOn:$boxMode)
                 Button("取消选择") { finishSelection() }.keyboardShortcut(.cancelAction)
             } label: {
                 Label("已选 \(chosen.count)", systemImage: boxMode ? "rectangle.dashed" : "chevron.down")
                     .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-            }
+            }.accessibilityIdentifier("gallery.selectionMenu")
             if sizeClass == .regular && !chosen.isEmpty {
                 Label("拖动所选", systemImage: "hand.draw").font(.footnote.weight(.medium))
                     .padding(.horizontal, 10).padding(.vertical, 6)

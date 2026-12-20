@@ -8,6 +8,22 @@ enum TimelineFixtures {
         let total = 10_043
         let day = NASDay(stamp: "2025-06-12", count: total, sample: 1)
         let index = try WallCatalog(.init(days: [day], revision: "test"), order: .capture, favorites: true)
+        let date = WallDate.date(day.stamp)
+        let span = SelectionSpan(.day, start: date, end: date)
+        let pagesForDay = span.windows(index)
+        precondition(pagesForDay.count == 40 && pagesForDay.flatMap { Array($0) } == Array(0..<total))
+        let dates = ["2026-01-02", "2025-12-31", "2025-06-12", "2025-06-01", "2024-02-29", "0000-00-00"]
+        let calendar = try WallCatalog(.init(days: dates.map { NASDay(stamp: $0, count: 160, sample: 1) },
+                                           revision: "fixed"), order: .capture)
+        let samples: [(SelectionSpan.Unit, Range<Int>)] = [(.day,320..<480),(.month,320..<640),(.year,160..<640),
+                                                           (.range,320..<800),(.all,0..<960)]
+        for (unit, expected) in samples {
+            let scope = SelectionSpan(unit, start: date, end: WallDate.date("2024-02-29"))
+            let pages = scope.windows(calendar)
+            precondition(pages.flatMap { Array($0) } == Array(expected) && pages.allSatisfy { $0.count <= 256 })
+            if unit != .all { precondition(!scope.includes("2025~2026~spring") && !scope.includes(WallDate.unknown)) }
+        }
+        print("Cross-page selection: 10,043 rows, 40 pages, calendar units, reversed inclusive range and unknown days passed")
         let first = index.near(0)
         let query = try index.query(first)
         precondition(first == 0..<256 && query["favorite"] == "1")
@@ -60,6 +76,13 @@ enum TimelineFixtures {
         precondition(oldPages.count == 3 && after.count == 3 && oldPages.intersection(after).count == 2)
         precondition(changed.count == 600 && changed.filter { !$0.isFavorite }.map(\.id) == [valid.id])
         print("Acknowledged favorite changed only one affected cache segment, stale version ignored")
+        let batch = payload(0..<600).map { GalleryItem(local: nil, remote: $0) }
+        let preview = try SelectionPreview(batch)
+        precondition(preview.nas == 600 && preview.local == 0 && preview.shared == 0)
+        do {
+            _ = try SelectionPreview(batch + [batch[0]])
+            preconditionFailure("ambiguous selection must fail")
+        } catch GalleryError.invalid {}
         var window = WallWindow(catalog: index, photos: [])
         _ = try window.merge(payload(first), at: first)
         await cache.snapshot(window.photos)

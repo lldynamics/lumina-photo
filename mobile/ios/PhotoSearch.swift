@@ -80,6 +80,24 @@ final class PhotoSearch {
         localHits = []
     }
 
+    func selection(_ store: GalleryStore) -> SelectionSource {
+        SelectionSource(title: (store.offline ? "全部离线搜索结果" : "全部搜索结果") + " · " + draft.title) { [self] span, progress in
+            guard !loading, owner == store.visibleScope, error == nil else { throw TransferError.unavailable }
+            if let page {
+                guard let api = store.api, !store.offline else { throw TransferError.unavailable }
+                let query = draft, hits = localHits
+                let all = try await api.complete(page, progress: progress)
+                guard owner == store.visibleScope, query == draft, !loading else { throw GalleryError.invalid }
+                return try await Task.detached { [local = store.local, index = store.insights.records] in
+                    let full = SearchBatch.combine(local: local, localHits: hits, remote: all, mode: query.mode,
+                                                   index: index, keywords: PhotoQuery(query.text).keywords)
+                    return try span.filter(full.results)
+                }.value
+            }
+            return try await Task.detached { [items = grid.items] in try span.filter(items) }.value
+        }
+    }
+
     func nextPage(_ store: GalleryStore, newer: Bool) async {
         if !loading { run(store, append: true, newer: newer) }
         await job?.value
