@@ -3,10 +3,12 @@ import {
   DownloadCloud, Lock, LogOut, Pencil, Plus, ShieldCheck, Trash2, UserCheck, Users,
 } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
+import { getUserPermissions } from '../lib/permissions';
 import { api } from '../lib/api';
 import { isUnencryptedRemoteUrl } from '../lib/shareUrl';
 import type { AuthStatusResponse, FamilyUser, Library, UserRole } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
+import { AdminSetup } from './AdminSetup';
 import {
   BTN_PRIMARY, BTN_SECONDARY, EmptyState, Field, INPUT_CLS, Notice, SegmentedControl, UnderlineTabs,
 } from './shared/ui';
@@ -24,9 +26,10 @@ export const AdminLoginGate: React.FC<{
   const showUsername = namedLogin || memberMode;
   const adminPasscodeMissingOnLan = Boolean(!memberMode && authStatus && !authStatus.isLoopback && !authStatus.hasPasscode);
   const localOwner = !memberMode && authStatus?.isLoopback && !authStatus.hasPasscode;
+  if (authStatus?.setupRequired) return <AdminSetup allowed={Boolean(authStatus.setupAllowed)} onUnlocked={onUnlocked} />;
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
+    <div className="min-h-dvh safe-card flex items-center justify-center bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -181,7 +184,7 @@ export const AdminSecurityModal: React.FC<{
   const [editSelectedLibIds, setEditSelectedLibIds] = useState<number[]>([]);
   const editAct = useAsyncAction('保存成员配置失败');
 
-  const isAdmin = (authStatus?.currentUser?.role ?? 'admin') === 'admin' && authStatus?.currentUser?.allowedLibraryIds == null;
+  const isAdmin = getUserPermissions(authStatus).isGlobalAdmin;
   const needCurrentPasscode = Boolean(authStatus?.hasPasscode);
 
   const loadUsers = useCallback(async () => {
@@ -195,11 +198,13 @@ export const AdminSecurityModal: React.FC<{
   useEffect(() => {
     if (!open) return;
     setCurrentPasscode(''); setNewPasscode('');
-    setRequireOnLoopback(authStatus?.requireOnLoopback ?? false);
     act.clearError(); setSuccess(null);
     if (isAdmin) void loadUsers();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, authStatus, isAdmin, loadUsers]);
+  }, [open, authStatus?.currentUser?.id, isAdmin, loadUsers, act.clearError]);
+
+  useEffect(() => {
+    if (open) setRequireOnLoopback(authStatus?.requireOnLoopback ?? false);
+  }, [open, authStatus?.currentUser?.id, authStatus?.requireOnLoopback]);
 
   if (!open) return null;
 
@@ -268,7 +273,7 @@ export const AdminSecurityModal: React.FC<{
   return (
     <ModalShell
       open={open} embedded={embedded} onClose={onClose}
-      onEscape={() => { if (!act.busy && !editAct.busy) onClose(); }}
+      disableClose={act.busy || editAct.busy} onEscape={onClose}
       ariaLabel="安全与成员" title="访问安全与家庭成员权限"
       subtitle="支持独立管理口令与家庭多成员（管理员 / 可整理成员 / 只读访客）角色隔离"
       icon={<ShieldCheck className="w-5 h-5 text-emerald-500" />}
@@ -332,7 +337,7 @@ export const AdminSecurityModal: React.FC<{
                     <button type="button" disabled={act.busy} onClick={() => void handleClearPasscode()} className="px-3 py-2 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40">关闭口令保护</button>
                   ) : <span />}
                   <div className="flex items-center gap-2">
-                    <button type="button" onClick={onClose} className={BTN_SECONDARY}>关闭</button>
+                    <button type="button" disabled={act.busy || editAct.busy} onClick={onClose} className={BTN_SECONDARY}>关闭</button>
                     <button type="submit" disabled={act.busy || (!authStatus?.hasPasscode && !newPasscode.trim())} className={BTN_PRIMARY}>
                       {act.busy ? '保存中...' : '保存安全设置'}
                     </button>
@@ -423,9 +428,11 @@ export const AdminSecurityModal: React.FC<{
                               type="button" title="删除成员"
                               className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                               onClick={() => {
-                                if (!confirm(`确认删除成员「${u.displayName}」？该成员创建的分享链接也会一并撤销。`)) return;
+                                const count = u.ownedAlbumIds?.length ?? 0;
+                                const transfer = count ? `其创建的 ${count} 个家庭相册将转给当前管理员，保留照片关联和评论。\n` : '';
+                                if (!confirm(`确认删除成员「${u.displayName}」？\n${transfer}其分享链接将撤销，个人同步记录将删除。需要保留账号数据时请选择停用。`)) return;
                                 void act.run(async () => {
-                                  await api.deleteUser(u.id);
+                                  await api.deleteUser(u.id, u.ownedAlbumIds);
                                   if (editingUserId === u.id) setEditingUserId(null);
                                   await loadUsers();
                                   await refreshAuth();

@@ -39,6 +39,7 @@ export interface AppConfig {
   allowedRoots: string[];
   corsOrigins: string[];
   trustProxy: boolean;
+  proxyIpHeader?: 'x-forwarded-for' | 'x-real-ip' | 'cf-connecting-ip';
   tlsCertPath: string | null;
   tlsKeyPath: string | null;
   publicOrigin: string | null;
@@ -114,6 +115,10 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       path.join(os.homedir(), '.lumina-photo'),
   );
 
+  const proxyIpHeader = overrides.proxyIpHeader ?? (process.env.LUMINA_PROXY_IP_HEADER?.trim().toLowerCase() || undefined);
+  if (proxyIpHeader !== undefined && proxyIpHeader !== 'x-forwarded-for' && proxyIpHeader !== 'x-real-ip' && proxyIpHeader !== 'cf-connecting-ip') {
+    throw new Error('LUMINA_PROXY_IP_HEADER 应为 X-Forwarded-For、X-Real-IP 或 CF-Connecting-IP');
+  }
   const lgCacheMb = Number(process.env.LUMINA_LG_CACHE_MB || 4096);
   const cert = overrides.tlsCertPath !== undefined ? overrides.tlsCertPath : process.env.LUMINA_TLS_CERT?.trim() || null;
   const key = overrides.tlsKeyPath !== undefined ? overrides.tlsKeyPath : process.env.LUMINA_TLS_KEY?.trim() || null;
@@ -200,6 +205,7 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       overrides.allowedRoots ?? parsePathList(process.env.LUMINA_ALLOWED_ROOTS),
     corsOrigins:
       overrides.corsOrigins ?? parseOriginList(process.env.LUMINA_CORS_ORIGINS),
+    proxyIpHeader: proxyIpHeader || undefined,
     trustProxy:
       overrides.trustProxy ??
       (process.env.LUMINA_TRUST_PROXY === '1' ||
@@ -255,10 +261,10 @@ export function ensureDataDirs(cfg: AppConfig): void {
   fs.mkdirSync(cfg.aiModelsDir, { recursive: true });
   fs.mkdirSync(cfg.backupsDir, { recursive: true });
   fs.mkdirSync(cfg.tmpDir, { recursive: true });
-  cleanStaleTempFiles(cfg.tmpDir);
+  cleanStaleTempFiles(cfg.tmpDir, cfg.backupsDir);
 }
 
-export function cleanStaleTempFiles(tmpDir: string): void {
+export function cleanStaleTempFiles(tmpDir: string, backupsDir?: string): void {
   try {
     const entries = fs.readdirSync(tmpDir, { withFileTypes: true });
     const now = Date.now();
@@ -300,6 +306,23 @@ export function cleanStaleTempFiles(tmpDir: string): void {
         }
       } catch {
         // ignore transient file races
+      }
+    }
+    if (backupsDir) {
+      try {
+        for (const entry of fs.readdirSync(backupsDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.startsWith('.lumina-') || !entry.name.endsWith('.tmp')) continue;
+          const fullPath = path.join(backupsDir, entry.name);
+          try {
+            if (fs.statSync(fullPath).mtimeMs < cutoffMs) {
+              fs.rmSync(fullPath, { force: true });
+            }
+          } catch {
+            // ignore transient file races
+          }
+        }
+      } catch {
+        // ignore backupsDir scan errors
       }
     }
   } catch {

@@ -8,6 +8,7 @@ import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
   buildAllowedLibraryCondition,
+  getAlbumTree,
   getDescendantAlbumIds,
   getOnlineMediaFilePaths,
   mapMediaRow,
@@ -19,6 +20,7 @@ import {
   buildPrivacySqlCondition,
   canonicalizeLibraryFolderPathById,
   filterUnlockedMediaIds,
+  getUnlockedFolderKeys,
   isFolderTreeLockedForMutation,
 } from '../media/folderPrivacy.js';
 import { renderPrivacyStrippedPhotoBuffer } from '../media/imagePipeline.js';
@@ -36,7 +38,7 @@ import {
   verifySecretAsync,
 } from '../services/cryptoAuth.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
-import type { MediaItem, ShareItem } from '../types.js';
+import type { AlbumNode, MediaItem, ShareItem } from '../types.js';
 import {
   getAllowedLibraryIds,
   getRequestAuth,
@@ -361,6 +363,15 @@ export function registerShareRoutes(
     if (!body || !['album', 'selection', 'folder'].includes(body.shareType)) {
       return reply.code(400).send({ error: '无效的分享类型' });
     }
+    if ([body.passcode, body.title, body.folderPath].some(value => value != null && typeof value !== 'string') ||
+        [body.allowDownload, body.stripExif].some(value => value !== undefined && typeof value !== 'boolean') ||
+        (body.expiresInHours != null && (!Number.isFinite(body.expiresInHours) || body.expiresInHours < 0))) {
+      return reply.code(400).send({ error: '分享参数无效' });
+    }
+    const expiry = body.expiresInHours ? new Date(Date.now() + body.expiresInHours * 3600_000) : null;
+    if (expiry && (!Number.isFinite(expiry.getTime()) || expiry.getUTCFullYear() > 9999)) {
+      return reply.code(400).send({ error: '分享有效期无效' });
+    }
     const passcode = body.passcode?.trim();
     if (passcode && passcode.length > 256) return reply.code(400).send({ error: '分享口令太长' });
     const passcodeHash = passcode ? await hashSecretAsync(passcode) : null;
@@ -372,32 +383,59 @@ export function registerShareRoutes(
     let folderIdentity: string | null = null;
     let selectionIds: number[] = [];
 
+    const hasAlbumInTree = (nodes: AlbumNode[], targetId: number): boolean =>
+      nodes.some((n) => n.id === targetId || hasAlbumInTree(n.children, targetId));
+
     const allowed = getAllowedLibraryIds(req);
     if (body.shareType === 'album') {
       if (allowed !== null) return reply.code(403).send({ error: '受限成员账号仅支持分享授权图库内的文件夹或已选照片' });
-      albumId = Number(body.albumId);
-      if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(albumId)) return reply.code(404).send({ error: '相册不存在' });
+      const parsedAlbumId = requirePositiveId(body.albumId, reply, '无效的相册 ID');
+      if (!parsedAlbumId) return;
+      albumId = parsedAlbumId;
+      if (!hasAlbumInTree(getAlbumTree(db, allowed, getUnlockedFolderKeys(req)), albumId)) {
+        return reply.code(404).send({ error: '相册不存在' });
+      }
+      if (!hasAlbumInTree(getAlbumTree(db, allowed, new Set()), albumId)) {
+        return reply.code(403).send({ error: '已加密文件夹中的相册不支持创建公开分享链接，请先取消加密', folderLocked: true });
+      }
     } else if (body.shareType === 'folder') {
-      libraryId = Number(body.libraryId);
+      const parsedLibId = requirePositiveId(body.libraryId, reply, '无效的图库 ID');
+      if (!parsedLibId) return;
+      libraryId = parsedLibId;
       if (!isLibraryAllowed(req, libraryId)) return reply.code(403).send({ error: '无权分享该图库目录' });
+      if (body.folderPath !== undefined && typeof body.folderPath !== 'string') {
+        return reply.code(400).send({ error: '无效的文件夹路径' });
+      }
       const lib = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(libraryId);
       if (!lib) return reply.code(404).send({ error: '图库目录不存在' });
-      folderPath = body.folderPath ? canonicalizeLibraryFolderPathById(db, libraryId, body.folderPath) : '';
-      folderIdentity = sharedFolderIdentity(String(lib.root_path), folderPath);
-      if (!folderIdentity) return reply.code(404).send({ error: '分享文件夹不存在或不可用' });
-      if (isFolderTreeLockedForMutation(db, libraryId, folderPath, new Set())) {
+      let normalizedFolderPath = '';
+      try {
+        normalizedFolderPath = body.folderPath ? normalizeFolderPath(body.folderPath) : '';
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message || '无效的文件夹路径' });
+      }
+      if (isFolderTreeLockedForMutation(db, libraryId, normalizedFolderPath, new Set())) {
         return reply.code(403).send({ error: '已加密的隐私文件夹不能创建公开分享链接，请先取消加密', folderLocked: true });
       }
+      folderPath = normalizedFolderPath ? canonicalizeLibraryFolderPathById(db, libraryId, normalizedFolderPath) : '';
+      if (folderPath !== normalizedFolderPath && isFolderTreeLockedForMutation(db, libraryId, folderPath, new Set())) {
+        return reply.code(403).send({ error: '已加密的隐私文件夹不能创建公开分享链接，请先取消加密', folderLocked: true });
+      }
+      folderIdentity = sharedFolderIdentity(String(lib.root_path), folderPath);
+      if (!folderIdentity) return reply.code(404).send({ error: '分享文件夹不存在或不可用' });
     } else {
       const rawIds = parsePositiveIdArray(body.mediaIds);
-      const nonLockedIds = filterUnlockedMediaIds(db, rawIds, new Set());
-      if (rawIds.length > 0 && nonLockedIds.length === 0) {
-        return reply.code(403).send({ error: '已加密文件夹中的照片不支持创建公开分享链接', folderLocked: true });
+      const scoped = filterIdsToAllowedLibraries(db, rawIds, allowed, { activeOnly: true });
+      selectionIds = filterUnlockedMediaIds(db, scoped, new Set());
+      if (scoped.length > 0 && selectionIds.length === 0) {
+        if (filterUnlockedMediaIds(db, scoped, getUnlockedFolderKeys(req)).length > 0) {
+          return reply.code(403).send({ error: '已加密文件夹中的照片不支持创建公开分享链接', folderLocked: true });
+        }
+        return reply.code(400).send({ error: '请至少选择一张允许访问的照片或视频进行分享' });
       }
-      if (allowed !== null && allowed.length === 0 && nonLockedIds.length > 0) {
+      if (allowed !== null && allowed.length === 0 && rawIds.length > 0) {
         return reply.code(403).send({ error: '无权分享所选照片' });
       }
-      selectionIds = filterIdsToAllowedLibraries(db, nonLockedIds, allowed);
       if (selectionIds.length === 0) return reply.code(400).send({ error: '请至少选择一张允许访问的照片或视频进行分享' });
     }
 
@@ -405,7 +443,7 @@ export function registerShareRoutes(
     const title = body.title?.trim() || '我的共享相册';
     const allowDownload = body.allowDownload === false ? 0 : 1;
     const stripExif = body.stripExif === false ? 0 : 1;
-    const expiresAt = body.expiresInHours && body.expiresInHours > 0 ? new Date(Date.now() + body.expiresInHours * 3600_000).toISOString() : null;
+    const expiresAt = expiry?.toISOString() ?? null;
     const nowIso = new Date().toISOString();
 
     let shareId = 0;
@@ -525,6 +563,9 @@ export function registerShareRoutes(
         releaseAttempt();
         return { unlocked: true };
       }
+      if (req.body?.passcode != null && typeof req.body.passcode !== 'string') {
+        return reply.code(400).send({ error: '分享口令必须为文本' });
+      }
       const passcode = req.body?.passcode?.trim() ?? '';
       if (passcode.length > MAX_SECRET_LENGTH || !(await verifySecretAsync(passcode, share.passcode_hash))) {
         return reply.code(401).send({ error: '访问口令不正确' });
@@ -641,7 +682,7 @@ export function registerShareRoutes(
           transcode: true,
           quality: parseVideoTranscodeQuality(req.query.quality),
           startSec: req.query.start ? Number(req.query.start) : undefined,
-          stripMetadata: share.strip_exif === 1,
+          stripMetadata: share.strip_exif === 1 || share.allow_download === 0,
           checkAccess: () => checkCurrentAccess(req, share, mediaId),
         });
       }
@@ -677,7 +718,7 @@ export function registerShareRoutes(
           cfg, filePath: absPath, mimeType: 'video/quicktime', cacheControl: 'private, no-store',
           libraryRoot: info.rootPath,
           transcode: true,
-          stripMetadata: share.strip_exif === 1,
+          stripMetadata: share.strip_exif === 1 || share.allow_download === 0,
           checkAccess: () => checkCurrentAccess(req, share, mediaId),
         });
       }
@@ -687,7 +728,7 @@ export function registerShareRoutes(
       return await serveVideoOrLiveStream(req, reply, {
         cfg, filePath: output.file, mimeType: output.mime, cacheControl: 'private, no-store',
         libraryRoot: output.converted ? undefined : info.rootPath,
-        transcode,
+        transcode: false,
         downloadFilename: isDownload ? dlName : undefined,
         checkAccess: () => checkCurrentAccess(req, share, mediaId),
       });

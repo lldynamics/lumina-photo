@@ -11,7 +11,7 @@ export interface UserPermissions {
 export function getUserPermissions(
   authStatus: AuthStatusResponse | null | undefined,
 ): UserPermissions {
-  const userRole: UserRole = authStatus?.currentUser?.role ?? 'admin';
+  const userRole: UserRole = (authStatus?.authenticated && authStatus.currentUser?.role) || 'viewer';
   const isScoped = authStatus?.currentUser?.allowedLibraryIds != null;
   const canEdit = userRole !== 'viewer';
   const isGlobalAdmin = userRole === 'admin' && !isScoped;

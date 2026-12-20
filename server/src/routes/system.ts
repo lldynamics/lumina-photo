@@ -321,7 +321,11 @@ export function registerSystemRoutes(
   });
 
   app.get<{ Querystring: { path?: string } }>('/api/system/browse-dirs', async (req, reply): Promise<DirBrowseResponse> => {
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可浏览宿主机目录')) return undefined as unknown as DirBrowseResponse;
     const quickRoots = getQuickRoots(cfg.allowedRoots);
+    if (req.query.path !== undefined && typeof req.query.path !== 'string') {
+      return reply.code(400).send({ error: '无效的目录路径' }) as unknown as DirBrowseResponse;
+    }
     const rawPath = req.query.path?.trim();
     if (!rawPath) {
       if (cfg.allowedRoots.length > 0) {

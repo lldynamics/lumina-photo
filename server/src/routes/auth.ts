@@ -1,9 +1,16 @@
 import crypto from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
-import { FOLDER_UNLOCK_COOKIE_NAME, folderUnlockCookieIsCurrent, getUnlockSubjectKey, revokeFolderUnlocks } from '../media/folderPrivacy.js';
+import {
+  FOLDER_UNLOCK_COOKIE_NAME,
+  folderUnlockCookieIsCurrent,
+  getUnlockSubjectKey,
+  revokeFolderUnlocks,
+  revokeUserFolderUnlocks,
+} from '../media/folderPrivacy.js';
 import { parsePositiveId, writeFolderUnlockCookie } from './routeUtils.js';
 import {
   extractClientIp,
@@ -24,7 +31,7 @@ const SESSION_TTL_MS = SESSION_TTL_SEC * 1000;
 // Use the same scrypt work for a missing account to reduce username timing leaks.
 const DUMMY_PASSCODE_HASH = `${'0'.repeat(32)}:${'0'.repeat(64)}`;
 
-function adminSummary(db: DatabaseSync): SessionUser {
+export function adminSummary(db: DatabaseSync): SessionUser {
   const username = getSetting(db, 'admin_username');
   return { id: null, username: username ?? 'admin', displayName: username ?? '管理员', role: 'admin', allowedLibraryIds: null };
 }
@@ -88,7 +95,10 @@ function setSessionCookie(reply: FastifyReply, name: string, token: string, opti
 
 // Browser cookies are host-wide. Only the gallery origin receives the independent
 // proof in the login response. Native media requests use a MAC for one GET URL.
+const unprovedCookies = new WeakMap<FastifyRequest, Set<string>>();
+
 export function enforceSessionProof(req: FastifyRequest, secret: string): void {
+  unprovedCookies.set(req, new Set());
   for (const name of [USER_COOKIE_NAME, ADMIN_COOKIE_NAME]) {
     const cookie = req.cookies[name];
     if (!cookie) continue;
@@ -104,6 +114,7 @@ export function enforceSessionProof(req: FastifyRequest, secret: string): void {
         if (safeCompareHex(proof, signTokenHmac('GET ' + target, key))) continue;
       }
     }
+    unprovedCookies.get(req)?.add(name);
     delete req.cookies[name];
   }
 }
@@ -204,6 +215,41 @@ function setSetting(db: DatabaseSync, key: string, value: string | null): void {
   ).run(key, value, new Date().toISOString());
 }
 
+const SETUP_PENDING = 'admin_setup_pending';
+const usernamePattern = /^[a-zA-Z0-9._-]{2,32}$/;
+
+function setupPending(db: DatabaseSync): boolean {
+  if (getSetting(db, SETUP_PENDING) !== '1' || getSetting(db, 'admin_username') ||
+      getSetting(db, 'admin_passcode_hash') || getSetting(db, 'local_owner_session_epoch')) return false;
+  // AUTOINCREMENT records past use even if all members or libraries were later removed.
+  return !db.prepare("SELECT 1 FROM sqlite_sequence WHERE name IN ('users', 'libraries') AND seq > 0").get();
+}
+
+const setupNetworks = new BlockList();
+setupNetworks.addSubnet('10.0.0.0', 8);
+setupNetworks.addSubnet('172.16.0.0', 12);
+setupNetworks.addSubnet('192.168.0.0', 16);
+setupNetworks.addSubnet('100.64.0.0', 10);
+setupNetworks.addSubnet('fc00::', 7, 'ipv6');
+
+function allowSetup(req: FastifyRequest, cfg: AppConfig, local: boolean): boolean {
+  if (local) return true;
+  if (!isSecureRequest(req, cfg)) return false;
+  const inNetwork = (address: string) => isIP(address) !== 0 && (isLoopbackAddress(address) || setupNetworks.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4'));
+  const peer = req.raw.socket.remoteAddress ?? '';
+  if (!cfg.trustProxy) return inNetwork(peer);
+  // A proxy's own address cannot establish that the browser is on the LAN.
+  if (!isLoopbackAddress(peer) && !inNetwork(peer)) return false;
+  const sources = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip'].filter(key => req.headers[key] !== undefined);
+  if (!sources.length || (cfg.proxyIpHeader && !sources.includes(cfg.proxyIpHeader))) return false;
+  try { extractClientIp(req, cfg); } catch { return false; }
+  return sources.every(key => {
+    const value = req.headers[key];
+    return typeof value === 'string' && (key === 'x-forwarded-for' || !value.includes(',')) &&
+      value.split(',').every(ip => inNetwork(ip.trim()));
+  });
+}
+
 export async function configureAdminCredential(cfg: AppConfig, db: DatabaseSync): Promise<AppConfig> {
   const mode = 'admin_passcode_mode';
   if (cfg.storeAdminPasscode) {
@@ -213,12 +259,14 @@ export async function configureAdminCredential(cfg: AppConfig, db: DatabaseSync)
     const hash = await hashSecretAsync(cfg.adminPasscodeEnv);
     withTransaction(db, () => {
       setSetting(db, 'admin_passcode_hash', hash);
+      setSetting(db, SETUP_PENDING, null);
       setSetting(db, 'admin_require_on_loopback', '1');
       setSetting(db, mode, null);
     });
     return { ...cfg, adminPasscodeEnv: null, storeAdminPasscode: false };
   }
   if (cfg.adminPasscodeEnv) {
+    setSetting(db, SETUP_PENDING, null);
     if (getSetting(db, mode) !== 'environment') setSetting(db, mode, 'environment');
   } else if (getSetting(db, mode) === 'environment') {
     throw new Error('此图库由环境变量管理管理员口令，缺少 LUMINA_ADMIN_PASSCODE，服务未启动');
@@ -229,6 +277,10 @@ export async function configureAdminCredential(cfg: AppConfig, db: DatabaseSync)
 function computePasscodeFingerprint(cfg: AppConfig, storedHash: string | null, adminSecret: string): string | null {
   if (cfg.adminPasscodeEnv) return signTokenHmac(`admin-credential:env:${cfg.adminPasscodeEnv}`, adminSecret);
   return storedHash ? sha256Hex(`db:${storedHash}`) : null;
+}
+
+function validLibrarySelection(value: unknown): boolean {
+  return value == null || (Array.isArray(value) && value.every(id => Number.isSafeInteger(id) && id > 0));
 }
 
 export function parseAllowedLibraryIds(raw: unknown): number[] | null {
@@ -312,21 +364,22 @@ function verifyAdminSessionToken(
   return { valid: true, exp: parsed.exp };
 }
 
-const signUserSessionToken = (userId: number, passcodeHash: string, adminSecret: string) =>
-  signSignedToken('user', { uid: userId, h: hashPasscodePrefix(passcodeHash) }, adminSecret).token;
+const signUserSessionToken = (userId: number, passcodeHash: string, sessionEpoch: number, adminSecret: string) =>
+  signSignedToken('user', { uid: userId, h: hashPasscodePrefix(passcodeHash), e: sessionEpoch }, adminSecret).token;
 
 function verifyUserSessionToken(
   cookieVal: string | undefined,
   db: DatabaseSync,
   adminSecret: string,
 ): { user: FamilyUser; exp: number } | null {
-  const parsed = verifySignedToken<{ uid?: number; h?: string; exp?: number }>(cookieVal, 'user', db, adminSecret);
+  const parsed = verifySignedToken<{ uid?: number; h?: string; e?: number; exp?: number }>(cookieVal, 'user', db, adminSecret);
   if (!parsed?.uid || !parsed.h || typeof parsed.exp !== 'number') return null;
 
   const stmts = getAuthStmts(db);
   stmts.userById ??= db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1');
   const row = stmts.userById.get(parsed.uid) as Record<string, unknown> | undefined;
   if (!row || !safeCompareHex(parsed.h, hashPasscodePrefix(String(row.passcode_hash)))) return null;
+  if ((parsed.e ?? 0) !== toNumber(row.session_epoch)) return null;
   return { user: mapUserRow(row), exp: parsed.exp };
 }
 
@@ -335,6 +388,7 @@ export function evaluateAdminAuth(
   cfg: AppConfig,
   db: DatabaseSync,
   adminSecret: string,
+  onExpiry?: (exp: number) => void,
 ): AuthStatusResponse {
   const storedHash = getSetting(db, 'admin_passcode_hash');
   const envManaged = Boolean(cfg.adminPasscodeEnv);
@@ -361,9 +415,10 @@ export function evaluateAdminAuth(
   const usernameRequired = hasPasscode && Boolean(getSetting(db, 'admin_username'));
   const baseFlags = { hasPasscode, hasUsers, isLoopback, requireOnLoopback, envManaged, usernameRequired };
 
-  const matchedUser = verifyUserSessionToken(req.cookies?.[USER_COOKIE_NAME], db, adminSecret)?.user;
+  const matchedUser = verifyUserSessionToken(req.cookies?.[USER_COOKIE_NAME], db, adminSecret);
   if (matchedUser) {
-    return { ...baseFlags, authRequired: hasPasscode || hasUsers, authenticated: true, currentUser: toSessionUser(matchedUser) };
+    onExpiry?.(matchedUser.exp);
+    return { ...baseFlags, authRequired: hasPasscode || hasUsers, authenticated: true, currentUser: toSessionUser(matchedUser.user) };
   }
 
   const owner = ownerCredentials.get(cfg);
@@ -372,18 +427,19 @@ export function evaluateAdminAuth(
     return { ...baseFlags, authRequired: true, authenticated: true, currentUser: adminSummary(db) };
   }
 
-  const hasValidAdminCookie = verifyAdminSessionToken(
+  const adminSession = verifyAdminSessionToken(
     req.cookies?.[ADMIN_COOKIE_NAME],
     fingerprint ?? (isLoopback ? localOwnerFingerprint(cfg, db, adminSecret) : null),
     db,
     adminSecret,
-  ).valid;
+  );
+  if (adminSession.exp !== undefined) onExpiry?.(adminSession.exp);
 
   return {
     ...baseFlags,
     authRequired: true,
-    authenticated: hasValidAdminCookie,
-    currentUser: hasValidAdminCookie ? adminSummary(db) : null,
+    authenticated: adminSession.valid,
+    currentUser: adminSession.valid ? adminSummary(db) : null,
   };
 }
 
@@ -449,7 +505,7 @@ export function registerAuthRoutes(
     revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
     revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
     for (const name of clearCookieNames) {
-      if (req.cookies?.[name] || clearCookieNames.length === 2) reply.clearCookie(name, { path: '/', secure });
+      if (req.cookies?.[name] || unprovedCookies.get(req)?.has(name) || clearCookieNames.length === 2) reply.clearCookie(name, { path: '/', secure });
     }
     if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME] || clearCookieNames.length === 2) {
       if (clearCookieNames.length === 2) reply.clearCookie(FOLDER_UNLOCK_COOKIE_NAME, { path: '/', secure });
@@ -457,13 +513,58 @@ export function registerAuthRoutes(
     }
   };
 
-  app.get('/api/auth/status', async (req) => clientStatus(evaluateAdminAuth(req, cfg, db, adminSecret)));
+  app.get('/api/auth/status', async req => {
+    const status = clientStatus(evaluateAdminAuth(req, cfg, db, adminSecret));
+    const setupRequired = !cfg.adminPasscodeEnv && setupPending(db);
+    return { ...status, setupRequired, setupAllowed: setupRequired && allowSetup(req, cfg, status.isLoopback) };
+  });
+
+  app.post<{ Body: { username?: string; passcode?: string } }>(
+    '/api/auth/setup', { bodyLimit: 8 * 1024 }, async (req, reply) => {
+      const status = evaluateAdminAuth(req, cfg, db, adminSecret);
+      if (!allowSetup(req, cfg, status.isLoopback)) {
+        return reply.code(403).send({ error: '请在相册主机本机或通过内网 HTTPS 创建管理员账号' });
+      }
+      const conflict = () => reply.code(409).send({ error: '管理员已设置，请刷新页面登录' });
+      if (cfg.adminPasscodeEnv || !setupPending(db)) return conflict();
+      const release = loginIpLimiter.reserve('setup:' + extractClientIp(req, cfg));
+      if (!release) return reply.code(429).send({ error: '尝试次数过多，请 5 分钟后再试' });
+      const { username, passcode } = req.body ?? {};
+      if (typeof username !== 'string' || !usernamePattern.test(username)) {
+        return reply.code(400).send({ error: '账号需为 2 至 32 位英文字母、数字、点、下划线或短横线' });
+      }
+      if (typeof passcode !== 'string' || passcode.length < 8 || passcode.length > 256 || passcode !== passcode.trim()) {
+        return reply.code(400).send({ error: '密码需为 8 至 256 个字符，首尾不能有空格' });
+      }
+      const hash = await hashSecretAsync(passcode);
+      const saved = withTransaction(db, () => {
+        if (!setupPending(db)) return false;
+        setSetting(db, 'admin_username', username);
+        setSetting(db, SETUP_PENDING, null);
+        setSetting(db, 'admin_passcode_hash', hash);
+        setSetting(db, 'admin_require_on_loopback', '1');
+        setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
+        return true;
+      });
+      if (!saved) return conflict();
+      release();
+      const opts = cookieOptions(req, cfg);
+      const fp = computePasscodeFingerprint(cfg, hash, adminSecret)!;
+      revokePriorSessionsAndUnlocks(req, reply, opts.secure, [USER_COOKIE_NAME]);
+      setSessionCookie(reply, ADMIN_COOKIE_NAME, signAdminSessionToken(fp, adminSecret).token, opts, adminSecret);
+      return { ok: true, status: clientStatus({ ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: adminSummary(db) }) };
+    },
+  );
 
   app.post<{ Body: { username?: string; passcode?: string } }>(
     '/api/auth/login',
     { bodyLimit: 8 * 1024 },
     async (req, reply) => {
-      const rawUsername = String(req.body?.username ?? '').trim();
+      if ((req.body?.username != null && typeof req.body.username !== 'string') ||
+          (req.body?.passcode != null && typeof req.body.passcode !== 'string')) {
+        return reply.code(400).send({ error: '用户名和口令必须为文本' });
+      }
+      const rawUsername = req.body?.username?.trim() ?? '';
       const adminName = getSetting(db, 'admin_username');
       const requireName = adminName !== null && Boolean(cfg.adminPasscodeEnv || getSetting(db, 'admin_passcode_hash'));
       const clientIp = extractClientIp(req, cfg);
@@ -475,7 +576,7 @@ export function registerAuthRoutes(
       const releaseLoginAttempt = loginLimiter.reserve(`login:${accountKey}:${clientIp}`);
       if (!releaseLoginAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
 
-      const input = String(req.body?.passcode ?? '').trim();
+      const input = req.body?.passcode?.trim() ?? '';
       if (input.length > 256) return reply.code(401).send({ error: '访问口令不正确' });
       const cOpts = cookieOptions(req, cfg);
 
@@ -493,7 +594,7 @@ export function registerAuthRoutes(
         releaseLoginAttempt();
         releaseIpAttempt();
         const mapped = mapUserRow(currentUser);
-        const token = signUserSessionToken(mapped.id, String(currentUser.passcode_hash), adminSecret);
+        const token = signUserSessionToken(mapped.id, String(currentUser.passcode_hash), toNumber(currentUser.session_epoch), adminSecret);
         revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [ADMIN_COOKIE_NAME]);
         setSessionCookie(reply, USER_COOKIE_NAME, token, cOpts, adminSecret);
         return { ok: true, status: { ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: toSessionUser(mapped) } };
@@ -556,6 +657,11 @@ export function registerAuthRoutes(
       }
 
       const body = req.body ?? {};
+      if ((body.newPasscode != null && typeof body.newPasscode !== 'string') ||
+          (body.currentPasscode != null && typeof body.currentPasscode !== 'string') ||
+          (body.requireOnLoopback !== undefined && typeof body.requireOnLoopback !== 'boolean')) {
+        return reply.code(400).send({ error: '口令设置参数无效' });
+      }
       const storedHash = getSetting(db, 'admin_passcode_hash');
       if (storedHash) {
         const providedCurrent = body.currentPasscode?.trim() ?? '';
@@ -598,6 +704,7 @@ export function registerAuthRoutes(
       let clearedAdminCookie = false;
 
       if (newHash !== undefined) {
+        setSetting(db, SETUP_PENDING, null);
         setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
         if (newHash === null) {
           const token = req.cookies?.[ADMIN_COOKIE_NAME];
@@ -637,7 +744,7 @@ export function registerAuthRoutes(
   // Family member account management (admin only)
   const requireAdmin = (req: FastifyRequest, reply: FastifyReply) => {
     const auth = getRequestAuth(req);
-    if (!auth?.authenticated || auth.currentUser?.role !== 'admin') {
+    if (!auth?.authenticated || auth.currentUser?.role !== 'admin' || auth.currentUser.allowedLibraryIds !== null) {
       reply.code(403).send({ error: '需要管理员权限' });
       return null;
     }
@@ -666,10 +773,12 @@ export function registerAuthRoutes(
     return toNumber(otherAdmins.cnt) === 0 && toNumber(otherUsers.cnt) > 0;
   };
 
+  const ownedAlbumIds = (owner: number) => db.prepare('SELECT id FROM family_albums WHERE owner=? ORDER BY id')
+    .all(owner).map(row => Number(row.id));
   app.get('/api/users', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const rows = db.prepare('SELECT * FROM users ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>;
-    return { users: rows.map(mapUserRow) };
+    return { users: rows.map(row => ({ ...mapUserRow(row), ownedAlbumIds: ownedAlbumIds(Number(row.id)) })) };
   });
 
   app.post<{
@@ -677,12 +786,17 @@ export function registerAuthRoutes(
   }>('/api/users', { bodyLimit: 8 * 1024 }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
 
-    const username = String(req.body?.username ?? '').trim();
-    const displayName = String(req.body?.displayName ?? '').trim() || username;
-    const role = req.body?.role ?? 'viewer';
-    const passcode = String(req.body?.passcode ?? '').trim();
+    if (typeof req.body?.username !== 'string' || typeof req.body.passcode !== 'string' ||
+        (req.body.displayName != null && typeof req.body.displayName !== 'string') ||
+        !validLibrarySelection(req.body.allowedLibraryIds)) {
+      return reply.code(400).send({ error: '成员账号参数无效' });
+    }
+    const username = req.body.username.trim();
+    const displayName = req.body.displayName?.trim() || username;
+    const role = req.body.role ?? 'viewer';
+    const passcode = req.body.passcode.trim();
 
-    if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username) || username.toLowerCase() === 'admin') {
+    if (!usernamePattern.test(username) || username.toLowerCase() === 'admin') {
       return reply.code(400).send({ error: '用户名需为 2-32 位字母、数字或 ._ -，且不能为 admin' });
     }
     if (role !== 'admin' && role !== 'member' && role !== 'viewer') {
@@ -728,6 +842,12 @@ export function registerAuthRoutes(
     if (!id) return reply.code(400).send({ error: '无效的成员 ID' });
 
     const body = req.body ?? {};
+    if ((body.passcode !== undefined && typeof body.passcode !== 'string') ||
+        (body.displayName !== undefined && typeof body.displayName !== 'string') ||
+        (body.isActive !== undefined && typeof body.isActive !== 'boolean') ||
+        !validLibrarySelection(body.allowedLibraryIds)) {
+      return reply.code(400).send({ error: '成员账号参数无效' });
+    }
     const cleaned = body.passcode?.trim() ?? '';
     if (!validatePasscodeLength(cleaned, reply, { tooShort: '成员口令至少为 4 位字符', tooLong: '成员口令长度不能超过 256 位字符' }, true)) {
       return;
@@ -757,7 +877,7 @@ export function registerAuthRoutes(
     const sets: string[] = [];
     const params: Array<string | number | null> = [];
     if (body.displayName !== undefined) {
-      const clean = String(body.displayName).trim();
+      const clean = body.displayName.trim();
       if (!clean) return reply.code(400).send({ error: '显示名称不能为空' });
       sets.push('display_name = ?');
       params.push(clean);
@@ -781,18 +901,25 @@ export function registerAuthRoutes(
       sets.push('is_active = ?');
       params.push(body.isActive ? 1 : 0);
     }
+    const shouldRevokeUserSessions = body.isActive === false || Boolean(newHash);
+    if (shouldRevokeUserSessions) {
+      sets.push('session_epoch = COALESCE(session_epoch, 0) + 1');
+    }
 
     if (sets.length > 0) {
       sets.push('updated_at = ?');
       params.push(new Date().toISOString(), id);
-      db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+      withTransaction(db, () => {
+        db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+        if (shouldRevokeUserSessions) revokeUserFolderUnlocks(db, id);
+      });
     }
 
     const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>;
     return { user: mapUserRow(row) };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/users/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string }; Querystring: { transferAlbums?: string } }>('/api/users/:id', async (req, reply) => {
     const auth = requireAdmin(req, reply);
     if (!auth) return;
     const id = parsePositiveId(req.params.id);
@@ -802,7 +929,21 @@ export function registerAuthRoutes(
     if (existing && isActiveGlobalAdminRow(existing) && wouldLockOutAdminConsole(id)) {
       return reply.code(400).send({ error: '请先设置全局管理员口令或保留至少一个全局管理员账号，以免锁死管理后台' });
     }
-    db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    const albums = ownedAlbumIds(id);
+    if ((req.query.transferAlbums ?? '') !== albums.join(',')) {
+      return reply.code(409).send({ error: '请刷新成员列表，确认接管家庭相册后再删除，或选择停用成员' });
+    }
+    withTransaction(db, () => {
+      if (albums.length) {
+        const owner = auth.currentUser?.id ?? 0;
+        // An owner must not also be listed as a guest. Promote before removing the guest role.
+        db.prepare('UPDATE family_albums SET owner=? WHERE owner=?').run(owner, id);
+        const owned = 'SELECT value FROM json_each(?)';
+        if (owner === 0) db.prepare('DELETE FROM family_admin_roles WHERE album IN (' + owned + ')').run(JSON.stringify(albums));
+        else db.prepare('DELETE FROM family_roles WHERE user_id=? AND album IN (' + owned + ')').run(owner, JSON.stringify(albums));
+      }
+      db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    });
     return { ok: true };
   });
 }

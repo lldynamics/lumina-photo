@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
@@ -108,41 +109,65 @@ export function isLoopbackAddress(ip: string | undefined): boolean {
   );
 }
 
+function canonicalClientIp(ip: string): string {
+  const raw = ip.trim().split('%')[0];
+  if (isIP(raw) === 6) {
+    const normalized = new URL(`http://[${raw}]/`).hostname;
+    const v4Mapped = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i.exec(normalized);
+    if (v4Mapped) {
+      const hi = parseInt(v4Mapped[1], 16);
+      const lo = parseInt(v4Mapped[2], 16);
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+    return normalized;
+  }
+  return raw;
+}
+
 export function extractClientIp(
   req: {
     ip?: string;
     headers: Record<string, string | string[] | undefined>;
     raw: { socket: { remoteAddress?: string } };
   },
-  cfg: { trustProxy: boolean },
+  cfg: Pick<AppConfig, 'trustProxy' | 'proxyIpHeader'>,
 ): string {
   const clampIp = (val: string) => val.trim().slice(0, 64) || 'unknown';
   const remote = clampIp(req.raw.socket.remoteAddress || req.ip || 'unknown');
-  if (cfg.trustProxy) {
-    const xff = req.headers['x-forwarded-for'];
-    const rawXff = Array.isArray(xff) ? xff.join(',') : xff;
-    if (rawXff) {
-      const hops = rawXff
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      for (let i = hops.length - 1; i >= 0; i--) {
-        if (!isLoopbackAddress(hops[i])) {
-          return clampIp(hops[i]);
-        }
-      }
-      if (hops.length > 0) {
-        return clampIp(hops[hops.length - 1]);
-      }
-    }
-    const cfIp = req.headers['cf-connecting-ip'];
-    const rawCf = Array.isArray(cfIp) ? cfIp[0] : cfIp;
-    if (rawCf?.trim()) return clampIp(rawCf);
-    const realIp = req.headers['x-real-ip'];
-    const rawReal = Array.isArray(realIp) ? realIp[0] : realIp;
-    if (rawReal?.trim()) return clampIp(rawReal);
+  if (!cfg.trustProxy) return remote;
+  const hasForwardingHeaders = Object.keys(req.headers).some(
+    (k) => k === 'forwarded' || k.startsWith('x-forwarded-') || k.startsWith('cf-') || k === 'x-real-ip',
+  );
+  const rawHost =
+    typeof req.headers.host === 'string'
+      ? req.headers.host.trim()
+      : typeof req.headers[':authority'] === 'string'
+        ? req.headers[':authority'].trim()
+        : '';
+  let directHost = '';
+  if (rawHost.startsWith('[')) {
+    const close = rawHost.indexOf(']');
+    directHost = close > 1 ? rawHost.slice(1, close).toLowerCase() : '';
+  } else {
+    directHost = rawHost.split(':')[0].toLowerCase();
   }
-  return remote;
+  if (!hasForwardingHeaders && isLoopbackAddress(remote) && (!rawHost || (directHost !== '' && isLoopbackAddress(directHost)))) {
+    return canonicalClientIp(remote);
+  }
+  const names = cfg.proxyIpHeader ? [cfg.proxyIpHeader] : ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip'];
+  const clients = new Set<string>();
+  for (const name of names) {
+    const value = req.headers[name];
+    if (value === undefined && !cfg.proxyIpHeader) continue;
+    const parts = typeof value === 'string' ? value.split(',') : [];
+    const ip = parts.at(-1)?.trim();
+    if (!ip || !isIP(ip) || (name !== 'x-forwarded-for' && parts.length !== 1)) {
+      throw Object.assign(new Error('代理来源地址无效'), { statusCode: 400 });
+    }
+    clients.add(canonicalClientIp(ip));
+  }
+  if (clients.size > 1) throw Object.assign(new Error('代理来源地址不一致'), { statusCode: 400 });
+  return clients.values().next().value ?? remote;
 }
 
 export class SlidingWindowRateLimiter {

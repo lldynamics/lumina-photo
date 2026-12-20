@@ -122,6 +122,8 @@ function appendQuery(filter: MediaFilterParams, extra: Record<string, string | n
 
 export const api = {
   getAuthStatus: () => apiGet<AuthStatusResponse>('/api/auth/status'),
+  setupAdmin: (username: string, passcode: string) =>
+    apiPost<{ ok: boolean; status: AuthStatusResponse }>('/api/auth/setup', { username, passcode }),
   loginAdmin: (passcode: string, username?: string) =>
     apiPost<{ ok: boolean; status: AuthStatusResponse }>('/api/auth/login', {
       passcode, ...(username?.trim() ? { username: username.trim() } : {}),
@@ -134,7 +136,7 @@ export const api = {
     apiPost<{ user: FamilyUser }>('/api/users', payload),
   updateUser: (id: number, patch: { displayName?: string; role?: UserRole; passcode?: string; allowedLibraryIds?: number[] | null; isActive?: boolean }) =>
     apiPatch<{ user: FamilyUser }>(`/api/users/${id}`, patch),
-  deleteUser: (id: number) => apiDelete<{ ok: boolean }>(`/api/users/${id}`),
+  deleteUser: (id: number, albums: number[] = []) => apiDelete<{ ok: boolean }>(`/api/users/${id}?transferAlbums=${albums.join(',')}`),
 
   getSystemInfo: (signal?: AbortSignal) => apiGet<SystemInfo>('/api/system/info', signal),
   getSoftwareUpdates: (signal?: AbortSignal) => apiGet<SoftwareUpdateStatus>('/api/system/updates', signal),

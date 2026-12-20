@@ -87,7 +87,7 @@ const MEMBER_FORBIDDEN_EXACT = new Set([
   '/api/people/recluster',
 ]);
 const MEMBER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/', '/api/ai/models/'];
-const PUBLIC_API_EXACT = new Set(['/api/health', '/api/auth/status', '/api/auth/login', '/api/auth/logout']);
+const PUBLIC_API_EXACT = new Set(['/api/health', '/api/auth/status', '/api/auth/login', '/api/auth/logout', '/api/auth/setup']);
 const LOW_SPACE_EXCEPTIONS = new Set([
   'POST /api/backup/cancel', 'DELETE /api/backup/:filename', 'POST /api/ai/stop',
   'DELETE /api/ai/models/clip/cache', 'POST /api/timeline/storage/clean-retained',
@@ -252,6 +252,10 @@ export async function buildApp(
     ) {
       return reply.code(error.statusCode).send({ error: error.message });
     }
+    const statusCode = (error as { statusCode?: unknown } | null)?.statusCode;
+    if (error instanceof Error && typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
+      return reply.code(statusCode).send({ error: error.message });
+    }
     return reply.send(error);
   });
   lan.setTlsCertificate(certificate);
@@ -259,6 +263,7 @@ export async function buildApp(
   await app.register(fastifyCors, {
     origin: (origin, cb) => cb(null, !origin || cfg.corsOrigins.includes(origin)),
     credentials: true,
+    exposedHeaders: ['x-lumina-session-proof', 'x-lumina-persist-allowed'],
   });
   await app.register(fastifyCookie);
   await app.register(fastifyMultipart, { limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 500, fields: 1024 } });
@@ -273,6 +278,7 @@ export async function buildApp(
 
   interface CachedAccessSnapshot {
     rev: string;
+    expiresAt: number;
     auth: AuthStatusResponse;
     sameAsInitial: boolean;
     unlocked: Set<string>;
@@ -310,15 +316,17 @@ export async function buildApp(
       !LOW_SPACE_EXCEPTIONS.has(`${req.method} ${urlPath}`);
     const blocked = write && await space.check(true) === 'blocked';
     const rev = getDbRevision();
-    const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+    let expiresAt = Infinity;
+    const onExpiry = (exp: number) => { expiresAt = Math.min(expiresAt, exp); };
+    const auth = evaluateAdminAuth(req, cfg, db, adminSecret, onExpiry);
     setRequestAuth(req, auth);
     if (!auth.authenticated) {
       return reply.code(401).send({ error: '需要输入管理员访问口令才能访问主相册', authRequired: true });
     }
-    const unlocked = parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req));
+    const unlocked = parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req), { onExpiry });
     setRequestUnlockedFolders(req, unlocked);
     if (getDbRevision() === rev) {
-      accessSnapshotCache.set(req, { rev, auth, sameAsInitial: true, unlocked, rules: null, hasLocks: false });
+      accessSnapshotCache.set(req, { rev, expiresAt, auth, sameAsInitial: true, unlocked, rules: null, hasLocks: false });
     }
 
     const role = auth.currentUser?.role ?? 'admin';
@@ -348,12 +356,11 @@ export async function buildApp(
   scanner.on('mediaRemoved', onScannerRemoved);
 
   registerAuthRoutes(app, cfg, db, adminSecret);
-  registerBackupRoutes(app, cfg, db, aiManager, scanner);
 
   const getCurrentAccessSnapshot = (req: FastifyRequest, loadRules = true): CachedAccessSnapshot & { rules: FolderPrivacyRule[] } => {
     const rev = getDbRevision();
     const cached = accessSnapshotCache.get(req);
-    if (cached && cached.rev === rev) {
+    if (cached && cached.rev === rev && Date.now() < cached.expiresAt) {
       if (loadRules && cached.rules === null) {
         const rules = cached.sameAsInitial ? listFolderPrivacyRules(db) : [];
         cached.rules = rules;
@@ -361,11 +368,13 @@ export async function buildApp(
       }
       return cached as CachedAccessSnapshot & { rules: FolderPrivacyRule[] };
     }
-    const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+    let expiresAt = Infinity;
+    const onExpiry = (exp: number) => { expiresAt = Math.min(expiresAt, exp); };
+    const auth = evaluateAdminAuth(req, cfg, db, adminSecret, onExpiry);
     const sameAsInitial = auth.authenticated && JSON.stringify(auth) === JSON.stringify(getRequestAuth(req));
     const rules = loadRules && sameAsInitial ? listFolderPrivacyRules(db) : [];
-    const unlocked = sameAsInitial ? parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req)) : new Set<string>();
-    const snap: CachedAccessSnapshot = { rev, auth, sameAsInitial, unlocked, rules: loadRules ? rules : null, hasLocks: rules.some((r) => r.isLocked) };
+    const unlocked = sameAsInitial ? parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req), { onExpiry }) : new Set<string>();
+    const snap: CachedAccessSnapshot = { rev, expiresAt, auth, sameAsInitial, unlocked, rules: loadRules ? rules : null, hasLocks: rules.some((r) => r.isLocked) };
     accessSnapshotCache.set(req, snap);
     return snap as CachedAccessSnapshot & { rules: FolderPrivacyRule[] };
   };
@@ -407,6 +416,7 @@ export async function buildApp(
     return snap.sameAsInitial && snap.auth.currentUser?.role !== 'viewer' && rowAccessible(snap, libraryId, folderPath);
   };
 
+  registerBackupRoutes(app, cfg, db, aiManager, scanner, sessionStillCurrent);
   registerSystemRoutes(app, cfg, db, scanner, lan, sessionStillCurrent, autoIngestManager);
   registerLibraryRoutes(app, cfg, db, scanner, aiManager, sessionStillCurrent, autoIngestManager);
   registerIngestRoutes(app, autoIngestManager, sessionStillCurrent);
@@ -432,16 +442,29 @@ export async function buildApp(
 
   await app.register(async (shares) => {
     shares.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
+      if (isDiskFull(err)) {
+        space.reportFull();
+        return reply.code(507).send({ error: req.url.startsWith('/api/public/shares/') ? '分享内容暂时无法生成，请稍后重试' : DISK_MESSAGE });
+      }
+      if (isSpaceError(err) && err instanceof Error) {
+        return reply.code(507).send({ error: req.url.startsWith('/api/public/shares/') ? '分享内容暂时无法生成，请稍后重试' : err.message });
+      }
       if (err instanceof UnsafePathError) return reply.code(403).send({ error: '分享文件不可访问' });
+      if (err instanceof FolderPrivacyUnavailableError || err instanceof FolderOperationError) {
+        return reply.code(err.statusCode).send({ error: req.url.startsWith('/api/public/shares/') && err.statusCode >= 500 ? '分享内容暂时无法生成，请稍后重试' : err.message });
+      }
       if (req.url.startsWith('/api/public/shares/') && (err.statusCode ?? 500) >= 500) {
         req.log.error({ err }, 'Shared media processing failed');
         return reply.code(err.statusCode ?? 500).send({ error: '分享内容暂时无法生成，请稍后重试' });
+      }
+      if (err instanceof Error && typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+        return reply.code(err.statusCode).send({ error: err.message });
       }
       return reply.send(err);
     });
     registerShareRoutes(shares, cfg, db, lan, sessionStillCurrent);
   });
-  registerAiRoutes(app, aiManager, sessionStillCurrent, mediaAccessStillCurrent, filterStillAccessibleMediaIds);
+  registerAiRoutes(app, aiManager, sessionStillCurrent, mediaAccessStillCurrent, filterStillAccessibleMediaIds, readCurrentUnlocks);
 
   const stopMonitoring = space.monitor();
   const stopProfiling = startPerformanceMonitor(cfg.dbPath);
