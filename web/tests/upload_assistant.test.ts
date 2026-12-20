@@ -46,8 +46,10 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
   it('sanitizes relative folder paths and deduplicates repeated selections', async () => {
     assert.equal(extractRelativeDir('Trip/Day 2/IMG_001.jpg'), 'Trip/Day 2');
     assert.equal(extractRelativeDir('IMG_001.jpg'), '');
-    assert.equal(extractRelativeDir('../secret/IMG_001.jpg'), '');
-    assert.equal(extractRelativeDir('.hidden/IMG_001.jpg'), '');
+    assert.equal(extractRelativeDir('../secret/IMG_001.jpg'), null);
+    assert.equal(extractRelativeDir('.hidden/IMG_001.jpg'), null);
+    assert.equal(extractRelativeDir('a/'.repeat(16) + 'IMG_001.jpg'), 'a/'.repeat(16).slice(0,-1));
+    assert.equal(extractRelativeDir('a/'.repeat(17) + 'IMG_001.jpg'), null);
 
     const existing = [makeFile('a.jpg', 100, 'image/jpeg', 1234)];
     const incoming = [

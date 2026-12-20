@@ -13,6 +13,7 @@ import { BTN_SECONDARY, INPUT_CLS, Notice } from './shared/ui';
 
 function previewPath(file: File, folder: FlatFolderOption, mode: IngestStructureMode) {
   const sub = mode === 'by_month' ? 'YYYY/YYYY-MM' : mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '';
+  if (sub === null) return `无法保留原目录 · ${sourceKey(file)}`;
   return [folder.libraryName, folder.folderPath, sub, file.name].filter(Boolean).join('/');
 }
 
@@ -57,6 +58,7 @@ export function UploadReview({ folder, albums }: { folder: FlatFolderOption; alb
       });
       if (signal.aborted || outcome.aborted) return;
       if (outcome.fatalError) throw new Error(outcome.fatalError);
+      if (outcome.failedItems.length) throw new Error(`${outcome.failedItems.length} 项无法上传，${outcome.failedItems[0].error}`);
       setProgress('核对目标路径和空间…');
       const skipped = new Set(outcome.succeededFiles);
       const pending = files.filter(file => !skipped.has(file));

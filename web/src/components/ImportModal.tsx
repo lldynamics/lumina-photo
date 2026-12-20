@@ -17,14 +17,19 @@ import type {
   ActiveFolderSelection,
   AlbumNode,
   ImportResult,
+  IngestDuplicateAction,
   IngestStructureMode,
   LibraryFolderTree,
   LocalImportPreview,
+  SourceCleanupPreview,
+  SourceCleanupResult,
   TagItem,
 } from '../lib/types';
+import { type CleanupSelection } from '../lib/backupCleanup';
 import { planUploadItems, summarizeUploadFiles, type UploadPhase } from '../lib/uploadEngine';
 import { HostDirBrowser } from './shared/HostDirBrowser';
 import { ModalShell } from './shared/ModalShell';
+import { SourceCleanupPanel } from './SourceCleanupPanel';
 import TransferHistoryPanel from './TransferHistoryPanel';
 import { AddDuplicatesToAlbum, UploadReview } from './UploadReview';
 import {
@@ -145,15 +150,86 @@ export const ImportModal: React.FC<{
   const [preview, setPreview] = useState<LocalImportPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const previewRequest = useRef<AbortController | null>(null);
-  useEffect(() => () => previewRequest.current?.abort(), []);
+  const [localCleanupOpen, setLocalCleanupOpen] = useState(false);
+  const [localCleanupPreview, setLocalCleanupPreview] = useState<SourceCleanupPreview | null>(null);
+  const [localCleanupLoading, setLocalCleanupLoading] = useState(false);
+  const [localCleanupExecuting, setLocalCleanupExecuting] = useState(false);
+  const [localCleanupError, setLocalCleanupError] = useState<string | null>(null);
+  const [localCleanupResult, setLocalCleanupResult] = useState<SourceCleanupResult | null>(null);
+  const localCleanupAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    previewRequest.current?.abort();
+    localCleanupAbort.current?.abort();
+  }, []);
+  const clearLocalCleanup = () => {
+    localCleanupAbort.current?.abort();
+    localCleanupAbort.current = null;
+    setLocalCleanupOpen(false);
+    setLocalCleanupPreview(null);
+    setLocalCleanupLoading(false);
+    setLocalCleanupError(null);
+    setLocalCleanupResult(null);
+  };
   const clearPreview = () => {
     previewRequest.current?.abort();
     setPreviewing(false);
     setPreview(null);
+    clearLocalCleanup();
     q.clearLocalJob();
   };
   const [localStructureMode, setLocalStructureMode] = useState<IngestStructureMode>('flat');
   const [transferMode, setTransferMode] = useState<'copy' | 'move'>('copy');
+  const [localDuplicateAction, setLocalDuplicateAction] = useState<IngestDuplicateAction>('keep');
+
+  const inspectLocalCleanup = async () => {
+    const trimmed = sourcePath.trim();
+    if (!trimmed) return;
+    localCleanupAbort.current?.abort();
+    const controller = new AbortController();
+    localCleanupAbort.current = controller;
+    setLocalCleanupOpen(true);
+    setLocalCleanupLoading(true);
+    setLocalCleanupError(null);
+    setLocalCleanupResult(null);
+    try {
+      const res = await api.previewLocalCleanup(trimmed, controller.signal);
+      if (!controller.signal.aborted) setLocalCleanupPreview(res);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setLocalCleanupPreview(null);
+        setLocalCleanupError((err as Error).message || '核验源目录失败');
+      }
+    } finally {
+      if (localCleanupAbort.current === controller) {
+        localCleanupAbort.current = null;
+        setLocalCleanupLoading(false);
+      }
+    }
+  };
+
+  const runLocalCleanup = async (opts: CleanupSelection) => {
+    const trimmed = sourcePath.trim();
+    if (!trimmed) return;
+    setLocalCleanupExecuting(true);
+    setLocalCleanupError(null);
+    try {
+      const res = await api.executeLocalCleanup(trimmed, {
+        confirm: true,
+        planId: localCleanupPreview?.planId,
+        cleanDuplicates: opts.cleanDuplicates,
+        cleanRetained: opts.cleanRetained,
+        pruneEmptyDirs: opts.pruneEmptyDirs,
+      });
+      setLocalCleanupResult(res);
+      const fresh = await api.previewLocalCleanup(trimmed).catch(() => null);
+      setLocalCleanupPreview(fresh);
+    } catch (err) {
+      setLocalCleanupPreview(null);
+      setLocalCleanupError((err as Error).message || '执行源目录安全清理失败');
+    } finally {
+      setLocalCleanupExecuting(false);
+    }
+  };
 
   useEffect(() => {
     const el = folderInputRef.current;
@@ -520,12 +596,16 @@ export const ImportModal: React.FC<{
                   onCreateSubfolder={async (sub) => {
                     const target = parseFolderKey(targetKey);
                     if (!target) return;
-                    q.setError(null);
+                    const setTabError = tab === 'local' ? q.setLocalError : q.setError;
+                    setTabError(null);
                     try {
                       const res = await api.createFolderAlbum(target.libraryId, target.folderPath, sub);
                       q.setChosenTargetKey(formatFolderKey(res.libraryId, res.folderPath));
                       onImported();
-                    } catch (err) { q.setError((err as Error).message); }
+                    } catch (err) {
+                      setTabError((err as Error).message || '创建子相册失败');
+                      throw err;
+                    }
                   }}
                 />
               </Field>
@@ -775,6 +855,9 @@ export const ImportModal: React.FC<{
                                       )}
                                     </div>
                                     {relDir && <div className="text-[10px] text-zinc-400 truncate font-mono">{relDir}/</div>}
+                                    {relDir === null && q.structureMode === 'preserve' && (
+                                      <div className="text-[11px] text-amber-600">目录名称无效或超过 16 层，将保留在失败列表</div>
+                                    )}
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
@@ -1042,6 +1125,20 @@ export const ImportModal: React.FC<{
                   导入时自动跳过已重复的文件
                 </label>
 
+                {transferMode === 'move' && q.skipDuplicates && (
+                  <Field label="移动导入遇到重复文件时">
+                    <select
+                      value={localDuplicateAction}
+                      disabled={isLocalRunning}
+                      onChange={(e) => setLocalDuplicateAction(e.target.value as IngestDuplicateAction)}
+                      className={INPUT_CLS}
+                    >
+                      <option value="keep">保留在源目录（稍后可手动核验清理）</option>
+                      <option value="trash">核验图库副本后移入系统废纸篓</option>
+                    </select>
+                  </Field>
+                )}
+
                 {renderPostAssignPanel(isLocalRunning)}
 
                 {preview && (
@@ -1103,6 +1200,19 @@ export const ImportModal: React.FC<{
 
                 {(q.localJob?.status === 'completed' || q.localJob?.status === 'cancelled') && q.localJob.result &&
                   renderResultCard(q.localJob.result, 0, q.localTarget, q.localJob.status === 'cancelled')}
+                {localCleanupOpen && !isLocalRunning && (
+                  <SourceCleanupPanel
+                    title="源目录备份后安全核验与清理"
+                    preview={localCleanupPreview}
+                    loading={localCleanupLoading}
+                    executing={localCleanupExecuting}
+                    error={localCleanupError}
+                    result={localCleanupResult}
+                    onInspect={() => void inspectLocalCleanup()}
+                    onExecute={(opts) => void runLocalCleanup(opts)}
+                    onClose={clearLocalCleanup}
+                  />
+                )}
                 <Notice tone="error">{q.localError}</Notice>
 
                 <div className="flex flex-wrap justify-end gap-2">
@@ -1125,7 +1235,18 @@ export const ImportModal: React.FC<{
                       <button type="button" onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
                       <button
                         type="button"
-                        disabled={q.localStarting || browsing || previewing || !sourcePath.trim()}
+                        disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}
+                        onClick={() => {
+                          if (localCleanupOpen) clearLocalCleanup();
+                          else void inspectLocalCleanup();
+                        }}
+                        className="px-3.5 py-2 rounded-xl text-xs font-medium border border-emerald-500 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50 flex items-center gap-1.5"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />核验并清理源目录
+                      </button>
+                      <button
+                        type="button"
+                        disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}
                         onClick={async () => {
                           if (!sourcePath.trim()) return;
                           clearPreview();
@@ -1147,10 +1268,11 @@ export const ImportModal: React.FC<{
                       </button>
                       <button
                         type="button"
-                        disabled={q.localStarting || browsing || previewing || !validTarget || !sourcePath.trim()}
+                        disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !validTarget || !sourcePath.trim()}
                         onClick={() => {
                           const target = parseFolderKey(targetKey);
                           if (!target || !validTarget || !sourcePath.trim()) return;
+                          clearLocalCleanup();
                           void q.startLocalImportJob({
                             sourcePath: sourcePath.trim(),
                             targetLibraryId: target.libraryId,
@@ -1158,6 +1280,7 @@ export const ImportModal: React.FC<{
                             structureMode: localStructureMode,
                             transferMode,
                             skipDuplicates: q.skipDuplicates,
+                            duplicateAction: transferMode === 'move' ? localDuplicateAction : 'keep',
                             albumId: q.assignAlbumId,
                             tagPaths: q.assignTagPaths,
                             autoIndexAi: isAdmin && q.autoIndexAi,

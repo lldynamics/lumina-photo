@@ -7,13 +7,14 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const local = createRequire(new URL('../server/package.json', import.meta.url));
 const sharp = local('sharp');
-const unregister = local('tsx/esm/api').register();
+// Load the ESM entry from the server installation. On Node 22.16 the CJS API resolves its hook relative to the wrong directory.
+await import(pathToFileURL(local.resolve('tsx/esm')).href);
 
-test('same metadata, conflict, partial retry, full-content dedup and history across web and gallery', async t => {
-  t.after(() => unregister());
+test('same metadata, conflict, partial retry, full-content dedup, history and stale edits across web and gallery', async t => {
   const { api } = await import('../web/src/lib/api.ts');
   const { runUploadQueue } = await import('../web/src/lib/uploadEngine.ts');
   const { filterAndDedupeFiles } = await import('../web/src/lib/mediaFormats.ts');
@@ -100,4 +101,20 @@ test('same metadata, conflict, partial retry, full-content dedup and history acr
   const history = await app.inject({ method: 'GET', url: '/api/import/history?source=web' });
   assert.equal(history.statusCode, 200);
   assert.deepEqual(history.json().entries.map(row => row.status), ['success', 'success', 'partial', 'success']);
+
+  // The browser must freeze the source identity even on revision zero.
+  const { encodeEntry, defaults } = await import('../web/src/lib/mobileSync.ts');
+  const { id } = db.prepare("SELECT id FROM media WHERE filename='other.jpg'").get();
+  const read = async () => (await app.inject('/api/timeline/items?ids=' + id + '&contentKey=1')).json().items[0];
+  const before = await read();
+  const draft = encodeEntry('adjust', defaults.adjust, before, 0);
+  db.prepare("UPDATE media SET indexed_file_revision='new-scan',full_hash=? WHERE id=?").run('c'.repeat(64), id);
+  const after = await read();
+  assert.equal(before.mtimeMs, after.mtimeMs);
+  assert.equal(before.fileSize, after.fileSize);
+  const rejected = await app.inject({ method:'POST', url:'/api/mobile/sync', payload:{ changes:[draft] } });
+  assert.equal(rejected.statusCode, 409, rejected.body);
+  assert.equal(db.prepare('SELECT 1 FROM mobile_state WHERE item=?').get(id), undefined);
+  const saved = await post('/api/mobile/sync', { changes: [encodeEntry('adjust', defaults.adjust, after, 0)] });
+  assert.equal(saved.result[0].conflict, false);
 });

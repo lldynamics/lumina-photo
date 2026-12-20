@@ -7,7 +7,9 @@ import {
   saveUploadCheckpoint, type UploadSettings,
 } from '../lib/uploadRecovery';
 import { extractRelativeDir, filterAndDedupeFiles } from '../lib/mediaFormats';
-import type { ActiveFolderSelection, ImportResult, IngestStructureMode, LocalImportProgress } from '../lib/types';
+import type {
+  ActiveFolderSelection, ImportResult, IngestDuplicateAction, IngestStructureMode, LocalImportProgress,
+} from '../lib/types';
 import {
   planUploadItems, pollLocalImport, runUploadQueue, withLiveCompanions,
   type UploadFailedItem,
@@ -85,6 +87,7 @@ export interface StartLocalImportParams {
   structureMode: IngestStructureMode;
   transferMode: 'copy' | 'move';
   skipDuplicates: boolean;
+  duplicateAction?: IngestDuplicateAction;
   albumId?: number | null;
   tagPaths?: string[];
   autoIndexAi?: boolean;
@@ -94,8 +97,7 @@ function useUploadQueueController() {
   const catalog = useCatalog();
   const initialPrefs = useMemo(() => loadUploadPrefs(), []);
 
-  const user = catalog.authStatus?.currentUser;
-  const scope = JSON.stringify([user?.id, user?.role, user?.allowedLibraryIds]);
+  const scope = catalog.authScope;
   const [checkpoint, setCheckpoint] = useState(() => readUploadCheckpoint(scope));
   const [checkpointError, setCheckpointError] = useState(false);
   const [heldFiles, setHeldFiles] = useState<Set<File>>(new Set());
@@ -141,9 +143,7 @@ function useUploadQueueController() {
   const persistActive = useRef<(() => void) | null>(null);
   const restorableScope = useRef<string | null>(null);
   const pendingFilesRef = useRef(pendingFiles);
-  pendingFilesRef.current = pendingFiles;
   const queuedFilesRef = useRef(queuedFiles);
-  queuedFilesRef.current = queuedFiles;
   const skippedRef = useRef(skippedUnsupported);
   skippedRef.current = skippedUnsupported;
   const failedItemsRef = useRef(failedItems);
@@ -171,7 +171,7 @@ function useUploadQueueController() {
   }, []);
 
   const hasSubdirectoriesInPending = useMemo(
-    () => pendingFiles.some((f) => Boolean(extractRelativeDir(sourceKey(f)))),
+    () => pendingFiles.some((f) => extractRelativeDir(sourceKey(f)) !== ''),
     [pendingFiles],
   );
 
@@ -287,13 +287,19 @@ function useUploadQueueController() {
   }, [scope, uploading, lastTarget, chosenTargetKey, pendingFiles, heldFiles, structureMode,
     skipDuplicates, autoIndexAi, holdNameConflicts, assignAlbumId, assignTagPaths]);
 
+  const unmountedRef = useRef(false);
   useEffect(() => {
+    unmountedRef.current = false;
     const save = () => persistActive.current?.();
     window.addEventListener('pagehide', save);
     return () => {
+      unmountedRef.current = true;
       window.removeEventListener('pagehide', save);
-      abortIntentRef.current = 'pause';
-      uploadAbortRef.current?.abort();
+      abortIntentRef.current = 'cancel';
+      const active = uploadAbortRef.current;
+      uploadAbortRef.current = null;
+      persistActive.current = null;
+      active?.abort();
       localPollAbortRef.current?.abort();
       selectionController.current.abort();
       selectionController.current = new AbortController();
@@ -389,7 +395,8 @@ function useUploadQueueController() {
     const { chunkUnits } = planUploadItems(ref.current);
     const group = chunkUnits.find(u => u.files.includes(file))?.files ?? [file];
     const rest = ref.current.filter(f => !group.includes(f));
-    if (action === 'hold' && !queued) {
+    if (action === 'hold') {
+      if (queued) return;
       setHeldFiles(prev => {
         const next = new Set(prev);
         for (const f of group) if (prev.has(file)) next.delete(f); else next.add(f);
@@ -441,7 +448,7 @@ function useUploadQueueController() {
     const priorFailures = failedItemsRef.current.filter(item => !item.files.some(f => activeSet.has(f)));
     const outstanding = new Set(pendingFilesRef.current);
     let runHeld = new Set(heldFiles);
-    const settings: UploadSettings = { ...prefsRef.current, ...assignRef.current, target };
+    let settings: UploadSettings;
     const controller = new AbortController();
     let lastSaved = 0;
     const persist = () => {
@@ -454,7 +461,6 @@ function useUploadQueueController() {
     restorableScope.current = scope;
     setCheckpoint(null);
     uploadAbortRef.current = controller;
-    persist();
     abortIntentRef.current = 'cancel';
     setLastTarget(target);
     setChosenTargetKey(formatFolderKey(target.libraryId, target.folderPath));
@@ -475,6 +481,8 @@ function useUploadQueueController() {
         const curPrefs = prefsRef.current;
         const curAssign = assignRef.current;
         const allowAi = latestCatalogRef.current.isAdmin && curPrefs.autoIndexAi;
+        settings = { ...curPrefs, ...curAssign, target };
+        persist();
 
         setProgress({
           percent: 1,
@@ -522,6 +530,13 @@ function useUploadQueueController() {
           },
         });
 
+        // A selection already made during this batch can still be reading
+        // file hashes. Drain it before handing off or ending the queue.
+        while (!controller.signal.aborted && uploadAbortRef.current === controller) {
+          const selection = selectionChain.current;
+          await selection;
+          if (selection === selectionChain.current) break;
+        }
         if (uploadAbortRef.current !== controller) return;
         cumulativeOutcome = mergeOutcomes(cumulativeOutcome, outcome);
         const waiting = queuedFilesRef.current;
@@ -539,12 +554,12 @@ function useUploadQueueController() {
           setHeldFiles(new Set(held));
         }
         setFailedItems([...priorFailures, ...cumulativeOutcome.failedItems]);
-        if (outcome.aborted || outcome.fatalError) {
-          const isPaused = outcome.aborted && (abortIntentRef.current as 'cancel' | 'pause') === 'pause';
+        if (outcome.aborted || controller.signal.aborted || outcome.fatalError) {
+          const isPaused = (outcome.aborted || controller.signal.aborted) && (abortIntentRef.current as 'cancel' | 'pause') === 'pause';
           setPaused(isPaused);
           if (isPaused) {
             latestCatalogRef.current.showToast('上传已暂停，继续时会核对已传分片');
-          } else if (outcome.aborted) {
+          } else if (outcome.aborted || controller.signal.aborted) {
             setError('已停止上传，已请求清理未完成的分片会话');
           } else {
             setError(outcome.fatalError);
@@ -556,7 +571,6 @@ function useUploadQueueController() {
         activeFiles = excluded ? waiting.filter(file => !excluded.has(file)) : waiting;
         if (activeFiles.length) {
           activeSkipped = [];
-          persist();
           continue;
         }
         setSkippedUnsupported([]);
@@ -589,7 +603,7 @@ function useUploadQueueController() {
         }
       }
     } finally {
-      if (uploadAbortRef.current === controller) {
+      if (!unmountedRef.current && uploadAbortRef.current === controller) {
         if (controller.signal.aborted && abortIntentRef.current === 'cancel') discardRecovery();
         else persist();
         if (!outstanding.size && !queuedFilesRef.current.length) restorableScope.current = null;
@@ -632,12 +646,14 @@ function useUploadQueueController() {
   const cancelUpload = useCallback(() => {
     if (!uploadAbortRef.current) {
       setPaused(false);
+      queuedFilesRef.current = [];
       setQueuedFiles([]);
+      discardRecovery();
       return;
     }
     abortIntentRef.current = 'cancel';
     uploadAbortRef.current.abort();
-  }, []);
+  }, [discardRecovery]);
 
   const startLocalImportJob = useCallback(async (params: StartLocalImportParams) => {
     if (localPollAbortRef.current) return;

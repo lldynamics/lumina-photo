@@ -19,7 +19,7 @@ export type HashWorkerResponse =
   | { id: number; type: 'result'; result: unknown }
   | { id: number; type: 'error'; message: string; aborted?: boolean };
 
-const cancelledIds = new Set<number>();
+const activeJobs = new Map<number, { cancelled: boolean }>();
 
 const workerSelf = globalThis as unknown as {
   addEventListener: (type: 'message', listener: (ev: MessageEvent<HashWorkerRequest>) => void) => void;
@@ -27,7 +27,7 @@ const workerSelf = globalThis as unknown as {
 };
 
 function checkCancelled(id: number): void {
-  if (cancelledIds.has(id)) {
+  if (activeJobs.get(id)?.cancelled) {
     const err = new Error('已取消哈希计算');
     err.name = 'AbortError';
     throw err;
@@ -129,9 +129,11 @@ workerSelf.addEventListener('message', (ev) => {
   const msg = ev.data;
   if (!msg) return;
   if (msg.type === 'cancel') {
-    cancelledIds.add(msg.id);
+    const job = activeJobs.get(msg.id);
+    if (job) job.cancelled = true;
     return;
   }
+  activeJobs.set(msg.id, { cancelled: false });
   void (async () => {
     try {
       let result: unknown;
@@ -139,6 +141,7 @@ workerSelf.addEventListener('message', (ev) => {
       else if (msg.type === 'fullHash') result = await fullHash(msg.file, msg.id);
       else if (msg.type === 'quickAndFullHash') result = await quickAndFullHash(msg.file, msg.id);
       else if (msg.type === 'chunkManifest') result = await chunkManifest(msg.file, msg.chunkSize, msg.id);
+      checkCancelled(msg.id);
       workerSelf.postMessage({ id: msg.id, type: 'result', result });
     } catch (err) {
       const error = err as Error;
@@ -149,7 +152,7 @@ workerSelf.addEventListener('message', (ev) => {
         aborted: error?.name === 'AbortError',
       });
     } finally {
-      cancelledIds.delete(msg.id);
+      activeJobs.delete(msg.id);
     }
   })();
 });

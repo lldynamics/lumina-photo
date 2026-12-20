@@ -53,23 +53,7 @@ export function isPreviewableImageFile(file: File): boolean {
   return file.type.startsWith('image/') && !/heic|heif|tiff|dng|raw|x-/i.test(file.type);
 }
 
-export function extractRelativeDir(rawSourceKey: string): string {
-  const normalized = rawSourceKey.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const split = normalized.lastIndexOf('/');
-  if (split <= 0) return '';
-  const dirPart = normalized.slice(0, split);
-  const parts = dirPart.split('/').filter(Boolean);
-  if (parts.length === 0 || parts.length > 16) return '';
-  const safe: string[] = [];
-  for (const part of parts) {
-    const seg = part.trim();
-    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.') || /[\0-\x1f\x7f:]/.test(seg)) {
-      return '';
-    }
-    safe.push(seg);
-  }
-  return safe.join('/');
-}
+export { uploadSourceDirectory as extractRelativeDir, INVALID_UPLOAD_DIRECTORY } from '../../../server/src/uploadDirectory';
 
 export function fileIdentitySignature(file: File, keyFn: (f: File) => string = sourceKey): string {
   return `${keyFn(file)}\0${file.size}\0${file.lastModified}`;

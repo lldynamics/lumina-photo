@@ -1,7 +1,7 @@
 import { api, ApiHttpError } from './api';
 import { sourceKey } from './fileDrop';
 import { CHECKPOINT_KEY, UPLOAD_RESET_EVENT } from './uploadRecovery';
-import { classifyClientMedia, extractRelativeDir, fileExtension, RAW_EXTS } from './mediaFormats';
+import { classifyClientMedia, extractRelativeDir, fileExtension, INVALID_UPLOAD_DIRECTORY, RAW_EXTS } from './mediaFormats';
 import type {
   ClientDuplicateCheckItem,
   ClientDuplicateMatch,
@@ -78,7 +78,7 @@ export interface UploadUnit {
   kind: 'regular' | 'chunked' | 'live';
   files: File[];
   totalBytes: number;
-  relativeDir: string;
+  relativeDir: string | null;
 }
 
 interface StoredUploadReceipt {
@@ -270,10 +270,11 @@ export async function reviewUploadDestinations(
   let start = 0;
   while (true) {
     signal.throwIfAborted();
-    const batch = check.slice(start, start + 100).map(file => ({
-      filename: liveNames.get(file) ?? file.name,
-      relativeDir: mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '',
-    }));
+    const batch = check.slice(start, start + 100).map(file => {
+      const relativeDir = mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '';
+      if (relativeDir === null) throw new Error(`${sourceKey(file)} — ${INVALID_UPLOAD_DIRECTORY}`);
+      return { filename: liveNames.get(file) ?? file.name, relativeDir };
+    });
     const result = await api.getUploadCapacity({ ...target, files: batch }, signal);
     const { freeBytes, reserveBytes } = result;
     if (mode === 'by_month' || !Array.isArray(result.conflicts)) return { freeBytes, reserveBytes, conflicts: null };
@@ -679,6 +680,19 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
   const uploadScale = 99 - precheckWeight;
 
   try {
+    if (structureMode === 'preserve') {
+      const canPreserve = (unit: UploadUnit) => {
+        if (unit.relativeDir !== null) return true;
+        const label = sourceKey(unit.files[0]);
+        failItem({ ...unit, label, error: INVALID_UPLOAD_DIRECTORY });
+        merged.totalScanned++;
+        merged.errorCount++;
+        merged.errors.push(`${label} — ${INVALID_UPLOAD_DIRECTORY}`);
+        return false;
+      };
+      regularUnits = regularUnits.filter(canPreserve);
+      chunkUnits = chunkUnits.filter(canPreserve);
+    }
     // Stage 0: Zero-bandwidth client-side duplicate pre-check (single files + Live Photo pairs) + intra-batch dedup
     if (skipDuplicates) {
       const allUnits = [...regularUnits, ...chunkUnits].filter((u) => u.files.every((f) => f.size > 0));
@@ -1086,18 +1100,28 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         const forget = () => removeUploadReceipt(receiptKey);
         const completeOpts = { albumId, tagPaths, autoIndexAi, holdNameConflicts };
 
+        const recordCompletion = (result: ImportResult) => {
+          mergeResult(result);
+          completedBytesBefore = Math.min(totalBytesToUpload, groupStartBytes + groupBytes);
+          if (!result.errorCount && !result.skippedUnsupported && result.importedCount + result.duplicateCount > 0) {
+            forget();
+            for (const sid of unitSessions) activeUploadIds.delete(sid);
+            acknowledge(group);
+            if (result.importedCount > 0) onBatchCommitted?.();
+          } else {
+            failItem({
+              id: unit.id, label: unitLabel, files: group, totalBytes: groupBytes,
+              error: result.errors.join('；') || '合并入库异常',
+            });
+          }
+        };
+
         if (previous) {
           try {
             params.onChunkTask?.(null);
             const done = await api.completeChunkedUpload(previous.sessions[0], previous.sessions[1], previous.operationId, signal, completeOpts);
-            if (!done.errorCount && !done.skippedUnsupported && done.importedCount + done.duplicateCount > 0) {
-              mergeResult(done);
-              acknowledge(group);
-              completedBytesBefore += groupBytes;
-              forget();
-              if (done.importedCount > 0) onBatchCommitted?.();
-              continue;
-            }
+            recordCompletion(done);
+            continue;
           } catch (err) {
             if (signal.aborted || isAbortError(err) || isFatalQueueError(err)) throw err;
             if (!(err instanceof ApiHttpError) || ![400, 403, 404, 409].includes(err.status)) throw err;
@@ -1224,21 +1248,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           true,
         );
         const res = await api.completeChunkedUpload(unitSessions[0], unitSessions[1], operationId, signal, completeOpts);
-        mergeResult(res);
-        if (!res.errorCount && !res.skippedUnsupported && res.importedCount + res.duplicateCount > 0) {
-          forget();
-          for (const sid of unitSessions) activeUploadIds.delete(sid);
-          acknowledge(group);
-          if (res.importedCount > 0) onBatchCommitted?.();
-        } else {
-          failItem({
-            id: unit.id,
-            label: unitLabel,
-            files: group,
-            totalBytes: groupBytes,
-            error: res.errors.join('；') || '合并入库异常',
-          });
-        }
+        recordCompletion(res);
       } catch (err) {
         if (itemController.signal.aborted && !signal.aborted) {
           const deferred = [...group];

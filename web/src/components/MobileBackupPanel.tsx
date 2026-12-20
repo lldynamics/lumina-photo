@@ -64,6 +64,8 @@ export const MobileBackupPanel: React.FC<{
   const [expandedLogsId, setExpandedLogsId] = useState<number | null>(null);
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
 
+  // Automatic receiver discovery status (GET /api/ingest/backup-service)
+  const [backupServiceEndpoint, setBackupServiceEndpoint] = useState<string | null | undefined>(undefined);
 
   // Inline watcher rule editor
   const [editingWatcherId, setEditingWatcherId] = useState<number | null>(null);
@@ -121,6 +123,20 @@ export const MobileBackupPanel: React.FC<{
 
   useEffect(() => { void loadWatchers(); }, [loadWatchers]);
   useEffect(() => { if (showCreateForm && !browse) void loadDir(); }, [showCreateForm, browse, loadDir]);
+
+  useEffect(() => {
+    let alive = true;
+    void api.getBackupService()
+      .then((res) => {
+        if (!alive) return;
+        setBackupServiceEndpoint(res.endpoint);
+        if (res.endpoint) {
+          setPairEndpoint((prev) => prev.trim() ? prev : res.endpoint!);
+        }
+      })
+      .catch(() => { if (alive) setBackupServiceEndpoint(null); });
+    return () => { alive = false; };
+  }, []);
 
   // Poll watchers silently only while at least one watcher is actively running or cleaning.
   const hasActiveRun = watchers.some((w) => w.isRunning) || runningIds.size > 0 || cleanupExecuting;
@@ -298,6 +314,10 @@ export const MobileBackupPanel: React.FC<{
   const patchWatcher = async (w: IngestWatcher, patch: Parameters<typeof api.updateIngestWatcher>[1], fallback: string, msg: (next: IngestWatcher) => string) => {
     const res = await act.run(() => api.updateIngestWatcher(w.id, patch), fallback);
     if (res) { setWatchers(res.watchers); onNotify(msg(res.watcher)); }
+  };
+
+  const copyPairing = async (value: string, key: string, success: string) => {
+    onNotify(await copy(value, key) ? success : '复制失败，请手动选择并复制');
   };
 
   const handleCancelRun = async (w: IngestWatcher) => {
@@ -734,13 +754,13 @@ export const MobileBackupPanel: React.FC<{
         </>
       )}
 
-      <TransferHistoryPanel key={historyRefreshKey} isAdmin />
+      <TransferHistoryPanel isAdmin refreshKey={historyRefreshKey} />
 
       <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-950/20 overflow-hidden">
         <div className="px-4 py-3 border-b border-indigo-200/70 dark:border-indigo-500/25 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <QrCode className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-            <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">Lumina iOS 上传助手 · 扫码配对与自动入库</span>
+            <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">Lumina iOS 上传助手 · 自动发现与扫码配对</span>
           </div>
           <span className="text-[11px] text-indigo-700 dark:text-indigo-300 flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5" />令牌仅内存临时生成，不落库不进备份
@@ -748,6 +768,27 @@ export const MobileBackupPanel: React.FC<{
         </div>
 
         <form onSubmit={handleGeneratePairing} className="p-4 space-y-3">
+          {backupServiceEndpoint !== undefined && (
+            <div className={`rounded-xl px-3 py-2 text-[11px] border flex flex-wrap items-center justify-between gap-2 ${
+              backupServiceEndpoint
+                ? 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                : 'border-zinc-200/80 dark:border-zinc-700/80 bg-white/70 dark:bg-zinc-900/50 text-zinc-600 dark:text-zinc-300'
+            }`}>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${backupServiceEndpoint ? 'text-emerald-600 dark:text-emerald-400' : 'text-zinc-400'}`} />
+                {backupServiceEndpoint ? (
+                  <span className="truncate">
+                    已启用接收端自动发现：<code className="font-mono">{backupServiceEndpoint}</code>（iOS 登录管理员后可免扫码直接授权本机）
+                  </span>
+                ) : (
+                  <span>
+                    未配置接收端自动发现（可配置 <code>LUMINA_TRANSFER_ENDPOINT</code> + <code>LUMINA_TRANSFER_PAIRING_KEY</code> 或 <code>.phone-pairing.json</code>，或直接使用下方扫码配对）
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
             生成 <code>lumina://transfer</code> 配对二维码，供 iOS <strong>Lumina 上传助手 → 扫码配对</strong>（或模拟器「从剪贴板导入」）一键填入 HTTPS 接收地址与 48 位令牌；若绑定下方自动收件箱，可一键复制带 <code>LUMINA_TRANSFER_EXPORT_DIR</code> 的接收端启动配置实现全自动入库。
           </p>
@@ -821,21 +862,21 @@ export const MobileBackupPanel: React.FC<{
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => { void copy(pairing.pairingUri, 'pair-uri'); onNotify('已复制配对链接，可在 iOS 上传助手点「从剪贴板导入」'); }}
+                    onClick={() => void copyPairing(pairing.pairingUri, 'pair-uri', '已复制配对链接，可在 iOS 上传助手点「从剪贴板导入」')}
                     className="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium flex items-center gap-1"
                   >
                     {copiedKey === 'pair-uri' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}复制配对链接
                   </button>
                   <button
                     type="button"
-                    onClick={() => { void copy(pairing.token, 'pair-token'); onNotify('已复制访问令牌'); }}
+                    onClick={() => void copyPairing(pairing.token, 'pair-token', '已复制访问令牌')}
                     className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium flex items-center gap-1"
                   >
                     {copiedKey === 'pair-token' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}复制令牌
                   </button>
                   <button
                     type="button"
-                    onClick={() => { void copy(pairing.envSnippet, 'pair-env'); onNotify('已复制 NAS 接收端启动环境变量'); }}
+                    onClick={() => void copyPairing(pairing.envSnippet, 'pair-env', '已复制 NAS 接收端启动环境变量')}
                     className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium flex items-center gap-1"
                   >
                     {copiedKey === 'pair-env' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}复制 NAS 启动命令
@@ -878,10 +919,10 @@ export const MobileBackupPanel: React.FC<{
           {guideTab === 'lumina' ? (
             <ol className="list-decimal list-inside space-y-2">
               <li>先在上方创建一个独立的<strong>自动收件箱目录</strong>（如 NAS 同卷上的中转目录，不与正式图库重叠）。</li>
-              <li>在「Lumina iOS 上传助手 · 扫码配对」卡片填入受信任的 HTTPS 接收地址、选择该自动收件箱并点击<strong>生成配对二维码</strong>；复制生成的启动环境变量启动 <code>Lumina上传助手/nas/server.mjs</code>。</li>
+              <li>在「Lumina iOS 上传助手 · 自动发现与扫码配对」卡片填入受信任的 HTTPS 接收地址、选择该自动收件箱并点击<strong>生成配对二维码</strong>；复制生成的启动环境变量启动 <code>mobile/nas/server.mjs</code>。</li>
               <li>在 iPhone 的 <strong>Lumina 上传助手</strong> 中扫码配对并测试连接，选择上传范围。大视频按 4 MiB 分块传输，中断后可续传。</li>
               <li>启用收件箱后，主相册会把入库结果写回 <code>.lumina-transfer</code>。请让接收端和相册都能读写该目录。手机上的「待入库」表示仍在等待回执。</li>
-              <li>使用 HTTPS 打开此页面生成的配对码包含网页相册链接。清理前请在手机上重新核验原件和独立备份。若已开启 iCloud 照片，删除会同步到其他设备。</li>
+              <li>使用 HTTPS 打开此页面生成的配对码包含网页相册链接。清理前请在「上传历史与备份核验」确认<strong>独立备份已核验</strong>并在手机上重新核验原件。若已开启 iCloud 照片，删除会同步到其他设备。</li>
             </ol>
           ) : guideTab === 'photosync' ? (
             <ol className="list-decimal list-inside space-y-2">
@@ -893,7 +934,7 @@ export const MobileBackupPanel: React.FC<{
           ) : guideTab === 'android' ? (
             <ol className="list-decimal list-inside space-y-2">
               <li>在 Android 手机安装 <strong>FolderSync</strong> 或 <strong>Syncthing</strong>，将手机的 <code>DCIM/Camera</code>（及截图、微信相册等目录）设置为单向同步到 NAS 或电脑上的收件箱共享目录（SMB / SFTP / WebDAV）。</li>
-              <li>若是 <strong>NAS 容器部署</strong>，请确保收件箱目录与正式图库挂载在容器的同一存储卷下（例如同属 <code>/photos</code> 分区），并在 <code>LUMINA_ALLOWED_ROOTS</code> 中放行，以实现零拷贝秒级入库。</li>
+              <li>若是 <strong>NAS 容器部署</strong>，请挂载独立的收件箱和图库目录，在 <code>LUMINA_ALLOWED_ROOTS</code> 中放行，并为两份文件预留空间。</li>
               <li>服务会自动忽略 <code>.syncthing.*</code> / <code>.part</code> 等传输中临时文件，写完后自动查重并按拍摄年月归档到正式图库。</li>
               <li>若手机仅偶尔传少量照片，也可直接在移动浏览器点顶部「上传」按钮导入，支持大视频 4MB 分片断点续传与上传防息屏。</li>
             </ol>
@@ -901,7 +942,7 @@ export const MobileBackupPanel: React.FC<{
             <ol className="list-decimal list-inside space-y-2">
               <li>用数据线把 iPhone 连到 Mac，打开系统自带的 <strong>「图像捕捉」</strong>，点击右上角 <code>⋯</code> 确认保留原格式。</li>
               <li>底部「导入到」选择上方配置的自动收件箱目录，点「全部下载」（先不要勾选自动删除）。</li>
-              <li>本网站会自动完成实况配对、SHA-256 查重并按月归档入库；请另行核对原件和独立备份。绿色对勾只表示导入结果。</li>
+              <li>本网站会自动完成实况配对、SHA-256 查重并按月归档入库；如需清理收件箱残留，点击「核验并清理」复核后再移入废纸篓。请另行核对独立备份。</li>
             </ol>
           )}
           <Notice tone="warn" className="text-[11px]">

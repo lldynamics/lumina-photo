@@ -114,35 +114,48 @@ export async function prepareUploadRecovery(saved: UploadCheckpoint, selected: r
 }
 
 export function matchUploadCheckpoint(saved: UploadCheckpoint, selected: readonly File[]) {
-  const buckets = new Map<string, File[]>();
+  // Match exact fingerprints first. An older, unhashed slot can only take a
+  // remaining candidate of the same metadata, never a reserved match.
+  const byHash = new Map<string, number[]>();
   const hashed = hashedKeys(saved);
+  const bases = selected.map(file => saved.compact ? compactKey(file) : fileIdentitySignature(file));
+  const add = (map: Map<string, number[]>, key: string, i: number) => {
+    const list = map.get(key) ?? [];
+    list.push(i);
+    map.set(key, list);
+  };
   for (let i = selected.length - 1; i >= 0; i--) {
-    const file = selected[i];
-    const base = saved.compact ? compactKey(file) : fileIdentitySignature(file);
-    const digest = hashed.has(base) && selectionHash(file);
-    const key = digest ? base + '\0' + digest : base;
-    const list = buckets.get(key) ?? [];
-    list.push(file);
-    buckets.set(key, list);
+    const hash = hashed.has(bases[i]) && selectionHash(selected[i]);
+    if (hash) add(byHash, bases[i] + '\0' + hash, i);
+  }
+  const used = new Set<number>();
+  const matches = saved.keys.map((base, i) => {
+    const hash = saved.hashes?.[i];
+    if (!hash) return;
+    const index = byHash.get(base + '\0' + hash)?.pop();
+    if (index !== undefined) used.add(index);
+    return index;
+  });
+  const byMetadata = new Map<string, number[]>();
+  for (let i = selected.length - 1; i >= 0; i--) {
+    if (!used.has(i)) add(byMetadata, bases[i], i);
   }
   const files: File[] = [];
   const missing: string[] = [];
   const heldIndices = new Set(saved.held);
   const held = new Set<File>();
-  const matchedKeys = new Set<string>();
+  const matchedMetadata = new Set<string>();
   for (const [i, base] of saved.keys.entries()) {
-    const hash = saved.hashes?.[i];
-    const key = hash ? base + '\0' + hash : base;
-    const item = buckets.get(key)?.pop();
-    if (item) {
-      files.push(item);
-      matchedKeys.add(key);
-      if (heldIndices.has(i)) held.add(item);
-    } else {
+    const exact = saved.hashes?.[i];
+    const index = exact ? matches[i] : byMetadata.get(base)?.pop();
+    if (index === undefined) {
       missing.push(saved.compact ? '' : base.split('\0')[0]);
+      continue;
     }
+    if (!exact) matchedMetadata.add(base);
+    files.push(selected[index]);
+    if (heldIndices.has(i)) held.add(selected[index]);
   }
-  // Older checkpoints can lack fingerprints for files with identical metadata.
-  const ambiguous = [...matchedKeys].some(key => buckets.get(key)?.length);
+  const ambiguous = [...matchedMetadata].some(base => byMetadata.get(base)?.length);
   return { files, held, missing, ambiguous, unrelated: selected.length - files.length };
 }

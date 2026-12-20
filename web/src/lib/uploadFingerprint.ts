@@ -142,6 +142,18 @@ class HashWorkerPool {
   private disabled = false;
   private readonly maxWorkers = 2;
 
+  private disable(): void {
+    this.disabled = true;
+    for (const { worker } of this.workers.splice(0)) {
+      try { worker.terminate(); } catch { /* already closed */ }
+    }
+    for (const job of this.jobs.values()) {
+      job.cleanupAbort?.();
+      job.reject(new Error('WORKER_UNAVAILABLE'));
+    }
+    this.jobs.clear();
+  }
+
   private ensureWorker(): { worker: Worker; active: number } | null {
     if (this.disabled || typeof Worker === 'undefined' || typeof window === 'undefined') return null;
     if (this.workers.length < this.maxWorkers) {
@@ -170,21 +182,12 @@ class HashWorkerPool {
             job.reject(err);
           }
         });
-        worker.addEventListener('error', () => {
-          // Disable worker pool on load/runtime error so future calls fall back safely
-          this.disabled = true;
-          this.workers = this.workers.filter((w) => w !== slot);
-          try { worker.terminate(); } catch { /* ignore */ }
-          for (const [id, job] of Array.from(this.jobs.entries())) {
-            this.jobs.delete(id);
-            job.cleanupAbort?.();
-            job.reject(new Error('WORKER_UNAVAILABLE'));
-          }
-        });
         this.workers.push(slot);
+        worker.addEventListener('error', () => this.disable());
+        worker.addEventListener('messageerror', () => this.disable());
         return slot;
       } catch {
-        this.disabled = true;
+        this.disable();
         return null;
       }
     }
@@ -226,7 +229,11 @@ class HashWorkerPool {
         onProgress,
         cleanupAbort,
       });
-      slot.worker.postMessage({ ...payload, id } as HashWorkerRequest);
+      try {
+        slot.worker.postMessage({ ...payload, id } as HashWorkerRequest);
+      } catch {
+        this.disable();
+      }
     });
   }
 }
