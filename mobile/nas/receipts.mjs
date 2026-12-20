@@ -245,12 +245,27 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
   // Serialize only publication, not hashing or data transfers. This makes two
   // concurrent commits select distinct stems and collapse retries atomically.
   let publishing = Promise.resolve();
+  async function get(receiptId) {
+    const manifest = await read(receiptId);
+    return manifest?.targetId === targetId ? summary(manifest) : null;
+  }
+  async function getBatch(ids) {
+    const unique = [...new Set(ids)];
+    const out = Object.create(null);
+    let next = 0;
+    const worker = async () => {
+      while (next < unique.length) {
+        const id = unique[next++];
+        out[id] = await get(id);
+      }
+    };
+    await Promise.all(Array.from({length: Math.min(unique.length, 8)}, worker));
+    return out;
+  }
   return {
     serverId, targetId,
-    async get(receiptId) {
-      const manifest = await read(receiptId);
-      return manifest?.targetId === targetId ? summary(manifest) : null;
-    },
+    get,
+    getBatch,
     commit(...args) {
       const result = publishing.then(() => commit(...args));
       publishing = result.catch(() => {});

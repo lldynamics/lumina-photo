@@ -27,7 +27,14 @@ export async function openDevices(root, secret) {
   const info=await lstat(file).catch(e=>{if (e.code!=='ENOENT') throw e;});
   if (info && (!info.isFile() || info.nlink!==1)) throw new Error('Invalid device registry');
   const {DatabaseSync}=await import('node:sqlite');
+  const handle=await open(file,constants.O_RDWR|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+  try {
+    const stat=await handle.stat();
+    if (!stat.isFile() || stat.nlink!==1) throw new Error('Invalid device registry');
+    await handle.chmod(0o600);
+  } finally { await handle.close(); }
   const db=new DatabaseSync(file);
+  db.exec('PRAGMA busy_timeout=5000');
   db.exec('CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
   const lookup=db.prepare('SELECT revoked,seen FROM devices WHERE id=?');
   const add=db.prepare('INSERT INTO devices(id,model,seen) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen');

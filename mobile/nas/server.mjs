@@ -1,5 +1,6 @@
 import {openDevices,pairingKeyFromFile} from './devices.mjs';
 import {createReceiptStore} from './receipts.mjs';
+import {isIP} from 'node:net';
 import {createServer} from 'node:http';
 import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
 import {createReadStream, createWriteStream, constants} from 'node:fs';
@@ -86,6 +87,19 @@ async function digestFile(filePath, bytes, dev, recent, forMetadataOnly = false)
   } finally {await handle?.close();}
 }
 
+async function statFile(filePath, bytes, dev) {
+  let handle;
+  try {
+    if (await realpath(filePath) !== filePath) return false;
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = await handle.stat({bigint: true});
+    return st.isFile() && st.size === BigInt(bytes) && (dev === undefined || st.dev === BigInt(dev));
+  } catch (err) {
+    if (['ENOENT', 'EACCES', 'ELOOP', 'ENOTDIR', 'ESTALE', 'EIO'].includes(err.code)) return false;
+    throw err;
+  } finally { await handle?.close(); }
+}
+
 async function getFreeBytes(dir) {
   try {
     const info = await statfs(dir);
@@ -120,6 +134,12 @@ async function verifyIndexedResource(root, expectedDev, rel, resource) {
   return await digestFile(join(root,rel),resource.bytes,expectedDev)===resource.sha256;
 }
 
+async function precheckIndexedResource(root, expectedDev, rel, resource) {
+  if (typeof rel!=='string' || isAbsolute(rel) ||
+      rel.split('/').some(part=>!part || part==='.' || part==='..')) return false;
+  return await statFile(join(root,rel),resource.bytes,expectedDev);
+}
+
 function validate(resources) {
   if (!Array.isArray(resources) || resources.length < 1 || resources.length > 8) return false;
   if (!resources.every(x => x && typeof x.sha256 === 'string' && HASH.test(x.sha256) &&
@@ -138,10 +158,10 @@ function isCleanupEligibleRoleSet(resources) {
   return CLEANUP_ROLE_SETS.has(kinds);
 }
 
-async function readJSON(req) {
+async function readJSON(req, maxBytes = 96 * 1024) {
   const chunks=[]; let size=0;
   for await (const x of req) {
-    size+=x.length; if (size > 96 * 1024) throw Object.assign(new Error(),{status:413});
+    size+=x.length; if (size > maxBytes) throw Object.assign(new Error(),{status:413});
     chunks.push(x);
   }
   try {return JSON.parse(Buffer.concat(chunks));} catch {throw Object.assign(new Error(),{status:400});}
@@ -181,9 +201,6 @@ function createAuthRateLimiter(maxFailures, windowMs) {
         rec.count += 1;
       }
     },
-    recordSuccess(ip) {
-      failures.delete(ip);
-    },
   };
 }
 
@@ -197,6 +214,7 @@ export async function receiver({
   exportDir,
   targetLabel,
   minFreeBytes=DEFAULT_MIN_FREE_BYTES,
+  trustLoopbackProxy=false,
   authMaxFailures=DEFAULT_AUTH_MAX_FAILURES,
   authWindowMs=DEFAULT_AUTH_WINDOW_MS,
 }) {
@@ -250,6 +268,15 @@ export async function receiver({
     const present=await verifyIndexedResource(catalog.originals,catalog.primaryDev,pair.original,resource);
     const backed=present && await verifyIndexedResource(catalog.copies,catalog.backupDev,pair.backup,resource);
     return {present,backed,sourcePath:present ? join(catalog.originals,pair.original) : null};
+  }
+
+  async function existingPrecheck(resource) {
+    if (!catalog) return {present:false,backed:false};
+    const pair=await indexedPair(catalog.index,resource.sha256);
+    if (!pair || typeof pair!=='object') return {present:false,backed:false};
+    const present=await precheckIndexedResource(catalog.originals,catalog.primaryDev,pair.original,resource);
+    const backed=present && await precheckIndexedResource(catalog.copies,catalog.backupDev,pair.backup,resource);
+    return {present,backed};
   }
 
   async function checkSpace(dir, neededBytes = 0) {
@@ -349,6 +376,44 @@ export async function receiver({
     return output;
   }
 
+  // Lightweight stat-only precheck for preview UI. Never hashes bytes and never
+  // grants cleanupEligible or backupVerified authority.
+  async function precheckResource(resource) {
+    const {sha256, bytes} = resource;
+    const present = await statFile(join(objects, sha256), bytes, ps.dev);
+    const backed = present && await statFile(join(backupObjects, sha256), bytes, bs.dev);
+    const prior = backed ? {present:false, backed:false} : await existingPrecheck(resource);
+    return {present:present || prior.present, backed:backed || prior.backed};
+  }
+
+  async function precheckBatch(batch) {
+    const checks = new Map();
+    const output = new Array(batch.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < batch.length) {
+        const index = next++;
+        const {resources} = batch[index];
+        const items = [];
+        for (const resource of resources) {
+          const {sha256, bytes, role} = resource;
+          const key = sha256 + ':' + bytes;
+          if (!checks.has(key)) checks.set(key, precheckResource(resource));
+          const {present, backed} = await checks.get(key);
+          items.push({sha256, role, present, backed});
+        }
+        const complete = items.every(x => x.present);
+        const backupPresent = complete && items.every(x => x.backed);
+        output[index] = {
+          items, complete, backupPresent, syntheticOnly,
+          cleanupRoleEligible: !syntheticOnly && isCleanupEligibleRoleSet(resources),
+        };
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(batch.length, 6)}, worker));
+    return output;
+  }
+
   // Indexes within one file may transfer in parallel. Never merge, reset or
   // cancel the same session while one of its parts is still being written.
   const changing = new Set();
@@ -378,8 +443,13 @@ export async function receiver({
   if (secret===token) throw new Error('Receiver and pairing credentials must be independent');
   const devices=await openDevices(p,secret);
   const server=createServer(async (req,res)=>{
-    const ip = req.socket?.remoteAddress || 'unknown';
-    if (limiter.isBlocked(ip)) {
+    const peer = req.socket?.remoteAddress || 'unknown';
+    const forwarded = trustLoopbackProxy && ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer)
+      ? String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim() : '';
+    const ip = isIP(forwarded) ? forwarded : peer;
+    // With no trusted client address the peer may represent every family device.
+    // Keep the failure budget but never lock a valid credential out of a shared peer.
+    if (isIP(forwarded) && limiter.isBlocked(ip)) {
       req.resume();
       return json(res, 429, {error: 'too_many_requests'});
     }
@@ -389,11 +459,14 @@ export async function receiver({
     try { if (!master && devices) device=devices.authenticate(req.headers.authorization); }
     catch { req.resume(); return json(res,503,{error:'devices_unavailable'}); }
     if (!master && !device) {
+      if (limiter.isBlocked(ip)) {
+        req.resume();
+        return json(res,429,{error:'too_many_requests'});
+      }
       limiter.recordFailure(ip);
       req.resume();
       return json(res,401,{error:'unauthorized'});
     }
-    limiter.recordSuccess(ip);
 
     if (jobs>=8) {req.resume(); return json(res,503,{error:'busy'});}
     jobs++;
@@ -401,6 +474,10 @@ export async function receiver({
     try {
       const url=new URL(req.url,'http://localhost');
 
+      if (!master && (url.pathname==='/v1/devices' || url.pathname==='/v1/devices/revoke')) {
+        req.resume();
+        return json(res,403,{error:'master_required'});
+      }
       if (devices && req.method==='GET' && url.pathname==='/v1/devices') {
         res.setHeader('Cache-Control','private, no-store');
         return json(res,200,{current:device??null,devices:devices.list()});
@@ -429,8 +506,10 @@ export async function receiver({
           minFreeBytes,
           serverId:receipts.serverId,
           targetId:receipts.targetId,
-          devicesSupported:Boolean(devices),
+          devicesSupported:master && Boolean(devices),
           verifyBatchSupported:true,
+          precheckSupported:true,
+          receiptBatchSupported:true,
           chunkHashSupported:true,
           receiptSupported:true,
           maxResourceBytes:MAX,
@@ -461,6 +540,15 @@ export async function receiver({
             batch.some(item => !validate(item?.resources))) return json(res,400,{error:'invalid_resources'});
         const items = await verifyBatch(batch);
         return json(res,200,batched ? {items} : items[0]);
+      }
+
+      if (req.method==='POST' && url.pathname==='/v1/verify/precheck') {
+        const body = await readJSON(req, 256 * 1024);
+        const batch = body?.items;
+        if (!Array.isArray(batch) || !batch.length || batch.length > 100 ||
+            batch.some(item => !validate(item?.resources))) return json(res,400,{error:'invalid_resources'});
+        const items = await precheckBatch(batch);
+        return json(res,200,{previewOnly:true, items});
       }
 
       // Chunked upload init / resume: POST /v1/uploads
@@ -696,6 +784,15 @@ export async function receiver({
         const receipt = await receipts.get(receiptMatch[1]);
         return receipt ? json(res,200,receipt) : json(res,404,{error:'unknown_receipt'});
       }
+      if (req.method === 'POST' && url.pathname === '/v1/receipts/batch') {
+        const body = await readJSON(req, 256 * 1024);
+        const ids = body?.ids;
+        if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+            ids.some(id => typeof id !== 'string' || !HASH.test(id))) {
+          return json(res,400,{error:'invalid_receipt_ids'});
+        }
+        return json(res,200,{receipts: await receipts.getBatch(ids)});
+      }
       if (req.method==='POST' && url.pathname==='/v1/items/commit') {
         const body = await readJSON(req);
         if (!validate(body?.resources) ||
@@ -734,6 +831,6 @@ if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1]))
     throw new Error('All catalog settings are required together');
   const existing=index ? {index,originals,backups} : undefined;
   const exportDir=process.env.LUMINA_TRANSFER_EXPORT_DIR || undefined;
-  const server=await receiver({primary:root,backup,existing,exportDir,targetLabel:process.env.LUMINA_TRANSFER_TARGET_ID,pairingKey:process.env.LUMINA_TRANSFER_PAIRING_KEY,token:process.env.LUMINA_TRANSFER_TOKEN});
+  const server=await receiver({primary:root,backup,trustLoopbackProxy:process.env.LUMINA_TRANSFER_TRUST_PROXY==="1",existing,exportDir,targetLabel:process.env.LUMINA_TRANSFER_TARGET_ID,pairingKey:process.env.LUMINA_TRANSFER_PAIRING_KEY,token:process.env.LUMINA_TRANSFER_TOKEN});
   server.listen(Number(process.env.PORT||18370),'127.0.0.1',()=>console.log('Listening on loopback; use an authenticated trusted HTTPS reverse proxy for device access'));
 }

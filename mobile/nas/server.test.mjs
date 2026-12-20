@@ -181,7 +181,16 @@ test('status endpoint, disk space 507 guard, and auth 429 rate limiting',async(t
   for (let i=0;i<3;i++) {
     assert.equal((await fetch(base+'/v1/status',{headers:{Authorization:'Bearer wrong-token'}})).status,401);
   }
-  assert.equal((await fetch(base+'/v1/status',{headers:{Authorization:'Bearer '+token}})).status,429);
+  assert.equal((await fetch(base+'/v1/status',{headers:{Authorization:'Bearer '+token}})).status,200);
+  assert.equal((await fetch(base+'/v1/status',{headers:{Authorization:'Bearer wrong-token'}})).status,429);
+  const proxy=await receiver({primary:p,backup:b,token,syntheticOnly:true,trustLoopbackProxy:true,authMaxFailures:1});
+  proxy.listen(0,'127.0.0.1'); await once(proxy,'listening');
+  t.after(()=>{proxy.closeAllConnections();proxy.close();});
+  const status=(address,credential)=>fetch('http://127.0.0.1:'+proxy.address().port+'/v1/status',
+    {headers:{Authorization:'Bearer '+credential,'X-Forwarded-For':address}}).then(r=>r.status);
+  assert.equal(await status('192.0.2.1','wrong'),401);
+  assert.equal(await status('192.0.2.2',token),200);
+  assert.equal(await status('192.0.2.3, 192.0.2.1','wrong'),429);
 
   // Impossible minFreeBytes triggers 507 insufficient_storage on writes while /v1/status still works
   const tight=await receiver({primary:p,backup:b,token,syntheticOnly:true,minFreeBytes:Number.MAX_SAFE_INTEGER});
@@ -484,11 +493,15 @@ test('paired devices use independent credentials, persistent revocation and no s
   assert.equal((await send(phone.replace('iPhone','iPad'))).status,401);
   assert.equal((await send(phone)).status,200);
   assert.equal((await send(pad)).status,200);
-  const devices=await (await send(phone,'devices')).json();
-  assert.equal(devices.current,a);
+  assert.equal((await send(phone,'devices')).status,403);
+  assert.equal((await (await send(phone)).json()).devicesSupported,false);
+  const devices=await (await send(token,'devices')).json();
+  assert.equal(devices.current,null);
   assert.deepEqual(devices.devices.map(d=>d.id).sort(),[a,b]);
-  assert.equal((await send(phone,'devices/revoke',a)).status,400);
-  assert.equal((await send(phone,'devices/revoke',b)).status,200);
+  assert.equal((await send(phone,'devices/revoke',a)).status,403);
+  assert.equal((await send(phone,'devices/revoke',b)).status,403);
+  assert.equal((await send(pad)).status,200);
+  assert.equal((await send(token,'devices/revoke',b)).status,200);
   assert.equal((await send(pad)).status,401);
   await new Promise(resolve=>s.close(resolve));
   s=await start();
@@ -519,4 +532,97 @@ test('private pairing file, separate master and unsafe configuration rejection',
   await rename(file,file+'.saved');
   await symlink(file+'.saved',file);
   await assert.rejects(start);
+});
+
+test('lightweight batch precheck and batch receipt lookup advertise capabilities without granting cleanup authority', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumina-precheck-test-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const [p, b, exp, index, originals, copies] = ['inbox', 'backup', 'export', 'index', 'originals', 'copies'].map(d => join(root, d));
+  for (const dir of [p, join(b, 'objects'), exp, index, originals, copies]) await mkdir(dir, {recursive: true});
+  const s = await receiver({primary: p, backup: b, exportDir: exp, token, syntheticOnly: true, existing: {index, originals, backups: copies}});
+  s.listen(0, '127.0.0.1'); await once(s, 'listening');
+  t.after(() => { s.closeAllConnections(); s.close(); });
+  const base = 'http://127.0.0.1:' + s.address().port;
+  const headers = {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'};
+
+  const status = await (await fetch(base + '/v1/status', {headers})).json();
+  assert.equal(status.precheckSupported, true);
+  assert.equal(status.receiptBatchSupported, true);
+
+  const photo = resource(data, 'photo');
+  const clip = resource(Buffer.from('synthetic-video-payload-12345'), 'video');
+  const catPhoto = resource(Buffer.from('catalog-photo-bytes'), 'photo');
+  const missing = resource(Buffer.from('missing-bytes'), 'photo');
+
+  assert.equal((await fetch(base + '/v1/objects/' + photo.sha256, {method: 'PUT', headers: {Authorization: 'Bearer ' + token}, body: data})).status, 201);
+  assert.equal((await fetch(base + '/v1/objects/' + clip.sha256, {method: 'PUT', headers: {Authorization: 'Bearer ' + token}, body: Buffer.from('synthetic-video-payload-12345')})).status, 201);
+  // Put matching backup for photo, wrong size for clip, and catalog pair for catPhoto
+  await writeFile(join(b, 'objects', photo.sha256), data);
+  await writeFile(join(b, 'objects', clip.sha256), Buffer.from('short'));
+  await writeFile(join(originals, 'cat.heic'), Buffer.from('catalog-photo-bytes'));
+  await writeFile(join(copies, 'cat.heic'), Buffer.from('catalog-photo-bytes'));
+  await writeFile(join(index, catPhoto.sha256 + '.json'), JSON.stringify({original: 'cat.heic', backup: 'cat.heic'}));
+
+  const preRes = await fetch(base + '/v1/verify/precheck', {
+    method: 'POST', headers,
+    body: JSON.stringify({items: [{resources: [photo]}, {resources: [clip]}, {resources: [catPhoto]}, {resources: [missing]}]}),
+  });
+  assert.equal(preRes.status, 200);
+  const pre = await preRes.json();
+  assert.equal(pre.previewOnly, true);
+  assert.equal(pre.items.length, 4);
+  assert.equal(pre.items[0].complete, true);
+  assert.equal(pre.items[0].backupPresent, true);
+  assert.equal(pre.items[0].cleanupEligible, undefined);
+  assert.equal(pre.items[0].backupVerified, undefined);
+  assert.equal(pre.items[0].cleanupRoleEligible, false, 'syntheticOnly receiver keeps cleanupRoleEligible false');
+  assert.equal(pre.items[1].complete, true);
+  assert.equal(pre.items[1].backupPresent, false, 'size mismatch fails backupPresent');
+  assert.equal(pre.items[2].complete, true);
+  assert.equal(pre.items[2].backupPresent, true, 'catalog pair passes precheck');
+  assert.equal(pre.items[3].complete, false);
+  assert.equal(pre.items[3].backupPresent, false);
+
+  // Symlink redirect must be rejected by statFile
+  await unlink(join(b, 'objects', photo.sha256));
+  await symlink(join(p, 'objects', photo.sha256), join(b, 'objects', photo.sha256));
+  const symPre = await (await fetch(base + '/v1/verify/precheck', {
+    method: 'POST', headers, body: JSON.stringify({items: [{resources: [photo]}]}),
+  })).json();
+  assert.equal(symPre.items[0].complete, true);
+  assert.equal(symPre.items[0].backupPresent, false, 'symlink backup must be rejected');
+
+  // Limit and validation checks
+  const over = Array.from({length: 101}, () => ({resources: [photo]}));
+  assert.equal((await fetch(base + '/v1/verify/precheck', {method: 'POST', headers, body: JSON.stringify({items: over})})).status, 400);
+  assert.equal((await fetch(base + '/v1/verify/precheck', {method: 'POST', headers, body: JSON.stringify({items: []})})).status, 400);
+
+  // Commit two items and verify POST /v1/receipts/batch
+  const c1 = await (await fetch(base + '/v1/items/commit', {
+    method: 'POST', headers,
+    body: JSON.stringify({filename: 'IMG_1.HEIC', deviceId: 'dev-1', resources: [photo]}),
+  })).json();
+  const c2 = await (await fetch(base + '/v1/items/commit', {
+    method: 'POST', headers,
+    body: JSON.stringify({filename: 'VID_1.MOV', deviceId: 'dev-1', resources: [clip]}),
+  })).json();
+  const queueDir = join(exp, '.lumina-transfer');
+  const reqFiles = (await readdir(queueDir)).filter(f => f.endsWith('.json'));
+  for (const name of reqFiles) {
+    const reqObj = JSON.parse(await readFile(join(queueDir, name), 'utf8'));
+    if (reqObj.receiptId === c1.receiptId) {
+      await writeFile(join(queueDir, 'acks', name), JSON.stringify({requestId: reqObj.requestId, receiptId: reqObj.receiptId, ingestStatus: 'imported'}));
+    }
+  }
+  const unknownId = '0'.repeat(64);
+  const rbRes = await fetch(base + '/v1/receipts/batch', {
+    method: 'POST', headers, body: JSON.stringify({ids: [c1.receiptId, c2.receiptId, unknownId, c1.receiptId]}),
+  });
+  assert.equal(rbRes.status, 200);
+  const rb = await rbRes.json();
+  assert.equal(rb.receipts[c1.receiptId].ingestStatus, 'imported');
+  assert.equal(rb.receipts[c2.receiptId].ingestStatus, 'pending');
+  assert.equal(rb.receipts[unknownId], null);
+  assert.equal((await fetch(base + '/v1/receipts/batch', {method: 'POST', headers, body: JSON.stringify({ids: ['not-a-hash']})})).status, 400);
+  assert.equal((await fetch(base + '/v1/receipts/batch', {method: 'POST', headers, body: JSON.stringify({ids: Array.from({length: 101}, () => unknownId)})})).status, 400);
 });
