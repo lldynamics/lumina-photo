@@ -155,8 +155,34 @@ struct LocalPhoto: Identifiable, Sendable {
     var pixels = 0
     var checkedAt: Date?
     var originalBytes: Int64?
+    var originalName: String?
     var isHDR = false
     var isRAW = false
+}
+
+// PhotoKit reports removals in the old order and replacements in the new
+// order. Reuse untouched values without retrieving those PHAssets again.
+enum LocalChanges {
+    static func apply(_ source: [LocalPhoto], removed: Set<String>, updated: [Int: LocalPhoto],
+                      count: Int) -> [LocalPhoto]? {
+        guard count >= 0, updated.keys.allSatisfy({ $0 >= 0 && $0 < count }) else { return nil }
+        if removed.isEmpty, source.count == count, updated.allSatisfy({ source[$0.key].id == $0.value.id }) {
+            var result = source
+            for (index, photo) in updated { result[index] = photo }
+            return result
+        }
+        let replacements = Set(updated.values.map(\.id))
+        guard replacements.count == updated.count else { return nil }
+        let skip = removed.union(replacements)
+        var unchanged = source.lazy.filter { !skip.contains($0.id) }.makeIterator()
+        var result = [LocalPhoto]()
+        result.reserveCapacity(count)
+        for index in 0..<count {
+            guard let value = updated[index] ?? unchanged.next() else { return nil }
+            result.append(value)
+        }
+        return unchanged.next() == nil ? result : nil
+    }
 }
 
 struct GalleryItem: Identifiable, Sendable {

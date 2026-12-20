@@ -52,6 +52,17 @@ enum GalleryWorkflowFixtures {
         precondition(PhotoAvailability(lost, queue: nil, saved: false).backup.contains("原件缺失"))
         let warnings = LibraryAlerts(local: [], remote: [remote(1), remote(2, missing: true)])
         precondition(warnings.missing.map(\.id) == [2])
+        let baseline = [a.local!, b.local!, photo("keep").local!]
+        var change = b.local!
+        change.favorite.toggle()
+        let inserted = photo("inserted").local!
+        let touched = LocalChanges.apply(baseline, removed: [], updated: [1: change], count: 3)
+        precondition(touched?[1].favorite == change.favorite && touched?[2].id == "keep")
+        let moved = LocalChanges.apply(baseline, removed: [a.local!.id], updated: [2: change, 0: inserted], count: 3)
+        precondition(moved?.map(\.id) == [inserted.id, "keep", change.id])
+        precondition(LocalChanges.apply(baseline, removed: [], updated: [3: change], count: 3) == nil)
+        precondition(LocalChanges.apply(baseline, removed: [], updated: [:], count: 4) == nil)
+        precondition(LocalChanges.apply(baseline, removed: [], updated: [0: inserted, 1: inserted], count: 3) == nil)
         let rows = [a, b, photo("c"), photo("d"), photo("e", age: 1), photo("f", age: 2), photo("g", age: 2)]
         let days = TimelineDay.make(rows, calendar: calendar)
         precondition(days.map(\.range) == [0..<4, 4..<5, 5..<7])

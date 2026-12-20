@@ -231,7 +231,9 @@ struct GalleryRoot: View {
                 await store.removeExpiredProfiles()
                 store.downloads.foreground()
                 TransferAutomation.shared.foreground()
-                await refresh()
+                async let remote: Void = store.refreshRemote()
+                await store.resumeLocal(work: work, scope: scope)
+                await remote
             } else if scene == .background {
                 if store.hasUnlockedFolders {
                     Task { await store.lockAllPrivacyFolders() }
@@ -251,7 +253,7 @@ struct GalleryRoot: View {
     }
 
     private func scheduleRefresh() {
-        store.scheduleRefresh(work: work)
+        store.scheduleRefresh(work: work, receipts: true)
     }
 
     private func local(request: Bool = false) async {

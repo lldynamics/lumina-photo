@@ -7,13 +7,113 @@ private struct LocalSnapshot: Sendable {
     var albums: [AlbumLink]
     var keys: [String: LocalFingerprint]
 
+    var assets: PHFetchResult<PHAsset>
+    var rawIDs: Set<String>
+    var rawAssets: PHFetchResult<PHAsset>?
+
+    private static func describe(_ asset: PHAsset, raw rawIDs: Set<String>, index: [String: LocalFingerprint],
+                                 keys: inout [String: LocalFingerprint]) -> LocalPhoto {
+        let id = asset.localIdentifier
+        let stamp = asset.modificationDate?.timeIntervalSince1970
+        let video = asset.mediaType == .video
+        let live = asset.mediaSubtypes.contains(.photoLive)
+        var item = LocalPhoto(id: id, date: asset.creationDate ?? .distantPast, modified: stamp,
+                              video: video, live: live, duration: asset.duration, favorite: asset.isFavorite)
+        if let point = asset.location?.coordinate {
+            item.latitude = point.latitude
+            item.longitude = point.longitude
+        }
+        if #available(iOS 26, *) { item.added = asset.addedDate }
+        item.burst = asset.burstIdentifier
+        item.pixels = asset.pixelWidth * asset.pixelHeight
+        item.aspect = Double(asset.pixelWidth) / Double(max(1,asset.pixelHeight))
+        item.screenshot = asset.mediaSubtypes.contains(.photoScreenshot)
+        item.isHDR = asset.mediaSubtypes.contains(.photoHDR)
+        item.isRAW = rawIDs.contains(id)
+        if let stamp {
+            if let cached = index[id], cached.modified == stamp, cached.fromReceipt != true {
+                if !live { item.originalBytes = cached.primaryBytes }
+                keys[id] = cached
+                item.identity = cached.key
+            }
+        }
+        return item
+    }
+
+    private static func link(_ record: CachedSyncRecord, to item: inout LocalPhoto,
+                             keys: inout [String: LocalFingerprint]) {
+        let receipt = record.receipt
+        guard let stamp = item.modified, record.modificationTime == stamp else { return }
+        let key = PhotoIdentity.key(video: item.video, live: item.live, parts: receipt.parts)
+        item.identity = key
+        item.ingestFailed = receipt.ingestStatus == "failed"
+        item.uploaded = receipt.ingestStatus != "failed"
+        item.backed = LibrarySignal.receipt(receipt) == .verified
+        item.originalBytes = Int64(receipt.totalBytes)
+        item.originalName = receipt.parts.first?.filename
+        if !receipt.syntheticOnly && (!receipt.fromLocalCache || receipt.remoteChecked == true) {
+            item.checkedAt = receipt.lastVerified ?? record.syncedAt
+        }
+        if let key, let primary = receipt.parts.first {
+            keys[receipt.id] = LocalFingerprint(modified: stamp, key: key, primaryBytes: Int64(primary.bytes), fromReceipt: true)
+        } else { keys[receipt.id] = nil }
+    }
+
+    func updating(_ changes: [PHChange], transfers: TransferStore, scope: String) -> Self? {
+        guard assets.count == photos.count else { return nil }
+        var next = self
+        for change in changes {
+            if let raw = next.rawAssets, let diff = change.changeDetails(for: raw) {
+                guard diff.hasIncrementalChanges else { return nil }
+                next.rawIDs.subtract(diff.removedObjects.map(\.localIdentifier))
+                next.rawIDs.formUnion(diff.insertedObjects.map(\.localIdentifier))
+                next.rawAssets = diff.fetchResultAfterChanges
+            } else if next.rawAssets == nil,
+                      let raw = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumRAW, options: nil).firstObject {
+                let fetch = PHAsset.fetchAssets(in: raw, options: nil)
+                next.rawAssets = fetch
+                fetch.enumerateObjects { asset, _, _ in next.rawIDs.insert(asset.localIdentifier) }
+            }
+            guard let diff = change.changeDetails(for: next.assets) else { continue }
+            guard diff.hasIncrementalChanges else { return nil }
+            let after = diff.fetchResultAfterChanges
+            var targets = diff.insertedIndexes ?? IndexSet()
+            targets.formUnion(diff.changedIndexes ?? IndexSet())
+            if diff.hasMoves { diff.enumerateMoves { _, to in targets.insert(to) } }
+            guard targets.count <= 4096 else { return nil }
+            let removed = Set(diff.removedObjects.map(\.localIdentifier))
+            for id in removed { next.keys[id] = nil }
+            var updated = [Int: LocalPhoto]()
+            for i in targets {
+                guard i < after.count else { return nil }
+                let asset = after.object(at: i)
+                let id = asset.localIdentifier
+                let existing = next.keys.removeValue(forKey: id)
+                var item = Self.describe(asset, raw: next.rawIDs, index: existing.map { [id: $0] } ?? [:], keys: &next.keys)
+                if !scope.isEmpty, let record = try? transfers.cached(id, scope: scope), record.receipt.scope == scope {
+                    Self.link(record, to: &item, keys: &next.keys)
+                }
+                updated[i] = item
+            }
+            guard let patched = LocalChanges.apply(next.photos, removed: removed, updated: updated, count: after.count) else { return nil }
+            next.photos = patched
+            next.assets = after
+        }
+        let options = UploadModel.mediaFetchOptions(kind: .all, dateRange: .all)
+        options.includeAllBurstAssets = true
+        next.albums = Self.readAlbums(options)
+        return next
+    }
+
     static func read(scope: String, transfers: TransferStore, index: [String: LocalFingerprint]) -> Self {
         var keys = [String: LocalFingerprint]()
         let options = UploadModel.mediaFetchOptions(kind: .all, dateRange: .all)
         options.includeAllBurstAssets = true
         var rawIDs = Set<String>()
+        var rawResult: PHFetchResult<PHAsset>?
         if let rawAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumRAW, options: nil).firstObject {
             let rawAssets = PHAsset.fetchAssets(in: rawAlbum, options: nil)
+            rawResult = rawAssets
             rawAssets.enumerateObjects { asset, _, _ in rawIDs.insert(asset.localIdentifier) }
         }
         let assets = PHAsset.fetchAssets(with: options)
@@ -21,30 +121,8 @@ private struct LocalSnapshot: Sendable {
         var offsets = [String: Int]()
         photos.reserveCapacity(assets.count)
         assets.enumerateObjects { asset, _, _ in
-            let id = asset.localIdentifier
-            let stamp = asset.modificationDate?.timeIntervalSince1970
-            let video = asset.mediaType == .video
-            let live = asset.mediaSubtypes.contains(.photoLive)
-            var item = LocalPhoto(id: id, date: asset.creationDate ?? .distantPast, modified: stamp,
-                                  video: video, live: live, duration: asset.duration, favorite: asset.isFavorite)
-            if let point = asset.location?.coordinate {
-                item.latitude = point.latitude
-                item.longitude = point.longitude
-            }
-            if #available(iOS 26, *) { item.added = asset.addedDate }
-            item.burst = asset.burstIdentifier
-            item.pixels = asset.pixelWidth * asset.pixelHeight
-            item.aspect = Double(asset.pixelWidth) / Double(max(1,asset.pixelHeight))
-            item.screenshot = asset.mediaSubtypes.contains(.photoScreenshot)
-            item.isHDR = asset.mediaSubtypes.contains(.photoHDR)
-            item.isRAW = rawIDs.contains(id)
-            if let stamp {
-                if let cached = index[id], cached.modified == stamp {
-                    if !live { item.originalBytes = cached.primaryBytes }
-                    keys[id] = cached
-                    item.identity = cached.key
-                }
-            }
+            let item = describe(asset, raw: rawIDs, index: index, keys: &keys)
+            let id = item.id
             offsets[id] = photos.count
             photos.append(item)
         }
@@ -53,24 +131,16 @@ private struct LocalSnapshot: Sendable {
         while !scope.isEmpty, let batch = try? transfers.galleryRecords(scope: scope, after: cursor),
               let last = batch.last, last.receipt.id != cursor {
             for record in batch where record.receipt.scope == scope {
-                let receipt = record.receipt
-                guard let i = offsets[receipt.id], let stamp = photos[i].modified, record.modificationTime == stamp else { continue }
-                let key = PhotoIdentity.key(video: photos[i].video, live: photos[i].live, parts: receipt.parts)
-                photos[i].identity = key
-                photos[i].ingestFailed = receipt.ingestStatus == "failed"
-                photos[i].uploaded = receipt.ingestStatus != "failed"
-                photos[i].backed = LibrarySignal.receipt(receipt) == .verified
-                photos[i].originalBytes = Int64(receipt.totalBytes)
-                if !receipt.syntheticOnly && (!receipt.fromLocalCache || receipt.remoteChecked == true) {
-                    photos[i].checkedAt = receipt.lastVerified ?? record.syncedAt
-                }
-                if let key, let primary = receipt.parts.first {
-                    keys[receipt.id] = LocalFingerprint(modified: stamp, key: key, primaryBytes: Int64(primary.bytes), fromReceipt: true)
-                } else { keys[receipt.id] = nil }
+                guard let i = offsets[record.receipt.id] else { continue }
+                link(record, to: &photos[i], keys: &keys)
             }
             if batch.count < 512 { break }
             cursor = last.receipt.id
         }
+        return Self(photos: photos, albums: readAlbums(options), keys: keys, assets: assets, rawIDs: rawIDs, rawAssets: rawResult)
+    }
+
+    private static func readAlbums(_ options: PHFetchOptions) -> [AlbumLink] {
         // The "recent" hero already represents the accessible user library.
         let library = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumUserLibrary, options: nil).firstObject?.localIdentifier
         let saved = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumRecentlyAdded, options: nil).firstObject?.localIdentifier
@@ -99,7 +169,7 @@ private struct LocalSnapshot: Sendable {
                 albums.append(AlbumLink(id:"p"+id,title:title,count:count,symbol:kind == .album ? "photo.stack" : "sparkles.rectangle.stack",localID:id,editable:editable))
             }
         }
-        return Self(photos: photos, albums: albums, keys: keys)
+        return albums
     }
 }
 
@@ -273,6 +343,10 @@ final class GalleryStore {
         await insights.clear()
     }
     private var matchTask: Task<Void, Never>?
+    @ObservationIgnored private var snapshotBase: LocalSnapshot?
+    @ObservationIgnored private var snapshotScope: String?
+    @ObservationIgnored private var events = [PHChange]()
+    @ObservationIgnored private var receiptsChanged = false
     private var observer: PhotoLibraryObserver?
     private var changeTask: Task<Void, Never>?
     var visibleScope: UUID? { api?.session.scope }
@@ -323,16 +397,34 @@ final class GalleryStore {
         return target.stable ? target.key : ""
     }
 
-    func scheduleRefresh(work: UploadModel) {
+    func scheduleRefresh(work: UploadModel, change: PHChange? = nil, receipts: Bool = false) {
+        if let change {
+            if events.count < 32 { events.append(change) }
+            else { events.removeAll(); snapshotBase = nil }
+        }
+        if receipts { receiptsChanged = true }
         changeTask?.cancel()
         changeTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard let self, !Task.isCancelled else { return }
-            await self.refreshLocal(work: work, scope: Self.transferScope(work))
+            await self.refreshLocal(work: work, scope: Self.transferScope(work), incremental: true)
         }
     }
 
-    func refreshLocal(work: UploadModel, scope: String, request: Bool = false) async {
+    func resumeLocal(work: UploadModel, scope: String) async {
+        // Limited access may have changed even if the authorization enum did not.
+        let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard permission == .authorized, status == permission, observer != nil, localReady,
+              snapshotScope == scope, snapshotBase != nil, !receiptsChanged else {
+            await refreshLocal(work: work, scope: scope)
+            return
+        }
+        if !events.isEmpty && !loadingLocal {
+            await refreshLocal(work: work, scope: scope, incremental: true)
+        }
+    }
+
+    func refreshLocal(work: UploadModel, scope: String, request: Bool = false, incremental: Bool = false) async {
         localVersion += 1
         let current = localVersion
         if request { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
@@ -348,6 +440,7 @@ final class GalleryStore {
             localReady = true
             matchTask?.cancel()
             observer = nil
+            events.removeAll(); snapshotBase = nil; snapshotScope = nil; receiptsChanged = false
             local = []; localAlbums = []; keys = [:]; loadingLocal = false
             alerts.ingest = []
             work.albums = []; work.allLibraryCount = 0
@@ -358,20 +451,31 @@ final class GalleryStore {
             return
         }
         if observer == nil {
-            observer = PhotoLibraryObserver { [weak self] in self?.scheduleRefresh(work: work) }
+            observer = PhotoLibraryObserver { [weak self] change in self?.scheduleRefresh(work: work, change: change) }
         }
         loadingLocal = true
         let transfers = work.store
-        let index = await fingerprints.read()
-        guard current == localVersion else { return }
-        let snapshot = await Task.detached(priority: .userInitiated) {
-            LocalSnapshot.read(scope: scope, transfers: transfers, index: index)
+        let changes = events
+        let canApply = incremental && !receiptsChanged && !changes.isEmpty && status == .authorized && snapshotScope == scope
+        var base = canApply ? snapshotBase : nil
+        // Fingerprints can be warmed independently of the Photos fetch result.
+        base?.photos = local
+        base?.keys = keys
+        let snapshot = await Task.detached(priority: .userInitiated) { [base, fingerprints] in
+            if let patched = base?.updating(changes, transfers: transfers, scope: scope) { return patched }
+            let index = await fingerprints.read()
+            return LocalSnapshot.read(scope: scope, transfers: transfers, index: index)
         }.value
         guard current == localVersion else { return }
+        guard !Task.isCancelled else { loadingLocal = false; return }
         if PHPhotoLibrary.authorizationStatus(for: .readWrite) != status {
             await refreshLocal(work: work, scope: scope)
             return
         }
+        events.removeFirst(min(changes.count, events.count))
+        receiptsChanged = false
+        snapshotBase = snapshot
+        snapshotScope = scope
         localReady = true
         localGeneration += 1
         local = snapshot.photos
@@ -842,14 +946,14 @@ final class GalleryStore {
 }
 
 private final class PhotoLibraryObserver: NSObject, PHPhotoLibraryChangeObserver {
-    let changed: @MainActor @Sendable () -> Void
-    init(changed: @escaping @MainActor @Sendable () -> Void) {
+    let changed: @MainActor @Sendable (PHChange) -> Void
+    init(changed: @escaping @MainActor @Sendable (PHChange) -> Void) {
         self.changed = changed
         super.init()
         PHPhotoLibrary.shared().register(self)
     }
     deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
     func photoLibraryDidChange(_ changeInstance: PHChange) {
-        Task { @MainActor [changed] in changed() }
+        Task { @MainActor [changed] in changed(changeInstance) }
     }
 }
