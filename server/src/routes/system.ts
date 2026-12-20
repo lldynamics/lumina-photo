@@ -6,7 +6,7 @@ import type { ServerResponse } from 'node:http';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
-import type { AppConfig } from '../config.js';
+import { runtimeDir, type AppConfig } from '../config.js';
 import { getLibraryStats } from '../db/queries.js';
 import { computeDirectorySize } from '../media/folderAlbums.js';
 import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
@@ -20,9 +20,6 @@ import { createUpdateChecker, UpdateCheckError } from '../services/softwareUpdat
 import type { ClearCacheResult, ClearCacheTarget, DirBrowseEntry, DirBrowseResponse, ScanProgressEvent, SystemDiagnostics } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { openSseStream } from './routeUtils.js';
-import { fileURLToPath } from 'node:url';
-
-const __sysRoutesDir = path.dirname(fileURLToPath(import.meta.url));
 
 function isRunningInContainer(): boolean {
   if (process.platform !== 'linux') return false;
@@ -71,7 +68,7 @@ async function purgeCacheDirectoryFiles(rootDir: string): Promise<{ freedBytes: 
 
 function readBuildRevision() {
   try {
-    const candidate = path.resolve(__sysRoutesDir, '../build-info.json');
+    const candidate = path.resolve(runtimeDir, 'build-info.json');
     const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
     return {
       commit: typeof parsed.commit === 'string' && parsed.commit.trim() ? parsed.commit.trim() : null,

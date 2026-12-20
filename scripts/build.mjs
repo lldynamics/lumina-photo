@@ -14,7 +14,7 @@ const stampName = '.lumina-build.json';
 const projects = ['server', 'web'];
 const inputs = [
   'package.json', 'scripts/build.mjs', 'scripts/check-runtime.mjs', 'scripts/run-child.mjs', 'server/package.json', 'server/package-lock.json',
-  'server/tsconfig.json', 'server/src', 'web/package.json', 'web/package-lock.json',
+  'index.ts', 'shared', 'server/tsconfig.json', 'server/src', 'web/package.json', 'web/package-lock.json',
   'web/tsconfig.json', 'web/vite.config.ts', 'web/index.html', 'web/src', 'web/public',
 ];
 

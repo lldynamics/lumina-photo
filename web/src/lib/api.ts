@@ -1,5 +1,5 @@
 import { galleryFetch, sessionProof, transferDevice } from './gallerySession';
-import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary } from '../../../server/src/timelineBinary';
+import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary } from '../../../shared/timelineBinary';
 import type {
   AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
   BackupSummaryResponse, BatchActionRequest, BatchActionResult, BatchDateRequest, ChunkedUploadInitResponse,

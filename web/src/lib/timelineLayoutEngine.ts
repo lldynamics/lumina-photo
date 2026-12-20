@@ -2,7 +2,7 @@ import {
   clampAspectRatio,
   dequantizeAspectRatio,
   quantizeAspectRatio,
-} from '../../../server/src/timelineBinary';
+} from '../../../shared/timelineBinary';
 import type { JustifiedLayoutResult } from './justifiedLayout';
 import type {
   MediaItem,

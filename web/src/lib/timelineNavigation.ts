@@ -1,4 +1,4 @@
-import { parsePeriodKey } from '../../../server/src/dateEstimate';
+import { parsePeriodKey } from '../../../shared/dateEstimate';
 import { formatMonthLabel } from './format';
 import type {
   BucketLayoutSpan,

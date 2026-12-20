@@ -1,4 +1,4 @@
-export type * from '../../../server/src/types';
+export type * from '../../../shared/types';
 
 export type NavSection =
   | 'all'

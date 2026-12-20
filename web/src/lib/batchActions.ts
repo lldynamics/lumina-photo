@@ -1,4 +1,4 @@
-import { compareDuplicateCandidates } from '../../../server/src/duplicateOrder';
+import { compareDuplicateCandidates } from '../../../shared/duplicateOrder';
 import type { DuplicateGroup, MediaItem, SemanticSearchResponse } from './types';
 
 export function updateDuplicateOrder(groups: DuplicateGroup[], id: number, patch: Partial<MediaItem>) {

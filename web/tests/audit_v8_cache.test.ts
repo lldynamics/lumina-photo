@@ -7,7 +7,7 @@ import { clearThumbHashCache, decodeThumbHashUrl } from '../src/lib/thumbhash';
 import { createIndexedDbThumbStore } from '../src/lib/persistentThumbStore';
 import { getUserPermissions } from '../src/lib/permissions';
 import { api } from '../src/lib/api';
-import { encodeThumbBatchBinary } from '../../server/src/timelineBinary';
+import { encodeThumbBatchBinary } from '../../shared/timelineBinary';
 import { resolveRecentFolders } from '../src/lib/mobileOrganize';
 
 const item = (id: number, mtimeMs = 100) => ({ id, mtimeMs, timelineIndex: 0 });

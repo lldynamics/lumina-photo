@@ -1,4 +1,4 @@
-import type { DecodedThumbBatchItem } from '../../../server/src/timelineBinary';
+import type { DecodedThumbBatchItem } from '../../../shared/timelineBinary';
 import { api } from './api';
 import {
   createIndexedDbThumbStore,

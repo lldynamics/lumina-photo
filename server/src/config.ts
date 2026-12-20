@@ -5,7 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLoopbackAddress } from './services/cryptoAuth.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Build output mirrors the shared package and server source tree under dist.
+const sourceDir = path.dirname(fileURLToPath(import.meta.url));
+export const runtimeDir = import.meta.url.endsWith('.ts') ? sourceDir : path.resolve(sourceDir, '../..');
+const __dirname = runtimeDir;
 const versionFile = [path.join(__dirname, 'build-info.json'), path.resolve(__dirname, '../../package.json'),
   path.resolve(__dirname, '../package.json')].find(file => fs.existsSync(file));
 const appVersion: string = versionFile ? JSON.parse(fs.readFileSync(versionFile, 'utf8')).version : 'unknown';

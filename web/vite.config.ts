@@ -6,6 +6,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
+    fs: { allow: ['.', '../shared'] },
     proxy: {
       '/api': {
         target: process.env.LUMINA_API_TARGET ?? 'http://127.0.0.1:3840',

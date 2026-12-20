@@ -1,5 +1,5 @@
 import { galleryReadUrl } from './gallerySession';
-import { describePeriod, parsePeriodKey } from '../../../server/src/dateEstimate';
+import { describePeriod, parsePeriodKey } from '../../../shared/dateEstimate';
 import type { BatchActionResult, MediaItem, TrashRestoreIssue } from './types';
 
 export function formatTrashRestoreResult({ affected, restoreIssues }: BatchActionResult): string {

@@ -1,5 +1,5 @@
 import type { CapturePeriod, HistoricalDatePatch, MediaDetail } from './types';
-import { validateHistoricalDate } from '../../../server/src/dateEstimate';
+import { validateHistoricalDate } from '../../../shared/dateEstimate';
 
 export interface HistoricalDateDraft {
   mode: 'year' | 'range' | 'season' | 'clear' | 'scan';

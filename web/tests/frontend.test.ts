@@ -1,4 +1,4 @@
-import { selectionBatch } from '../../server/src/exportSelection.ts';
+import { selectionBatch } from '../../shared/exportSelection.ts';
 import { timelineGroupKey } from '../src/lib/timelineLayoutEngine.ts';
 import { intersectToolbarFilter } from '../src/lib/timelineFilter.ts';
 import { buildFilterQuery } from '../src/lib/api.ts';

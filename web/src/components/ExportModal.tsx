@@ -1,4 +1,4 @@
-import { localBatchDirectory, localExportDestination, selectionBatch } from '../../../server/src/exportSelection';
+import { localBatchDirectory, localExportDestination, selectionBatch } from '../../../shared/exportSelection';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Download, FolderOutput, Package } from 'lucide-react';
 import { useAsyncAction, useHostDirBrowser } from '../hooks/useAsync';

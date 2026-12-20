@@ -1,4 +1,4 @@
-import { parsePeriodKey } from '../../../server/src/dateEstimate';
+import { parsePeriodKey } from '../../../shared/dateEstimate';
 import type { MediaFilterParams, MediaType } from './types';
 
 export interface Capacity { total: number | null; free: number | null }

@@ -71,7 +71,7 @@ it('keeps the app, server, web and lockfile versions in sync', () => {
 
 function copyFixtureProject(destination: string): void {
   for (const relative of [
-    'package.json', 'start-mac.command', 'scripts', 'desktop/macos', 'desktop/linux',
+    'package.json', 'index.ts', 'shared', 'start-mac.command', 'scripts', 'desktop/macos', 'desktop/linux',
     'server/package.json', 'server/package-lock.json', 'server/tsconfig.json', 'server/src',
     'web/package.json', 'web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts',
     'web/index.html', 'web/src', 'web/public',

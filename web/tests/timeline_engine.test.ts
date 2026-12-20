@@ -6,7 +6,7 @@ import {
   encodeThumbBatchBinary,
   encodeTimelineSkeletonBinary,
   quantizeAspectRatio,
-} from '../../server/src/timelineBinary.ts';
+} from '../../shared/timelineBinary.ts';
 import { computeJustifiedLayout } from '../src/lib/justifiedLayout.ts';
 import { formatMonthLabel } from '../src/lib/format.ts';
 import { normalizeUserPreferences } from '../src/lib/preferences.ts';

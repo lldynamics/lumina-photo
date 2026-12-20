@@ -53,7 +53,7 @@ export function isPreviewableImageFile(file: File): boolean {
   return file.type.startsWith('image/') && !/heic|heif|tiff|dng|raw|x-/i.test(file.type);
 }
 
-export { uploadSourceDirectory as extractRelativeDir, INVALID_UPLOAD_DIRECTORY } from '../../../server/src/uploadDirectory';
+export { uploadSourceDirectory as extractRelativeDir, INVALID_UPLOAD_DIRECTORY } from '../../../shared/uploadDirectory';
 
 export function fileIdentitySignature(file: File, keyFn: (f: File) => string = sourceKey): string {
   return `${keyFn(file)}\0${file.size}\0${file.lastModified}`;

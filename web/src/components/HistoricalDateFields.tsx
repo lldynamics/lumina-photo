@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { describePeriod, seasonNames } from '../../../server/src/dateEstimate';
+import { describePeriod, seasonNames } from '../../../shared/dateEstimate';
 import { formatFullDateTime } from '../lib/format';
 import { historicalDateDraft, historicalDatePatch, type HistoricalDateDraft } from '../lib/historicalDates';
 import type { CapturePeriod, HistoricalDatePatch, MediaDetail } from '../lib/types';

@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import {
   quantizeAspectRatio,
   type DecodedThumbBatchItem,
-} from '../../server/src/timelineBinary.ts';
+} from '../../shared/timelineBinary.ts';
 import type { TimelineSkeletonData } from '../src/lib/types.ts';
 import { mediaVideoUrl } from '../src/lib/format.ts';
 import { batchCatalogChange, catalogResources, type CatalogResource } from '../src/lib/catalogRefresh.ts';

@@ -10,6 +10,8 @@ COPY web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts
 
 RUN FFMPEG_BIN=/bin/true npm --prefix server ci && npm --prefix web ci
 
+COPY index.ts ./
+COPY shared ./shared
 COPY server/src ./server/src
 COPY web/src ./web/src
 COPY web/public ./web/public
