@@ -5,7 +5,7 @@ import type { ImportResult } from './types.js';
 
 interface Entry {
   source: 'iphone' | 'inbox' | 'web' | 'local';
-  status: 'success' | 'partial' | 'failed';
+  status: 'success' | 'partial' | 'failed' | 'cancelled';
   importedCount: number;
   duplicateCount: number;
   errorCount: number;
@@ -52,14 +52,18 @@ export function recordTransfer(db: DatabaseSync, entry: Entry): void {
   }
 }
 
-export function recordImportResult(db: DatabaseSync, req: FastifyRequest, result: ImportResult, source: 'web' | 'local'): void {
+export function recordImportResult(
+  db: DatabaseSync, req: FastifyRequest,
+  result: Pick<ImportResult, 'importedCount' | 'duplicateCount' | 'errorCount' | 'importedBytes'>,
+  source: 'web' | 'local', outcome?: 'cancelled' | 'failed',
+): void {
   const user = getRequestAuth(req)?.currentUser;
   const id = String(req.headers['x-lumina-device'] ?? '');
   const deviceId = /^[a-f0-9-]{36}$/i.test(id) ? id : 'browser';
   recordTransfer(db, {
     source, deviceId, deviceName: deviceId === 'browser' ? '浏览器' : '浏览器 · ' + deviceId.slice(0, 6),
     userId: user?.id, userName: user?.username,
-    status: result.errorCount ? result.importedCount || result.duplicateCount ? 'partial' : 'failed' : 'success',
+    status: outcome ?? (result.errorCount ? result.importedCount || result.duplicateCount ? 'partial' : 'failed' : 'success'),
     importedCount: result.importedCount, duplicateCount: result.duplicateCount,
     errorCount: result.errorCount, bytes: result.importedBytes,
   });
@@ -89,13 +93,37 @@ export function registerTransferHistory(app: FastifyInstance, db: DatabaseSync):
     if (q.source) { clauses.push('source = ?'); values.push(label(q.source)); }
     if (q.device) { clauses.push('device_id = ?'); values.push(label(q.device)); }
     if (admin && q.user) { clauses.push('user_name = ?'); values.push(label(q.user)); }
+    if (q.status) {
+      if (!['success', 'partial', 'failed', 'cancelled'].includes(q.status)) {
+        return reply.code(400).send({ error: '无效的传输状态筛选条件' });
+      }
+      clauses.push('status = ?');
+      values.push(q.status);
+    }
+    if (q.backup) {
+      if (q.backup === 'verified') {
+        clauses.push('backup_verified = 1');
+      } else if (q.backup === 'unverified') {
+        clauses.push("source = 'iphone' AND status = 'success' AND COALESCE(backup_verified, 0) = 0");
+      } else {
+        return reply.code(400).send({ error: '无效的独立备份筛选条件' });
+      }
+    }
     const where = clauses.join(' AND ');
     const devices = admin && !q.before ? db.prepare(`SELECT latest.device_id AS deviceId, latest.device_name AS deviceName,
-      summary.lastSeen, summary.lastSuccess, summary.lastBackup, summary.errors FROM (
+      summary.lastSeen, summary.lastSuccess, summary.lastBackup, summary.errors,
+      summary.imported, summary.duplicates, summary.bytes,
+      summary.verifiedCount, summary.unverifiedCount FROM (
         SELECT MAX(id) AS latestId, MAX(recorded_at) AS lastSeen,
           MAX(CASE WHEN status='success' THEN recorded_at END) AS lastSuccess,
           MAX(CASE WHEN backup_verified=1 THEN recorded_at END) AS lastBackup,
-          SUM(errors) AS errors FROM transfer_history WHERE ${where}
+          SUM(errors) AS errors,
+          SUM(imported) AS imported,
+          SUM(duplicates) AS duplicates,
+          SUM(bytes) AS bytes,
+          SUM(CASE WHEN backup_verified=1 THEN 1 ELSE 0 END) AS verifiedCount,
+          SUM(CASE WHEN source='iphone' AND status='success' AND COALESCE(backup_verified,0)=0 THEN 1 ELSE 0 END) AS unverifiedCount
+        FROM transfer_history WHERE ${where}
         GROUP BY device_id ORDER BY lastSeen DESC, latestId DESC LIMIT 100
       ) summary JOIN transfer_history latest ON latest.id=summary.latestId
       ORDER BY summary.lastSeen DESC, summary.latestId DESC`).all(...values) : [];

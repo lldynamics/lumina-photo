@@ -95,6 +95,7 @@ export async function discoverUnitsInDirectory(
   rootDir: string,
   source?: ImportSource,
   deferUnpaired?: (candidate: StagedMediaUnit) => Promise<boolean>,
+  pairingGroup?: (rel: string) => string | null | undefined,
 ) {
   const rootResolved = path.resolve(rootDir);
   const byDir = new Map<
@@ -184,9 +185,14 @@ export async function discoverUnitsInDirectory(
   for (const filesInDir of byDir.values()) {
     const byStem = new Map<string, typeof filesInDir>();
     for (const f of filesInDir) {
-      const list = byStem.get(f.stemLower) ?? [];
+      // A manifest can explicitly pair a still/movie or declare a standalone
+      // resource (null). Only ordinary files fall back to a shared stem.
+      const declared = pairingGroup?.(f.relPath);
+      if (declared === null) continue;
+      const key = declared === undefined ? 'stem:' + f.stemLower : 'manifest:' + declared;
+      const list = byStem.get(key) ?? [];
       list.push(f);
-      byStem.set(f.stemLower, list);
+      byStem.set(key, list);
     }
     const consumed = new Set<string>();
     for (const group of byStem.values()) {
@@ -764,6 +770,7 @@ export async function executeLocalImport(
     onProgress?: (progress: LocalImportProgressSnapshot) => void;
     prepareUnit?: (unit: StagedMediaUnit) => Promise<'move' | 'copy' | 'skip'>;
     deferUnpaired?: (candidate: StagedMediaUnit) => Promise<boolean>;
+    pairingGroup?: (rel: string) => string | null | undefined;
     completeCopiedPair?: (unit: StagedMediaUnit, root: string, folder: string, check: () => void) => Promise<boolean>;
     onUnitCommitting?: (unit: StagedMediaUnit, mediaId: number, duplicate: boolean, bytes: number, contentKey: string) => void;
     onUnitImported?: (relPath: string, mediaId: number, duplicate: boolean, bytes: number, contentKey?: string) => void;
@@ -800,7 +807,7 @@ export async function executeLocalImport(
   if (!isPathWithinAllowedRoots(source.root, cfg.allowedRoots)) throw new FolderOperationError('来源目录已变化', 403);
   assertNotOverlappingRegisteredLibraries(db, source.root, '本地导入来源目录');
   opts.signal?.throwIfAborted();
-  const discoveredAll = await discoverUnitsInDirectory(sourcePath, source, opts.deferUnpaired);
+  const discoveredAll = await discoverUnitsInDirectory(sourcePath, source, opts.deferUnpaired, opts.pairingGroup);
   const { unsupportedCount, unsupportedFiles, errors } = discoveredAll;
   const units = opts.excludeRelPaths?.size
     ? discoveredAll.units.filter((u) => !opts.excludeRelPaths!.has(u.relPath) && !(u.liveRelPath && opts.excludeRelPaths!.has(u.liveRelPath)))
@@ -834,6 +841,7 @@ export async function executeLocalImport(
     for (const discovered of units) {
       if (opts.signal?.aborted) break;
       if (await diskSpace(cfg).check() === 'blocked') throw new FolderOperationError(DISK_MESSAGE, 507);
+      if (opts.signal?.aborted) break;
       emitProgress(discovered.relPath, 'importing');
       let pinned: Awaited<ReturnType<typeof bindUnit>> | undefined;
       let release: (() => void) | undefined;

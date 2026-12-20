@@ -15,8 +15,7 @@ if (!process.argv[2]) throw new Error('Pass the local photo/server directory');
 const project = resolve(process.argv[2]);
 const local = createRequire(join(project,'package.json'));
 const sharp = local('sharp');
-const {register} = local('tsx/esm/api');
-const unregister = register();
+await import(pathToFileURL(local.resolve('tsx/esm')).href);
 const src = name => import(pathToFileURL(join(project,'src',name+'.ts')).href);
 const {createConfig,ensureDataDirs} = await src('config');
 const {openDatabase} = await src('db/connection');
@@ -96,6 +95,5 @@ try {
   await scanner?.stopAll();
   db?.close();
   await exiftool.end();
-  await unregister();
   await rm(root,{recursive:true,force:true});
 }

@@ -9,6 +9,7 @@ import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
 import { verifyDuplicateGroupsInLibrary } from '../src/media/dedup.js';
+import { isCaseInsensitiveDirectory } from '../src/media/folderPrivacy.js';
 import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../src/media/hash.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
 import { exiftool } from '../src/media/metadata.js';
@@ -55,6 +56,104 @@ async function fixture(t: TestContext) {
   return {db,cfg,manager,lib,identity,photo,record,afterWalk};
 }
 
+test('startup, nested watch pauses and cooldown catch up without a subsequent filesystem event', async t => {
+  const {db,manager,photo,cfg} = await fixture(t);
+  cfg.scanIntervalMin = 0;
+  const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  const files = () => db.prepare('SELECT rel_path FROM media ORDER BY rel_path').all().map(r => r.rel_path);
+  const waitFor = async (expected:string[]) => {
+    const deadline = Date.now() + 12000;
+    while (files().length < expected.length && Date.now() < deadline) await delay(50);
+    assert.deepEqual(files(), expected);
+  };
+  await photo('offline.jpg','navy');
+  manager.startWatchers();
+  await waitFor(['offline.jpg']);
+  assert.deepEqual(manager.getState().watchWarnings,[]);
+  await manager.withWatchSuppressed([1], async () => {
+    await manager.withWatchSuppressed([1], async () => {
+      await photo('during.jpg','red');
+    }, 0);
+    await delay(3200);
+    assert.deepEqual(files(),['offline.jpg']);
+  }, 2200);
+  await photo('cooldown.jpg','green');
+  await waitFor(['cooldown.jpg','during.jpg','offline.jpg']);
+  await manager.withWatchSuppressed([1], async () => {
+    await photo('detached.jpg','blue');
+    await manager.unwatchLibrary(1);
+  }, 0);
+  await delay(100);
+  assert.deepEqual(files(),['cooldown.jpg','during.jpg','offline.jpg']);
+});
+
+test('case-only ghost is marked, then pruned only after a second confirmed scan', async t => {
+  const {db,manager,lib,photo,record} = await fixture(t);
+  await photo('a.jpg','blue');
+  if (!isCaseInsensitiveDirectory(lib)) return t.skip('case-sensitive volume');
+  await record(1,'A.JPG');
+  await record(2,'a.jpg');
+  const expected = await readFile(path.join(lib,'a.jpg'));
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.ok(db.prepare('SELECT missing_since FROM media WHERE id=1').get()?.missing_since);
+  assert.equal(db.prepare('SELECT missing_since FROM media WHERE id=2').get()?.missing_since,null);
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.equal(db.prepare('SELECT 1 FROM media WHERE id=1').get(),undefined);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media').get()?.n,1);
+  assert.deepEqual(await readFile(path.join(lib,'a.jpg')),expected);
+});
+
+for (const inactive of [false,true]) test('reconnect uses live samples and tolerates an external edit with a strong majority '+inactive, async t => {
+  const {db,manager,lib,identity,photo,record} = await fixture(t);
+  for (const [i,color] of ['blue','red','green','teal'].entries()) {
+    await photo(i+'.jpg',color);
+    await record(40+i,i+'.jpg');
+  }
+  if (inactive) {
+    for (let i=1; i<=32; i++) {
+      await record(i,'0.jpg','old-' + i + '.jpg');
+      db.prepare("UPDATE media SET rel_path=?, deleted_at=?, missing_since=? WHERE id=?")
+        .run('stale-'+i+'.jpg',i%2?'old':null,i%2?null:'old',i);
+    }
+  }
+  await photo('0.jpg','gold');
+  db.prepare("UPDATE libraries SET root_identity=?").run('mount-old:'+identity.split(':')[1]);
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.equal(db.prepare('SELECT root_identity FROM libraries').get()?.root_identity,identity);
+  assert.equal(db.prepare("SELECT indexed_file_revision FROM media WHERE id=40").get()?.indexed_file_revision,
+    fileRevision(await stat(path.join(lib,'0.jpg'),{bigint:true})));
+  if (inactive) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media WHERE id<=32').get()?.n,32);
+});
+
+test('a concurrent import owns its path and the rest of the scan is committed', async t => {
+  const {db,manager,photo,afterWalk} = await fixture(t);
+  await photo('imported.jpg','blue');
+  await photo('sibling.jpg','red');
+  afterWalk(() => db.exec(`INSERT INTO media (id,library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+    taken_at,taken_at_ts,day_bucket,month_bucket,created_at,updated_at,notes)
+    VALUES (71,1,'imported.jpg','imported.jpg','jpg','photo','image/jpeg',1,1,'2026',1,'2026-01-01','2026-01','now','now','import')`));
+  await manager.queueLibraryScan(1);
+  assert.equal(db.prepare('SELECT notes FROM media WHERE id=71').get()?.notes,'import');
+  assert.ok(db.prepare("SELECT id FROM media WHERE rel_path='sibling.jpg'").get());
+});
+
+for (const trash of [true,false]) test('stale extraction preserves later changes including OCR, trashed '+trash, async t => {
+  const {db,manager,photo,record,afterWalk} = await fixture(t);
+  await photo('changed.jpg','blue');
+  await record(1,'changed.jpg');
+  const revision = db.prepare('SELECT indexed_file_revision FROM media WHERE id=1').get()?.indexed_file_revision;
+  await photo('changed.jpg','yellow');
+  afterWalk(() => {
+    db.prepare("UPDATE media SET deleted_at=?, updated_at='new' WHERE id=1").run(trash?'new':null);
+    db.exec("INSERT INTO media_ai_state(media_id,ocr_done,ocr_text,updated_at) VALUES (1,1,'saved','new')");
+  });
+  await manager.queueLibraryScan(1);
+  const row = db.prepare('SELECT indexed_file_revision, updated_at FROM media WHERE id=1').get()!;
+  assert.equal(row.updated_at,'new');
+  assert.equal(row.indexed_file_revision,revision);
+  assert.equal(db.prepare('SELECT ocr_text FROM media_ai_state WHERE media_id=1').get()?.ocr_text,'saved');
+});
+
 test('an external rename preserves concurrent notes, favorites and the original id across later pruning', async t => {
   const {db,manager,lib,photo,record,afterWalk} = await fixture(t);
   await photo('old.jpg','green');
@@ -68,6 +167,31 @@ test('an external rename preserves concurrent notes, favorites and the original 
   }
 });
 
+test('a rename into a missing path preserves both identities and updates the extension', async t => {
+  const { db, manager, lib, photo, record } = await fixture(t);
+  await photo('first.jpg','red');
+  await record(1,'first.jpg');
+  await photo('lost.jpeg','blue');
+  await record(2,'lost.jpeg');
+  db.exec("UPDATE media SET notes='first',rating=5,is_favorite=1 WHERE id=1; UPDATE media SET notes='lost',rating=1 WHERE id=2");
+  const parked = path.join(path.dirname(lib),'offline.jpg');
+  await rename(path.join(lib,'lost.jpeg'), parked);
+  await manager.queueLibraryScan(1);
+  const missing = () => db.prepare('SELECT missing_since FROM media WHERE id=2').get()?.missing_since;
+  assert.ok(missing());
+  await rename(path.join(lib,'first.jpg'),path.join(lib,'lost.jpeg'));
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  const check = () => assert.deepEqual({...db.prepare("SELECT id,ext,notes,rating,is_favorite,missing_since FROM media WHERE rel_path='lost.jpeg'").get()},
+    {id:1,ext:'jpeg',notes:'first',rating:5,is_favorite:1,missing_since:null});
+  check();
+  assert.ok(missing());
+  await rename(parked,path.join(lib,'returned.jpg'));
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  check();
+  assert.deepEqual({...db.prepare('SELECT rel_path,notes,rating,missing_since FROM media WHERE id=2').get()},
+    {rel_path:'returned.jpg',notes:'lost',rating:1,missing_since:null});
+});
+
 test('a concurrent identity change defers a rename without inserting a second identity', async t => {
   const {db,manager,lib,photo,record,afterWalk} = await fixture(t);
   await photo('old.jpg','blue');
@@ -77,6 +201,17 @@ test('a concurrent identity change defers a rename without inserting a second id
   await manager.queueLibraryScan(1,{forcePrune:true});
   assert.deepEqual(db.prepare('SELECT id,rel_path,missing_since FROM media').all().map(row=>({...row})),
     [{id:7,rel_path:'old.jpg',missing_since:null}]);
+});
+
+test('legacy application storage protection can retry after a transient failure', async t => {
+  const {db,manager,cfg} = await fixture(t);
+  db.prepare('UPDATE libraries SET root_path=?').run(path.dirname(cfg.dataDir));
+  const target = manager as unknown as {protectLegacyStorage(): Promise<void>};
+  let attempts = 0;
+  t.mock.method(target,'protectLegacyStorage',async () => { if (++attempts===1) throw new Error('retry'); });
+  await assert.rejects(manager.initializeStoragePolicy(),/retry/);
+  await manager.initializeStoragePolicy();
+  assert.equal(attempts,2);
 });
 
 test('matching mtime and size are insufficient to reuse an old Live Photo fingerprint', async t => {

@@ -5,9 +5,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import type { AutoIngestManager } from '../media/autoIngest.js';
 import type {
-  SourceCleanupRequest,
   IngestWatcherCreateRequest,
   IngestWatcherUpdateRequest,
+  SourceCleanupRequest,
   TransferPairingRequest,
   TransferPairingResponse,
 } from '../types.js';
@@ -19,7 +19,7 @@ const TOKEN_ASCII_RE = /^[!-~]{32,256}$/;
 function validateTransferEndpoint(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512) return null;
+  if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f\\?#]/.test(raw) || !/^https:\/\//i.test(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
     if (

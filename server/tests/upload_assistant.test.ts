@@ -197,7 +197,7 @@ test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, 
   assert.equal(liveStage2.json().duplicates[0].key, 'live-open');
   assert.equal(liveStage2.json().duplicates[0].existingPath, 'open/LIVE_001.jpg');
 
-  // 2. Multipart upload with structureMode='preserve' + fileMeta JSON + traversal sanitization
+  // 2. A real root-level file remains distinct from one with an invalid directory.
   const nestedImg1 = await sharp({ create: { width: 64, height: 64, channels: 3, background: 'orange' } }).jpeg().toBuffer();
   const nestedImg2 = await sharp({ create: { width: 64, height: 64, channels: 3, background: 'purple' } }).jpeg().toBuffer();
   const mp = buildMultipart(
@@ -210,7 +210,7 @@ test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, 
         'fileMeta',
         JSON.stringify([
           { mtimeMs: 1700000000000, relativeDir: 'Trip/Kyoto' },
-          { mtimeMs: 1700000001000, relativeDir: '../../escape' },
+          { mtimeMs: 1700000001000 },
         ]),
       ],
     ],
@@ -234,8 +234,25 @@ test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, 
     { index: 0, status: 'imported' }, { index: 1, status: 'imported' },
   ]);
   assert.equal(fs.existsSync(path.join(libDir, 'open', 'Trip', 'Kyoto', 'kyoto.jpg')), true);
-  // Traversal relativeDir was safely flattened into target folder (open/)
   assert.equal(fs.existsSync(path.join(libDir, 'open', 'flat_safe.jpg')), true);
+  for (const relativeDir of ['../../escape',Array(17).fill('level').join('/')]) {
+    const bad = buildMultipart([
+      ['libraryId',String(libraryId)],['targetFolderPath','open'],['structureMode','preserve'],
+      ['fileMeta',JSON.stringify([{relativeDir}])],['skipDuplicates','0'],
+    ],[{name:'files',filename:'invalid.jpg',contentType:'image/jpeg',content:nestedImg2}]);
+    const rejected = await ownerApp.inject({method:'POST',url:'/api/import/upload',
+      headers:{'content-type':'multipart/form-data; boundary='+bad.boundary},payload:bad.payload});
+    assert.equal(rejected.statusCode,400,rejected.body);
+    assert.match(rejected.json().error,/无法保留原目录/);
+    assert.equal(fs.existsSync(path.join(libDir,'open','invalid.jpg')),false);
+    for (const metadata of [{relativeDir},{sourceKey:relativeDir+'/invalid.mov'}]) {
+      const init = await ownerApp.inject({method:'POST',url:'/api/import/chunked/init',payload:{
+        libraryId, filename:'invalid.mov', fileSize:1024, structureMode:'preserve', ...metadata,
+      }});
+      assert.equal(init.statusCode,400,init.body);
+      assert.match(init.json().error,/无法保留原目录/);
+    }
+  }
 
   const capacity = await ownerApp.inject({ method: 'POST', url: '/api/import/capacity', payload: { libraryId, targetFolderPath: 'open' } });
   assert.equal(capacity.statusCode, 200);
@@ -247,6 +264,7 @@ test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, 
   // Preflight must see both indexed files and new files not yet scanned, without creating folders.
   const checkNames = (targetFolderPath: string, files: { filename: string; relativeDir?: string }[]) =>
     ownerApp.inject({ method: 'POST', url: '/api/import/capacity', payload: { libraryId, targetFolderPath, files } });
+  assert.equal((await checkNames('open',[{filename:'invalid.jpg',relativeDir:Array(17).fill('deep').join('/')}])).statusCode,400);
   await fsPromises.writeFile(path.join(libDir, 'open', 'not-indexed.jpg'), nestedImg1);
   const preflight = await checkNames('open', [
     { filename: 'new.jpg', relativeDir: 'New/Folder' }, { filename: 'flat_safe.jpg' },
@@ -732,7 +750,6 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
     if (original.key === undefined) delete process.env.LUMINA_TRANSFER_PAIRING_KEY;
     else process.env.LUMINA_TRANSFER_PAIRING_KEY = original.key;
   }
-
   // Valid admin request generates 48-char token, lumina://transfer URI, SVG QR, no-store header, and LUMINA_TRANSFER_EXPORT_DIR snippet
   const okRes = await ownerApp.inject({
     method: 'POST',

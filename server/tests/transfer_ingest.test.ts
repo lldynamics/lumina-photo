@@ -85,22 +85,25 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     const receiptId = digest(photos[0]);
     const requestId = randomUUID();
     const name = receiptId + '-' + requestId + '.json';
-    const exportedPaths = ['original.jpg', 'original_adjusted-photo.jpg', 'original.aae'];
+    const exportedPaths = ['original.jpg', 'original_adjusted-photo.jpg', 'original.lumina-base', 'original.aae'];
+    const base = await sharp({create:{width:55,height:39,channels:3,background:'gold'}}).jpeg().toBuffer();
     const metadata = Buffer.from('<plist/>');
-    const resources = [...photos,metadata].map((data,index) => ({
-      role:['photo','adjusted-photo','adjustment-data'][index], sha256:digest(data), bytes:data.length,
+    const resources = [...photos,base,metadata].map((data,index) => ({
+      role:['photo','adjusted-photo','adjustment-base-photo','adjustment-data'][index], sha256:digest(data), bytes:data.length,
     }));
     const request = { receiptId, requestId, deviceId:'test', deviceName:'Test', albumPaths:['Edited'], favorite:true,
       resources, exportedPaths };
     await writeFile(join(queue,name),JSON.stringify(request));
     await writeFile(join(inbox,exportedPaths[0]),photos[0]);
-    await writeFile(join(inbox,exportedPaths[2]),metadata);
+    await writeFile(join(inbox,exportedPaths[2]),base);
+    await writeFile(join(inbox,exportedPaths[3]),metadata);
     const incomplete = await retry.runWatcherNow(id);
     assert.equal(incomplete.importedCount,1,JSON.stringify(incomplete.errors));
     assert.ok(incomplete.deferredReason);
     assert.equal(incomplete.errorCount,0);
     assert.equal(db.prepare('SELECT count(*) n FROM transfer_ingest_bindings WHERE receipt=?').get(receiptId)?.n,1);
     assert.equal(db.prepare('SELECT status FROM transfer_history WHERE receipt=?').get(receiptId)?.status,'partial');
+    assert.equal(db.prepare('SELECT imported FROM transfer_history WHERE receipt=?').get(receiptId)?.imported,1);
     assert.ok(!(await readdir(join(queue,'acks'))).includes(name));
     assert.deepEqual(await readFile(join(library,exportedPaths[0])),photos[0]);
     const wrong = Buffer.from(photos[1]);
@@ -124,8 +127,94 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     await writeFile(join(queue,update),JSON.stringify({...request, requestId:changed, albumPaths:['Edited','Trip']}));
     assert.equal((await retry.runWatcherNow(id)).importedCount,0);
     assert.equal(JSON.parse(await readFile(join(queue,'acks',update),'utf8')).ingestStatus,'imported');
+    assert.equal(db.prepare('SELECT imported FROM transfer_history WHERE receipt=?').get(receiptId)?.imported,2);
     assert.equal(db.prepare("SELECT count(*) n FROM media m JOIN album_media a ON a.media_id=m.id JOIN albums b ON b.id=a.album_id WHERE m.is_favorite=1 AND b.name IN ('Edited','Trip')").get()?.n,4);
     assert.equal(db.prepare("SELECT count(*) n FROM transfer_history WHERE source='inbox' AND imported>0").get()?.n,0);
+    assert.deepEqual(await readFile(join(inbox,exportedPaths[2])),base);
+    assert.deepEqual(await readFile(join(inbox,exportedPaths[3])),metadata);
+    assert.equal((await readdir(library)).some(name=>name.startsWith('.lumina-transfer-recovery-')),false);
+    assert.equal(db.prepare('SELECT count(*) n FROM media WHERE full_hash=?').get(digest(base))?.n,0);
+  });
+
+  await t.test('a JPEG and RAW pair acknowledges both originals once and keeps both album assignments', async () => {
+    // The mixed delivery intentionally leaves a duplicate in its inbox.
+    // Keep that watcher separate from the empty-inbox and Live Photo cases.
+    const inbox = join(root, 'RawInbox');
+    const queue = join(inbox, TRANSFER_QUEUE);
+    const library = join(root, 'RawLibrary');
+    await mkdir(queue, { recursive: true });
+    await mkdir(library);
+    db.prepare("INSERT INTO libraries(id,name,root_path,root_identity,created_at) VALUES(2,'Raw',?,?,'now')")
+      .run(library, rootIdentity(library));
+    const { id } = retry.createWatcher({targetLibraryId: 2, sourcePath: inbox, enabled: false, structureMode: 'flat'});
+    const jpeg = await sharp({create:{width:128,height:96,channels:3,background:'teal'}}).jpeg().toBuffer();
+    const raw = await readFile(new URL('./fixtures/synthetic.dng', import.meta.url));
+    const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+    const receiptId = digest(jpeg);
+    const requestId = randomUUID();
+    const name = receiptId + '-' + requestId + '.json';
+    const exportedPaths = ['capture.jpg', 'capture.dng'];
+    const resources = [jpeg, raw].map((data, index) => ({
+      role: index ? 'raw-photo' : 'photo', sha256: digest(data), bytes: data.length,
+    }));
+    await writeFile(join(queue, name), JSON.stringify({ receiptId, requestId, deviceId: 'test', deviceName: 'Test',
+      albumPaths: ['RAW'], favorite: true, resources, exportedPaths }));
+    await writeFile(join(inbox, exportedPaths[0]), jpeg);
+    await writeFile(join(inbox, exportedPaths[1]), raw);
+    const complete = await retry.runWatcherNow(id);
+    assert.equal(complete.importedCount, 2, JSON.stringify(complete.errors));
+    assert.equal(JSON.parse(await readFile(join(queue, 'acks', name), 'utf8')).ingestStatus, 'imported');
+    assert.equal((await retry.runWatcherNow(id)).importedCount, 0);
+    await scanner.queueLibraryScan(2);
+    assert.equal(db.prepare('SELECT count(*) n FROM transfer_ingest_bindings WHERE receipt=?').get(receiptId)?.n, 2);
+    const rows = db.prepare(`SELECT m.filename,m.is_favorite FROM media m JOIN album_media a ON m.id=a.media_id
+      JOIN albums b ON b.id=a.album_id WHERE b.name='RAW' ORDER BY m.filename`).all();
+    assert.deepEqual(rows.map(r => [r.filename, r.is_favorite]), [['capture.dng', 1], ['capture.jpg', 1]]);
+    assert.deepEqual(await readFile(join(library, exportedPaths[1])), raw);
+    const history = db.prepare('SELECT imported,bytes FROM transfer_history WHERE receipt=?').all(receiptId);
+    assert.deepEqual(history.map(r => [r.imported, r.bytes]), [[2, jpeg.length + raw.length]]);
+
+    const second = await sharp(jpeg).negate().jpeg().toBuffer();
+    const nextId = digest(second);
+    const nextRequest = randomUUID();
+    const nextName = nextId + '-' + nextRequest + '.json';
+    await writeFile(join(queue, nextName), JSON.stringify({ receiptId: nextId, requestId: nextRequest,
+      deviceId: 'test', deviceName: 'Test', albumPaths: ['RAW'], favorite: true,
+      resources: [{ role: 'photo', sha256: nextId, bytes: second.length }, resources[1]],
+      exportedPaths: ['second.jpg', 'second.dng'] }));
+    await writeFile(join(inbox, 'second.jpg'), second);
+    await writeFile(join(inbox, 'second.dng'), raw);
+    const mixed = await retry.runWatcherNow(id);
+    assert.equal(mixed.importedCount, 1, JSON.stringify(mixed.errors));
+    assert.equal(JSON.parse(await readFile(join(queue, 'acks', nextName), 'utf8')).ingestStatus, 'imported');
+    const mixedHistory = db.prepare('SELECT imported,duplicates,bytes FROM transfer_history WHERE receipt=?').all(nextId);
+    assert.deepEqual(mixedHistory.map(r => [r.imported, r.duplicates, r.bytes]), [[1, 1, second.length]]);
+    assert.deepEqual(await readFile(join(inbox, 'second.dng')), raw);
+    assert.equal((await retry.runWatcherNow(id)).importedCount, 0);
+    assert.equal(retry.getWatcher(id)?.totalImported, 3);
+  });
+
+  await t.test('independent phone receipts override same-stem Live Photo inference, even after a rescan', async () => {
+    const still = await sharp({create:{width:60,height:40,channels:3,background:'plum'}}).jpeg().toBuffer();
+    const movie = join(root,'independent.mov');
+    await promisify(execFile)(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=gray:s=60x40:d=1','-c:v','libx264',movie]);
+    const requests: string[] = [];
+    for (const [file,data,role] of [['IMG_123.jpg',still,'photo'],['IMG_123.mov',await readFile(movie),'video']] as const) {
+      const receiptId = createHash('sha256').update(data).digest('hex');
+      const requestId = randomUUID();
+      const name = receiptId + '-' + requestId + '.json';
+      requests.push(name);
+      await writeFile(join(inbox,file),data);
+      await writeFile(join(queue,name),JSON.stringify({
+        receiptId,requestId,deviceId:'test',deviceName:'Test',albumPaths:[],exportedPaths:[file],
+        resources:[{role,bytes:data.length,sha256:receiptId}],
+      }));
+    }
+    const run = await retry.runWatcherNow(id);
+    assert.equal(run.importedCount,2,JSON.stringify(run));
+    for (const name of requests) assert.equal(JSON.parse(await readFile(join(queue,'acks',name),'utf8')).ingestStatus,'imported');
+    await scanner.queueLibraryScan(1);
+    assert.equal(db.prepare("SELECT count(*) n FROM media WHERE filename LIKE 'IMG_123.%' AND live_photo_rel_path IS NULL").get()?.n,2);
   });
 
   await t.test('an incomplete Live Photo or same-size wrong motion track stays pending until both files match', async () => {
@@ -214,8 +303,10 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
   assert.equal(await ack(first), 'imported');
   assert.equal(db.prepare('SELECT is_favorite FROM media').get()?.is_favorite, 1);
   const albums = () => db.prepare(`SELECT a.name FROM albums a JOIN album_media am ON am.album_id=a.id
-     JOIN albums p ON p.id=a.parent_id WHERE p.name='家庭' ORDER BY a.name`).all().map(x => x.name);
+     JOIN albums p ON p.id=a.parent_id WHERE p.parent_id IS NULL AND p.name='家庭' ORDER BY a.name`).all().map(x => x.name);
   assert.deepEqual(albums(), ['旅行','精选'].sort());
+  const roots = () => db.prepare('SELECT name FROM albums WHERE parent_id IS NULL ORDER BY name').all().map(x => x.name);
+  assert.deepEqual(roots(), ['家庭']);
   const history = () => db.prepare("SELECT * FROM transfer_history WHERE source='iphone' AND device_id='phone-id'").all();
   assert.equal(history().length, 1);
   assert.equal(history()[0].backup_verified, 0, 'test receipt must not claim a real secondary backup');
@@ -309,5 +400,86 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
     assert.equal(result.errorCount, 0);
     assert.ok(albums().includes('稍后同步') && albums().includes('暂不可用'));
     assert.equal(db.prepare('SELECT count(*) AS n FROM media WHERE filename=?').get(name)?.n, 1);
+  });
+
+  await t.test('top-level phone albums stay isolated from manual top-level albums with the same name', async () => {
+    const now = new Date().toISOString();
+    const manualId = Number(db.prepare(
+      'INSERT INTO albums (name, description, parent_id, created_at, updated_at) VALUES (?, NULL, NULL, ?, ?)',
+    ).run('日常', now, now).lastInsertRowid);
+    const name = 'IMG_5555.jpg';
+    const image = await sharp({ create: { width: 56, height: 40, channels: 3, background: 'green' } }).jpeg().toBuffer();
+    const sha = createHash('sha256').update(image).digest('hex');
+    const receipt = createHash('sha256').update('isolated-root').digest('hex');
+    await writeFile(join(inbox, name), image);
+    const reqName = await enqueue(['日常'], {
+      exportedPaths: [name],
+      resources: [{ ...unit, bytes: image.length, sha256: sha }],
+    }, receipt);
+    const res = await manager.runWatcherNow(watcher.id);
+    assert.equal(res.importedCount, 1);
+    assert.equal(res.errorCount, 0, res.errors.join(' '));
+    assert.equal(await ack(reqName), 'imported');
+    const mediaRow = db.prepare('SELECT id FROM media WHERE filename = ?').get(name) as { id: number | bigint } | undefined;
+    assert.ok(mediaRow);
+    const dailyAlbums = db.prepare(
+      'SELECT id, description, parent_id FROM albums WHERE name = ? ORDER BY id',
+    ).all('日常') as Array<{ id: number | bigint; description: string | null; parent_id: number | bigint | null }>;
+    assert.equal(dailyAlbums.length, 2);
+    const manualRow = dailyAlbums.find(a => Number(a.id) === manualId);
+    const phoneRow = dailyAlbums.find(a => Number(a.id) !== manualId);
+    assert.ok(manualRow && phoneRow);
+    assert.equal(manualRow.description, null);
+    assert.equal(manualRow.parent_id, null);
+    assert.equal(phoneRow.parent_id, null);
+    assert.equal(phoneRow.description, 'Lumina 上传助手 · 收件箱 ' + watcher.id);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM album_media WHERE album_id = ?').get(manualId)?.n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM album_media WHERE album_id = ? AND media_id = ?').get(phoneRow.id, mediaRow.id)?.n, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM albums WHERE name = 'iPhone'").get()?.n, 0);
+  });
+
+  await t.test('an upgraded watcher reuses its generated iPhone hierarchy without duplicating or moving albums', async () => {
+    const label = 'Lumina 上传助手 · 收件箱 ' + watcher.id;
+    const insert = db.prepare("INSERT INTO albums(name,description,created_at,updated_at) VALUES('iPhone',?,'','')");
+    const manual = insert.run(null).lastInsertRowid;
+    const wrapper = insert.run(label).lastInsertRowid;
+    db.prepare('UPDATE albums SET parent_id=? WHERE parent_id IS NULL AND description=? AND id<>?').run(wrapper, label, wrapper);
+    const family = db.prepare("SELECT id FROM albums WHERE parent_id=? AND name='家庭'").get(wrapper)!.id;
+    const travel = db.prepare("SELECT id FROM albums WHERE parent_id=? AND name='旅行'").get(family)!.id;
+    // Recreate the schema used before top-level imports, then simulate two launches.
+    if (db.prepare('PRAGMA table_info(ingest_watchers)').all().some(c => c.name === 'legacy_album_root')) {
+      db.exec('ALTER TABLE ingest_watchers DROP COLUMN legacy_album_root');
+    }
+    initSchema(db);
+    initSchema(db);
+    const name = await enqueue(['家庭/旅行', '家庭/升级后']);
+    const result = await manager.runWatcherNow(watcher.id);
+    assert.equal(result.errorCount, 0, result.errors.join(' '));
+    assert.equal(await ack(name), 'duplicate', 'the last delivery of this receipt was a duplicate');
+    assert.deepEqual(db.prepare('SELECT id FROM albums WHERE parent_id IS NULL AND description=?').all(label).map(a => a.id), [wrapper]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM albums WHERE name='旅行' AND id=? AND parent_id=?").get(travel, family)?.n, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM albums a JOIN album_media am ON a.id=am.album_id WHERE a.name='升级后' AND a.parent_id=?").get(family)?.n, 1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM albums WHERE parent_id=?').get(manual)?.n, 0);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+
+    db.prepare("INSERT INTO shares(token,title,share_type,album_id,created_at) VALUES('fixture','旧目录','album',?,'')").run(wrapper);
+    const blocked = await enqueue(['家庭/不应写入']);
+    assert.equal((await manager.runWatcherNow(watcher.id)).errorCount, 1);
+    assert.equal(await ack(blocked), 'failed');
+    assert.equal(db.prepare("SELECT count(*) AS n FROM albums WHERE name='不应写入'").get()?.n, 0);
+
+    // Deleting the old wrapper opts out. A real album named iPhone must stay at the top after a restart.
+    db.prepare('DELETE FROM albums WHERE id=?').run(wrapper);
+    assert.equal(db.prepare('SELECT legacy_album_root FROM ingest_watchers WHERE id=?').get(watcher.id)?.legacy_album_root, null);
+    const fresh = await enqueue(['iPhone/私人']);
+    assert.equal((await manager.runWatcherNow(watcher.id)).errorCount, 0);
+    assert.equal(await ack(fresh), 'duplicate');
+    initSchema(db);
+    const next = await enqueue(['iPhone/私人', '日出']);
+    assert.equal((await manager.runWatcherNow(watcher.id)).errorCount, 0);
+    assert.equal(await ack(next), 'duplicate');
+    assert.deepEqual(db.prepare('SELECT name FROM albums WHERE parent_id IS NULL AND description=? ORDER BY name').all(label).map(a => a.name), ['iPhone', '日出']);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM albums WHERE name='私人'").get()?.n, 1);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   });
 });

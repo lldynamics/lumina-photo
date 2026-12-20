@@ -1094,6 +1094,7 @@ export class AutoIngestManager extends EventEmitter {
         const result = await executeLocalImport(this.db, this.cfg, this.scanner, {
           signal: controller.signal,
           completeCopiedPair: copied.completePair,
+          pairingGroup: delivery.pairingGroup,
           deferUnpaired: async candidate => {
             // Each phone request is already held and counted by its manifest.
             if (incoming.paths.has(candidate.relPath.normalize('NFC')) ||

@@ -132,12 +132,17 @@ type Incoming = Awaited<ReturnType<typeof pendingTransfers>>;
 // still if its motion track is arriving separately or was not paired.
 export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: number, incoming: Incoming) {
   const byPath = new Map<string, PendingRequest[]>();
+  const liveGroups = new Map<string, string>();
   const held = new Set<string>();
   for (const item of incoming.pending.values()) {
+    const still = item.req.resources.findIndex(r => r.role === 'live-photo');
     for (const [index, path] of item.req.exportedPaths.entries()) {
       const role = item.req.resources[index].role;
       if (!indexed.has(role) && role !== 'live-video') continue;
       const key = path.normalize('NFC');
+      if (role === 'live-photo' || role === 'live-video') {
+        liveGroups.set(key, item.req.exportedPaths[still].normalize('NFC'));
+      }
       const list = byPath.get(key) ?? [];
       list.push(item);
       byPath.set(key,list);
@@ -145,6 +150,10 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
   }
   const expected = new Map<string,string>();
   return {
+    pairingGroup(rel: string) {
+      const key = rel.normalize('NFC');
+      return incoming.paths.has(key) ? liveGroups.get(key) ?? null : undefined;
+    },
     async ready(unit: StagedMediaUnit, signal: AbortSignal) {
       const key = unit.relPath.normalize('NFC');
       const live = unit.liveRelPath?.normalize('NFC');
@@ -180,10 +189,9 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
         const matches = matchUnits(db,watcherId,targetId,req,new Map([[rel,{mediaId,duplicate,bytes,contentKey}]]),rel);
         if (!matches?.length) throw new Error('手机上传目标已变化，已保留来源文件');
         saveBindings(db,watcherId,req,matches);
-        const isCopy = matches.every(m => m.duplicate);
         recordTransfer(db,{
           source:'iphone', watcherId, receiptId:req.receiptId, deviceId:req.deviceId, deviceName:req.deviceName,
-          status:'partial', importedCount:Number(!isCopy), duplicateCount:Number(isCopy), errorCount:0, bytes:isCopy ? 0 : bytes,
+          status:'partial', errorCount:0, ...receiptTotals(db, watcherId, req),
         });
       }
     },
@@ -220,20 +228,27 @@ function attachAlbums(db: DatabaseSync, watcherId: number, req: Request, ids: nu
   const find = db.prepare('SELECT id FROM albums WHERE parent_id IS ? AND name=? AND description=? ORDER BY id LIMIT 1');
   const create = db.prepare('INSERT INTO albums (parent_id,name,description,created_at,updated_at) VALUES (?,?,?,?,?)');
   const link = db.prepare('INSERT OR IGNORE INTO album_media (media_id,album_id,added_at) VALUES (?,?,?)');
+  const assertWritable = (id: number) => {
+    if (hasUnauthorizedLinkedMedia(db, 'album_media', 'album_id', [id], null) ||
+        db.prepare("SELECT 1 FROM shares WHERE share_type='album' AND album_id=?").get(id)) {
+      throw new Error('上传助手相册已共享或受限，请在图库中确认');
+    }
+  };
+  const legacyRoot = req.albumPaths.length ? toNumber(db.prepare(`
+    SELECT a.id FROM ingest_watchers w JOIN albums a ON a.id=w.legacy_album_root
+    WHERE w.id=? AND a.parent_id IS NULL AND a.name='iPhone' AND a.description=?`).get(watcherId, description)?.id) || null : null;
+  if (legacyRoot) assertWritable(legacyRoot);
   const touched = new Map<string, number>();
   for (const album of req.albumPaths) {
-    let parent: number | null = null;
+    let parent: number | null = legacyRoot;
     let key = '';
-    for (const name of ['iPhone', ...album.split('/')]) {
+    for (const name of album.split('/')) {
       key += '/' + name;
       const hit = touched.get(key);
       if (hit) { parent = hit; continue; }
       const id: number = toNumber(find.get(parent, name, description)?.id) ||
         toNumber(create.run(parent, name, description, now, now).lastInsertRowid);
-      if (hasUnauthorizedLinkedMedia(db, 'album_media', 'album_id', [id], null) ||
-          db.prepare("SELECT 1 FROM shares WHERE share_type='album' AND album_id=?").get(id)) {
-        throw new Error('上传助手相册已共享或受限，请在图库中确认');
-      }
+      assertWritable(id);
       parent = id;
       touched.set(key, parent);
     }
@@ -247,7 +262,7 @@ function attachAlbums(db: DatabaseSync, watcherId: number, req: Request, ids: nu
   if (req.albumPaths.length || req.favorite) recomputeOrganizedFlag(db, ids);
 }
 
-interface Match { id: number; duplicate: boolean; key: string; rel: string; bytes: number }
+interface Match { id: number; duplicate: boolean; key: string; rel: string }
 
 function saveBindings(db: DatabaseSync, watcherId: number, req: Request, matches: Match[]) {
   const bind = db.prepare(`INSERT OR REPLACE INTO transfer_ingest_bindings
@@ -258,6 +273,19 @@ function saveBindings(db: DatabaseSync, watcherId: number, req: Request, matches
 function resourceKey(req: Request, part: Resource): string {
   if (part.role !== 'live-photo') return part.sha256;
   return part.sha256 + ':' + req.resources.find(r => r.role === 'live-video')!.sha256;
+}
+
+// History has one row per receipt, but counts actual library items. Include
+// earlier commits on retry, coalesce identical resources and count Live once.
+function receiptTotals(db: DatabaseSync, watcherId: number, req: Request) {
+  const keys = req.resources.filter(part => indexed.has(part.role)).map(part => resourceKey(req, part));
+  const rows = db.prepare(`SELECT MIN(b.duplicate) AS duplicate, m.file_size + COALESCE(m.live_photo_size,0) AS bytes
+    FROM transfer_ingest_bindings b JOIN media m ON m.id=b.media_id
+    WHERE b.watcher_id=? AND b.receipt=? AND b.content_key IN (SELECT value FROM json_each(?))
+    GROUP BY m.id`).all(watcherId, req.receiptId, JSON.stringify(keys));
+  const added = rows.filter(row => !row.duplicate);
+  return { importedCount: added.length, duplicateCount: rows.length - added.length,
+    bytes: added.reduce((sum, row) => sum + toNumber(row.bytes), 0) };
 }
 
 // A request may only refer to an exact match from this import or to an item
@@ -285,9 +313,8 @@ function matchUnits(
     const stored = row.live_photo_rel_path ? row.full_hash + ':' + row.motion_hash : row.full_hash;
     if ((unit?.contentKey || stored) !== key || toNumber(row.file_size) !== part.bytes ||
         (part.role === 'live-photo' && toNumber(row.live_photo_size) !== motion!.bytes)) return null;
-    const bytes = toNumber(row.file_size) + toNumber(row.live_photo_size);
     const sameAttempt = prior?.request_id === req.requestId && toNumber(prior.media_id) === id;
-    matches.push({ id, duplicate: sameAttempt ? !!prior.duplicate : unit?.duplicate ?? !!prior?.duplicate, key, rel, bytes });
+    matches.push({ id, duplicate: sameAttempt ? !!prior.duplicate : unit?.duplicate ?? !!prior?.duplicate, key, rel });
   }
   return matches.length ? matches : null;
 }
@@ -333,13 +360,12 @@ export async function completeTransferRequests(
           }
         }
         if (ingestStatus === 'failed') stats.failed++;
-        let bytes = 0;
         for (const match of matches ?? []) {
           const current = units.get(match.rel);
           if (!current || seen.has(match.rel)) continue;
           seen.add(match.rel);
           if (current.duplicate) stats.duplicates++;
-          else { stats.imported++; stats.bytes += current.bytes; bytes += current.bytes; }
+          else { stats.imported++; stats.bytes += current.bytes; }
         }
         const { receiptId, requestId } = req;
         const temp = path.join(acks, '.' + randomUUID());
@@ -347,15 +373,10 @@ export async function completeTransferRequests(
           await writeFile(temp, JSON.stringify({ receiptId, requestId, ingestStatus }), { flag: 'wx', mode: 0o600 });
           await rename(temp, path.join(acks, name));
         } finally { await unlink(temp).catch(() => {}); }
-        if (ingestStatus === 'imported') {
-          // Include earlier commits recovered after an interrupted multi-file delivery.
-          bytes = (matches ?? []).reduce((sum, m) => sum + (m.duplicate ? 0 : m.bytes), 0);
-        }
         recordTransfer(db, {
           source: 'iphone', watcherId, receiptId, deviceId: req.deviceId, deviceName: req.deviceName || 'iPhone',
           status: ingestStatus === 'failed' ? 'failed' : 'success',
-          importedCount: Number(ingestStatus === 'imported'), duplicateCount: Number(ingestStatus === 'duplicate'),
-          errorCount: Number(ingestStatus === 'failed'), bytes,
+          ...receiptTotals(db, watcherId, req), errorCount: Number(ingestStatus === 'failed'),
           backupVerified: req.syntheticOnly === false && req.backupVerified === true,
         });
         // Only retire the exact request just read, never a replacement or a symlink.
