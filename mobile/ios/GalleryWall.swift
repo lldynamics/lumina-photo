@@ -181,6 +181,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var showAdd = false
     @State private var compare = false
     @State private var inspect = false
+    @State private var ratingBusy = false
+    @State private var ratingRevision = 0
     @State private var focusID: String?
     @State private var keyboardTarget: String?
     @State private var keyboardAnchor: String?
@@ -242,6 +244,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var batchReceipt: BatchAdjustments?
     @State private var undoBatch = false
     @State private var batchDateOpen = false
+    @State private var batchLocationOpen = false
     @State private var batchTagsOpen = false
     @State private var shareLinkTarget: ShareTarget?
     @State private var moveToFolderOpen = false
@@ -469,10 +472,10 @@ struct GalleryWall<Header: View, Footer: View>: View {
                                 Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
                             }.accessibilityLabel("关闭相册拖放栏")
                             let online = store.api != nil && !store.offline
-                            let targets = (store.localAlbums + store.albums).filter { $0.acceptsDrop(online: online) }
-                            Text(targets.isEmpty ? "暂无可拖入的相册" : "拖到相册").font(.caption)
+                            let targets = (store.localAlbums + store.albums + store.folders).filter { $0.acceptsDrop(online: online) }
+                            Text(targets.isEmpty ? "暂无可拖入的位置" : "拖到相册或文件夹").font(.caption)
                             ForEach(targets) { album in
-                                Label(album.title,systemImage:album.localID == nil ? "externaldrive" : "folder")
+                                Label(album.title,systemImage: album.folderDestination ? "folder" : album.localID == nil ? "externaldrive" : "rectangle.stack")
                                     .padding(10).background(.teal.opacity(0.1),in:.capsule)
                                     .modifier(AlbumDropZone(album: album))
                             }
@@ -481,7 +484,15 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 }
             }
             .onChange(of: store.albumDrop?.id) { _, _ in acceptDrop() }
-            .sheet(item: $dropTarget, onDismiss: { dropped = [] }) { AlbumStudio(items: dropped, destination: $0) }
+            .sheet(item: $dropTarget, onDismiss: { dropped = [] }) { target in
+                if target.folderDestination {
+                    MoveToFolderSheet(items: dropped, onDone: { text in
+                        actions.toast = text; finishSelection()
+                    }, initialFolder: target)
+                } else {
+                    AlbumStudio(items: dropped, destination: target)
+                }
+            }
             .fullScreenCover(isPresented: $batchEditing, onDismiss: { undoBatch = batchReceipt != nil }) {
                 BatchStudio(photos: available.stills) { batchReceipt = $0 }
             }
@@ -499,6 +510,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
             .sheet(isPresented:$showAdd) { AlbumStudio(items:selectedItems) }
             .sheet(isPresented: $batchDateOpen) {
                 BatchDateSheet(items: selectedItems) { message in
+                    actions.toast = message
+                    finishSelection()
+                }
+            }
+            .sheet(isPresented: $batchLocationOpen) {
+                BatchLocationSheet(items: selectedItems) { message in
                     actions.toast = message
                     finishSelection()
                 }
@@ -776,7 +793,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     showAdd = true
                 }
             }.font(.subheadline).buttonStyle(.bordered).padding(.vertical, 6)
-            PhotoDetails(item: focused).id(focused.id)
+            Text("方向键切换 · F 收藏 · 0–5 评星").font(.caption2).foregroundStyle(.secondary)
+            PhotoDetails(item: focused).id(focused.id + String(ratingRevision))
         }.background(appearance.isOLED ? Color.black : Color(uiColor: .secondarySystemBackground))
     }
 
@@ -918,6 +936,10 @@ struct GalleryWall<Header: View, Footer: View>: View {
             let delta = press.key == .leftArrow ? -1 : press.key == .rightArrow ? 1 : press.key == .upArrow ? -count : count
             return step(delta, extend: press.modifiers.contains(.shift))
         }
+        .onKeyPress(characters: CharacterSet(charactersIn: "fF012345"), phases: .down) { press in
+            guard press.modifiers.isEmpty else { return .ignored }
+            return organizeKey(press.characters.lowercased())
+        }
         .onKeyPress("a", phases: .down) { press in
             guard press.modifiers == .command else { return .ignored }
             beginRange(.all)
@@ -991,6 +1013,40 @@ struct GalleryWall<Header: View, Footer: View>: View {
         return .handled
     }
 
+    private func organizeKey(_ key: String) -> KeyPress.Result {
+        guard !actions.busy, !selecting, viewer == nil, !store.changingPhotos,
+              let focusID, let index = grid.index[focusID] else { return .ignored }
+        let item = rows[index]
+        if key == "f" {
+            let local = item.local.map { actions.favorites["p:" + $0.id] ?? $0.favorite } ?? false
+            let nas = item.remote.map { store.favorites.value($0, sync: store.sync) } ?? false
+            let paired = item.local != nil && item.remote != nil
+            let value = !(paired ? local && nas : local || nas)
+            actions.favorite([item], value: value, store: store, work: work, both: paired)
+            return .handled
+        }
+        guard let rating = Int(key), (0...5).contains(rating) else { return .ignored }
+        guard let remote = item.remote, let api = store.api, !store.offline else {
+            actions.toast = "评分需要连接已入库的 NAS 项目"
+            return .handled
+        }
+        guard !ratingBusy else { return .handled }
+        ratingBusy = true
+        Task {
+            defer { ratingBusy = false }
+            do {
+                try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(rating: rating, expectedSourceVersion: remote.sourceVersion))
+                guard store.api?.session == api.session else { return }
+                actions.toast = rating == 0 ? "已清除评分" : "已评 \(rating) 星"
+                ratingRevision += 1
+            } catch {
+                if store.api?.session == api.session { actions.message = error.localizedDescription }
+                await store.handle(error, scope: api.session.scope)
+            }
+        }
+        return .handled
+    }
+
     private func activateFocus() -> KeyPress.Result {
         guard let focusID, let i = grid.index[focusID], viewer == nil else { return .ignored }
         if selecting { tap(rows[i]) } else { open(rows[i]) }
@@ -1010,6 +1066,11 @@ struct GalleryWall<Header: View, Footer: View>: View {
         guard let drop = store.albumDrop, drop.payloads.first?.grid == grid.revision else { return }
         store.albumDrop = nil
         guard !actions.busy, drop.payloads.allSatisfy({ $0.grid == grid.revision }) else { return }
+        let destinations = store.localAlbums + store.albums + store.folders
+        guard let target = destinations.first(where: { $0.id == drop.target.id }),
+              target.filter == drop.target.filter, target.acceptsDrop(online: store.api != nil && !store.offline) else {
+            actions.message = "拖放目标已变化，请刷新后再试。"; return
+        }
         let ids = Set(drop.payloads.flatMap(\.ids))
         let matches = selectedRows(ids)
         guard !matches.isEmpty, matches.count == ids.count else { return }
@@ -1023,7 +1084,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             return
         }
         dropped = matches
-        dropTarget = drop.target
+        dropTarget = target
     }
 
     private func separate(_ item: GalleryItem) {
@@ -1601,7 +1662,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                         Label("已选 \(chosen.count) 项", systemImage: "photo.stack.fill")
                             .font(.headline).padding(12).background(.regularMaterial, in: Capsule())
                     }
-                    .accessibilityHint("拖到侧栏相册，或使用加入相册按钮")
+                    .accessibilityHint("拖到侧栏相册或文件夹，确认后应用")
             }
             if actions.busy { ProgressView() }
         }.fixedSize(horizontal: true, vertical: false)
@@ -1627,6 +1688,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             case .compare: compare = true
             case .delete: requestRemoval(selected.items)
             case .batchDate: batchDateOpen = true
+            case .batchLocation: batchLocationOpen = true
             case .batchTags: batchTagsOpen = true
             case .removeFromAlbum: confirmRemoveFromAlbum = true
             case .shareLink:

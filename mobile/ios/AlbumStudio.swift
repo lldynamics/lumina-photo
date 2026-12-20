@@ -11,6 +11,16 @@ struct AlbumStudio: View {
     @State private var name = ""
     @State private var target = ""
     @State private var merging = false
+    @State private var inspected: String?
+    @State private var duplicates = 0
+    @State private var owner: UUID?
+    @State private var previewError: String?
+    @State private var retry = 0
+    private var previewTarget: AlbumLink? {
+        guard !items.isEmpty && !target.isEmpty else { return nil }
+        return choices.first { $0.id == target }
+    }
+    private var inspectionID: String { "\(target).\(retry).\(store.localGeneration).\(store.changeGeneration)" }
     @State private var busy = false
     @State private var issue: String?
     private var choices: [AlbumLink] {
@@ -24,6 +34,9 @@ struct AlbumStudio: View {
         if !items.isEmpty && !items.allSatisfy({ nas ? $0.remote != nil : $0.local != nil }) { return false }
         if nas && (store.api == nil || store.offline) { return false }
         if !nas && !store.canRead { return false }
+        if let previewTarget {
+            guard !previewTarget.locked, inspected == inspectionID, duplicates < items.count else { return false }
+        }
         if merging || !target.isEmpty { return choices.contains { $0.id == target } }
         return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -57,9 +70,20 @@ struct AlbumStudio: View {
                     }
                 }
                 if let issue { Text(issue).foregroundStyle(.red) }
+                if let previewTarget {
+                    if let previewError {
+                        Text(previewError).foregroundStyle(.red)
+                        Button("重新核对目标相册") { retry += 1 }
+                    } else {
+                        DropPreview(items: items, target: previewTarget, duplicates: inspected == inspectionID ? duplicates : nil)
+                    }
+                }
                 if busy { ProgressView("正在更新相册…") }
             }
+            .disabled(busy)
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .task(id: inspectionID) { await inspect() }
+            .onChange(of: store.visibleScope) { _, _ in dismiss() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -67,6 +91,7 @@ struct AlbumStudio: View {
                 }
             }.interactiveDismissDisabled(busy)
             .onAppear {
+                owner = store.visibleScope
                 name = original?.title ?? ""
                 nas =
                     (original ?? destination)?.filter["albumId"] != nil
@@ -75,8 +100,43 @@ struct AlbumStudio: View {
             }
         }
     }
+    private func inspect() async {
+        inspected = nil
+        previewError = nil
+        let key = inspectionID
+        guard let link = previewTarget else { return }
+        do {
+            let count: Int
+            if let id = link.localID {
+                let ids = Set(items.compactMap { $0.local?.id })
+                count = try await Task.detached(priority: .userInitiated) {
+                    guard let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
+                          album.canPerform(.addContent) else { throw TransferError.permission }
+                    let assets = PHAsset.fetchAssets(in: album, options: nil)
+                    var found = 0
+                    for index in 0..<assets.count {
+                        if ids.contains(assets.object(at: index).localIdentifier) { found += 1 }
+                        if found == ids.count { break }
+                    }
+                    return found
+                }.value
+            } else {
+                guard let api = store.api, !store.offline, link.filter["albumId"] != nil else { throw TransferError.unavailable }
+                let page = try await api.selection(link.filter.merging(["includeSubAlbums": "0"]) { _, value in value })
+                let ids = Set(items.compactMap { $0.remote?.id })
+                count = ids.intersection(page.ids).count
+            }
+            guard !Task.isCancelled, key == inspectionID else { return }
+            duplicates = count
+            inspected = key
+        } catch {
+            guard !Task.isCancelled, key == inspectionID else { return }
+            previewError = error.localizedDescription
+        }
+    }
+
     private func save() async {
-        guard valid, !busy else { return }
+        guard valid, !busy, store.visibleScope == owner else { return }
         busy = true
         defer { busy = false }
         let api = store.api
@@ -84,6 +144,11 @@ struct AlbumStudio: View {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             if nas, let api {
+                var pages: [String]?
+                if !items.isEmpty {
+                    pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
+                    guard api.session == store.api?.session, valid else { throw GalleryError.mismatch }
+                }
                 var ids = items.compactMap { $0.remote?.id }
                 if let id = original?.filter["albumId"], !merging {
                     _ = try await api.mutate("albums/" + id, ["name": clean], method: "PATCH")
@@ -97,12 +162,9 @@ struct AlbumStudio: View {
                         let data = try await api.mutate("albums", ["name": clean])
                         id = String(try JSONDecoder().decode(Created.self, from: data).id)
                     }
-                    if let id {
-                        for start in stride(from: 0, to: ids.count, by: 200) {
-                            guard store.visibleScope == api.session.scope else { throw GalleryError.expired }
-                            _ = try await api.mutate(
-                                "albums/" + id + "/media", ["mediaIds": Array(ids[start..<min(start + 200, ids.count)])])
-                        }
+                    if let id, !ids.isEmpty {
+                        guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
+                        try await api.batchAlbum(id, mediaIds: ids, removing: false, expectedEditPages: pages)
                     }
                 }
                 await store.refreshRemote()

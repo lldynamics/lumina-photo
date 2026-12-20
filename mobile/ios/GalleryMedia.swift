@@ -367,6 +367,7 @@ struct GalleryImage: View {
     var zoomGroup: ZoomGroup?
     var active = true
     var qualityChanged: (Bool) -> Void = { _ in }
+    var presentationOnly = false
     @State private var pixels = false
     @State private var reading = false
     @State private var pixelIssue: String?
@@ -402,7 +403,9 @@ struct GalleryImage: View {
     var body: some View {
         ZStack {
             if let shown = displayedImage {
-                if large {
+                if presentationOnly {
+                    Image(uiImage: shown).resizable().scaledToFit()
+                } else if large {
                     ZoomImage(image: shown, tapped: tapped, zoomChanged: { zoom in
                         zoomChanged(zoom)
                         if !zoom && reading { pixels = false }
@@ -423,6 +426,8 @@ struct GalleryImage: View {
                 } else {
                     Color.clear.overlay { Image(uiImage: shown).resizable().scaledToFill() }.clipped()
                 }
+            } else if presentationOnly {
+                Color.black
             } else if failed {
                 if large {
                     ContentUnavailableView {
@@ -616,6 +621,8 @@ struct GalleryViewer: View {
     @State private var pageJob: Task<Void, Never>?
     @State private var pageIssue = false
     @State private var pageRequest = UUID()
+    @State private var screenOwner = UUID()
+    @State private var confirmScreen = false
     @State private var neighborCache = WallPreheater(large: true)
     @State private var lastDirection = 1
     @State private var priorID: String
@@ -940,6 +947,7 @@ struct GalleryViewer: View {
                 if let paging, pageJob == nil { adopt(paging.snapshot()) }
             }
             .onDisappear { pageRequest = UUID(); pageJob?.cancel(); pageJob = nil; neighborCache.stop() }
+            .modifier(DisplayControls(owner: screenOwner, current: current, confirm: $confirmScreen, notice: $notice))
             .task(id: current.revision) {
                 guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { neighborCache.stop(); return }
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
@@ -1141,6 +1149,17 @@ struct GalleryViewer: View {
             if !current.video {
                 Button("编辑照片",systemImage:"slider.horizontal.3") { editing = true }
                 Button("查看原图",systemImage:"photo") { original = true }
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    let display = PhotoPresentation.shared
+                    if display.lease != nil {
+                        Button("停止外接屏展示", systemImage: "display") { display.stop() }
+                    } else {
+                        Button("在外接屏展示", systemImage: "display") {
+                            if display.connected { confirmScreen = true }
+                            else { notice = "请连接一个独立外接屏，再开始展示。镜像模式下请先关闭镜像。" }
+                        }.keyboardShortcut("p", modifiers: [.command, .shift])
+                    }
+                }
                 WidgetExclusion(item: current)
                 Button("查找相似照片",systemImage:"rectangle.stack") { similar = true }
                 Button("复制图片", systemImage: "doc.on.doc") { copyPicture() }.keyboardShortcut("c")

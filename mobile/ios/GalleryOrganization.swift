@@ -6,8 +6,13 @@ enum PhotoSource: String, CaseIterable, Sendable {
 }
 
 extension AlbumLink {
+    var folderDestination: Bool {
+        localID == nil && filter["albumId"] == nil && filter["folderPath"] != nil &&
+            (Int(filter["libraryId"] ?? "") ?? 0) > 0
+    }
+
     func acceptsDrop(online: Bool) -> Bool {
-        !locked && (localID == nil ? online && filter["albumId"] != nil : editable)
+        !locked && (localID == nil ? online && (filter["albumId"] != nil || folderDestination) : editable)
     }
 }
 
@@ -188,7 +193,7 @@ struct PhotoSelection: Sendable {
     let videos: Int
     let unavailable: Int
     let canAdd: Bool
-    var canCompare: Bool { items.count == 2 && stills.count == 2 }
+    var canCompare: Bool { (items.count == 2 || items.count == 4) && stills.count == items.count }
 
     init(_ items: [GalleryItem], online: Bool, saved: [Int: RemotePhoto] = [:]) {
         self.items = items
@@ -246,5 +251,34 @@ struct ExploreLayout: Sendable {
         let suppressed = Set(decode(hiding))
         hidden = suppressed.count == ordered.count ? [] : suppressed
         pinned = Set(decode(pins)).subtracting(hidden)
+    }
+}
+
+struct LocationPoint: Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    init?(_ lat: String, _ lon: String) {
+        guard let y = Double(lat.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let x = Double(lon.trimmingCharacters(in: .whitespacesAndNewlines)),
+              y.isFinite, x.isFinite, (-90...90).contains(y), (-180...180).contains(x) else { return nil }
+        latitude = y
+        longitude = x
+    }
+}
+
+/// A presentation belongs to one viewer, user's scope and connected screen.
+/// Reconnection always requires a new explicit request by the user.
+struct DisplayLease: Sendable {
+    let owner: UUID
+    let scope: UUID?
+    let screen: String
+
+    func allows(_ photo: GalleryItem, on screen: String, current: UUID?, expires: Date?,
+                canRead: Bool, unlocked: Bool, now: Date = Date()) -> Bool {
+        guard screen == self.screen, scope == current, !photo.video else { return false }
+        if photo.local != nil && !canRead { return false }
+        guard let remote = photo.remote else { return photo.local != nil }
+        return !unlocked && current != nil && (expires ?? .distantPast) > now &&
+            remote.deletedAt == nil && remote.isMissing != true
     }
 }

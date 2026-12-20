@@ -24,6 +24,13 @@ enum GalleryWorkflowFixtures {
         precondition(!target.acceptsDrop(online: false) && target.acceptsDrop(online: true))
         target.locked = true
         precondition(!target.acceptsDrop(online: true))
+        var folder = AlbumLink(id:"folder", title:"NAS", count:0, symbol:"folder",
+                               filter:["libraryId":"1","folderPath":"Travel"])
+        precondition(folder.folderDestination && folder.acceptsDrop(online:true) && !folder.acceptsDrop(online:false))
+        folder.locked = true
+        precondition(!folder.acceptsDrop(online:true))
+        folder.locked = false; folder.filter["libraryId"] = "0"
+        precondition(!folder.acceptsDrop(online:true))
 
         let a = photo("a"), b = photo("b")
         let nas = GalleryItem(local: nil, remote: remote(1))
@@ -90,7 +97,23 @@ enum GalleryWorkflowFixtures {
         precondition(mixed.downloads.map(\.id) == [nas.id] && !mixed.canAdd && mixed.note != nil)
         let offline = PhotoSelection([a, nas], online: false, saved: [1: remote(1)])
         precondition(offline.canCompare && offline.downloads.isEmpty)
+        precondition(PhotoSelection(Array(rows.prefix(4)), online:false).canCompare)
+        precondition(!PhotoSelection(Array(rows.prefix(3)), online:false).canCompare)
+        precondition(!PhotoSelection(Array(rows.prefix(5)), online:false).canCompare)
+        print("Tablet: bounded 2/4-photo comparison and online/unlocked folder drag eligibility passed")
         precondition(!PhotoSelection([a, nas], online: false).canCompare)
+        let ownerID = UUID(), accountID = UUID()
+        let lease = DisplayLease(owner: ownerID, scope: accountID, screen: "connected")
+        func mayDisplay(_ item: GalleryItem, screen: String = "connected", scope: UUID? = accountID,
+                        expires: Date? = .distantFuture, canRead: Bool = true, unlocked: Bool = false) -> Bool {
+            lease.allows(item, on: screen, current: scope, expires: expires, canRead: canRead, unlocked: unlocked)
+        }
+        precondition(mayDisplay(a) && mayDisplay(nas))
+        precondition(!mayDisplay(a, canRead: false) && !mayDisplay(nas, unlocked: true))
+        precondition(!mayDisplay(nas, screen: "reconnected") && !mayDisplay(nas, scope: UUID()))
+        precondition(!mayDisplay(lost) && !mayDisplay(nas, expires: .distantPast) && !mayDisplay(nas, scope: nil))
+        precondition(!mayDisplay(photo("video", video: true)))
+        print("External display: disconnected, expired, video, restricted folder and PhotoKit permission guards passed")
         let preset = SearchPreset(text: "去年 视频", mode: 0)
         precondition(preset.localScope && preset.relaxed?.title == "去年" && preset.relaxed?.relaxed == nil)
         let filtered = SearchPreset(text: "去年", mode: 3, facets: [.init(label: "杭州", name: "location", value: "杭州")])

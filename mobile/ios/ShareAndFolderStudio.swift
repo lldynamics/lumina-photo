@@ -386,11 +386,16 @@ struct MoveToFolderSheet: View {
 
     @State private var copyMode = false
     @State private var selectedFolderID = ""
+    @State private var confirm = false
+    @State private var attempted = false
+    var initialFolder: AlbumLink?
     @State private var busy = false
     @State private var issue: String?
 
     private var remoteIDs: [Int] { items.compactMap { $0.remote?.id } }
     private var destinations: [AlbumLink] { store.folders.filter { !$0.locked } }
+    private var selectedFolder: AlbumLink? { destinations.first { $0.id == selectedFolderID } }
+    @State private var owner: UUID?
 
     var body: some View {
         NavigationStack {
@@ -406,6 +411,9 @@ struct MoveToFolderSheet: View {
                         }.pickerStyle(.segmented)
                     } footer: {
                         Text("将对 \(remoteIDs.count) 项 NAS 照片执行磁盘目录\(copyMode ? "复制" : "移动")。")
+                    }
+                    if let selectedFolder {
+                        DropPreview(items: items.filter { $0.remote != nil }, target: selectedFolder, copying: copyMode)
                     }
                     Section("目标目录") {
                         ForEach(destinations) { link in
@@ -428,32 +436,65 @@ struct MoveToFolderSheet: View {
                     if busy { ProgressView(copyMode ? "正在复制文件…" : "正在移动文件…") }
                 }
             }
+            .disabled(busy || attempted)
             .navigationTitle("整理到 NAS 文件夹").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(copyMode ? "复制" : "移动") { Task { await apply() } }
-                        .disabled(selectedFolderID.isEmpty || remoteIDs.isEmpty || busy)
+                    Button("预览操作") { confirm = true }
+                        .disabled(selectedFolder == nil || remoteIDs.isEmpty || busy || attempted || store.api == nil || store.offline)
                 }
             }
             .interactiveDismissDisabled(busy)
+            .onAppear {
+                owner = store.visibleScope
+                if let initialFolder { selectedFolderID = initialFolder.id }
+            }
+            .onChange(of: store.visibleScope) { _, _ in dismiss() }
+            .confirmationDialog("确认\(copyMode ? "复制" : "移动") \(remoteIDs.count) 项原件？", isPresented: $confirm, titleVisibility: .visible) {
+                Button(copyMode ? "确认复制" : "确认移动", role: copyMode ? nil : .destructive) { Task { await apply() } }
+                Button("取消", role: .cancel) {}
+            } message: {
+                let target = destinations.first { $0.id == selectedFolderID }
+                let folder = target?.filter["folderPath"] ?? ""
+                Text("目标为「\(folder.isEmpty ? target?.title ?? "" : folder)」。\(copyMode ? "来源文件保留。" : "将改变 NAS 原件的存放目录。")本机照片不受影响。仅本机的 \(items.count - remoteIDs.count) 项将跳过。")
+            }
         }
     }
 
     private func apply() async {
-        guard let target = destinations.first(where: { $0.id == selectedFolderID }),
+        guard !attempted, !busy, owner == store.visibleScope, let target = selectedFolder,
               let lib = Int(target.filter["libraryId"] ?? ""),
               let api = store.api, !store.offline else { return }
         let path = target.filter["folderPath"] ?? ""
         busy = true; issue = nil
         defer { busy = false }
+        let originals = items.compactMap(\.remote), copying = copyMode
+        var completed = 0, skipped = 0
         do {
-            try await api.moveMediaToFolder(mediaIds: remoteIDs, targetLibraryId: lib, targetFolderPath: path, copy: copyMode)
+            let current = try await api.complete(GalleryPage(ids: remoteIDs, filter: [:])) { _, _ in }
+            guard current.count == originals.count, zip(originals, current).allSatisfy({ prior, now in
+                !prior.filename.isEmpty && prior.sameMetadata(as: now) && prior.libraryId == now.libraryId &&
+                prior.isMissing != true && now.isMissing != true && now.deletedAt == nil &&
+                ((prior.sourceVersion != nil && prior.sourceVersion == now.sourceVersion) || (prior.sourceVersion == nil && prior.sameOriginal(as: now)))
+            }) else { throw GalleryError.mismatch }
+            for offset in stride(from: 0, to: current.count, by: 1024) {
+                try Task.checkCancellation()
+                guard store.api?.session == api.session, !store.offline else { throw GalleryError.expired }
+                guard target.filter == selectedFolder?.filter else { throw GalleryError.mismatch }
+                let batch = Array(current.dropFirst(offset).prefix(1024))
+                attempted = true
+                let result = try await api.moveMediaToFolder(batch, targetLibraryId: lib, targetFolderPath: path, copy: copying)
+                let count = result.movedCount + result.copiedCount
+                completed += count; skipped += result.skippedCount
+                guard result.errors.isEmpty, count + result.skippedCount == batch.count else { throw GalleryError.mismatch }
+            }
             await store.refreshRemote()
-            onDone("已\(copyMode ? "复制" : "移动") \(remoteIDs.count) 项到「\(target.title)」")
+            onDone("已\(copying ? "复制" : "移动") \(completed) 项到「\(target.title)」，跳过 \(skipped) 项")
             dismiss()
         } catch {
-            issue = error.localizedDescription
+            issue = attempted ? "已确认完成 \(completed) 项，跳过 \(skipped) 项。其余项目请刷新后核对，避免重复操作。\(error.localizedDescription)" : error.localizedDescription
+            if attempted { await store.refreshRemote() }
             await store.handle(error, scope: api.session.scope)
         }
     }
@@ -471,7 +512,9 @@ enum AlbumMembershipActions {
             guard let api = store.api, !store.offline else { throw TransferError.unavailable }
             let ids = items.compactMap { $0.remote?.id }
             guard !ids.isEmpty else { return }
-            try await api.removeFromAlbum(albumId: albumId, mediaIds: ids)
+            let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
+            guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
+            try await api.batchAlbum(albumId, mediaIds: ids, removing: true, expectedEditPages: pages)
             await store.refreshRemote()
         } else if let localID = album.localID, album.editable {
             guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [localID], options: nil).firstObject else {

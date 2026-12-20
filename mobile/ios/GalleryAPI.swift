@@ -873,11 +873,21 @@ struct BatchDatePayload: Encodable, Sendable, Equatable {
     var incrementSeconds: Int?
     var estimatedDate: HistoricalEstimatePayload??
 
-    enum CodingKeys: String, CodingKey { case mediaIds, mode, offsetMinutes, takenAt, incrementSeconds, estimatedDate }
+    var locationName: String??
+    var expectedEditPages: [String]?
+    enum CodingKeys: String, CodingKey {
+        case mediaIds, mode, offsetMinutes, takenAt, incrementSeconds, estimatedDate, locationName, requireAll, expectedEditPages
+    }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(mediaIds, forKey: .mediaIds)
         try c.encode(mode, forKey: .mode)
+        try c.encode(true, forKey: .requireAll)
+        try c.encodeIfPresent(expectedEditPages, forKey: .expectedEditPages)
+        if let locationName {
+            if let name = locationName { try c.encode(name, forKey: .locationName) }
+            else { try c.encodeNil(forKey: .locationName) }
+        }
         if let offsetMinutes { try c.encode(offsetMinutes, forKey: .offsetMinutes) }
         if let takenAt { try c.encode(takenAt, forKey: .takenAt) }
         if let incrementSeconds { try c.encode(incrementSeconds, forKey: .incrementSeconds) }
@@ -978,11 +988,12 @@ extension GalleryAPI {
         try checkMutation(response, data: data)
     }
 
-    func removeFromAlbum(albumId: String, mediaIds: [Int]) async throws {
-        for start in stride(from: 0, to: mediaIds.count, by: 200) {
-            let slice = Array(mediaIds[start..<min(start + 200, mediaIds.count)])
-            _ = try await mutate("albums/\(albumId)/media", ["mediaIds": slice], method: "DELETE")
-        }
+    func batchAlbum(_ albumId: String, mediaIds: [Int], removing: Bool, expectedEditPages: [String]?) async throws {
+        guard let album = Int(albumId), album > 0, !mediaIds.isEmpty else { throw GalleryError.invalid }
+        let request = MetadataBatch(action: removing ? "removeFromAlbum" : "addToAlbum", mediaIds: mediaIds,
+                                    albumId: album, expectedEditPages: expectedEditPages)
+        let response = try await mutate("media/batch", request)
+        try Self.confirmBatch(response, count: mediaIds.count)
     }
 
     func deleteAlbum(albumId: String) async throws {
@@ -1010,12 +1021,35 @@ extension GalleryAPI {
         return Self.extractFolderUnlockCookie(from: http, url: session.origin)
     }
 
-    func moveMediaToFolder(mediaIds: [Int], targetLibraryId: Int, targetFolderPath: String, copy: Bool) async throws {
-        struct Body: Encodable { let mediaIds: [Int]; let targetLibraryId: Int; let targetFolderPath: String; let mode: String }
-        _ = try await mutate(
-            "media/move-to-folder",
-            Body(mediaIds: mediaIds, targetLibraryId: targetLibraryId, targetFolderPath: targetFolderPath, mode: copy ? "copy" : "move")
-        )
+    struct FolderResult: Decodable, Sendable {
+        let movedCount: Int
+        let copiedCount: Int
+        let skippedCount: Int
+        let errors: [String]
+    }
+
+    func moveMediaToFolder(_ photos: [RemotePhoto], targetLibraryId: Int, targetFolderPath: String, copy: Bool) async throws -> FolderResult {
+        struct Body: Encodable {
+            let mediaIds: [Int]
+            let targetLibraryId: Int
+            let targetFolderPath: String
+            let mode: String
+            let expected: [String:String]
+        }
+        var expected = [String:String]()
+        for photo in photos {
+            guard photo.id > 0, photo.isMissing != true, photo.deletedAt == nil, expected[String(photo.id)] == nil,
+                  let key = photo.sourceVersion ?? photo.contentKey, !key.isEmpty else { throw GalleryError.mismatch }
+            expected[String(photo.id)] = key + "#" + photo.filename
+        }
+        let data = try await mutate("media/move-to-folder", Body(mediaIds: photos.map(\.id),
+            targetLibraryId: targetLibraryId, targetFolderPath: targetFolderPath, mode: copy ? "copy" : "move", expected: expected))
+        let receipt = try JSONDecoder().decode(FolderResult.self, from: data)
+        guard receipt.movedCount >= 0, receipt.copiedCount >= 0, receipt.skippedCount >= 0,
+              receipt.movedCount <= photos.count, receipt.copiedCount <= photos.count, receipt.skippedCount <= photos.count,
+              (copy ? receipt.movedCount : receipt.copiedCount) == 0,
+              receipt.movedCount + receipt.copiedCount + receipt.skippedCount <= photos.count else { throw GalleryError.invalid }
+        return receipt
     }
 
     static func extractFolderUnlockCookie(from response: HTTPURLResponse, url: URL) -> String? {
@@ -1079,6 +1113,34 @@ extension GalleryAPI {
         _ = try await mutate("media/\(id)", patch, method: "PATCH")
     }
 
+    // Stream one page at a time instead of allocating a second copy of the
+    // entire selection. Older servers have no version token and still need
+    // the same per-item checks. Never mix responses from both protocols.
+    func checkMetadataTargets(_ photos: [RemotePhoto]) async throws -> [String]? {
+        struct Batch: Decodable { let items: [RemotePhoto]; let editVersion: String? }
+        guard !photos.isEmpty, Set(photos.map(\.id)).count == photos.count else { throw GalleryError.mismatch }
+        var versions = [String]()
+        for start in stride(from: 0, to: photos.count, by: 256) {
+            try Task.checkCancellation()
+            let page = photos[start..<min(start + 256, photos.count)]
+            let ids = page.map { String($0.id) }.joined(separator: ",")
+            let batch: Batch = try await get("timeline/items", ["ids": ids, "editCheck": "1", "contentKey": "1"])
+            try Task.checkCancellation()
+            let rows = Dictionary(batch.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            guard batch.items.count == page.count, rows.count == page.count, page.allSatisfy({ source in
+                guard let latest = rows[source.id] else { return false }
+                return source.sameMetadata(as: latest) && source.libraryId == latest.libraryId && latest.deletedAt == nil &&
+                    latest.isMissing != true && (source.sourceVersion == nil || source.sourceVersion == latest.sourceVersion) &&
+                    (source.contentKey == nil || source.identity == latest.identity)
+            }) else { throw GalleryError.mismatch }
+            if let version = batch.editVersion {
+                guard version.count == 64, versions.count == start / 256 else { throw GalleryError.invalid }
+                versions.append(version)
+            } else if !versions.isEmpty { throw GalleryError.invalid }
+        }
+        return versions.isEmpty ? nil : versions
+    }
+
     func batchDate(_ payload: BatchDatePayload) async throws {
         let data = try await mutate("media/batch-date", payload, method: "POST")
         try Self.confirmBatch(data, count: payload.mediaIds.count)
@@ -1119,14 +1181,25 @@ extension GalleryAPI {
         return try JSONDecoder().decode(Response.self, from: data).tags
     }
 
-    func batchTag(_ mediaIds: [Int], tagPath: String, remove: Bool = false) async throws {
-        struct Body: Encodable { let action: String; let mediaIds: [Int]; let tagPath: String }
-        _ = try await mutate("media/batch", Body(action: remove ? "removeTag" : "addTag", mediaIds: mediaIds, tagPath: tagPath))
+    private struct MetadataBatch: Encodable {
+        let action: String
+        let mediaIds: [Int]
+        var tagPath: String?
+        var rating: Int?
+        var albumId: Int?
+        var expectedEditPages: [String]?
+        let requireAll = true
     }
 
-    func batchRate(_ mediaIds: [Int], rating: Int) async throws {
-        struct Body: Encodable { let action: String; let mediaIds: [Int]; let rating: Int }
-        _ = try await mutate("media/batch", Body(action: "rate", mediaIds: mediaIds, rating: rating))
+    func batchTag(_ mediaIds: [Int], tagPath: String, remove: Bool = false, expectedEditPages: [String]? = nil) async throws {
+        let request = MetadataBatch(action: remove ? "removeTag" : "addTag", mediaIds: mediaIds,
+                                    tagPath: tagPath, expectedEditPages: expectedEditPages)
+        try Self.confirmBatch(try await mutate("media/batch", request), count: mediaIds.count)
+    }
+
+    func batchRate(_ mediaIds: [Int], rating: Int, expectedEditPages: [String]? = nil) async throws {
+        let request = MetadataBatch(action: "rate", mediaIds: mediaIds, rating: rating, expectedEditPages: expectedEditPages)
+        try Self.confirmBatch(try await mutate("media/batch", request), count: mediaIds.count)
     }
 
     func widgetPhotos(rules: WidgetFilter) async throws -> [GalleryItem] {

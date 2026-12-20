@@ -20,6 +20,41 @@ struct AlbumDrop: Identifiable {
     let payloads: [AlbumDrag]
 }
 
+struct DropPreview: View {
+    let items: [GalleryItem]
+    let target: AlbumLink
+    var copying = false
+    var duplicates: Int?
+    private var destination: String {
+        if let path = target.filter["folderPath"], !path.isEmpty { return path }
+        return target.title
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: 5) {
+                ForEach(items.prefix(6)) { item in
+                    GalleryImage(item: item)
+                        .aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: 66, maxHeight: 66)
+                        .clipShape(.rect(cornerRadius: 7))
+                }
+                if items.count > 6 { Text("+\(items.count - 6)").font(.caption).lineLimit(1) }
+            }.accessibilityHidden(true)
+            Label(destination, systemImage: target.symbol).font(.headline)
+            if target.folderDestination {
+                Text(copying ? "将在 NAS 建立副本，源文件保留。" : "将移动 NAS 原件，原目录不再保留这些文件。")
+            } else if let duplicates {
+                Text("预计新增 \(items.count - duplicates) 项，已有 \(duplicates) 项。仅更新相册归属，原件保留在原处。")
+            } else {
+                ProgressView("正在核对已在相册中的项目…")
+            }
+        } header: {
+            Text("预览 · \(items.count) 项 · 视频 \(items.lazy.filter(\.video).count) · 实况 \(items.lazy.filter(\.live).count)")
+        }
+    }
+}
+
 struct AlbumDropZone: ViewModifier {
     @Environment(GalleryStore.self) private var store
     let album: AlbumLink
@@ -55,6 +90,7 @@ struct GallerySidebar: View {
     @Binding var albumID: String?
     @Binding var tool: SidebarTool?
     @State private var unlockingFolder: AlbumLink?
+    @AppStorage("gallery.sidebarWidth") private var sidebarWidth = 238.0
 
     var body: some View {
         List(selection: Binding<SideDestination?>(get: {
@@ -78,9 +114,13 @@ struct GallerySidebar: View {
             }
         })) {
             Label("照片", systemImage: "photo.on.rectangle.angled").tag(SideDestination.main(.photos))
+                .accessibilityIdentifier("sidebar.photos")
             Label("相册", systemImage: "rectangle.stack").tag(SideDestination.main(.albums))
+                .accessibilityIdentifier("sidebar.albums")
             Label("探索", systemImage: "sparkle.magnifyingglass").tag(SideDestination.main(.discover))
+                .accessibilityIdentifier("sidebar.discover")
             Label("我的", systemImage: "person.crop.circle").badge(work.failures.count).tag(SideDestination.main(.account))
+                .accessibilityIdentifier("sidebar.account")
             if store.api != nil && !store.offline {
                 Section("整理与外链") {
                     Label("标签管理", systemImage: "tag").tag(SideDestination.tool(.tags))
@@ -99,7 +139,19 @@ struct GallerySidebar: View {
             albums("NAS 相册", store.albums)
             folderSection("NAS 文件夹", store.folders)
         }.navigationTitle("Lumina").listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 196, ideal: 238, max: 360)
+            .navigationSplitViewColumnWidth(min: 196, ideal: sidebarWidth, max: 360)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu("调整侧栏宽度", systemImage: "rectangle.split.3x1") {
+                        Picker("侧栏宽度", selection: $sidebarWidth) {
+                            Text("紧凑").tag(196.0)
+                            Text("标准").tag(238.0)
+                            Text("宽松").tag(304.0)
+                            Text("宽幅").tag(360.0)
+                        }
+                    }.accessibilityIdentifier("gallery.sidebar.width")
+                }
+            }
             .onChange(of: store.visibleScope) { _, _ in albumID = nil; tool = nil }
             .onChange(of: store.tab) { _, tab in if tab != .albums { albumID = nil } }
             .sheet(item: $unlockingFolder) { locked in

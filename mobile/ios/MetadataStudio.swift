@@ -356,11 +356,35 @@ struct BatchDateSheet: View {
     @State private var season: EstimateSeason = .none
     @State private var basis = ""
     @State private var clearEstimate = false
+    @State private var editDevice = false
+    @State private var editNAS = false
+    @State private var confirm = false
+    @State private var owner: UUID?
+    @State private var submitted = false
     @State private var busy = false
     @State private var issue: String?
 
     private var remoteIDs: [Int] { items.compactMap { $0.remote?.id } }
     private var localIDs: [String] { items.compactMap { $0.local?.id } }
+
+    private var online: Bool { store.api != nil && !store.offline && store.api?.session.role != "viewer" }
+    private var device: Bool { editDevice && mode != 2 }
+    private var nas: Bool { editNAS || mode == 2 }
+    private var valid: Bool {
+        guard !busy && !submitted && (device || nas), owner == store.visibleScope else { return false }
+        if nas && (!online || remoteIDs.isEmpty) { return false }
+        if device && (!store.canRead || localIDs.isEmpty) { return false }
+        return mode != 0 || offsetHours * 60 + offsetMinutes != 0
+    }
+    private var summary: String {
+        [device ? "本机 \(localIDs.count) 项" : "", nas ? "NAS \(remoteIDs.count) 项" : ""]
+            .filter { !$0.isEmpty }.joined(separator: "，")
+    }
+    private var operation: String {
+        if mode == 0 { return "偏移 \(offsetHours * 60 + offsetMinutes) 分钟" }
+        if mode == 1 { return "从 \(baseDate.formatted()) 开始，每项递增 \(incrementSeconds) 秒" }
+        return clearEstimate ? "清除大致年代" : "标注大致年代 \(startYearText) \(endYearText) \(season.title)"
+    }
 
     var body: some View {
         NavigationStack {
@@ -369,12 +393,24 @@ struct BatchDateSheet: View {
                     Picker("修改方式", selection: $mode) {
                         Text("偏移时间").tag(0)
                         Text("指定时间").tag(1)
-                        if !remoteIDs.isEmpty && store.api != nil && !store.offline {
+                        if !remoteIDs.isEmpty && (online || mode == 2) {
                             Text("大致年代").tag(2)
                         }
                     }.pickerStyle(.segmented)
                 } footer: {
                     Text("已选 \(items.count) 项（本机 \(localIDs.count) · NAS \(remoteIDs.count)）。")
+                }
+
+                if mode != 2 {
+                    Section("应用范围") {
+                        if !localIDs.isEmpty {
+                            Toggle("系统相册 · \(localIDs.count) 项", isOn: $editDevice).disabled(!store.canRead)
+                        }
+                        if !remoteIDs.isEmpty {
+                            Toggle("NAS · \(remoteIDs.count) 项", isOn: $editNAS).disabled(!online)
+                            if !online { Text("NAS 暂不可写，未选中的图库保持不变。").font(.footnote) }
+                        }
+                    }
                 }
 
                 if mode == 0 {
@@ -389,7 +425,7 @@ struct BatchDateSheet: View {
                         DatePicker("起始时间", selection: $baseDate, displayedComponents: [.date, .hourAndMinute])
                         Stepper("每张递增：\(incrementSeconds) 秒", value: $incrementSeconds, in: 0...3600)
                     } header: { Text("批量设定时间") } footer: {
-                        Text("按现有顺序依次递增拍摄时间，避免所有照片时间戳重叠。")
+                        Text("各图库按原拍摄时间从早到晚分别递增，两个图库的项目不同可能造成时间差。")
                     }
                 } else {
                     Section("老照片大致年代（仅 NAS）") {
@@ -411,84 +447,97 @@ struct BatchDateSheet: View {
                 if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
                 if busy { ProgressView("正在批量更新…") }
             }
+            .disabled(busy || submitted)
             .navigationTitle("批量调整时间").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .cancellationAction) { Button(submitted ? "关闭" : "取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("应用") { Task { await apply() } }.disabled(busy || items.isEmpty)
+                    Button("预览") { confirm = true }.disabled(!valid)
                 }
             }
+            .confirmationDialog(operation + "？", isPresented: $confirm, titleVisibility: .visible) {
+                Button("应用更改", role: mode == 2 && clearEstimate ? .destructive : nil) { Task { await apply() } }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将修改\(summary)。" + (mode == 1 && nas ? "NAS 中已有的大致年代标注将由指定时间替代。" : ""))
+            }
+            .onAppear {
+                owner = store.visibleScope
+                editNAS = !remoteIDs.isEmpty && online
+                editDevice = !localIDs.isEmpty && store.canRead
+            }
+            .onChange(of: store.visibleScope) { _, _ in dismiss() }
             .interactiveDismissDisabled(busy)
         }
     }
 
     private func apply() async {
-        guard !busy else { return }
+        guard valid else { return }
         busy = true
         issue = nil
         defer { busy = false }
-        let api = store.api
+        let api = store.api, details = summary
+        let remote = nas ? items.compactMap(\.remote) : []
+        let local = device ? items.compactMap(\.local) : []
+        let minutes = offsetHours * 60 + offsetMinutes
+        let start = baseDate, step = incrementSeconds, offset = mode == 0
+        var committed = false
         do {
-            if mode == 0 {
-                let totalMinutes = offsetHours * 60 + offsetMinutes
-                guard totalMinutes != 0 else {
-                    throw NSError(domain: "LuminaDate", code: 1, userInfo: [NSLocalizedDescriptionKey: "请设置非零的时间偏移量。"])
+            if !local.isEmpty {
+                let assets = try BatchAssets.checked(local)
+                if offset && (0..<assets.count).contains(where: { assets.object(at: $0).creationDate == nil }) {
+                    throw NSError(domain: "LuminaDate", code: 2, userInfo: [NSLocalizedDescriptionKey: "有本机项目缺少拍摄时间，请改用指定时间。"])
                 }
-                if !localIDs.isEmpty && store.canRead {
-                    let assets = PHAsset.fetchAssets(withLocalIdentifiers: localIDs, options: nil)
-                    let delta = TimeInterval(totalMinutes * 60)
-                    try await PHPhotoLibrary.shared().performChanges {
-                        assets.enumerateObjects { asset, _, _ in
-                            if let old = asset.creationDate {
-                                PHAssetChangeRequest(for: asset).creationDate = old.addingTimeInterval(delta)
-                            }
-                        }
-                    }
-                    store.scheduleRefresh(work: TransferAutomation.shared.work)
-                }
-                if !remoteIDs.isEmpty, let api, !store.offline {
-                    try await api.batchDate(BatchDatePayload(mediaIds: remoteIDs, mode: "offset", offsetMinutes: totalMinutes))
-                    await store.refreshRemote()
-                }
-            } else if mode == 1 {
-                if !localIDs.isEmpty && store.canRead {
-                    let assets = PHAsset.fetchAssets(withLocalIdentifiers: localIDs, options: nil)
-                    var list = [PHAsset]()
-                    assets.enumerateObjects { asset, _, _ in list.append(asset) }
-                    list.sort { ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast) }
-                    try await PHPhotoLibrary.shared().performChanges {
-                        for (idx, asset) in list.enumerated() {
-                            PHAssetChangeRequest(for: asset).creationDate = baseDate.addingTimeInterval(TimeInterval(idx * incrementSeconds))
-                        }
-                    }
-                    store.scheduleRefresh(work: TransferAutomation.shared.work)
-                }
-                if !remoteIDs.isEmpty, let api, !store.offline {
-                    let iso = ISO8601DateFormatter().string(from: baseDate)
-                    try await api.batchDate(BatchDatePayload(mediaIds: remoteIDs, mode: "set", takenAt: iso, incrementSeconds: incrementSeconds))
-                    await store.refreshRemote()
-                }
-            } else {
-                guard !remoteIDs.isEmpty, let api, !store.offline else { throw TransferError.unavailable }
-                let estimate: HistoricalEstimatePayload?
-                if clearEstimate {
-                    estimate = nil
-                } else {
-                    estimate = try HistoricalEstimatePayload.validated(
-                        startText: startYearText,
-                        endText: endYearText,
-                        season: season == .none ? nil : season.rawValue,
-                        basis: basis
-                    )
-                }
-                try await api.batchDate(BatchDatePayload(mediaIds: remoteIDs, mode: "keep", estimatedDate: .some(estimate)))
-                await store.refreshRemote()
             }
-            onDone("已更新 \(items.count) 项拍摄时间")
+            if !remote.isEmpty {
+                guard let api else { throw TransferError.unavailable }
+                let ids = remote.map(\.id)
+                var request: BatchDatePayload
+                if mode == 0 {
+                    request = BatchDatePayload(mediaIds: ids, mode: "offset", offsetMinutes: minutes)
+                } else if mode == 1 {
+                    request = BatchDatePayload(mediaIds: ids, mode: "set", takenAt: ISO8601DateFormatter().string(from: start),
+                                               incrementSeconds: step)
+                } else {
+                    let estimate = clearEstimate ? nil : try HistoricalEstimatePayload.validated(
+                        startText: startYearText, endText: endYearText,
+                        season: season == .none ? nil : season.rawValue, basis: basis
+                    )
+                    request = BatchDatePayload(mediaIds: ids, mode: "keep", estimatedDate: .some(estimate))
+                }
+                request.expectedEditPages = try await api.checkMetadataTargets(remote)
+                guard api.session == store.api?.session && !store.offline else { throw GalleryError.expired }
+                // A lost reply to an offset request must never trigger an automatic second offset.
+                submitted = true
+                try await api.batchDate(request)
+                committed = true
+            }
+            if !local.isEmpty {
+                guard owner == store.visibleScope else { throw GalleryError.expired }
+                let assets = try BatchAssets.checked(local)
+                let ordered = (0..<assets.count).map { assets.object(at: $0) }.sorted {
+                    if $0.creationDate == $1.creationDate { return $0.localIdentifier < $1.localIdentifier }
+                    return ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast)
+                }
+                let dates = try ordered.enumerated().map { index, asset -> Date in
+                    if !offset { return start.addingTimeInterval(TimeInterval(index * step)) }
+                    guard let date = asset.creationDate else { throw GalleryError.mismatch }
+                    return date.addingTimeInterval(TimeInterval(minutes * 60))
+                }
+                try await PHPhotoLibrary.shared().performChanges {
+                    for (asset, date) in zip(ordered, dates) { PHAssetChangeRequest(for: asset).creationDate = date }
+                }
+                store.scheduleRefresh(work: TransferAutomation.shared.work)
+            }
+            if committed { await store.refreshRemote() }
+            onDone((mode == 2 ? "已更新大致年代 · " : "已更新拍摄时间 · ") + details)
             dismiss()
         } catch {
+            if committed { issue = "NAS 已更新，本机未修改。关闭后仅选择本机重试。" + error.localizedDescription }
+            else if submitted { issue = "未收到完整 NAS 确认，本机未修改。请先刷新核对，避免重复偏移。" + error.localizedDescription }
+            else { issue = error.localizedDescription }
+            if submitted { await store.refreshRemote() }
             if let api { await store.handle(error, scope: api.session.scope) }
-            issue = error.localizedDescription
         }
     }
 }
@@ -499,6 +548,7 @@ struct BatchTagAndRateSheet: View {
     let items: [GalleryItem]
     let onDone: (String) -> Void
 
+    @State private var owner: UUID?
     @State private var rating = 0
     @State private var allTags = [MediaTag]()
     @State private var newTag = ""
@@ -515,6 +565,10 @@ struct BatchTagAndRateSheet: View {
                     ContentUnavailableView("仅支持在线 NAS 项目", systemImage: "tag.slash",
                         description: Text("批量标签与星级评分保存在 NAS 图库。所选项目中没有可操作的 NAS 照片。"))
                 } else {
+                    Section {
+                        Text("本次仅修改 NAS \(remoteIDs.count) 项，跳过仅在本机的 \(items.count - remoteIDs.count) 项。")
+                            .font(.footnote)
+                    }
                     Section("批量星级评分（\(remoteIDs.count) 项）") {
                         HStack {
                             StarRatingControl(rating: rating, disabled: busy) { value in
@@ -553,8 +607,12 @@ struct BatchTagAndRateSheet: View {
                     }
                 }
             }
+            .disabled(busy)
+            .interactiveDismissDisabled(busy)
+            .onAppear { owner = store.visibleScope }
+            .onChange(of: store.visibleScope) { _, _ in dismiss() }
             .navigationTitle("标签与评分").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.disabled(busy) } }
             .task { await loadTags() }
         }
     }
@@ -568,11 +626,14 @@ struct BatchTagAndRateSheet: View {
     }
 
     private func applyRating() async {
-        guard let api = store.api, !remoteIDs.isEmpty else { return }
+        guard !busy, let api = store.api, !store.offline, owner == store.visibleScope, !remoteIDs.isEmpty else { return }
         busy = true; issue = nil
         defer { busy = false }
         do {
-            try await api.batchRate(remoteIDs, rating: rating)
+            let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
+            guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
+            try await api.batchRate(remoteIDs, rating: rating, expectedEditPages: pages)
+            await store.refreshRemote()
             onDone("已为 \(remoteIDs.count) 项设置 \(rating) 星评分")
             dismiss()
         } catch {
@@ -583,11 +644,14 @@ struct BatchTagAndRateSheet: View {
 
     private func mutateTag(_ raw: String, remove: Bool) async {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let api = store.api, !remoteIDs.isEmpty else { return }
+        guard !clean.isEmpty, !busy, let api = store.api, !store.offline, owner == store.visibleScope, !remoteIDs.isEmpty else { return }
         busy = true; issue = nil
         defer { busy = false }
         do {
-            try await api.batchTag(remoteIDs, tagPath: clean, remove: remove)
+            let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
+            guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
+            try await api.batchTag(remoteIDs, tagPath: clean, remove: remove, expectedEditPages: pages)
+            await store.refreshRemote()
             newTag = ""
             allTags = (try? await api.fetchTags()) ?? allTags
             onDone(remove ? "已从 \(remoteIDs.count) 项移除「\(clean)」" : "已为 \(remoteIDs.count) 项添加「\(clean)」")

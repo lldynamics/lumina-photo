@@ -500,6 +500,17 @@ enum GalleryFixtures {
         let batchDate = BatchDatePayload(mediaIds: [1, 2], mode: "offset", offsetMinutes: -120)
         let dateObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(batchDate)) as! [String: Any]
         precondition((dateObj["mode"] as? String) == "offset" && (dateObj["offsetMinutes"] as? Int) == -120)
+        precondition(LocationPoint(" -90.0 ", "180") != nil && LocationPoint("90.1","1") == nil)
+        precondition(LocationPoint("nan","0") == nil && LocationPoint("0","-181") == nil)
+        let removeLocation = BatchDatePayload(mediaIds:[1,2], mode:"keep", locationName:.some(nil))
+        let changes = try JSONSerialization.jsonObject(with: JSONEncoder().encode(removeLocation)) as! [String: Any]
+        precondition(changes["locationName"] is NSNull && changes["takenAt"] == nil && changes["requireAll"] as? Bool == true)
+        try GalleryAPI.confirmBatch(Data(#"{"ok":true,"affected":2}"#.utf8), count:2)
+        do {
+            try GalleryAPI.confirmBatch(Data(#"{"ok":true,"affected":1}"#.utf8), count:2)
+            preconditionFailure("partial updates must not report complete")
+        } catch GalleryError.mismatch {}
+        print("Batch location: coordinate limits, explicit clearing, preserved dates and partial receipts passed")
         let shareRec = PublicShareRecord(
             id: 7, token: "abc123", title: "旅行", shareType: "selection",
             hasPasscode: true, allowDownload: true, stripExif: true,

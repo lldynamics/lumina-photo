@@ -110,19 +110,34 @@ struct PhotoCompare: View {
     let photos: [GalleryItem]
     @State private var zoom = ZoomGroup()
     @State private var linked = true
+    private func compare(_ item: GalleryItem, index: Int) -> some View {
+        GalleryImage(item: item, large: true, zoomGroup: linked ? zoom : nil)
+            .id(item.id)
+            .overlay(alignment: .bottom) {
+                Text("\(index + 1) · " + item.date.wallLabel(.day))
+                    .font(.caption).padding(7).background(.ultraThinMaterial, in: Capsule()).padding(8)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityIdentifier("compare.photo.\(index)")
+    }
     var body: some View {
         NavigationStack {
             GeometryReader { geo in
-                let split = geo.size.width > 600 || geo.size.width > geo.size.height
-                let layout = split ? AnyLayout(HStackLayout(spacing: 2)) : AnyLayout(VStackLayout(spacing: 2))
-                layout {
-                    ForEach(photos.prefix(2)) { item in
-                        GalleryImage(item: item, large: true, zoomGroup: linked ? zoom : nil)
-                            .overlay(alignment: .bottom) {
-                                Text(item.date.wallLabel(.day)).font(.caption).padding(7).background(
-                                    .ultraThinMaterial, in: Capsule()
-                                ).padding()
+                let four = photos.count == 4
+                let columns = four || geo.size.width > 600 || geo.size.width > geo.size.height ? 2 : 1
+                let rows = (photos.count + columns - 1) / columns
+                let width = max(1, (geo.size.width - CGFloat(columns - 1) * 2) / CGFloat(columns))
+                let height = max(1, (geo.size.height - CGFloat(rows - 1) * 2) / CGFloat(max(1,rows)))
+                VStack(spacing: 2) {
+                    ForEach(0..<rows, id: \.self) { row in
+                        HStack(spacing: 2) {
+                            ForEach(0..<columns, id: \.self) { column in
+                                let i = row * columns + column
+                                if photos.indices.contains(i) {
+                                    compare(photos[i], index: i).frame(width: width, height: height).clipped()
+                                }
                             }
+                        }
                     }
                 }
             }.background(.black).navigationTitle("照片对比").navigationBarTitleDisplayMode(.inline)
@@ -130,7 +145,10 @@ struct PhotoCompare: View {
                     ToolbarItem(placement: .topBarLeading) {
                         Button(linked ? "取消联动" : "同步缩放", systemImage: linked ? "link" : "link.badge.plus") {
                             linked.toggle()
-                        }.accessibilityValue(linked ? "已联动" : "独立")
+                            if linked { zoom.reset() }
+                        }.accessibilityLabel(linked ? "取消联动" : "同步缩放")
+                            .accessibilityValue(linked ? "已联动" : "独立")
+                            .accessibilityIdentifier("compare.sync").keyboardShortcut("l")
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button("复位", systemImage: "arrow.counterclockwise") { zoom.reset() }.disabled(!linked)
