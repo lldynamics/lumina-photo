@@ -10,8 +10,8 @@ import { extractRelativeDir, filterAndDedupeFiles } from '../lib/mediaFormats';
 import type {
   ActiveFolderSelection, ImportResult, IngestDuplicateAction, IngestStructureMode, LocalImportProgress,
 } from '../lib/types';
+import { planUploadItems, withLiveCompanions } from '../lib/uploadPlan';
 import {
-  planUploadItems, pollLocalImport, runUploadQueue, withLiveCompanions,
   type UploadFailedItem,
   type UploadProgressState,
   type UploadRunOutcome,
@@ -500,6 +500,8 @@ function useUploadQueueController() {
           failedCount: 0,
         });
 
+        const { runUploadQueue } = await import('../lib/uploadEngine');
+        controller.signal.throwIfAborted();
         const outcome = await runUploadQueue({
           files: activeFiles,
           initialSkippedUnsupported: activeSkipped,
@@ -671,6 +673,8 @@ function useUploadQueueController() {
 
     let started = false;
     try {
+      const { pollLocalImport } = await import('../lib/uploadEngine');
+      signal.throwIfAborted();
       const initial = await api.startLocalImport(params, signal);
       if (signal.aborted) return;
       started = true;

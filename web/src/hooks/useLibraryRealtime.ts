@@ -2,7 +2,7 @@ import { clearSessionProof, galleryReadUrl, sessionProof, watchSessionProof } fr
 import { clearRecentFolders, clearSharedTargetCache } from '../lib/mobileOrganize';
 import { ResourceRefresh } from '../lib/resourceRefresh';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
-import { clearAllUploadReceipts } from '../lib/uploadEngine';
+import { clearAllUploadReceipts } from '../lib/uploadReceipts';
 import { SCOPE_KEY } from '../lib/uploadRecovery';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiHttpError } from '../lib/api';

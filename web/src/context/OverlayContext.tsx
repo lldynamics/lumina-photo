@@ -17,7 +17,7 @@ import type { FileDrop } from '../lib/fileDrop';
 import { formatBytes } from '../lib/format';
 import { clearRecentFolders, clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction, transferLaunchFolder } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
-import { clearAllUploadReceipts } from '../lib/uploadEngine';
+import { clearAllUploadReceipts } from '../lib/uploadReceipts';
 import type {
   ActiveFolderSelection, LibraryFolderTree, MediaFilterParams, MediaItem, SmartAlbum,
 } from '../lib/types';

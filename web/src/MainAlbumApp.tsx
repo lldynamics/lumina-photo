@@ -15,7 +15,7 @@ import { SelectionProvider, useSelection } from './context/SelectionContext';
 import { UploadQueueProvider } from './context/UploadQueueContext';
 import { sharedSmallThumbCache } from './lib/thumbCache';
 import { clearRecentFolders } from './lib/mobileOrganize';
-import { clearAllUploadReceipts } from './lib/uploadEngine';
+import { clearAllUploadReceipts } from './lib/uploadReceipts';
 
 const DiskWarning = () => {
   const { diskLevel } = useCatalog();

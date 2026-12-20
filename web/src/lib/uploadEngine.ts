@@ -1,6 +1,9 @@
+import { planUploadItems, type UploadUnit } from './uploadPlan';
+export * from './uploadPlan';
 import { api, ApiHttpError } from './api';
 import { sourceKey } from './fileDrop';
-import { CHECKPOINT_KEY, UPLOAD_RESET_EVENT } from './uploadRecovery';
+import { RECEIPT_PREFIX } from './uploadReceipts';
+export { clearAllUploadReceipts } from './uploadReceipts';
 import { classifyClientMedia, extractRelativeDir, fileExtension, INVALID_UPLOAD_DIRECTORY, RAW_EXTS } from './mediaFormats';
 import type {
   ClientDuplicateCheckItem,
@@ -19,12 +22,10 @@ import {
 
 export const UPLOAD_BATCH_MAX_FILES = 40;
 export const UPLOAD_BATCH_MAX_BYTES = 64 * 1024 * 1024;
-export const CHUNK_THRESHOLD_BYTES = 8 * 1024 * 1024;
 export const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 export const CHUNK_UPLOAD_CONCURRENCY = 3;
 export const PRECHECK_HASH_CONCURRENCY = 6;
 const PRECHECK_API_BATCH = 100;
-const RECEIPT_PREFIX = 'lumina.upload.v2.';
 const RECEIPT_TTL_MS = 48 * 3600_000;
 
 export function uploadConcurrency(device?: {
@@ -71,14 +72,6 @@ export interface UploadRunOutcome {
   precheckSkippedCount: number;
   aborted: boolean;
   fatalError: string | null;
-}
-
-export interface UploadUnit {
-  id: string;
-  kind: 'regular' | 'chunked' | 'live';
-  files: File[];
-  totalBytes: number;
-  relativeDir: string | null;
 }
 
 interface StoredUploadReceipt {
@@ -136,120 +129,6 @@ function saveUploadReceipt(key: string, receipt: StoredUploadReceipt): void {
 
 function removeUploadReceipt(key: string): void {
   try { getReceiptStore()?.removeItem(key); } catch { /* ignore */ }
-}
-
-/** Wipe all persisted chunked-upload receipts (e.g. on logout, account switch, or folder relock). */
-export function clearAllUploadReceipts(storage?: Storage | null): void {
-  const targets: Storage[] = [];
-  if (storage !== undefined) {
-    if (storage) targets.push(storage);
-  } else {
-    try { if (typeof localStorage !== 'undefined') targets.push(localStorage); } catch { /* ignore */ }
-    try { if (typeof sessionStorage !== 'undefined') targets.push(sessionStorage); } catch { /* ignore */ }
-  }
-  for (const store of targets) {
-    try {
-      for (let i = store.length - 1; i >= 0; i--) {
-        const k = store.key(i);
-        if (k && (k.startsWith(RECEIPT_PREFIX) || k === CHECKPOINT_KEY)) store.removeItem(k);
-      }
-    } catch { /* ignore */ }
-  }
-  if (storage === undefined && typeof window !== 'undefined') window.dispatchEvent(new Event(UPLOAD_RESET_EVENT));
-}
-
-export function isLargeOrVideoFile(f: File): boolean {
-  return (
-    f.size >= CHUNK_THRESHOLD_BYTES ||
-    f.type.startsWith('video/') ||
-    classifyClientMedia(f.name) === 'video'
-  );
-}
-
-export function planUploadItems(
-  files: readonly File[],
-  keyFn: (f: File) => string = sourceKey,
-): {
-  regularUnits: UploadUnit[];
-  chunkUnits: UploadUnit[];
-  unsupportedFiles: string[];
-} {
-  const unsupportedFiles: string[] = [];
-  const supported: File[] = [];
-  for (const file of files) {
-    if (!classifyClientMedia(file.name)) {
-      unsupportedFiles.push(keyFn(file) || file.name);
-      continue;
-    }
-    supported.push(file);
-  }
-
-  const byStem = new Map<string, File[]>();
-  for (const file of supported) {
-    const key = keyFn(file);
-    const split = key.lastIndexOf('/') + 1;
-    const stem = key.slice(0, split) + key.slice(split).replace(/\.[^./]+$/, '').toLowerCase();
-    const group = byStem.get(stem) ?? [];
-    group.push(file);
-    byStem.set(stem, group);
-  }
-
-  const regularUnits: UploadUnit[] = [];
-  const chunkUnits: UploadUnit[] = [];
-  let seq = 0;
-
-  for (const group of byStem.values()) {
-    const photos = group.filter((f) => classifyClientMedia(f.name) === 'photo');
-    const movies = group.filter((f) => /\.mov$/i.test(f.name));
-    const pair = photos.length === 1 && movies.length === 1 ? [photos[0], movies[0]] : null;
-    if (pair) {
-      chunkUnits.push({
-        id: `live-${++seq}`,
-        kind: 'live',
-        files: pair,
-        totalBytes: pair[0].size + pair[1].size,
-        relativeDir: extractRelativeDir(keyFn(pair[0])),
-      });
-    }
-    for (const file of group) {
-      if (pair && pair.includes(file)) continue;
-      const relDir = extractRelativeDir(keyFn(file));
-      if (isLargeOrVideoFile(file)) {
-        chunkUnits.push({
-          id: `chunk-${++seq}`,
-          kind: 'chunked',
-          files: [file],
-          totalBytes: file.size,
-          relativeDir: relDir,
-        });
-      } else {
-        regularUnits.push({
-          id: `reg-${++seq}`,
-          kind: 'regular',
-          files: [file],
-          totalBytes: file.size,
-          relativeDir: relDir,
-        });
-      }
-    }
-  }
-
-  return { regularUnits, chunkUnits, unsupportedFiles };
-}
-
-// Adding a file (or removing an ambiguous third file) can form a new Live
-// Photo. Apply a hold or retry to the whole pair without mutating React state.
-export function withLiveCompanions(files: readonly File[], selected: Set<File>): Set<File> {
-  if (!selected.size || selected.size === files.length) return selected;
-  let result = selected;
-  for (const unit of planUploadItems(files).chunkUnits) {
-    if (unit.kind !== 'live') continue;
-    const [photo, motion] = unit.files;
-    if (selected.has(photo) === selected.has(motion)) continue;
-    if (result === selected) result = new Set(selected);
-    result.add(photo).add(motion);
-  }
-  return result;
 }
 
 /** Check only files that still need uploading after duplicate detection. */

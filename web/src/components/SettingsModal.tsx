@@ -14,16 +14,17 @@ import {
 import type {
   AiStatusResponse, AuthStatusResponse, GridDensity, Library, LibraryFolderTree, SystemDiagnostics, UserRole,
 } from '../lib/types';
-import { AdminSecurityModal } from './AdminAuthModal';
-import { AiCenterModal } from './AiCenterModal';
-import { BackupRestoreModal } from './BackupRestoreModal';
-import { FolderPrivacySettingsPanel } from './FolderPrivacySettingsPanel';
-import { LanAccessModal } from './LanAccessModal';
-import { MobileBackupPanel } from './MobileBackupPanel';
-import { SetupModal } from './SetupModal';
-import { SoftwareUpdatePanel } from './SoftwareUpdatePanel';
 import { DensitySelector } from './shared/DensitySelector';
 import { INPUT_CLS, SegmentedControl } from './shared/ui';
+
+const AdminSecurityModal = React.lazy(() => import('./AdminAuthModal').then(m => ({ default: m.AdminSecurityModal })));
+const AiCenterModal = React.lazy(() => import('./AiCenterModal').then(m => ({ default: m.AiCenterModal })));
+const BackupRestoreModal = React.lazy(() => import('./BackupRestoreModal').then(m => ({ default: m.BackupRestoreModal })));
+const FolderPrivacySettingsPanel = React.lazy(() => import('./FolderPrivacySettingsPanel').then(m => ({ default: m.FolderPrivacySettingsPanel })));
+const LanAccessModal = React.lazy(() => import('./LanAccessModal').then(m => ({ default: m.LanAccessModal })));
+const MobileBackupPanel = React.lazy(() => import('./MobileBackupPanel').then(m => ({ default: m.MobileBackupPanel })));
+const SetupModal = React.lazy(() => import('./SetupModal').then(m => ({ default: m.SetupModal })));
+const SoftwareUpdatePanel = React.lazy(() => import('./SoftwareUpdatePanel').then(m => ({ default: m.SoftwareUpdatePanel })));
 
 export type SettingsTab =
   | 'ai' | 'libraries' | 'mobileBackup' | 'privacy'
@@ -320,6 +321,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <React.Suspense fallback={<p role="status" className="p-4 text-sm">正在加载设置…</p>}>
             <EmbeddedCloseContext.Provider value={setPanelBusy}>
             {activeTab === 'ai' && (
               <AiCenterModal open embedded status={aiStatus} onClose={onClose} onStatusUpdated={onAiStatusUpdated} onNotify={onNotify} onChanged={onLibrariesChanged} userRole={userRole} isAdmin={isAdmin} />
@@ -355,6 +357,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {activeTab === 'updates' && isAdmin && (
               <SoftwareUpdatePanel onBackup={() => navigateToTab('backup')} />
             )}
+            </React.Suspense>
             {activeTab === 'diagnostics' && isAdmin && (
               <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
                 <div className="flex items-center justify-between gap-2">
