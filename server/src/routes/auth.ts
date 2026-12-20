@@ -13,6 +13,7 @@ import {
 } from '../media/folderPrivacy.js';
 import { parsePositiveId, writeFolderUnlockCookie } from './routeUtils.js';
 import {
+  trustedProxyPeer,
   extractClientIp,
   getOrCreateHmacSecret,
   hashSecretAsync,
@@ -150,7 +151,7 @@ function revokeSessionToken(db: DatabaseSync, token: string | undefined, expires
 
 export function requestProtocol(req: FastifyRequest, cfg: AppConfig): 'http' | 'https' | null {
   const raw = req.headers['x-forwarded-proto'];
-  if (raw && cfg.trustProxy) {
+  if (raw && trustedProxyPeer(cfg, req.raw.socket.remoteAddress)) {
     const values = (Array.isArray(raw) ? raw.join(',') : raw).split(',').map((v) => v.trim().toLowerCase());
     if (values.length === 0 || values.some((v) => v !== values[0]) || (values[0] !== 'http' && values[0] !== 'https')) {
       return null;
@@ -238,6 +239,7 @@ function allowSetup(req: FastifyRequest, cfg: AppConfig, local: boolean): boolea
   const inNetwork = (address: string) => isIP(address) !== 0 && (isLoopbackAddress(address) || setupNetworks.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4'));
   const peer = req.raw.socket.remoteAddress ?? '';
   if (!cfg.trustProxy) return inNetwork(peer);
+  if (!trustedProxyPeer(cfg, peer)) return false;
   // A proxy's own address cannot establish that the browser is on the LAN.
   if (!isLoopbackAddress(peer) && !inNetwork(peer)) return false;
   const sources = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip'].filter(key => req.headers[key] !== undefined);
@@ -449,7 +451,7 @@ function validatePasscodeLength(
   msgs: { tooShort: string; tooLong: string },
   allowEmpty = false,
 ): boolean {
-  if ((!allowEmpty || passcode.length > 0) && passcode.length < 4) {
+  if ((!allowEmpty || passcode.length > 0) && passcode.length < 8) {
     reply.code(400).send({ error: msgs.tooShort });
     return false;
   }
@@ -466,6 +468,7 @@ export function registerAuthRoutes(
   db: DatabaseSync,
   adminSecret: string,
 ): void {
+  const accountLimiter = new SlidingWindowRateLimiter(40, 5 * 60_000);
   const loginLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
   const loginIpLimiter = new SlidingWindowRateLimiter(24, 5 * 60_000);
   const passcodeChangeLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
@@ -576,6 +579,8 @@ export function registerAuthRoutes(
       const releaseLoginAttempt = loginLimiter.reserve(`login:${accountKey}:${clientIp}`);
       if (!releaseLoginAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
 
+      const releaseAccountAttempt = accountLimiter.reserve(accountKey);
+      if (!releaseAccountAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
       const input = req.body?.passcode?.trim() ?? '';
       if (input.length > 256) return reply.code(401).send({ error: '访问口令不正确' });
       const cOpts = cookieOptions(req, cfg);
@@ -591,6 +596,7 @@ export function registerAuthRoutes(
           return reply.code(401).send({ error: '用户名或访问口令不正确' });
         }
 
+        releaseAccountAttempt();
         releaseLoginAttempt();
         releaseIpAttempt();
         const mapped = mapUserRow(currentUser);
@@ -618,6 +624,7 @@ export function registerAuthRoutes(
         return reply.code(401).send({ error: requireName ? '用户名或访问口令不正确' : '管理员访问口令不正确' });
       }
 
+      releaseAccountAttempt();
       releaseLoginAttempt();
       releaseIpAttempt();
       const { token: adminToken } = signAdminSessionToken(sessionFingerprint, adminSecret);
@@ -678,7 +685,7 @@ export function registerAuthRoutes(
       let newHash: string | null | undefined;
       if (body.newPasscode !== undefined) {
         const cleaned = body.newPasscode === null ? '' : body.newPasscode.trim();
-        if (!validatePasscodeLength(cleaned, reply, { tooShort: '管理员口令长度至少为 4 位字符', tooLong: '管理员口令长度不能超过 256 位字符' }, true)) {
+        if (!validatePasscodeLength(cleaned, reply, { tooShort: '管理员口令长度至少为 8 位字符', tooLong: '管理员口令长度不能超过 256 位字符' }, true)) {
           return;
         }
         newHash = cleaned ? await hashSecretAsync(cleaned) : null;
@@ -802,7 +809,7 @@ export function registerAuthRoutes(
     if (role !== 'admin' && role !== 'member' && role !== 'viewer') {
       return reply.code(400).send({ error: '无效的成员角色' });
     }
-    if (!validatePasscodeLength(passcode, reply, { tooShort: '成员登录口令至少需要 4 位字符', tooLong: '成员登录口令长度不能超过 256 位字符' })) {
+    if (!validatePasscodeLength(passcode, reply, { tooShort: '成员登录口令至少需要 8 位字符', tooLong: '成员登录口令长度不能超过 256 位字符' })) {
       return;
     }
     const nameTaken = () => username.toLowerCase() === getSetting(db, 'admin_username')?.toLowerCase() ||
@@ -849,7 +856,7 @@ export function registerAuthRoutes(
       return reply.code(400).send({ error: '成员账号参数无效' });
     }
     const cleaned = body.passcode?.trim() ?? '';
-    if (!validatePasscodeLength(cleaned, reply, { tooShort: '成员口令至少为 4 位字符', tooLong: '成员口令长度不能超过 256 位字符' }, true)) {
+    if (!validatePasscodeLength(cleaned, reply, { tooShort: '成员口令至少为 8 位字符', tooLong: '成员口令长度不能超过 256 位字符' }, true)) {
       return;
     }
     const newHash = cleaned ? await hashSecretAsync(cleaned) : null;

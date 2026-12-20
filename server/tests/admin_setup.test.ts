@@ -10,11 +10,11 @@ import { initSchema } from '../src/db/schema.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
-async function fixture(t: TestContext, options: { managed?: boolean; legacy?: boolean; trustProxy?: boolean } = {}) {
+async function fixture(t: TestContext, options: { managed?: boolean; legacy?: boolean; trustProxy?: boolean; trustedProxyIps?: string[] } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-setup-'));
   const cfg = createConfig({
     dataDir, port: 0, adminPasscodeEnv: options.managed ? 'managed-test' : null,
-    trustProxy: options.trustProxy ?? false, storeAdminPasscode: false,
+    trustedProxyIps: options.trustedProxyIps, trustProxy: options.trustProxy ?? false, storeAdminPasscode: false,
   });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
@@ -104,7 +104,9 @@ test('setup refuses remote HTTP, untrusted forwarding and public clients, suppor
   const f = await fixture(t);
   assert.equal((await f.setup('owner', undefined, remote)).statusCode, 403);
   assert.equal((await f.setup('owner', undefined, remote, proxy)).statusCode, 403);
-  const nas = await fixture(t, { trustProxy: true });
+  const untrusted = await fixture(t, { trustProxy: true });
+  assert.equal((await untrusted.setup('owner', undefined, remote, proxy)).statusCode, 403);
+  const nas = await fixture(t, { trustProxy: true, trustedProxyIps: [remote] });
   for (const source of ['', '192.0.2.4', '192.0.2.4, 10.0.0.2']) {
     const headers = { ...proxy, 'x-forwarded-for': source };
     assert.equal((await nas.setup('owner', undefined, remote, headers)).statusCode, 403);

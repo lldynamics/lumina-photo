@@ -297,7 +297,8 @@ LUMINA_PERF_INTERVAL_MS=3000 BENCH_ROUNDS=100 node --import ./benchmarks/macos-i
 | `LUMINA_ALLOWED_ROOTS` | 不限制 | 可选限制允许浏览/导入/导出的宿主机根目录白名单（逗号或系统路径分隔符分隔） |
 | `LUMINA_CORS_ORIGINS` | 空 | 明确允许跨域访问的前端源地址；本机开发服务器需自行配置，例如 `http://localhost:5173` |
 | `LUMINA_PROXY_IP_HEADER` | 空 | 仅信任反代时有效。默认核对各来源头，地址不一致会拒绝需要限流的请求。多层反代可指定由可信代理强制覆盖的 `X-Real-IP`、`CF-Connecting-IP` 或 `X-Forwarded-For`（最右地址）。首次初始化仍要求所有来源均为内网或本机地址。 |
-| `LUMINA_TRUST_PROXY` | `false` | 后端仅可由可信反向代理访问时，设为 `true` 或 `1` 以信任 `X-Forwarded-*` 请求头（用于 HTTPS Cookie `Secure`、同源 Origin 校验与按真实客户端 IP 限流） |
+| `LUMINA_TRUST_PROXY` | `false` | 后端仅可由可信反向代理访问时，设为 `true` 或 `1` 以信任回环地址及下列白名单内的直属代理。代理必须覆盖转发头。HTTPS 响应启用一年 HSTS，切换前请确认域名可持续使用 HTTPS |
+| `LUMINA_TRUSTED_PROXY_IPS` | 空 | 上一项开启时额外信任的代理 IP，以逗号分隔，例如 `192.168.1.10,192.168.1.11`。不接受域名或 CIDR |
 | `LUMINA_NO_TRAY` | 空 | 设为 `1` 时禁用右上角菜单栏 / Linux 系统托盘图标 |
 | `LUMINA_OPEN_ON_READY` | 空 | 设为 `1` 时服务就绪后自动在默认浏览器打开页面 |
 | `LUMINA_TRASH_DIR` | 系统废纸篓 | 可选自定义回收目录（推荐 NAS 容器指向与照片库同卷的独立目录，替代 XDG Trash） |

@@ -331,6 +331,8 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       LUMINA_TLS_CERT: path.join(tmpRoot, 'cert "name" & 100%.pem'),
       LUMINA_TLS_KEY: path.join(tmpRoot, 'private key.pem'),
       LUMINA_PUBLIC_ORIGIN: 'https://photos.example.test:9443',
+      LUMINA_TRUST_PROXY: '1',
+      LUMINA_TRUSTED_PROXY_IPS: '192.0.2.1,192.0.2.2',
       LUMINA_AUTO_BACKUP_INTERVAL_HOURS: '1',
       LUMINA_AUTO_BACKUP_KEEP: '12',
       LUMINA_TRASH_DIR: path.join(tmpRoot,'trash & recovered'),

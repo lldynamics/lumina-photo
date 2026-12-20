@@ -124,17 +124,22 @@ function canonicalClientIp(ip: string): string {
   return raw;
 }
 
+export function trustedProxyPeer(cfg: Pick<AppConfig, 'trustProxy' | 'trustedProxyIps'>, peer?: string): boolean {
+  return Boolean(cfg.trustProxy && peer && (isLoopbackAddress(peer) ||
+    cfg.trustedProxyIps?.some(ip => canonicalClientIp(ip) === canonicalClientIp(peer))));
+}
+
 export function extractClientIp(
   req: {
     ip?: string;
     headers: Record<string, string | string[] | undefined>;
     raw: { socket: { remoteAddress?: string } };
   },
-  cfg: Pick<AppConfig, 'trustProxy' | 'proxyIpHeader'>,
+  cfg: Pick<AppConfig, 'trustProxy' | 'proxyIpHeader' | 'trustedProxyIps'>,
 ): string {
   const clampIp = (val: string) => val.trim().slice(0, 64) || 'unknown';
   const remote = clampIp(req.raw.socket.remoteAddress || req.ip || 'unknown');
-  if (!cfg.trustProxy) return remote;
+  if (!trustedProxyPeer(cfg, remote)) return remote;
   const hasForwardingHeaders = Object.keys(req.headers).some(
     (k) => k === 'forwarded' || k.startsWith('x-forwarded-') || k.startsWith('cf-') || k === 'x-real-ip',
   );
@@ -258,5 +263,5 @@ export const SECURITY_RESPONSE_HEADERS: Record<string, string> = {
   'X-Frame-Options': 'DENY',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' blob: https:",
 };

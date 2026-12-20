@@ -59,7 +59,7 @@ import { registerSmartAlbumRoutes } from './routes/smartAlbums.js';
 import { registerSystemRoutes } from './routes/system.js';
 import { registerTagRoutes } from './routes/tags.js';
 import { registerTimelineRoutes } from './routes/timeline.js';
-import { getOrCreateHmacSecret, SECURITY_RESPONSE_HEADERS } from './services/cryptoAuth.js';
+import { getOrCreateHmacSecret, trustedProxyPeer, SECURITY_RESPONSE_HEADERS } from './services/cryptoAuth.js';
 import type { LanDiscoveryService } from './services/lanDiscovery.js';
 import { startPerformanceMonitor } from './services/performanceMonitor.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from './services/diskSpace.js';
@@ -189,7 +189,8 @@ export async function buildApp(
     return reply.send(err);
   };
   const baseServerOptions = {
-    logger: isSilentTest ? false : { level: 'warn' }, bodyLimit: 10 * 1024 * 1024, trustProxy: cfg.trustProxy, frameworkErrors,
+    logger: isSilentTest ? false : { level: 'warn' }, bodyLimit: 10 * 1024 * 1024,
+    trustProxy: cfg.trustProxy && ((ip: string, hop: number) => hop === 0 && trustedProxyPeer(cfg, ip)), frameworkErrors,
   };
   const app = (
     https ? Fastify({ ...baseServerOptions, http2: true, https: { ...https, allowHTTP1: true } }) : Fastify(baseServerOptions)
@@ -200,6 +201,7 @@ export async function buildApp(
     if (route.startsWith('/api/') && (!reply.hasHeader('Cache-Control') || String(reply.getHeader('content-type')).includes('application/json'))) {
       reply.header('Cache-Control', 'private, no-store');
     }
+    if (requestProtocol(req, cfg) === 'https') reply.header('Strict-Transport-Security', 'max-age=31536000');
     for (const [header, value] of Object.entries(SECURITY_RESPONSE_HEADERS)) reply.header(header, value);
 
     if (
@@ -305,7 +307,7 @@ export async function buildApp(
     const originProto = requestProtocol(req, cfg);
     if (!originProto) return reply.code(400).send({ error: '代理转发的协议不一致' });
     const hostHeader = req.headers.host ?? (typeof req.headers[':authority'] === 'string' ? req.headers[':authority'] : undefined);
-    if (req.headers.origin && !isAllowedOrigin(req.headers.origin, hostHeader, req.headers['x-forwarded-host'], cfg.trustProxy, originProto, cfg.corsOrigins)) {
+    if (req.headers.origin && !isAllowedOrigin(req.headers.origin, hostHeader, req.headers['x-forwarded-host'], trustedProxyPeer(cfg, req.raw.socket.remoteAddress), originProto, cfg.corsOrigins)) {
       return reply.code(403).send({ error: '跨站请求已被安全策略拦截 (Untrusted Origin)' });
     }
 

@@ -389,7 +389,7 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
           username: 'scoped_m',
           displayName: '受限成员',
           role: 'member',
-          passcode: '4321',
+          passcode: 'test4321',
           allowedLibraryIds: [lib1Id],
         },
       })
@@ -400,7 +400,7 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
         await app.inject({
           method: 'POST',
           url: '/api/auth/login',
-          payload: { username: 'scoped_m', passcode: '4321' },
+          payload: { username: 'scoped_m', passcode: 'test4321' },
         })
       ).headers,
       'lumina_user_session',
@@ -597,7 +597,7 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
           username: 'backup_secret_user',
           displayName: '秘密用户',
           role: 'viewer',
-          passcode: '9999',
+          passcode: 'test9999',
         },
       })
     ).json().user;

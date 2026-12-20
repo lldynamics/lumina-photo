@@ -184,7 +184,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
           username: 'viewer1',
           displayName: '访客一号',
           role: 'viewer',
-          passcode: '1111',
+          passcode: 'test1111',
           allowedLibraryIds: [lib1Id],
         },
       })
@@ -198,7 +198,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
           username: 'member1',
           displayName: '成员一号',
           role: 'member',
-          passcode: '2222',
+          passcode: 'test2222',
           allowedLibraryIds: [lib1Id],
         },
       })
@@ -209,7 +209,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
         await app.inject({
           method: 'POST',
           url: '/api/auth/login',
-          payload: { username: 'viewer1', passcode: '1111' },
+          payload: { username: 'viewer1', passcode: 'test1111' },
         })
       ).headers,
       'lumina_user_session',
@@ -220,7 +220,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
         await app.inject({
           method: 'POST',
           url: '/api/auth/login',
-          payload: { username: 'member1', passcode: '2222' },
+          payload: { username: 'member1', passcode: 'test2222' },
         })
       ).headers,
       'lumina_user_session',
@@ -415,7 +415,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
           username: 'kid',
           displayName: '小朋友',
           role: 'viewer',
-          passcode: '1234',
+          passcode: 'test1234',
         },
       })
     ).json().user;
@@ -432,7 +432,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
     const setPassRes = await app.inject({
       method: 'POST',
       url: '/api/auth/passcode',
-      payload: { newPasscode: '9876', requireOnLoopback: false },
+      payload: { newPasscode: 'test9876', requireOnLoopback: false },
     });
     assert.equal(setPassRes.statusCode, 200);
 
@@ -440,7 +440,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
       method: 'POST',
       url: '/api/auth/login',
       remoteAddress: '192.168.1.88',
-      payload: { passcode: '9876' },
+      payload: { passcode: 'test9876' },
     });
     assert.equal(lanAdminLogin.statusCode, 200);
     const adminCookie = extractCookieHeader(
@@ -453,7 +453,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
       url: '/api/auth/passcode',
       remoteAddress: '192.168.1.88',
       headers: { cookie: adminCookie },
-      payload: { newPasscode: '4321' },
+      payload: { newPasscode: 'test4321' },
     });
     assert.equal(noCurrentPass.statusCode, 401);
 
@@ -462,7 +462,7 @@ describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', 
       url: '/api/auth/passcode',
       remoteAddress: '192.168.1.88',
       headers: { cookie: adminCookie },
-      payload: { currentPasscode: '9876', newPasscode: null },
+      payload: { currentPasscode: 'test9876', newPasscode: null },
     });
     assert.equal(withCurrentPass.statusCode, 200);
 

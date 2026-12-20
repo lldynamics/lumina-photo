@@ -1,6 +1,7 @@
 import { assertPrivateWindowsDataDirectory } from './services/windowsDataDirectory.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLoopbackAddress } from './services/cryptoAuth.js';
@@ -42,6 +43,7 @@ export interface AppConfig {
   allowedRoots: string[];
   corsOrigins: string[];
   trustProxy: boolean;
+  trustedProxyIps?: string[];
   proxyIpHeader?: 'x-forwarded-for' | 'x-real-ip' | 'cf-connecting-ip';
   tlsCertPath: string | null;
   tlsKeyPath: string | null;
@@ -118,6 +120,9 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       path.join(os.homedir(), '.lumina-photo'),
   );
 
+  const trustedProxyIps = overrides.trustedProxyIps ?? (process.env.LUMINA_TRUSTED_PROXY_IPS ?? '')
+    .split(',').map(ip => ip.trim()).filter(Boolean);
+  if (trustedProxyIps.some(ip => !isIP(ip))) throw new Error('LUMINA_TRUSTED_PROXY_IPS 必须是逗号分隔的 IP 地址');
   const proxyIpHeader = overrides.proxyIpHeader ?? (process.env.LUMINA_PROXY_IP_HEADER?.trim().toLowerCase() || undefined);
   if (proxyIpHeader !== undefined && proxyIpHeader !== 'x-forwarded-for' && proxyIpHeader !== 'x-real-ip' && proxyIpHeader !== 'cf-connecting-ip') {
     throw new Error('LUMINA_PROXY_IP_HEADER 应为 X-Forwarded-For、X-Real-IP 或 CF-Connecting-IP');
@@ -209,6 +214,7 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     corsOrigins:
       overrides.corsOrigins ?? parseOriginList(process.env.LUMINA_CORS_ORIGINS),
     proxyIpHeader: proxyIpHeader || undefined,
+    trustedProxyIps,
     trustProxy:
       overrides.trustProxy ??
       (process.env.LUMINA_TRUST_PROXY === '1' ||

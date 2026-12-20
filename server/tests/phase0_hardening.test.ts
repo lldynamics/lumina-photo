@@ -461,7 +461,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
       assert.equal(dl.headers['x-frame-options'], 'DENY');
       assert.equal(dl.headers['x-content-type-options'], 'nosniff');
       assert.equal(dl.headers['referrer-policy'], 'no-referrer');
-      assert.equal(dl.headers['content-security-policy'], "frame-ancestors 'none'");
+      assert.match(String(dl.headers['content-security-policy']), /object-src 'none'; frame-ancestors 'none'; form-action 'self'/);
 
       // Remove auth requirement for clean HTTP SSE header probe
       db.prepare("DELETE FROM app_settings WHERE key IN ('admin_passcode_hash', 'admin_require_on_loopback')").run();
@@ -476,7 +476,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
         assert.equal(sseRes.headers['x-frame-options'], 'DENY');
         assert.equal(sseRes.headers['x-content-type-options'], 'nosniff');
         assert.equal(sseRes.headers['referrer-policy'], 'no-referrer');
-        assert.equal(sseRes.headers['content-security-policy'], "frame-ancestors 'none'");
+        assert.match(String(sseRes.headers['content-security-policy']), /object-src 'none'; frame-ancestors 'none'; form-action 'self'/);
       }
     } finally {
       db.prepare("DELETE FROM app_settings WHERE key IN ('admin_passcode_hash', 'admin_require_on_loopback')").run();

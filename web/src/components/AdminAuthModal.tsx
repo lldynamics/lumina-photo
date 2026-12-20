@@ -321,8 +321,8 @@ export const AdminSecurityModal: React.FC<{
                     <input type="password" value={currentPasscode} onChange={(e) => setCurrentPasscode(e.target.value)} placeholder="输入当前管理员口令..." className={INPUT_CLS} />
                   </Field>
                 )}
-                <Field label={authStatus?.hasPasscode ? '修改管理员口令（留空保持原口令不变）' : '设置管理员口令（至少 4 位）'}>
-                  <input type="password" value={newPasscode} onChange={(e) => setNewPasscode(e.target.value)} placeholder={authStatus?.hasPasscode ? '输入新口令以更新...' : '例如：设置 4-16 位访问 PIN 码'} className={INPUT_CLS} />
+                <Field label={authStatus?.hasPasscode ? '修改管理员口令（留空保持原口令不变）' : '设置管理员口令（至少 8 位）'}>
+                  <input type="password" minLength={8} aria-label="新管理员口令" value={newPasscode} onChange={(e) => setNewPasscode(e.target.value)} placeholder={authStatus?.hasPasscode ? '输入新口令以更新...' : '输入至少 8 位的访问口令'} className={INPUT_CLS} />
                 </Field>
                 <label className="flex items-start gap-2 cursor-pointer">
                   <input type="checkbox" checked={requireOnLoopback} onChange={(e) => setRequireOnLoopback(e.target.checked)} className="mt-0.5" />
@@ -359,7 +359,7 @@ export const AdminSecurityModal: React.FC<{
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="用户名（英文/数字，如 mom）" required className="px-2.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none" />
                 <input value={newDisplayName} onChange={(e) => setNewDisplayName(e.target.value)} placeholder="称呼/昵称（如 妈妈）" className="px-2.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none" />
-                <input type="password" value={newUserPasscode} onChange={(e) => setNewUserPasscode(e.target.value)} placeholder="成员登录口令（至少 4 位）" required className="px-2.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none" />
+                <input type="password" minLength={8} aria-label="成员登录口令" value={newUserPasscode} onChange={(e) => setNewUserPasscode(e.target.value)} placeholder="成员登录口令（至少 8 位）" required className="px-2.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none" />
                 <select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)} className="px-2.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none">
                   <option value="viewer">只读访客（仅浏览/导出，禁止修改删图）</option>
                   <option value="member">家庭成员（可上传/收藏/建相册，禁止彻底清空）</option>
@@ -475,7 +475,7 @@ export const AdminSecurityModal: React.FC<{
                                 <option value="member">家庭成员</option>
                                 <option value="admin">联合管理员</option>
                               </select>
-                              <input type="password" value={editPasscode} onChange={(e) => setEditPasscode(e.target.value)} placeholder="新口令（留空不改）" className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none" />
+                              <input type="password" minLength={8} aria-label="新的成员口令" value={editPasscode} onChange={(e) => setEditPasscode(e.target.value)} placeholder="新口令（留空不改）" className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none" />
                             </div>
                             <LibraryRestrictionPicker libraries={libraries} restrict={editRestrictLibs} onToggleRestrict={setEditRestrictLibs} selectedIds={editSelectedLibIds} onChangeSelected={setEditSelectedLibIds} label="限制仅可查看指定图库目录" />
                             <div className="flex justify-end gap-2">
