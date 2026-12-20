@@ -55,6 +55,23 @@ function jpegHasExtraContent(data: Buffer): boolean {
   throw new Error('JPEG 原件结构不完整，已停止旋转');
 }
 
+// Keep byte-for-byte verification without allocating a second copy of the original.
+async function matchesFile(file: string | fs.FileHandle, expected: Buffer): Promise<boolean> {
+  const handle = typeof file === 'string' ? await fs.open(file, 'r') : file;
+  try {
+    const before = await handle.stat({bigint:true});
+    if (!before.isFile() || before.size !== BigInt(expected.length)) return false;
+    const block = Buffer.allocUnsafe(Math.min(1024 ** 2, expected.length));
+    for (let offset = 0; offset < expected.length;) {
+      const {bytesRead} = await handle.read(block, 0, Math.min(block.length, expected.length - offset), offset);
+      if (!bytesRead || !block.subarray(0,bytesRead).equals(expected.subarray(offset,offset+bytesRead))) return false;
+      offset += bytesRead;
+    }
+    const after = await handle.stat({bigint:true});
+    return before.ctimeNs === after.ctimeNs && before.size === after.size;
+  } finally { if (typeof file === 'string') await handle.close(); }
+}
+
 const pixelFileHash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 export const isEditableInPlaceExt = (ext: string) => ROTATABLE_PIXEL_EXTS.has(ext.toLowerCase());
 
@@ -313,7 +330,7 @@ async function commitPosixInPlaceWithBackup(
     const savedOriginal = await fs.open(originalBackup, 'r');
     try {
       const opened = await savedOriginal.stat({ bigint: true });
-      if (!opened.isFile() || opened.dev !== backupCreated.dev || opened.ino !== backupCreated.ino || !inputBuf.equals(await savedOriginal.readFile())) {
+      if (!opened.isFile() || opened.dev !== backupCreated.dev || opened.ino !== backupCreated.ino || !await matchesFile(savedOriginal, inputBuf)) {
         throw new Error('保存原片时内容发生变化');
       }
       await savedOriginal.sync();
@@ -337,7 +354,7 @@ async function commitPosixInPlaceWithBackup(
     await syncDirectory(revision);
     await syncDirectory(path.dirname(absPath));
     const tmpReady = await fs.lstat(tmpPath, { bigint: true });
-    if (!sameStatIdentity(tmpReady, tmpOwned, true) || !outBuf.equals(await fs.readFile(tmpPath))) {
+    if (!sameStatIdentity(tmpReady, tmpOwned, true) || !await matchesFile(tmpPath, outBuf)) {
       throw new Error('旋转临时文件已变化，已保留原片');
     }
 
@@ -347,10 +364,10 @@ async function commitPosixInPlaceWithBackup(
     if (
       !displaced.isFile() ||
       !sameStatIdentity(displaced, before) ||
-      !inputBuf.equals(await fs.readFile(tmpPath)) ||
+      !await matchesFile(tmpPath, inputBuf) ||
       published.dev !== tmpReady.dev ||
       published.ino !== tmpReady.ino ||
-      !outBuf.equals(await fs.readFile(absPath))
+      !await matchesFile(absPath, outBuf)
     ) {
       throw httpError(`旋转提交时文件发生变化；被替换的文件保存在 ${tmpPath}`, 409);
     }
@@ -409,7 +426,7 @@ export async function revertPhotoToOriginal(
       await fs.utimes(tmpPath, revertedAt, revertedAt);
       const ready = await fs.lstat(tmpPath, { bigint: true });
       if (!ready.isFile() || ready.nlink !== 1n || ready.dev !== owned.dev || ready.ino !== owned.ino ||
-          !origBuf.equals(await fs.readFile(tmpPath)) ||
+          !await matchesFile(tmpPath, origBuf) ||
           !sameStatIdentity(await fs.lstat(absPath, { bigint: true }), before, true)) {
         throw httpError('当前文件在还原期间发生变化，请重试', 409);
       }
@@ -420,8 +437,8 @@ export async function revertPhotoToOriginal(
       exchanged = true;
       const displaced = await fs.lstat(tmpPath, { bigint: true });
       const published = await fs.lstat(absPath, { bigint: true });
-      if (!displaced.isFile() || !sameStatIdentity(displaced, before) || !currentBuf.equals(await fs.readFile(tmpPath)) ||
-          !published.isFile() || !sameStatIdentity(published, ready) || !origBuf.equals(await fs.readFile(absPath))) {
+      if (!displaced.isFile() || !sameStatIdentity(displaced, before) || !await matchesFile(tmpPath, currentBuf) ||
+          !published.isFile() || !sameStatIdentity(published, ready) || !await matchesFile(absPath, origBuf)) {
         throw httpError(`还原时文件发生变化，已保留被替换的文件 ${tmpPath}`, 409);
       }
       await atomicFileOps.renameNoReplace(tmpPath, path.join(displacedDir, `.reverted-edited-${crypto.randomUUID().slice(0, 8)}`));
@@ -463,7 +480,7 @@ async function rotateWindowsWithBackup(absPath: string, before: BigIntStats, inp
       const saved = await fs.open(snapshot, 'r+');
       try {
         const opened = await saved.stat({ bigint: true });
-        if (!sameStatIdentity(opened, expected, true) || !inputBuf.equals(await saved.readFile())) {
+        if (!sameStatIdentity(opened, expected, true) || !await matchesFile(saved, inputBuf)) {
           throw new Error('原片备份已变化');
         }
         await saved.sync();
@@ -487,7 +504,7 @@ async function rotateWindowsWithBackup(absPath: string, before: BigIntStats, inp
       } finally { await output.close(); }
     });
     const ready = await fs.lstat(candidate, { bigint: true });
-    if (!ready.isFile() || ready.dev !== cloneStat.dev || ready.ino !== cloneStat.ino || ready.nlink !== 1n || !outBuf.equals(await fs.readFile(candidate))) {
+    if (!ready.isFile() || ready.dev !== cloneStat.dev || ready.ino !== cloneStat.ino || ready.nlink !== 1n || !await matchesFile(candidate, outBuf)) {
       throw new Error('旋转副本内容已变化');
     }
     await preserveFileMetadata(absPath, candidate, before, ready);
@@ -498,7 +515,7 @@ async function rotateWindowsWithBackup(absPath: string, before: BigIntStats, inp
     const matches = async (name: string, expected: BigIntStats, bytes: Buffer) => {
       const current = await fs.lstat(name, { bigint: true });
       if (!current.isFile() || current.nlink !== 1n || !sameStatIdentity(current, expected) ||
-          !bytes.equals(await fs.readFile(name))) throw new Error('旋转提交期间文件发生变化');
+          !await matchesFile(name, bytes)) throw new Error('旋转提交期间文件发生变化');
       return current;
     };
     let stat: BigIntStats;

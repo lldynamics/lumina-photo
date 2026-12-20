@@ -315,7 +315,7 @@ function createAccessGuardTransform(checkAccess?: () => void, onError?: () => vo
   });
 }
 
-async function spawnFfmpeg(
+export async function spawnFfmpeg(
   args: string[],
   opts: { timeout: number; fd?: number; signal?: AbortSignal; errorMsg: string },
 ): Promise<void> {
@@ -362,22 +362,21 @@ export async function extractVideoPoster(
 ): Promise<void> {
   await fsPromises.mkdir(path.dirname(outJpgPath), { recursive: true });
   const seekSec = durationMs && durationMs > 500 ? Math.min(1.5, Math.max(0.1, (durationMs / 1000) * 0.15)).toFixed(2) : '0';
-  await withVideoInput(filePath, access, access?.tmpDir ?? os.tmpdir(), true, async (inputFile, fd) => {
-    const run = async (seek: string[]) => {
+  const run = (seek: string[]) =>
+    withVideoInput(filePath, access, access?.tmpDir ?? os.tmpdir(), true, async (inputFile, fd) => {
       access?.checkAccess?.();
       await spawnFfmpeg(['-y', ...seek, ...mediaInputArgs(inputFile), '-frames:v', '1', '-q:v', '2', outJpgPath], {
         timeout: 20_000,
         fd,
         errorMsg: '视频预览转换失败',
       });
-    };
-    try {
-      await run(['-ss', seekSec]);
-      const st = await fsPromises.stat(outJpgPath).catch(() => null);
-      if (st && st.size > 0) return;
-    } catch { /* Fallback to frame 0. */ }
-    await run([]);
-  });
+    });
+  try {
+    await run(['-ss', seekSec]);
+    const st = await fsPromises.stat(outJpgPath).catch(() => null);
+    if (st && st.size > 0) return;
+  } catch { /* Retry frame zero with a fresh checked descriptor. */ }
+  await run([]);
 }
 
 export async function streamVideoRange(
@@ -949,7 +948,7 @@ export async function streamTranscodedVideo(
     reply.raw.off('close', cancelPreparation);
   }
 
-  const resolvedInput = input;
+  let resolvedInput = input;
   const startFfmpegAttempt = (encoder: HardwareVideoEncoder) =>
     new Promise<{ proc: ReturnType<typeof spawn>; firstChunk: Buffer }>((resolve, reject) => {
       const args = buildVideoTranscodeArgs({
@@ -1015,6 +1014,18 @@ export async function streamTranscodedVideo(
     } catch (hwErr) {
       if (hwEncoder === null || req.raw.aborted || reply.raw.destroyed) throw hwErr;
       console.warn(`[video] Hardware transcode (${hwEncoder}) failed early, retrying with libx264:`, (hwErr as Error).message);
+      if (resolvedInput.fd !== undefined && opened) {
+        access.checkAccess?.();
+        const fresh = await openCheckedReadFile(filePath, access.libraryRoot);
+        if (fileRevision(fresh.stat) !== fileRevision(opened.stat)) {
+          await fresh.handle.close();
+          throw new Error('视频文件已变化');
+        }
+        const old = opened;
+        opened = fresh;
+        await old.handle.close();
+        resolvedInput = { ...resolvedInput, fd: fresh.handle.fd };
+      }
       ({ proc, firstChunk } = await startFfmpegAttempt(null));
     }
   } catch (err) {
@@ -1041,6 +1052,10 @@ export async function streamTranscodedVideo(
   const resetStallTimer = () => {
     clearStallTimer();
     stallTimer = setTimeout(() => {
+      if (reply.raw.writableNeedDrain || guarded.writableNeedDrain || proc.stdout?.isPaused()) {
+        resetStallTimer();
+        return;
+      }
       cleanup();
       guarded.destroy();
     }, TRANSCODE_STALL_TIMEOUT_MS);

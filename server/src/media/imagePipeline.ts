@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { createWriteStream } from 'node:fs';
@@ -15,7 +16,7 @@ import { HEIC_EXTS, RAW_EXTS } from './formats.js';
 import { fileIdentity, fileRevision } from './hash.js';
 import { exiftool } from './metadata.js';
 import { openCheckedReadFile } from './osTrash.js';
-import { extractVideoPoster, FFMPEG_BIN, mediaInputArgs, pruneCacheDirectory } from './videoPipeline.js';
+import { spawnFfmpeg, extractVideoPoster, mediaInputArgs, pruneCacheDirectory } from './videoPipeline.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_EDIT_INPUT_BYTES = 128 * 1024 * 1024;
@@ -27,7 +28,8 @@ let activeFullResolutionJobs = 0;
 sharp.cache(false);
 
 export function reserveFullResolutionJob() {
-  if (activeFullResolutionJobs >= 2) {
+  const budget = Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity);
+  if (activeFullResolutionJobs >= (budget < 4 * 1024 ** 3 ? 1 : 2)) {
     throw Object.assign(new Error('高分辨率照片正在处理，请稍后重试'), { statusCode: 429 });
   }
   activeFullResolutionJobs++;
@@ -172,7 +174,7 @@ async function convertHeicFallback(
       await verifyDecodedPreview(resolved);
       return { filePath: resolved, cleanup };
     } catch {
-      await execFileAsync(FFMPEG_BIN, ['-y', ...mediaInputArgs(inputPath, true), '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
+      await spawnFfmpeg(['-y', ...mediaInputArgs(inputPath, true), '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000, errorMsg: 'HEIC 解码失败' });
       await verifyDecodedPreview(tmpJpg);
       return { filePath: tmpJpg, cleanup };
     }
