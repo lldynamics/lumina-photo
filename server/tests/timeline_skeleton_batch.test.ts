@@ -244,6 +244,48 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
     }
   });
 
+  it('hides a library only while browsing All Photos, including counts, selection and export', async () => {
+    const headers = { cookie: adminCookie };
+    const update = (exclusionScope: string, cookie = adminCookie) => app.inject({
+      method: 'PUT', url: '/api/folder-privacy/rule', headers: { cookie },
+      payload: { libraryId: lib1Id, folderPath: '', exclusionScope },
+    });
+    const get = (url: string, cookie = adminCookie) => app.inject({ method: 'GET', url, headers: { cookie } });
+    const url = '/api/timeline/skeleton?allPhotosView=1';
+    const before = await get(url);
+    assert.equal((await update('allPhotos', viewerCookie)).statusCode, 403);
+    try {
+      const response = await update('allPhotos');
+      assert.equal(response.statusCode, 200);
+      const root = response.json().libraries.find((lib: { libraryId: number }) => lib.libraryId === lib1Id);
+      assert.equal(root.exclusionScope, 'allPhotos');
+      assert.equal(root.isExcluded, false);
+      assert.equal((await update('unknown')).statusCode, 400);
+      const after = await get(url);
+      assert.notEqual(after.headers.etag, before.headers.etag);
+      const skeleton = decodeTimelineSkeletonBinary(rawToArrayBuffer(after.rawPayload));
+      assert.deepEqual([...skeleton.ids], [lib2IdMedia]);
+      assert.equal((await get('/api/timeline/buckets?allPhotosView=1', viewerCookie)).json().totalCount, 0);
+      assert.deepEqual((await get('/api/timeline/wall', viewerCookie)).json().days, []);
+      assert.equal((await get('/api/timeline/buckets?search=landscape', viewerCookie)).json().totalCount, 1);
+      assert.equal((await get('/api/timeline/buckets?allPhotosView=1&search=landscape')).json().totalCount, 1);
+      assert.equal((await get('/api/timeline/buckets')).json().totalCount, 2);
+      const stats = (await get('/api/system/info')).json().stats;
+      assert.equal(stats.allPhotosCount, 1);
+      assert.equal(stats.totalMedia, 2);
+      assert.deepEqual((await get('/api/timeline/selection?allPhotosView=1')).json().buckets[0].ids, [lib2IdMedia]);
+      const prepared = await app.inject({
+        method: 'POST', url: '/api/export/prepare', headers, payload: { scope: 'filter', filter: { allPhotosView: true } },
+      });
+      assert.equal(prepared.json().count, 1);
+      assert.equal((await update('global')).statusCode, 200);
+      assert.equal((await get('/api/timeline/buckets?search=landscape')).json().totalCount, 0);
+    } finally {
+      assert.equal((await update('none')).statusCode, 200);
+    }
+    assert.equal((await get('/api/timeline/buckets?allPhotosView=1')).json().totalCount, 2);
+  });
+
   it('serves binary timeline skeleton matching buckets, supports fallback mode, and enforces locked/excluded/viewer isolation', async () => {
     // 1. Admin global skeleton excludes locked & excluded folders, includes publicId + lib2IdMedia
     const skelRes = await app.inject({

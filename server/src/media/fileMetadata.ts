@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileIdentity } from './hash.js';
+import { linuxMetadataScript } from './linuxMetadata.js';
 
 const windowsCopyScript = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 public static class LuminaMetadata {
   [StructLayout(LayoutKind.Sequential)]
@@ -77,14 +79,51 @@ public static class LuminaMetadata {
   public static uint Attributes(string name) {
     uint value = GetFileAttributesW(name);
     if (value == 0xFFFFFFFF) throw new Win32Exception(Marshal.GetLastWin32Error());
-    return value;
+    // ARCHIVE is updated automatically when the primary data stream changes.
+    // NORMAL is the absence of all other flags.
+    return value & ~0xA0u;
   }
-  public static string AccessRules(string name) {
+  public static string AccessRules(string name, uint flags) {
+    if ((flags & 0x00000008u) == 0) return "";
     var part = AccessControlSections.Access;
     FileSystemSecurity rules = (Attributes(name) & 0x10) != 0
       ? (FileSystemSecurity)Directory.GetAccessControl(name, part)
       : File.GetAccessControl(name, part);
-    return rules.GetSecurityDescriptorSddlForm(part);
+    var items = new List<string>();
+    items.Add(rules.AreAccessRulesProtected ? "P" : "I");
+    foreach (FileSystemAccessRule rule in rules.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+      items.Add(string.Join("|",
+        rule.AccessControlType.ToString(),
+        rule.IdentityReference.Value,
+        ((int)rule.FileSystemRights).ToString(),
+        ((int)rule.InheritanceFlags).ToString(),
+        ((int)rule.PropagationFlags).ToString()));
+    }
+    items.Sort(StringComparer.Ordinal);
+    return string.Join("\n", items);
+  }
+  public static void CopyExplicitAccessRules(string source, string destination) {
+    using (var srcH = Open(source))
+    using (var dstH = Open(destination)) {
+      if ((VolumeFlags(srcH) & 0x00000008u) == 0 || (VolumeFlags(dstH) & 0x00000008u) == 0) return;
+    }
+    var part = AccessControlSections.Access;
+    bool isDir = (Attributes(source) & 0x10) != 0;
+    FileSystemSecurity srcAcl = isDir
+      ? (FileSystemSecurity)Directory.GetAccessControl(source, part)
+      : File.GetAccessControl(source, part);
+    FileSystemSecurity dstAcl = isDir
+      ? (FileSystemSecurity)Directory.GetAccessControl(destination, part)
+      : File.GetAccessControl(destination, part);
+    dstAcl.SetAccessRuleProtection(srcAcl.AreAccessRulesProtected, false);
+    foreach (FileSystemAccessRule existing in dstAcl.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+      dstAcl.RemoveAccessRuleSpecific(existing);
+    }
+    foreach (FileSystemAccessRule rule in srcAcl.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+      dstAcl.AddAccessRule(rule);
+    }
+    if (isDir) Directory.SetAccessControl(destination, (DirectorySecurity)dstAcl);
+    else File.SetAccessControl(destination, (FileSecurity)dstAcl);
   }
   public static uint VolumeFlags(SafeFileHandle file) {
     uint serial, maxName, flags;
@@ -176,13 +215,13 @@ function Verify-Pair([string] $source, [string] $destination) {
   if ([LuminaMetadata]::Attributes($source) -ne [LuminaMetadata]::Attributes($destination)) {
     throw 'File attributes differ'
   }
-  if ($env:LUMINA_VERIFY_TREE -eq '1') {
-    $sourceAcl = [LuminaMetadata]::AccessRules($source)
-    $destinationAcl = [LuminaMetadata]::AccessRules($destination)
-    if ($sourceAcl -cne $destinationAcl) { throw 'Access control entries differ' }
-  }
   $srcFlags = [LuminaMetadata]::VolumeFlags($src)
   $dstFlags = [LuminaMetadata]::VolumeFlags($dst)
+  if ($env:LUMINA_VERIFY_TREE -eq '1' -and (($srcFlags -band 0x00000008) -ne 0) -and (($dstFlags -band 0x00000008) -ne 0)) {
+    $sourceAcl = [LuminaMetadata]::AccessRules($source, $srcFlags)
+    $destinationAcl = [LuminaMetadata]::AccessRules($destination, $dstFlags)
+    if ($sourceAcl -cne $destinationAcl) { throw 'Access control entries differ' }
+  }
   $sourceEa = [LuminaMetadata]::ReadEa($src, $srcFlags)
   $destinationEa = [LuminaMetadata]::ReadEa($dst, $dstFlags)
   Compare-Maps $sourceEa $destinationEa 'Extended attributes'
@@ -197,6 +236,9 @@ function Verify-Pair([string] $source, [string] $destination) {
 if ($env:LUMINA_VERIFY_TREE -eq '1') {
   [Console]::InputEncoding = [System.Text.Encoding]::UTF8
   $pairs = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  if ($env:LUMINA_SYNC_ROOT_ACL -eq '1' -and $pairs.Count -gt 0) {
+    [LuminaMetadata]::CopyExplicitAccessRules($pairs[0].source, $pairs[0].destination)
+  }
   foreach ($pair in $pairs) { Verify-Pair $pair.source $pair.destination }
 } else {
   Verify-Pair $env:LUMINA_COPY_SOURCE $env:LUMINA_COPY_DESTINATION
@@ -204,18 +246,19 @@ if ($env:LUMINA_VERIFY_TREE -eq '1') {
 `;
 
 async function runWindowsScript(script: string, source: string, destination: string,
-  pairs?: Array<{ source: string; destination: string }>): Promise<void> {
+  pairs?: Array<{ source: string; destination: string }>, timeoutMs = 120_000, extraEnv?: Record<string, string>): Promise<void> {
   const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
       stdio: [pairs ? 'pipe' : 'ignore', 'ignore', 'pipe'],
       env: { ...process.env, LUMINA_COPY_SOURCE: source, LUMINA_COPY_DESTINATION: destination,
-        LUMINA_VERIFY_TREE: pairs ? '1' : '0' },
-      windowsHide: true,
+        LUMINA_VERIFY_TREE: pairs ? '1' : '0', ...extraEnv },
+      windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL',
     });
     let error = '';
-    child.stdin?.on('error', () => {});
+    child.stdin?.on('error', reject);
+    child.stderr?.on('error', reject);
     if (pairs) child.stdin?.end(JSON.stringify(pairs));
     child.stderr?.on('data', (chunk: Buffer) => { if (error.length < 4096) error += chunk.toString(); });
     child.once('error', reject);
@@ -230,7 +273,7 @@ async function runWindowsScript(script: string, source: string, destination: str
 /** CopyFileEx preserves Windows EAs, alternate streams and ordinary attributes. */
 export async function copyWindowsFileWithMetadata(source: string, destination: string): Promise<void> {
   if (process.platform !== 'win32') throw new Error('仅 Windows 可使用此复制方式');
-  await runWindowsScript(windowsCopyScript, source, destination);
+  await runWindowsScript(windowsCopyScript, source, destination, undefined, 30 * 60_000);
 }
 
 /** Verify Windows file or directory EAs, named streams and attributes. */
@@ -249,7 +292,12 @@ function sameRevision(a: BigIntStats, b: BigIntStats): boolean {
 
 async function run(command: string, args: string[], descriptors: number[] = []): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe', ...descriptors] });
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'pipe', ...descriptors],
+      timeout: descriptors.length ? 30_000 : 30 * 60_000, killSignal: 'SIGKILL',
+    });
+    child.stdout?.on('error', reject);
+    child.stderr?.on('error', reject);
     let output = '';
     child.stdout?.on('data', (chunk: Buffer) => { if (output.length < 4096) output += chunk.toString(); });
     let error = '';
@@ -333,7 +381,9 @@ async function copyWindowsDirectory(source: string, destination: string): Promis
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, [source, destination, '/E', '/COPY:DATS', '/DCOPY:DATE',
       '/R:0', '/W:0', '/XJ', '/SL', '/XC', '/XN', '/XO', '/NP', '/NFL', '/NDL', '/NJH', '/NJS'],
-    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 30 * 60_000, killSignal: 'SIGKILL' });
+    child.stdout?.on('error', reject);
+    child.stderr?.on('error', reject);
     let error = '';
     const capture = (chunk: Buffer) => { if (error.length < 4096) error += chunk.toString(); };
     child.stdout?.on('data', capture); child.stderr?.on('data', capture);
@@ -359,7 +409,7 @@ async function copyWindowsDirectory(source: string, destination: string): Promis
     }
     pairs.push({ source: src, destination: dst });
   }
-  await runWindowsScript(windowsVerifyStreamsScript, source, destination, pairs);
+  await runWindowsScript(windowsVerifyStreamsScript, source, destination, pairs, 30 * 60_000, { LUMINA_SYNC_ROOT_ACL: '1' });
   const sourceFinal = await windowsTree(source);
   if (sourceFinal.length !== sourceBefore.length || sourceFinal.some((entry, i) =>
     entry.relative !== sourceBefore[i].relative || !sameRevision(entry.stat, sourceBefore[i].stat))) {
@@ -389,8 +439,7 @@ export async function preserveFileMetadata(
         if (macWriter) await macWriter(src.fd, dst.fd);
         else if ((await copyMacMetadata([src.fd, dst.fd]))[0] !== 0) throw new Error('无法保留文件系统属性');
       } else if (process.platform === 'linux') {
-        // GNU cp follows these descriptor links and never opens the user-supplied paths again.
-        await run('/bin/cp', ['--attributes-only', '--preserve=mode,timestamps,xattr', '/proc/self/fd/3', '/proc/self/fd/4'], [src.fd, dst.fd]);
+        await run('python3', ['-I', '-S', '-c', linuxMetadataScript], [src.fd, dst.fd]);
       } else {
         // The destination was created by CopyFileEx; never delete a source when
         // its EAs and alternate streams cannot be read back and verified.
@@ -409,7 +458,7 @@ export async function copyDirectoryWithMetadata(source: string, destination: str
   if (process.platform === 'darwin') {
     await run('/bin/cp', ['-pR', source, destination]);
   } else if (process.platform === 'linux') {
-    await run('/bin/cp', ['-R', '-P', '--preserve=mode,timestamps,xattr', '--', source, destination]);
+    await run('python3', ['-I', '-S', '-c', linuxMetadataScript, source, destination]);
   } else if (process.platform === 'win32') {
     // Robocopy's directory-EA option can silently skip attributes, so every
     // file and directory is independently checked before publication.

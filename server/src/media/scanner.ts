@@ -110,22 +110,23 @@ function toPosixRel(rel: string): string {
   return rel.split(path.sep).join('/');
 }
 
-function isConfirmedAbsent(file: string): boolean {
+async function isConfirmedAbsentAsync(
+  rootPath: string, realRoot: string, relPath: string, seen?: ReadonlySet<string>,
+): Promise<boolean> {
+  const file = path.join(rootPath, relPath);
   try {
-    return fs.lstatSync(file, { throwIfNoEntry: false }) === undefined;
-  } catch {
-    return false;
-  }
-}
-
-async function isConfirmedAbsentAsync(file: string): Promise<boolean> {
-  try {
-    await fsPromises.lstat(file);
-    return false;
+    const st = await fsPromises.lstat(file);
+    if (!st.isFile()) return false;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     return code === 'ENOENT' || code === 'ENOTDIR';
   }
+  // A case-insensitive lookup can still open an old spelling. Require the
+  // actual name from this disk walk before treating its old row as absent.
+  const canonical = await fsPromises.realpath(file).catch(() => null);
+  if (!canonical) return false;
+  const actual = toPosixRel(path.relative(realRoot, canonical));
+  return actual !== relPath && (!seen || seen.has(actual));
 }
 
 function isSubdirIgnored(name: string): boolean {
@@ -170,7 +171,7 @@ export class ScanManager extends EventEmitter {
   private nonLivePairCache = new Set<string>();
   private mountTimer?: NodeJS.Timeout;
   private periodicScanTimer?: NodeJS.Timeout;
-  private rescanTimers = new Map<number, NodeJS.Timeout>();
+  private watchBatches = new Map<number, { resume(): void; cancel(): void }>();
   private suppressedUntil = new Map<number, number>();
   private activeSuppressions = new Map<number, number>();
   private scanQueue: Promise<void> = Promise.resolve();
@@ -226,7 +227,10 @@ export class ScanManager extends EventEmitter {
       const omit = appStorageExclusion(String(lib.root_path), cfg);
       if (omit) excluded.set(toNumber(lib.id), omit);
     }
-    this.storageReady = excluded.size ? this.protectLegacyStorage(excluded) : Promise.resolve();
+    this.storageReady = excluded.size ? this.protectLegacyStorage(excluded).catch(error => {
+      this.storageReady = undefined;
+      throw error;
+    }) : Promise.resolve();
     return this.storageReady;
   }
 
@@ -316,11 +320,6 @@ export class ScanManager extends EventEmitter {
   beginWatchSuppression(libraryId: number): void {
     const cur = this.activeSuppressions.get(libraryId) ?? 0;
     this.activeSuppressions.set(libraryId, cur + 1);
-    const timer = this.rescanTimers.get(libraryId);
-    if (timer) {
-      clearTimeout(timer);
-      this.rescanTimers.delete(libraryId);
-    }
   }
 
   endWatchSuppression(libraryId: number, cooldownMs = 2500): void {
@@ -331,6 +330,7 @@ export class ScanManager extends EventEmitter {
       this.activeSuppressions.set(libraryId, cur - 1);
     }
     this.suppressWatch(libraryId, cooldownMs);
+    if (cur <= 1) this.watchBatches.get(libraryId)?.resume();
   }
 
   async withWatchSuppressed<T>(
@@ -485,7 +485,7 @@ export class ScanManager extends EventEmitter {
       .all();
     for (const l of libs) {
       const id = toNumber(l.id);
-      this.watchLibrary(id, String(l.root_path));
+      this.watchLibrary(id, String(l.root_path), true);
     }
     if (this.cfg.scanIntervalMin > 0 && !this.periodicScanTimer) {
       const intervalMs = this.cfg.scanIntervalMin * 60_000;
@@ -504,7 +504,7 @@ export class ScanManager extends EventEmitter {
     }
   }
 
-  watchLibrary(libraryId: number, rootPath: string): void {
+  watchLibrary(libraryId: number, rootPath: string, catchUp = false): void {
     if (this.watchedRoots.has(libraryId)) return;
     const root = { path: rootPath, attachment: rootAttachment(rootPath) };
     this.watchedRoots.set(libraryId, root);
@@ -538,7 +538,7 @@ export class ScanManager extends EventEmitter {
     }
     if (!root.attachment) return;
     const library = this.db.prepare('SELECT root_identity FROM libraries WHERE id = ?').get(libraryId);
-    if (rootAvailable(rootPath, library?.root_identity)) this.openWatcher(libraryId, rootPath);
+    if (rootAvailable(rootPath, library?.root_identity)) this.openWatcher(libraryId, rootPath, catchUp);
     else this.scanAndWatch(libraryId, root);
   }
 
@@ -555,15 +555,23 @@ export class ScanManager extends EventEmitter {
     });
   }
 
-  private openWatcher(libraryId: number, rootPath: string): void {
+  private openWatcher(libraryId: number, rootPath: string, catchUp = false): void {
     if (this.watchers.has(libraryId)) return;
     const ready = (watcher: { close(): void | Promise<void> }) => {
       if (this.watchers.get(libraryId) !== watcher) return;
       if (this.watchWarnings.delete(libraryId)) this.emitProgress(true);
       this.watchRetryAt.delete(libraryId);
       this.watchRetryCount.delete(libraryId);
+      // Reconcile after subscribing so changes made while stopped or during
+      // the initial directory walk cannot fall between the scan and listener.
+      if (catchUp) {
+        catchUp = false;
+        this.watchBatches.get(libraryId)?.resume();
+      }
     };
     const failed = (err: unknown) => {
+      this.watchBatches.get(libraryId)?.cancel();
+      this.watchBatches.delete(libraryId);
       console.warn(`[watcher] Library ${libraryId} warning:`, err);
       this.watchWarnings.set(libraryId, '自动监听异常，正在定期重试；也可手动扫描');
       const attempt = (this.watchRetryCount.get(libraryId) ?? 0) + 1;
@@ -573,27 +581,48 @@ export class ScanManager extends EventEmitter {
       this.emitProgress(true);
     };
     try {
-      let paths = new Set<string>();
-      let fullScan = false;
+      const paths = new Set<string>();
+      let fullScan = catchUp;
+      let timer: NodeJS.Timeout | undefined;
+      const debounceMs = process.platform === 'darwin' ? 2700 : 1500;
       const reserved = appStorageExclusion(rootPath, this.cfg);
+      const current = () => !this.stopping && this.watchBatches.get(libraryId) === batch;
+      const arm = (delay: number) => {
+        clearTimeout(timer);
+        timer = undefined;
+        if (this.activeSuppressions.has(libraryId)) return;
+        const cooldown = (this.suppressedUntil.get(libraryId) ?? 0) - Date.now();
+        timer = setTimeout(flush, Math.max(delay, cooldown));
+      };
+      const flush = () => {
+        timer = undefined;
+        if (!current() || (!fullScan && !paths.size)) return;
+        if (this.isWatchSuppressed(libraryId)) return arm(0);
+        invalidateFolderTreeCache(rootPath);
+        const changedPaths = fullScan ? undefined : Array.from(paths);
+        fullScan = false;
+        paths.clear();
+        void this.queueLibraryScan(libraryId, { changedPaths, beforeScan: () => {
+          if (!current()) return false;
+          if (!this.isWatchSuppressed(libraryId)) return true;
+          // The writer started while we were waiting for a different scan.
+          // Reconcile the whole library once the outermost writer finishes.
+          fullScan = true;
+          arm(0);
+          return false;
+        } }).catch(() => {});
+      };
+      const batch = {
+        resume: () => { if (!timer && (fullScan || paths.size)) arm(0); },
+        cancel: () => clearTimeout(timer),
+      };
+      this.watchBatches.set(libraryId, batch);
       const scheduleRescan = (file?: string) => {
+        if (!current()) return;
         if (file && reserved?.(toPosixRel(path.relative(rootPath, path.resolve(rootPath, file))))) return;
-        if (this.isWatchSuppressed(libraryId)) return;
-        const existing = this.rescanTimers.get(libraryId);
-        if (existing) clearTimeout(existing);
-        else { paths = new Set(); fullScan = false; }
         if (!file || paths.size >= 256) fullScan = true;
-        else paths.add(path.resolve(rootPath, file));
-        const timer = setTimeout(() => {
-          this.rescanTimers.delete(libraryId);
-          if (this.isWatchSuppressed(libraryId)) return;
-          invalidateFolderTreeCache(rootPath);
-          const changedPaths = fullScan ? undefined : Array.from(paths);
-          void this.queueLibraryScan(libraryId, { changedPaths, beforeScan: () =>
-            this.watchedRoots.get(libraryId)?.path === rootPath && !this.isWatchSuppressed(libraryId),
-          }).catch(() => {});
-        }, process.platform === 'darwin' ? 2700 : 1500);
-        this.rescanTimers.set(libraryId, timer);
+        else if (!fullScan) paths.add(path.resolve(rootPath, file));
+        arm(debounceMs);
       };
 
       const onDirChange = () => {
@@ -655,11 +684,8 @@ export class ScanManager extends EventEmitter {
   }
 
   private async closeWatcher(libraryId: number): Promise<void> {
-    const timer = this.rescanTimers.get(libraryId);
-    if (timer) {
-      clearTimeout(timer);
-      this.rescanTimers.delete(libraryId);
-    }
+    this.watchBatches.get(libraryId)?.cancel();
+    this.watchBatches.delete(libraryId);
     const watcher = this.watchers.get(libraryId);
     if (watcher) {
       this.watchers.delete(libraryId);
@@ -681,10 +707,8 @@ export class ScanManager extends EventEmitter {
     this.watchRetryCount.clear();
     this.inFlightScanAndWatch.clear();
     this.pendingFullScans.clear();
-    for (const timer of this.rescanTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.rescanTimers.clear();
+    for (const batch of this.watchBatches.values()) batch.cancel();
+    this.watchBatches.clear();
     await Promise.all(
       Array.from(this.watchers.values(), w => Promise.resolve().then(() => w.close()).catch(() => {})),
     );
@@ -725,7 +749,10 @@ export class ScanManager extends EventEmitter {
       const quick = await computeQuickHash(file, stat.size).catch(() => null);
       if (!quick) return;
       const matches = sameContent.all(quick, stat.size, libraryId, rel);
-      if (matches.length > 32 || matches.some(row => isConfirmedAbsent(path.join(rootPath, String(row.rel_path))))) return;
+      if (matches.length > 32) return;
+      for (const row of matches) {
+        if (await isConfirmedAbsentAsync(rootPath, realRoot, String(row.rel_path))) return;
+      }
     }
     return scope;
   }
@@ -970,7 +997,9 @@ export class ScanManager extends EventEmitter {
       return false;
     };
     const known = this.db.prepare('SELECT root_identity FROM libraries WHERE id = ?').get(libraryId);
-    const catalogued = Boolean(this.db.prepare('SELECT 1 FROM media WHERE library_id=? LIMIT 1').get(libraryId));
+    const catalogued = Boolean(
+      this.db.prepare('SELECT 1 FROM media WHERE library_id = ? AND missing_since IS NULL LIMIT 1').get(libraryId),
+    );
     const reconnect = Boolean(known?.root_identity ? known.root_identity !== identity : catalogued);
     if (reconnect) {
       const previousVolume = String(known?.root_identity).split(':')[0];
@@ -979,25 +1008,59 @@ export class ScanManager extends EventEmitter {
         this.emitProgress(true);
         return;
       }
-      // A reconnect may assign a new device number. Require an indexed content signature
-      // before adopting it; an empty replacement mount must never authorize a prune.
-      const samples = this.db.prepare(`SELECT rel_path, file_size, quick_hash FROM media
-        WHERE library_id = ? AND quick_hash IS NOT NULL ORDER BY id LIMIT 32`).all(libraryId);
-      let matches = 0;
-      let conflict = false;
+      // A reconnect may assign a new device number. Sample across active rows first,
+      // falling back to non-missing trashed rows when an entire library is in the Recycle Bin.
+      const sampleFrom = (filterSql: string): Array<Record<string, unknown>> => {
+        const total = toNumber(
+          (this.db.prepare(`SELECT COUNT(*) AS cnt FROM media WHERE library_id = ? AND ${filterSql}`).get(libraryId) as { cnt: number | bigint }).cnt,
+        );
+        if (total === 0) return [];
+        if (total <= 32) {
+          return this.db
+            .prepare(`SELECT rel_path, file_size, quick_hash FROM media WHERE library_id = ? AND ${filterSql} ORDER BY id LIMIT 32`)
+            .all(libraryId) as Array<Record<string, unknown>>;
+        }
+        const atOffset = this.db.prepare(
+          `SELECT rel_path, file_size, quick_hash FROM media WHERE library_id = ? AND ${filterSql} ORDER BY id LIMIT 1 OFFSET ?`,
+        );
+        const rows: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < 32; i++) {
+          const offset = Math.floor((i * (total - 1)) / 31);
+          const row = atOffset.get(libraryId, offset) as Record<string, unknown> | undefined;
+          if (row) rows.push(row);
+        }
+        return rows;
+      };
+      let samples = sampleFrom('quick_hash IS NOT NULL AND deleted_at IS NULL AND missing_since IS NULL');
+      if (samples.length === 0) {
+        samples = sampleFrom('quick_hash IS NOT NULL AND deleted_at IS NOT NULL AND missing_since IS NULL');
+      }
+      let matches = 0, conflicts = 0;
+      const signatures = new Set<string>();
       for (const row of samples) {
-        const file = path.join(rootPath, String(row.rel_path));
-        const stat = await fsPromises.stat(file).catch(() => null);
+        let file: string;
+        try {
+          file = resolveSafeMediaPath(rootPath, String(row.rel_path));
+        } catch {
+          conflicts++;
+          continue;
+        }
+        const stat = await fsPromises.lstat(file).catch(() => null);
         if (!stat) continue;
         if (!stat.isFile() || stat.size !== row.file_size ||
             await computeQuickHash(file, stat.size).catch(() => null) !== row.quick_hash) {
-          conflict = true;
-          break;
+          conflicts++;
+          continue;
         }
+        signatures.add(String(row.quick_hash));
         matches++;
       }
       const sameInode = String(known?.root_identity).split(':')[1] === identity.split(':')[1];
-      if (conflict || (catalogued && (matches === 0 || (!sameInode && matches < Math.ceil(samples.length / 2))))) {
+      // A single shared file cannot vouch for a replacement disk. Tolerate
+      // edits only when several distinct signatures and the root still agree.
+      const strongMatch = sameInode && signatures.size >= 2 && matches * 3 >= samples.length * 2;
+      if ((conflicts > 0 && !strongMatch) ||
+          (catalogued && (matches === 0 || (!sameInode && matches < Math.ceil(samples.length / 2))))) {
         this.state = { ...this.state, status: 'idle', message: '当前挂载目录与登记时不同，已保留原有索引，请重新连接原图库' };
         this.emitProgress(true);
         return;
@@ -1048,7 +1111,9 @@ export class ScanManager extends EventEmitter {
         `
         SELECT id, rel_path, folder_path, filename, file_size, media.mtime_ms, indexed_file_key, indexed_file_revision, created_at, live_split, legacy_date_check,
                quick_hash, full_hash, live_photo_rel_path, live_photo_size, deleted_at, missing_since, updated_at,
-               lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision
+               lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision,
+               CASE WHEN full_hash IS NULL AND file_size > ${COMPLETE_QUICK_HASH_MAX_BYTES}
+                 THEN EXISTS(SELECT 1 FROM media_faces WHERE media_id=media.id) END AS needs_face_hash
         FROM media LEFT JOIN live_fingerprints lf ON lf.media_id=media.id
         WHERE library_id = ? ${scopedFiles ? 'AND rel_path IN (SELECT value FROM json_each(?))' : ''}
         `,
@@ -1062,6 +1127,7 @@ export class ScanManager extends EventEmitter {
       mtime_ms: number | bigint;
       quick_hash: string | null;
       full_hash: string | null;
+      needs_face_hash: number | null;
       live_photo_rel_path: string | null;
       live_photo_size: number | bigint | null;
       deleted_at: string | null;
@@ -1079,6 +1145,7 @@ export class ScanManager extends EventEmitter {
 
     const existingMap = new Map<string, ExistingMediaSummary>();
     const previouslyMissing: ExistingMediaSummary[] = [];
+    const needsFaceHash = new Set<number>();
 
     for (const r of existingRows) {
       const row: ExistingMediaSummary = {
@@ -1105,6 +1172,7 @@ export class ScanManager extends EventEmitter {
         missingSince: r.missing_since,
         updatedAt: r.updated_at,
       };
+      if (r.needs_face_hash) needsFaceHash.add(row.id);
       if (row.missingSince !== null) previouslyMissing.push(row);
       existingMap.set(row.relPath, row);
     }
@@ -1154,6 +1222,8 @@ export class ScanManager extends EventEmitter {
         full_hash=COALESCE(full_hash,?), updated_at=? WHERE id=? AND library_id=? AND rel_path=? AND updated_at=? AND deleted_at IS NULL`,
     );
     const hasMobile = this.db.prepare('SELECT 1 FROM mobile_state WHERE item=? LIMIT 1');
+    const rememberFaceHash = this.db.prepare(`UPDATE media SET full_hash=? WHERE id=? AND full_hash IS NULL
+      AND indexed_file_revision=? AND deleted_at IS NULL`);
     const bindMobile = mobileMoveBinder(this.db);
     const refreshMotion = this.db.prepare('UPDATE live_fingerprints SET file_revision=?, mtime_ms=? WHERE media_id=? AND motion_hash=?');
     const deleteLiveFpStmt = this.db.prepare('DELETE FROM live_fingerprints WHERE media_id=?');
@@ -1285,6 +1355,13 @@ export class ScanManager extends EventEmitter {
               if (!current?.isFile() || fileRevision(current) !== revision) continue;
             }
             if (samePrimary) {
+              // Upgrade old face annotations once, while the indexed bytes are still verifiable.
+              if (prev.fileRevision === revision && needsFaceHash.has(prev.id)) {
+                const verified = await fileIdentity(f.absPath).catch(() => null);
+                if (verified && fileRevision(verified.stat) === revision && stillMounted()) {
+                  rememberFaceHash.run(verified.hash, prev.id, revision);
+                }
+              }
               if (repairIndex && prev.fileRevision === revision) {
                 const actual = await computeQuickHash(f.absPath, prev.fileSize).catch(() => null);
                 if (actual && actual !== prev.quickHash) {
@@ -1362,12 +1439,13 @@ export class ScanManager extends EventEmitter {
     if (known?.root_identity !== identity && (seenRelPaths.size || existingMap.size === 0)) {
       this.db.prepare('UPDATE libraries SET root_identity = ? WHERE id = ?').run(identity, libraryId);
     }
+    const changedIds = new Set(pendingUpserts.map(item => item.existingId));
     if (previouslyMissing.length > 0) {
       const clear = this.db.prepare(`UPDATE media SET missing_since = NULL
         WHERE id = ? AND library_id = ? AND rel_path = ? AND missing_since = ?`);
       withTransaction(this.db, () => {
         for (const row of previouslyMissing) {
-          if (seenRelPaths.has(row.relPath)) clear.run(row.id, libraryId, row.relPath, row.missingSince);
+          if (!changedIds.has(row.id) && seenRelPaths.has(row.relPath)) clear.run(row.id, libraryId, row.relPath, row.missingSince);
         }
       });
     }
@@ -1377,7 +1455,6 @@ export class ScanManager extends EventEmitter {
     const missingBySignature = new Map<string, ExistingMediaSummary[]>();
 
     const existingRowsById = new Map([...existingMap.values()].map(row => [row.id, row]));
-    const changedIds = new Set(pendingUpserts.map(item => item.existingId));
     if (fs.existsSync(rootPath)) {
       for (const [relPath, row] of existingMap.entries()) {
         const present = seenRelPaths.has(relPath);
@@ -1401,7 +1478,7 @@ export class ScanManager extends EventEmitter {
 
     const relocateStmt = this.db.prepare(`
       UPDATE media
-      SET missing_since = NULL, rel_path = ?, folder_path = ?, filename = ?, mtime_ms = ?,
+      SET missing_since = NULL, rel_path = ?, folder_path = ?, filename = ?, ext = ?, media_type = ?, mime_type = ?, mtime_ms = ?,
           live_photo_rel_path = ?, live_photo_size = ?, is_screenshot = ?, updated_at = ?, full_hash = ?, indexed_file_key = ?, indexed_file_revision = ?
       WHERE id = ?
     `);
@@ -1453,17 +1530,6 @@ export class ScanManager extends EventEmitter {
       for (const vm of verifiedMoves) {
         if (vm) moves.set(vm.id, { file: vm.file, occupant: vm.occupant, hash: vm.hash });
       }
-      // Only release an occupied path when its owner has a verified destination too.
-      let removed;
-      do {
-        removed = false;
-        for (const [id, move] of moves) {
-          if (move.occupant !== null && !moves.has(move.occupant)) {
-            moves.delete(id);
-            removed = true;
-          }
-        }
-      } while (removed);
       if (moves.size) {
         if (!stillMounted()) return;
         const currentRules = listFolderPrivacyRules(this.db);
@@ -1502,6 +1568,7 @@ export class ScanManager extends EventEmitter {
             AND m.live_photo_rel_path IS ? AND m.live_photo_size IS ?
             AND lf.motion_hash IS ? AND lf.file_revision IS ?`);
         const owner = this.db.prepare('SELECT id FROM media WHERE library_id=? AND rel_path=?');
+        const displaced = new Set<number>();
         for (const [id, move] of moveEntries) {
           const previous = existingRowsById.get(id)!;
           const current = owner.get(libraryId, move.file.relPath);
@@ -1511,11 +1578,22 @@ export class ScanManager extends EventEmitter {
             previous.motionHash,previous.motionRevision)
             || (current ? toNumber(current.id) : null) !== move.occupant) moves.delete(id);
         }
+        // A verified incoming file must never inherit the previous path owner's curation.
+        // Only park an unchanged owner with no destination. A failed move in a swap or
+        // a concurrent reindex must defer the whole chain instead.
+        const moving = new Set(moveEntries.map(([id]) => id));
+        for (const { occupant } of moves.values()) {
+          if (occupant === null || moving.has(occupant)) continue;
+          const old = existingRowsById.get(occupant)!;
+          if (sourceUnchanged.get(occupant, libraryId, old.relPath, old.fileKey, old.fileRevision,
+            old.fileSize, old.mtimeMs, old.quickHash, old.fullHash, old.fullHash, Number(old.liveSplit),
+            old.livePhotoRelPath, old.livePhotoSize, old.motionHash, old.motionRevision)) displaced.add(occupant);
+        }
         let pruned;
         do {
           pruned = false;
           for (const [id, move] of moves) {
-            if (move.occupant !== null && !moves.has(move.occupant)) {
+            if (move.occupant !== null && !moves.has(move.occupant) && !displaced.has(move.occupant)) {
               moves.delete(id);
               pruned = true;
             }
@@ -1534,6 +1612,16 @@ export class ScanManager extends EventEmitter {
           withTransaction(this.db, () => {
             const setMotion = this.db.prepare('INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(?,?,?,?)');
             const stage = this.db.prepare('UPDATE media SET rel_path=? WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL');
+            const park = this.db.prepare(`UPDATE media SET rel_path=?, missing_since=COALESCE(missing_since,?), updated_at=?,
+              live_photo_rel_path=CASE WHEN live_photo_rel_path IS NOT NULL THEN ? END
+              WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL`);
+            for (const id of displaced) {
+              const old = existingRowsById.get(id)!;
+              const key = `.lumina-detached/missing-${id}`;
+              if (park.run(key, nowIso, nowIso, key + '-motion', id, libraryId, old.relPath).changes !== 1) {
+                throw new Error('扫描期间文件发生变化，请重新扫描');
+              }
+            }
             for (const [id] of moves) {
               const previous = existingRowsById.get(id)!;
               if (stage.run(`.lumina-detached/scan-${id}`, id, libraryId, previous.relPath).changes !== 1) {
@@ -1544,7 +1632,8 @@ export class ScanManager extends EventEmitter {
               const previous = existingRowsById.get(id)!;
               const restoreMobile = previous.fullHash || previous.fileSize <= COMPLETE_QUICK_HASH_MAX_BYTES
                 ? bindMobile(id,hash,f.motionHash) : undefined;
-              relocateStmt.run(f.relPath, f.folderPath, f.filename, Math.round(fileMtimeMs(f.stat)),
+              relocateStmt.run(f.relPath, f.folderPath, f.filename, f.classified.ext, f.classified.mediaType,
+                f.classified.mimeType, Math.round(fileMtimeMs(f.stat)),
                 f.livePhotoRelPath, f.livePhotoSize, f.classified.isScreenshot ? 1 : 0, nowIso,
                 hash, `${f.stat.dev}:${f.stat.ino}`, fileRevision(f.stat), id);
               missingById.delete(id);
@@ -1553,7 +1642,7 @@ export class ScanManager extends EventEmitter {
               restoreMobile?.();
               if (f.folderPath) clearDeletedFoldersForActiveWrite(this.db, libraryId, f.folderPath);
             }
-            syncMediaFtsBatch(this.db, [...moves.keys()]);
+            syncMediaFtsBatch(this.db, [...moves.keys(), ...displaced]);
           });
           this.state.relocatedFiles = (this.state.relocatedFiles ?? 0) + moves.size;
         }
@@ -1572,7 +1661,7 @@ export class ScanManager extends EventEmitter {
     const updateStmt = this.db.prepare(`
       UPDATE media SET
         folder_path = ?, filename = ?, ext = ?, media_type = ?, mime_type = ?,
-        file_size = ?, mtime_ms = ?, quick_hash = ?, full_hash = NULL,
+        file_size = ?, mtime_ms = ?, quick_hash = ?, full_hash = NULL, missing_since = NULL,
         taken_at = CASE WHEN time_source = 'manual' THEN taken_at ELSE ? END,
         taken_at_ts = CASE WHEN time_source = 'manual' THEN taken_at_ts ELSE ? END,
         month_bucket = CASE WHEN time_source = 'manual' THEN month_bucket ELSE ? END,
@@ -1585,8 +1674,9 @@ export class ScanManager extends EventEmitter {
         video_codec = ?, audio_codec = ?, gps_lat = ?, gps_lng = ?,
         location_name = CASE WHEN manual_location THEN location_name ELSE COALESCE(?, location_name) END,
         is_screenshot = ?, updated_at = ?, indexed_file_key = ?, indexed_file_revision = ?, legacy_date_check = 0
-      WHERE id = ?
+      WHERE id = ? AND library_id = ? AND rel_path = ? AND updated_at = ? AND deleted_at IS NULL
     `);
+    const pathTaken = this.db.prepare('SELECT 1 FROM media WHERE library_id = ? AND rel_path = ?');
 
     const BATCH_SIZE = 50;
     const workerPoolSize = Math.min(8, Math.max(2, this.cfg.scanConcurrency * 2));
@@ -1675,6 +1765,9 @@ export class ScanManager extends EventEmitter {
           const f = item.file;
           const mtimeMs = Math.round(fileMtimeMs(f.stat));
           if (item.existingId === null) {
+            // BEGIN IMMEDIATE serializes this check with the insert. A newer
+            // import wins its path without rolling back unrelated siblings.
+            if (pathTaken.get(libraryId, f.relPath)) continue;
             insertedIds.push(
               insertMediaRecord(this.db, {
                 ...meta,
@@ -1702,17 +1795,9 @@ export class ScanManager extends EventEmitter {
             }
             this.state.newFiles++;
           } else {
-            const fids = (
-              selFaceIdsStmt.all(item.existingId) as Array<{ id: number | bigint }>
-            ).map((r) => toNumber(r.id));
-            if (fids.length > 0) {
-              staleFaceIdsByMedia.set(item.existingId, fids);
-            }
-            delFacesStmt.run(item.existingId);
-            delEmbedStmt.run(item.existingId);
-            resetAiStmt.run(nowIso, item.existingId);
-
-            updateStmt.run(
+            const previous = existingRowsById.get(item.existingId);
+            if (!previous) continue;
+            const changed = updateStmt.run(
               f.folderPath,
               f.filename,
               f.classified.ext,
@@ -1748,8 +1833,14 @@ export class ScanManager extends EventEmitter {
               nowIso,
               `${f.stat.dev}:${f.stat.ino}`,
               revision,
-              item.existingId,
+              item.existingId, libraryId, f.relPath, previous.updatedAt,
             );
+            if (!changed.changes) continue;
+            const fids = selFaceIdsStmt.all(item.existingId).map(r => toNumber(r.id));
+            if (fids.length) staleFaceIdsByMedia.set(item.existingId, fids);
+            delFacesStmt.run(item.existingId);
+            delEmbedStmt.run(item.existingId);
+            resetAiStmt.run(nowIso, item.existingId);
             if (!f.livePhotoRelPath) {
               this.db.prepare('DELETE FROM live_fingerprints WHERE media_id = ?').run(item.existingId);
             }
@@ -1787,6 +1878,13 @@ export class ScanManager extends EventEmitter {
       });
     }
     if (pendingPairs.length) {
+      const intact = async (file: DiscoveredFile) => {
+        const current = await fsPromises.lstat(file.absPath, { bigint: true }).catch(() => null);
+        return current?.isFile() && fileRevision(current) === fileRevision(file.stat);
+      };
+      const checkedPairs = await mapWithConcurrency(pendingPairs, 8, async pair =>
+        await intact(pair.photo) && await intact(pair.movie) ? pair : null);
+      if (this.stopping || !stillMounted()) return;
       const absorbed: number[] = [];
       const find = this.db.prepare(`SELECT id FROM media WHERE library_id=? AND rel_path=?
         AND indexed_file_revision=? AND deleted_at IS NULL`);
@@ -1796,13 +1894,9 @@ export class ScanManager extends EventEmitter {
       const remove = this.db.prepare('DELETE FROM media WHERE id=?');
       const removeFts = this.db.prepare('DELETE FROM media_fts WHERE rowid=?');
       withTransaction(this.db, () => {
-        for (const { photo, movie, movieId, motionHash } of pendingPairs) {
-          if (!this.canAbsorbMovie(movieId)) continue;
-          const intact = (file: DiscoveredFile) => {
-            const current = fs.lstatSync(file.absPath, { bigint: true, throwIfNoEntry: false });
-            return current?.isFile() && fileRevision(current) === fileRevision(file.stat);
-          };
-          if (!intact(photo) || !intact(movie)) continue;
+        for (const pair of checkedPairs) {
+          if (!pair || !this.canAbsorbMovie(pair.movieId)) continue;
+          const { photo, movie, movieId, motionHash } = pair;
           const primary = find.get(libraryId, photo.relPath, fileRevision(photo.stat));
           const companion = find.get(libraryId, movie.relPath, fileRevision(movie.stat));
           if (!primary || toNumber(companion?.id) !== movieId) continue;
@@ -1827,9 +1921,11 @@ export class ScanManager extends EventEmitter {
     if (missingById.size > 0 && !this.activeSuppressions.has(libraryId)) {
       // Check missing files asynchronously in parallel outside SQLite's write lock, then commit in bounded chunks.
       const missingRows = Array.from(missingById.values());
+      const realRoot = await fsPromises.realpath(rootPath).catch(() => null);
+      if (!realRoot) return;
       const confirmedMissing = (
         await mapWithConcurrency(missingRows, 16, async (row) =>
-          (await isConfirmedAbsentAsync(path.join(rootPath, row.relPath))) ? row : null,
+          (await isConfirmedAbsentAsync(rootPath, realRoot, row.relPath, seenRelPaths)) ? row : null,
         )
       ).filter((r): r is ExistingMediaSummary => r !== null);
 
@@ -1905,13 +2001,30 @@ export class ScanManager extends EventEmitter {
     return Boolean(row);
   }
 
-  async withThumbnailsPaused<T>(fn: () => Promise<T>): Promise<T> {
+  async withThumbnailsPaused<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     this.thumbPauseCount++;
     try {
       if (this.thumbnailJob) {
         this.thumbResumeNeeded = true;
-        await this.thumbnailJob.catch(() => {});
+        if (signal) {
+          await new Promise<void>((resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason ?? Object.assign(new Error('操作已取消'), { name: 'AbortError' }));
+              return;
+            }
+            const onAbort = () => reject(signal.reason ?? Object.assign(new Error('操作已取消'), { name: 'AbortError' }));
+            signal.addEventListener('abort', onAbort, { once: true });
+            this.thumbnailJob!.then(
+              () => { signal.removeEventListener('abort', onAbort); resolve(); },
+              () => { signal.removeEventListener('abort', onAbort); resolve(); },
+            );
+          });
+        } else {
+          await this.thumbnailJob.catch(() => {});
+        }
       }
+      signal?.throwIfAborted();
       return await fn();
     } finally {
       this.thumbPauseCount = Math.max(0, this.thumbPauseCount - 1);
@@ -2156,14 +2269,14 @@ export class ScanManager extends EventEmitter {
                   skippedOfflineLibraryIds.add(rowLibId);
                 }
               } finally {
-                if (pendingWrites.length >= THUMB_DB_FLUSH_SIZE) {
-                  flushWrites();
-                }
                 if (isPriv) {
                   this.activePrivateWorkerCount = Math.max(
                     0,
                     this.activePrivateWorkerCount - 1,
                   );
+                }
+                if (pendingWrites.length >= THUMB_DB_FLUSH_SIZE) {
+                  flushWrites();
                 }
               }
               this.state.thumbnailsDone++;

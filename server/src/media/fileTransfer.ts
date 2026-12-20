@@ -1,4 +1,5 @@
-import { constants, existsSync, realpathSync } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
+import { canonicalTargetBestEffort } from './canonicalPath.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
@@ -13,28 +14,8 @@ import { requireFreeSpace } from '../services/diskSpace.js';
 
 const activeStagingCounts = new Map<string, number>();
 
-function canonicalStagingPath(rawPath: string): string {
-  const abs = path.resolve(rawPath);
-  const tail: string[] = [];
-  let cur = abs;
-  while (true) {
-    if (existsSync(cur)) {
-      try {
-        const realBase = realpathSync(cur);
-        return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
-      } catch {
-        return abs;
-      }
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return abs;
-    tail.push(path.basename(cur));
-    cur = parent;
-  }
-}
-
 export function acquireActiveStagingPath(absPath: string): () => void {
-  const resolved = canonicalStagingPath(absPath);
+  const resolved = canonicalTargetBestEffort(absPath);
   activeStagingCounts.set(resolved, (activeStagingCounts.get(resolved) ?? 0) + 1);
   let released = false;
   return () => {
@@ -60,7 +41,7 @@ export async function withActiveStagingPath<T>(
 
 export function isPathActiveInTransfer(candidatePath: string): boolean {
   if (activeStagingCounts.size === 0) return false;
-  const cand = canonicalStagingPath(candidatePath);
+  const cand = canonicalTargetBestEffort(candidatePath);
   for (const active of activeStagingCounts.keys()) {
     if (
       cand === active ||
@@ -224,23 +205,37 @@ export async function transferMediaFiles<T>(
       if (skipExisting) throw Object.assign(new Error('目标文件已存在'), { code: 'EEXIST' });
       continue;
     }
-    const created: Array<{ file: string; stat: BigIntStats; hash: string; movedFrom?: string }> = [];
+    const created: Array<{ file: string; stat: BigIntStats; hash: string; movedFrom?: string; sourceIndex: number }> = [];
     const retainedCopies: string[] = [];
     const rollback = async () => {
       if (!targetIsAttached()) return;
-      const cleanup = await Promise.allSettled(created.map(async ({ file, stat, hash, movedFrom }) => {
+      const cleanup = await Promise.allSettled(created.map(async ({ file, stat, hash, movedFrom, sourceIndex }) => {
         const current = await fs.lstat(file, { bigint: true }).catch(error => {
           if (error.code !== 'ENOENT') throw error;
         });
-        if (!current || !sameRevision(current, stat)) return;
+        if (!current) return;
+        const stillSame = movedFrom
+          ? sameRevision(current, stat)
+          : current.isFile() && current.dev === stat.dev && current.ino === stat.ino && current.size === stat.size && current.nlink === 1n;
+        if (!stillSame) return;
         if (movedFrom) {
-          if (await restoreIfUnoccupied(file, movedFrom)) return;
+          if (await restoreIfUnoccupied(file, movedFrom)) {
+            const restored = await fs.lstat(movedFrom, { bigint: true }).catch(() => null);
+            if (restored?.isFile() && sameAfterRename(restored, originals[sourceIndex].stat)) {
+              originals[sourceIndex].stat = restored;
+            }
+            return;
+          }
         }
         if ((await fileIdentity(file)).hash === hash) {
           const retained = await retainEntry(file, 'transfer-recovery');
           retainedCopies.push(retained);
           const captured = await fileIdentity(retained);
-          if (!sameAfterRename(captured.stat, stat) || captured.hash !== hash) {
+          const capturedOk = movedFrom
+            ? sameAfterRename(captured.stat, stat)
+            : captured.stat.isFile() && captured.stat.dev === stat.dev && captured.stat.ino === stat.ino &&
+              captured.stat.size === stat.size && captured.stat.nlink === 1n;
+          if (!capturedOk || captured.hash !== hash) {
             await restoreIfUnoccupied(retained, file);
             throw new Error(`目标在回滚期间发生变化，文件保存在 ${retained}`);
           }
@@ -280,17 +275,17 @@ export async function transferMediaFiles<T>(
           } catch (renameErr) {
             const code = (renameErr as NodeJS.ErrnoException).code;
             if (code === 'EEXIST') throw renameErr;
-            if (!['EXDEV', 'ENOSYS', 'EOPNOTSUPP', 'EPERM', 'EINVAL'].includes(String(code))) {
+            if (!['EXDEV', 'ENOSYS', 'EOPNOTSUPP', 'ENOTSUP', 'EPERM', 'EINVAL'].includes(String(code))) {
               throw renameErr;
             }
           }
           if (renamed) {
             const moved = await fs.lstat(dest, { bigint: true });
             if (!moved.isFile() || moved.nlink !== 1n || !sameAfterRename(moved, original.stat)) {
-              created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src });
+              created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src, sourceIndex: i });
               throw new Error('目标文件身份不安全，已保留来源');
             }
-            created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src });
+            created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src, sourceIndex: i });
             continue;
           }
         }
@@ -306,7 +301,7 @@ export async function transferMediaFiles<T>(
           destinationStat = copied.stat;
           sourceHash = copied.hash;
         }
-        const entry = { file: dest, stat: destinationStat, hash: sourceHash };
+        const entry = { file: dest, stat: destinationStat, hash: sourceHash, sourceIndex: i };
         if (!entry.stat.isFile() || entry.stat.nlink !== 1n ||
             (entry.stat.dev === original.stat.dev && entry.stat.ino === original.stat.ino)) {
           throw new Error('目标文件身份不安全，已保留来源');
@@ -320,10 +315,12 @@ export async function transferMediaFiles<T>(
         if (stamped.dev !== entry.stat.dev || stamped.ino !== entry.stat.ino) throw new Error('目标文件已被替换');
         entry.stat = stamped;
         const verified = await fileIdentity(dest, mode === 'move');
-        if (!sameRevision(stamped, verified.stat) ||
+        const resetReadOnly = process.platform === 'win32' && mode === 'move' && !(stamped.mode & 0o200n);
+        if (!(resetReadOnly ? sameAfterRename(stamped, verified.stat) : sameRevision(stamped, verified.stat)) ||
             sourceHash !== verified.hash || !sameRevision(original.stat, await fs.stat(src, { bigint: true }))) {
           throw new Error('复制期间文件内容发生变化，请重试');
         }
+        entry.stat = verified.stat;
       }
     } catch (error) {
       await rollback();
@@ -461,6 +458,7 @@ export async function moveDirectoryAndRecord(
     }
   }
 
+  if (destBefore) throw Object.assign(new Error('目标文件夹已存在'), { code: 'EEXIST' });
   try {
     checkAccess();
     await atomicFileOps.renameNoReplace(src, dest);

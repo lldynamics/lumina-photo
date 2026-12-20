@@ -38,16 +38,21 @@ test('rotation retains a file replaced immediately before the atomic exchange', 
 });
 
 test('rotation refuses a temporary hard link to the source before touching metadata', { skip: !supported }, async t => {
-  const f = await fixture(t), write = fs.writeFile.bind(fs);
-  const hook = t.mock.method(fs, 'writeFile', async (...args: Parameters<typeof fs.writeFile>) => {
-    await write(...args);
+  const f = await fixture(t), lstat = fs.lstat.bind(fs);
+  let swapped = false;
+  // The editor writes through an exclusive file handle. Swap the directory
+  // entry at the first path check after the handle has been closed.
+  const hook = t.mock.method(fs, 'lstat', async (...args: Parameters<typeof fs.lstat>) => {
     const file = String(args[0]);
-    if (path.basename(file).startsWith('.lumina-rot-')) {
+    if (!swapped && path.dirname(file) === f.dir && path.basename(file).startsWith('.lumina-rot-')) {
+      swapped = true;
       await fs.rename(file, file + '.saved');
       await fs.link(f.original, file);
     }
+    return lstat(...args);
   });
   await assert.rejects(rotatePhotoFile(f.original, 'jpg', 90), /临时文件身份不安全/);
+  assert.ok(swapped);
   assert.deepEqual(await fs.readFile(f.original), f.bytes);
   hook.mock.restore();
 });

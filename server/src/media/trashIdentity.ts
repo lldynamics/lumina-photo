@@ -102,12 +102,14 @@ export function changedTrashVersion(): never {
 }
 
 export async function trashMedia(db: DatabaseSync, ids: number[], now: string, assertAccess?: (id: number) => void,
-  verifySelection?: () => void, onMismatch?: DigestMismatch) {
+  verifySelection?: () => void, onMismatch?: DigestMismatch, keepers?: ReadonlySet<number>) {
+  // Verify the retained copy just as strictly as the copies being discarded.
+  const examined = keepers ? [...ids, ...keepers] : ids;
   const rows = db.prepare(`SELECT m.id,m.library_id,m.rel_path,m.file_size,m.mtime_ms,m.quick_hash,m.full_hash,
     m.live_photo_rel_path,m.live_photo_size,lf.motion_hash,l.root_path,l.root_identity
     FROM media m JOIN libraries l ON l.id=m.library_id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
-    WHERE m.id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL`).all(JSON.stringify(ids)) as unknown as TrashCandidate[];
-  if (verifySelection && rows.length !== ids.length) changedTrashVersion();
+    WHERE m.id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL`).all(JSON.stringify(examined)) as unknown as TrashCandidate[];
+  if (verifySelection && rows.length !== examined.length) changedTrashVersion();
   const snapshots: Array<{ row: TrashCandidate; primary: string | null; motion: string | null; files: VerifiedRestoreFile[] }> = [];
   for (const row of rows) {
     assertAccess?.(row.id);
@@ -162,6 +164,11 @@ export async function trashMedia(db: DatabaseSync, ids: number[], now: string, a
       if (sameRoot && (!sameRoot.get(row.library_id, row.root_path, row.root_identity) ||
           !rootAvailable(row.root_path, row.root_identity) ||
           files.some(file => recheckTrashRestoreFile(row.root_path, file)))) changedTrashVersion();
+      if (keepers?.has(row.id)) {
+        if (!db.prepare('SELECT 1 FROM media WHERE id=? AND library_id=? AND rel_path=? AND live_photo_rel_path IS ?')
+          .get(row.id,row.library_id,row.rel_path,row.live_photo_rel_path)) changedTrashVersion();
+        continue;
+      }
       if (!mark.run(now,now,row.id,row.library_id,row.rel_path,row.file_size,row.mtime_ms,row.live_photo_rel_path).changes) continue;
       put.run(row.id,primary,motion,Number(row.live_photo_rel_path != null),operationId);
       mediaIds.push(row.id);

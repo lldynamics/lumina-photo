@@ -1,10 +1,10 @@
-import { snapshotPrimaryHash } from '../db/restoreIdentity.js';
+import { indexedSourceHash, snapshotPrimaryHash } from '../db/restoreIdentity.js';
 import { createHash } from 'node:crypto';
 import { previewPlans } from '../services/previewPlans.js';
 import { retainedSnapshot } from './retainedSnapshot.js';
 import { mobileMoveBinder } from '../db/mobileVersion.js';
 import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from '../db/privacyCaseFold.js';
-import { fileMtimeMs, fileRevision, isAppleDoubleFile } from './hash.js';
+import { fileIdentity, fileMtimeMs, fileRevision, isAppleDoubleFile } from './hash.js';
 import { folderMoveJournal } from './folderMoveRecovery.js';
 import { trashMedia } from './trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from './libraryRoots.js';
@@ -225,7 +225,7 @@ export async function buildFolderAlbumTrees(
 
   // Resolve current policy after yielding to the disk walker, then assemble the catalog view synchronously.
   const unlockedKeys = typeof unlocks === 'function' ? unlocks() : unlocks;
-  const privacyRules = listFolderPrivacyRules(db);
+  const privacyRules = listFolderPrivacyRules(db, 'all');
   const privacyByKey = new Map(
     privacyRules.map((r) => [folderPrivacyKey(r.libraryId, r.folderPath), r]),
   );
@@ -356,7 +356,7 @@ export async function buildFolderAlbumTrees(
       const directTrashed = directTrashedMap.get(fp) ?? 0;
       const customCover = customCoverMap.get(fp);
       const ownRule = privacyByKey.get(folderPrivacyKey(libraryId, fp));
-      const { effectiveLocked, effectiveExcluded, blockingLock } = getFolderPrivacyState(
+      const { effectiveLocked, effectiveExcluded, effectiveAllPhotosOnly, blockingLock } = getFolderPrivacyState(
         privacyRules,
         libraryId,
         fp,
@@ -376,6 +376,8 @@ export async function buildFolderAlbumTrees(
             : (customCover ?? directCoverMap.get(fp) ?? null),
         children: [],
         isExcluded: ownRule?.isExcluded ?? false,
+        exclusionScope: ownRule?.exclusionScope,
+        effectiveAllPhotosOnly,
         effectiveExcluded,
         isLocked: ownRule?.isLocked ?? false,
         effectiveLocked,
@@ -503,6 +505,7 @@ export async function buildFolderAlbumTrees(
       directCount: directRootCount,
       children: keptRoots,
       isExcluded: libOwnRule?.isExcluded ?? false,
+      exclusionScope: libOwnRule?.exclusionScope,
       isLocked: libLocked,
       isUnlocked: libUnlocked,
     });
@@ -684,6 +687,11 @@ export async function moveFolderAlbum(
   return { libraryId: targetLibraryId, folderPath: target };
 }
 
+const pathSql = (root: string) => isCaseInsensitiveDirectory(root) ? 'lumina_privacy_fold' : 'lumina_privacy_exact';
+function subtreeSql(fold: string, column = 'folder_path') {
+  return `(${fold}(${column}) = ${fold}(?) OR instr(${fold}(${column}), ${fold}(?) || '/') = 1)`;
+}
+
 async function relocateFolder(
   db: DatabaseSync, scanner: ScanManager, sourceId: number, sourceRaw: string, targetId: number, target: string,
   checkAccess?: (source: string, target: string) => void,
@@ -703,7 +711,7 @@ async function relocateFolder(
   const isCaseOnlyRename = Boolean(
     sourceId === targetId &&
       source !== target &&
-      source.toLowerCase() === target.toLowerCase() &&
+      privacyCaseFold(source) === privacyCaseFold(target) &&
       destStat &&
       destStat.dev === srcStat.dev &&
       destStat.ino === srcStat.ino,
@@ -722,10 +730,7 @@ async function relocateFolder(
     }
   }
   // Include offline media, custom covers, privacy rules, folder shares and pending deleted folders.
-  const condition = "(folder_path = ? OR instr(folder_path, ? || '/') = 1)";
-  const ciCondition = "(lumina_privacy_fold(folder_path) = lumina_privacy_fold(?) OR instr(lumina_privacy_fold(folder_path), lumina_privacy_fold(?) || '/') = 1)";
-  const targetCi = isCaseInsensitiveDirectory(to.rootPath);
-  const checkCond = targetCi ? ciCondition : condition;
+  const checkCond = subtreeSql(pathSql(to.rootPath));
   const reserved = db.prepare(`SELECT 1 FROM media WHERE library_id=? AND ${checkCond}
     UNION ALL SELECT 1 FROM folder_covers WHERE library_id=? AND ${checkCond}
     UNION ALL SELECT 1 FROM folder_privacy WHERE library_id=? AND ${checkCond}
@@ -737,9 +742,9 @@ async function relocateFolder(
       throw new FolderOperationError('目标文件夹仍有图库记录，请选择其他名称', 409);
   };
   checkTarget();
-  const sourceCi = isCaseInsensitiveDirectory(from.rootPath);
-  const srcMatchCond = sourceCi ? ciCondition : condition;
-  const normalize = sourceCi ? privacyCaseFold : privacyExactPath;
+  const fold = pathSql(from.rootPath);
+  const normalize = fold === 'lumina_privacy_fold' ? privacyCaseFold : privacyExactPath;
+  const srcMatchCond = subtreeSql(fold);
   const copied = new Map<string, { key: string; revision: string; mtime: number; hash?: string }>();
   const originalDirs = new Set<string>();
   const journal = folderMoveJournal(db, src, dest, sourceId, targetId, (rel, st, hash) => {
@@ -752,7 +757,7 @@ async function relocateFolder(
     const originals = db.prepare(`SELECT m.*,l.root_path,l.root_identity FROM media m JOIN libraries l ON l.id=m.library_id
       WHERE library_id=? AND ${srcMatchCond} AND deleted_at IS NULL AND full_hash IS NULL
       AND quick_hash IS NOT NULL`).all(sourceId, source, source);
-    const dirs = db.prepare(`SELECT rel_dir,revision FROM superseded_edits WHERE library_id=? AND ${srcMatchCond.replaceAll('folder_path','rel_dir')}`)
+    const dirs = db.prepare(`SELECT rel_dir,revision FROM superseded_edits WHERE library_id=? AND ${subtreeSql(fold,'rel_dir')}`)
       .all(sourceId,source,source);
     for (const dir of dirs) {
       const entry = await fsPromises.lstat(resolveSafeMediaPath(from.rootPath, String(dir.rel_dir)), { bigint: true }).catch(() => null);
@@ -802,22 +807,20 @@ async function relocateFolder(
           if (destination && !destination.hash) updateDir.run(destination.revision, sourceId, dir);
         }
       }
-      const livePrefixExpr = sourceCi
-        ? 'instr(lumina_privacy_fold(live_photo_rel_path), lumina_privacy_fold(?))=1'
-        : 'instr(live_photo_rel_path, ?)=1';
-      db.prepare(`UPDATE media SET library_id=?, folder_path=? || substr(folder_path,length(?)+1),
-        rel_path=? || substr(rel_path,length(?)+1),
-        live_photo_rel_path=CASE WHEN ${livePrefixExpr} THEN ? || substr(live_photo_rel_path,length(?)+1)
+      const livePrefixExpr = `instr(${fold}(live_photo_rel_path), ${fold}(?))=1`;
+      db.prepare(`UPDATE media SET library_id=?, folder_path=lumina_replace_folder_prefix(folder_path,?,?),
+        rel_path=lumina_replace_folder_prefix(rel_path,?,?),
+        live_photo_rel_path=CASE WHEN ${livePrefixExpr} THEN lumina_replace_folder_prefix(live_photo_rel_path,?,?)
           ELSE live_photo_rel_path END, updated_at=? WHERE library_id=? AND ${srcMatchCond}`)
         .run(targetId,target,source,target,source,prefix,target,source,now,sourceId,source,source);
-      const originalPrefix = sourceCi
-        ? 'instr(lumina_privacy_fold(backup_rel_path), lumina_privacy_fold(?)) = 1'
-        : 'instr(backup_rel_path, ?) = 1';
-      db.prepare(`UPDATE edit_originals SET backup_library_id=?, backup_rel_path=? || substr(backup_rel_path,length(?)+1)
+      const originalPrefix = `instr(${fold}(backup_rel_path), ${fold}(?))=1`;
+      db.prepare(`UPDATE superseded_edits SET library_id=?,rel_dir=lumina_replace_folder_prefix(rel_dir,?,?)
+        WHERE library_id=? AND ${subtreeSql(fold,'rel_dir')}`).run(targetId,target,source,sourceId,source,source);
+      db.prepare(`UPDATE edit_originals SET backup_library_id=?, backup_rel_path=lumina_replace_folder_prefix(backup_rel_path,?,?)
         WHERE backup_library_id=? AND ${originalPrefix}`).run(targetId, target, source, sourceId, prefix);
-      db.prepare(`UPDATE folder_covers SET library_id=?, folder_path=? || substr(folder_path,length(?)+1), updated_at=?
+      db.prepare(`UPDATE folder_covers SET library_id=?, folder_path=lumina_replace_folder_prefix(folder_path,?,?), updated_at=?
         WHERE library_id=? AND ${srcMatchCond}`).run(targetId,target,source,now,sourceId,source,source);
-      db.prepare(`UPDATE folder_privacy SET library_id=?, folder_path=? || substr(folder_path,length(?)+1), updated_at=?
+      db.prepare(`UPDATE folder_privacy SET library_id=?, folder_path=lumina_replace_folder_prefix(folder_path,?,?), updated_at=?
         WHERE library_id=? AND ${srcMatchCond}`).run(targetId,target,source,now,sourceId,source,source);
       if (copiedFrom) {
         // Cross-volume moves create new inodes. Only transfer a grant when its
@@ -826,21 +829,19 @@ async function relocateFolder(
           WHERE share_type='folder' AND library_id=? AND ${srcMatchCond}`).all(sourceId, source, source);
         const update = db.prepare('UPDATE shares SET folder_identity=? WHERE id=?');
         for (const share of shares) {
-          const nested = String(share.folder_path).slice(source.length).replace(/^\//, '');
+          const nested = replaceFolderPrefix(String(share.folder_path), '', source);
           const oldIdentity = sharedFolderIdentity(copiedFrom, nested);
           const newIdentity = oldIdentity && oldIdentity === share.folder_identity
             ? sharedFolderIdentity(dest, nested) : null;
           update.run(newIdentity, share.id);
         }
       }
-      db.prepare(`UPDATE shares SET library_id=?, folder_path=? || substr(folder_path,length(?)+1)
+      db.prepare(`UPDATE shares SET library_id=?, folder_path=lumina_replace_folder_prefix(folder_path,?,?)
         WHERE share_type='folder' AND library_id=? AND ${srcMatchCond}`).run(targetId,target,source,sourceId,source,source);
-      db.prepare(`UPDATE deleted_folders SET library_id=?, folder_path=? || substr(folder_path,length(?)+1)
+      db.prepare(`UPDATE deleted_folders SET library_id=?, folder_path=lumina_replace_folder_prefix(folder_path,?,?)
         WHERE library_id=? AND ${srcMatchCond}`).run(targetId,target,source,sourceId,source,source);
-      const ingestTargetCond = sourceCi
-        ? "(lumina_privacy_fold(target_folder_path) = lumina_privacy_fold(?) OR instr(lumina_privacy_fold(target_folder_path), lumina_privacy_fold(?) || '/') = 1)"
-        : "(target_folder_path = ? OR instr(target_folder_path, ? || '/') = 1)";
-      db.prepare(`UPDATE ingest_watchers SET target_library_id=?, target_folder_path=? || substr(target_folder_path,length(?)+1), updated_at=?
+      const ingestTargetCond = subtreeSql(fold,'target_folder_path');
+      db.prepare(`UPDATE ingest_watchers SET target_library_id=?, target_folder_path=lumina_replace_folder_prefix(target_folder_path,?,?), updated_at=?
         WHERE target_library_id=? AND ${ingestTargetCond}`).run(targetId,target,source,now,sourceId,source,source);
       if (!isCaseOnlyRename) {
         clearDeletedFoldersForActiveWrite(db, targetId, target);
@@ -935,7 +936,8 @@ async function hasAnyRealFiles(dirPath: string, protectRetained = false): Promis
     if (e.isDirectory()) {
       if (isLuminaInternalHiddenDir(e.name)) {
         // An unregistered master must also survive deleting an otherwise empty folder.
-        if (protectRetained || (e.name === '.lumina-originals' && (await fsPromises.readdir(full)).length)) return true;
+        if (protectRetained || e.name.startsWith('.lumina-transfer-recovery-') ||
+            (e.name === '.lumina-originals' && (await fsPromises.readdir(full)).length)) return true;
         continue;
       }
       if (await hasAnyRealFiles(full, protectRetained)) return true;
@@ -957,7 +959,7 @@ export function sharedFolderIdentity(root: string, folder: string): string | nul
 }
 
 function retireFolderShares(db: DatabaseSync, libraryId: number, folder: string, root: string) {
-  const fold = isCaseInsensitiveDirectory(root) ? 'lumina_privacy_fold' : '';
+  const fold = pathSql(root);
   db.prepare(`DELETE FROM shares WHERE share_type='folder' AND library_id=?
     AND (${fold}(folder_path)=${fold}(?) OR instr(${fold}(folder_path), ${fold}(?))=1)`)
     .run(libraryId, folder, folder + '/');
@@ -980,8 +982,9 @@ export async function deleteFolderAlbum(
   options.assertAccess?.();
   const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
   scanner.assertFolderOutsideAppStorage(absDir);
+  const condition = subtreeSql(pathSql(lib.rootPath));
   const active = db.prepare(`SELECT id FROM media WHERE deleted_at IS NULL AND library_id = ?
-    AND (folder_path = ? OR instr(folder_path, ?) = 1)`).all(libraryId, folderPath, folderPath + '/');
+    AND ${condition}`).all(libraryId, folderPath, folderPath);
   const activeCount = active.length;
 
   if (activeCount > 0 && mode === 'empty_only') {
@@ -1025,14 +1028,14 @@ export async function deleteFolderAlbum(
   if (removedDir) {
     retireFolderShares(db, libraryId, folderPath, lib.rootPath);
     db.prepare(
-      `DELETE FROM folder_privacy WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-    ).run(libraryId, folderPath, `${folderPath}/`);
+      `DELETE FROM folder_privacy WHERE library_id = ? AND ${condition}`,
+    ).run(libraryId, folderPath, folderPath);
     db.prepare(
-      `DELETE FROM folder_covers WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-    ).run(libraryId, folderPath, `${folderPath}/`);
+      `DELETE FROM folder_covers WHERE library_id = ? AND ${condition}`,
+    ).run(libraryId, folderPath, folderPath);
     db.prepare(
-      `DELETE FROM deleted_folders WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-    ).run(libraryId, folderPath, `${folderPath}/`);
+      `DELETE FROM deleted_folders WHERE library_id = ? AND ${condition}`,
+    ).run(libraryId, folderPath, folderPath);
   } else if (mode === 'trash_contents' || trashedMediaCount > 0) {
     // Soft-deleted media remain on disk inside absDir until Recycle Bin purge/restore
     db.prepare(
@@ -1043,11 +1046,11 @@ export async function deleteFolderAlbum(
       `,
     ).run(libraryId, folderPath, nowIso);
     db.prepare(
-      `DELETE FROM folder_covers WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-    ).run(libraryId, folderPath, `${folderPath}/`);
+      `DELETE FROM folder_covers WHERE library_id = ? AND ${condition}`,
+    ).run(libraryId, folderPath, folderPath);
     db.prepare(
-      `DELETE FROM folder_privacy WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1) AND lock_passcode_hash IS NULL`,
-    ).run(libraryId, folderPath, `${folderPath}/`);
+      `DELETE FROM folder_privacy WHERE library_id = ? AND ${condition} AND lock_passcode_hash IS NULL`,
+    ).run(libraryId, folderPath, folderPath);
   }
   invalidateFolderTreeCache(lib.rootPath);
 
@@ -1079,19 +1082,22 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
   }
   if (pendingRows.length === 0) return;
 
-  const hasMediaStmt = db.prepare(`
+  const mediaCounts = (condition: string) => db.prepare(`
     SELECT
       COUNT(CASE WHEN deleted_at IS NULL THEN 1 END) AS active_cnt,
       COUNT(CASE WHEN deleted_at IS NOT NULL THEN 1 END) AS trashed_cnt
     FROM media
-    WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)
+    WHERE library_id = ? AND ${condition}
   `);
   const containsEditOriginal = createOriginalDirectoryGuard(db);
 
   for (const r of pendingRows) {
     const libraryId = toNumber(r.library_id);
     const folderPath = String(r.folder_path);
-    const counts = hasMediaStmt.get(libraryId, folderPath, `${folderPath}/`) as {
+    let lib: ReturnType<typeof getLibraryRow>;
+    try { lib = getLibraryRow(db, libraryId); } catch { continue; }
+    const condition = subtreeSql(pathSql(lib.rootPath));
+    const counts = mediaCounts(condition).get(libraryId, folderPath, folderPath) as {
       active_cnt: number | bigint;
       trashed_cnt: number | bigint;
     };
@@ -1103,12 +1109,6 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
       continue;
     }
     if (toNumber(counts.trashed_cnt) > 0) {
-      continue;
-    }
-    let lib: ReturnType<typeof getLibraryRow>;
-    try {
-      lib = getLibraryRow(db, libraryId);
-    } catch {
       continue;
     }
     const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
@@ -1130,14 +1130,14 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
     if (gone) {
       retireFolderShares(db, libraryId, folderPath, lib.rootPath);
       db.prepare(
-        `DELETE FROM deleted_folders WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-      ).run(libraryId, folderPath, `${folderPath}/`);
+        `DELETE FROM deleted_folders WHERE library_id = ? AND ${condition}`,
+      ).run(libraryId, folderPath, folderPath);
       db.prepare(
-        `DELETE FROM folder_privacy WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-      ).run(libraryId, folderPath, `${folderPath}/`);
+        `DELETE FROM folder_privacy WHERE library_id = ? AND ${condition}`,
+      ).run(libraryId, folderPath, folderPath);
       db.prepare(
-        `DELETE FROM folder_covers WHERE library_id = ? AND (folder_path = ? OR instr(folder_path, ?) = 1)`,
-      ).run(libraryId, folderPath, `${folderPath}/`);
+        `DELETE FROM folder_covers WHERE library_id = ? AND ${condition}`,
+      ).run(libraryId, folderPath, folderPath);
       invalidateFolderTreeCache(lib.rootPath);
     }
   }
@@ -1435,7 +1435,7 @@ export async function moveOrCopyMediaToFolder(
       WHERE m.id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL
       `,
     )
-    .all(JSON.stringify(uniqueIds)) as Array<Record<string, unknown>>;
+    .all(JSON.stringify(uniqueIds));
 
   const involvedLibs = new Set<number>([targetLibraryId]);
   const involvedRoots = new Set<string>([dstLib.rootPath]);
@@ -1485,8 +1485,9 @@ export async function moveOrCopyMediaToFolder(
         const checkAccess = () => {
           assertDestination?.(targetFolderPath);
           assertSource?.(id);
-          if (!db.prepare('SELECT 1 FROM media WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL')
-            .get(id, srcLibId, srcRel)) throw new FolderOperationError('来源已变化，请刷新后重试', 409);
+          if (!db.prepare(`SELECT 1 FROM media WHERE id=? AND library_id=? AND rel_path=? AND deleted_at IS NULL
+            AND indexed_file_revision IS ? AND live_photo_rel_path IS ?`)
+            .get(id, srcLibId, srcRel, row.indexed_file_revision ?? null, liveRel)) throw new FolderOperationError('来源已变化，请刷新后重试', 409);
         };
         checkAccess();
         if (!rootAvailable(dstLib.rootPath, dstLib.rootIdentity)) throw new Error('目标图库原磁盘未连接');
@@ -1505,14 +1506,20 @@ export async function moveOrCopyMediaToFolder(
         if (mode === 'move' && [srcAbs, liveSrcAbs].some(file => file && referencedElsewhere(fs.realpathSync(file)))) {
           throw new Error('原文件仍由其他索引引用，可复制到目标文件夹');
         }
-        const indexedHash = await snapshotPrimaryHash(row);
-        if (mode === 'copy' && !indexedHash) throw new Error('原片内容已变化，请重新扫描');
-        const motionHash = liveSrcAbs && db.prepare('SELECT motion_hash FROM live_fingerprints WHERE media_id=?').get(id)?.motion_hash;
+        const indexedHash = await indexedSourceHash(row);
+        if (!indexedHash) throw new Error('原片内容已变化，请重新扫描');
+        // Check a stale revision before staging a copy, then verify the actual transferred bytes too.
+        if (row.full_hash && fileRevision(await fsPromises.stat(srcAbs, { bigint: true })) !== row.indexed_file_revision &&
+            (await fileIdentity(srcAbs)).hash !== indexedHash) throw new Error('原片内容已变化，请重新扫描');
+        const motion = liveSrcAbs ? db.prepare('SELECT motion_hash,file_revision FROM live_fingerprints WHERE media_id=?').get(id) : undefined;
+        const motionHash = motion?.motion_hash;
+        if (liveSrcAbs && (!motionHash || (fileRevision(await fsPromises.stat(liveSrcAbs, { bigint: true })) !== motion?.file_revision &&
+            (await fileIdentity(liveSrcAbs)).hash !== motionHash))) throw new Error('实况视频内容已变化，请重新扫描');
         await transferMediaFiles(srcAbs, liveSrcAbs, destDir, srcFilename, mode, async (primaryFilename, liveFilename, verifiedHashes) => {
           if (!rootAvailable(dstLib.rootPath, dstLib.rootIdentity) || !rootAvailable(srcRoot, row.root_identity)) {
             throw new Error('图库磁盘已更换');
           }
-          if (indexedHash && indexedHash !== verifiedHashes[0]) throw new Error('原片内容已变化，请重新扫描');
+          if (indexedHash !== verifiedHashes[0]) throw new Error('原片内容已变化，请重新扫描');
           if (motionHash && verifiedHashes[1] !== motionHash) throw new Error('实况视频内容已变化，请重新扫描');
           const destAbs = path.join(destDir, primaryFilename);
           const nextRelPath = targetFolderPath
@@ -1534,7 +1541,7 @@ export async function moveOrCopyMediaToFolder(
             const destMtimeMs = Math.round(fileMtimeMs(destStat));
             const liveStat =
               liveDestAbs && fs.existsSync(liveDestAbs)
-                ? await fsPromises.stat(liveDestAbs)
+                ? await fsPromises.stat(liveDestAbs, { bigint: true })
                 : null;
             const nowIso = new Date().toISOString();
             withTransaction(db, () => {
@@ -1546,7 +1553,7 @@ export async function moveOrCopyMediaToFolder(
                 nextRelPath,
                 primaryFilename,
                 destMtimeMs,
-                verifiedHashes[0] || (indexedHash ? String(indexedHash) : null),
+                indexedHash,
                 `${destStat.dev}:${destStat.ino}`,
                 destRevision,
                 nextLiveRelPath,
@@ -1556,8 +1563,8 @@ export async function moveOrCopyMediaToFolder(
               if (update.changes !== 1) throw new Error('来源已变化，请刷新后重试');
               if (liveStat && verifiedHashes[1]) {
                 db.prepare(
-                  'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms) VALUES (?, ?, ?)',
-                ).run(id, verifiedHashes[1], Math.round(liveStat.mtimeMs));
+                  'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms, file_revision) VALUES (?, ?, ?, ?)',
+                ).run(id, verifiedHashes[1], fileMtimeMs(liveStat), fileRevision(liveStat));
               }
               restoreMobile?.();
               clearDeletedFoldersForActiveWrite(db, targetLibraryId, targetFolderPath);
@@ -1571,9 +1578,9 @@ export async function moveOrCopyMediaToFolder(
             const destRevision = fileRevision(destStat);
             const liveStat =
               liveDestAbs && fs.existsSync(liveDestAbs)
-                ? await fsPromises.stat(liveDestAbs)
+                ? await fsPromises.stat(liveDestAbs, { bigint: true })
                 : null;
-            const liveSize = liveStat ? liveStat.size : null;
+            const liveSize = liveStat ? Number(liveStat.size) : null;
             const quickHash = await computeQuickHash(destAbs, destFileSize);
             const fullHash = verifiedHashes[0];
             const classified = classifyFile(primaryFilename);
@@ -1605,8 +1612,8 @@ export async function moveOrCopyMediaToFolder(
               );
               if (liveStat && verifiedHashes[1]) {
                 db.prepare(
-                  'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms) VALUES (?, ?, ?)',
-                ).run(newId, verifiedHashes[1], Math.round(liveStat.mtimeMs));
+                  'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms, file_revision) VALUES (?, ?, ?, ?)',
+                ).run(newId, verifiedHashes[1], fileMtimeMs(liveStat), fileRevision(liveStat));
               }
               clearDeletedFoldersForActiveWrite(db, targetLibraryId, targetFolderPath);
               recomputeOrganizedFlag(db, [newId]);

@@ -12,10 +12,10 @@ import type { AppConfig } from '../config.js';
 import type { MediaType } from '../types.js';
 import { safeExifToolPath } from './exifTool.js';
 import { HEIC_EXTS, RAW_EXTS } from './formats.js';
-import { fileRevision } from './hash.js';
+import { fileIdentity, fileRevision } from './hash.js';
 import { exiftool } from './metadata.js';
 import { openCheckedReadFile } from './osTrash.js';
-import { extractVideoPoster, FFMPEG_BIN, pruneCacheDirectory } from './videoPipeline.js';
+import { extractVideoPoster, FFMPEG_BIN, mediaInputArgs, pruneCacheDirectory } from './videoPipeline.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_EDIT_INPUT_BYTES = 128 * 1024 * 1024;
@@ -116,7 +116,7 @@ const tempFileResult = (filePath: string) => ({
   cleanup: async () => { await fs.unlink(filePath).catch(() => {}); },
 });
 
-async function verifyRawPreview(file: string) {
+async function verifyDecodedPreview(file: string) {
   // A truncated embedded JPEG can still have a readable header. Probe pixels
   // at minimum size before choosing it over the next available source.
   await sharp(file, { failOn: 'truncated', limitInputPixels: MAX_THUMB_PIXELS })
@@ -156,16 +156,24 @@ async function convertHeicFallback(
   const cleanup = () => fs.rm(dir, { recursive: true, force: true });
   try {
     if (process.platform === 'darwin') {
-      await convertWithSips(inputPath, tmpJpg, maxDim);
-      return { filePath: tmpJpg, cleanup };
+      try {
+        await convertWithSips(inputPath, tmpJpg, maxDim);
+        // sips can exit successfully after writing just a JPEG header.
+        await verifyDecodedPreview(tmpJpg);
+        return { filePath: tmpJpg, cleanup };
+      } catch {
+        await fs.rm(tmpJpg, { force: true });
+      }
     }
     try {
       await execFileAsync('heif-convert', ['-q', '90', inputPath, tmpJpg], { timeout: 25000 });
       const resolved = await resolveHeifConvertOutput(dir, tmpJpg);
       if (!resolved) throw new Error('HEIF 未输出预览图像');
+      await verifyDecodedPreview(resolved);
       return { filePath: resolved, cleanup };
     } catch {
-      await execFileAsync(FFMPEG_BIN, ['-y', '-i', inputPath, '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
+      await execFileAsync(FFMPEG_BIN, ['-y', ...mediaInputArgs(inputPath, true), '-frames:v', '1', '-q:v', '2', tmpJpg], { timeout: 25000 });
+      await verifyDecodedPreview(tmpJpg);
       return { filePath: tmpJpg, cleanup };
     }
   } catch (err) {
@@ -174,7 +182,7 @@ async function convertHeicFallback(
   }
 }
 
-export type PreviewAccess = { libraryRoot: string; checkAccess: () => void; fullResolution?: boolean };
+export type PreviewAccess = { libraryRoot: string; checkAccess: () => void; fullResolution?: boolean; expectedHash?: string };
 
 async function stageCheckedPhoto(cfg: AppConfig, file: string, ext: string, access: PreviewAccess) {
   access.checkAccess();
@@ -198,6 +206,9 @@ async function stageCheckedPhoto(cfg: AppConfig, file: string, ext: string, acce
       createWriteStream(saved, { flags: 'wx', mode: 0o600 }),
     );
     if (fileRevision(await handle.stat({ bigint: true })) !== fileRevision(stat)) throw new Error('照片在准备期间已变化');
+    if (access.expectedHash !== undefined && (await fileIdentity(saved)).hash !== access.expectedHash) {
+      throw Object.assign(new Error('原片内容已变化，请重新扫描'), { statusCode: 409 });
+    }
     access.checkAccess();
     return { saved, cleanup };
   } catch (error) {
@@ -262,7 +273,7 @@ export async function decodeToSharpSource(
     ]) {
       try {
         await extract();
-        await verifyRawPreview(tmpJpg);
+        await verifyDecodedPreview(tmpJpg);
         return tempFileResult(tmpJpg);
       } catch {
         // An extractor can leave a partial output that prevents the next
@@ -283,7 +294,7 @@ export async function decodeToSharpSource(
           if (width > 0 && height > 0 && metadata.width * metadata.height < width * height) {
             throw new Error('RAW 解码结果小于原图，请下载原文件或使用完整的 RAW 解码器');
           }
-        } else await verifyRawPreview(tmpJpg);
+        } else await verifyDecodedPreview(tmpJpg);
         return tempFileResult(tmpJpg);
       } catch (err) {
         // Some Bayer DNGs are unsupported by the macOS system decoder.

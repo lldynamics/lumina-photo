@@ -8,7 +8,7 @@ import type { PhotoCropRect } from '../types.js';
 import { assertAtomicExchangeSupported, atomicFileOps } from './atomicFile.js';
 import { copyWindowsFileWithMetadata, preserveFileMetadata } from './fileMetadata.js';
 import { acquireActiveStagingPath } from './fileTransfer.js';
-import { syncDirectory } from './hash.js';
+import { syncDirectory, withWritableWindowsFile } from './hash.js';
 import { HEIC_EXTS } from './formats.js';
 import {
   checkEditDimensions,
@@ -195,6 +195,7 @@ export async function transformPhotoFile(
   absPath: string,
   ext: string,
   opts: PhotoTransformOptions,
+  expectedHash?: string,
 ): Promise<{ width: number; height: number; fileSize: number; mtimeMs: number; originalBackup: string; inputHash: string; outputHash: string }> {
   const lowerExt = ext.toLowerCase();
   if (!ROTATABLE_PIXEL_EXTS.has(lowerExt)) {
@@ -208,6 +209,8 @@ export async function transformPhotoFile(
   const releaseActive = acquireActiveStagingPath(path.dirname(absPath));
   try {
     const { stat: before, buffer: inputBuf } = await readEditInput(absPath);
+    const inputHash = pixelFileHash(inputBuf);
+    if (expectedHash !== undefined && inputHash !== expectedHash) throw httpError('原片内容已变化，请重新扫描', 409);
     if (inputBuf.toString('ascii', 4, 12) === 'ftypavis' || jpegHasExtraContent(inputBuf)) {
       throw httpError('照片包含多帧或附加影像，已保留原件（可使用「另存为新照片」）', 409);
     }
@@ -233,27 +236,40 @@ export async function transformPhotoFile(
       process.platform === 'win32'
         ? await rotateWindowsWithBackup(absPath, before, inputBuf, outBuf)
         : await commitPosixInPlaceWithBackup(absPath, lowerExt, before, inputBuf, outBuf);
-    return { ...result, inputHash: pixelFileHash(inputBuf), outputHash: pixelFileHash(outBuf) };
+    return { ...result, inputHash, outputHash: pixelFileHash(outBuf) };
   } finally {
     releaseActive();
     release();
   }
 }
 
-export async function rotatePhotoFile(absPath: string, ext: string, angle: 90 | 180 | 270) {
+export async function rotatePhotoFile(absPath: string, ext: string, angle: 90 | 180 | 270, expectedHash?: string) {
   if (!ROTATABLE_PIXEL_EXTS.has(ext.toLowerCase())) {
     throw httpError('暂不支持直接旋转 RAW/HEIC 原文件，以保护原图无损；JPG/PNG/WebP/AVIF 支持一键旋转', 400);
   }
-  return transformPhotoFile(absPath, ext, { rotate: angle });
+  return transformPhotoFile(absPath, ext, { rotate: angle }, expectedHash);
 }
 
-async function createRotationRevisionDir(parent: string) {
+async function writeEditOutput(file: string, bytes: Buffer): Promise<BigIntStats> {
+  const output = await fs.open(file, 'wx', 0o600);
+  try {
+    await output.writeFile(bytes);
+    await output.sync();
+    const stat = await output.stat({ bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size !== BigInt(bytes.length)) {
+      throw new Error('编辑临时文件不完整');
+    }
+    return stat;
+  } finally { await output.close(); }
+}
+
+async function createRotationRevisionDir(parent: string, prefix = 'rotation-') {
   const backupRoot = path.join(parent, '.lumina-originals');
   await fs.mkdir(backupRoot).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== 'EEXIST') throw err;
   });
   if (!(await fs.lstat(backupRoot)).isDirectory()) throw new Error('原片保存目录无法使用');
-  return fs.mkdtemp(path.join(backupRoot, 'rotation-'));
+  return fs.mkdtemp(path.join(backupRoot, prefix));
 }
 
 async function commitPosixInPlaceWithBackup(
@@ -268,9 +284,10 @@ async function commitPosixInPlaceWithBackup(
   let tmpOwned: BigIntStats | undefined;
   let recoveryDirectory: string | undefined;
   try {
-    await fs.writeFile(tmpPath, outBuf, { flag: 'wx' });
-    const tmpStat = await fs.lstat(tmpPath, { bigint: true });
-    if (!tmpStat.isFile() || tmpStat.nlink !== 1n || (tmpStat.dev === before.dev && tmpStat.ino === before.ino)) {
+    const tmpStat = await writeEditOutput(tmpPath, outBuf);
+    const named = await fs.lstat(tmpPath, { bigint: true });
+    if (!named.isFile() || named.nlink !== 1n || !sameStatIdentity(named, tmpStat, true) ||
+        (tmpStat.dev === before.dev && tmpStat.ino === before.ino)) {
       throw new Error('旋转临时文件身份不安全，已保留原片');
     }
     tmpOwned = tmpStat;
@@ -378,30 +395,45 @@ export async function revertPhotoToOriginal(
     if (process.platform === 'win32') {
       const res = await rotateWindowsWithBackup(absPath, before, currentBuf, origBuf);
       const origMeta = await sharp(origBuf, { failOn: 'none' }).metadata();
-      return { ...orientedDims(origMeta, res.width, res.height), fileSize: res.fileSize, mtimeMs: res.mtimeMs, displacedRelDir: null };
+      return { ...orientedDims(origMeta, res.width, res.height), fileSize: res.fileSize, mtimeMs: res.mtimeMs,
+        displacedRelDir: path.dirname(res.originalBackup).split(path.sep).join('/') };
     }
 
     const tmpPath = path.join(path.dirname(absPath), `.lumina-rot-${crypto.randomUUID()}.${lowerExt}`);
     let exchanged = false;
+    let owned: BigIntStats | undefined;
     try {
-      await fs.writeFile(tmpPath, origBuf, { flag: 'wx' });
-      await preserveFileMetadata(original.backupFile, tmpPath, origStat, await fs.lstat(tmpPath, { bigint: true }));
+      owned = await writeEditOutput(tmpPath, origBuf);
+      await preserveFileMetadata(original.backupFile, tmpPath, origStat, owned);
       const revertedAt = new Date(Math.max(Date.now(), Math.round(Number(before.mtimeMs)) + 2));
       await fs.utimes(tmpPath, revertedAt, revertedAt);
-      if (!sameStatIdentity(await fs.stat(absPath, { bigint: true }), before)) {
+      const ready = await fs.lstat(tmpPath, { bigint: true });
+      if (!ready.isFile() || ready.nlink !== 1n || ready.dev !== owned.dev || ready.ino !== owned.ino ||
+          !origBuf.equals(await fs.readFile(tmpPath)) ||
+          !sameStatIdentity(await fs.lstat(absPath, { bigint: true }), before, true)) {
         throw httpError('当前文件在还原期间发生变化，请重试', 409);
       }
 
-      const localBackups = path.join(path.dirname(absPath), '.lumina-originals');
-      await fs.mkdir(localBackups, { recursive: true });
-      const displacedDir = await fs.mkdtemp(path.join(localBackups, 'revert-'));
+      const displacedDir = await createRotationRevisionDir(path.dirname(absPath), 'revert-');
       displacedRelDir = `.lumina-originals/${path.basename(displacedDir)}`;
       await atomicFileOps.exchangeFiles(tmpPath, absPath);
       exchanged = true;
+      const displaced = await fs.lstat(tmpPath, { bigint: true });
+      const published = await fs.lstat(absPath, { bigint: true });
+      if (!displaced.isFile() || !sameStatIdentity(displaced, before) || !currentBuf.equals(await fs.readFile(tmpPath)) ||
+          !published.isFile() || !sameStatIdentity(published, ready) || !origBuf.equals(await fs.readFile(absPath))) {
+        throw httpError(`还原时文件发生变化，已保留被替换的文件 ${tmpPath}`, 409);
+      }
       await atomicFileOps.renameNoReplace(tmpPath, path.join(displacedDir, `.reverted-edited-${crypto.randomUUID().slice(0, 8)}`));
+      await syncDirectory(displacedDir);
       await syncDirectory(path.dirname(absPath));
     } catch (err) {
-      if (!exchanged) await fs.unlink(tmpPath).catch(() => {});
+      if (!exchanged && owned) {
+        const current = await fs.lstat(tmpPath, { bigint: true }).catch(() => null);
+        if (current?.isFile() && current.dev === owned.dev && current.ino === owned.ino) {
+          await fs.unlink(tmpPath).catch(() => {});
+        }
+      }
       throw err;
     }
 
@@ -427,16 +459,16 @@ async function rotateWindowsWithBackup(absPath: string, before: BigIntStats, inp
       throw new Error('原片备份身份不安全');
     }
     await preserveFileMetadata(absPath, snapshot, before, snapshotStat);
-    const saved = await fs.open(snapshot, 'r+');
-    try {
-      const opened = await saved.stat({ bigint: true });
-      if (opened.dev !== snapshotStat.dev || opened.ino !== snapshotStat.ino || !inputBuf.equals(await saved.readFile())) {
-        throw new Error('原片备份已变化');
-      }
-      await saved.sync();
-    } finally {
-      await saved.close();
-    }
+    await withWritableWindowsFile(snapshot, snapshotStat, async expected => {
+      const saved = await fs.open(snapshot, 'r+');
+      try {
+        const opened = await saved.stat({ bigint: true });
+        if (!sameStatIdentity(opened, expected, true) || !inputBuf.equals(await saved.readFile())) {
+          throw new Error('原片备份已变化');
+        }
+        await saved.sync();
+      } finally { await saved.close(); }
+    });
 
     await copyWindowsFileWithMetadata(absPath, candidate);
     const cloneStat = await fs.lstat(candidate, { bigint: true });
@@ -444,44 +476,58 @@ async function rotateWindowsWithBackup(absPath: string, before: BigIntStats, inp
       throw new Error('旋转副本身份不安全');
     }
     await preserveFileMetadata(absPath, candidate, before, cloneStat);
-    const output = await fs.open(candidate, 'r+');
-    try {
-      const opened = await output.stat({ bigint: true });
-      if (opened.nlink !== 1n || !sameStatIdentity(opened, cloneStat, true)) throw new Error('旋转副本在写入前已变化');
-      await output.writeFile(outBuf);
-      await output.truncate(outBuf.length);
-      await output.sync();
-    } finally {
-      await output.close();
-    }
+    await withWritableWindowsFile(candidate, cloneStat, async expected => {
+      const output = await fs.open(candidate, 'r+');
+      try {
+        const opened = await output.stat({ bigint: true });
+        if (opened.nlink !== 1n || !sameStatIdentity(opened, expected, true)) throw new Error('旋转副本在写入前已变化');
+        await output.writeFile(outBuf);
+        await output.truncate(outBuf.length);
+        await output.sync();
+      } finally { await output.close(); }
+    });
     const ready = await fs.lstat(candidate, { bigint: true });
     if (!ready.isFile() || ready.dev !== cloneStat.dev || ready.ino !== cloneStat.ino || ready.nlink !== 1n || !outBuf.equals(await fs.readFile(candidate))) {
       throw new Error('旋转副本内容已变化');
     }
     await preserveFileMetadata(absPath, candidate, before, ready);
+    const metadata = await sharp(outBuf).metadata();
     const now = await fs.lstat(absPath, { bigint: true });
     if (!now.isFile() || !sameStatIdentity(now, before, true)) throw new Error('原片在旋转期间发生变化');
 
-    await atomicFileOps.replaceWindowsFile(candidate, absPath, displaced);
-    const previous = await fs.lstat(displaced, { bigint: true });
-    const result = await fs.lstat(absPath, { bigint: true });
-    if (
-      !previous.isFile() ||
-      !sameStatIdentity(previous, before) ||
-      !inputBuf.equals(await fs.readFile(displaced)) ||
-      result.dev !== ready.dev ||
-      result.ino !== ready.ino ||
-      !outBuf.equals(await fs.readFile(absPath))
-    ) {
-      throw new Error('旋转提交期间文件发生变化');
+    const matches = async (name: string, expected: BigIntStats, bytes: Buffer) => {
+      const current = await fs.lstat(name, { bigint: true });
+      if (!current.isFile() || current.nlink !== 1n || !sameStatIdentity(current, expected) ||
+          !bytes.equals(await fs.readFile(name))) throw new Error('旋转提交期间文件发生变化');
+      return current;
+    };
+    let stat: BigIntStats;
+    try {
+      await withWritableWindowsFile(absPath, now, () =>
+        withWritableWindowsFile(candidate, ready, () =>
+          atomicFileOps.replaceWindowsFile(candidate, absPath, displaced), absPath), displaced);
+      const previous = await matches(displaced, before, inputBuf);
+      stat = await matches(absPath, ready, outBuf);
+      await preserveFileMetadata(displaced, absPath, previous, stat);
+    } catch (error) {
+      // ReplaceFileW can succeed before a stream check fails. Only put the
+      // original back while both paths still identify this exact exchange.
+      const previous = await matches(displaced, before, inputBuf).catch(() => null);
+      const current = await matches(absPath, ready, outBuf).catch(() => null);
+      if (previous && current) {
+        const failedEdit = path.join(finalDir, 'unverified-edit');
+        await withWritableWindowsFile(absPath, current, () =>
+          withWritableWindowsFile(displaced, previous, () =>
+            atomicFileOps.replaceWindowsFile(displaced, absPath, failedEdit), absPath), failedEdit);
+        await matches(absPath, before, inputBuf);
+      }
+      throw error;
     }
-    await preserveFileMetadata(displaced, absPath, previous, result);
-    const [metadata, stat] = await Promise.all([sharp(outBuf).metadata(), fs.stat(absPath)]);
     return {
       width: metadata.width ?? 0,
       height: metadata.height ?? 0,
-      fileSize: stat.size,
-      mtimeMs: Math.round(stat.mtimeMs),
+      fileSize: Number(stat.size),
+      mtimeMs: Math.round(Number(stat.mtimeMs)),
       originalBackup: path.relative(parent, snapshot),
     };
   } catch (error) {

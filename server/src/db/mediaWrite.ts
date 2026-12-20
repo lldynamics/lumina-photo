@@ -45,6 +45,7 @@ export interface MediaInsertRecord {
   rating?: number;
   notes?: string | null;
   isOrganized?: number | boolean;
+  manualOrganized?: number | boolean;
   manualLocation?: number | boolean;
   liveSplit?: number | boolean;
   estimatedPeriod?: string | null;
@@ -73,7 +74,7 @@ function getInsertMediaStmt(db: DatabaseSync): StatementSync {
         live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
         focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
         gps_lat, gps_lng, location_name, is_screenshot, is_favorite, rating, notes,
-        is_organized, manual_location, live_split, estimated_period, estimate_basis, scan_date,
+        is_organized, manual_organized, manual_location, live_split, estimated_period, estimate_basis, scan_date,
         created_at, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
@@ -83,7 +84,7 @@ function getInsertMediaStmt(db: DatabaseSync): StatementSync {
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?
       )
     `);
@@ -141,6 +142,7 @@ export function insertMediaRecord(
     rec.rating ?? 0,
     rec.notes ?? null,
     flag(rec.isOrganized),
+    flag(rec.manualOrganized),
     flag(rec.manualLocation),
     flag(rec.liveSplit),
     rec.estimatedPeriod ?? null,
@@ -200,6 +202,7 @@ export function cloneMediaRow(
       rating: toNumber(row.rating),
       notes: optStr(row.notes),
       isOrganized: toNumber(row.is_organized),
+      manualOrganized: toNumber(row.manual_organized),
       manualLocation: toNumber(row.manual_location),
       liveSplit: toNumber(row.live_split),
       estimatedPeriod: optStr(row.estimated_period),
@@ -207,7 +210,6 @@ export function cloneMediaRow(
       scanDate: optStr(row.scan_date),
       ...overrides,
     },
-    { syncFts: opts?.syncFts },
   );
 
   if (opts?.copyTagsFromId !== undefined) {
@@ -221,5 +223,6 @@ export function cloneMediaRow(
     tagStmt.run(newId, opts.copyTagsFromId);
   }
 
+  if (opts?.syncFts) syncMediaFts(db, newId);
   return newId;
 }

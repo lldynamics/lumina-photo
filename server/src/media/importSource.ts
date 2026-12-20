@@ -1,9 +1,10 @@
 import fs, { constants, type BigIntStats } from 'node:fs';
 import { fileIdentity, syncDirectory } from './hash.js';
 import { atomicFileOps } from './atomicFile.js';
-import { open, lstat, stat, mkdtemp, rmdir } from 'node:fs/promises';
+import { open, lstat, stat, statfs, mkdtemp, rmdir } from 'node:fs/promises';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { assertPrivateWindowsDataDirectory } from '../services/windowsDataDirectory.mjs';
 import { once } from 'node:events';
@@ -73,6 +74,12 @@ class WindowsLocks {
   private pending: Array<(ok: boolean) => void> = [];
   private stopped = false;
   private id = 0;
+  private forceKill() {
+    this.stopped = true;
+    this.pending.splice(0).forEach(resolve => resolve(false));
+    try { this.helper.stdin?.destroy(); } catch { /* ignore */ }
+    try { if (this.helper.exitCode === null && this.helper.signalCode === null && !this.helper.killed) this.helper.kill('SIGKILL'); } catch { /* ignore */ }
+  }
   constructor() {
     createInterface({ input: this.helper.stdout }).on('line', line => this.pending.shift()?.(line === 'ok'));
     const stop = () => { this.stopped = true; this.pending.splice(0).forEach(resolve => resolve(false)); };
@@ -82,8 +89,25 @@ class WindowsLocks {
   private async request(id: number, file?: string, create = false) {
     if (this.stopped) throw changed();
     const ok = await new Promise<boolean>(resolve => {
-      this.pending.push(resolve);
-      this.helper.stdin.write(JSON.stringify({ id, create, path: file && Buffer.from(file).toString('base64') }) + '\n');
+      let settled = false;
+      const done = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => {
+        this.forceKill();
+        done(false);
+      }, 30_000);
+      timer.unref?.();
+      this.pending.push(done);
+      try {
+        this.helper.stdin.write(JSON.stringify({ id, create, path: file && Buffer.from(file).toString('base64') }) + '\n');
+      } catch {
+        this.forceKill();
+        done(false);
+      }
     });
     if (!ok) throw changed();
   }
@@ -94,10 +118,55 @@ class WindowsLocks {
   }
   async close() {
     if (this.stopped) return;
-    const done = once(this.helper, 'close');
-    this.helper.stdin.end();
-    await done;
+    const done = once(this.helper, 'close').catch(() => {});
+    try { this.helper.stdin.end(); } catch { /* ignore */ }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      done,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          this.forceKill();
+          resolve();
+        }, 5_000);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
   }
+}
+
+async function closePinsBestEffort(pins: ImportPin[]): Promise<void> {
+  let firstError: unknown;
+  for (const pin of pins.reverse()) {
+    try {
+      await pin.close();
+    } catch (err) {
+      firstError ??= err;
+    }
+  }
+  if (firstError !== undefined) throw firstError;
+}
+
+// Some removable / network volumes synthesize uid and mode from mount
+// options. Never relax the directory check for an unknown or local POSIX FS.
+async function hasSyntheticPermissions(directory: string, dev: bigint): Promise<boolean> {
+  if (process.platform === 'linux') {
+    const type = Number((await statfs(directory)).type) >>> 0;
+    return [0x4d44, 0x2011bab0, 0x6969, 0x517b, 0xff534d42, 0xfe534d42, 0x7366746e, 0x5346544e].includes(type);
+  }
+  if (process.platform !== 'darwin') return false;
+  // Match by st_dev against mounted synthetic-permission filesystems so /.vol/... paths
+  // (where realpath() returns ENOENT on macOS) are handled accurately without path resolution.
+  const { stdout } = await promisify(execFile)('/sbin/mount', [], { timeout: 2000, killSignal: 'SIGKILL' });
+  for (const line of stdout.split('\n')) {
+    const match = /^.* on (\/.*) \(([^, )]+)/.exec(line);
+    if (!match) continue;
+    const type = match[2].toLowerCase();
+    if (!/^(?:fskit\.)?(?:msdos|exfat|smbfs|nfs)$/.test(type)) continue;
+    const mpStat = await stat(match[1], { bigint: true }).catch(() => null);
+    if (mpStat && mpStat.dev === dev) return true;
+  }
+  return false;
 }
 
 export class ImportSource {
@@ -132,7 +201,23 @@ export class ImportSource {
       const current = await fd.stat({ bigint: true });
       if (!sameImportObject(current, expected) || (!directory && (!current.isFile() || current.nlink !== 1n))) throw changed();
       const stable = process.platform === 'darwin' ? `/.vol/${current.dev}/${current.ino}` : `/proc/${process.pid}/fd/${fd.fd}`;
-      if (!sameImportObject(current, await stat(stable, { bigint: true }))) throw changed();
+      try {
+        if (!sameImportObject(current, await stat(stable, { bigint: true }))) throw changed();
+      } catch (error) {
+        if (process.platform !== 'darwin' ||
+            !['ENOENT','ENOTSUP','EOPNOTSUPP','EINVAL','ENOSYS','ENODEV','ENXIO'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        // No volfs alias. Keep the no-follow handle open and revalidate the
+        // name against that descriptor each time a consumer obtains the path.
+        const check = () => {
+          const named = fs.lstatSync(file, { bigint: true });
+          if (!sameImportObject(named, current) || !sameImportObject(fs.fstatSync(fd.fd, { bigint: true }), current)
+            || (directory ? !named.isDirectory() : !named.isFile() || named.nlink !== 1n ||
+              named.ctimeNs !== current.ctimeNs || named.size !== current.size || named.mtimeNs !== current.mtimeNs)) throw changed();
+          return file;
+        };
+        check();
+        return { get path() { return check(); }, identity: current, close: () => fd.close() };
+      }
       return { path: stable, identity: current, close: () => fd.close() };
     } catch (e) { await fd.close(); throw e; }
   }
@@ -146,12 +231,24 @@ export class ImportSource {
       try {
         assertPrivateWindowsDataDirectory(directory);
         return { directory, stage: { path: directory, identity: await lstat(directory, { bigint: true }), close } };
-      } catch (error) { await close(); throw error; }
+      } catch (error) {
+        await close();
+        await rmdir(directory).catch(() => {});
+        throw error;
+      }
     }
     const directory = await mkdtemp(prefix);
     const st = await lstat(directory, { bigint: true });
-    if (!st.isDirectory() || st.uid !== BigInt(process.getuid!()) || (st.mode & 0o077n)) throw changed();
-    return { directory, stage: await this.pin(directory, st) };
+    try {
+      if (!st.isDirectory() || !st.ino) throw changed();
+      if ((st.uid !== BigInt(process.getuid!()) || (st.mode & 0o077n)) &&
+          !(await hasSyntheticPermissions(directory, st.dev))) throw changed();
+      return { directory, stage: await this.pin(directory, st) };
+    } catch (error) {
+      const current = await lstat(directory, { bigint: true }).catch(() => null);
+      if (current?.isDirectory() && sameImportObject(current, st)) await rmdir(directory).catch(() => {});
+      throw error;
+    }
   }
 
   rememberDirectory(relative: string, st: BigIntStats) {
@@ -177,7 +274,7 @@ export class ImportSource {
         }
         if (!sameImportObject(pins[pins.length - 1].identity, this.directories.get('')!)) throw changed();
         this.rootPins = pins;
-      } catch (error) { for (const pin of pins.reverse()) await pin.close(); throw error; }
+      } catch (error) { await closePinsBestEffort(pins).catch(() => {}); throw error; }
     }
     return this.rootPins[this.rootPins.length - 1];
   }
@@ -205,20 +302,25 @@ export class ImportSource {
             if (!sameImportObject(fs.lstatSync(entry.path, { bigint: true }), entry.stat)) throw changed();
           }
         },
-        close: async () => { for (const pin of pins.splice(0).reverse()) await pin.close(); },
+        close: async () => { await closePinsBestEffort(pins.splice(0)); },
       };
-    } catch (error) { for (const pin of pins.reverse()) await pin.close(); throw error; }
+    } catch (error) { await closePinsBestEffort(pins).catch(() => {}); throw error; }
   }
 
   async withDirectory<T>(relative: string, run: (pinned: string) => Promise<T>): Promise<T> {
     const dir = await this.openDirectory(relative);
-    try { return await run(dir.path); } finally { await dir.close(); }
+    try {
+      dir.check();
+      const value = await run(dir.path);
+      dir.check();
+      return value;
+    } finally { await dir.close(); }
   }
 
   [Symbol.asyncDispose]() { return this.close(); }
 
   async close() {
-    try { for (const pin of this.rootPins.splice(0).reverse()) await pin.close(); }
+    try { await closePinsBestEffort(this.rootPins.splice(0)); }
     finally { await this.windows?.close(); }
   }
 }

@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
-import os from 'node:os';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import trash from 'trash';
+import { canonicalTarget, canonicalTargetBestEffort } from './canonicalPath.js';
 import type { AppConfig } from '../config.js';
 import { isCaseInsensitiveDirectory } from './folderPrivacy.js';
 import { moveDirectoryAndRecord, transferMediaFiles } from './fileTransfer.js';
@@ -18,36 +19,22 @@ export class UnsafePathError extends Error {
   }
 }
 
-// Include the not-yet-created suffix, resolving every existing ancestor and rejecting dangling links.
-function canonicalTarget(target: string): string {
-  const absolute = path.resolve(target);
-  let probe = absolute;
-  for (;;) {
-    try {
-      fs.lstatSync(probe);
-    } catch (err) {
-      const parent = path.dirname(probe);
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT' && parent !== probe) {
-        probe = parent;
-        continue;
-      }
-      throw err;
-    }
-    return path.resolve(fs.realpathSync.native(probe), path.relative(probe, absolute));
-  }
-}
-
-function isInside(root: string, target: string, exact: boolean) {
-  const normRoot =
-    process.platform === 'darwin' || process.platform === 'win32'
-      ? privacyCaseFold(root)
-      : root;
-  const normTarget =
-    process.platform === 'darwin' || process.platform === 'win32'
-      ? privacyCaseFold(target)
-      : target;
-  const rel = path.relative(normRoot, normTarget);
-  return rel === '' ? exact : rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+function isInside(root: string, target: string, exact: boolean): boolean {
+  if (target === root) return exact;
+  if (target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return true;
+  // path.relative folds case unconditionally on Windows. Only accept a spelling
+  // alias if the filesystem actually resolves that ancestor to the root.
+  if (!isCaseInsensitiveDirectory(root)) return false;
+  const depth = (value: string) => value.slice(path.parse(value).root.length).split(path.sep).filter(Boolean).length;
+  const up = depth(target) - depth(root);
+  if (up < 0 || (!exact && up === 0)) return false;
+  let ancestor = target;
+  for (let i = 0; i < up; i++) ancestor = path.dirname(ancestor);
+  try {
+    const expected = fs.lstatSync(root, { bigint: true });
+    const actual = fs.lstatSync(ancestor, { bigint: true });
+    return expected.ino !== 0n && expected.dev === actual.dev && expected.ino === actual.ino;
+  } catch { return false; }
 }
 
 export function assertRealPathInsideRoot(rootPath: string, targetPath: string, allowExactRoot = false): void {
@@ -59,13 +46,13 @@ export function assertRealPathInsideRoot(rootPath: string, targetPath: string, a
 
 /** A predicate for the reserved subtrees of a historical library, or null when disjoint. */
 export function appStorageExclusion(rootPath: string, cfg: AppConfig): ((relativePath: string) => boolean) | null {
-  const root = canonicalTarget(rootPath);
+  const root = canonicalTargetBestEffort(rootPath);
   const caseInsensitive = isCaseInsensitiveDirectory(root);
   const fold = (p: string) => caseInsensitive ? privacyCaseFold(p) : p;
   const prefixes = new Set<string>();
   for (const reserved of [cfg.dataDir, cfg.thumbsSmDir, cfg.thumbsLgDir, cfg.facesCacheDir,
     cfg.videoPreviewsDir, cfg.aiModelsDir, cfg.backupsDir, cfg.tmpDir, cfg.dbPath]) {
-    const internal = canonicalTarget(reserved);
+    const internal = canonicalTargetBestEffort(reserved);
     const rel = path.relative(fold(root), fold(internal));
     if (!rel) return () => true;
     if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)) {
@@ -243,18 +230,18 @@ export async function moveFilesToOsTrash(
   absPaths: string[],
   allowedRoots: string[],
   verify?: (file: string) => Promise<void>,
+  recycle: (files: string[]) => Promise<void> = files => trash(files, { glob: false }),
 ): Promise<{ trashed: string[]; errors: string[] }> {
   const resolvedRoots = allowedRoots.map((r) => path.resolve(r));
   const validExisting: string[] = [];
   const errors: string[] = [];
 
-  for (const rawPath of absPaths) {
-    const resolved = path.resolve(rawPath);
+  for (const resolved of new Set(absPaths.map(file => path.resolve(file)))) {
     const matchingRoot = resolvedRoots.find((root) =>
       isInside(root, resolved, false),
     );
     if (!matchingRoot) {
-      errors.push(`路径越界，拒绝移动: ${rawPath}`);
+      errors.push(`路径越界，拒绝移动: ${resolved}`);
       continue;
     }
     if (!fs.existsSync(resolved)) {
@@ -263,7 +250,7 @@ export async function moveFilesToOsTrash(
     try {
       assertRealPathInsideRoot(matchingRoot, resolved, false);
     } catch {
-      errors.push(`符号链接路径越界，拒绝移动: ${rawPath}`);
+      errors.push(`符号链接路径越界，拒绝移动: ${resolved}`);
       continue;
     }
     validExisting.push(resolved);
@@ -292,58 +279,51 @@ export async function moveFilesToOsTrash(
     return { trashed, errors };
   }
 
-  if (verify) {
-    const trashed: string[] = [];
-    const VERIFIED_TRASH_BATCH_SIZE = 32;
-    for (let i = 0; i < validExisting.length; i += VERIFIED_TRASH_BATCH_SIZE) {
-      const slice = validExisting.slice(i, i + VERIFIED_TRASH_BATCH_SIZE);
-      const verifiedBatch: string[] = [];
-      for (const file of slice) {
+  const trashed: string[] = [];
+  const batchSize = 32;
+  for (let i = 0; i < validExisting.length; i += batchSize) {
+    const batch = [];
+    for (const file of validExisting.slice(i, i + batchSize)) {
+      try {
+        const parent = await fsPromises.stat(path.dirname(file), { bigint: true });
+        const before = await fsPromises.lstat(file, { bigint: true });
+        await verify?.(file);
+        batch.push({ file, before, parent });
+      } catch (err) {
+        if (err instanceof UnsafePathError) throw err;
+        errors.push(`${path.basename(file)} — ${(err as Error).message}`);
+      }
+    }
+    if (batch.length === 0) continue;
+    const paths = batch.map(item => item.file);
+    try {
+      await recycle(paths);
+      trashed.push(...paths);
+    } catch {
+      // OS trash may finish a prefix before reporting failure. Reconcile
+      // those paths, and never retry against a replacement or detached disk.
+      for (const { file, before, parent } of batch) {
         try {
-          await verify(file);
-          verifiedBatch.push(file);
+          const dir = await fsPromises.stat(path.dirname(file), { bigint: true });
+          if (dir.ino !== parent.ino || dir.dev !== parent.dev) throw new Error('目录已变化，已停止清理');
+          const current = await fsPromises.lstat(file, { bigint: true }).catch(err => {
+            if (err.code === 'ENOENT') return null;
+            throw err;
+          });
+          if (current) {
+            if (current.dev !== before.dev || current.ino !== before.ino || current.ctimeNs !== before.ctimeNs) {
+              throw new Error('文件已变化，已保留新文件');
+            }
+            await verify?.(file);
+            await recycle([file]);
+          }
+          trashed.push(file);
         } catch (err) {
           if (err instanceof UnsafePathError) throw err;
           errors.push(`${path.basename(file)} — ${(err as Error).message}`);
         }
       }
-      if (verifiedBatch.length === 0) continue;
-      try {
-        await trash(verifiedBatch, { glob: false });
-        trashed.push(...verifiedBatch);
-      } catch {
-        for (const file of verifiedBatch) {
-          try {
-            await verify(file);
-            await trash([file], { glob: false });
-            trashed.push(file);
-          } catch (singleErr) {
-            if (singleErr instanceof UnsafePathError) throw singleErr;
-            errors.push(`${path.basename(file)} — ${(singleErr as Error).message}`);
-          }
-        }
-      }
     }
-    return { trashed, errors };
   }
-  try {
-    await trash(validExisting, { glob: false });
-    return { trashed: validExisting, errors };
-  } catch (err) {
-    const trashed: string[] = [];
-    for (const filePath of validExisting) {
-      try {
-        await trash(filePath, { glob: false });
-        trashed.push(filePath);
-      } catch (singleErr) {
-        errors.push(
-          `移入系统废纸篓失败 (${path.basename(filePath)}): ${(singleErr as Error).message}`,
-        );
-      }
-    }
-    if (trashed.length === 0 && errors.length === 0) {
-      errors.push((err as Error).message);
-    }
-    return { trashed, errors };
-  }
+  return { trashed, errors };
 }

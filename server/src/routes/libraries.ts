@@ -6,7 +6,7 @@ import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
-import { getLibraries, reconcilePeopleIntegrity } from '../db/queries.js';
+import { getLibraries, reconcilePeopleIntegrity, syncMediaFtsBatch } from '../db/queries.js';
 import { assertNotOverlappingIngestWatchers, type AutoIngestManager } from '../media/autoIngest.js';
 import { invalidateFolderTreeCache } from '../media/folderAlbums.js';
 import { getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
@@ -51,7 +51,10 @@ export function registerLibraryRoutes(
   });
 
   app.post<{ Body: { name?: string; rootPath: string } }>('/api/libraries', async (req, reply) => {
-    const rawPath = req.body?.rootPath?.trim();
+    if (typeof req.body?.rootPath !== 'string' || (req.body.name != null && typeof req.body.name !== 'string')) {
+      return reply.code(400).send({ error: '图库路径和名称必须为文本' });
+    }
+    const rawPath = req.body.rootPath.trim();
     if (!rawPath) return reply.code(400).send({ error: '请提供有效的照片目录路径' });
 
     const rootPath = path.resolve(rawPath);
@@ -115,35 +118,46 @@ export function registerLibraryRoutes(
     const existing = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(id) as { id: number | bigint; root_path: string } | undefined;
     if (!existing) return reply.code(404).send({ error: '图库不存在' });
 
-    await scanner.unwatchLibrary(id);
-    invalidateFolderTreeCache(existing.root_path);
-
-    const mediaIds = (db.prepare('SELECT id FROM media WHERE library_id = ?').all(id) as Array<{ id: number | bigint }>).map((r) => toNumber(r.id));
-    const faceRows = db
-      .prepare('SELECT mf.id, mf.media_id FROM media_faces mf JOIN media m ON m.id = mf.media_id WHERE m.library_id = ?')
-      .all(id) as Array<{ id: number | bigint; media_id: number | bigint }>;
-    const faceIdsByMedia = new Map<number, number[]>();
-    for (const fr of faceRows) {
-      const mid = toNumber(fr.media_id);
-      const arr = faceIdsByMedia.get(mid) ?? [];
-      arr.push(toNumber(fr.id));
-      faceIdsByMedia.set(mid, arr);
-    }
-
-    await autoIngest?.stopWatchersForLibrary(id);
-    withTransaction(db, () => {
-      for (let i = 0; i < mediaIds.length; i += 400) {
-        const slice = mediaIds.slice(i, i + 400);
-        db.prepare(`DELETE FROM media_fts WHERE rowid IN (${slice.map(() => '?').join(',')})`).run(...slice);
+    let removed = false;
+    try {
+      await scanner.unwatchLibrary(id);
+      await autoIngest?.stopWatchersForLibrary(id);
+      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
+      if (!db.prepare('SELECT 1 FROM libraries WHERE id=? AND root_path=?').get(id, existing.root_path)) {
+        return reply.code(409).send({ error: '图库已变化，请刷新后重试' });
       }
-      db.prepare('DELETE FROM libraries WHERE id = ?').run(id);
-      reconcilePeopleIntegrity(db);
-    });
-
-    await autoIngest?.syncWatchers();
-    ai?.removeMediaVectors(mediaIds);
-    Promise.all(mediaIds.map((mid) => deleteCachedThumbs(cfg, mid, faceIdsByMedia.get(mid) ?? []))).catch(() => {});
-    return { ok: true, removedCount: mediaIds.length };
+      const faceIdsByMedia = new Map<number, number[]>();
+      // An already running ingest may commit while its watcher is draining.
+      // Collect all dependent rows in the same write transaction as deletion.
+      const mediaIds = withTransaction(db, () => {
+        const ids = db.prepare('SELECT id FROM media WHERE library_id = ?').all(id).map(row => toNumber(row.id));
+        const faces = db.prepare('SELECT mf.id, mf.media_id FROM media_faces mf JOIN media m ON m.id=mf.media_id WHERE m.library_id=?').all(id);
+        for (const face of faces) {
+          const mid = toNumber(face.media_id);
+          const arr = faceIdsByMedia.get(mid) ?? [];
+          arr.push(toNumber(face.id));
+          faceIdsByMedia.set(mid, arr);
+        }
+        db.prepare('DELETE FROM libraries WHERE id = ?').run(id);
+        syncMediaFtsBatch(db, ids);
+        reconcilePeopleIntegrity(db);
+        return ids;
+      });
+      removed = true;
+      invalidateFolderTreeCache(existing.root_path);
+      ai?.removeMediaVectors(mediaIds);
+      // Bound file descriptor pressure on large libraries.
+      for (let i = 0; i < mediaIds.length; i += 32) {
+        await Promise.allSettled(mediaIds.slice(i, i + 32).map(mid => deleteCachedThumbs(cfg, mid, faceIdsByMedia.get(mid) ?? [])));
+      }
+      return { ok: true, removedCount: mediaIds.length };
+    } finally {
+      if (!removed) {
+        const current = db.prepare('SELECT root_path FROM libraries WHERE id=?').get(id);
+        if (current) scanner.watchLibrary(id, String(current.root_path));
+      }
+      await autoIngest?.syncWatchers();
+    }
   });
 
   app.post<{ Params: { id: string }; Querystring: { forcePrune?: string; verifyIndex?: string } }>('/api/libraries/:id/scan', async (req, reply) => {

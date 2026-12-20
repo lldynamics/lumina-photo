@@ -41,25 +41,26 @@ export async function computeQuickHash(
     hash.update(String(fileSize));
     hash.update(':');
 
-    if (fileSize <= COMPLETE_QUICK_HASH_MAX_BYTES) {
-      const buf = Buffer.allocUnsafe(Math.max(0, fileSize));
-      if (fileSize > 0) {
-        const { bytesRead } = await handle.read(buf, 0, fileSize, 0);
-        hash.update(buf.subarray(0, bytesRead));
-      }
-    } else {
-      const head = Buffer.allocUnsafe(CHUNK_BYTES);
-      const tail = Buffer.allocUnsafe(CHUNK_BYTES);
-      const headRead = await handle.read(head, 0, CHUNK_BYTES, 0);
-      const tailRead = await handle.read(
-        tail,
-        0,
-        CHUNK_BYTES,
-        Math.max(0, fileSize - CHUNK_BYTES),
-      );
-      hash.update(head.subarray(0, headRead.bytesRead));
-      hash.update(tail.subarray(0, tailRead.bytesRead));
+    const before = await handle.stat({ bigint: true });
+    if (!Number.isSafeInteger(fileSize) || fileSize < 0 || !before.isFile() || before.size !== BigInt(fileSize)) {
+      throw new Error('文件大小与预期不符');
     }
+    const chunk = Buffer.allocUnsafe(Math.min(fileSize, COMPLETE_QUICK_HASH_MAX_BYTES));
+    const addChunk = async (start: number, length: number) => {
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await handle.read(chunk, offset, length - offset, start + offset);
+        if (!bytesRead) throw new Error('文件读取不完整');
+        offset += bytesRead;
+      }
+      hash.update(chunk.subarray(0, length));
+    };
+    if (fileSize <= COMPLETE_QUICK_HASH_MAX_BYTES) await addChunk(0, fileSize);
+    else {
+      await addChunk(0, CHUNK_BYTES);
+      await addChunk(fileSize - CHUNK_BYTES, CHUNK_BYTES);
+    }
+    if (fileRevision(before) !== fileRevision(await handle.stat({ bigint: true }))) throw new Error('文件在校验期间发生变化');
 
     return `${fileSize}:${hash.digest('hex').slice(0, 32)}`;
   } finally {
@@ -67,20 +68,67 @@ export async function computeQuickHash(
   }
 }
 
+/** Temporarily clear a copied read-only bit without granting access to a
+ * replacement. ReplaceFileW may move the original to its recovery name. */
+export async function withWritableWindowsFile<T>(
+  file: string, expected: BigIntStats, run: (current: BigIntStats) => Promise<T>, displaced?: string,
+): Promise<T> {
+  if ((expected.mode & 0o200n) !== 0n) return run(expected);
+  const sameObject = (st: BigIntStats) => st.isFile() && st.nlink === 1n &&
+    st.ino !== 0n && st.ino === expected.ino && st.dev === expected.dev;
+  const before = await fs.lstat(file, { bigint: true });
+  if (!sameObject(before) || fileRevision(before) !== fileRevision(expected)) throw new Error('只读文件已变化');
+  await fs.chmod(file, Number(before.mode & 0o777n) | 0o200);
+  try {
+    const ready = await fs.lstat(file, { bigint: true });
+    if (!sameObject(ready) || ready.mtimeNs !== before.mtimeNs || ready.size !== before.size) throw new Error('只读文件已变化');
+    return await run(ready);
+  } finally {
+    let restored = false;
+    for (const name of displaced ? [displaced, file] : [file]) {
+      const current = await fs.lstat(name, { bigint: true }).catch(() => null);
+      if (!current || !sameObject(current)) continue;
+      await fs.chmod(name, Number(before.mode & 0o777n));
+      restored = true;
+      break;
+    }
+    if (!restored) throw new Error('文件已被替换，无法恢复只读属性');
+  }
+}
+
 // Windows requires a writable file handle for FlushFileBuffers.
-export async function fileIdentity(file: string, syncData = false, signal?: AbortSignal) {
-  const handle = await fs.open(file, syncData && process.platform === 'win32' ? 'r+' : 'r');
+export async function fileIdentity(file: string, syncData = false, signal?: AbortSignal): Promise<{ hash: string; stat: BigIntStats }> {
+  if (syncData && process.platform === 'win32') {
+    const expected = await fs.lstat(file, { bigint: true });
+    if (!expected.isFile() || expected.nlink !== 1n) throw new Error('无法安全刷新目标文件');
+    await withWritableWindowsFile(file, expected, async ready => {
+      const writable = await fs.open(file, 'r+');
+      try {
+        if (fileRevision(await writable.stat({ bigint: true })) !== fileRevision(ready)) throw new Error('目标文件已变化');
+        await writable.sync();
+      } finally { await writable.close(); }
+    });
+    const verified = await fileIdentity(file, false, signal);
+    if (verified.stat.dev !== expected.dev || verified.stat.ino !== expected.ino ||
+        verified.stat.size !== expected.size || verified.stat.mtimeNs !== expected.mtimeNs ||
+        verified.stat.mode !== expected.mode) throw new Error('刷新文件期间目标已变化');
+    return verified;
+  }
+  const handle = await fs.open(file, 'r');
   try {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile()) throw new Error('目标不是普通文件');
     const digest = crypto.createHash('sha256');
     const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(256 * 1024, Number(before.size))));
+    let total = 0n;
     for (;;) {
       signal?.throwIfAborted();
       const { bytesRead } = await handle.read(buffer);
       if (!bytesRead) break;
+      total += BigInt(bytesRead);
       digest.update(buffer.subarray(0, bytesRead));
     }
+    if (total !== before.size) throw new Error('文件读取不完整');
     if (syncData) await handle.sync();
     signal?.throwIfAborted();
     const after = await fs.stat(file, { bigint: true });

@@ -302,7 +302,16 @@ class PersistentAtomicWorker {
       }
       pending.clear();
     };
-    child.once('error', failAll);
+    // Stream errors can arrive after write's callback and after a replacement
+    // worker starts. Only reject work belonging to this child.
+    const pipeFailed = (error: Error) => {
+      failAll(error);
+      if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill('SIGKILL');
+    };
+    child.stdin?.on('error', pipeFailed);
+    child.stdout?.on('error', pipeFailed);
+    child.stderr?.on('error', pipeFailed);
+    child.on('error', failAll);
     child.once('close', () => failAll());
     return child;
   }
@@ -313,26 +322,54 @@ class PersistentAtomicWorker {
       this.idleTimer = null;
     }
     const child =
-      this.child && !this.child.killed && this.child.exitCode === null
+      this.child && !this.child.killed && this.child.exitCode === null && this.child.signalCode === null &&
+      Boolean(this.child.stdin && !this.child.stdin.destroyed && this.child.stdin.writable)
         ? this.child
         : this.spawnWorker();
     const pending = this.pending;
     const id = this.nextId++;
     this.setChildRefs(true);
+    let writeAccepted = false;
     try {
       await new Promise<void>((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        child.stdin?.write(toAsciiJsonLine({ id, ...req }), (err) => {
-          if (err && pending.delete(id)) {
-            if (this.child === child && pending.size === 0) this.scheduleIdleShutdown();
-            reject(err);
+        const timer = setTimeout(() => {
+          if (pending.delete(id)) {
+            const timeoutErr = Object.assign(new Error('原子文件操作超时'), { code: 'ETIMEDOUT' });
+            if (this.child === child) this.dispose();
+            else if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill('SIGKILL');
+            reject(timeoutErr);
+          }
+        }, 30_000);
+        timer.unref?.();
+        const done = {
+          resolve: () => { clearTimeout(timer); resolve(); },
+          reject: (err: Error) => { clearTimeout(timer); reject(err); },
+        };
+        pending.set(id, done);
+        if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(Object.assign(new Error('原子文件助手通道已关闭'), { code: 'EPIPE' }));
+          return;
+        }
+        child.stdin.write(toAsciiJsonLine({ id, ...req }), (err) => {
+          if (err) {
+            if (pending.delete(id)) {
+              clearTimeout(timer);
+              if (this.child === child && pending.size === 0) this.scheduleIdleShutdown();
+              reject(err);
+            }
+          } else {
+            writeAccepted = true;
           }
         });
       });
       return true;
     } catch (err) {
-      if (!this.everSucceeded) {
-        // Fallback to one-shot invocation if the persistent worker could not bootstrap
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const isSelfInverting = req.op === 'rename' && req.flags === 2;
+      if (!this.everSucceeded && code !== 'ETIMEDOUT' && (!writeAccepted || !isSelfInverting)) {
+        // Fallback to one-shot invocation only when bootstrap failed before an ambiguous exchange/timeout
         throw Object.assign(new Error('persistent-worker-bootstrap-failed', { cause: err }), {
           __fallbackOneShot: true,
         });
@@ -346,7 +383,7 @@ const atomicWorker = new PersistentAtomicWorker();
 
 async function run(executable: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(executable, args, { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    const child = spawn(executable, args, { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 30_000, killSignal: 'SIGKILL' });
     let stderr = '';
     child.stderr?.on('data', (chunk: Buffer) => { if (stderr.length < 4096) stderr += chunk.toString(); });
     child.once('error', reject);
@@ -393,7 +430,7 @@ export async function assertAtomicExchangeSupported(filePath: string): Promise<v
     // committing them, or implement EXCHANGE without the kernel's guarantees.
     const type = Number((await fs.statfs(filePath)).type) >>> 0;
     const local = new Set([0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0x01021994,
-      0x794c7630, 0x4d44, 0x2011bab0, 0xf2f52010]);
+      0x794c7630, 0xf2f52010]);
     if (!local.has(type)) throw new Error('该文件系统不支持已验证的安全旋转，原片已保留');
   }
 }

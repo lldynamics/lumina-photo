@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from './connection.js';
-import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../media/hash.js';
+import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash, fileIdentity, fileMtimeMs, fileRevision, fileRevisionIgnoringDev } from '../media/hash.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
 
@@ -14,7 +14,18 @@ const rootKey = (root: string) => {
 const backupHashes = new Map<string, { stamp: string; quickHash: string; hash: string }>();
 const MAX_BACKUP_HASHES = 200_000;
 
-export async function snapshotPrimaryHash(row: Row, signal?: AbortSignal): Promise<string | null> {
+export function snapshotPrimaryHash(row: Row, signal?: AbortSignal): Promise<string | null> {
+  return readIndexedHash(row, false, signal);
+}
+
+/** Moving a file out and back changes ctime. Accept this for user actions
+ * only when the indexed quick hash covers every byte and the inode and
+ * modification time still match. Backup snapshots remain revision-strict. */
+export function indexedSourceHash(row: Row): Promise<string | null> {
+  return readIndexedHash(row, true);
+}
+
+async function readIndexedHash(row: Row, allowRename: boolean, signal?: AbortSignal): Promise<string | null> {
   signal?.throwIfAborted();
   if (row.full_hash) return String(row.full_hash);
   if (!row.quick_hash) return null;
@@ -30,7 +41,13 @@ export async function snapshotPrimaryHash(row: Row, signal?: AbortSignal): Promi
     }
     const stamp = fileRevision(current);
     if (row.indexed_file_revision) {
-      if (row.indexed_file_revision !== stamp) return null;
+      // Device numbers can change across remounts of a verified root.
+      const revision = String(row.indexed_file_revision);
+      const indexed = fileRevisionIgnoringDev(revision);
+      const observed = fileRevisionIgnoringDev(stamp);
+      if (!/^\d+\//.test(revision) || !indexed || !observed) return null;
+      if (indexed !== observed && !(allowRename && size <= COMPLETE_QUICK_HASH_MAX_BYTES &&
+          indexed.replace(/\/\d+$/, '') === observed.replace(/\/\d+$/, ''))) return null;
     } else if (size > COMPLETE_QUICK_HASH_MAX_BYTES) {
       // Older rows only provide their original indexing time as revision evidence.
       const indexedAt = Date.parse(String(row.created_at));
@@ -38,7 +55,8 @@ export async function snapshotPrimaryHash(row: Row, signal?: AbortSignal): Promi
     }
     const key = String(row.root_identity) + '\0' + file;
     // On coarse filesystems a recent write can share the same ctime as the cached revision.
-    const cacheable = Date.now() - Number(current.ctimeMs) > 2000;
+    const cacheable = Date.now() - Number(current.ctimeMs) > 2000 &&
+      current.mtimeNs % 1_000_000n !== 0n && current.nlink === 1n;
     const entry = cacheable ? backupHashes.get(key) : undefined;
     if (entry?.stamp === stamp && entry.quickHash === row.quick_hash) {
       backupHashes.delete(key);
@@ -113,7 +131,9 @@ async function cachedDiskFileHash(
   const identity = await fileIdentity(file, false, opts.signal);
   if (fileRevision(identity.stat) !== stamp || !rootAvailable(root, rootIdentity)) return null;
   if (cacheable) {
-    backupHashes.set(key, { stamp, quickHash: opts.quickHash ?? '', hash: identity.hash });
+    // This path read only the full file. A catalog quick hash is not proof
+    // of what was on disk and cannot qualify a later snapshot cache hit.
+    backupHashes.set(key, { stamp, quickHash: '', hash: identity.hash });
     if (backupHashes.size > MAX_BACKUP_HASHES) backupHashes.delete(backupHashes.keys().next().value!);
   }
   return identity.hash;
