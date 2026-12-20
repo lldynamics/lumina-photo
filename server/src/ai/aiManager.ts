@@ -142,7 +142,11 @@ export class AiManager {
   private hfMirror: 'official' | 'mirror' = 'official';
   private ocrScope: 'screenshots' | 'all' = 'screenshots';
   private stoppedAll = false;
-  private readonly ocrFailures = new Map<number, { revision: string; attempts: number }>();
+  private readonly failuresByTask = {
+    ocr: new Map<number, { revision: string; attempts: number }>(),
+    face: new Map<number, { revision: string; attempts: number }>(),
+    clip: new Map<number, { revision: string; attempts: number }>(),
+  };
   private resumeAfterMaintenance: Set<AiTaskKey> | null = null;
   private autoIndexDeferred = false;
   private clusterQueue: Promise<void> = Promise.resolve();
@@ -697,7 +701,7 @@ export class AiManager {
     for (const k of keys) {
       const state = this.tasks[k];
       if (state.running) continue;
-      if (k === 'ocr' && !opts.automatic) this.ocrFailures.clear();
+      if (!opts.automatic) this.failuresByTask[k].clear();
       if (opts.reindex) {
         this.db.prepare(`UPDATE media_ai_state SET ${TASK_FLAG_BY_KEY[k]} = 0, updated_at = ?`).run(new Date().toISOString());
       }
@@ -727,7 +731,7 @@ export class AiManager {
         .then(async () => {
           if (cancelled || this.stoppedAll) return;
           startedExecuting = true;
-          await this.runLoop(k);
+          await this.runLoop(k, Boolean(opts.automatic));
         })
         .catch((err) => {
           state.lastError = (err as Error).message || String(err);
@@ -965,7 +969,14 @@ export class AiManager {
     });
   }
 
-  private async runLoop(key: AiTaskKey): Promise<void> {
+  private async runLoop(key: AiTaskKey, automatic: boolean): Promise<void> {
+    const failed = this.failuresByTask[key];
+    const outsideWindow = () => {
+      if (!automatic || !this.cfg.aiQuietHours || isWithinQuietHours(this.cfg.aiQuietHours, new Date())) return false;
+      this.scheduleQuietHoursAutoIndex();
+      return true;
+    };
+    if (outsideWindow()) return;
     const st = this.tasks[key];
     const space = diskSpace(this.cfg);
     let unprocessedFacesSinceCluster = 0;
@@ -979,7 +990,8 @@ export class AiManager {
       if (key === 'face' && !st.stopRequested && !this.stoppedAll && !space.blocked) {
         await this.enqueueClustering(false);
       }
-      while (!st.stopRequested && !this.stoppedAll) {
+      while (!st.stopRequested && !this.stoppedAll && !outsideWindow()) {
+      if (deferredIds.size >= 4096) { st.lastError = '暂不可处理的照片过多，请检查原片后再试'; break; }
       let batch = this.fetchPendingBatch(key, after, offlineLibraryIds, deferredIds);
       if (batch.length === 0 && after) batch = this.fetchPendingBatch(key, null, offlineLibraryIds, deferredIds);
       if (batch.length === 0) break;
@@ -987,9 +999,10 @@ export class AiManager {
 
       for (const item of batch) {
         if (!await space.wait(() => st.stopRequested || this.stoppedAll)) break;
+        if (outsideWindow()) return;
         if (offlineLibraryIds.has(item.libraryId) || deferredIds.has(item.id)) continue;
         const revision = item.indexedRevision ?? `${item.mtimeMs}/${item.fileSize}`;
-        const failures = key === 'ocr' ? this.ocrFailures.get(item.id) : undefined;
+        const failures = failed.get(item.id);
         if (failures?.revision === revision && failures.attempts >= 3) {
           deferredIds.add(item.id);
           continue;
@@ -1057,8 +1070,8 @@ export class AiManager {
             }
           } else {
             this.markOcrDone(item.id, await this.ocrEngine.extractText(source.filePath), item);
-            this.ocrFailures.delete(item.id);
           }
+          failed.delete(item.id);
         } catch (err) {
           if (isDiskFull(err)) {
             space.reportFull();
@@ -1080,11 +1093,9 @@ export class AiManager {
             this.emitStatus(true);
             break;
           }
-          if (key === 'ocr') {
-            const attempts = failures?.revision === revision ? failures.attempts + 1 : 1;
-            this.ocrFailures.set(item.id, { revision, attempts });
-            if (this.ocrFailures.size > 10_000) this.ocrFailures.delete(this.ocrFailures.keys().next().value!);
-          }
+          const attempts = failures?.revision === revision ? failures.attempts + 1 : 1;
+          failed.set(item.id, { revision, attempts });
+          if (failed.size > 10_000) failed.delete(failed.keys().next().value!);
           deferredIds.add(item.id);
         } finally {
           await source.cleanup().catch(() => {});

@@ -426,3 +426,59 @@ test('shutdown frees a loaded model even if the companion processor never resolv
   }
   assert.equal(disposed, 1);
 });
+
+test('face runtime can be retired and recreated with an independent WASM heap', async t => {
+  const { cfg } = await setup(t);
+  const { HumanWasmFaceEngine } = await import('../src/ai/faceEngine.js');
+  const file = path.join(cfg.tmpDir,'blank.png');
+  await sharp({create:{width:100,height:100,channels:3,background:'blue'}}).png().toFile(file);
+  const engine = new HumanWasmFaceEngine();
+  t.after(() => engine.dispose());
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await engine.detectFaces(file), []);
+    await engine.dispose();
+    assert.equal(engine.isLoaded(),false);
+  }
+});
+
+test('SigLIP rejects altered bytes from either host and keeps local-only requests offline', async t => {
+  const { cfg } = await setup(t);
+  const { prepareModel, REVISION } = await import('../src/ai/siglipFiles.js');
+  const urls: string[] = [];
+  t.mock.method(globalThis,'fetch',async (url: string) => {
+    urls.push(url);
+    return new Response(new Uint8Array(435));
+  });
+  const load = (mirror: boolean, offline: boolean) =>
+    prepareModel(cfg.tmpDir,'vision',mirror,offline,new AbortController().signal,() => {});
+  await assert.rejects(load(false,true),/本地/);
+  assert.equal(urls.length,0);
+  for (const mirror of [false,true]) await assert.rejects(load(mirror,false),/SHA-256/);
+  assert.equal(urls.length,2);
+  assert.ok(urls.every(url => url.endsWith('/resolve/' + REVISION + '/config.json')));
+});
+
+test('ONNX releases aliased output tensors once, including when inference throws', async t => {
+  const { cfg } = await setup(t);
+  const engine = new Siglip2Engine(cfg);
+  let disposed = 0;
+  const tensor = () => ({data:[2,0],dispose:() => { disposed++; }});
+  const mocked = engine as unknown as {getTransformersModule: () => Promise<unknown>};
+  let fail = false;
+  mocked.getTransformersModule = async () => ({hf:{
+    AutoTokenizer:{from_pretrained:async () => (_text: string[], options: unknown) => {
+      assert.deepEqual(options,{padding:'max_length',max_length:64,truncation:true});
+      return {input:tensor()};
+    }},
+    SiglipTextModel:{from_pretrained:async () => () => {
+      if (fail) throw new Error('inference failed');
+      const out = tensor();
+      return {pooler_output:out,text_embeds:out};
+    }},
+  }});
+  assert.deepEqual(Array.from(await engine.embedText('blue')),[1,0]);
+  assert.equal(disposed,2);
+  fail = true;
+  await assert.rejects(engine.embedText('red'),/inference failed/);
+  assert.equal(disposed,3);
+});

@@ -759,7 +759,7 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
       Buffer.alloc(2048, 2),
     );
     const partialInfo = engine.getCacheInfo();
-    assert.equal(partialInfo.visionCached, true);
+    assert.equal(partialInfo.visionCached, false, 'unverified weight is never ready');
     assert.equal(partialInfo.textCached, false);
     assert.equal(partialInfo.cached, false);
     assert.equal(partialInfo.sizeBytes, 6144);
@@ -768,10 +768,10 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
       path.join(onnxDir, 'text_model_uint8.onnx'),
       Buffer.alloc(2048, 3),
     );
-    const readyInfo = engine.getCacheInfo();
-    assert.equal(readyInfo.visionCached, true);
-    assert.equal(readyInfo.textCached, true);
-    assert.equal(readyInfo.cached, true);
+    const readyInfo = engine.getCacheInfo(); // Both filenames exist, both are truncated.
+    assert.equal(readyInfo.visionCached, false);
+    assert.equal(readyInfo.textCached, false);
+    assert.equal(readyInfo.cached, false);
     assert.equal(readyInfo.sizeBytes, 8192);
 
     await engine.clearCache();

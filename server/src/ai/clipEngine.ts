@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { cacheStamp, isVerified, MODEL_ID, prepareModel } from './siglipFiles.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -29,24 +29,7 @@ export interface SemanticEmbeddingEngine {
   dispose(): Promise<void>;
 }
 
-export const DEFAULT_CLIP_MODEL_ID = 'onnx-community/siglip2-base-patch16-224-ONNX';
-
-// Transformers has a shared fetch hook, but downloads from distinct model
-// channels must not cancel each other or interfere with unrelated requests.
-const modelRequest = new AsyncLocalStorage<{ signal: AbortSignal; localOnly: boolean }>();
-const installedFetch = new WeakSet<object>();
-function installModelFetch(env: { fetch: typeof fetch }) {
-  if (installedFetch.has(env)) return;
-  const request = env.fetch.bind(env);
-  env.fetch = (input, init) => {
-    const context = modelRequest.getStore();
-    if (!context) return request(input, init);
-    if (context.localOnly) return Promise.reject(new Error('仅允许使用本地缓存的模型'));
-    const signal = init?.signal ? AbortSignal.any([context.signal, init.signal]) : context.signal;
-    return request(input, { ...init, signal });
-  };
-  installedFetch.add(env);
-}
+export const DEFAULT_CLIP_MODEL_ID = MODEL_ID;
 
 interface TensorLike {
   data: Float32Array | number[];
@@ -71,6 +54,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
   private cachedDiskInfo: { stamp: string; info: ClipModelDiskInfo } | null = null;
 
   constructor(cfg: AppConfig, modelId = DEFAULT_CLIP_MODEL_ID) {
+    if (modelId !== MODEL_ID) throw new Error('缺少指定模型的固定校验清单');
     this.modelId = modelId;
     this.cacheDir = path.join(cfg.aiModelsDir, 'transformers');
   }
@@ -98,17 +82,15 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
 
   getCacheInfo(): ClipModelDiskInfo {
     const modelDir = this.getModelCachePath();
-    const stamp = this.getModelDirStamp(modelDir);
+    const visionStamp = cacheStamp(modelDir, 'vision'), textStamp = cacheStamp(modelDir, 'text');
+    const stamp = [this.getModelDirStamp(modelDir), visionStamp, textStamp].join('|');
     if (this.cachedDiskInfo?.stamp === stamp) {
-      const base = this.cachedDiskInfo.info;
-      const visionCached = base.visionCached || this.visionModel !== null;
-      const textCached = base.textCached || this.textModel !== null;
-      return { ...base, visionCached, textCached, cached: visionCached && textCached };
+      return this.cachedDiskInfo.info;
     }
 
     let sizeBytes = 0;
-    let visionCached = this.visionModel !== null;
-    let textCached = this.textModel !== null;
+    const visionCached = isVerified(modelDir, 'vision', visionStamp);
+    const textCached = isVerified(modelDir, 'text', textStamp);
     const walk = (dir: string, depth = 0) => {
       if (depth > 8) return;
       let entries: fs.Dirent[];
@@ -125,11 +107,6 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
           try {
             const st = fs.statSync(full);
             sizeBytes += st.size;
-            const lower = ent.name.toLowerCase();
-            if (lower.endsWith('.onnx') && st.size > 1024) {
-              if (lower.includes('vision')) visionCached = true;
-              if (lower.includes('text')) textCached = true;
-            }
           } catch { /* ignore transient file races */ }
         }
       }
@@ -192,15 +169,11 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     });
   }
 
-  private async getTransformersModule(onProgress?: DownloadProgressCallback) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async getTransformersModule(onProgress: DownloadProgressCallback, channel: 'vision' | 'text',
+    signal: AbortSignal, localOnly: boolean) {
+    await prepareModel(this.getModelCachePath(), channel, this.hfMirror === 'mirror', localOnly, signal, onProgress);
+    signal.throwIfAborted();
     const hf = (await import('@huggingface/transformers')) as any;
-    if (hf.env) {
-      hf.env.cacheDir = this.cacheDir;
-      hf.env.remoteHost = this.hfMirror === 'mirror' ? 'https://hf-mirror.com/' : 'https://huggingface.co/';
-      hf.env.allowLocalModels = true;
-      installModelFetch(hf.env);
-    }
     this.RawImageCtor = hf.RawImage;
     const progressCallback = (info: { status?: string; file?: string; progress?: number }) => {
       if (!onProgress) return;
@@ -230,18 +203,19 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     const cancelled = new Promise<never>((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     });
-    const load = modelRequest.run({ signal, localOnly }, async () => {
+    const load = (async () => {
       const { hf, progressCallback } = await this.getTransformersModule((pct, message) => {
         if (signal.aborted) return;
         timer.refresh();
         onProgress?.(pct, message);
-      });
+      }, channel, signal, localOnly);
       signal.throwIfAborted();
-      const options = { local_files_only: localOnly, progress_callback: progressCallback };
+      const options = { local_files_only: true, progress_callback: progressCallback };
+      const directory = this.getModelCachePath();
       const helper = channel === 'vision' ? hf.AutoProcessor : hf.AutoTokenizer;
       const model = channel === 'vision' ? hf.SiglipVisionModel : hf.SiglipTextModel;
-      const prepared = Promise.resolve().then(() => helper.from_pretrained(this.modelId, options));
-      const weights = Promise.resolve().then(() => model.from_pretrained(this.modelId, { ...options, dtype: 'uint8' }));
+      const prepared = Promise.resolve().then(() => helper.from_pretrained(directory, options));
+      const weights = Promise.resolve().then(() => model.from_pretrained(directory, { ...options, dtype: 'uint8' }));
       try {
         // Enter cleanup on cancellation even when only one half has settled.
         const [processor, network] = await Promise.race([Promise.all([prepared, weights]), cancelled]);
@@ -260,7 +234,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
         for (const part of [prepared, weights]) void part.then(value => value?.dispose?.()).catch(() => {});
         throw error;
       }
-    });
+    })();
     try {
       await Promise.race([load, cancelled]);
       onProgress?.(null, null);
@@ -270,6 +244,19 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     } finally {
       clearTimeout(timer);
       this.loading.delete(controller);
+    }
+  }
+
+  private async infer(inputs: unknown, model: (x: unknown) => Promise<Record<string, TensorLike>>) {
+    let output: Record<string, TensorLike> | undefined;
+    try {
+      output = await model(inputs);
+      return this.extractNormalizedVector(output);
+    } finally {
+      const tensors = new Set([...Object.values(inputs ?? {}), ...Object.values(output ?? {})]);
+      for (const tensor of tensors) {
+        try { (tensor as {dispose?: () => void} | null)?.dispose?.(); } catch { /* release the remaining tensors */ }
+      }
     }
   }
 
@@ -292,7 +279,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
 
       const RawImage = this.RawImageCtor!;
       const rawImg = new RawImage(new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength), info.width, info.height, 3);
-      return this.extractNormalizedVector(await this.visionModel!(await this.processor!(rawImg)));
+      return this.infer(await this.processor!(rawImg), this.visionModel!);
     });
   }
 
@@ -306,8 +293,10 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
         throw new Error('请管理员先加载语义搜索模型');
       }
       await this.ensureChannelLoaded('text', onProgress, options?.allowLoad === false);
-      const inputs = await this.tokenizer!([query.trim()], { padding: 'max_length', truncation: true });
-      return this.extractNormalizedVector(await this.textModel!(inputs));
+      // The pinned tokenizer specifies max_length 64 but uses an unbounded
+      // sentinel for model_max_length, the transformers.js padding default.
+      const inputs = await this.tokenizer!([query.trim()], { padding: 'max_length', max_length: 64, truncation: true });
+      return this.infer(inputs, this.textModel!);
     });
   }
 
