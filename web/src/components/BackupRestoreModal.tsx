@@ -31,6 +31,9 @@ export const BackupRestoreModal: React.FC<{
   const [restoreResult, setRestoreResult] = useState<BackupRestoreResult | null>(null);
   const act = useAsyncAction('操作失败');
   const fileRef = useRef<HTMLInputElement>(null);
+  const running = useRef(false);
+  const localBusy = creating || restoringTarget !== null || (act.busy && !loading);
+  const busy = localBusy || act.busy || Boolean(backupProgress?.active);
   const backupWasActive = useRef(false);
 
   const loadSummary = useCallback(async () => {
@@ -82,6 +85,8 @@ export const BackupRestoreModal: React.FC<{
   if (!open) return null;
 
   const handleCreate = async () => {
+    if (busy || running.current) return;
+    running.current = true;
     setCreating(true); setCoverage(null); act.clearError();
     try {
       const res = await api.createBackup();
@@ -90,10 +95,12 @@ export const BackupRestoreModal: React.FC<{
     } catch (err) {
       if ((err as Error).message === '已取消备份') onNotify('已取消整理数据备份');
       else act.setError((err as Error).message);
-    } finally { setCreating(false); setBackupProgress(null); setCancelling(false); }
+    } finally { running.current = false; setCreating(false); setBackupProgress(null); setCancelling(false); }
   };
 
   const merge = async (source: File | string, preview: boolean) => {
+    if (busy || running.current) return;
+    running.current = true;
     const target = typeof source === 'string' ? source : source.name;
     setRestoringTarget(target);
     act.clearError();
@@ -119,7 +126,7 @@ export const BackupRestoreModal: React.FC<{
       if ((err as Error).message === '已取消恢复') onNotify('已取消备份恢复');
       else act.setError((err as Error).message);
     }
-    finally { setRestoringTarget(null); setCancelling(false); }
+    finally { running.current = false; setRestoringTarget(null); setCancelling(false); }
   };
 
   const statCards = summary ? [
@@ -132,7 +139,7 @@ export const BackupRestoreModal: React.FC<{
   return (
     <ModalShell
       open={open} embedded={embedded} onClose={onClose}
-      onEscape={() => { if (!creating && !restoringTarget) onClose(); }}
+      disableClose={localBusy} onEscape={onClose}
       ariaLabel="相册元数据备份与合并" title="相册元数据备份与合并"
       subtitle="备份数据库内的收藏、评分、标签、精选集、智能相册、人物命名与 OCR 索引"
       icon={<div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center"><DatabaseBackup className="w-5 h-5" /></div>}
@@ -152,8 +159,8 @@ export const BackupRestoreModal: React.FC<{
 
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 p-3.5">
           <div>
-            <div className="font-semibold text-emerald-900 dark:text-emerald-100">创建全量元数据快照 (.zip)</div>
-            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">此备份只包含整理数据，不包含任何原始照片或视频。请另行备份原文件，并将此快照下载到独立位置。</div>
+            <div className="font-semibold text-emerald-900 dark:text-emerald-100">创建整理数据备份 (.zip)</div>
+            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">ZIP 只用于合并整理数据，不含原片、账号、家庭相册和评论、同步记录、上传历史或自动入库配置。完整数据库请在主机上使用 database-snapshot.mjs 单独备份，照片和视频须另存。</div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -163,10 +170,10 @@ export const BackupRestoreModal: React.FC<{
                 if (f) void merge(f, true);
               }}
             />
-            <button type="button" disabled={restoringTarget !== null || creating} onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5 font-medium">
+            <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5 font-medium">
               <Upload className="w-3.5 h-3.5 text-blue-500" />上传 .zip 预览
             </button>
-            <button type="button" disabled={creating || !!restoringTarget || backupProgress?.active} onClick={() => void handleCreate()} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1.5 disabled:opacity-50">
+            <button type="button" disabled={busy} onClick={() => void handleCreate()} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1.5 disabled:opacity-50">
               <Plus className="w-3.5 h-3.5" />{creating || (backupProgress?.active && backupProgress.mode !== 'restore') ? '正在创建整理数据备份...' : '创建整理数据备份'}
             </button>
             {(creating || restoringTarget !== null || backupProgress?.active) && (
@@ -204,10 +211,10 @@ export const BackupRestoreModal: React.FC<{
             <p>匹配 {pending.result.restoredMediaMeta} 条，未找到 {pending.result.missingMedia} 条，多重匹配 {pending.result.ambiguousMedia} 条。可恢复 {pending.result.restoredOriginals} 条母版关联，跳过 {pending.result.skippedOriginals} 条。</p>
             <p>将覆盖匹配项的评分、收藏、备注等，追加标签和精选集成员。确认后重新核验文件并保存合并前快照。</p>
             {!!pending.result.personConflicts && (
-              <label className="block"><input type="checkbox" checked={splitPeople} onChange={e => setSplitPeople(e.target.checked)} /> 将 {pending.result.personConflicts} 组冲突人物按备份拆分。默认保留 {pending.result.preservedFaces} 张人脸的当前归属。</label>
+              <label className="block"><input type="checkbox" disabled={busy} checked={splitPeople} onChange={e => setSplitPeople(e.target.checked)} /> 将 {pending.result.personConflicts} 组冲突人物按备份拆分。默认保留 {pending.result.preservedFaces} 张人脸的当前归属。</label>
             )}
-            <button type="button" disabled={!!restoringTarget || creating} onClick={() => void merge(pending.source, false)} className="rounded-lg px-3 py-2 text-white bg-amber-700">确认合并</button>
-            <button type="button" disabled={!!restoringTarget} onClick={() => setPending(null)} className="px-3 py-2">取消</button>
+            <button type="button" disabled={busy} onClick={() => void merge(pending.source, false)} className="rounded-lg px-3 py-2 text-white bg-amber-700">确认合并</button>
+            <button type="button" disabled={busy} onClick={() => setPending(null)} className="px-3 py-2">取消</button>
           </section>
         )}
         {coverage && <p role="status">{coverage}</p>}
@@ -244,14 +251,14 @@ export const BackupRestoreModal: React.FC<{
                     <a href={galleryReadUrl(b.downloadUrl)} download={b.filename} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1">
                       <Download className="w-3 h-3 text-indigo-500" />下载
                     </a>
-                    <button type="button" disabled={!!restoringTarget || creating} onClick={() => void merge(b.filename, true)} className="px-2.5 py-1 rounded-lg border border-amber-300 flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                    <button type="button" disabled={busy} onClick={() => void merge(b.filename, true)} className="px-2.5 py-1 rounded-lg border border-amber-300 flex items-center gap-1 text-amber-700 dark:text-amber-300">
                       <ArchiveRestore className="w-3 h-3" />预览合并
                     </button>
                     {review?.archive === b ? (
                       <div className="flex items-center gap-2">
                         <button type="button" className="px-2 py-2" onClick={() => setReview(null)}>取消</button>
                         <button type="button" className="px-2 py-2 text-rose-600 disabled:opacity-60"
-                          disabled={!review.ready || act.busy || creating || !!restoringTarget || backupProgress?.active || pending?.source === b.filename}
+                          disabled={!review.ready || busy || pending?.source === b.filename}
                           onClick={() => {
                             setReview(null);
                             if (!confirmRemoval(review, summary.backups, sessionProof, message => window.confirm(message))) return;
@@ -263,7 +270,7 @@ export const BackupRestoreModal: React.FC<{
                     ) : (
                       <button
                         type="button" title="删除此备份文件" aria-label={`删除备份 ${b.filename}`}
-                        disabled={!!restoringTarget || creating || backupProgress?.active || pending?.source === b.filename || act.busy || !!review}
+                        disabled={busy || pending?.source === b.filename || !!review}
                         onClick={() => setReview({ archive: b, session: sessionProof(), ready: false })}
                         className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                       >

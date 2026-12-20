@@ -9,6 +9,11 @@ import { Lightbox } from './Lightbox';
 import { Notice } from './shared/ui';
 import { VirtualTimeline } from './VirtualTimeline';
 
+const ShareTimeline = React.memo(VirtualTimeline);
+const emptyFilter = {};
+const noSelection = new Set<number>();
+const noop = () => {};
+
 export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
   const [data, setData] = useState<PublicShareResponse | null>(null);
   const [error, setError] = useState<{ message: string; page: number; retryable: boolean } | null>(null);
@@ -60,6 +65,10 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
     setToast(msg);
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
   }, []);
 
   useEffect(() => {
@@ -185,15 +194,15 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
         </Notice>
       )}
 
-      <VirtualTimeline
-        key={data.page} filter={{}} density="standard" reloadToken={0} selectedIds={new Set()}
-        onToggleSelect={() => {}} onSelectMultiple={() => {}}
+      <ShareTimeline
+        key={data.page} filter={emptyFilter} density="standard" reloadToken={0} selectedIds={noSelection}
+        onToggleSelect={noop} onSelectMultiple={noop}
         onOpenLightbox={openShareLightbox}
         shareToken={token} staticItems={data.items}
       />
 
       {lightboxId !== null && (
-        <Lightbox items={lightboxItems} currentId={lightboxId} onClose={closeShareLightbox} onChangeId={setLightboxId} onMutated={() => {}} onNotify={notify} shareToken={token} allowDownload={data.allowDownload} />
+        <Lightbox items={lightboxItems} currentId={lightboxId} onClose={closeShareLightbox} onChangeId={setLightboxId} onMutated={noop} onNotify={notify} shareToken={token} allowDownload={data.allowDownload} />
       )}
 
       {toast && (

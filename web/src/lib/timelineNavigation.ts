@@ -44,6 +44,15 @@ export interface ActiveBucketInfo {
   headerPassed: boolean;
 }
 
+/** Both a full layout and the first placeholder page of a bucket have a top,
+ * even before the first media ID is available. */
+export function bucketScrollTop(
+  spans: readonly Pick<BucketLayoutSpan, 'bucket' | 'top'>[], key: string, headerOffset: number,
+): number | null {
+  const span = spans.find(s => s.bucket.count > 0 && (s.bucket.bucket === key || s.bucket.bucket.startsWith(key + '-')));
+  return span ? headerOffset + span.top : null;
+}
+
 function classifyBucketYear(bucketKey: string): {
   yearKey: string;
   yearLabel: string;
@@ -284,20 +293,27 @@ export function findActiveBucketAtCanvasY(
   layout: TimelineGeometryLayout,
   canvasScrollY: number,
 ): ActiveBucketInfo | null {
-  const bList = layout.buckets;
+  return activeBucketHeader(layout.buckets, canvasScrollY, layout.headerHeight);
+}
+
+/** Use the actual header starts in both full and paginated layouts. On a long
+ * canvas the browser can round a requested scroll position down by 1–2 CSS
+ * pixels, even when the new header is visually flush with the viewport. */
+export function activeBucketHeader<T extends { top: number }>(
+  bList: readonly T[], canvasScrollY: number, headerHeight: number,
+): { span: T; headerPassed: boolean } | null {
   if (bList.length === 0) return null;
   const y = Math.max(0, canvasScrollY);
-
   let lo = 0;
   let hi = bList.length - 1;
-  let hitIdx = bList.length - 1;
+  let hitIdx = 0;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (bList[mid].top + bList[mid].height > y) {
+    if (bList[mid].top <= y + 2) {
       hitIdx = mid;
-      hi = mid - 1;
-    } else {
       lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
 
@@ -306,7 +322,7 @@ export function findActiveBucketAtCanvasY(
   const nextHeaderInPillZone =
     next !== null && next.top - y >= -4 && next.top - y < 56;
   const headerPassed =
-    y > hit.top + layout.headerHeight * 0.65 && !nextHeaderInPillZone;
+    y > hit.top + headerHeight * 0.65 && !nextHeaderInPillZone;
   return { span: hit, headerPassed };
 }
 

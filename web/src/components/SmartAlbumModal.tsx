@@ -115,7 +115,7 @@ export const SmartAlbumModal: React.FC<{
 
   return (
     <ModalShell
-      open={open} onClose={onClose} onEscape={() => { if (!act.busy) onClose(); }}
+      open={open} onClose={onClose} disableClose={act.busy} onEscape={onClose}
       ariaLabel="智能相册" title={editing ? '编辑智能相册' : '新建动态智能相册'}
       subtitle="设定筛选条件后，新导入的照片符合规则会自动归入其中"
       icon={<Sparkles className="w-5 h-5 text-indigo-500" />} maxWidthClass="max-w-lg"
@@ -161,7 +161,7 @@ export const SmartAlbumModal: React.FC<{
 
         <div className="grid grid-cols-2 gap-3">
           <Field label="最小文件体积 (MB，可选)">
-            <input type="number" min={0} value={minSizeMb} onChange={(e) => setMinSizeMb(e.target.value)} placeholder="例如 100 表示 ≥100MB" className={INPUT_CLS} />
+            <input type="number" min={0} step="any" value={minSizeMb} onChange={(e) => setMinSizeMb(e.target.value)} placeholder="例如 100 表示 ≥100MB" className={INPUT_CLS} />
           </Field>
           <Field label="最近天数窗口">
             <select value={recentDays} onChange={(e) => setRecentDays(e.target.value)} className={INPUT_CLS}>
@@ -202,7 +202,7 @@ export const SmartAlbumModal: React.FC<{
         <Notice tone="error">{act.error}</Notice>
 
         <div className="flex items-center justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className={BTN_SECONDARY}>取消</button>
+          <button type="button" disabled={act.busy} onClick={onClose} className={BTN_SECONDARY}>取消</button>
           <button type="submit" disabled={act.busy} className="px-4 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
             {act.busy ? '保存中...' : editing ? '保存规则' : '创建智能相册'}
           </button>

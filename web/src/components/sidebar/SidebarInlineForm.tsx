@@ -66,6 +66,7 @@ export const SidebarInlineForm: React.FC<SidebarInlineFormProps> = ({
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
+          e.stopPropagation();
           onCancel();
         }
       }}

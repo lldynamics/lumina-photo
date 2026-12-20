@@ -108,7 +108,6 @@ export const MapView: React.FC<{
       .then((res) => {
         if (ctrl.signal.aborted) return;
         setData(res);
-        if (!activeFilter) onTotalCountChange?.(res.totalWithLocation);
         if (!hasAutoFittedRef.current && res.points.length > 0) {
           hasAutoFittedRef.current = true;
           const fitted = computeFitView(res.points, viewportSize.width, viewportSize.height);
@@ -121,6 +120,10 @@ export const MapView: React.FC<{
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadToken]);
+
+  useEffect(() => {
+    if (!activeFilter && data) onTotalCountChange?.(data.totalWithLocation);
+  }, [activeFilter, data, onTotalCountChange]);
 
   useEffect(() => {
     onClearSelection?.();
@@ -249,7 +252,7 @@ export const MapView: React.FC<{
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
-              onClick={() => { setActiveFilter(null); if (data) onTotalCountChange?.(data.totalWithLocation); }}
+              onClick={() => setActiveFilter(null)}
               className="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 flex items-center gap-1.5 shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />返回足迹地图
@@ -384,6 +387,7 @@ export const MapView: React.FC<{
             setCenter({ lat: clampLat(next.lat), lng: next.lng });
           }}
           onPointerUp={() => { dragRef.current.active = false; }}
+          onPointerCancel={() => { dragRef.current.active = false; }}
           onPointerLeave={() => { dragRef.current.active = false; }}
         >
           <svg width={viewportSize.width} height={viewportSize.height} className="absolute inset-0 pointer-events-none">
@@ -434,22 +438,10 @@ export const MapView: React.FC<{
                   onMouseEnter={() => setHoveredPoint(pt)} onMouseLeave={() => setHoveredPoint(null)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (dragRef.current.moved) return;
+                    if (dragRef.current.moved && e.detail !== 0) return;
                     if (zoom < 7 && pt.count > 1) { setCenter({ lat: pt.lat, lng: pt.lng }); setZoom(Math.min(11, zoom + 3)); }
-                    else {
-                      // Filter by the cluster's actual lat/lng bounding cell so photos without or with differing location_name are included accurately.
-                      const cellHalf = Math.max(0.01, (viewportClusters?.cellDeg ?? 0.1) * 0.65);
-                      setActiveFilter({
-                        kind: 'bounds',
-                        bounds: {
-                          minLat: Math.max(-90, pt.lat - cellHalf),
-                          maxLat: Math.min(90, pt.lat + cellHalf),
-                          minLng: Math.max(-180, pt.lng - cellHalf),
-                          maxLng: Math.min(180, pt.lng + cellHalf),
-                        },
-                        estimatedCount: pt.count,
-                      });
-                    }
+                    else if (pt.bounds) setActiveFilter({ kind: 'bounds', bounds: pt.bounds, estimatedCount: pt.count });
+                    else setCenter({ lat: pt.lat, lng: pt.lng });
                   }}
                   className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 transition-transform flex items-center justify-center shadow-lg overflow-hidden ${
                     isHovered ? 'scale-125 border-emerald-300 z-20 ring-4 ring-emerald-400/35' : 'border-white/95 z-10 hover:scale-115 ring-2 ring-sky-400/30'

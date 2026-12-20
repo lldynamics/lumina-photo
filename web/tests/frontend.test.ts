@@ -1,6 +1,7 @@
 import { selectionBatch } from '../../server/src/exportSelection.ts';
 import { timelineGroupKey } from '../src/lib/timelineLayoutEngine.ts';
 import { intersectToolbarFilter } from '../src/lib/timelineFilter.ts';
+import { buildFilterQuery } from '../src/lib/api.ts';
 import { createHash, createHmac } from 'node:crypto';
 import { galleryFetch, galleryReadUrl } from '../src/lib/gallerySession.ts';
 import { fingerprintUpload } from '../src/lib/uploadFingerprint.ts';
@@ -40,6 +41,19 @@ import {
   validateTileUrlTemplate,
 } from '../src/lib/preferences.ts';
 import type { LibraryFolderTree, MediaItem } from '../src/lib/types.ts';
+
+it('only applies All Photos folder preferences to browsing, including after clearing a search', () => {
+  const query = (search: string) => new URLSearchParams(buildFilterQuery(
+    intersectToolbarFilter(undefined, { search, mediaType: 'video', minRating: 4 }, 'all'),
+  ));
+  assert.equal(query('').get('allPhotosView'), '1');
+  assert.equal(query(' 旅行 ').get('search'), '旅行');
+  assert.equal(query(' 旅行 ').has('allPhotosView'), false);
+  assert.equal(query('  ').get('allPhotosView'), '1');
+  for (const section of ['favorites', 'folderAlbum', 'inbox', 'smartAlbum', 'album', 'people', 'map', 'semantic', 'tag', 'trash'] as const) {
+    assert.equal(buildFilterQuery(intersectToolbarFilter({ allPhotosView: true }, {}, section)), '');
+  }
+});
 
 function makeItem(id: number, width = 1200, height = 800): MediaItem {
   return {
@@ -390,6 +404,21 @@ it('refreshes metadata independently, discards superseded responses and clears o
   rejectOld(new Error('response from previous account'));
   await pending;
   assert.equal(errors.length, 1);
+});
+
+it('uses the proof issued during setup for the first gallery request', async t => {
+  const proof = '3b'.repeat(32);
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (url === '/api/auth/setup') return new Response('{}', { headers: { 'x-lumina-session-proof': proof } });
+    if (url === '/api/libraries') assert.equal(new Headers(options.headers).get('x-lumina-session-proof'), proof);
+    return new Response('{}');
+  });
+  try {
+    await galleryFetch('/api/auth/setup', { method: 'POST' });
+    await galleryFetch('/api/libraries', {});
+  } finally {
+    await galleryFetch('/api/auth/logout', { method: 'POST' });
+  }
 });
 
 it('keeps the browser proof out of media URLs and private API redirects', async t => {

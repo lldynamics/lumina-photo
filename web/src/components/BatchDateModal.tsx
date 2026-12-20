@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, Clock, MapPin } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
+import { useResource } from '../hooks/useResource';
 import { api } from '../lib/api';
 import { formatFullDateTime, toDatetimeLocalValue } from '../lib/format';
 import { historicalDateDraft, historicalDatePatch } from '../lib/historicalDates';
@@ -27,7 +28,11 @@ export const BatchDateModal: React.FC<{
   existingCities?: string[];
   onClose: () => void;
   onSaved: (affected: number) => void;
-}> = ({ open, mediaIds, sampleItem, existingCities = [], onClose, onSaved }) => {
+}> = ({ open, mediaIds, sampleItem: initialSample, existingCities = [], onClose, onSaved }) => {
+  const selectionKey = useMemo(() => open && mediaIds.length ? JSON.stringify(mediaIds) : null, [open, mediaIds]);
+  const preview = useResource(selectionKey, signal => api.previewBatchDate(mediaIds, signal));
+  const sampleItem = preview.data?.sampleItem ?? initialSample;
+  const initialized = useRef<string | null>(null);
   const [mode, setMode] = useState<'offset' | 'set' | 'keep' | 'estimate'>('offset');
   const [historicalDraft, setHistoricalDraft] = useState(historicalDateDraft());
   const [days, setDays] = useState(0);
@@ -40,7 +45,10 @@ export const BatchDateModal: React.FC<{
   const act = useAsyncAction('保存失败');
 
   useEffect(() => {
-    if (!open) return;
+    if (!selectionKey) { initialized.current = null; return; }
+    // A conflict refreshes the example and versions, not the user's draft.
+    if (!preview.data || initialized.current === selectionKey) return;
+    initialized.current = selectionKey;
     setMode('offset'); setHistoricalDraft(historicalDateDraft());
     setDays(0); setHours(8); setMinutes(0);
     setExplicitDate(toDatetimeLocalValue(sampleItem?.takenAt ?? new Date().toISOString()));
@@ -48,13 +56,17 @@ export const BatchDateModal: React.FC<{
     setLocationDraft(sampleItem?.locationName ?? '');
     act.clearError();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, sampleItem?.id, sampleItem?.takenAt, sampleItem?.locationName]);
+  }, [selectionKey, preview.data, sampleItem]);
 
   const totalOffsetMinutes = days * 24 * 60 + hours * 60 + minutes;
 
   const previewDate = useMemo(() => {
     if (!sampleItem) return null;
-    if (mode === 'offset') return new Date(sampleItem.takenAtTs + totalOffsetMinutes * 60_000).toISOString();
+    if (mode === 'offset') {
+      if (!Number.isFinite(totalOffsetMinutes)) return null;
+      const d = new Date(sampleItem.takenAtTs + totalOffsetMinutes * 60_000);
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    }
     if (mode === 'set' && explicitDate) {
       const d = new Date(explicitDate);
       return Number.isNaN(d.getTime()) ? null : d.toISOString();
@@ -74,11 +86,17 @@ export const BatchDateModal: React.FC<{
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const expectedEditPages = preview.data?.expectedEditPages;
+    if (preview.loading || !expectedEditPages?.length) return;
     if (mode === 'keep' && !applyLocation) return act.setError('请选择修改时间或勾选修改地点');
+    if (mode === 'offset' && (!Number.isFinite(totalOffsetMinutes) || (sampleItem && Number.isNaN(new Date(sampleItem.takenAtTs + totalOffsetMinutes * 60_000).getTime())))) {
+      return act.setError('偏移后的拍摄时间超出有效范围');
+    }
     if (mode === 'set' && (!explicitDate || Number.isNaN(new Date(explicitDate).getTime()))) return act.setError('请选择有效的拍摄日期与时间');
 
     const res = await act.run(() => api.batchDate({
       mediaIds,
+      expectedEditPages,
       mode: mode === 'estimate' ? 'keep' : mode,
       ...(mode === 'estimate' ? historicalDatePatch(historicalDraft) : {}),
       offsetMinutes: mode === 'offset' ? totalOffsetMinutes : undefined,
@@ -97,12 +115,21 @@ export const BatchDateModal: React.FC<{
 
   return (
     <ModalShell
-      open={open && mediaIds.length > 0} onClose={onClose} onEscape={() => { if (!act.busy) onClose(); }}
+      open={open && mediaIds.length > 0} onClose={onClose} disableClose={act.busy} onEscape={onClose}
       ariaLabel="批量修正拍摄时间与地点" title={`批量修正拍摄时间与地点（已选 ${mediaIds.length} 项）`}
       subtitle="可调整记录时间、标注老照片年代或批量补充地点"
       icon={<CalendarClock className="w-5 h-5 text-blue-500" />} maxWidthClass="max-w-lg" maxHeightClass="max-h-[min(92dvh,100%)]"
     >
-      <form onSubmit={handleSubmit} className="min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
+      {preview.loading || !preview.data?.expectedEditPages?.length ? (
+        <div className="p-5 space-y-3 text-xs" role="status">
+          {preview.loading ? '正在核对所选照片的时间和地点…' : (
+            <>
+              <Notice tone="error">{preview.error || '无法核对所选项目，请刷新后重试'}</Notice>
+              <button type="button" onClick={preview.reload} className={BTN_SECONDARY}>重新核对</button>
+            </>
+          )}
+        </div>
+      ) : <form onSubmit={handleSubmit} className="min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-xl">
           {([
             { id: 'offset', label: '偏移时区/时间' }, { id: 'set', label: '统一重设时间' },
@@ -192,10 +219,12 @@ export const BatchDateModal: React.FC<{
         <Notice tone="error">{act.error}</Notice>
 
         <div className="flex items-center justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className={BTN_SECONDARY}>取消</button>
+          <button type="button" disabled={act.busy} onClick={onClose} className={BTN_SECONDARY}>取消</button>
+          {act.error && <button type="button" disabled={act.busy}
+            onClick={() => { act.clearError(); preview.reload(); }} className={BTN_SECONDARY}>重新核对</button>}
           <button type="submit" disabled={act.busy} className={BTN_PRIMARY}>{act.busy ? '保存中...' : '应用修正'}</button>
         </div>
-      </form>
+      </form>}
     </ModalShell>
   );
 };

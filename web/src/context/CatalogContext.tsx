@@ -37,7 +37,8 @@ function useCatalogController() {
   const darkMode = resolveThemeIsDark(sharedPreferences.themeMode, systemPrefersDark);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', darkMode ? '#0f1115' : '#ffffff');
+    const themeColor = darkMode ? '#0f1115' : '#ffffff';
+    document.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.setAttribute('content', themeColor));
   }, [darkMode]);
 
   const [reloadToken, setReloadToken] = useState(0);
@@ -149,7 +150,14 @@ function useCatalogController() {
           showToast('已将该照片设为相册文件夹封面');
         } catch (err) { showToast((err as Error).message); }
       },
-      scanAll: () => { void api.scanAll(); showToast('已开始增量扫描所有目录'); },
+      scanAll: async () => {
+        try {
+          await api.scanAll();
+          showToast('已开始增量扫描所有目录');
+        } catch (err) {
+          showToast((err as Error).message || '启动增量扫描失败');
+        }
+      },
     };
   }, [triggerReload, setFolderTrees, setAlbums, setTags]);
 

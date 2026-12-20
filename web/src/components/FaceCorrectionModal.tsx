@@ -146,11 +146,16 @@ export function FaceCorrectionModal({ person, onSaved }: {
                   </button>
                 ))}
               </div>
-              {(after > 0 || data.more) && <div className="flex justify-between items-center">
-                <button type="button" className="tool-btn" disabled={!after} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</button>
-                <span className="tool-muted">第 {cursors.length} 页</span>
-                <button type="button" className="tool-btn" disabled={!data.more} onClick={() => setCursors([...cursors, data.faces.at(-1)!.id])}>下一页</button>
-              </div>}
+              {(after > 0 || data.more) && (() => {
+                const nextCursor = data.faces.at(-1)?.id;
+                return (
+                  <div className="flex justify-between items-center">
+                    <button type="button" className="tool-btn" disabled={!after} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</button>
+                    <span className="tool-muted">第 {cursors.length} 页</span>
+                    <button type="button" className="tool-btn" disabled={!data.more || nextCursor === undefined} onClick={() => { if (nextCursor !== undefined) setCursors([...cursors, nextCursor]); }}>下一页</button>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         )}

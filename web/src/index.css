@@ -122,7 +122,7 @@
     @apply size-[1.125rem] shrink-0;
   }
   .tool-field {
-    @apply min-w-0 min-h-11 px-3 rounded-xl text-sm bg-zinc-100 dark:bg-zinc-800 focus:outline-2 focus:outline-blue-500;
+    @apply min-w-0 min-h-11 px-3 rounded-xl text-base sm:text-sm bg-zinc-100 dark:bg-zinc-800 focus:outline-2 focus:outline-blue-500;
   }
   .tool-card {
     @apply min-w-0 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800;
@@ -196,5 +196,14 @@
   }
   to {
     transform: scaleX(1);
+  }
+}
+
+/* Prevent iOS Safari auto-zoom when focusing form controls smaller than 16px on touch devices. */
+@media (hover: none) and (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="color"]):not([type="image"]),
+  textarea,
+  select {
+    font-size: max(16px, 1em);
   }
 }

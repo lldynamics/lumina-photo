@@ -53,6 +53,7 @@ export const PeopleView: React.FC<{
   const [mergeIds, setMergeIds] = useState<number[]>([]);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef(0);
@@ -98,10 +99,12 @@ export const PeopleView: React.FC<{
   const activePerson = useMemo(() => people.find((p) => p.id === activePersonId) ?? null, [people, activePersonId]);
 
   const withNotify = async (fn: () => Promise<void>, fallback?: string) => {
+    if (pending.current) return;
+    pending.current = true;
     setBusy(true);
     try { await fn(); }
     catch (err) { onNotify((err as Error).message || fallback || '操作失败'); }
-    finally { setBusy(false); }
+    finally { pending.current = false; setBusy(false); }
   };
 
   const saveRename = (personId: number) => withNotify(async () => {
@@ -127,15 +130,15 @@ export const PeopleView: React.FC<{
             <div className="min-w-0 flex-1">
               {renamingId === activePersonId ? (
                 <form onSubmit={(e) => { e.preventDefault(); void saveRename(activePersonId); }} className="flex flex-wrap items-center gap-1.5 [&_button]:min-h-11">
-                  <input autoFocus value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder="输入姓名" className="tool-field flex-1 basis-28" />
-                  <button type="submit" className="px-2.5 py-1 rounded-lg text-xs bg-blue-600 text-white">保存</button>
-                  <button type="button" onClick={() => setRenamingId(null)} className="px-2 py-1 rounded-lg text-xs text-zinc-500">取消</button>
+                  <input autoFocus disabled={busy} value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder="输入姓名" className="tool-field flex-1 basis-28" />
+                  <button type="submit" disabled={busy} className="px-2.5 py-1 rounded-lg text-xs bg-blue-600 text-white">保存</button>
+                  <button type="button" disabled={busy} onClick={() => setRenamingId(null)} className="px-2 py-1 rounded-lg text-xs text-zinc-500">取消</button>
                 </form>
               ) : (
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-semibold truncate">{activePerson?.displayName ?? `人物 #${activePersonId}`}</span>
                   {!readOnly && (
-                    <button type="button" onClick={() => { setRenamingId(activePersonId); setRenameDraft(activePerson?.name ?? ''); }} className="tool-icon" title="修改姓名">
+                    <button type="button" disabled={busy} onClick={() => { setRenamingId(activePersonId); setRenameDraft(activePerson?.name ?? ''); }} className="tool-icon" title="修改姓名">
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                   )}
@@ -209,7 +212,7 @@ export const PeopleView: React.FC<{
             </button>
           ) : isAdmin ? (
             <button
-              type="button"
+              type="button" disabled={busy}
               onClick={() => void withNotify(async () => {
                 const st = await api.startAiTask('face');
                 onRefreshAiStatus();
@@ -242,10 +245,10 @@ export const PeopleView: React.FC<{
                   >
                     <Merge className="w-3.5 h-3.5" />合并已选 ({mergeIds.length})
                   </button>
-                  <button type="button" onClick={() => { setMergeMode(false); setMergeIds([]); }} className="px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700">取消合并</button>
+                  <button type="button" disabled={busy} onClick={() => { setMergeMode(false); setMergeIds([]); }} className="px-2.5 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700">取消合并</button>
                 </>
               ) : (
-                <button type="button" onClick={() => { setMergeMode(true); setMergeIds([]); }} className="px-3 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1">
+                <button type="button" disabled={busy} onClick={() => { setMergeMode(true); setMergeIds([]); }} className="px-3 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1">
                   <Merge className="w-3.5 h-3.5" />合并重复人物
                 </button>
               ))}
@@ -303,6 +306,7 @@ export const PeopleView: React.FC<{
               >
                 <button
                   type="button"
+                  disabled={busy && mergeMode}
                   onClick={() => mergeMode ? setMergeIds((prev) => prev.includes(person.id) ? prev.filter((x) => x !== person.id) : [...prev, person.id]) : onSelectPerson(person.id)}
                   className="relative w-24 @min-[29rem]:w-28 max-w-full aspect-square rounded-full overflow-hidden bg-zinc-200 dark:bg-zinc-800 border-2 border-white dark:border-zinc-800 shadow-md group-hover:scale-[1.03] transition-transform"
                 >
@@ -322,10 +326,10 @@ export const PeopleView: React.FC<{
 
                 {renamingId === person.id ? (
                   <form onSubmit={(e) => { e.preventDefault(); void saveRename(person.id); }} className="w-full flex flex-col gap-1">
-                    <input autoFocus value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder="输入姓名" className="w-full text-center px-2 py-1 rounded-lg text-xs bg-white dark:bg-zinc-800 border border-blue-500 outline-none" />
+                    <input autoFocus disabled={busy} value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder="输入姓名" className="w-full text-center px-2 py-1 rounded-lg text-xs bg-white dark:bg-zinc-800 border border-blue-500 outline-none" />
                     <div className="flex justify-center gap-1">
-                      <button type="submit" className="px-2 py-0.5 rounded text-[11px] bg-blue-600 text-white">确定</button>
-                      <button type="button" onClick={() => setRenamingId(null)} className="px-2 py-0.5 rounded text-[11px] text-zinc-500">取消</button>
+                      <button type="submit" disabled={busy} className="px-2 py-0.5 rounded text-[11px] bg-blue-600 text-white">确定</button>
+                      <button type="button" disabled={busy} onClick={() => setRenamingId(null)} className="px-2 py-0.5 rounded text-[11px] text-zinc-500">取消</button>
                     </div>
                   </form>
                 ) : (
@@ -333,7 +337,7 @@ export const PeopleView: React.FC<{
                     <div className="flex items-center justify-center gap-1">
                       <button type="button" onClick={() => onSelectPerson(person.id)} className="text-xs font-medium truncate max-w-[120px] hover:text-blue-600">{person.displayName}</button>
                       {!readOnly && (
-                        <button type="button" onClick={() => { setRenamingId(person.id); setRenameDraft(person.name ?? ''); }} className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(hover:none)]:p-2 p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-opacity" title="点击命名">
+                        <button type="button" disabled={busy} onClick={() => { setRenamingId(person.id); setRenameDraft(person.name ?? ''); }} className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(hover:none)]:p-2 p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-opacity" title="点击命名">
                           <Pencil className="w-3 h-3" />
                         </button>
                       )}

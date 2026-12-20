@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ExportTarget } from '../components/ExportModal';
 import { useSemanticSearch, type SemanticSearchTarget } from '../hooks/useSemanticSearch';
 import { api } from '../lib/api';
@@ -8,7 +8,7 @@ import { intersectToolbarFilter } from '../lib/timelineFilter';
 import type { ViewportAnchor } from '../lib/timelineLayoutEngine';
 import type {
   ActiveFolderSelection, GridDensity, MediaFilterParams,
-  NavSection, SemanticSearchResponse, SmartAlbum, TimelineBucket,
+  NavSection, SmartAlbum, TimelineBucket,
 } from '../lib/types';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
@@ -43,10 +43,11 @@ const RESTORABLE_SECTIONS = new Set<NavSection>([
   'map', 'people', 'storage', 'tag', 'duplicates', 'trash', 'family', 'insights',
 ]);
 
-function readInitialNavFromHistory(): NavDestination {
+function readInitialNavFromHistory(authScope: string): NavDestination {
   try {
     const st = window.history.state as {
       luminaNav?: boolean;
+      authScope?: string;
       section?: NavSection;
       activeFolder?: ActiveFolderSelection | null;
       activeAlbumId?: number | null;
@@ -54,7 +55,7 @@ function readInitialNavFromHistory(): NavDestination {
       activePersonId?: number | null;
       activeTagPath?: string | null;
     } | null;
-    if (!st?.luminaNav || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
+    if (!st?.luminaNav || st.authScope !== authScope || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
       return INITIAL_NAV;
     }
     return {
@@ -73,10 +74,17 @@ function readInitialNavFromHistory(): NavDestination {
   }
 }
 
+function remapCurrentFolder(cur: NavDestination, fromId: number, from: string, toId: number, to: string): NavDestination {
+  const active = cur.activeFolder;
+  if (cur.section !== 'folderAlbum' || active?.libraryId !== fromId ||
+    (active.folderPath !== from && !active.folderPath.startsWith(`${from}/`))) return cur;
+  return { ...cur, activeFolder: { libraryId: toId, folderPath: to + active.folderPath.slice(from.length) } };
+}
+
 function useNavigationController() {
   const catalog = useCatalog();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [nav, setNav] = useState<NavDestination>(readInitialNavFromHistory);
+  const [nav, setNav] = useState<NavDestination>(() => readInitialNavFromHistory(catalog.authScope));
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -87,16 +95,14 @@ function useNavigationController() {
   const [density, setDensity] = useState<GridDensity>('standard');
   const [totalCount, setTotalCount] = useState(0);
   const [mapPhotosVisible, setMapPhotosVisible] = useState(false);
+  const [scrollToTopToken, setScrollToTopToken] = useState(0);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(searchInput.trim()), 250);
     return () => clearTimeout(t);
   }, [searchInput]);
 
-  const applySemanticResults = useCallback((result: SemanticSearchResponse) => {
-    setTotalCount(result.items.length);
-  }, []);
-  const semantic = useSemanticSearch(applySemanticResults);
+  const semantic = useSemanticSearch();
 
   const activeNavEntryIdRef = useRef(1);
   const savedAnchorsByEntryRef = useRef<Map<number, ViewportAnchor>>(new Map());
@@ -110,8 +116,10 @@ function useNavigationController() {
   latestRef.current = { catalog, nav, searchInput, semantic };
 
   const actions = useMemo(() => {
-    const navigate = (section: NavSection, patch: Partial<NavDestination> = {}) =>
+    const navigate = (section: NavSection, patch: Partial<NavDestination> = {}) => {
+      if (section !== 'semantic') latestRef.current.semantic.reset();
       setNav({ ...INITIAL_NAV, section, ...patch });
+    };
 
     const runSemanticSearch = (target: SemanticSearchTarget) => {
       setNav((prev) => ({ ...prev, section: 'semantic' }));
@@ -123,7 +131,10 @@ function useNavigationController() {
     const selectSmartAlbum = (id: number) => navigate('smartAlbum', { activeSmartAlbumId: id });
 
     return {
-      setSection: (section: NavSection) => setNav((prev) => ({ ...prev, section })),
+      setSection: (section: NavSection) => {
+        if (section !== 'semantic') latestRef.current.semantic.reset();
+        setNav((prev) => ({ ...prev, section }));
+      },
       setActiveFolder: (activeFolder: ActiveFolderSelection | null) =>
         setNav((prev) => ({ ...prev, activeFolder })),
       setActivePersonId: (activePersonId: number | null) =>
@@ -163,6 +174,10 @@ function useNavigationController() {
       jumpToPerson: (personId: number) => navigate('people', { activePersonId: personId }),
       selectMobileSection: (s: NavSection) => {
         const { nav: cur, catalog: cat } = latestRef.current;
+        if (cur.section === s && (s !== 'folderAlbum' || cur.activeFolder)) {
+          setScrollToTopToken((n) => n + 1);
+          return;
+        }
         if (s === 'folderAlbum') {
           const defaultLib = cat.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? cat.folderTrees[0];
           navigate('folderAlbum', {
@@ -171,6 +186,7 @@ function useNavigationController() {
           });
         } else navigate(s);
       },
+      requestScrollToTop: () => setScrollToTopToken((n) => n + 1),
       changeSearchMode: (nextMode: 'keyword' | 'semantic') => {
         const { searchInput: q, nav: cur } = latestRef.current;
         setSearchMode(nextMode);
@@ -178,6 +194,7 @@ function useNavigationController() {
           setNav((prev) => ({ ...prev, section: 'semantic' }));
           if (q.trim()) void runSemanticSearch({ query: q });
         } else if (cur.section === 'semantic') {
+          latestRef.current.semantic.reset();
           setNav((prev) => ({ ...prev, section: 'all' }));
         }
       },
@@ -207,15 +224,11 @@ function useNavigationController() {
       moveFolderAlbum: async (
         srcLibraryId: number, srcFolderPath: string, targetLibraryId: number, targetParentPath: string, rethrowOnError = false,
       ) => {
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
         try {
           const res = await api.moveFolderAlbum(srcLibraryId, srcFolderPath, targetLibraryId, targetParentPath);
           cat.setFolderTrees(res.libraries);
-          if (cur.section === 'folderAlbum' && cur.activeFolder?.libraryId === srcLibraryId &&
-            (cur.activeFolder.folderPath === srcFolderPath || cur.activeFolder.folderPath.startsWith(`${srcFolderPath}/`))) {
-            const suffix = cur.activeFolder.folderPath.slice(srcFolderPath.length);
-            setNav((prev) => ({ ...prev, activeFolder: { libraryId: res.libraryId, folderPath: `${res.folderPath}${suffix}` } }));
-          }
+          setNav(cur => remapCurrentFolder(cur, srcLibraryId, srcFolderPath, res.libraryId, res.folderPath));
           cat.refreshCatalog('timeline', { updated: ['folders'] });
           cat.showToast(`已将文件夹移动到「${res.folderPath}」`);
         } catch (err) {
@@ -224,62 +237,55 @@ function useNavigationController() {
         }
       },
       renameFolderAlbum: async (libraryId: number, folderPath: string, newName: string) => {
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
         try {
           const res = await api.renameFolderAlbum(libraryId, folderPath, newName);
           cat.setFolderTrees(res.libraries);
-          if (cur.section === 'folderAlbum' && cur.activeFolder?.libraryId === libraryId &&
-            (cur.activeFolder.folderPath === folderPath || cur.activeFolder.folderPath.startsWith(`${folderPath}/`))) {
-            const suffix = cur.activeFolder.folderPath.slice(folderPath.length);
-            setNav((prev) => ({ ...prev, activeFolder: { libraryId, folderPath: `${res.folderPath}${suffix}` } }));
-          }
+          setNav(cur => remapCurrentFolder(cur, libraryId, folderPath, libraryId, res.folderPath));
           cat.refreshCatalog('timeline', { updated: ['folders'] });
           cat.showToast(`已重命名为「${newName}」`);
         } catch (err) { cat.showToast((err as Error).message); }
       },
       deleteSmartAlbum: async (id: number) => {
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
         try {
           cat.setSmartAlbums((await api.deleteSmartAlbum(id)).smartAlbums);
-          if (cur.section === 'smartAlbum' && cur.activeSmartAlbumId === id) navigate('all');
+          setNav(cur => cur.section === 'smartAlbum' && cur.activeSmartAlbumId === id ? INITIAL_NAV : cur);
           cat.showToast('已删除智能相册');
         } catch (err) { cat.showToast((err as Error).message); }
       },
       deleteAlbum: async (albumId: number) => {
         if (!confirm('确认删除此虚拟精选集吗？（不会删除硬盘上的任何照片文件）')) return;
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
         try {
           cat.setAlbums((await api.deleteAlbum(albumId)).albums);
-          if (cur.section === 'album' && cur.activeAlbumId === albumId) navigate('all');
+          setNav(cur => cur.section === 'album' && cur.activeAlbumId === albumId ? INITIAL_NAV : cur);
           cat.refreshCatalog('albums', { updated: ['albums'] });
           cat.showToast('已删除虚拟精选集');
         } catch (err) { cat.showToast((err as Error).message); }
       },
       renameTag: async (id: number, newPath: string) => {
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
           const cleanNew = newPath.trim().replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
           cat.setTags((await api.updateTag(id, { path: cleanNew })).tags);
-          if (cur.section === 'tag' && cur.activeTagPath && prevTag) {
-            if (cur.activeTagPath === prevTag.path) setNav((p) => ({ ...p, activeTagPath: cleanNew }));
-            else if (cur.activeTagPath.startsWith(`${prevTag.path}/`)) {
-              setNav((p) => ({ ...p, activeTagPath: `${cleanNew}${cur.activeTagPath!.slice(prevTag.path.length)}` }));
-            }
-          }
+          if (prevTag) setNav(cur => {
+            const path = cur.activeTagPath;
+            if (cur.section !== 'tag' || !path || (path !== prevTag.path && !path.startsWith(`${prevTag.path}/`))) return cur;
+            return { ...cur, activeTagPath: cleanNew + path.slice(prevTag.path.length) };
+          });
           cat.refreshCatalog('tags', { updated: ['tags'] });
           cat.showToast(`标签已更新为 #${cleanNew}`);
         } catch (err) { cat.showToast((err as Error).message); }
       },
       deleteTag: async (id: number) => {
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
           cat.setTags((await api.deleteTag(id)).tags);
-          if (cur.section === 'tag' && cur.activeTagPath && prevTag &&
-            (cur.activeTagPath === prevTag.path || cur.activeTagPath.startsWith(`${prevTag.path}/`))) {
-            navigate('all');
-          }
+          if (prevTag) setNav(cur => cur.section === 'tag' && cur.activeTagPath &&
+            (cur.activeTagPath === prevTag.path || cur.activeTagPath.startsWith(`${prevTag.path}/`)) ? INITIAL_NAV : cur);
           cat.refreshCatalog('tags', { updated: ['tags'] });
           cat.showToast('已删除标签');
         } catch (err) { cat.showToast((err as Error).message); }
@@ -303,19 +309,30 @@ function useNavigationController() {
     const f = intersectToolbarFilter(
       nav.section === 'smartAlbum' ? activeSmartAlbum?.filter : undefined,
       { mediaType: mediaTypeFilter || undefined, minRating, screenshotsOnly, search: searchMode === 'keyword' ? debouncedSearch : '' },
+      nav.section,
     );
     if (nav.section === 'inbox') f.inboxOnly = true;
     else if (nav.section === 'favorites') f.favoriteOnly = true;
-    else if (nav.section === 'folderAlbum' && nav.activeFolder) {
-      f.libraryId = nav.activeFolder.libraryId;
-      f.folderPath = nav.activeFolder.folderPath;
-      f.includeSubfolders = includeSubfolders;
-    } else if (nav.section === 'album' && nav.activeAlbumId !== null) {
-      f.albumId = nav.activeAlbumId;
-      f.includeSubAlbums = true;
+    else if (nav.section === 'folderAlbum') {
+      if (nav.activeFolder) {
+        f.libraryId = nav.activeFolder.libraryId;
+        f.folderPath = nav.activeFolder.folderPath;
+        f.includeSubfolders = includeSubfolders;
+      } else {
+        f.matchNone = true;
+      }
+    } else if (nav.section === 'album') {
+      if (nav.activeAlbumId !== null) {
+        f.albumId = nav.activeAlbumId;
+        f.includeSubAlbums = true;
+      } else {
+        f.matchNone = true;
+      }
     } else if (nav.section === 'people' && nav.activePersonId !== null) f.personId = nav.activePersonId;
-    else if (nav.section === 'tag' && nav.activeTagPath !== null) f.tagPath = nav.activeTagPath;
-    else if (nav.section === 'trash') f.trashedOnly = true;
+    else if (nav.section === 'tag') {
+      if (nav.activeTagPath !== null) f.tagPath = nav.activeTagPath;
+      else f.matchNone = true;
+    } else if (nav.section === 'trash') f.trashedOnly = true;
     return f;
   }, [mediaTypeFilter, minRating, screenshotsOnly, debouncedSearch, searchMode, nav, includeSubfolders, activeSmartAlbum]);
 
@@ -365,14 +382,24 @@ function useNavigationController() {
     if (lib) {
       if (lib.isLocked && !lib.isUnlocked) {
         lockState = { libraryId: lib.libraryId, libraryName: lib.libraryName, folderPath: fp, lockedByPath: '' };
-      } else if (fp && currentFolderInfo?.node?.effectiveLocked && !currentFolderInfo.node.isUnlocked) {
-        lockState = {
-          libraryId: lib.libraryId, libraryName: lib.libraryName, folderPath: fp,
-          lockedByPath: currentFolderInfo.node.lockedByPath ?? fp,
-        };
+      } else if (fp) {
+        // The tree deliberately omits descendants behind a sealed ancestor.
+        let nodes = lib.children;
+        while (nodes.length) {
+          const node = nodes.find(item => fp === item.folderPath || fp.startsWith(item.folderPath + '/'));
+          if (!node) break;
+          if (node.effectiveLocked && !node.isUnlocked) {
+            lockState = {
+              libraryId: lib.libraryId, libraryName: lib.libraryName, folderPath: fp,
+              lockedByPath: node.lockedByPath ?? node.folderPath,
+            };
+            break;
+          }
+          nodes = node.children;
+        }
       }
     }
-    return { isViewingLockedFolder: isLocked, activeFolderLockState: lockState };
+    return { isViewingLockedFolder: isLocked || Boolean(lockState), activeFolderLockState: lockState };
   }, [nav.section, nav.activeFolder, catalog.folderTrees, currentFolderInfo]);
 
   const showOnboarding = catalog.librariesLoaded && catalog.libraries.length === 0 &&
@@ -383,7 +410,8 @@ function useNavigationController() {
     mobileMenuOpen, setMobileMenuOpen, includeSubfolders,
     searchInput, setSearchInput, debouncedSearch, searchMode, setSearchMode,
     mediaTypeFilter, setMediaTypeFilter, minRating, setMinRating,
-    screenshotsOnly, setScreenshotsOnly, density, setDensity, totalCount, setTotalCount, mapPhotosVisible,
+    screenshotsOnly, setScreenshotsOnly, density, setDensity, setTotalCount, mapPhotosVisible, scrollToTopToken,
+    totalCount: nav.section === 'semantic' ? semantic.search.result?.items.length ?? 0 : totalCount,
     semanticQuery: semantic.search.query, semanticSourceItem: semantic.search.source,
     semanticResult: semantic.search.result, semanticLoading: semantic.search.loading,
     semanticError: semantic.search.error, patchSemanticMedia: semantic.patchMedia,
@@ -394,7 +422,7 @@ function useNavigationController() {
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   }), [
     nav, actions, mobileMenuOpen, includeSubfolders, searchInput, debouncedSearch, searchMode,
-    mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, semantic, restoredAnchor,
+    mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, scrollToTopToken, semantic, restoredAnchor,
     activeSmartAlbum, baseFilter, currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   ]);

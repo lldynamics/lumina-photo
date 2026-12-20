@@ -5,7 +5,6 @@ import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../../context/SelectionContext';
 import { api } from '../../lib/api';
-import { sharedSmallThumbCache } from '../../lib/thumbCache';
 import type { MediaItem } from '../../lib/types';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { FolderAlbumHeader } from '../FolderAlbumHeader';
@@ -46,13 +45,11 @@ export const AppMainContent: React.FC = () => {
     [ov.openLightbox],
   );
   const handleFolderLocked = useCallback(() => {
-    sharedSmallThumbCache.clearAll();
-    sel.handleClearSelection();
-    ov.setLightboxId(null);
+    ov.clearSensitiveClientState();
     catalog.bumpPrivacyRefresh();
-    catalog.refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
+    catalog.refreshCatalog('folderLocked', { invalidatePending: true });
     catalog.showToast('隐私文件夹解锁已失效，请重新输入密码解锁');
-  }, [sel.handleClearSelection, ov.setLightboxId, catalog.bumpPrivacyRefresh, catalog.refreshCatalog, catalog.showToast]);
+  }, [ov.clearSensitiveClientState, catalog.bumpPrivacyRefresh, catalog.refreshCatalog, catalog.showToast]);
 
   const commonGridProps = {
     density: nav.density,
@@ -134,7 +131,7 @@ export const AppMainContent: React.FC = () => {
             selectedIds={selectedIds} selectionModeOverride={mobileSelectMode} onToggleSelect={sel.handleToggleSelect}
             onQuickQuery={(query) => { nav.setSearchInput(query); void nav.runSemanticSearch({ query }); }}
             onOpenLightbox={openStaticLightbox} onContextMenuTile={ov.handleContextMenuTile}
-            onOpenAiModal={() => ov.openSettings('ai')}
+            onOpenAiModal={catalog.isAdmin ? () => ov.openSettings('ai') : undefined}
             onClear={() => { nav.setSearchMode('keyword'); nav.selectSection('all'); }}
           />
         </LazyView>
@@ -153,6 +150,7 @@ export const AppMainContent: React.FC = () => {
           <TrashView
             {...commonGridProps} baseFilter={nav.baseFilter} stats={catalog.stats}
             onRestoreAll={sel.restoreAllTrash} onPurgeConfirm={ov.handlePurgeConfirm}
+            onTrashChanged={() => catalog.refreshCatalog('all')}
             purgeTarget={ov.purgeTarget} onSetPurgeTarget={ov.setPurgeTarget}
             userRole={catalog.userRole} isAdmin={catalog.isAdmin}
           />
@@ -161,13 +159,15 @@ export const AppMainContent: React.FC = () => {
         <LazyView label="正在加载重复查重...">
           <DuplicatesView
             onExportIds={nav.rememberExportIds} reloadToken={catalog.reloadToken}
-            onTrashIds={(ids) => sel.trashMediaIds(ids, `已将 ${ids.length} 个项目移入回收站`)}
+            inlineMutation={inlineMutation}
+            onTrashIds={(ids, groups) => sel.trashMediaIds(ids, `已将 ${ids.length} 个项目移入回收站`, groups)}
             onOpenLightbox={openStaticLightbox} onCompareItems={ov.setCompareItems}
             onTotalCountChange={nav.setTotalCount} readOnly={!catalog.canEdit}
           />
         </LazyView>
       ) : nav.activeFolderLockState ? (
         <LockedFolderGate
+          key={JSON.stringify([nav.activeFolderLockState.libraryId, nav.activeFolderLockState.folderPath, nav.activeFolderLockState.lockedByPath])}
           libraryId={nav.activeFolderLockState.libraryId} libraryName={nav.activeFolderLockState.libraryName}
           folderPath={nav.activeFolderLockState.folderPath} lockedByPath={nav.activeFolderLockState.lockedByPath}
           isAdmin={catalog.isAdmin}

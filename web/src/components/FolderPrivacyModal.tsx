@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { CheckCircle2, EyeOff, KeyRound, Lock, ShieldAlert, ShieldCheck, Unlock } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
 import { api } from '../lib/api';
-import type { FolderPrivacyRuleItem, LibraryFolderTree } from '../lib/types';
+import type { FolderExclusionScope, FolderPrivacyRuleItem, LibraryFolderTree } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
 import { INPUT_CLS, Notice, SegmentedControl } from './shared/ui';
 
@@ -11,19 +11,25 @@ export interface FolderPrivacyTarget {
   libraryName: string;
   folderPath: string;
   folderName: string;
-  isExcluded: boolean;
+  exclusionScope: FolderExclusionScope;
   isLocked: boolean;
   isUnlocked: boolean;
 }
+
+const displayOptions = [
+  { value: 'none', label: '正常显示', detail: '不为此文件夹设置额外的隐藏规则。' },
+  { value: 'allPhotos', label: '仅在「全部照片」中隐藏', detail: '搜索、收藏、收件箱和其他页面照常显示。' },
+  { value: 'global', label: '从全部相册与搜索中排除', detail: '同时从搜索、收件箱、回忆、地图、人物和 AI 搜图中隐藏。仍可从目录树打开。' },
+] as const;
 
 export const FolderPrivacyModal: React.FC<{
   open: boolean;
   target: FolderPrivacyTarget | null;
   onClose: () => void;
-  onUpdated: (res: { libraries: LibraryFolderTree[]; rules: FolderPrivacyRuleItem[] }) => void;
+  onUpdated: (res: { libraries: LibraryFolderTree[]; rules: FolderPrivacyRuleItem[]; displayOnly?: boolean }) => void;
   onNotify: (msg: string) => void;
 }> = ({ open, target, onClose, onUpdated, onNotify }) => {
-  const [isExcluded, setIsExcluded] = useState(false);
+  const [scope, setScope] = useState<FolderExclusionScope>(target?.exclusionScope ?? 'none');
   const [isLocked, setIsLocked] = useState(false);
   const [isUnlocked, setIsUnlocked] = useState(false);
   const [lockMode, setLockMode] = useState<'change' | 'remove'>('change');
@@ -36,7 +42,7 @@ export const FolderPrivacyModal: React.FC<{
 
   useEffect(() => {
     if (!open || !target) return;
-    setIsExcluded(target.isExcluded); setIsLocked(target.isLocked); setIsUnlocked(target.isUnlocked);
+    setScope(target.exclusionScope); setIsLocked(target.isLocked); setIsUnlocked(target.isUnlocked);
     setLockMode('change'); setCurrentPasscode(''); setNewPasscode(''); setConfirmPasscode('');
     setForceAdminReset(false); act.clearError(); setSuccess(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -54,7 +60,8 @@ export const FolderPrivacyModal: React.FC<{
     setSuccess(null);
     const res = await act.run(() => api.updateFolderPrivacyRule(payload), fallback);
     if (res) {
-      onUpdated({ libraries: res.libraries, rules: res.rules });
+      const displayOnly = payload.exclusionScope !== undefined && scope !== 'global' && payload.exclusionScope !== 'global';
+      onUpdated({ libraries: res.libraries, rules: res.rules, displayOnly });
       const msg = onDone(res);
       setSuccess(msg);
       onNotify(msg);
@@ -101,39 +108,41 @@ export const FolderPrivacyModal: React.FC<{
 
   return (
     <ModalShell
-      open={open && Boolean(target)} onClose={onClose} onEscape={() => { if (!act.busy) onClose(); }}
+      open={open && Boolean(target)} onClose={onClose} disableClose={act.busy} onEscape={onClose}
       ariaLabel="文件夹隐私与加密设置" title="文件夹隐私与加密设置"
       subtitle={<span className="block truncate font-mono" title={displayPath}>{displayPath}</span>}
       icon={<div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0"><Lock className="w-4 h-4" /></div>}
       maxWidthClass="max-w-lg"
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-0.5">
-              <div className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
-                <EyeOff className="w-4 h-4 text-zinc-500" />从全部相册与搜索中排除
-              </div>
-              <p className="text-[11px] text-zinc-500 leading-relaxed">
-                开启后，该文件夹及其子目录的照片会从「全部照片、收件箱、顶部搜索、回忆、足迹地图、人物与 AI 搜图」中隐藏，仅在左侧「相册目录树」点进此目录时才显示。
-              </p>
-            </div>
-            <button
-              type="button" role="switch" aria-checked={isExcluded} disabled={act.busy}
-              onClick={() => void applyRule(
-                { libraryId: target.libraryId, folderPath: target.folderPath, isExcluded: !isExcluded },
-                '更新排除状态失败',
-                () => { const next = !isExcluded; setIsExcluded(next); return next ? '已将该文件夹从全部相册与搜索中排除' : '已恢复在全部相册与搜索中显示'; },
-              )}
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors disabled:opacity-50 ${isExcluded ? 'bg-blue-600' : 'bg-zinc-300 dark:bg-zinc-700'}`}
-            >
-              <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${isExcluded ? 'translate-x-5' : 'translate-x-0'}`} />
-            </button>
-          </div>
-          {isLocked && !isExcluded && (
-            <Notice tone="warn" className="text-[11px]">提示：已加密的文件夹始终会自动从全部照片与全局搜索中隐藏，即便关闭此项也不会泄露。</Notice>
+        <fieldset disabled={act.busy} className="min-w-0 space-y-2">
+          <legend className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+            <EyeOff className="w-4 h-4 text-zinc-500" />文件夹显示范围
+          </legend>
+          <p className="text-zinc-500 dark:text-zinc-400">对所有成员生效，包含子文件夹。上级目录的隐藏规则仍然有效。</p>
+          {displayOptions.map(({ value, label, detail }) => (
+            <label key={value} className={`flex gap-2.5 items-start p-3 rounded-xl border cursor-pointer ${scope === value
+              ? 'border-blue-500 bg-blue-50 dark:bg-blue-500/10'
+              : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800'}`}>
+              <input
+                type="radio" name="folderVisibility" value={value} checked={scope === value}
+                className="mt-0.5 shrink-0 accent-blue-600"
+                onChange={() => void applyRule(
+                  { libraryId: target.libraryId, folderPath: target.folderPath, exclusionScope: value },
+                  '更新显示范围失败',
+                  () => { setScope(value); return `文件夹已设置为“${label}”`; },
+                )}
+              />
+              <span>
+                <span className="block font-medium text-zinc-900 dark:text-zinc-100">{label}</span>
+                <span className="block mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">{detail}</span>
+              </span>
+            </label>
+          ))}
+          {isLocked && (
+            <Notice tone="warn" className="text-[11px]">此文件夹已加密，仍会从全部照片和全局搜索中隐藏。解除加密后将按所选范围显示。</Notice>
           )}
-        </div>
+        </fieldset>
 
         <div className="rounded-xl border border-amber-200/80 dark:border-amber-500/30 bg-amber-50/30 dark:bg-amber-950/15 p-4 space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">

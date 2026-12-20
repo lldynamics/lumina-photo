@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { AdminLoginGate } from './components/AdminAuthModal';
 import { AppMainContent } from './components/app/AppMainContent';
 import { AlbumFileDrop } from './components/app/AlbumFileDrop';
@@ -9,17 +9,13 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { UploadFloatingBar } from './components/UploadFloatingBar';
 import { CatalogProvider, useCatalog } from './context/CatalogContext';
-import { NavigationProvider } from './context/NavigationContext';
+import { NavigationProvider, useNavigation } from './context/NavigationContext';
 import { OverlayProvider } from './context/OverlayContext';
 import { SelectionProvider, useSelection } from './context/SelectionContext';
 import { UploadQueueProvider } from './context/UploadQueueContext';
 import { sharedSmallThumbCache } from './lib/thumbCache';
+import { clearRecentFolders } from './lib/mobileOrganize';
 import { clearAllUploadReceipts } from './lib/uploadEngine';
-
-const MobileBottomBar = () => {
-  const { selectedIds } = useSelection();
-  return selectedIds.size > 0 ? <MobileSelectionBar /> : <MobileNav />;
-};
 
 const DiskWarning = () => {
   const { diskLevel } = useCatalog();
@@ -36,20 +32,45 @@ const DiskWarning = () => {
   );
 };
 
-const AppShell = () => (
-  <div className="album-shell h-dvh safe-inline flex bg-white dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100 overflow-hidden">
-    <Sidebar />
-    <main className="flex-1 flex flex-col min-w-0 h-full pb-[env(safe-area-inset-bottom)]">
-      <TopBar />
-      <DiskWarning />
-      <AppMainContent />
-      <MobileBottomBar />
-    </main>
-    <AlbumFileDrop />
-    <UploadFloatingBar />
-    <AppOverlays />
-  </div>
-);
+const AppShell = () => {
+  const { selectedIds } = useSelection();
+  const { scrollToTopToken } = useNavigation();
+  const mainRef = useRef<HTMLElement>(null);
+  const hasSelection = selectedIds.size > 0;
+
+  useEffect(() => {
+    if (scrollToTopToken <= 0 || !mainRef.current) return;
+    const explicit = mainRef.current.querySelector<HTMLElement>('[data-scroll-container]');
+    if (explicit) {
+      explicit.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    for (const el of mainRef.current.querySelectorAll<HTMLElement>('*')) {
+      if (el.scrollTop > 0) {
+        el.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      }
+    }
+  }, [scrollToTopToken]);
+
+  return (
+    <div className="album-shell h-dvh safe-inline flex bg-white dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100 overflow-hidden">
+      <Sidebar />
+      <main
+        ref={mainRef}
+        className={`flex-1 flex flex-col min-w-0 h-full ${hasSelection ? 'lg:pb-[env(safe-area-inset-bottom)]' : 'md:pb-[env(safe-area-inset-bottom)]'}`}
+      >
+        <TopBar />
+        <DiskWarning />
+        <AppMainContent />
+        {hasSelection ? <MobileSelectionBar /> : <MobileNav />}
+      </main>
+      <AlbumFileDrop />
+      <UploadFloatingBar />
+      <AppOverlays />
+    </div>
+  );
+};
 
 const MainAlbumGate = () => {
   const catalog = useCatalog();
@@ -57,7 +78,8 @@ const MainAlbumGate = () => {
 
   useEffect(() => {
     if (needsAuth) {
-      sharedSmallThumbCache.clearAll();
+      clearRecentFolders();
+      void sharedSmallThumbCache.clearAll();
       clearAllUploadReceipts();
     }
   }, [needsAuth]);
@@ -93,7 +115,7 @@ const MainAlbumGate = () => {
           }}
         />
       ) : (
-        <NavigationProvider>
+        <NavigationProvider key={catalog.authScope}>
           <SelectionProvider>
             <UploadQueueProvider>
               <OverlayProvider>

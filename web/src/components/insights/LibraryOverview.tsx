@@ -35,7 +35,7 @@ export function LibraryOverview({ all, data, year, onYear, capacity }: {
   const cities = useMemo(() => new Set(data.visits.map(v => v.city)).size, [data]);
   const open = (period: string, location?: string) => {
     const filter = periodFilter(period);
-    if (filter) setToolDialog({ kind: 'visit', label: [location, formatMonthLabel(period)].filter(Boolean).join(' · '), filter: { ...filter, location } });
+    if (filter) setToolDialog({ kind: 'visit', label: [location, formatMonthLabel(period)].filter(Boolean).join(' · '), filter: { ...filter, overviewBucket: period, location } });
   };
   return (
     <div className="space-y-3 @min-[46rem]:space-y-4 tabular-nums">
@@ -66,7 +66,7 @@ export function LibraryOverview({ all, data, year, onYear, capacity }: {
       <div className="grid items-start gap-3 @min-[48rem]:grid-cols-[1.3fr_1fr]">
         <div className="tool-card p-4 sm:p-5">
           <div className="flex items-center flex-wrap justify-between gap-2 mb-2">
-            <h2 className="font-semibold flex gap-2 items-center"><ChartColumn className="text-blue-500 size-5" />每月拍摄</h2>
+            <h2 className="font-semibold flex gap-2 items-center"><ChartColumn className="text-blue-500 size-5" />拍摄月份与估算年代</h2>
             <div className="tool-tabs w-32">
               <button type="button" aria-pressed={!byBytes} onClick={() => setByBytes(false)}>数量</button>
               <button type="button" aria-pressed={byBytes} onClick={() => setByBytes(true)}>大小</button>

@@ -44,6 +44,7 @@ export const AppOverlays: React.FC = () => {
               open filter={nav.baseFilter} folderTrees={catalog.folderTrees}
               defaultVideoQuality={catalog.preferences.defaultVideoQuality}
               onClose={() => ov.setTriageOpen(false)}
+              onOpenTrash={() => { ov.setTriageOpen(false); nav.selectSection('trash'); }}
               onChanged={() => catalog.refreshCatalog('all')}
               onMoveToFolder={sel.moveMediaToFolder}
               onCreateFolderAlbum={catalog.createFolderAlbum}
@@ -102,7 +103,7 @@ export const AppOverlays: React.FC = () => {
                 nav.setTotalCount((c) => Math.max(0, c - 1));
               }}
               onNotify={catalog.showToast}
-              onMoveToFolder={(mediaId, libId, fp) => sel.moveMediaToFolder([mediaId], libId, fp, 'move')}
+              onMoveToFolder={(mediaId, libId, fp) => sel.moveMediaToFolder([mediaId], libId, fp, 'move', true)}
               onSetFolderCover={catalog.setFolderCover}
               onJumpToPerson={nav.jumpToPerson}
               onFindVisualSimilar={(source) => void nav.runSemanticSearch({ source })}
@@ -128,7 +129,7 @@ export const AppOverlays: React.FC = () => {
 
         {ov.settingsTab !== null && (
           <SettingsModal
-            open initialTab={ov.settingsTab} onClose={() => ov.setSettingsTab(null)}
+            open initialTab={ov.settingsTab} startOnMobileIndex={ov.settingsStartOnIndex} onClose={() => ov.setSettingsTab(null)}
             isAdmin={catalog.isAdmin} userRole={catalog.userRole} authStatus={catalog.authStatus}
             libraries={catalog.libraries} folderTrees={catalog.folderTrees} aiStatus={catalog.aiStatus}
             density={nav.density} preferences={catalog.preferences}
@@ -136,6 +137,7 @@ export const AppOverlays: React.FC = () => {
             onUpdatePreferences={catalog.updatePreferences} onDensityChange={nav.setDensity}
             onAiStatusUpdated={catalog.setAiStatus} onLibrariesChanged={() => catalog.refreshCatalog('all')}
             onOpenFolderPrivacy={ov.openFolderPrivacy} onJumpToFolder={nav.selectFolderAlbum}
+            onOpenInbox={() => nav.selectSection('inbox')}
             onFolderTreesUpdated={ov.refreshAfterPrivacyChange}
             onAuthUpdated={(st) => { catalog.setAuthStatus(st); catalog.showToast('安全与成员配置已更新'); }}
             onLogout={() => void ov.handleLogout()}
@@ -215,7 +217,7 @@ export const AppOverlays: React.FC = () => {
                   const res = await api.batchMedia({ mediaIds: trashIds, action: 'trash' });
                   catalog.setStats(res.stats);
                   catalog.refreshCatalog('all', { updated: ['stats'] });
-                  catalog.showToast(`已保留最佳照片，并将 ${trashIds.length} 张移入回收站`);
+                  sel.showTrashUndo(res, `已保留所选照片，并将 ${res.affected} 张移入回收站`);
                 }
                 ov.setCompareItems(null);
                 sel.handleClearSelection();
@@ -228,11 +230,17 @@ export const AppOverlays: React.FC = () => {
                 const res = await api.batchMedia({ mediaIds: [id], action: 'trash' });
                 catalog.setStats(res.stats);
                 catalog.refreshCatalog('all', { updated: ['stats'] });
+                sel.setSelectedIds((prev) => {
+                  if (!prev.has(id)) return prev;
+                  const next = new Set(prev);
+                  next.delete(id);
+                  return next;
+                });
                 ov.setCompareItems((prev) => {
                   const next = prev?.filter((x) => x.id !== id) ?? [];
                   return next.length > 0 ? next : null;
                 });
-                catalog.showToast('已移入回收站');
+                sel.showTrashUndo(res, '已移入回收站');
               } catch (err) {
                 catalog.showToast((err as Error).message || '移入回收站失败');
               }
@@ -244,6 +252,8 @@ export const AppOverlays: React.FC = () => {
                   prev ? prev.map((it) => (it.id === item.id ? { ...it, ...updated } : it)) : null,
                 );
                 sel.emitInlineMutation({ type: 'patch', id: updated.id, patch: { isFavorite: updated.isFavorite } });
+                nav.patchSemanticMedia(updated);
+                // DuplicatesView applies the same patch and reranks immediately.
                 catalog.refreshCatalog('marks', { timeline: false });
               } catch (err) {
                 catalog.showToast((err as Error).message || '更新收藏状态失败');
@@ -275,8 +285,8 @@ export const AppOverlays: React.FC = () => {
       {ov.folderPrivacyTarget && (
         <FolderPrivacyModal
           open target={ov.folderPrivacyTarget} onClose={() => ov.setFolderPrivacyTarget(null)}
-          onUpdated={({ libraries: nextLibraries }) => {
-            ov.refreshAfterPrivacyChange(nextLibraries);
+          onUpdated={({ libraries: nextLibraries, displayOnly }) => {
+            ov.refreshAfterPrivacyChange(nextLibraries, displayOnly);
             catalog.bumpPrivacyRefresh();
           }}
           onNotify={catalog.showToast}

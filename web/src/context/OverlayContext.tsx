@@ -15,7 +15,7 @@ import {
 import { findFolderNode, flattenFolderTrees } from '../lib/folderTree';
 import type { FileDrop } from '../lib/fileDrop';
 import { formatBytes } from '../lib/format';
-import { clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction, transferLaunchFolder } from '../lib/mobileOrganize';
+import { clearRecentFolders, clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction, transferLaunchFolder } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { clearAllUploadReceipts } from '../lib/uploadEngine';
 import type {
@@ -44,6 +44,7 @@ function useOverlayController() {
   const [revealMedia, setRevealMedia] = useState<TimelineRevealRequest | null>(null);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [settingsStartOnIndex, setSettingsStartOnIndex] = useState(false);
   const [folderPrivacyTarget, setFolderPrivacyTarget] = useState<FolderPrivacyTarget | null>(null);
   const [importModal, setImportModal] = useState<{
     defaultTarget: ActiveFolderSelection | null; drop?: FileDrop; files?: File[];
@@ -116,18 +117,20 @@ function useOverlayController() {
       const lib = trees.find((t) => t.libraryId === libraryId);
       const libraryName = lib?.libraryName ?? `图库 #${libraryId}`;
       const found = folderPath ? findFolderNode(trees, libraryId, folderPath) : null;
+      const folder = folderPath ? found?.node : lib;
       setFolderPrivacyTarget({
         libraryId, libraryName, folderPath,
         folderName: !folderPath ? libraryName : (found?.node?.name ?? folderPath.split('/').pop() ?? libraryName),
-        isExcluded: Boolean(folderPath ? found?.node?.isExcluded : lib?.isExcluded),
-        isLocked: Boolean(folderPath ? found?.node?.isLocked : lib?.isLocked),
-        isUnlocked: Boolean(folderPath ? found?.node?.isUnlocked : lib?.isUnlocked),
+        exclusionScope: folder?.exclusionScope ?? (folder?.isExcluded ? 'global' : 'none'),
+        isLocked: Boolean(folder?.isLocked),
+        isUnlocked: Boolean(folder?.isUnlocked),
       });
     };
 
     const clearSensitiveClientState = (fullReset = false) => {
       const { nav: n, sel: s } = latestRef.current;
-      sharedSmallThumbCache.clearAll();
+      void sharedSmallThumbCache.clearAll();
+      clearRecentFolders();
       clearAllUploadReceipts();
       setRevealMedia(null);
       s.clearSelectionAndCaches();
@@ -147,9 +150,16 @@ function useOverlayController() {
       n.resetNavigation(fullReset);
     };
 
-    const refreshAfterPrivacyChange = (nextLibraries: LibraryFolderTree[]) => {
+    const refreshAfterPrivacyChange = (nextLibraries: LibraryFolderTree[], displayOnly = false) => {
+      const { catalog: cat, nav: n, sel: s } = latestRef.current;
+      if (displayOnly) {
+        // Changing only All Photos visibility should not discard pending upload receipts or reset search.
+        if (n.baseFilter.allPhotosView) s.clearSelectionAndCaches();
+        cat.setFolderTrees(nextLibraries);
+        cat.refreshCatalog('allPhotosVisibility', { updated: ['folders'], timeline: n.baseFilter.allPhotosView === true });
+        return;
+      }
       clearSensitiveClientState(false);
-      const { catalog: cat, nav: n } = latestRef.current;
       cat.setFolderTrees(nextLibraries);
       cat.refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
       if (n.section === 'semantic' && n.semanticQuery) void n.runSemanticSearch({ query: n.semanticQuery });
@@ -197,7 +207,10 @@ function useOverlayController() {
           });
         })().catch(() => {}).finally(() => prefetching.delete(key));
       },
-      openSettings: (tab?: SettingsTab) => setSettingsTab(tab ?? (latestRef.current.catalog.isAdmin ? 'ai' : 'appearance')),
+      openSettings: (tab?: SettingsTab) => {
+        setSettingsStartOnIndex(tab === undefined);
+        setSettingsTab(tab ?? (latestRef.current.catalog.isAdmin ? 'ai' : 'appearance'));
+      },
       openFolderPrivacy,
       openImport: (target?: ActiveFolderSelection) => setImportModal({ defaultTarget: target ?? null }),
       openExportSelection: () => {
@@ -246,15 +259,17 @@ function useOverlayController() {
       openShareAlbum: (albumId: number, title: string) =>
         setShareTarget({ shareType: 'album', albumId, defaultTitle: title }),
       requestPurgeSelected: () => setPurgeTarget(Array.from(latestRef.current.sel.selectedIdsRef.current)),
-      handlePurgeConfirm: async (target: number[] | 'all_trashed') => {
+      handlePurgeConfirm: async (target: number[] | 'all_trashed', planId: string) => {
         const { catalog: cat, sel: s } = latestRef.current;
-        const res = await api.purgeMedia({ mediaIds: target, confirm: true });
+        // The preview may have expired because another window changed the trash.
+        // Refresh the grid and counters even when the server rejects this action.
+        const res = await api.purgeMedia({ mediaIds: target, confirm: true, planId })
+          .finally(() => cat.refreshCatalog('all'));
         setPurgeTarget(null);
         s.handleClearSelection();
-        cat.refreshCatalog('all');
         cat.showToast(res.errors.length > 0
           ? `已移入系统废纸篓 ${res.purgedCount} 项，部分异常（共 ${res.errors.length} 项）: ${res.errors[0]}`
-          : `已将 ${res.purgedCount} 个文件移入系统废纸篓，释放 ${formatBytes(res.freedBytes)}`);
+          : `已清理 ${res.purgedCount} 项，移入系统废纸篓 ${formatBytes(res.freedBytes)}`);
       },
       openCompareForIds,
       openCompareSelection: () => void openCompareForIds(Array.from(latestRef.current.sel.selectedIdsRef.current)),
@@ -297,7 +312,9 @@ function useOverlayController() {
           cat.setAuthStatus(res.status);
           setSettingsTab(null);
           cat.showToast('已退出登录');
-        } catch { /* ignore */ }
+        } catch (err) {
+          cat.showToast((err as Error).message || '退出登录失败');
+        }
       },
     };
   }, []);
@@ -363,13 +380,17 @@ function useOverlayController() {
           catalog.showToast('当前账号为只读权限，无法导入系统分享的文件');
           return;
         }
-        if (!files.length) catalog.showToast('未能完整接收分享，请重新分享或直接选择原文件');
+        if (!files.length) {
+          catalog.showToast('未能完整接收分享，请重新分享或直接选择原文件');
+          return;
+        }
         setImportModal({ defaultTarget: null, files });
       });
     }
   }, [catalog.authChecked, catalog.authStatus, catalog.canEdit, catalog.isAdmin, catalog.librariesLoaded, catalog.libraries, catalog.folderTrees, nav, actions]);
 
   useNavHistory({
+    authScope: catalog.authScope,
     section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,
     activeSmartAlbumId: nav.activeSmartAlbumId, activePersonId: nav.activePersonId,
     activeTagPath: nav.activeTagPath, overlayOpen: anyOverlayOpen || nav.mobileMenuOpen,
@@ -442,7 +463,7 @@ function useOverlayController() {
     ...actions,
     lightboxId, setLightboxId, lightboxItems, setLightboxItems,
     lightboxBoundaryEnabled, lightboxInitialCrop, setLightboxInitialCrop, revealMedia,
-    settingsTab, setSettingsTab, folderPrivacyTarget, setFolderPrivacyTarget,
+    settingsTab, setSettingsTab, settingsStartOnIndex, folderPrivacyTarget, setFolderPrivacyTarget,
     importModal, setImportModal, triageOpen, setTriageOpen,
     exportTarget, setExportTarget, shareTarget, setShareTarget,
     purgeTarget, setPurgeTarget, compareItems, setCompareItems,
@@ -453,7 +474,7 @@ function useOverlayController() {
     sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   }), [
     actions, lightboxId, lightboxItems, lightboxBoundaryEnabled, lightboxInitialCrop, revealMedia,
-    settingsTab, folderPrivacyTarget, importModal, triageOpen, exportTarget, shareTarget, purgeTarget,
+    settingsTab, settingsStartOnIndex, folderPrivacyTarget, importModal, triageOpen, exportTarget, shareTarget, purgeTarget,
     compareItems, batchDateState, smartAlbumModalState, folderPickerState, mobileSelectionSheet, toolDialog,
     contextMenu, contextMenuView, sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   ]);

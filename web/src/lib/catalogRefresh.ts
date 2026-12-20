@@ -6,11 +6,13 @@ export type CatalogResource = (typeof metadata)[number] | 'timeline';
 
 const changes = {
   initial: metadata,
+  folderLocked: metadata,
   all: [...metadata, 'timeline'],
   files,
   edited: [...files, 'albums'],
   thumbnails: ['folders', 'memories', 'timeline'],
   marks: ['stats', 'smartAlbums', 'memories', 'timeline'],
+  allPhotosVisibility: ['stats', 'memories', 'timeline'],
   tags: ['stats', 'tags', 'smartAlbums', 'memories', 'timeline'],
   albums: ['stats', 'albums', 'smartAlbums', 'memories', 'timeline'],
   dates: ['folders', 'smartAlbums', 'memories', 'timeline'],

@@ -15,7 +15,9 @@ import {
   recordRecentFolderKey,
   resizePanOffset,
   resolveRecentFolders,
+  resolveSelectionFavoriteAction,
   resolveTriageSwipe,
+  shouldShowTriageGestureHint,
   supportsWebFileShare,
 } from '../src/lib/mobileOrganize';
 import { mediaVideoUrl } from '../src/lib/format';
@@ -329,6 +331,7 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
     db.set('scopeA::2', { scopeKey: 'scopeA', id: 2, mtimeMs: 99, bytes: new Uint8Array([8, 8]) });
 
     cache.setScope('scopeA');
+    cache.setPersistenceAllowed(true); // simulate a loaded public folder tree
     assert.deepEqual(ensuredScopes, ['scopeA']);
 
     cache.requestBatch([
@@ -396,5 +399,55 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
       normalizeUserPreferences({ defaultVideoQuality: '4k' as unknown as 'original' }).defaultVideoQuality,
       'original',
     );
+  });
+
+  it('resolves smart selection favorite toggle and auto-fades triage gesture hint after 2 actions', () => {
+    const loaded = new Map<number, { isFavorite?: boolean }>([
+      [1, { isFavorite: true }],
+      [2, { isFavorite: true }],
+      [3, { isFavorite: false }],
+    ]);
+
+    assert.equal(resolveSelectionFavoriteAction(new Set(), loaded, 'all'), 'favorite');
+    assert.equal(resolveSelectionFavoriteAction(new Set([1, 2]), loaded, 'all'), 'unfavorite');
+    assert.equal(resolveSelectionFavoriteAction(new Set([1, 3]), loaded, 'all'), 'favorite');
+    // Uncached selected ID conservatively falls back to 'favorite' outside favorites view
+    assert.equal(resolveSelectionFavoriteAction(new Set([1, 99]), loaded, 'all'), 'favorite');
+    // Inside favorites view, every item is already favorited even if uncached
+    assert.equal(resolveSelectionFavoriteAction(new Set([99]), loaded, 'favorites'), 'unfavorite');
+
+    assert.equal(shouldShowTriageGestureHint(0), true);
+    assert.equal(shouldShowTriageGestureHint(1), true);
+    assert.equal(shouldShowTriageGestureHint(2), false);
+    assert.equal(shouldShowTriageGestureHint(5), false);
+  });
+
+  it('guards iOS Safari theme-color, anti-zoom CSS, bottom safe-area ownership, and grouped mobile settings', () => {
+    const indexHtml = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    assert.match(indexHtml, /name="color-scheme"\s+content="light dark"/);
+    assert.match(indexHtml, /name="theme-color"\s+content="#ffffff"\s+media="\(prefers-color-scheme:\s*light\)"/);
+    assert.match(indexHtml, /name="theme-color"\s+content="#0f1115"\s+media="\(prefers-color-scheme:\s*dark\)"/);
+
+    const indexCss = fs.readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+    assert.match(indexCss, /@media \(hover: none\) and \(pointer: coarse\)/);
+    assert.ok(indexCss.includes('font-size: max(16px, 1em);'));
+
+    const mainAppSrc = fs.readFileSync(new URL('../src/MainAlbumApp.tsx', import.meta.url), 'utf8');
+    assert.ok(mainAppSrc.includes("hasSelection ? 'lg:pb-[env(safe-area-inset-bottom)]' : 'md:pb-[env(safe-area-inset-bottom)]'"));
+    assert.ok(mainAppSrc.includes('line-clamp-2 break-words'));
+
+    const mobileNavSrc = fs.readFileSync(new URL('../src/components/MobileNav.tsx', import.meta.url), 'utf8');
+    assert.ok(mobileNavSrc.includes('pb-[env(safe-area-inset-bottom)]'));
+    assert.ok(mobileNavSrc.includes('backdrop-blur-md'));
+
+    const mobileSelectionSrc = fs.readFileSync(new URL('../src/components/MobileSelectionBar.tsx', import.meta.url), 'utf8');
+    assert.ok(mobileSelectionSrc.includes('pb-[env(safe-area-inset-bottom)]'));
+    assert.ok(mobileSelectionSrc.includes('backdrop-blur-md'));
+    assert.ok(mobileSelectionSrc.includes('resolveSelectionFavoriteAction'));
+
+    const settingsSrc = fs.readFileSync(new URL('../src/components/SettingsModal.tsx', import.meta.url), 'utf8');
+    assert.ok(settingsSrc.includes('aria-label="设置分组列表"'));
+    assert.ok(settingsSrc.includes('setMobileShowIndex(true)'));
+    assert.ok(settingsSrc.includes('startOnMobileIndex'));
   });
 });

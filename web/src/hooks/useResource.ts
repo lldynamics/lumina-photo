@@ -24,8 +24,10 @@ export function useResource<T>(key: string | null, read: (signal: AbortSignal) =
 }
 
 export function useRefreshOnReturn(reload: () => void, interval?: number) {
+  const current = useRef(reload);
+  current.current = reload;
   useEffect(() => {
-    const refresh = () => { if (document.visibilityState === 'visible') reload(); };
+    const refresh = () => { if (document.visibilityState === 'visible') current.current(); };
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('online', refresh);
     const timer = interval ? window.setInterval(refresh, interval) : undefined;
@@ -34,5 +36,5 @@ export function useRefreshOnReturn(reload: () => void, interval?: number) {
       window.removeEventListener('online', refresh);
       window.clearInterval(timer);
     };
-  }, [reload, interval]);
+  }, [interval]);
 }

@@ -82,14 +82,15 @@ export const SidebarTagTree: React.FC = React.memo(() => {
             }`}
           >
             <button
-              type="button"
+              type="button" disabled={!hasChildren} aria-hidden={!hasChildren}
+              aria-label={`${isExpanded ? '收起' : '展开'} ${node.segment}`} aria-expanded={isExpanded}
               className={`p-0.5 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-700 ${hasChildren ? 'opacity-80' : 'opacity-0 pointer-events-none'}`}
               onClick={(e) => { e.stopPropagation(); toggleExpand(node.fullPath); }}
             >
               {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             </button>
             <Tag className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            <span className="truncate flex-1">{node.segment}</span>
+            <button type="button" className="truncate flex-1 text-left" aria-current={isSelected ? 'page' : undefined}>{node.segment}</button>
             {node.tag && node.tag.itemCount > 0 && (
               <span className="text-[11px] text-zinc-400 tabular-nums mr-1">{node.tag.itemCount}</span>
             )}

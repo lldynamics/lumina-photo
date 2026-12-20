@@ -9,7 +9,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
   folderTrees: LibraryFolderTree[];
   onOpenFolderPrivacy: (libraryId: number, folderPath: string) => void;
   onJumpToFolder: (libraryId: number, folderPath: string) => void;
-  onTreesUpdated: (libraries: LibraryFolderTree[]) => void;
+  onTreesUpdated: (libraries: LibraryFolderTree[], displayOnly?: boolean) => void;
   onNotify: (msg: string) => void;
   refreshNonce?: number;
 }> = ({ folderTrees, onOpenFolderPrivacy, onJumpToFolder, onTreesUpdated, onNotify, refreshNonce = 0 }) => {
@@ -24,7 +24,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
       key: formatFolderKey(lib.libraryId, ''), libraryId: lib.libraryId, folderPath: '', label: `${lib.libraryName}（整个图库根目录）`,
     })),
     ...flattenFolderTrees(folderTrees).filter((f) => f.folderPath).map((f) => ({
-      key: formatFolderKey(f.libraryId, f.folderPath), libraryId: f.libraryId, folderPath: f.folderPath, label: f.label,
+      key: formatFolderKey(f.libraryId, f.folderPath), libraryId: f.libraryId, folderPath: f.folderPath, label: `${f.libraryName} / ${f.folderPath}`,
     })),
   ], [folderTrees]);
 
@@ -50,7 +50,8 @@ export const FolderPrivacySettingsPanel: React.FC<{
   };
 
   const lockedCount = rules.filter((r) => r.isLocked).length;
-  const excludedOnlyCount = rules.filter((r) => r.isExcluded && !r.isLocked).length;
+  const excludedCount = rules.filter((r) => r.isExcluded && !r.isLocked).length;
+  const allPhotosOnlyCount = rules.filter((r) => r.exclusionScope === 'allPhotos' && !r.isLocked).length;
 
   return (
     <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
@@ -60,7 +61,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
             <ShieldCheck className="w-4 h-4 text-amber-500" />加密隐私文件夹与排除显示管理
           </div>
           <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-            已配置 {lockedCount} 个加密文件夹、{excludedOnlyCount} 个排除显示文件夹
+            加密 {lockedCount} · 仅在「全部照片」隐藏 {allPhotosOnlyCount} · 全局排除 {excludedCount}
             {unlockedCount > 0 ? ` · 当前会话已解锁 ${unlockedCount} 个` : ''}
           </p>
         </div>
@@ -114,7 +115,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
           <EmptyState
             compact className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800"
             title="暂未设置任何加密文件夹或排除显示目录"
-            subtitle="可将隐私目录设为独立密码锁，或将杂图/工作截图目录排除在全部照片和搜索之外"
+            subtitle="可仅在「全部照片」隐藏工作截图，保留搜索结果，也可设置全局排除或独立密码。"
           />
         ) : (
           <div className="divide-y divide-zinc-200 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
@@ -140,6 +141,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
                         </span>
                       )}
                       {rule.isExcluded && <span className="px-2 py-0.5 rounded-full bg-zinc-200/80 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 font-medium">从全部相册与搜索排除</span>}
+                      {rule.exclusionScope === 'allPhotos' && <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 font-medium">仅在「全部照片」中隐藏</span>}
                     </div>
                   </div>
 
@@ -156,16 +158,18 @@ export const FolderPrivacySettingsPanel: React.FC<{
                         上锁
                       </button>
                     )}
-                    {rule.isExcluded && !rule.isLocked && (
+                    {(rule.isExcluded || rule.exclusionScope === 'allPhotos') && !rule.isLocked && (
                       <button
                         type="button" disabled={busyKey === rKey}
                         onClick={() => void runBusy(rKey, async () => {
-                          const res = await api.updateFolderPrivacyRule({ libraryId: rule.libraryId, folderPath: rule.folderPath, isExcluded: false });
-                          setRules(res.rules); setUnlockedCount(res.unlockedCount); onTreesUpdated(res.libraries); onNotify('已取消排除显示');
+                          const res = await api.updateFolderPrivacyRule({ libraryId: rule.libraryId, folderPath: rule.folderPath, exclusionScope: 'none' });
+                          setRules(res.rules); setUnlockedCount(res.unlockedCount);
+                          onTreesUpdated(res.libraries, rule.exclusionScope === 'allPhotos');
+                          onNotify('已取消排除显示');
                         }, '更新失败')}
                         className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 disabled:opacity-50"
                       >
-                        取消排除
+                        {rule.exclusionScope === 'allPhotos' ? '取消隐藏' : '取消排除'}
                       </button>
                     )}
                     <button type="button" onClick={() => onOpenFolderPrivacy(rule.libraryId, rule.folderPath)} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-amber-400 font-medium">

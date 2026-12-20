@@ -1,10 +1,12 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TimelineInlineMutation } from '../components/VirtualTimeline';
 import { api, buildFilterQuery } from '../lib/api';
+import { createBatchLock } from '../lib/batchActions';
 import { batchCatalogChange } from '../lib/catalogRefresh';
+import { flattenFolderTrees } from '../lib/folderTree';
 import { formatTrashRestoreResult } from '../lib/format';
 import { completeSelectionRange, recordRecentFolderKey, type SelectionOrderLoader } from '../lib/mobileOrganize';
-import type { BatchActionResult, BatchActionType, MediaItem } from '../lib/types';
+import type { BatchActionResult, BatchActionType, DuplicateReview, MediaItem } from '../lib/types';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
 import { useNavigation } from './NavigationContext';
@@ -42,49 +44,61 @@ function useSelectionActionsController(deps: {
   latestRef.current = { catalog, nav };
   const orderLoader = useRef<SelectionOrderLoader | undefined>(undefined);
   const rangeRequest = useRef<AbortController | null>(null);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useLayoutEffect(() => () => rangeRequest.current?.abort(), [buildFilterQuery(nav.baseFilter), nav.section]);
 
   return useMemo(() => {
-    const withBatchLock = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
-      if (deps.batchBusyRef.current) return undefined;
-      deps.batchBusyRef.current = true;
-      deps.setBatchBusy(true);
-      try {
-        return await fn();
-      } finally {
-        deps.batchBusyRef.current = false;
-        deps.setBatchBusy(false);
-      }
+    const withBatchLock = createBatchLock(deps.batchBusyRef, deps.setBatchBusy);
+
+    const clearIfUnchanged = (selection: Set<number>) => {
+      if (selection !== deps.selectedIdsRef.current) return;
+      deps.setSelectedIds(cur => cur === selection ? new Set() : cur);
+      deps.setMobileSelectMode(false);
     };
 
-    const showTrashRestoreResult = (result: BatchActionResult) => {
+    const showTrashRestoreResult = (result: BatchActionResult, selection = deps.selectedIdsRef.current) => {
       if (result.restoreIssues?.length) {
         const restored = new Set(result.restoredIds);
-        deps.setSelectedIds((cur) => new Set([...cur].filter((id) => !restored.has(id))));
+        deps.setSelectedIds(cur => cur === selection ? new Set([...cur].filter(id => !restored.has(id))) : cur);
       } else {
-        deps.setSelectedIds(new Set());
-        deps.setMobileSelectMode(false);
+        clearIfUnchanged(selection);
       }
       latestRef.current.catalog.showToast(formatTrashRestoreResult(result));
     };
 
     const showTrashUndo = (result: BatchActionResult, message: string) => {
-      const { catalog: cat } = latestRef.current;
+      const { catalog: cat, nav: atTrash } = latestRef.current;
       const receipt = result.trashUndo;
       if (!receipt?.mediaIds.length) {
         cat.showToast(result.affected ? message : '没有新的项目移入回收站');
         return;
       }
+      if (atTrash.section === 'semantic') atTrash.removeSemanticMedia(receipt.mediaIds);
+      let requested = false;
       cat.showToast(message, {
         action: { label: '撤销', onClick: () => {
+          if (requested || !mounted.current) return;
+          requested = true;
           void withBatchLock(async () => {
+            if (!mounted.current) return;
             try {
               const restored = await api.undoTrash(receipt);
+              if (!mounted.current) return;
               cat.setStats(restored.stats);
               cat.refreshCatalog('all', { updated: ['stats'] });
+              const current = latestRef.current.nav;
+              if (current.section === 'semantic' && atTrash.section === 'semantic' &&
+                  current.semanticQuery === atTrash.semanticQuery && current.semanticSourceItem?.id === atTrash.semanticSourceItem?.id) {
+                void current.runSemanticSearch(current.semanticSourceItem
+                  ? { source: current.semanticSourceItem } : { query: current.semanticQuery });
+              }
               cat.showToast(formatTrashRestoreResult(restored));
-            } catch (err) { cat.showToast((err as Error).message || '撤销失败'); }
-          });
+            } catch (err) { if (mounted.current) cat.showToast((err as Error).message || '撤销失败'); }
+          }, true);
         } },
       });
     };
@@ -96,13 +110,11 @@ function useSelectionActionsController(deps: {
       await withBatchLock(async () => {
         const { catalog: cat } = latestRef.current;
         try {
+          const selection = deps.selectedIdsRef.current;
           const res = await api.batchMedia({ mediaIds: ids, action, ...extra });
           cat.setStats(res.stats);
-          if (action === 'restore') showTrashRestoreResult(res);
-          else {
-            deps.setSelectedIds(new Set());
-            deps.setMobileSelectMode(false);
-          }
+          if (action === 'restore') showTrashRestoreResult(res, selection);
+          else clearIfUnchanged(selection);
           cat.refreshCatalog(batchCatalogChange(action), { updated: ['stats'] });
           const msg = BATCH_TOAST[action]?.(ids.length, res.affected, extra);
           if (msg) {
@@ -118,6 +130,7 @@ function useSelectionActionsController(deps: {
     const moveMediaToFolderInner = async (
       mediaIds: number[], targetLibraryId: number, targetFolderPath: string,
       mode: 'move' | 'copy' = 'move', rethrowOnError = false,
+      selection = deps.selectedIdsRef.current,
     ) => {
       const { catalog: cat } = latestRef.current;
       try {
@@ -127,23 +140,27 @@ function useSelectionActionsController(deps: {
         cat.refreshCatalog('all', { updated: ['folders', 'stats'] });
         const destLabel = targetFolderPath || '图库根目录';
         const okCount = mode === 'move' ? res.movedCount : res.copiedCount;
-        if (okCount > 0) recordRecentFolderKey(targetLibraryId, targetFolderPath);
+        if (okCount > 0) {
+          const dest = flattenFolderTrees(res.libraries).find(f =>
+            f.libraryId === targetLibraryId && f.folderPath === targetFolderPath);
+          if (dest && !dest.isEffectiveLocked && !dest.isLockedSealed) {
+            recordRecentFolderKey(targetLibraryId, targetFolderPath);
+          }
+        }
         const verb = mode === 'move' ? '移动到' : '复制到';
         if (res.errors?.length) {
           const moreErrors = res.errors.length > 1 ? `（另有 ${res.errors.length - 1} 项失败）` : '';
           if (okCount === 0) {
             const errMsg = `未能${verb}「${destLabel}」：${res.errors[0]}${moreErrors}`;
-            cat.showToast(errMsg);
             if (rethrowOnError) throw new Error(errMsg);
+            cat.showToast(errMsg);
             return;
           }
-          deps.setSelectedIds(new Set());
-          deps.setMobileSelectMode(false);
+          clearIfUnchanged(selection);
           cat.showToast(`已将 ${okCount} 项${verb}「${destLabel}」，${res.errors.length} 项失败：${res.errors[0]}${moreErrors}`);
           return;
         }
-        deps.setSelectedIds(new Set());
-        deps.setMobileSelectMode(false);
+        clearIfUnchanged(selection);
         cat.showToast(
           mode === 'move' ? `已将 ${res.movedCount} 项移动到「${destLabel}」` : `已复制 ${res.copiedCount} 项到「${destLabel}」`,
         );
@@ -158,6 +175,7 @@ function useSelectionActionsController(deps: {
       mode: 'move' | 'copy' = 'move', rethrowOnError = false,
     ) => {
       if (mediaIds.length === 0) return;
+      if (deps.batchBusyRef.current && rethrowOnError) throw new Error('上一次批量操作尚未完成');
       await withBatchLock(() => moveMediaToFolderInner(mediaIds, targetLibraryId, targetFolderPath, mode, rethrowOnError));
     };
 
@@ -229,6 +247,7 @@ function useSelectionActionsController(deps: {
         deps.loadedItemMapRef.current = new Map(items.map((it) => [it.id, it]));
       },
       showTrashRestoreResult,
+      showTrashUndo,
       runBatchOnIds,
       handleBatchAction: (action: BatchActionType, extra?: { rating?: number; albumId?: number; tagPath?: string }) =>
         runBatchOnIds(Array.from(deps.selectedIdsRef.current), action, extra),
@@ -239,15 +258,19 @@ function useSelectionActionsController(deps: {
         await withBatchLock(async () => {
           const { catalog: cat } = latestRef.current;
           try {
+            const selection = deps.selectedIdsRef.current;
+            if (!selection.size) return;
             const created = await api.createFolderAlbum(libId, parentPath, newName);
             cat.setFolderTrees(created.libraries);
-            await moveMediaToFolderInner(Array.from(deps.selectedIdsRef.current), created.libraryId, created.folderPath, mode);
+            await moveMediaToFolderInner([...selection], created.libraryId, created.folderPath, mode, false, selection);
           } catch (err) { cat.showToast((err as Error).message || '新建并移动失败'); }
         });
       },
       deleteFolderAlbum: async (libraryId: number, folderPath: string) => {
-        const { catalog: cat, nav: cur } = latestRef.current;
+        const { catalog: cat } = latestRef.current;
+        const selection = deps.selectedIdsRef.current;
         const resetActiveIfMatches = () => {
+          const cur = latestRef.current.nav;
           if (cur.section === 'folderAlbum' && cur.activeFolder?.libraryId === libraryId &&
             (cur.activeFolder.folderPath === folderPath || cur.activeFolder.folderPath.startsWith(`${folderPath}/`))) {
             cur.setActiveFolder({ libraryId, folderPath: '' });
@@ -270,7 +293,7 @@ function useSelectionActionsController(deps: {
               const res = await api.deleteFolderAlbum(libraryId, folderPath, 'trash_contents');
               cat.setFolderTrees(res.libraries);
               cat.setStats(res.stats);
-              deps.setSelectedIds(new Set());
+              clearIfUnchanged(selection);
               cat.refreshCatalog('all', { updated: ['folders', 'stats'] });
               resetActiveIfMatches();
               cat.showToast(`已将 ${res.trashedMediaCount} 项移入回收站`);
@@ -282,18 +305,18 @@ function useSelectionActionsController(deps: {
         await withBatchLock(async () => {
           const { catalog: cat } = latestRef.current;
           try {
+            const selection = deps.selectedIdsRef.current;
             cat.setAlbums((await api.addAlbumMedia(albumId, mediaIds)).albums);
-            deps.setSelectedIds(new Set());
-            deps.setMobileSelectMode(false);
+            clearIfUnchanged(selection);
             cat.refreshCatalog('albums', { updated: ['albums'] });
             cat.showToast(`已将 ${mediaIds.length} 项加入精选集`);
           } catch (err) { cat.showToast((err as Error).message); }
         });
       },
-      trashMediaIds: async (ids: number[], toastMessage: string) => {
+      trashMediaIds: async (ids: number[], toastMessage: string, groups?: DuplicateReview[]) => {
         const { catalog: cat } = latestRef.current;
         try {
-          const res = await api.batchMedia({ mediaIds: ids, action: 'trash' });
+          const res = groups ? await api.trashDuplicates(ids,groups) : await api.batchMedia({ mediaIds: ids, action: 'trash' });
           cat.setStats(res.stats);
           cat.refreshCatalog('all', { updated: ['stats'] });
           showTrashUndo(res,res.affected === ids.length ? toastMessage : `已将 ${res.affected} 项移入回收站`);
@@ -303,10 +326,11 @@ function useSelectionActionsController(deps: {
         await withBatchLock(async () => {
           const { catalog: cat } = latestRef.current;
           try {
+            const selection = deps.selectedIdsRef.current;
             const res = await api.batchMedia({ mediaIds: 'all_trashed', action: 'restore' });
             cat.setStats(res.stats);
             cat.refreshCatalog('all', { updated: ['stats'] });
-            showTrashRestoreResult(res);
+            showTrashRestoreResult(res, selection);
           } catch (err) {
             cat.showToast((err as Error).message || '恢复回收站失败');
           }
@@ -368,6 +392,7 @@ export const SelectionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   ]);
 
   useEffect(() => {
+    if (nav.section !== 'semantic') return;
     if (nav.semanticLoading) {
       setSelectedIds(new Set());
       setMobileSelectMode(false);
@@ -378,7 +403,7 @@ export const SelectionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       loadedItemMapRef.current = new Map(nav.semanticResult.items.map(({ media }) => [media.id, media]));
       orderedIdsRef.current = nav.semanticResult.items.map(({ media }) => media.id);
     }
-  }, [nav.semanticLoading, nav.semanticResult]);
+  }, [nav.section, nav.semanticLoading, nav.semanticResult]);
 
   const actions = useSelectionActionsController({
     selectedIdsRef, lastClickedIdRef, loadedItemMapRef, orderedIdsRef, mutationSeqRef, batchBusyRef,

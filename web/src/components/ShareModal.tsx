@@ -86,11 +86,11 @@ export const ShareModal: React.FC<{
 
   return (
     <ModalShell
-      open={open} onClose={onClose} onEscape={() => { if (!act.busy) onClose(); }}
+      open={open} onClose={onClose} disableClose={act.busy} onEscape={onClose}
       ariaLabel="分享相册" title="分享链接与二维码" icon={<Share2 className="w-5 h-5 text-indigo-500" />} maxWidthClass="max-w-lg"
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-5">
-        {authStatus && !authStatus.hasPasscode && (
+        {isGlobalAdmin && authStatus && !authStatus.hasPasscode && (
           <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-950/30 p-3 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
               <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
@@ -193,8 +193,15 @@ export const ShareModal: React.FC<{
                       {copiedKey === `share-${s.id}` ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Link2 className="w-3.5 h-3.5" />}
                     </button>
                     <button
-                      type="button" title="撤销分享"
-                      onClick={() => void act.run(async () => { await api.deleteShare(s.id); await loadExisting(); }, '撤销分享失败')}
+                      type="button" title="撤销分享" disabled={act.busy}
+                      onClick={() => {
+                        if (!confirm(`确定撤销分享「${s.title}」？原有链接和二维码将立即失效。`)) return;
+                        void act.run(async () => {
+                          await api.deleteShare(s.id);
+                          setCreatedShare((current) => current?.id === s.id ? null : current);
+                          setShares((current) => current.filter((share) => share.id !== s.id));
+                        }, '撤销分享失败');
+                      }}
                       className="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-950/60 text-zinc-400 hover:text-red-500"
                     >
                       <Trash2 className="w-3.5 h-3.5" />

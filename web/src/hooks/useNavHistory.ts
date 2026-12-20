@@ -1,8 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useReducer, useRef } from 'react';
 import type { ActiveFolderSelection, NavSection } from '../lib/types';
 
 interface NavHistoryState {
   luminaNav: true;
+  authScope: string;
   entryId: number;
   section: NavSection;
   activeFolder: ActiveFolderSelection | null;
@@ -14,6 +15,7 @@ interface NavHistoryState {
 }
 
 interface UseNavHistoryParams {
+  authScope: string;
   section: NavSection;
   activeFolder: ActiveFolderSelection | null;
   activeAlbumId: number | null;
@@ -35,6 +37,7 @@ interface UseNavHistoryParams {
 }
 
 export function useNavHistory({
+  authScope,
   section,
   activeFolder,
   activeAlbumId,
@@ -46,7 +49,8 @@ export function useNavHistory({
   onRestoreState,
 }: UseNavHistoryParams): void {
   const suppressPushRef = useRef(false);
-  const closingOverlayBackRef = useRef(false);
+  const closingOverlayBackRef = useRef<number | null>(null);
+  const [historyRevision, syncHistory] = useReducer((value: number) => value + 1, 0);
   // True only when this session pushed an overlay sentinel directly above the current base nav entry.
   const pushedOverlaySentinelRef = useRef(false);
   const initialEntryId = (() => {
@@ -62,6 +66,9 @@ export function useNavHistory({
   onEntryChangeRef.current = onEntryChange;
 
   useEffect(() => {
+    // history.back() is asynchronous. Reconcile the latest destination only
+    // after the overlay's base entry has actually become current.
+    if (closingOverlayBackRef.current !== null) return;
     const cur = window.history.state as Partial<NavHistoryState> | null;
     const sameNavContext = Boolean(
       cur?.luminaNav &&
@@ -81,6 +88,7 @@ export function useNavHistory({
       currentEntryIdRef.current = activeId;
       lastStateRef.current = {
         luminaNav: true,
+        authScope,
         entryId: activeId,
         section,
         activeFolder,
@@ -93,11 +101,12 @@ export function useNavHistory({
       return;
     }
 
-    if (!cur?.luminaNav) {
+    if (!cur?.luminaNav || cur.authScope !== authScope) {
       const entryId = nextEntryIdRef.current++;
       currentEntryIdRef.current = entryId;
       const baseState: NavHistoryState = {
         luminaNav: true,
+        authScope,
         entryId,
         section,
         activeFolder,
@@ -124,11 +133,13 @@ export function useNavHistory({
     const baseEntryId =
       typeof cur.entryId === 'number' ? cur.entryId : currentEntryIdRef.current;
     const curOverlayOpen = Boolean(cur.overlayOpen);
+    if (sameNavContext && !lastStateRef.current) onEntryChangeRef.current?.(baseEntryId, false);
 
     if (sameNavContext && curOverlayOpen === overlayOpen) {
       currentEntryIdRef.current = baseEntryId;
       lastStateRef.current = {
         luminaNav: true,
+        authScope,
         entryId: baseEntryId,
         section,
         activeFolder,
@@ -145,6 +156,7 @@ export function useNavHistory({
     if (sameNavContext && curOverlayOpen && !overlayOpen) {
       const nextState: NavHistoryState = {
         luminaNav: true,
+        authScope,
         entryId: baseEntryId,
         section,
         activeFolder,
@@ -159,7 +171,7 @@ export function useNavHistory({
       const canPopSentinel = pushedOverlaySentinelRef.current;
       pushedOverlaySentinelRef.current = false;
       if (canPopSentinel && window.history.length > 1) {
-        closingOverlayBackRef.current = true;
+        closingOverlayBackRef.current = baseEntryId;
         window.history.back();
       } else {
         window.history.replaceState(nextState, '');
@@ -171,6 +183,7 @@ export function useNavHistory({
     currentEntryIdRef.current = entryId;
     const nextState: NavHistoryState = {
       luminaNav: true,
+      authScope,
       entryId,
       section,
       activeFolder,
@@ -221,27 +234,27 @@ export function useNavHistory({
     activePersonId,
     activeTagPath,
     overlayOpen,
+    authScope,
+    historyRevision,
   ]);
 
   useEffect(() => {
     const onPopState = (ev: PopStateEvent) => {
       pushedOverlaySentinelRef.current = false;
-      if (closingOverlayBackRef.current) {
-        closingOverlayBackRef.current = false;
-        const stAfterBack = ev.state as Partial<NavHistoryState> | null;
-        if (stAfterBack?.luminaNav) {
-          lastStateRef.current = {
-            ...(stAfterBack as NavHistoryState),
-            overlayOpen: false,
-          };
-          if (typeof stAfterBack.entryId === 'number') {
-            currentEntryIdRef.current = stAfterBack.entryId;
-          }
-        }
-        return;
-      }
+      const closingEntry = closingOverlayBackRef.current;
+      closingOverlayBackRef.current = null;
       const st = ev.state as Partial<NavHistoryState> | null;
       if (!st?.luminaNav) return;
+      if (st.authScope !== authScope) {
+        if (lastStateRef.current) window.history.replaceState(lastStateRef.current, '');
+        return;
+      }
+      if (closingEntry !== null && st.entryId === closingEntry && !st.overlayOpen) {
+        lastStateRef.current = st as NavHistoryState;
+        currentEntryIdRef.current = closingEntry;
+        syncHistory();
+        return;
+      }
       const prev = lastStateRef.current;
       const targetSection = st.section ?? prev?.section ?? 'all';
       const targetFolder = st.activeFolder ?? null;
@@ -255,6 +268,7 @@ export function useNavHistory({
       if (targetOverlayOpen && !prev?.overlayOpen) {
         const cleaned: NavHistoryState = {
           luminaNav: true,
+          authScope,
           entryId: typeof st.entryId === 'number' ? st.entryId : currentEntryIdRef.current,
           section: targetSection,
           activeFolder: targetFolder,
@@ -301,5 +315,5 @@ export function useNavHistory({
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [authScope]);
 }

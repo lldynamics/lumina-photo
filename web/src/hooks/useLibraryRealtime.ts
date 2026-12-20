@@ -1,4 +1,5 @@
-import { galleryReadUrl } from '../lib/gallerySession';
+import { clearSessionProof, galleryReadUrl, sessionProof, watchSessionProof } from '../lib/gallerySession';
+import { clearRecentFolders, clearSharedTargetCache } from '../lib/mobileOrganize';
 import { ResourceRefresh } from '../lib/resourceRefresh';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { clearAllUploadReceipts } from '../lib/uploadEngine';
@@ -48,6 +49,11 @@ function hasAnyUnlockedLockedFolder(trees: LibraryFolderTree[]): boolean {
   return false;
 }
 
+function authScope(status: AuthStatusResponse | null): string {
+  const user = status?.currentUser;
+  return JSON.stringify([user?.id, user?.role, user?.allowedLibraryIds?.slice().sort((a, b) => a - b)]);
+}
+
 export function useLibraryRealtime(onDataReload: () => void) {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -56,6 +62,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [librariesLoaded, setLibrariesLoaded] = useState(false);
   const [folderTrees, setFolderTrees] = useState<LibraryFolderTree[]>([]);
+  const [folderScope, setFolderScope] = useState<string | null>(null);
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [albums, setAlbums] = useState<AlbumNode[]>([]);
   const [smartAlbums, setSmartAlbums] = useState<SmartAlbum[]>([]);
@@ -73,9 +80,9 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const scanEvent = useRef(0);
   const aiEvent = useRef(0);
   const checked = authChecked && authStatus !== null && (!authStatus.authRequired || authStatus.authenticated);
-  const user = authStatus?.currentUser;
-  const scope = JSON.stringify([user?.id, user?.role, user?.allowedLibraryIds]);
-  const previousScope = useRef(scope);
+  const scope = authScope(authStatus);
+  const previousScope = useRef<string | null>(null);
+  const changingAccess = useRef(false);
   const checkedInitialUploadScope = useRef(false);
   useEffect(() => () => requests.cancelAll(), [requests]);
 
@@ -83,8 +90,12 @@ export function useLibraryRealtime(onDataReload: () => void) {
   onDataReloadRef.current = onDataReload;
 
   const checkAuthStatus = useCallback(async () => {
+    const proof = sessionProof();
     try {
       const st = await api.getAuthStatus();
+      if (st.authRequired && !st.authenticated && proof === sessionProof()) {
+        clearSessionProof();
+      }
       setAuthStatus(st);
       setAuthError(null);
       setAuthChecked(true);
@@ -121,6 +132,8 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setLibraries([]);
     setLibrariesLoaded(false);
     setFolderTrees([]);
+    setFolderScope(null);
+    sharedSmallThumbCache.setPersistenceAllowed(false);
     setStats(null);
     setAlbums([]);
     setSmartAlbums([]);
@@ -132,29 +145,79 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setAiStatus(null);
   }, [requests]);
 
-  const loseAccess = useCallback((status?: AuthStatusResponse) => {
-    sharedSmallThumbCache.clearAll();
+  const loseAccess = useCallback((status?: AuthStatusResponse, expectedProof?: string | null) => {
+    if (expectedProof === undefined || expectedProof === sessionProof()) {
+      clearSessionProof();
+    }
+    clearRecentFolders();
+    void clearSharedTargetCache();
+    void sharedSmallThumbCache.clearAll();
     clearAllUploadReceipts();
     resetRealtimeState();
-    setAuthStatus(prev => status ?? (prev ? { ...prev, authenticated: false, authRequired: true } : {
+    setAuthStatus(prev => status ?? (prev ? { ...prev, authenticated: false, authRequired: true, currentUser: null } : {
       authRequired: true, authenticated: false, hasPasscode: true, isLoopback: false,
       requireOnLoopback: false, envManaged: false,
     }));
   }, [resetRealtimeState]);
 
-  const onRefreshError = useCallback((error: unknown) => {
-    if (error instanceof ApiHttpError && error.status === 401) loseAccess();
-  }, [loseAccess]);
+  const makeRefreshErrorHandler = useCallback(
+    (proofAtStart: string | null) => (error: unknown) => {
+      if (error instanceof ApiHttpError && error.status === 401 && proofAtStart === sessionProof()) {
+        loseAccess(undefined, proofAtStart);
+      }
+    },
+    [loseAccess],
+  );
+
+  const transitionToAuthenticatedScope = useCallback((status: AuthStatusResponse) => {
+    resetRealtimeState();
+    clearRecentFolders();
+    clearAllUploadReceipts();
+    void clearSharedTargetCache();
+    sharedSmallThumbCache.setScope(authScope(status));
+    setAuthStatus(status);
+  }, [resetRealtimeState]);
+
+  const handleSseAccessChanged = useCallback(
+    (isClosed: () => boolean, reconnect: () => void) => {
+      if (isClosed() || changingAccess.current) return;
+      const proof = sessionProof();
+      void api
+        .getAuthStatus()
+        .then((status) => {
+          if (isClosed() || changingAccess.current || proof !== sessionProof()) return;
+          if (!status.authenticated) {
+            loseAccess(status, proof);
+            return;
+          }
+          if (authScope(status) === scope) {
+            setAuthStatus(status);
+            reconnect();
+            return;
+          }
+          transitionToAuthenticatedScope(status);
+        })
+        .catch(() => {
+          if (!isClosed() && !changingAccess.current) reconnect();
+        });
+    },
+    [loseAccess, scope, transitionToAuthenticatedScope],
+  );
 
   const verifyAuthAndMaybeRetry = useCallback(
     (isClosed: () => boolean, scheduleRetry: () => void) => {
       if (isClosed()) return;
+      const proof = sessionProof();
       void api
         .getAuthStatus()
         .then((status) => {
-          if (isClosed()) return;
+          if (isClosed() || changingAccess.current || proof !== sessionProof()) return;
           if (!status.authenticated) {
-            loseAccess(status);
+            loseAccess(status, proof);
+            return;
+          }
+          if (authScope(status) !== scope) {
+            transitionToAuthenticatedScope(status);
             return;
           }
           scheduleRetry();
@@ -163,17 +226,24 @@ export function useLibraryRealtime(onDataReload: () => void) {
           if (!isClosed()) scheduleRetry();
         });
     },
-    [loseAccess],
+    [loseAccess, scope, transitionToAuthenticatedScope],
   );
 
-  const onAccessChanged = useCallback(() => {
-    requests.cancelAll();
-    sharedSmallThumbCache.clearAll();
-    clearAllUploadReceipts();
-    window.location.reload();
-  }, [requests]);
+  useEffect(() => {
+    if (!checked) return;
+    let disposed = false;
+    const reconnect = () => {
+      systemReconnectRef.current?.(true);
+      aiReconnectRef.current?.(true);
+    };
+    const stop = watchSessionProof(reconnect, () => {
+      verifyAuthAndMaybeRetry(() => disposed, reconnect);
+    });
+    return () => { disposed = true; stop(); };
+  }, [checked, loseAccess, verifyAuthAndMaybeRetry]);
 
   const refreshResource = useCallback((resource: CatalogResource) => {
+    const onRefreshError = makeRefreshErrorHandler(sessionProof());
     switch (resource) {
       case 'stats': {
         const scanAtStart = scanEvent.current;
@@ -190,7 +260,10 @@ export function useLibraryRealtime(onDataReload: () => void) {
           setLibrariesLoaded(true);
         }, onRefreshError);
       case 'folders':
-        return requests.load(resource, api.getFolderAlbumTree, value => setFolderTrees(value.libraries), onRefreshError);
+        return requests.load(resource, api.getFolderAlbumTree, value => {
+          setFolderTrees(value.libraries);
+          setFolderScope(scope);
+        }, onRefreshError);
       case 'albums':
         return requests.load(resource, api.getAlbums, value => setAlbums(value.albums), onRefreshError);
       case 'smartAlbums':
@@ -211,7 +284,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       case 'timeline':
         onDataReloadRef.current();
     }
-  }, [requests, onRefreshError]);
+  }, [requests, makeRefreshErrorHandler, scope]);
 
   const refreshCatalog = useCallback((change: CatalogChange, options?: CatalogRefreshOptions) => {
     if (options?.invalidatePending) requests.cancelAll();
@@ -221,7 +294,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
 
   useEffect(() => {
     if (!checked) {
-      sharedSmallThumbCache.setScope(null);
+      if (!changingAccess.current) sharedSmallThumbCache.setScope(null);
       return;
     }
     if (!checkedInitialUploadScope.current || previousScope.current !== scope) {
@@ -230,22 +303,22 @@ export function useLibraryRealtime(onDataReload: () => void) {
         resumed = !checkedInitialUploadScope.current && localStorage.getItem(SCOPE_KEY) === scope;
         localStorage.setItem(SCOPE_KEY, scope);
       } catch { /* default to clearing old receipts */ }
-      if (!resumed) clearAllUploadReceipts();
+      if (!resumed) {
+        clearAllUploadReceipts();
+        clearRecentFolders();
+      }
       checkedInitialUploadScope.current = true;
     }
-    if (previousScope.current !== scope) {
-      previousScope.current = scope;
-      sharedSmallThumbCache.clearAll();
-      resetRealtimeState();
-    }
+    if (previousScope.current !== null && previousScope.current !== scope) resetRealtimeState();
+    previousScope.current = scope;
     sharedSmallThumbCache.setScope(scope);
     refreshCatalog('initial');
     return () => requests.cancelAll();
   }, [checked, scope, refreshCatalog, requests, resetRealtimeState]);
 
   useEffect(() => {
-    sharedSmallThumbCache.setPersistenceAllowed(!hasAnyUnlockedLockedFolder(folderTrees));
-  }, [folderTrees]);
+    sharedSmallThumbCache.setPersistenceAllowed(checked && folderScope === scope && !hasAnyUnlockedLockedFolder(folderTrees));
+  }, [checked, scope, folderScope, folderTrees]);
 
   // Mobile browsers suspend EventSource connections in background; reconnect closed streams and coalesce wake refreshes.
   useEffect(() => {
@@ -331,7 +404,10 @@ export function useLibraryRealtime(onDataReload: () => void) {
           verifyAuthAndMaybeRetry(() => closedByCleanup || es !== nextEs, scheduleReconnect);
         }
       };
-      nextEs.addEventListener('access-changed', onAccessChanged);
+      nextEs.addEventListener('access-changed', () => {
+        if (closedByCleanup || es !== nextEs) return;
+        handleSseAccessChanged(() => closedByCleanup || es !== nextEs, connect);
+      });
       nextEs.addEventListener('disk', (ev) => {
         if (closedByCleanup) return;
         try {
@@ -384,7 +460,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         es = null;
       }
     };
-  }, [checked, scope, refreshCatalog, onAccessChanged, verifyAuthAndMaybeRetry]);
+  }, [checked, scope, refreshCatalog, handleSseAccessChanged, verifyAuthAndMaybeRetry]);
 
   useEffect(() => {
     if (!checked) return;
@@ -436,7 +512,10 @@ export function useLibraryRealtime(onDataReload: () => void) {
           verifyAuthAndMaybeRetry(() => closedByCleanup || es !== nextEs, scheduleReconnect);
         }
       };
-      nextEs.addEventListener('access-changed', onAccessChanged);
+      nextEs.addEventListener('access-changed', () => {
+        if (closedByCleanup || es !== nextEs) return;
+        handleSseAccessChanged(() => closedByCleanup || es !== nextEs, connect);
+      });
       nextEs.addEventListener('status', (ev) => {
         try {
           const next = JSON.parse((ev as MessageEvent).data) as AiStatusResponse;
@@ -474,9 +553,10 @@ export function useLibraryRealtime(onDataReload: () => void) {
         es = null;
       }
     };
-  }, [checked, scope, refreshCatalog, refreshResource, onAccessChanged, verifyAuthAndMaybeRetry]);
+  }, [checked, scope, refreshCatalog, refreshResource, handleSseAccessChanged, verifyAuthAndMaybeRetry]);
 
   return {
+    authScope: scope,
     authStatus,
     setAuthStatus,
     authChecked,

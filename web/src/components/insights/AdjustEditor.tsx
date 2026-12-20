@@ -17,6 +17,8 @@ export function AdjustPreview({ item, value }: { item: MediaItem; value: Adjustm
   const [photo, setPhoto] = useState<HTMLImageElement>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {
+    setFailed(false);
+    setPhoto(undefined);
     const image = new Image();
     image.onload = () => setPhoto(image);
     image.onerror = () => setFailed(true);

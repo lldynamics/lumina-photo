@@ -4,14 +4,13 @@ import type {
   AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
   BackupSummaryResponse, BatchActionRequest, BatchActionResult, BatchDateRequest, ChunkedUploadInitResponse,
   ClearCacheResult, ClearCacheTarget, ClientDuplicateCheckRequest, ClientDuplicateCheckResponse,
-  DirBrowseResponse, DuplicateGroup, ExportRequest, FamilyUser, FolderPrivacyListResponse, FolderPrivacyRuleItem,
-  ImportResult, IngestRunResult, IngestWatcher, IngestWatcherCreateRequest, IngestWatcherUpdateRequest, Library,
+  DirBrowseResponse, DuplicateGroup, DuplicateReview, ExportRequest, FamilyUser, FolderPrivacyListResponse, FolderPrivacyRuleItem,
+  ImportResult, IngestDuplicateAction, IngestRunResult, IngestWatcher, IngestWatcherCreateRequest, IngestWatcherUpdateRequest, Library,
   LibraryFolderTree, LibraryStats, LocalExportResult, LocalImportPreview, LocalImportProgress, LocationsSummaryResponse, MediaDetail,
   MediaFilterParams, MediaItem, MediaMetadataPatch, MediaType, MemoriesResponse, MoveToFolderResult, NetworkInfo,
-  PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgeRequest, PurgeResult,
+  PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgePreview, PurgeRequest, PurgeResult,
   RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum, SoftwareUpdateStatus,
-  SourceCleanupPreview, SourceCleanupRequest, SourceCleanupResult,
-  StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, TransferPairingRequest, TransferPairingResponse, UserRole,
+  SourceCleanupPreview, SourceCleanupRequest, SourceCleanupResult, StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, TransferPairingRequest, TransferPairingResponse, UserRole,
 } from './types';
 
 export class ApiHttpError extends Error {
@@ -83,6 +82,7 @@ function toQuery(params: Record<string, string | number | boolean | undefined | 
 export function buildFilterQuery(f: MediaFilterParams): string {
   const hasBox = f.minLat !== undefined && f.maxLat !== undefined && f.minLng !== undefined && f.maxLng !== undefined;
   return toQuery({
+    allPhotosView: f.allPhotosView,
     matchNone: f.matchNone,
     type: f.mediaType || undefined,
     favorite: f.favoriteOnly,
@@ -99,10 +99,12 @@ export function buildFilterQuery(f: MediaFilterParams): string {
     includeSubAlbums: f.includeSubAlbums === false ? '0' : undefined,
     tagPath: f.tagPath || undefined,
     location: f.location || undefined,
-    minLat: hasBox ? f.minLat!.toFixed(6) : undefined,
-    maxLat: hasBox ? f.maxLat!.toFixed(6) : undefined,
-    minLng: hasBox ? f.minLng!.toFixed(6) : undefined,
-    maxLng: hasBox ? f.maxLng!.toFixed(6) : undefined,
+    namedLocationOnly: f.namedLocationOnly,
+    minLat: hasBox ? f.minLat : undefined,
+    maxLat: hasBox ? f.maxLat : undefined,
+    minLng: hasBox ? f.minLng : undefined,
+    maxLng: hasBox ? f.maxLng : undefined,
+    overviewBucket: f.overviewBucket || undefined,
     dateFrom: f.dateFrom || undefined,
     dateTo: f.dateTo || undefined,
     libraryId: f.libraryId,
@@ -176,7 +178,7 @@ export const api = {
   getSimilar: (maxDistance = 8, signal?: AbortSignal) =>
     apiGet<{ groups: SimilarGroup[]; missingPhashCount: number; coverage: SimilarSearchCoverage }>(`/api/timeline/similar?maxDistance=${maxDistance}`, signal),
   getSimilarGroups: (maxDistance = 8, signal?: AbortSignal) => api.getSimilar(maxDistance, signal),
-  getMemories: (signal?: AbortSignal) => apiGet<MemoriesResponse>('/api/timeline/memories', signal),
+  getMemories: (signal?: AbortSignal) => apiGet<MemoriesResponse>('/api/timeline/memories?allPhotosView=1', signal),
   getLocations: (signal?: AbortSignal) => apiGet<LocationsSummaryResponse>('/api/timeline/locations', signal),
   getLocationClusters: (params: { minLat: number; maxLat: number; minLng: number; maxLng: number; zoom: number }, signal?: AbortSignal) =>
     apiGet<{ points: LocationsSummaryResponse['points']; totalInView: number; cellDeg: number }>(
@@ -192,14 +194,22 @@ export const api = {
   splitLivePhoto: (id: number) => apiPost<{ media: MediaDetail; videoIndexed: boolean }>(`/api/media/${id}/split-live`),
   getMediaDetail: (id: number, signal?: AbortSignal) => apiGet<MediaDetail>(`/api/media/${id}`, signal),
   updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}`, patch),
-  batchMedia: (req: BatchActionRequest) => apiPost<BatchActionResult>('/api/media/batch', req),
+  batchMedia: (req: BatchActionRequest) => apiPost<BatchActionResult>('/api/media/batch',
+    req.action === 'restore' || req.action === 'trash' ? req : { requireAll: true, ...req }),
+  trashDuplicates: (mediaIds: number[], groups: DuplicateReview[]) =>
+    apiPost<BatchActionResult>('/api/media/batch', { action:'trashDuplicates', mediaIds, groups }),
   undoTrash: (receipt: NonNullable<BatchActionResult['trashUndo']>) =>
     apiPost<BatchActionResult>('/api/media/batch', { ...receipt, action:'undoTrash' }),
-  batchDate: (req: BatchDateRequest) => apiPost<{ ok: boolean; affected: number }>('/api/media/batch-date', req),
+  previewBatchDate: (mediaIds: number[], signal?: AbortSignal) =>
+    apiPost<{ expectedEditPages: string[]; sampleItem: MediaItem }>('/api/media/batch-date/preview', { mediaIds }, signal),
+  batchDate: (req: BatchDateRequest & { expectedEditPages: string[] }) =>
+    apiPost<{ ok: boolean; affected: number }>('/api/media/batch-date', { ...req, requireAll: true }),
   rotateMedia: (id: number, angle: 90 | 180 | 270) => apiPost<RotateMediaResult>(`/api/media/${id}/rotate`, { angle }),
   transformMedia: (id: number, payload: PhotoTransformRequest) => apiPost<PhotoTransformResult>(`/api/media/${id}/transform`, payload),
   revertMediaOriginal: (id: number) => apiPost<{ ok: boolean; media: MediaDetail }>(`/api/media/${id}/revert-original`, {}),
-  purgeMedia: (req: PurgeRequest) => apiPost<PurgeResult>('/api/media/purge', req),
+  previewPurge: (mediaIds: PurgeRequest['mediaIds'], signal?: AbortSignal) =>
+    apiPost<PurgePreview>('/api/media/purge/preview', { mediaIds }, signal),
+  purgeMedia: (req: PurgeRequest & { planId: string }) => apiPost<PurgeResult>('/api/media/purge', req),
 
   getSmartAlbums: (signal?: AbortSignal) => apiGet<{ smartAlbums: SmartAlbum[] }>('/api/smart-albums', signal),
   createSmartAlbum: (payload: { name: string; icon?: string; filter: MediaFilterParams }) =>
@@ -314,17 +324,23 @@ export const api = {
   executeLocalImport: (payload: {
     sourcePath: string; targetLibraryId: number; targetFolderPath: string;
     structureMode: 'flat' | 'preserve' | 'by_month'; transferMode: 'copy' | 'move'; skipDuplicates: boolean;
+    duplicateAction?: IngestDuplicateAction;
     albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean;
   }) => apiPost<ImportResult & { stats: LibraryStats }>('/api/import/local/execute', payload),
   startLocalImport: (payload: {
     sourcePath: string; targetLibraryId: number; targetFolderPath: string;
     structureMode: 'flat' | 'preserve' | 'by_month'; transferMode: 'copy' | 'move'; skipDuplicates: boolean;
+    duplicateAction?: IngestDuplicateAction;
     albumId?: number | null; tagPaths?: string[]; autoIndexAi?: boolean;
   }, signal?: AbortSignal) => apiPost<LocalImportProgress>('/api/import/local/start', payload, signal),
   getLocalImportJob: (jobId: string, signal?: AbortSignal) =>
     apiGet<LocalImportProgress>(`/api/import/local/jobs/${encodeURIComponent(jobId)}`, signal),
   cancelLocalImportJob: (jobId: string) =>
     apiPost<{ ok: boolean; job: LocalImportProgress }>(`/api/import/local/jobs/${encodeURIComponent(jobId)}/cancel`, {}),
+  previewLocalCleanup: (sourcePath: string, signal?: AbortSignal) =>
+    apiPost<SourceCleanupPreview>('/api/import/local/cleanup/preview', { sourcePath }, signal),
+  executeLocalCleanup: (sourcePath: string, payload: SourceCleanupRequest) =>
+    apiPost<SourceCleanupResult>('/api/import/local/cleanup', { sourcePath, ...payload }),
 
   prepareZipExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<{ jobId: string; downloadUrl: string; count: number; warnings: string[] }>('/api/export/prepare', payload, signal),
   executeLocalExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<LocalExportResult>('/api/export/local', payload, signal),
@@ -456,7 +472,7 @@ export const api = {
 
   getFolderPrivacyRules: () => apiGet<FolderPrivacyListResponse>('/api/folder-privacy/rules'),
   updateFolderPrivacyRule: (payload: {
-    libraryId: number; folderPath?: string; isExcluded?: boolean; lockAction?: 'set' | 'change' | 'remove';
+    libraryId: number; folderPath?: string; exclusionScope?: FolderPrivacyRuleItem['exclusionScope']; lockAction?: 'set' | 'change' | 'remove';
     currentPasscode?: string; newPasscode?: string; forceAdminReset?: boolean;
   }) => apiPut<{ ok: boolean; rules: FolderPrivacyRuleItem[]; unlockedCount: number; libraries: LibraryFolderTree[] }>('/api/folder-privacy/rule', payload),
   unlockFolder: (libraryId: number, folderPath: string, passcode: string) =>
@@ -464,6 +480,7 @@ export const api = {
   lockFolder: (payload?: { libraryId?: number; folderPath?: string; all?: boolean }) =>
     apiPost<{ ok: boolean; libraries: LibraryFolderTree[] }>('/api/folder-privacy/lock', payload ?? { all: true }),
 
+  getBackupService: () => apiGet<{ endpoint: string | null }>('/api/ingest/backup-service'),
   getIngestWatchers: () => apiGet<{ watchers: IngestWatcher[] }>('/api/ingest/watchers'),
   createIngestWatcher: (payload: IngestWatcherCreateRequest) => apiPost<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>('/api/ingest/watchers', payload),
   updateIngestWatcher: (id: number, patch: IngestWatcherUpdateRequest) => apiPatch<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`, patch),

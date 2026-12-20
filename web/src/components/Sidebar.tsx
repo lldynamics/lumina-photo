@@ -65,7 +65,7 @@ export const Sidebar: React.FC = () => {
       if (docked.matches) nav.setMobileMenuOpen(false);
     };
     syncDrawer();
-    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); nav.setMobileMenuOpen(false); } };
+    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); nav.setMobileMenuOpen(false); } };
     docked.addEventListener('change', syncDrawer);
     const stopObserving = observeViewportChanges(syncDrawer);
     window.addEventListener('keydown', onKeyDown);
@@ -145,7 +145,7 @@ export const Sidebar: React.FC = () => {
 
       <div className="flex-1 overflow-y-auto px-3 py-3 space-y-5">
         <div className="space-y-1">
-          {renderNavBtn('all', '全部照片', <ImageIcon className="w-4 h-4" />, stats ? { text: stats.totalMedia.toLocaleString() } : undefined)}
+          {renderNavBtn('all', '全部照片', <ImageIcon className="w-4 h-4" />, stats ? { text: (stats.allPhotosCount ?? stats.totalMedia).toLocaleString() } : undefined)}
           {renderNavBtn('inbox', '待整理收件箱', <Inbox className="w-4 h-4" />, stats && stats.inboxCount > 0 ? { text: stats.inboxCount.toLocaleString(), pill: true } : undefined)}
           {renderNavBtn('favorites', '我的收藏', <Heart className="w-4 h-4" />, stats && stats.favoriteCount > 0 ? { text: stats.favoriteCount } : undefined)}
           {renderNavBtn('family', '家庭相册', <HeartHandshake className="w-4 h-4" />)}
@@ -207,7 +207,7 @@ export const Sidebar: React.FC = () => {
                     }`}
                   >
                     <Icon className={`w-3.5 h-3.5 ${color} shrink-0`} />
-                    <span className="truncate flex-1">{sa.name}</span>
+                    <button type="button" className="truncate flex-1 text-left" aria-current={isSelected ? 'page' : undefined}>{sa.name}</button>
                     <span className="text-[11px] text-zinc-400 tabular-nums">{sa.itemCount}</span>
                     {catalog.canEdit && (
                       <div className={SIDEBAR_ROW_ACTIONS_CLS}>

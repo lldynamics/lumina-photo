@@ -19,7 +19,7 @@ export const SemanticSearchView: React.FC<{
   onQuickQuery: (q: string) => void;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onContextMenuTile?: (e: React.MouseEvent, item: MediaItem, orderedItems: MediaItem[]) => void;
-  onOpenAiModal: () => void;
+  onOpenAiModal?: () => void;
   onClear: () => void;
 }> = ({
   query, similarSourceItem, result, loading, error, aiStatus, selectedIds, selectionModeOverride = false,
@@ -48,9 +48,9 @@ export const SemanticSearchView: React.FC<{
         </div>
 
         <div className="flex items-center gap-2">
-          <button type="button" onClick={onOpenAiModal} className="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 flex items-center gap-1.5">
+          {onOpenAiModal && <button type="button" onClick={onOpenAiModal} className="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 flex items-center gap-1.5">
             <Cpu className="w-3.5 h-3.5 text-purple-500" />{aiStatus?.clipModel?.cached ? '本地 AI 管理' : '下载 SigLIP2 / AI 设置'}
-          </button>
+          </button>}
           <button type="button" onClick={onClear} className="px-3 py-1.5 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1">
             <X className="w-3.5 h-3.5" />返回相册
           </button>
@@ -73,7 +73,7 @@ export const SemanticSearchView: React.FC<{
         </div>
       )}
 
-      {clipTask && clipTask.processed === 0 && (
+      {onOpenAiModal && clipTask && clipTask.processed === 0 && (
         <Notice tone="purple" className="rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
             <div className="text-sm font-medium">尚未生成本地 AI 语义索引</div>
@@ -141,7 +141,7 @@ export const SemanticSearchView: React.FC<{
                     <VideoIcon className="w-2.5 h-2.5" />{formatDuration(media.durationMs)}
                   </div>
                 )}
-                <div className="absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/75 to-transparent text-[11px] text-white truncate opacity-0 group-hover:opacity-100 transition-opacity">
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/75 to-transparent text-[11px] text-white truncate opacity-0 group-hover:opacity-100 transition-opacity">
                   {media.filename}
                 </div>
               </div>

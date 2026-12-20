@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertCircle, CheckCircle2, Cpu, DownloadCloud, HardDrive, Loader2,
   Pause, Play, RefreshCw, ScanText, Sparkles, Trash2, Users,
@@ -36,14 +36,17 @@ export const AiCenterModal: React.FC<{
   userRole?: UserRole;
   isAdmin?: boolean;
   embedded?: boolean;
-}> = ({ open, status, onClose, onStatusUpdated, onNotify, onChanged, userRole = 'admin', isAdmin: isAdminProp, embedded = false }) => {
+}> = ({ open, status, onClose, onStatusUpdated, onNotify, onChanged, userRole = 'viewer', isAdmin: isAdminProp, embedded = false }) => {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const pending = useRef(false);
   const isAdmin = isAdminProp ?? userRole === 'admin';
   if (!open) return null;
 
   const anyRunning = Boolean(status && (status.tasks.clip.running || status.tasks.face.running || status.tasks.ocr.running));
 
   const runAction = async (key: string, fn: () => Promise<AiStatusResponse>, successMsg?: string) => {
+    if (pending.current || !isAdmin) return;
+    pending.current = true;
     setBusyKey(key);
     try {
       onStatusUpdated(await fn());
@@ -52,6 +55,7 @@ export const AiCenterModal: React.FC<{
     } catch (err) {
       onNotify((err as Error).message || '操作失败');
     } finally {
+      pending.current = false;
       setBusyKey(null);
     }
   };
@@ -81,7 +85,7 @@ export const AiCenterModal: React.FC<{
 
   return (
     <ModalShell
-      open={open} embedded={embedded} onClose={onClose}
+      open={open} embedded={embedded} onClose={onClose} disableClose={busyKey !== null} onEscape={onClose}
       ariaLabel="本地 AI 中心" title="本地离线 AI 智能中心"
       subtitle="所有识别完全在本机运行，照片绝不离开你的电脑或外接硬盘"
       icon={
@@ -256,7 +260,11 @@ export const AiCenterModal: React.FC<{
                         </button>
                       )}
                       {!task?.running && processed > 0 && (
-                        <button type="button" disabled={busyKey !== null} title="清空此引擎记录并重新扫描全部照片" onClick={() => void runAction(`reindex-${card.key}`, () => api.startAiTask(card.key, true), '已重置并重新启动索引')} className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                        <button type="button" disabled={busyKey !== null} title="清空此引擎记录并重新扫描全部照片" onClick={() => {
+                          if (confirm(`确定清空「${card.title}」的索引记录并重新扫描全部照片？`)) {
+                            void runAction(`reindex-${card.key}`, () => api.startAiTask(card.key, true), '已重置并重新启动索引');
+                          }
+                        }} className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                           <RefreshCw className="w-3.5 h-3.5" />
                         </button>
                       )}

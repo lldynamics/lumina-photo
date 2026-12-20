@@ -9,7 +9,7 @@ export const MobileNav: React.FC = () => {
   const nav = useNavigation();
 
   const itemClass = (active: boolean) =>
-    `flex flex-col items-center justify-center gap-0.5 flex-1 py-1.5 text-[11px] ${
+    `flex flex-col items-center justify-center gap-0.5 flex-1 min-h-12 py-1.5 text-[11px] active:scale-95 transition-transform ${
       active ? 'text-blue-600 dark:text-blue-400 font-medium' : 'text-zinc-500 dark:text-zinc-400'
     }`;
 
@@ -34,15 +34,28 @@ export const MobileNav: React.FC = () => {
   ];
 
   return (
-    <nav aria-label="相册导航" className="md:hidden shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#14171d] flex items-center">
-      {buttons.map((b) => (
-        <button key={b.target} type="button" className={itemClass(nav.section === b.target)} onClick={() => nav.selectMobileSection(b.target)}>
-          {b.icon}
-          <span>{b.label}</span>
-        </button>
-      ))}
+    <nav aria-label="相册导航" className="md:hidden shrink-0 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#14171d]/90 backdrop-blur-md flex items-stretch px-1 pb-[env(safe-area-inset-bottom)]">
+      {buttons.map((b) => {
+        const active = nav.section === b.target;
+        return (
+          <button
+            key={b.target}
+            type="button"
+            aria-current={active ? 'page' : undefined}
+            className={itemClass(active)}
+            onClick={() => nav.selectMobileSection(b.target)}
+          >
+            <span className={`px-3 py-0.5 rounded-full transition-colors ${active ? 'bg-blue-500/12 dark:bg-blue-400/15' : ''}`}>
+              {b.icon}
+            </span>
+            <span>{b.label}</span>
+          </button>
+        );
+      })}
       <button type="button" className={itemClass(false)} onClick={() => nav.setMobileMenuOpen(true)}>
-        <Menu className="w-5 h-5" />
+        <span className="px-3 py-0.5 rounded-full">
+          <Menu className="w-5 h-5" />
+        </span>
         <span>更多</span>
       </button>
     </nav>

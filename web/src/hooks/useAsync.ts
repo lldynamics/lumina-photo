@@ -5,6 +5,8 @@ import type { DirBrowseResponse } from '../lib/types';
 export function useAsyncAction(defaultFallback = '操作失败') {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // State reaches the DOM on the next render. Reject a duplicate submit in this event too.
+  const inFlight = useRef(false);
   const fallbackRef = useRef(defaultFallback);
   fallbackRef.current = defaultFallback;
 
@@ -12,6 +14,8 @@ export function useAsyncAction(defaultFallback = '操作失败') {
 
   const run = useCallback(
     async <T,>(fn: () => Promise<T>, fallback?: string): Promise<T | undefined> => {
+      if (inFlight.current) return undefined;
+      inFlight.current = true;
       setBusy(true);
       setError(null);
       try {
@@ -20,6 +24,7 @@ export function useAsyncAction(defaultFallback = '操作失败') {
         setError((err as Error)?.message || fallback || fallbackRef.current);
         return undefined;
       } finally {
+        inFlight.current = false;
         setBusy(false);
       }
     },
@@ -52,8 +57,8 @@ export function useCopyText(timeoutMs = 1800) {
         ta.style.cssText = 'position:fixed;opacity:0;left:-9999px';
         document.body.appendChild(ta);
         ta.select();
-        ok = document.execCommand('copy');
-        document.body.removeChild(ta);
+        try { ok = document.execCommand('copy'); }
+        finally { ta.remove(); }
       } catch { ok = false; }
     }
     if (ok) {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { removeSemanticItems } from '../lib/batchActions';
 import { api } from '../lib/api';
 import { ResourceRefresh } from '../lib/resourceRefresh';
 import type { MediaItem, SemanticSearchResponse } from '../lib/types';
@@ -21,13 +22,15 @@ const EMPTY_SEARCH: SearchState = {
   error: null,
 };
 
-export function useSemanticSearch(onResults: (result: SemanticSearchResponse) => void) {
+export function useSemanticSearch() {
   const [search, setSearch] = useState(EMPTY_SEARCH);
+  const removed = useRef(new Set<number>());
   const [requests] = useState(() => new ResourceRefresh());
   useEffect(() => () => requests.cancelAll(), [requests]);
 
   const reset = useCallback(() => {
     requests.cancelAll();
+    removed.current = new Set();
     setSearch(EMPTY_SEARCH);
   }, [requests]);
 
@@ -40,14 +43,15 @@ export function useSemanticSearch(onResults: (result: SemanticSearchResponse) =>
     }
 
     const started = { ...EMPTY_SEARCH, source, query, loading: true };
+    const removedDuringRequest = new Set<number>();
+    removed.current = removedDuringRequest;
     setSearch(started);
 
     await requests.load(
       'semantic-search',
       signal => source ? api.findSimilarVisual(source.id, 30, signal) : api.semanticSearch(query, 60, signal),
       result => {
-        setSearch({ ...started, loading: false, result });
-        onResults(result);
+        setSearch({ ...started, loading: false, result: removeSemanticItems(result, removedDuringRequest) });
       },
       error => {
         const fallback = source ? '以图搜图失败' : 'AI 语义搜索失败';
@@ -55,11 +59,11 @@ export function useSemanticSearch(onResults: (result: SemanticSearchResponse) =>
         setSearch({ ...started, loading: false, error: error instanceof Error && error.name === 'AbortError' ? null : message });
       },
     );
-  }, [onResults, requests, reset]);
+  }, [requests, reset]);
 
   const patchMedia = useCallback((media: MediaItem) => {
     setSearch(current => {
-      if (!current.result) return current;
+      if (!current.result || !current.result.items.some(item => item.media.id === media.id)) return current;
       const items = current.result.items.map(item => item.media.id === media.id
         ? { ...item, media: { ...item.media, ...media } }
         : item);
@@ -67,11 +71,13 @@ export function useSemanticSearch(onResults: (result: SemanticSearchResponse) =>
     });
   }, []);
 
-  const removeMedia = useCallback((id: number) => {
+  const removeMedia = useCallback((ids: number | number[]) => {
+    const batch = new Set(Array.isArray(ids) ? ids : [ids]);
+    for (const id of batch) removed.current.add(id);
     setSearch(current => {
       if (!current.result) return current;
-      const items = current.result.items.filter(item => item.media.id !== id);
-      return { ...current, result: { ...current.result, items } };
+      const result = removeSemanticItems(current.result, batch);
+      return result === current.result ? current : { ...current, result };
     });
   }, []);
 

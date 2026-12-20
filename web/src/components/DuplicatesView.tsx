@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useState } from 'react';
 import { CheckCircle2, Columns2, CopyCheck, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { updateDuplicateOrder } from '../lib/batchActions';
+import type { TimelineInlineMutation } from './VirtualTimeline';
 import { formatBytes, formatCaptureDate, mediaThumbSmUrl } from '../lib/format';
-import type { DuplicateGroup, MediaItem, SimilarGroup, SimilarSearchCoverage } from '../lib/types';
+import type { DuplicateGroup, DuplicateReview, MediaItem, SimilarGroup, SimilarSearchCoverage } from '../lib/types';
 import { EmptyState, SegmentedControl } from './shared/ui';
 
 function keeperReason(group: DuplicateGroup): string {
@@ -64,13 +66,14 @@ const DupGroupItemsGrid: React.FC<{
 
 export const DuplicatesView: React.FC<{
   reloadToken: number;
-  onTrashIds: (ids: number[]) => Promise<void>;
+  inlineMutation: TimelineInlineMutation | null;
+  onTrashIds: (ids: number[], groups?: DuplicateReview[]) => Promise<void>;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onCompareItems?: (items: MediaItem[]) => void;
   onExportIds: (ids: number[] | null) => void;
   onTotalCountChange?: (total: number) => void;
   readOnly?: boolean;
-}> = ({ reloadToken, onTrashIds, onOpenLightbox, onCompareItems, onExportIds, onTotalCountChange, readOnly = false }) => {
+}> = ({ reloadToken, inlineMutation, onTrashIds, onOpenLightbox, onCompareItems, onExportIds, onTotalCountChange, readOnly = false }) => {
   const [tab, setTab] = useState<'exact' | 'similar'>('exact');
   const [exactGroups, setExactGroups] = useState<DuplicateGroup[]>([]);
   const [similarGroups, setSimilarGroups] = useState<SimilarGroup[]>([]);
@@ -83,15 +86,28 @@ export const DuplicatesView: React.FC<{
   const [loading, setLoading] = useState(true);
   const [trashing, setTrashing] = useState(false);
 
-  const runTrash = async (ids: number[]) => {
+  const runTrash = async (ids: number[], groups?: DuplicateReview[]) => {
     if (ids.length === 0 || trashing) return;
     setTrashing(true);
-    try { await onTrashIds(ids); }
-    catch { /* parent toast shows error */ }
+    try { await onTrashIds(ids, groups); }
+    catch { if (groups) setRetry(v => v + 1); }
     finally { setTrashing(false); }
   };
 
-  useEffect(() => {
+  const cleanExact = (groups: DuplicateGroup[]) => {
+    setPreview(false);
+    const plans = groups.map(g => ({ ids:g.items.map(item => item.id), contentKey:g.fullHash ?? '' }));
+    void runTrash(plans.flatMap(plan => plan.ids.slice(1)), plans);
+  };
+
+  useLayoutEffect(() => {
+    if (inlineMutation?.type !== 'patch' || !inlineMutation.patch) return;
+    const {id, patch} = inlineMutation;
+    setPreview(false);
+    setExactGroups(groups => updateDuplicateOrder(groups, id, patch));
+  }, [inlineMutation]);
+
+  useLayoutEffect(() => {
     const ctrl = new AbortController();
     onExportIds(null);
     setLoading(true); setLoadError(''); setCoverage(null); setMissingPhashCount(0);
@@ -189,7 +205,7 @@ export const DuplicatesView: React.FC<{
               </div>
               <button
                 disabled={trashing} className="text-rose-600 disabled:opacity-50"
-                onClick={() => { setPreview(false); void runTrash(exactGroups.flatMap((g) => g.items.slice(1).map((i) => i.id))); }}
+                onClick={() => cleanExact(exactGroups)}
               >
                 确认将 {exactGroups.reduce((sum, g) => sum + g.items.length - 1, 0)} 项移入回收站
               </button>
@@ -213,7 +229,7 @@ export const DuplicatesView: React.FC<{
                         </button>
                       )}
                       {!readOnly && (
-                        <button type="button" disabled={trashing} onClick={() => void runTrash(g.items.slice(1).map((i) => i.id))} className="text-rose-600 hover:underline font-medium disabled:opacity-50">
+                        <button type="button" disabled={trashing} onClick={() => cleanExact([g])} className="text-rose-600 hover:underline font-medium disabled:opacity-50">
                           保留建议项，其余移入回收站
                         </button>
                       )}

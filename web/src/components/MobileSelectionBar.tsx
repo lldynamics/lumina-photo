@@ -12,10 +12,10 @@ import { useModalFocus } from '../hooks/useModalFocus';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
 import { mediaOriginalUrl } from '../lib/format';
 import { galleryFetch } from '../lib/gallerySession';
-import { loadRecentFolderKeys, resolveRecentFolders, supportsWebFileShare } from '../lib/mobileOrganize';
+import { loadRecentFolderKeys, resolveRecentFolders, resolveSelectionFavoriteAction, supportsWebFileShare } from '../lib/mobileOrganize';
 import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerContent } from './shared/SelectionPickers';
 
-const BAR_BTN = 'flex-1 flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium active:scale-95 transition-transform';
+const BAR_BTN = 'flex-1 flex flex-col items-center justify-center gap-0.5 min-h-12 py-1.5 text-[11px] font-medium active:scale-95 transition-transform';
 const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-zinc-200 dark:border-zinc-800 flex items-center gap-3 text-left font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800';
 const MAX_NATIVE_SHARE_ITEMS = 10;
 const MAX_NATIVE_SHARE_BYTES = 150 * 1024 * 1024;
@@ -38,7 +38,7 @@ export const MobileSelectionBar: React.FC = () => {
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
   const flatAlbums = useMemo(() => flattenAlbumOptions(catalog.albums), [catalog.albums]);
   const defaultCreateLib = useMemo(
-    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? catalog.folderTrees[0] ?? null,
+    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? null,
     [catalog.folderTrees],
   );
   const recentFolders = useMemo(
@@ -111,10 +111,11 @@ export const MobileSelectionBar: React.FC = () => {
 
   const sheetBtn = (active: boolean) =>
     `${BAR_BTN} ${active ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-700 dark:text-zinc-200'}`;
+  const favAction = resolveSelectionFavoriteAction(selectedIds, sel.loadedItemMapRef.current, nav.section);
 
   return (
     <>
-      <div role="toolbar" aria-label="移动端批量操作栏" className="lg:hidden shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#14171d] flex items-center px-1">
+      <div role="toolbar" aria-label="移动端批量操作栏" className="lg:hidden shrink-0 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#14171d]/90 backdrop-blur-md flex items-stretch px-1.5 pb-[env(safe-area-inset-bottom)]">
         {!catalog.canEdit ? (
           <>
             {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
@@ -148,17 +149,24 @@ export const MobileSelectionBar: React.FC = () => {
             <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'move' ? null : 'move')} className={`${sheetBtn(sheet === 'move')} disabled:opacity-50`}>
               <FolderInput className="w-5 h-5" /><span>移到目录</span>
             </button>
-            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('favorite')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
-              {batchBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Heart className="w-5 h-5" />}<span>收藏</span>
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => void sel.handleBatchAction(favAction)}
+              className={`${BAR_BTN} ${favAction === 'unfavorite' ? 'text-zinc-600 dark:text-zinc-300' : 'text-rose-600 dark:text-rose-400'} disabled:opacity-50`}
+            >
+              {batchBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : favAction === 'unfavorite' ? <HeartOff className="w-5 h-5" /> : <Heart className="w-5 h-5" />}
+              <span>{favAction === 'unfavorite' ? '取消收藏' : '收藏'}</span>
             </button>
             <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'organize' ? null : 'organize')} className={`${sheetBtn(sheet === 'organize')} disabled:opacity-50`}>
               <Sparkles className="w-5 h-5" /><span>整理</span>
             </button>
-            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('trash')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
-              <Trash2 className="w-5 h-5" /><span>回收站</span>
-            </button>
             <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'more' ? null : 'more')} className={`${sheetBtn(sheet === 'more')} disabled:opacity-50`}>
               <MoreHorizontal className="w-5 h-5" /><span>更多</span>
+            </button>
+            <span aria-hidden="true" className="w-px self-center h-6 bg-zinc-200 dark:bg-zinc-800 mx-0.5 shrink-0" />
+            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('trash')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
+              <Trash2 className="w-5 h-5" /><span>回收站</span>
             </button>
           </>
         )}
@@ -189,7 +197,7 @@ export const MobileSelectionBar: React.FC = () => {
                     : sheet === 'organize' ? `整理已选 ${selectedCount} 项`
                     : `更多操作（已选 ${selectedCount} 项）`}
                 </div>
-                <button type="button" onClick={() => setSheet(null)} aria-label="关闭操作面板" className="p-1.5 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
+                <button type="button" onClick={() => setSheet(null)} aria-label="关闭操作面板" className="size-10 grid place-items-center rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -238,10 +246,12 @@ export const MobileSelectionBar: React.FC = () => {
                     <RatingPicker variant="grid" onSelectRating={(rating) => { setSheet(null); void sel.handleBatchAction('rate', { rating }); }} />
                   </div>
 
-                  <button type="button" onClick={() => { setSheet(null); ov.setToolDialog({ kind: 'addSelection' }); }}
-                    className="flex items-center justify-center gap-2 w-full min-h-11 rounded-xl bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
-                    <HeartHandshake className="size-4" />加入家庭相册
-                  </button>
+                  {!nav.isViewingLockedFolder && (
+                    <button type="button" onClick={() => { setSheet(null); ov.setToolDialog({ kind: 'addSelection' }); }}
+                      className="flex items-center justify-center gap-2 w-full min-h-11 rounded-xl bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
+                      <HeartHandshake className="size-4" />加入家庭相册
+                    </button>
+                  )}
 
                   {flatAlbums.length > 0 && (
                     <div className="space-y-1.5">
@@ -275,7 +285,13 @@ export const MobileSelectionBar: React.FC = () => {
                     { show: !nav.isViewingLockedFolder, label: '创建分享外链', icon: <Share2 className="w-4 h-4 text-blue-500" />, onClick: ov.openShareSelection },
                     { show: selectedCount >= 2 && selectedCount <= 4, label: '并排放大对比（2–4 张）', icon: <Columns2 className="w-4 h-4 text-sky-500" />, onClick: ov.openCompareSelection },
                     { show: true, label: '批量修正拍摄时间 / 地点', icon: <CalendarClock className="w-4 h-4 text-teal-500" />, onClick: ov.openBatchDateSelection },
-                    { show: true, label: '取消收藏选中项', icon: <HeartOff className="w-4 h-4 text-zinc-400" />, extraCls: 'text-zinc-600 dark:text-zinc-300', onClick: () => void sel.handleBatchAction('unfavorite') },
+                    {
+                      show: true,
+                      label: favAction === 'unfavorite' ? '设为收藏' : '取消收藏选中项',
+                      icon: favAction === 'unfavorite' ? <Heart className="w-4 h-4 text-rose-500" /> : <HeartOff className="w-4 h-4 text-zinc-400" />,
+                      extraCls: 'text-zinc-600 dark:text-zinc-300',
+                      onClick: () => void sel.handleBatchAction(favAction === 'unfavorite' ? 'favorite' : 'unfavorite'),
+                    },
                   ]
                     .filter((item) => item.show)
                     .map((item) => (

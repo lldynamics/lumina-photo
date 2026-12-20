@@ -118,9 +118,9 @@ export const ExportModal: React.FC<{
   const handleLocalExport = () => {
     const base = destPath.trim();
     if (act.busy || browsing || !base) return;
-    const finalDest = localExportDestination(base, subfolderName, separateBatches ? batchDirectory : '');
     setLocalResult(null);
     void act.run(async () => {
+      const finalDest = localExportDestination(base, subfolderName, separateBatches ? batchDirectory : '');
       exportAbortRef.current?.abort();
       const ctrl = new AbortController();
       exportAbortRef.current = ctrl;

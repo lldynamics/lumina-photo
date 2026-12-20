@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Activity, AlertTriangle, ArrowDownCircle, CheckCircle2, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
+  Activity, AlertTriangle, ArrowDownCircle, CheckCircle2, ChevronLeft, ChevronRight, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
   Monitor, Moon, Palette, Play, RefreshCw, ScanFace, Settings, ShieldCheck, Sun, Trash2, Wifi, X, XCircle,
 } from 'lucide-react';
+import { EmbeddedCloseContext } from './shared/ModalShell';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
@@ -31,6 +32,7 @@ export type SettingsTab =
 interface SettingsModalProps {
   open: boolean;
   initialTab: SettingsTab;
+  startOnMobileIndex?: boolean;
   onClose: () => void;
   isAdmin: boolean;
   userRole: UserRole;
@@ -47,7 +49,8 @@ interface SettingsModalProps {
   onLibrariesChanged: () => void;
   onOpenFolderPrivacy: (libraryId: number, folderPath: string) => void;
   onJumpToFolder: (libraryId: number, folderPath: string) => void;
-  onFolderTreesUpdated: (libraries: LibraryFolderTree[]) => void;
+  onOpenInbox?: () => void;
+  onFolderTreesUpdated: (libraries: LibraryFolderTree[], displayOnly?: boolean) => void;
   onAuthUpdated: (st: AuthStatusResponse) => void;
   onLogout?: () => void;
   onRestored: () => void;
@@ -80,14 +83,15 @@ const BASEMAP_OPTIONS: ReadonlyArray<{ id: MapBasemapMode; label: string; desc: 
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
-  open, initialTab, onClose, isAdmin, userRole, authStatus, libraries, folderTrees,
+  open, initialTab, startOnMobileIndex = false, onClose, isAdmin, userRole, authStatus, libraries, folderTrees,
   aiStatus, density, preferences, privacyRefreshNonce = 0,
   onUpdatePreferences, onDensityChange, onAiStatusUpdated, onLibrariesChanged,
-  onOpenFolderPrivacy, onJumpToFolder, onFolderTreesUpdated, onAuthUpdated,
+  onOpenFolderPrivacy, onJumpToFolder, onOpenInbox, onFolderTreesUpdated, onAuthUpdated,
   onLogout, onRestored, onNotify,
 }) => {
   const selectedTab = React.useRef<HTMLButtonElement>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [mobileShowIndex, setMobileShowIndex] = useState(Boolean(startOnMobileIndex));
   useEffect(() => {
     if (!open) return;
     const reveal = () => selectedTab.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -126,7 +130,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       initialTab === 'libraries' || initialTab === 'mobileBackup' || initialTab === 'backup' ||
       initialTab === 'privacy' || initialTab === 'diagnostics' || initialTab === 'updates' || initialTab === 'lan';
     setActiveTab(!isAdmin && adminRestricted ? 'appearance' : initialTab);
-  }, [open, initialTab, isAdmin]);
+    setMobileShowIndex(Boolean(startOnMobileIndex));
+  }, [open, initialTab, isAdmin, startOnMobileIndex]);
 
   useEffect(() => {
     if (!open) return;
@@ -134,7 +139,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setCustomTileError(null);
   }, [open, preferences.mapCustomTileUrl]);
 
-  const modalRef = useModalFocus(open, onClose);
+  const [panelBusy, setPanelBusy] = useState(false);
+  const modalRef = useModalFocus(open, panelBusy ? () => {} : onClose);
   if (!open) return null;
 
   const aiBusy = Boolean(aiStatus && (aiStatus.tasks.clip.running || aiStatus.tasks.face.running || aiStatus.tasks.ocr.running || aiStatus.clipModel?.downloading));
@@ -164,6 +170,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'appearance', label: '外观与偏好', subtitle: '主题 / 地图底图 / 幻灯片', icon: <Palette className="w-4 h-4 text-purple-500" /> },
   ];
   const navItems = allNavItems.filter((item) => !item.adminOnly || isAdmin);
+  const navById = new Map(navItems.map((item) => [item.id, item]));
+  const mobileGroups = [
+    { title: '媒体与同步', ids: ['libraries', 'mobileBackup', 'ai'] as SettingsTab[] },
+    { title: '访问与安全', ids: ['security', 'privacy', 'lan'] as SettingsTab[] },
+    { title: '系统与维护', ids: ['backup', 'diagnostics', 'updates', 'appearance'] as SettingsTab[] },
+  ]
+    .map((group) => ({
+      title: group.title,
+      items: group.ids.map((id) => navById.get(id)).filter((item): item is (typeof navItems)[number] => Boolean(item)),
+    }))
+    .filter((group) => group.items.length > 0);
+
+  const navigateToTab = (tab: SettingsTab) => {
+    setActiveTab(tab);
+    setMobileShowIndex(false);
+  };
 
   const currentMeta = navItems.find((it) => it.id === activeTab) ?? navItems[0];
 
@@ -180,11 +202,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <div
       ref={modalRef} role="dialog" aria-modal="true" aria-label="系统设置中心" tabIndex={-1}
       className="fixed inset-0 z-50 safe-dialog flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onMouseDown={(e) => { if (e.target === e.currentTarget && !panelBusy) onClose(); }}
     >
       <div className="w-full max-w-4xl h-[92dvh] lg:h-[84dvh] max-h-[min(780px,100%)] flex flex-col sm:flex-row rounded-t-2xl sm:rounded-2xl bg-white dark:bg-zinc-900 border-t sm:border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0">
-        <aside className="sm:w-44 md:w-56 shrink-0 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 flex flex-col">
-          <div className="px-4 py-3.5 flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-800/80">
+        <aside className={`${mobileShowIndex ? 'flex flex-1 sm:flex-none min-h-0' : 'hidden sm:flex'} sm:w-44 md:w-56 shrink-0 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 flex-col`}>
+          <div className="px-4 py-3 flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-800/80 shrink-0">
             <div className="flex items-center gap-2">
               <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-2xs">
                 <Settings className="w-4 h-4" />
@@ -194,17 +216,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="text-[10px] text-zinc-500">自己用的一个相册</div>
               </div>
             </div>
-            <button type="button" onClick={onClose} aria-label="关闭设置中心" className="sm:hidden p-1.5 rounded-lg hover:bg-zinc-200/70 dark:hover:bg-zinc-800 text-zinc-500">
+            <button type="button" disabled={panelBusy} onClick={onClose} aria-label="关闭设置中心" className="sm:hidden size-11 grid place-items-center rounded-xl hover:bg-zinc-200/70 dark:hover:bg-zinc-800 text-zinc-500 disabled:opacity-40">
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          <nav className="flex sm:flex-col gap-1 p-2 overflow-x-auto sm:overflow-y-auto">
+          <nav aria-label="设置分组列表" className="sm:hidden flex-1 overflow-y-auto p-3 space-y-4">
+            {mobileGroups.map((group) => (
+              <div key={group.title} className="space-y-1.5">
+                <div className="px-2 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  {group.title}
+                </div>
+                <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800/80 overflow-hidden shadow-2xs">
+                  {group.items.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      disabled={panelBusy}
+                      aria-current={activeTab === item.id ? 'page' : undefined}
+                      onClick={() => navigateToTab(item.id)}
+                      className="w-full min-h-13 px-3.5 py-2.5 flex items-center justify-between gap-3 text-left active:bg-zinc-100 dark:active:bg-zinc-800/80 transition-colors disabled:opacity-50"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="size-8 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 grid place-items-center shrink-0">
+                          {item.icon}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">{item.label}</div>
+                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">{item.subtitle}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.badge}
+                        <ChevronRight className="w-4 h-4 text-zinc-400" />
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </nav>
+
+          <nav aria-label="设置导航" className="hidden sm:flex flex-col gap-1 p-2 overflow-y-auto">
             {navItems.map((item) => (
               <button
                 key={item.id} ref={activeTab === item.id ? selectedTab : undefined}
-                aria-current={activeTab === item.id ? 'page' : undefined} type="button" onClick={() => setActiveTab(item.id)}
-                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left transition-colors shrink-0 sm:shrink sm:w-full ${
+                aria-current={activeTab === item.id ? 'page' : undefined} type="button" disabled={panelBusy} onClick={() => navigateToTab(item.id)}
+                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left transition-colors w-full ${
                   activeTab === item.id
                     ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-2xs border border-zinc-200/80 dark:border-zinc-700/80'
                     : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/60 border border-transparent'
@@ -214,7 +272,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="shrink-0">{item.icon}</span>
                   <div className="min-w-0">
                     <div className="text-xs font-medium truncate">{item.label}</div>
-                    <div className="hidden sm:block text-[10px] text-zinc-400 truncate">{item.subtitle}</div>
+                    <div className="text-[10px] text-zinc-400 truncate">{item.subtitle}</div>
                   </div>
                 </div>
                 {item.badge}
@@ -223,7 +281,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>
         </aside>
 
-        <section className="flex-1 flex flex-col min-w-0 min-h-0">
+        <section className={`${mobileShowIndex ? 'hidden sm:flex' : 'flex'} flex-1 flex-col min-w-0 min-h-0`}>
+          <div className="sm:hidden flex items-center justify-between gap-2 px-2 py-2 border-b border-zinc-200 dark:border-zinc-800 shrink-0 bg-white/95 dark:bg-zinc-900/95">
+            <button
+              type="button"
+              disabled={panelBusy}
+              onClick={() => setMobileShowIndex(true)}
+              className="min-h-11 px-2 rounded-xl inline-flex items-center gap-0.5 text-sm font-medium text-blue-600 dark:text-blue-400 active:bg-zinc-100 dark:active:bg-zinc-800 disabled:opacity-40 shrink-0"
+            >
+              <ChevronLeft className="w-4 h-4" />
+              <span>设置</span>
+            </button>
+            <div className="min-w-0 text-center flex-1">
+              <h2 className="text-sm font-semibold truncate">{currentMeta?.label}</h2>
+            </div>
+            <button
+              type="button"
+              disabled={panelBusy}
+              onClick={onClose}
+              aria-label="关闭设置中心"
+              className="size-11 grid place-items-center rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 disabled:opacity-40 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
           <div className="hidden sm:flex items-center justify-between px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
               {currentMeta?.icon}
@@ -232,12 +314,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <p className="text-[11px] text-zinc-500 truncate">{currentMeta?.subtitle}</p>
               </div>
             </div>
-            <button type="button" onClick={onClose} aria-label="关闭设置中心" className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
+            <button type="button" disabled={panelBusy} onClick={onClose} aria-label="关闭设置中心" className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
               <X className="w-4 h-4" />
             </button>
           </div>
 
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <EmbeddedCloseContext.Provider value={setPanelBusy}>
             {activeTab === 'ai' && (
               <AiCenterModal open embedded status={aiStatus} onClose={onClose} onStatusUpdated={onAiStatusUpdated} onNotify={onNotify} onChanged={onLibrariesChanged} userRole={userRole} isAdmin={isAdmin} />
             )}
@@ -245,7 +328,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <SetupModal open embedded libraries={libraries} onClose={onClose} onChanged={onLibrariesChanged} />
             )}
             {activeTab === 'mobileBackup' && isAdmin && (
-              <MobileBackupPanel folderTrees={folderTrees} onIngested={onLibrariesChanged} onNotify={onNotify} onOpenLan={() => setActiveTab('lan')} onOpenLibraries={() => setActiveTab('libraries')} />
+              <MobileBackupPanel
+                folderTrees={folderTrees}
+                onIngested={onLibrariesChanged}
+                onNotify={onNotify}
+                onOpenLan={() => navigateToTab('lan')}
+                onOpenLibraries={() => navigateToTab('libraries')}
+                onJumpToFolder={(libId, fp) => { onClose(); onJumpToFolder(libId, fp); }}
+                onOpenInbox={onOpenInbox ? () => { onClose(); onOpenInbox(); } : undefined}
+              />
             )}
             {activeTab === 'privacy' && isAdmin && (
               <FolderPrivacySettingsPanel folderTrees={folderTrees} onOpenFolderPrivacy={onOpenFolderPrivacy} onJumpToFolder={(libId, fp) => { onClose(); onJumpToFolder(libId, fp); }} onTreesUpdated={onFolderTreesUpdated} onNotify={onNotify} refreshNonce={privacyRefreshNonce} />
@@ -254,14 +345,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <AdminSecurityModal open embedded authStatus={authStatus} libraries={libraries} onLogout={onLogout} onClose={onClose} onUpdated={onAuthUpdated} />
             )}
             {activeTab === 'lan' && isAdmin && (
-              <LanAccessModal open embedded authStatus={authStatus} onOpenSecurity={() => setActiveTab('security')} onClose={onClose} />
+              <LanAccessModal open embedded authStatus={authStatus} onOpenSecurity={() => navigateToTab('security')} onClose={onClose} />
             )}
             {activeTab === 'backup' && isAdmin && (
               <BackupRestoreModal open embedded onClose={onClose} onRestored={onRestored} onNotify={onNotify} />
             )}
 
+            </EmbeddedCloseContext.Provider>
             {activeTab === 'updates' && isAdmin && (
-              <SoftwareUpdatePanel onBackup={() => setActiveTab('backup')} />
+              <SoftwareUpdatePanel onBackup={() => navigateToTab('backup')} />
             )}
             {activeTab === 'diagnostics' && isAdmin && (
               <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">

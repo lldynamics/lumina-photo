@@ -44,7 +44,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
     };
     const handleScroll = (e: Event) => {
       if (menuRef.current && menuRef.current.contains(e.target as Node)) {
@@ -55,11 +58,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     const stopObserving = observeViewportChanges(onClose);
 
     window.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('scroll', handleScroll, true);
       stopObserving();
     };

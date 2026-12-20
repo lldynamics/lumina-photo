@@ -12,7 +12,7 @@ import {
   mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl, type VideoQualityTier,
 } from '../lib/format';
 import {
-  loadRecentFolderKeys, recordRecentFolderKey, resolveRecentFolders, resolveTriageSwipe,
+  loadRecentFolderKeys, resolveRecentFolders, resolveTriageSwipe, shouldShowTriageGestureHint,
 } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { observeViewportChanges } from '../lib/viewport';
@@ -24,6 +24,7 @@ interface MobileTriageModalProps {
   filter: MediaFilterParams;
   folderTrees: LibraryFolderTree[];
   onClose: () => void;
+  onOpenTrash?: () => void;
   onChanged: () => void;
   onMoveToFolder: (
     mediaIds: number[], targetLibraryId: number, targetFolderPath: string,
@@ -42,7 +43,7 @@ type UndoEntry =
   | { kind: 'skip'; item: MediaItem };
 
 export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
-  open, filter, folderTrees, onClose, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify, defaultVideoQuality = 'original',
+  open, filter, folderTrees, onClose, onOpenTrash, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify, defaultVideoQuality = 'original',
 }) => {
   const [queue, setQueue] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -58,8 +59,8 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const [playingLive, setPlayingLive] = useState(false);
   const [liveTranscode, setLiveTranscode] = useState(false);
   const [videoTranscode, setVideoTranscode] = useState(defaultVideoQuality !== 'original');
-  const [lgLoaded, setLgLoaded] = useState(false);
-  const [lgFailed, setLgFailed] = useState(false);
+  const [preview, setPreview] = useState<{ src: string; loaded: boolean } | null>(null);
+  const previewRef = useRef<HTMLImageElement>(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
 
@@ -68,6 +69,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const nextCursorRef = useRef<string | null>(null);
   const seenIdsRef = useRef<Set<number>>(new Set());
   const fetchingMoreRef = useRef(false);
+  const sessionRef = useRef<AbortController | null>(null);
   const mutatedRef = useRef(false);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
@@ -108,7 +110,8 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   );
 
   const fetchMoreItems = useCallback(async () => {
-    if (fetchingMoreRef.current) return;
+    const signal = sessionRef.current?.signal;
+    if (!signal || signal.aborted || fetchingMoreRef.current) return;
     fetchingMoreRef.current = true;
     try {
       const added: MediaItem[] = [];
@@ -116,9 +119,10 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       while (added.length < 24 && bucketIdxRef.current < bucketsRef.current.length) {
         const b = bucketsRef.current[bucketIdxRef.current];
         const page = await api.getBucketMedia(
-          b.bucket, activeFilter, undefined,
+          b.bucket, activeFilter, signal,
           nextCursorRef.current ? { cursor: nextCursorRef.current, direction: 'next' } : {},
         );
+        if (signal.aborted) return;
         for (const item of page.items) {
           if (!seenIdsRef.current.has(item.id)) {
             seenIdsRef.current.add(item.id);
@@ -130,9 +134,9 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       }
       if (added.length > 0) setQueue((prev) => [...prev, ...added]);
     } catch (err) {
-      setError((err as Error).message || '加载待整理照片失败');
+      if (!signal.aborted) setError((err as Error).message || '加载待整理照片失败');
     } finally {
-      fetchingMoreRef.current = false;
+      if (!signal.aborted) fetchingMoreRef.current = false;
     }
   }, []);
 
@@ -140,8 +144,14 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     if (!open) return;
     const snapshotFilter = latestFilterRef.current;
     sessionFilterRef.current = snapshotFilter;
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    sessionRef.current = controller;
+    fetchingMoreRef.current = false;
     setLoading(true);
+    setPreview(null);
+    setBusy(false);
+    setTotalInitial(0);
     setError(null);
     setQueue([]);
     setProcessedCount(0);
@@ -159,16 +169,16 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     nextCursorRef.current = null;
     seenIdsRef.current = new Set();
 
-    api.getTimelineBuckets(snapshotFilter)
+    api.getTimelineBuckets(snapshotFilter, signal)
       .then(async (res) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         bucketsRef.current = res.buckets;
         setTotalInitial(res.totalCount);
         await fetchMoreItems();
       })
-      .catch((err) => { if (!cancelled) setError((err as Error).message || '加载收件箱失败'); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+      .catch((err) => { if (!signal.aborted) setError((err as Error).message || '加载收件箱失败'); })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => { controller.abort(); sessionRef.current = null; };
   }, [open, fetchMoreItems]);
 
   useEffect(() => {
@@ -191,14 +201,19 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   }, [open, next1?.id, next1?.mtimeMs, next2?.id, next2?.mtimeMs]);
 
   const currentItem = queue[0] ?? null;
+  const lgSrc = currentItem?.mediaType === 'photo' ? mediaThumbLgUrl(currentItem.id, undefined, currentItem.mtimeMs) : '';
+  const lgLoaded = preview?.src === lgSrc && preview.loaded;
+  const lgFailed = preview?.src === lgSrc && !preview.loaded;
+  useEffect(() => {
+    const img = previewRef.current;
+    if (img?.complete && img.naturalWidth > 0) setPreview({ src: lgSrc, loaded: true });
+  }, [lgSrc, open]);
 
   useEffect(() => {
     setPlayingLive(false);
     setLiveTranscode(false);
     setVideoTranscode(defaultVideoQuality !== 'original');
     setRatingOpen(false);
-    setLgLoaded(false);
-    setLgFailed(false);
   }, [currentItem?.id]);
 
   const handleClose = useCallback(() => {
@@ -208,6 +223,14 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     }
     onClose();
   }, [onClose]);
+
+  const handleOpenTrash = useCallback(() => {
+    if (mutatedRef.current) {
+      mutatedRef.current = false;
+      onChangedRef.current();
+    }
+    onOpenTrash?.();
+  }, [onOpenTrash]);
 
   useEffect(() => {
     if (!open && mutatedRef.current) {
@@ -310,7 +333,6 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setMoveSheetOpen(false);
     try {
       await onMoveToFolder([currentItem.id], targetLibraryId, targetFolderPath, 'move', true);
-      recordRecentFolderKey(targetLibraryId, targetFolderPath);
       await api.batchMedia({ mediaIds: [currentItem.id], action: 'markOrganized' }).catch(() => {});
       mutatedRef.current = true;
       setProcessedCount((c) => c + 1);
@@ -346,13 +368,12 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   if (!open) return null;
 
   const swipeIntent = isDragging ? resolveTriageSwipe(dragOffset.x, dragOffset.y, 44, 52) : null;
-  const createLib = folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? folderTrees[0];
+  const createLib = folderTrees.find((t) => !t.isLocked || t.isUnlocked);
 
   const actionButtons = [
     { label: '回收站', icon: <Trash2 className="w-5 h-5" />, cls: 'bg-rose-600/20 hover:bg-rose-600/35 text-rose-400', onClick: () => void handleTrash() },
     { label: '跳过', icon: <SkipForward className="w-5 h-5" />, cls: 'bg-white/10 hover:bg-white/20 text-zinc-200', onClick: handleSkip },
     { label: '移目录', icon: <FolderInput className="w-5 h-5" />, cls: 'bg-blue-600/25 hover:bg-blue-600/40 text-blue-300', onClick: () => setMoveSheetOpen(true) },
-    { label: '评分', icon: <Star className="w-5 h-5" />, cls: `${ratingOpen ? 'bg-amber-500/30' : 'bg-white/10 hover:bg-white/20'} text-amber-300`, onClick: () => setRatingOpen((v) => !v) },
     { label: '收藏', icon: <Heart className="w-5 h-5" />, cls: 'bg-pink-600/20 hover:bg-pink-600/35 text-pink-400', onClick: () => void handleFavoriteKeep() },
     { label: '保留', icon: <Check className="w-5 h-5" />, cls: 'bg-emerald-600 hover:bg-emerald-500 text-white font-medium', onClick: () => void handleOrganizeKeep() },
   ];
@@ -361,7 +382,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     <div ref={modalRef} role="dialog" aria-modal="true" aria-label="单手快速挑片整理" tabIndex={-1} className="fixed inset-0 z-50 safe-inline bg-zinc-950 text-white flex flex-col select-none">
       <div className="flex items-center justify-between px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 bg-gradient-to-b from-black/80 to-transparent z-20 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <button type="button" onClick={handleClose} aria-label="退出快速挑片" className="p-2 rounded-full bg-white/10 hover:bg-white/20">
+          <button type="button" onClick={handleClose} aria-label="退出快速挑片" className="size-11 grid place-items-center rounded-full bg-white/10 hover:bg-white/20 shrink-0">
             <X className="w-5 h-5" />
           </button>
           <div className="min-w-0">
@@ -378,18 +399,35 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {currentItem && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setRatingOpen((v) => !v)}
+              aria-expanded={ratingOpen}
+              className={`min-h-9 px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors ${
+                ratingOpen || currentItem.rating > 0
+                  ? 'bg-amber-500/25 text-amber-300 border border-amber-400/30'
+                  : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+              }`}
+              title="设置星级评分"
+            >
+              <Star className={`w-3.5 h-3.5 ${currentItem.rating > 0 ? 'fill-current' : ''}`} />
+              <span>{currentItem.rating > 0 ? `${currentItem.rating}★` : '评分'}</span>
+            </button>
+          )}
           {currentItem?.hasLivePhoto && (
             <button
               type="button"
               onClick={() => setPlayingLive((v) => { if (!v) setLiveTranscode(false); return !v; })}
-              className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 ${playingLive ? 'bg-amber-400 text-black' : 'bg-white/15 hover:bg-white/25 text-white'}`}
+              className={`min-h-9 px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 ${playingLive ? 'bg-amber-400 text-black' : 'bg-white/15 hover:bg-white/25 text-white'}`}
             >
               <Sparkles className="w-3.5 h-3.5" />实况
             </button>
           )}
           <button
             type="button" disabled={undoStack.length === 0 || busy} onClick={() => void handleUndo()}
-            className="px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 text-xs flex items-center gap-1" title="撤销上一步 (Z)"
+            className="min-h-9 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 text-xs flex items-center gap-1" title="撤销上一步 (Z)"
           >
             <Undo2 className="w-3.5 h-3.5" />撤销
           </button>
@@ -411,7 +449,21 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
             <div className="w-16 h-16 rounded-3xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto"><CheckCircle2 className="w-8 h-8" /></div>
             <div className="text-lg font-semibold">太棒了，这批照片已挑完！</div>
             <p className="text-xs text-zinc-400 leading-relaxed">本次共处理 {processedCount} 项{trashedCount > 0 ? `（其中 ${trashedCount} 项已移入软件回收站）` : ''}。</p>
-            <button type="button" onClick={handleClose} className="px-5 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-sm font-medium">完成并返回</button>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-1">
+              <button type="button" onClick={handleClose} className="w-full sm:w-auto min-h-11 px-5 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-sm font-medium">
+                完成并返回
+              </button>
+              {trashedCount > 0 && onOpenTrash && (
+                <button
+                  type="button"
+                  onClick={handleOpenTrash}
+                  className="w-full sm:w-auto min-h-11 px-5 py-2.5 rounded-2xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/35 text-rose-300 text-sm font-medium inline-flex items-center justify-center gap-1.5"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  前往回收站确认清理（{trashedCount} 项）
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div
@@ -457,7 +509,15 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
             )}
 
             <div
-              className="relative w-full h-full flex items-center justify-center rounded-2xl overflow-hidden bg-black/50"
+              className={`relative w-full h-full flex items-center justify-center rounded-2xl overflow-hidden bg-black/50 transition-shadow ${
+                swipeIntent === 'organize'
+                  ? 'ring-2 ring-emerald-400/80'
+                  : swipeIntent === 'trash'
+                    ? 'ring-2 ring-rose-500/80'
+                    : swipeIntent === 'skip'
+                      ? 'ring-2 ring-zinc-400/70'
+                      : ''
+              }`}
               style={{
                 transform: `translate3d(${dragOffset.x}px, ${Math.min(40, dragOffset.y)}px, 0) rotate(${dragOffset.x * 0.03}deg)`,
                 transition: isDragging ? 'none' : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
@@ -480,11 +540,11 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
                   />
                   {!lgFailed && (
                     <img
-                      key={`triage-img-${currentItem.id}`}
-                      src={mediaThumbLgUrl(currentItem.id, undefined, currentItem.mtimeMs)}
+                      ref={previewRef} key={lgSrc}
+                      src={lgSrc}
                       alt={currentItem.filename} draggable={false}
-                      onLoad={() => setLgLoaded(true)}
-                      onError={() => { setLgLoaded(false); setLgFailed(true); }}
+                      onLoad={() => setPreview({ src: lgSrc, loaded: true })}
+                      onError={() => setPreview({ src: lgSrc, loaded: false })}
                       className={`relative max-w-full max-h-full object-contain rounded-xl transition-opacity duration-150 ${lgLoaded ? 'opacity-100' : 'opacity-0'}`}
                     />
                   )}
@@ -520,21 +580,23 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
           {ratingOpen && (
             <div className="flex items-center justify-center gap-2 py-1.5">
               {[1, 2, 3, 4, 5].map((star) => (
-                <button key={star} type="button" disabled={busy} onClick={() => void handleRateKeep(star)} className="w-10 h-10 rounded-full bg-white/10 hover:bg-amber-500/30 flex items-center justify-center active:scale-95" aria-label={`评 ${star} 星`}>
+                <button key={star} type="button" disabled={busy} onClick={() => void handleRateKeep(star)} className="size-11 rounded-full bg-white/10 hover:bg-amber-500/30 flex items-center justify-center active:scale-95" aria-label={`评 ${star} 星`}>
                   <Star className="w-5 h-5 text-amber-400 fill-amber-400" />
                 </button>
               ))}
             </div>
           )}
 
-          <div className="text-center text-[11px] text-zinc-500">
-            左滑跳过 · 上滑回收站 · 右滑保留{currentItem.hasLivePhoto ? ' · 长按播实况' : ''}
-          </div>
+          {shouldShowTriageGestureHint(processedCount) && (
+            <div className="text-center text-[11px] text-zinc-500">
+              左滑跳过 · 上滑回收站 · 右滑保留{currentItem.hasLivePhoto ? ' · 长按播实况' : ''}
+            </div>
+          )}
 
-          <div className="max-w-md mx-auto grid grid-cols-6 gap-2 items-center">
+          <div className="max-w-md mx-auto grid grid-cols-5 gap-2 items-stretch">
             {actionButtons.map((b) => (
-              <button key={b.label} type="button" disabled={busy} onClick={b.onClick} className={`flex flex-col items-center gap-1 py-2 rounded-2xl active:scale-95 transition-transform ${b.cls}`}>
-                {b.icon}<span className="text-[10px]">{b.label}</span>
+              <button key={b.label} type="button" disabled={busy} onClick={b.onClick} className={`min-h-13 flex flex-col items-center justify-center gap-1 py-2 rounded-2xl active:scale-95 transition-transform ${b.cls}`}>
+                {b.icon}<span className="text-[11px]">{b.label}</span>
               </button>
             ))}
           </div>

@@ -73,7 +73,7 @@ export const TopBar: React.FC = () => {
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
   const flatAlbums = useMemo(() => flattenAlbumOptions(catalog.albums), [catalog.albums]);
   const defaultCreateLib = useMemo(
-    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? catalog.folderTrees[0] ?? null,
+    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? null,
     [catalog.folderTrees],
   );
 
@@ -85,7 +85,7 @@ export const TopBar: React.FC = () => {
       <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-2 min-[20rem]:px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center justify-between w-full lg:w-auto gap-1 min-[20rem]:gap-3 max-[20rem]:flex-wrap">
           <div className="flex items-center gap-1 min-[20rem]:gap-3 min-w-0">
-            <button type="button" onClick={sel.handleClearSelection} title="取消选择 (Esc)" className="p-1.5 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
+            <button type="button" onClick={sel.handleClearSelection} title="取消选择 (Esc)" className="max-lg:size-11 max-lg:grid max-lg:place-items-center lg:p-1.5 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
               <X className="w-4 h-4" />
             </button>
             <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5 truncate">
@@ -99,12 +99,12 @@ export const TopBar: React.FC = () => {
                 type="button"
                 onClick={sel.selectRangeBetweenSelection}
                 disabled={batchBusy}
-                className="px-2.5 py-1 rounded-lg text-xs font-medium bg-blue-600 text-white active:bg-blue-700"
+                className="px-3 min-h-11 rounded-xl text-xs font-medium bg-blue-600 text-white active:bg-blue-700"
               >
                 连选区间
               </button>
             )}
-            <button type="button" onClick={sel.handleClearSelection} className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white/80 dark:bg-zinc-800/80 text-blue-700 dark:text-blue-200 border border-blue-200 dark:border-blue-700">
+            <button type="button" onClick={sel.handleClearSelection} className="px-3 min-h-11 rounded-xl text-xs font-medium bg-white/80 dark:bg-zinc-800/80 text-blue-700 dark:text-blue-200 border border-blue-200 dark:border-blue-700">
               完成
             </button>
           </div>
@@ -178,9 +178,11 @@ export const TopBar: React.FC = () => {
                   <Columns2 className="w-3.5 h-3.5 text-blue-500" />并排对比
                 </button>
               )}
-              <button type="button" disabled={batchBusy} onClick={() => ov.setToolDialog({ kind: 'addSelection' })} className={ACTION_BTN}>
-                <HeartHandshake className="w-3.5 h-3.5 text-rose-500" />加入家庭相册
-              </button>
+              {!nav.isViewingLockedFolder && (
+                <button type="button" disabled={batchBusy} onClick={() => ov.setToolDialog({ kind: 'addSelection' })} className={ACTION_BTN}>
+                  <HeartHandshake className="w-3.5 h-3.5 text-rose-500" />加入家庭相册
+                </button>
+              )}
               <button type="button" disabled={batchBusy} onClick={ov.openBatchDateSelection} title="批量偏移时区、修改拍摄时间或补充地点" className={ACTION_BTN}>
                 <CalendarClock className="w-3.5 h-3.5 text-sky-500" />修正时间/地点
               </button>
@@ -271,7 +273,7 @@ export const TopBar: React.FC = () => {
     <header className="@container sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/85 dark:bg-[#0f1115]/85 backdrop-blur-md px-2 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:pb-2.5 flex flex-wrap items-center justify-between gap-2 max-lg:max-h-[65dvh] max-lg:overflow-y-auto">
       <div className="flex items-center justify-between lg:justify-start gap-1.5 min-w-0 max-lg:w-full @max-[18rem]:flex-col @max-[18rem]:items-stretch">
         <div className="flex items-center gap-2 min-w-0">
-          <button type="button" onClick={() => nav.setMobileMenuOpen(true)} className="md:hidden size-10 grid place-items-center rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0" aria-label="打开菜单">
+          <button type="button" onClick={() => nav.setMobileMenuOpen(true)} className="md:hidden size-11 @max-[22rem]:size-10 grid place-items-center rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0" aria-label="打开菜单">
             <Menu className="w-5 h-5" />
           </button>
           <h1 className="font-semibold text-base truncate" title={nav.sectionTitle}>{nav.sectionTitle}</h1>
@@ -293,7 +295,18 @@ export const TopBar: React.FC = () => {
           )}
         </div>
 
-        <div className="flex lg:hidden items-center justify-between gap-1 shrink-0 [&>button]:size-10 [&>button]:grid [&>button]:place-items-center [&_svg]:size-4.5">
+        <div className="flex lg:hidden items-center justify-between gap-1 shrink-0 [&>button]:size-11 @max-[22rem]:[&>button]:size-10 [&>button]:grid [&>button]:place-items-center [&_svg]:size-4.5">
+          {nav.section === 'inbox' && catalog.canEdit && nav.totalCount > 0 && (
+            <button
+              type="button"
+              onClick={() => ov.setTriageOpen(true)}
+              aria-label="开启快速挑片"
+              title="开启单手卡片快速挑片整理模式"
+              className="@min-[29rem]:hidden rounded-xl border border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300"
+            >
+              <Layers className="w-4 h-4" />
+            </button>
+          )}
           {canEnterMobileSelect && (
             <button
               type="button"
@@ -370,13 +383,13 @@ export const TopBar: React.FC = () => {
             ref={searchInputRef}
             value={nav.searchInput} onChange={(e) => nav.setSearchInput(e.target.value)}
             placeholder={nav.searchMode === 'semantic' ? '描述画面，如 海边日落...' : '搜文件名、地点、OCR文字、人名...'}
-            className="flex-1 min-w-0 py-0.5 text-xs bg-transparent outline-none"
+            className="flex-1 min-w-0 py-0.5 text-base lg:text-xs bg-transparent outline-none"
           />
           {(nav.searchInput || mobileSearchOpen) && (
             <button
               type="button"
               onClick={() => { nav.setSearchInput(''); setMobileSearchOpen(false); }}
-              className="text-zinc-400 hover:text-zinc-600 shrink-0"
+              className="max-lg:size-8 max-lg:grid max-lg:place-items-center text-zinc-400 hover:text-zinc-600 shrink-0"
               aria-label="清空搜索"
             >
               <X className="w-3.5 h-3.5" />

@@ -55,7 +55,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
       <div className="space-y-1.5">
         <div className="flex items-center gap-1">
           <button
-            type="button" onClick={() => ov.openSettings(isAdmin ? 'ai' : 'appearance')}
+            type="button" onClick={() => ov.openSettings()}
             title="系统设置中心（AI 与 SigLIP2 模型 / 图库 / 安全 / 局域网 / 备份 / 外观）"
             className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap border transition-colors ${
               aiBusy

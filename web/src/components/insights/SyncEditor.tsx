@@ -3,7 +3,8 @@ import { MonitorSmartphone } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useAsyncAction } from '../../hooks/useAsync';
-import { ApiHttpError, apiPost } from '../../lib/api';
+import { useResource } from '../../hooks/useResource';
+import { ApiHttpError, apiPost, apiGet } from '../../lib/api';
 import { formatDuration, mediaThumbLgUrl, mediaVideoUrl } from '../../lib/format';
 import {
   encodeEntry, kindNames, reviewConflict, syncKey, validateReceipt, valueFor,
@@ -23,9 +24,28 @@ function initialValues(replica: Replica, item: MediaItem | null): Settings {
   };
 }
 
-export function SyncEditor({ replica, item, initialKind, readonly, reload }: {
+type EditorProps = {
   replica: Replica; item: MediaItem | null; initialKind: SyncKind; readonly: boolean; reload: () => void;
-}) {
+};
+
+export function SyncEditor(props: EditorProps) {
+  const item = props.item;
+  const { data, error } = useResource(item ? 'version/' + item.id : null, async signal => {
+    const { items } = await apiGet<{ items: MediaItem[] }>(`/api/timeline/items?ids=${item!.id}&contentKey=1`, signal);
+    const current = items[0];
+    if (!current?.sourceVersion || current.isMissing || current.id !== item!.id ||
+        current.mtimeMs !== item!.mtimeMs || current.fileSize !== item!.fileSize ||
+        (item!.sourceVersion && current.sourceVersion !== item!.sourceVersion) ||
+        (item!.contentKey && current.contentKey !== item!.contentKey)) {
+      throw new Error('原件已更改或尚未完成索引，请刷新后重新选择');
+    }
+    return current;
+  });
+  if (item && !data) return <ToolModal title="核对原件" busy={false}><p className="p-4">{error ?? '正在读取原件版本…'}</p></ToolModal>;
+  return <Draft {...props} item={data ?? null} />;
+}
+
+function Draft({ replica, item, initialKind, readonly, reload }: EditorProps) {
   const { showToast } = useCatalog();
   const { setToolDialog } = useOverlay();
   // A background refresh must not rebase an open draft onto a new revision.

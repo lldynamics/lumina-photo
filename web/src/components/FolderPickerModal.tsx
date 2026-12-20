@@ -23,6 +23,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState('');
   const [newFolderName, setNewFolderName] = useState('');
+  const pending = React.useRef(false);
   const [creating, setCreating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -49,26 +50,31 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     ? flatOptions.filter((opt) => opt.label.toLowerCase().includes(q) || opt.folderPath.toLowerCase().includes(q))
     : flatOptions;
 
+  const busy = creating || submitting;
+  const available = (libId: number, path: string) => !isExcluded(libId, path)
+    && flatOptions.some(o => o.libraryId === libId && o.folderPath === path && !o.isLockedSealed);
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newFolderName.trim();
     if (!name) return;
     const sel = parseFolderKey(selectedKey);
-    const libId = sel?.libraryId ?? folderTrees[0]?.libraryId;
-    if (!libId) return;
+    if (!sel || pending.current || !available(sel.libraryId, sel.folderPath)) return;
+    pending.current = true;
     setCreating(true);
     try {
-      const created = await onCreateFolder(libId, sel?.folderPath ?? '', name);
-      if (created) { setSelectedKey(formatFolderKey(libId, created)); setNewFolderName(''); }
-    } finally { setCreating(false); }
+      const created = await onCreateFolder(sel.libraryId, sel.folderPath, name);
+      if (created) { setSelectedKey(formatFolderKey(sel.libraryId, created)); setNewFolderName(''); }
+    } finally { pending.current = false; setCreating(false); }
   };
 
   const confirmTarget = async (libId: number, fp: string) => {
-    if (submitting || isExcluded(libId, fp)) return;
+    if (pending.current || !available(libId, fp)) return;
+    pending.current = true;
     setSubmitting(true);
     try { await onConfirm(libId, fp); onClose(); }
     catch { /* parent toast shows error; keep modal open */ }
-    finally { setSubmitting(false); }
+    finally { pending.current = false; setSubmitting(false); }
   };
 
   const handleConfirm = async () => {
@@ -80,7 +86,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     <ModalShell
       open={open}
       onClose={onClose}
-      onEscape={() => { if (!submitting && !creating) onClose(); }}
+      disableClose={busy} onEscape={onClose}
       ariaLabel="选择文件夹"
       title={title}
       subtitle={subtitle}
@@ -88,8 +94,8 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
       maxHeightClass="max-h-[min(85dvh,100%)]"
       footer={
         <div className="px-5 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-end gap-2">
-          <button type="button" onClick={onClose} className={BTN_SECONDARY}>取消</button>
-          <button type="button" disabled={submitting || !selectedKey} onClick={() => void handleConfirm()} className={BTN_PRIMARY}>
+          <button type="button" disabled={busy} onClick={onClose} className={BTN_SECONDARY}>取消</button>
+          <button type="button" disabled={busy || !selectedKey} onClick={() => void handleConfirm()} className={BTN_PRIMARY}>
             {submitting ? '处理中...' : confirmLabel}
           </button>
         </div>
@@ -108,9 +114,9 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
             const selected = selectedKey === key;
             return (
               <button
-                key={key} type="button" disabled={disabled || submitting}
+                key={key} type="button" disabled={disabled || busy}
                 onClick={() => setSelectedKey(key)}
-                onDoubleClick={() => { if (!disabled && !submitting) { setSelectedKey(key); void confirmTarget(opt.libraryId, opt.folderPath); } }}
+                onDoubleClick={() => { if (!disabled && !busy) { setSelectedKey(key); void confirmTarget(opt.libraryId, opt.folderPath); } }}
                 className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors disabled:opacity-35 ${
                   selected ? 'bg-blue-50 text-blue-700 font-medium dark:bg-blue-500/20 dark:text-blue-200' : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/60'
                 }`}
@@ -127,7 +133,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
 
         <form onSubmit={handleCreate} className="flex gap-1.5 pt-1">
           <input value={newFolderName} onChange={(e) => setNewFolderName(e.target.value)} placeholder="在当前选中目录下新建（支持 / 多级）..." className={INPUT_CLS} />
-          <button type="submit" disabled={creating || !newFolderName.trim()} className="px-3 py-2 rounded-xl bg-zinc-200 dark:bg-zinc-700 hover:bg-zinc-300 dark:hover:bg-zinc-600 font-medium disabled:opacity-50 flex items-center gap-1 shrink-0">
+          <button type="submit" disabled={busy || !selectedKey || !newFolderName.trim()} className="px-3 py-2 rounded-xl bg-zinc-200 dark:bg-zinc-700 hover:bg-zinc-300 dark:hover:bg-zinc-600 font-medium disabled:opacity-50 flex items-center gap-1 shrink-0">
             <FolderPlus className="w-3.5 h-3.5" />新建
           </button>
         </form>

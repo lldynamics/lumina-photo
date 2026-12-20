@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronRight, Download, EyeOff, Folder, FolderPlus, Layers, Lock, Share2, ShieldCheck, Unlock,
 } from 'lucide-react';
@@ -21,6 +21,16 @@ export const FolderAlbumHeader: React.FC = () => {
   const [dropChildKey, setDropChildKey] = useState<string | null>(null);
   const [creatingChildInline, setCreatingChildInline] = useState(false);
   const [childInlineName, setChildInlineName] = useState('');
+  const [creatingChildBusy, setCreatingChildBusy] = useState(false);
+
+  const activeFolderKey = nav.section === 'folderAlbum' && nav.activeFolder
+    ? `${nav.activeFolder.libraryId}::${nav.activeFolder.folderPath}`
+    : null;
+  useEffect(() => {
+    setCreatingChildInline(false);
+    setChildInlineName('');
+    setCreatingChildBusy(false);
+  }, [activeFolderKey]);
 
   if (nav.section === 'all' && !nav.debouncedSearch && catalog.memories.length > 0) {
     return (
@@ -87,6 +97,7 @@ export const FolderAlbumHeader: React.FC = () => {
   const activeLocked = af.folderPath ? Boolean(folderNode?.effectiveLocked) : Boolean(libTree?.isLocked);
   const activeUnlocked = af.folderPath ? Boolean(folderNode?.isUnlocked) : Boolean(libTree?.isUnlocked);
   const activeExcluded = af.folderPath ? Boolean(folderNode?.effectiveExcluded) : Boolean(libTree?.isExcluded || libTree?.isLocked);
+  const allPhotosOnly = af.folderPath ? folderNode?.effectiveAllPhotosOnly : libTree?.exclusionScope === 'allPhotos';
 
   return (
     <div className="@container pt-4 pb-2 space-y-3">
@@ -113,11 +124,13 @@ export const FolderAlbumHeader: React.FC = () => {
             )}
           </div>
         </div>
-      ) : activeExcluded && !activeLocked ? (
+      ) : (activeExcluded || allPhotosOnly) && !activeLocked ? (
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-700/80 bg-zinc-50 dark:bg-zinc-900/70 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
             <EyeOff className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-            <span>此文件夹已设为「排除显示」，不会出现在全部照片、收件箱、搜索、回忆、地图与人物/AI 中</span>
+            <span>{activeExcluded
+              ? '此文件夹已设为「排除显示」，不会出现在全部照片、收件箱、搜索、回忆、地图与人物/AI 中'
+              : '此文件夹仅在「全部照片」中隐藏，搜索和其他页面照常显示。'}</span>
           </div>
           {catalog.isAdmin && (
             <button
@@ -188,20 +201,36 @@ export const FolderAlbumHeader: React.FC = () => {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            if (creatingChildBusy) return;
             const name = childInlineName.trim();
             if (!name) return;
-            await catalog.createFolderAlbum(af.libraryId, af.folderPath, name);
-            setCreatingChildInline(false);
-            setChildInlineName('');
+            setCreatingChildBusy(true);
+            try {
+              const created = await catalog.createFolderAlbum(af.libraryId, af.folderPath, name);
+              if (created) {
+                setCreatingChildInline(false);
+                setChildInlineName('');
+              }
+            } finally {
+              setCreatingChildBusy(false);
+            }
           }}
           className="flex items-center gap-2 max-w-sm"
         >
           <input
-            autoFocus value={childInlineName} onChange={(e) => setChildInlineName(e.target.value)}
+            autoFocus disabled={creatingChildBusy} value={childInlineName} onChange={(e) => setChildInlineName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !creatingChildBusy) {
+                e.preventDefault();
+                e.stopPropagation();
+                setCreatingChildInline(false);
+                setChildInlineName('');
+              }
+            }}
             placeholder="输入名称或路径，如 日本/京都"
-            className="flex-1 min-w-0 px-3 py-1.5 rounded-xl text-xs border border-blue-400 bg-white dark:bg-zinc-900 outline-none"
+            className="flex-1 min-w-0 px-3 py-1.5 rounded-xl text-xs border border-blue-400 bg-white dark:bg-zinc-900 outline-none disabled:opacity-60"
           />
-          <button type="submit" className="px-3 py-1.5 rounded-xl text-xs bg-blue-600 text-white">创建</button>
+          <button type="submit" disabled={creatingChildBusy} className="px-3 py-1.5 rounded-xl text-xs bg-blue-600 text-white disabled:opacity-60">创建</button>
         </form>
       )}
 

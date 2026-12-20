@@ -24,6 +24,7 @@ function renderFolderIcon(isLocked?: boolean, isUnlocked?: boolean, isRoot?: boo
 
 export const SidebarFolderTree: React.FC = React.memo(() => {
   const { folderTrees, canEdit, isAdmin, createFolderAlbum } = useCatalog();
+  const createRoot = folderTrees.find(tree => !tree.isLocked || tree.isUnlocked);
   const nav = useNavigation();
   const sel = useSelectionActions();
   const ov = useOverlay();
@@ -107,7 +108,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
 
   const renderRow = (opts: {
     libraryId: number; folderPath: string; name: string; isRoot: boolean;
-    isLocked?: boolean; isUnlocked?: boolean; isExcluded?: boolean;
+    isLocked?: boolean; isUnlocked?: boolean; isExcluded?: boolean; allPhotosOnly?: boolean;
     totalCount: number; hasChildren?: boolean; isExpanded?: boolean; depth?: number;
   }) => {
     const key = `${opts.libraryId}::${opts.folderPath}`;
@@ -174,7 +175,8 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
         >
           {!opts.isRoot && (
             <button
-              type="button" aria-label="展开子文件夹"
+              type="button" disabled={!opts.hasChildren} aria-hidden={!opts.hasChildren}
+              aria-label={`${opts.isExpanded ? '收起' : '展开'} ${opts.name}`} aria-expanded={opts.isExpanded}
               className={`p-0.5 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-700 ${opts.hasChildren ? 'opacity-80' : 'opacity-0 pointer-events-none'}`}
               onClick={(e) => { e.stopPropagation(); toggleExpand(key); }}
             >
@@ -182,9 +184,9 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
             </button>
           )}
           {renderFolderIcon(opts.isLocked, opts.isUnlocked, opts.isRoot, isSelected || opts.isExpanded)}
-          <span className="truncate flex-1 [@media(hover:none)]:basis-14">{opts.name}</span>
-          {opts.isExcluded && !opts.isLocked && (
-            <span title="已从全部相册与搜索排除" className="shrink-0 text-zinc-400"><EyeOff className="w-3 h-3" /></span>
+          <button type="button" className="truncate flex-1 text-left [@media(hover:none)]:basis-14" aria-current={isSelected ? 'page' : undefined}>{opts.name}</button>
+          {(opts.isExcluded || opts.allPhotosOnly) && !opts.isLocked && (
+            <span title={opts.isExcluded ? '已从全部相册与搜索排除' : '仅在「全部照片」中隐藏'} className="shrink-0 text-zinc-400"><EyeOff className="w-3 h-3" /></span>
           )}
           {!sealed && (
             <span className={`text-[11px] text-zinc-400 tabular-nums ${opts.isRoot ? '' : 'mr-0.5'}`}>{opts.totalCount}</span>
@@ -251,6 +253,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
         {renderRow({
           libraryId: node.libraryId, folderPath: node.folderPath, name: node.name, isRoot: false,
           isLocked: node.effectiveLocked, isUnlocked: node.isUnlocked, isExcluded: node.effectiveExcluded,
+          allPhotosOnly: node.effectiveAllPhotosOnly,
           totalCount: node.totalCount, hasChildren, isExpanded, depth,
         })}
         {hasChildren && isExpanded && node.children.map((child) => renderFolderNode(child, depth + 1))}
@@ -262,10 +265,10 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
     <div>
       <div className="flex items-center justify-between px-2 mb-1.5">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">相册目录树（同步硬盘文件夹）</span>
-        {canEdit && folderTrees[0] && (
+        {canEdit && createRoot && (
           <button
             type="button" title="新建相册文件夹"
-            onClick={() => { setCreatingTarget(`${folderTrees[0].libraryId}::`); setNewFolderName(''); }}
+            onClick={() => { setCreatingTarget(`${createRoot.libraryId}::`); setNewFolderName(''); }}
             className="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -282,6 +285,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
               {renderRow({
                 libraryId: lib.libraryId, folderPath: '', name: lib.libraryName, isRoot: true,
                 isLocked: lib.isLocked, isUnlocked: lib.isUnlocked, isExcluded: lib.isExcluded, totalCount: lib.totalCount,
+                allPhotosOnly: lib.exclusionScope === 'allPhotos',
               })}
               {lib.children.map((child) => renderFolderNode(child, 1))}
             </div>

@@ -2,6 +2,9 @@ import React from 'react';
 import { X } from 'lucide-react';
 import { useModalFocus } from '../../hooks/useModalFocus';
 
+// Settings renders one embedded panel at a time and owns its close controls.
+export const EmbeddedCloseContext = React.createContext<((busy: boolean) => void) | null>(null);
+
 export interface ModalShellProps {
   open: boolean;
   embedded?: boolean;
@@ -41,7 +44,13 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   footer,
   children,
 }) => {
-  const modalRef = useModalFocus(open && !embedded, onEscape);
+  const setParentBusy = React.useContext(EmbeddedCloseContext);
+  React.useLayoutEffect(() => {
+    if (!open || !embedded || !disableClose || !setParentBusy) return;
+    setParentBusy(true);
+    return () => setParentBusy(false);
+  }, [open, embedded, disableClose, setParentBusy]);
+  const modalRef = useModalFocus(open && !embedded, disableClose ? () => {} : onEscape);
 
   if (!open) return null;
   if (embedded) return <>{children}</>;
