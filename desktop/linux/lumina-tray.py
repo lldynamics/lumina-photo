@@ -235,7 +235,7 @@ def build_menu_spec(state: TrayState) -> list[tuple]:
             ("action", "打开数据目录", "openDataDir", None, not state.quitting and bool(state.data_dir)),
             ("action", "查看运行日志", "openLogs", None, not state.quitting),
             ("separator",),
-            ("action", "重启服务", "restart", None, not state.quitting),
+            ("action", "重启服务", "restart", None, not state.quitting and state.status in ("running", "error")),
             ("action", "退出相册", "quit", None, not state.quitting),
         ]
     )
@@ -244,7 +244,7 @@ def build_menu_spec(state: TrayState) -> list[tuple]:
 
 def send_action(payload: dict) -> None:
     try:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
         sys.stdout.flush()
     except Exception:
         pass
@@ -253,15 +253,17 @@ def send_action(payload: dict) -> None:
 def start_stdin_reader(on_message, on_eof) -> None:
     def reader() -> None:
         try:
+            stream = getattr(sys.stdin, "buffer", sys.stdin)
+            ending = b"\n" if stream is not sys.stdin else "\n"
             while True:
-                line = sys.stdin.readline(MAX_LINE_BYTES + 1)
-                if line == "":
+                line = stream.readline(MAX_LINE_BYTES + 1)
+                if not line:
                     on_eof()
                     return
-                if len(line) > MAX_LINE_BYTES and not line.endswith("\n"):
+                if len(line) > MAX_LINE_BYTES and not line.endswith(ending):
                     while True:
-                        rest = sys.stdin.readline(MAX_LINE_BYTES)
-                        if rest == "" or rest.endswith("\n"):
+                        rest = stream.readline(MAX_LINE_BYTES)
+                        if not rest or rest.endswith(ending):
                             break
                     continue
                 text = line.strip()
@@ -346,6 +348,8 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
         menu.append(item)
 
     def on_restart():
+        if state.quitting or state.status not in ("running", "error"):
+            return
         state.status = "restarting"
         rebuild_menu()
         send_action({"action": "restart"})
@@ -504,6 +508,8 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
         menu.addAction(act)
 
     def on_restart():
+        if state.quitting or state.status not in ("running", "error"):
+            return
         state.status = "restarting"
         rebuild_menu()
         send_action({"action": "restart"})

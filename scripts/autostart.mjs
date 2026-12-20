@@ -28,6 +28,7 @@ export function xmlEscape(value) {
 
 export function desktopExecEscape(arg) {
   const s = String(arg);
+  assertDesktopValue(s);
   if (s.length === 0) return '""';
   const fieldSafe = s.replace(/%/g, '%%');
   if (/[\s"'\\><~|&;$*?()`#]/.test(s) || fieldSafe !== s) {
@@ -36,13 +37,24 @@ export function desktopExecEscape(arg) {
       .replace(/"/g, '\\"')
       .replace(/\$/g, '\\$')
       .replace(/`/g, '\\`');
-    return `"${escaped}"`;
+    return sanitizeDesktopScalar(`"${escaped}"`);
   }
   return fieldSafe;
 }
 
-function sanitizeDesktopScalar(value) {
-  return String(value ?? '').replace(/[\r\n]/g, '');
+function assertDesktopValue(value) {
+  if (/[\0\r\n]/.test(value)) throw new Error('桌面启动项不能包含换行或空字符');
+}
+
+// The key file parser consumes one escape layer before parsing Exec tokens.
+export function sanitizeDesktopScalar(value) {
+  const text = String(value ?? '');
+  assertDesktopValue(text);
+  return text.replace(/\\/g, '\\\\').replace(/\t/g, '\\t');
+}
+
+function decodeDesktopScalar(text) {
+  return text.replace(/\\([\\st])/g, (_, ch) => ch === 't' ? '\t' : ch === 's' ? ' ' : ch);
 }
 
 export function getAutostartPath(options = {}) {
@@ -89,12 +101,20 @@ export function isAutostartEnabled(options = {}) {
   return true;
 }
 
-function serviceEnvironment() {
+function serviceEnvironment(projectDir) {
   const keys = ['PORT', 'HOST', 'LUMINA_TLS_CERT', 'LUMINA_TLS_KEY', 'LUMINA_PUBLIC_ORIGIN',
-    'LUMINA_ALLOWED_ROOTS', 'LUMINA_TRUST_PROXY', 'LUMINA_ALLOW_INSECURE_LAN', 'LUMINA_CORS_ORIGINS'];
+    'LUMINA_ALLOWED_ROOTS', 'LUMINA_TRUST_PROXY', 'LUMINA_PROXY_IP_HEADER', 'LUMINA_ALLOW_INSECURE_LAN', 'LUMINA_CORS_ORIGINS',
+    'LUMINA_AUTO_BACKUP_INTERVAL_HOURS', 'LUMINA_AUTO_BACKUP_KEEP', 'LUMINA_TRASH_DIR',
+    'LUMINA_SCAN_INTERVAL_MIN', 'LUMINA_SCAN_CONCURRENCY', 'LUMINA_AI_QUIET_HOURS', 'LUMINA_AI_THROTTLE_MS',
+    'LUMINA_LG_CACHE_MB', 'LUMINA_VIDEO_HWACCEL', 'LUMINA_VAAPI_DEVICE', 'LUMINA_PERF_INTERVAL_MS'];
   return keys.filter(key => process.env[key]).map(key => {
     const value = process.env[key];
-    return [key, key === 'LUMINA_TLS_CERT' || key === 'LUMINA_TLS_KEY' ? path.resolve(value) : value];
+    if (key === 'LUMINA_ALLOWED_ROOTS') {
+      return [key, value.split(new RegExp(`[${path.delimiter},]`)).map(p => p.trim()).filter(Boolean)
+        .map(p => path.resolve(projectDir, p)).join(path.delimiter)];
+    }
+    const isPath = ['LUMINA_TLS_CERT', 'LUMINA_TLS_KEY', 'LUMINA_TRASH_DIR', 'LUMINA_VAAPI_DEVICE'].includes(key);
+    return [key, isPath ? path.resolve(projectDir, value) : value];
   });
 }
 
@@ -159,7 +179,7 @@ export function buildMacosPlist({
     `    <string>${xmlEscape(pathParts.join(':'))}</string>`,
     '    <key>LUMINA_DATA_DIR</key>',
     `    <string>${xmlEscape(resolvedDataDir)}</string>`,
-    ...serviceEnvironment().flatMap(([key, value]) => [
+    ...serviceEnvironment(resolvedProjectDir).flatMap(([key, value]) => [
       `    <key>${key}</key>`, `    <string>${xmlEscape(value)}</string>`,
     ]),
     '  </dict>',
@@ -196,7 +216,7 @@ export function buildLinuxAutostartDesktop({
   const startScript = path.join(resolvedProjectDir, 'scripts', 'start.mjs');
   const resolvedDataDir = dataDir ? path.resolve(dataDir) : process.env.LUMINA_DATA_DIR ? path.resolve(process.env.LUMINA_DATA_DIR) : null;
 
-  const variables = serviceEnvironment();
+  const variables = serviceEnvironment(resolvedProjectDir);
   if (resolvedDataDir) variables.unshift(['LUMINA_DATA_DIR', resolvedDataDir]);
   const envPrefix = variables.length ? ['env', ...variables.map(([key, value]) =>
     desktopExecEscape(`${key}=${value}`))] : [];
@@ -263,7 +283,7 @@ function refreshMacosLauncher(content, projectDir, nodePath, appBundlePath) {
 
 function refreshLinuxLauncher(content, projectDir, nodePath, iconPath) {
   const execPattern = /^Exec=([^\r\n]*)/m;
-  const oldExec = content.match(execPattern)?.[1] ?? '';
+  const oldExec = decodeDesktopScalar(content.match(execPattern)?.[1] ?? '');
   const args = [...oldExec.matchAll(/"(?:\\.|[^"\\])*"|[^"\s]+/g)];
   let programIndex = 0;
   if (args[0]?.[0] === 'env') {
@@ -272,7 +292,7 @@ function refreshLinuxLauncher(content, projectDir, nodePath, iconPath) {
   }
   const executable = args[programIndex];
   const startupScript = args[programIndex + 1];
-  const oldProject = content.match(/^Path=([^\r\n]*)/m)?.[1];
+  const oldProject = decodeDesktopScalar(content.match(/^Path=([^\r\n]*)/m)?.[1] ?? '');
   if (!executable || !startupScript || !/\/scripts\/start\.mjs"?$/.test(startupScript[0]) || !oldProject) {
     throw new Error('现有开机启动配置的启动路径无法识别，已保留原文件');
   }
@@ -281,13 +301,14 @@ function refreshLinuxLauncher(content, projectDir, nodePath, iconPath) {
     desktopExecEscape(nodePath),
     desktopExecEscape(path.join(projectDir, 'scripts', 'start.mjs')),
   ].join(' ');
-  const exec = oldExec.slice(0, executable.index) + launcher + oldExec.slice(previousLauncherEnd);
+  const exec = sanitizeDesktopScalar(oldExec.slice(0, executable.index)) + launcher +
+    sanitizeDesktopScalar(oldExec.slice(previousLauncherEnd));
   return content
     .replace(execPattern, () => 'Exec=' + exec)
     .replace(/^Path=[^\r\n]*/m, () => 'Path=' + sanitizeDesktopScalar(projectDir))
     .replace(/^Icon=([^\r\n]*)/m, (line, oldIcon) => {
       const generatedIcon = path.join(oldProject, 'desktop', 'assets', 'app-icon.png');
-      return oldIcon === generatedIcon
+      return decodeDesktopScalar(oldIcon) === generatedIcon
         ? 'Icon=' + sanitizeDesktopScalar(iconPath ?? path.join(projectDir, 'desktop', 'assets', 'app-icon.png'))
         : line;
     });
@@ -333,7 +354,8 @@ export function setAutostartEnabled(enabled, options = {}) {
   );
 
   if (platform === 'darwin') {
-    fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true, mode: 0o700 });
     const appBundlePath = resolveMacosTrayBundle({ projectDir, homeDir, appBundlePath: options.appBundlePath });
     const plist = buildMacosPlist({
       appBundlePath,

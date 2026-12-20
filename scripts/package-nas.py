@@ -2,7 +2,7 @@
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 def main():
@@ -28,9 +28,13 @@ def main():
         staged = Path(temp.name)
     try:
         with ZipFile(staged, "w", ZIP_DEFLATED) as bundle:
+            files["SHA256SUMS.txt"] = manifest.encode()
             for name, data in files.items():
-                bundle.writestr(f"{release}/{name}", data)
-            bundle.writestr(f"{release}/SHA256SUMS.txt", manifest)
+                entry = ZipInfo(f"{release}/{name}")
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                bundle.writestr(entry, data, compress_type=ZIP_DEFLATED)
+        staged.chmod(0o644)
         staged.replace(archive)
     finally:
         staged.unlink(missing_ok=True)

@@ -46,6 +46,8 @@ export class LanDiscoveryService {
   private mdnsStarted = false;
   private tlsCertificate: X509Certificate | null = null;
 
+  constructor(private readonly createBonjour = (onError: () => void) => new Bonjour({}, onError)) {}
+
   setTlsCertificate(certificate: X509Certificate | null): void {
     this.tlsCertificate = certificate;
   }
@@ -60,36 +62,39 @@ export class LanDiscoveryService {
   startMdns(port: number, host = '127.0.0.1', tlsEnabled = false): void {
     this.listener = { host, port };
     if (this.bonjour || host !== '0.0.0.0') return;
-    if (!this.supportsHost(os.hostname().replace(/\.local$/i, '') + '.local', tlsEnabled)) return;
+    const localHost = os.hostname().replace(/\.local$/i, '') + '.local';
+    if (!this.supportsHost(localHost, tlsEnabled)) return;
     try {
-      this.bonjour = new Bonjour();
-      this.service = this.bonjour.publish({
+      const fail = () => {
+        if (this.bonjour === instance) this.stop();
+      };
+      const instance = this.createBonjour(fail);
+      this.bonjour = instance;
+      // bonjour-service does not forward multicast-dns socket errors.
+      const transport = (instance as unknown as { server: { mdns: NodeJS.EventEmitter } }).server.mdns;
+      transport.on('error', fail);
+      this.service = instance.publish({
+        host: localHost,
         name: '自己用的一个相册',
         type: tlsEnabled ? 'https' : 'http',
         port,
         disableIPv6: true,
         txt: { app: 'lumina-photo' },
       });
-      this.service.on('error', () => {
-        // Non-fatal in restricted environments
-        this.mdnsStarted = false;
-      });
-      this.mdnsStarted = true;
+      this.service.on('error', fail);
+      this.mdnsStarted = this.bonjour === instance;
     } catch {
-      this.mdnsStarted = false;
+      this.stop();
     }
   }
 
   stop(): void {
-    try {
-      this.service?.stop?.();
-      this.bonjour?.destroy();
-    } catch {
-      // ignore
-    }
+    const { service, bonjour } = this;
     this.service = null;
     this.bonjour = null;
     this.mdnsStarted = false;
+    try { service?.stop?.(); } catch { /* already closed */ }
+    try { bonjour?.destroy(); } catch { /* already closed */ }
   }
 
   async getNetworkInfo(

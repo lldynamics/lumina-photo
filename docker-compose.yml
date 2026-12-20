@@ -4,6 +4,7 @@ services:
     image: lumina-photo:latest
     container_name: lumina-photo
     restart: unless-stopped
+    stop_grace_period: 60s
     # 建议与宿主机数据目录所有者 UID:GID 一致，且宿主机 ./data 权限设为 chmod 700
     user: "${PUID:-1000}:${PGID:-1000}"
     ports:

@@ -34,6 +34,13 @@ const TRAY_ICON_PNG = path.join(
 );
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const SERVER_STOP_TIMEOUT_MS = 60_000;
+const windowsRoot = process.env.SystemRoot || 'C:\\Windows';
+const windowsSystem = (...names) => path.join(windowsRoot, 'System32', ...names);
+// A terminal or tray can disappear between a writable check and the write.
+process.stderr.on('error', () => {});
+let onOutputLost;
+process.stdout.on('error', () => onOutputLost?.());
 
 function parseArgs(argv) {
   let managedByTray = false;
@@ -141,6 +148,7 @@ function spawnDetached(cmd, args, options = {}) {
   try {
     const child = spawn(cmd, args, {
       detached: true,
+      windowsHide: true,
       stdio: 'ignore',
       ...options,
     });
@@ -170,7 +178,7 @@ function openExternalTarget(target) {
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
       spawnDetached(
-        'powershell.exe',
+        windowsSystem('WindowsPowerShell', 'v1.0', 'powershell.exe'),
         [
           '-NoProfile',
           '-NonInteractive',
@@ -182,7 +190,7 @@ function openExternalTarget(target) {
         { env: { ...process.env, LUMINA_OPEN_TARGET: parsed.href } },
       );
     } else {
-      spawnDetached('explorer.exe', [path.resolve(target)]);
+      spawnDetached(path.join(windowsRoot, 'explorer.exe'), [path.resolve(target)]);
     }
   }
 }
@@ -214,7 +222,8 @@ function copyTextToClipboard(text) {
       if (res.status === 0) return;
     }
   } else if (process.platform === 'win32') {
-    spawnSync('clip.exe', [], {
+    spawnSync(windowsSystem('clip.exe'), [], {
+      windowsHide: true,
       input: text,
       encoding: 'utf8',
       stdio: ['pipe', 'ignore', 'ignore'],
@@ -278,7 +287,49 @@ function ensurePrivateDataDir(dataDir) {
   return realDir;
 }
 
-async function waitForChildExit(child, timeoutMs = 6000) {
+function forceKillChildTree(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 3000,
+      });
+    } catch {
+      // ignore and fall back to direct kill
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // ignore
+  }
+}
+
+function requestGracefulServerStop(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    if (child.connected) {
+      try {
+        child.disconnect();
+        return;
+      } catch {
+        // fall through to force kill if IPC channel is already broken
+      }
+    }
+    forceKillChildTree(child);
+    return;
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
+async function waitForChildExit(child, timeoutMs, { force = true } = {}) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
@@ -288,14 +339,12 @@ async function waitForChildExit(child, timeoutMs = 6000) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      child.off('exit', finish);
       resolve();
     };
     const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
+      if (!force) return finish();
+      forceKillChildTree(child);
       setTimeout(finish, 300);
     }, timeoutMs);
     child.once('exit', finish);
@@ -303,7 +352,7 @@ async function waitForChildExit(child, timeoutMs = 6000) {
 }
 
 async function main() {
-  await requireSupportedRuntime();
+  const DatabaseSync = await requireSupportedRuntime();
   const opts = parseArgs(process.argv.slice(2));
   const dataDir = ensurePrivateDataDir(getConfiguredDataDir());
   const autostartOptions = { dataDir, macosRelease: opts.bundledRuntime };
@@ -312,6 +361,27 @@ async function main() {
   const runtimeFile = path.join(dataDir, 'tray-runtime.json');
   const requestedPort = getConfiguredPort();
   const configuredHost = getConfiguredHost();
+
+  // The server's own lock is acquired too late to serialize two tray launches:
+  // they could both start installing packages or building before either is ready.
+  const supervisorLock = new DatabaseSync(path.join(dataDir, '.supervisor-lock.sqlite'));
+  try {
+    supervisorLock.exec('BEGIN IMMEDIATE');
+  } catch (error) {
+    supervisorLock.close();
+    if (error.errcode !== 5 && error.errcode !== 6) throw error;
+    const current = checkRuntimeAlreadyRunning(runtimeFile);
+    let url = null;
+    if (current && Number.isInteger(current.port) && current.port > 0 && current.port <= 65535 &&
+        await canConnectTcp(resolveRuntimeProbeHost(current, configuredHost), current.port)) {
+      url = reusableRuntimeUrl(current, process.env.LUMINA_PUBLIC_ORIGIN);
+    }
+    if (opts.openOnReady && url) openExternalTarget(url);
+    if (opts.managedByTray) process.stdout.write(JSON.stringify({ type: 'alreadyRunning', url }) + '\n');
+    else console.log('相册服务已在启动或运行中。');
+    return;
+  }
+  process.once('exit', () => supervisorLock.close());
 
   // Restrict newly created private data before creating logs or starting the server.
   fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
@@ -382,6 +452,7 @@ async function main() {
   const installController = new AbortController();
   let runtimePreparation;
   let isRestarting = false;
+  let startInFlight;
   let initialOpenDone = false;
   let buildHasRun = false;
 
@@ -648,14 +719,19 @@ async function main() {
       }
       trayChild = spawn(pyBin, pyArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, PYTHONUTF8: '1' },
       });
     } else {
       return;
     }
 
+    const tray = trayChild;
+    tray.stdin?.on('error', err => writeLog(`[tray] input closed: ${err.message}\n`));
+    tray.stdout?.on('error', err => writeLog(`[tray] output closed: ${err.message}\n`));
+    tray.stderr?.on('error', () => {});
     trayChild.on('error', (err) => {
       writeLog(`[tray] spawn error: ${err.message}\n`);
-      trayChild = null;
+      if (trayChild === tray) trayChild = null;
     });
 
     trayChild.stderr?.on('data', (chunk) => {
@@ -664,6 +740,7 @@ async function main() {
 
     if (trayChild.stdout) {
       const rl = readline.createInterface({ input: trayChild.stdout });
+      rl.on('error', () => rl.close());
       rl.on('line', handleTrayLine);
     }
 
@@ -671,7 +748,7 @@ async function main() {
       if (code && code !== 0 && code !== 75) {
         writeLog(`[tray] exited with code ${code}\n`);
       }
-      trayChild = null;
+      if (trayChild === tray) trayChild = null;
     });
 
     pushState();
@@ -680,8 +757,10 @@ async function main() {
   const ensureBuiltIfNeeded = async () => {
     if (buildHasRun || process.env.LUMINA_SKIP_BUILD === '1') return;
 
-    const shouldCheckBuild =
-      opts.managedByTray || !fs.existsSync(SERVER_ENTRY) || !fs.existsSync(WEB_INDEX);
+    // Only npm start runs the prestart hook. Headless and login launchers
+    // must verify the source/output fingerprints even when dist exists.
+    const shouldCheckBuild = opts.managedByTray || opts.noTray || process.env.npm_lifecycle_event !== 'start' ||
+      !fs.existsSync(SERVER_ENTRY) || !fs.existsSync(WEB_INDEX);
     if (!shouldCheckBuild) {
       buildHasRun = true;
       return;
@@ -701,10 +780,13 @@ async function main() {
           cwd: PROJECT_DIR,
           stdio: ['ignore', 'pipe', 'pipe'],
           env: process.env,
+          windowsHide: true,
         },
       );
       buildChild = proc;
       let errTail = '';
+      proc.stdout?.on('error', () => {});
+      proc.stderr?.on('error', () => {});
       proc.stdout?.on('data', (d) => writeLog(d));
       proc.stderr?.on('data', (d) => {
         writeLog(d);
@@ -736,8 +818,12 @@ async function main() {
     });
   };
 
-  const startServerProcess = async () => {
-    if (shuttingDown) return;
+  const startServerProcess = () => {
+    if (shuttingDown || serverChild) return Promise.resolve();
+    return startInFlight ??= launchServer().finally(() => { startInFlight = undefined; });
+  };
+
+  const launchServer = async () => {
     state.status = 'starting';
     state.error = null;
     pushState();
@@ -757,6 +843,9 @@ async function main() {
 
     if (shuttingDown) return;
 
+    if (serverChild) throw new Error('已有相册服务正在运行');
+    state.status = 'starting';
+    pushState();
     const serverEntry = path.join(serverProjectDir, 'server', 'dist', 'index.js');
     if (!fs.existsSync(serverEntry)) {
       throw new Error(`找不到编译后的服务端入口: ${serverEntry}`);
@@ -766,9 +855,24 @@ async function main() {
     const child = fork(serverEntry, [], {
       cwd: serverProjectDir,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: { ...process.env, LUMINA_BUNDLED_RUNTIME: opts.bundledRuntime ? '1' : '0' },
+      windowsHide: true,
+      env: { ...process.env, LUMINA_SUPERVISED: '1', LUMINA_BUNDLED_RUNTIME: opts.bundledRuntime ? '1' : '0' },
     });
     serverChild = child;
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+    child.on('error', err => {
+      if (serverChild !== child || shuttingDown) return;
+      writeLog(`[server] ${err.message}\n`);
+      state.status = 'error';
+      state.error = err.message;
+      pushState();
+      if (!child.pid) {
+        serverChild = null;
+        removeRuntimeFileIfOwned();
+        if (!opts.managedByTray) void shutdown('server-spawn-error', 1);
+      }
+    });
 
     child.stdout?.on('data', (chunk) => {
       writeLog(chunk);
@@ -786,6 +890,7 @@ async function main() {
     });
 
     child.on('message', (msg) => {
+      if (serverChild !== child || shuttingDown) return;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'ready') {
         boundHost = msg.host;
@@ -821,9 +926,8 @@ async function main() {
     });
 
     child.on('exit', async (code, signal) => {
-      if (serverChild === child) {
-        serverChild = null;
-      }
+      if (serverChild !== child) return;
+      serverChild = null;
       if (shuttingDown || isRestarting) {
         return;
       }
@@ -848,34 +952,30 @@ async function main() {
   };
 
   const restartServer = async () => {
-    if (shuttingDown || isRestarting || runtimePreparation) return;
+    if (shuttingDown || isRestarting || startInFlight || buildChild || runtimePreparation ||
+        !['running', 'error'].includes(state.status)) return;
     isRestarting = true;
     state.status = 'restarting';
     state.error = null;
     pushState();
 
-    const prev = serverChild;
-    if (prev && prev.exitCode === null && prev.signalCode === null) {
-      try {
-        prev.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await waitForChildExit(prev, 6000);
-    }
-
-    if (shuttingDown) {
-      isRestarting = false;
-      return;
-    }
-    isRestarting = false;
     try {
+      const prev = serverChild;
+      if (prev && prev.exitCode === null && prev.signalCode === null) {
+        requestGracefulServerStop(prev);
+        await waitForChildExit(prev, SERVER_STOP_TIMEOUT_MS, { force: false });
+        if (prev.exitCode === null && prev.signalCode === null) throw new Error('旧服务尚未退出，请稍后重试');
+      }
+      if (shuttingDown) return;
+      removeRuntimeFileIfOwned();
       await startServerProcess();
     } catch (err) {
       if (shuttingDown) return;
       state.status = 'error';
       state.error = err instanceof Error ? err.message : String(err);
       pushState();
+    } finally {
+      isRestarting = false;
     }
   };
 
@@ -890,22 +990,28 @@ async function main() {
 
     const activeBuild = buildChild;
     if (activeBuild && activeBuild.exitCode === null && activeBuild.signalCode === null) {
-      try {
-        activeBuild.kill('SIGTERM');
-      } catch {
-        // ignore
+      if (process.platform === 'win32' && activeBuild.pid) {
+        const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+        spawnSync(taskkill, ['/PID', String(activeBuild.pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 3000,
+        });
+      } else {
+        try {
+          activeBuild.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
       }
       await waitForChildExit(activeBuild, 4000);
     }
 
     const child = serverChild;
     if (child && child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await waitForChildExit(child, 6000);
+      requestGracefulServerStop(child);
+      // Allow a pending local import to finish the current file before closing SQLite.
+      await waitForChildExit(child, SERVER_STOP_TIMEOUT_MS);
     }
 
     removeRuntimeFileIfOwned();
@@ -915,7 +1021,9 @@ async function main() {
   };
 
   if (opts.managedByTray) {
+    onOutputLost = () => void shutdown('stdout-closed');
     const rl = readline.createInterface({ input: process.stdin });
+    rl.on('error', () => void shutdown('stdin-closed'));
     rl.on('line', handleTrayLine);
     rl.on('close', () => {
       void shutdown('stdin-eof', 0);

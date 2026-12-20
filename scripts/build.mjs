@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { runChild } from './run-child.mjs';
 import { fileURLToPath } from 'node:url';
 import { requireSupportedRuntime } from './check-runtime.mjs';
 
@@ -12,7 +13,7 @@ process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const stampName = '.lumina-build.json';
 const projects = ['server', 'web'];
 const inputs = [
-  'package.json', 'scripts/build.mjs', 'scripts/check-runtime.mjs', 'server/package.json', 'server/package-lock.json',
+  'package.json', 'scripts/build.mjs', 'scripts/check-runtime.mjs', 'scripts/run-child.mjs', 'server/package.json', 'server/package-lock.json',
   'server/tsconfig.json', 'server/src', 'web/package.json', 'web/package-lock.json',
   'web/tsconfig.json', 'web/vite.config.ts', 'web/index.html', 'web/src', 'web/public',
 ];
@@ -80,11 +81,17 @@ function resolveNpmCli() {
   throw new Error('未找到 npm CLI，请在已配置 npm 的终端运行 npm run build。');
 }
 
-function build() {
+const controller = new AbortController();
+const cancel = () => controller.abort();
+process.once('SIGINT', cancel);
+process.once('SIGTERM', cancel);
+process.stdout.on('error', cancel);
+process.stderr.on('error', cancel);
+async function build() {
   recoverBuild();
   const sources = fingerprint(inputs);
   const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
-  const revision = spawnSync('git', ['log', '-1', '--format=%H %cI'], { encoding: 'utf8' });
+  const revision = spawnSync('git', ['log', '-1', '--format=%H %cI'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
   const [commit = null, committedAt = null] = revision.status === 0 ? revision.stdout.trim().split(' ') : [];
   const destinations = projects.map(project => project + '/dist');
   if (process.argv.includes('--if-needed')) {
@@ -104,10 +111,12 @@ function build() {
       savePhase('building', stages, previous);
       if (process.platform !== 'win32') fs.chmodSync(stage, 0o755);
       const args = ['--prefix', project, 'run', 'build', '--', '--outDir', stage];
-      const result = npmCli
-        ? spawnSync(process.execPath, [npmCli, ...args], { stdio: 'inherit' })
-        : spawnSync('npm', args, { stdio: 'inherit' });
-      if (result.status !== 0) throw result.error ?? new Error(project + ' 构建失败');
+      try {
+        await runChild(npmCli ? process.execPath : 'npm', npmCli ? [npmCli, ...args] : args,
+          { signal: controller.signal });
+      } catch (error) {
+        throw new Error(project + ' 构建失败', { cause: error });
+      }
     }
     fs.accessSync(path.join(stages[0], 'index.js'));
     fs.accessSync(path.join(stages[1], 'index.html'));
@@ -136,5 +145,5 @@ fs.mkdirSync('.lumina-build', { recursive: true });
 const lock = new DatabaseSync('.lumina-build/lock.db');
 try {
   lock.exec('PRAGMA busy_timeout=180000; BEGIN IMMEDIATE');
-  build();
+  await build();
 } finally { lock.close(); }

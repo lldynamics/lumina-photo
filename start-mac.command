@@ -27,7 +27,7 @@ done < <(
         printf '%s\n' "$d"
       fi
     done
-  } | sort -r
+  } | /usr/bin/sort -Vr
 )
 for fallback in /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.local/bin/node"; do
   if [ -x "$fallback" ]; then

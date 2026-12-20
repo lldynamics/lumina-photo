@@ -24,7 +24,7 @@ struct TrayMessage: Codable, Sendable {
   let error: String?
 }
 
-struct BundleConfig: Codable {
+struct BundleConfig: Codable, Sendable {
   let projectDir: String?
   let nodePath: String?
 }
@@ -67,6 +67,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
   private var supervisorProcess: Process?
   private var supervisorWriteHandle: FileHandle?
   private var stderrTail = ""
+  private var probingRuntime = false
   private var isQuitting = false
   private var receivedAlreadyRunning = false
 
@@ -97,10 +98,42 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
   }
 
+  private var pendingTerminateReply = false
+  // The supervisor gives the server 60 seconds to finish the current file.
+  private let supervisorExitGrace: TimeInterval = 65
+
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if !isIpcMode && !receivedAlreadyRunning, let proc = supervisorProcess, proc.isRunning {
+      pendingTerminateReply = true
+      if !isQuitting {
+        if !triggerQuit(deferImmediateFinish: true) {
+          pendingTerminateReply = false
+          return .terminateNow
+        }
+      } else if !(supervisorProcess?.isRunning ?? false) {
+        pendingTerminateReply = false
+        return .terminateNow
+      }
+      return .terminateLater
+    }
+    return .terminateNow
+  }
+
+  private func finishTermination() {
+    if pendingTerminateReply {
+      pendingTerminateReply = false
+      NSApp.reply(toApplicationShouldTerminate: true)
+    } else {
+      NSApp.terminate(nil)
+    }
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
     if !isIpcMode && !receivedAlreadyRunning, let proc = supervisorProcess, proc.isRunning {
       sendAction(["action": "quit"])
       proc.terminate()
+      // Closing our pipes also requests shutdown. Let the supervisor drain
+      // pending writes even when macOS bypasses applicationShouldTerminate.
     }
   }
 
@@ -152,9 +185,12 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     triggerQuit()
   }
 
-  private func startReadingHandle(_ handle: FileHandle, supervisor: Process? = nil) {
+  private func startReadingHandle(_ handle: FileHandle, supervisor: Process? = nil, drained: DispatchGroup? = nil) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      defer { try? handle.close() }
+      defer {
+        try? handle.close()
+        drained?.leave()
+      }
       var buffer = Data()
       while true {
         guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else {
@@ -182,9 +218,12 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func startReadingStderr(_ handle: FileHandle, supervisor: Process) {
+  private func startReadingStderr(_ handle: FileHandle, supervisor: Process, drained: DispatchGroup) {
     DispatchQueue.global(qos: .utility).async { [weak self] in
-      defer { try? handle.close() }
+      defer {
+        try? handle.close()
+        drained.leave()
+      }
       var rawBuffer = Data()
       while true {
         guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else { break }
@@ -493,8 +532,9 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
 
     menu.addItem(.separator())
 
-    addActionItem("重启服务", enabled: !isQuitting) { [weak self] in
-      guard let self else { return }
+    let canRestart = !isQuitting && !probingRuntime && ["running", "error"].contains(currentStatus)
+    addActionItem("重启服务", enabled: canRestart) { [weak self] in
+      guard let self, !self.isQuitting, !self.probingRuntime, ["running", "error"].contains(self.currentStatus) else { return }
       self.currentStatus = "restarting"
       self.currentError = nil
       self.updateStatusIcon()
@@ -511,34 +551,38 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func triggerQuit() {
-    if isQuitting { return }
+  @discardableResult
+  private func triggerQuit(deferImmediateFinish: Bool = false) -> Bool {
+    if isQuitting { return supervisorProcess?.isRunning ?? false }
     isQuitting = true
     rebuildMenu()
 
     if isIpcMode {
       sendAction(["action": "quit"])
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-        NSApp.terminate(nil)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        self?.finishTermination()
       }
-      return
+      return true
     }
 
     guard let proc = supervisorProcess, proc.isRunning else {
-      NSApp.terminate(nil)
-      return
+      if !deferImmediateFinish {
+        finishTermination()
+      }
+      return false
     }
 
     sendAction(["action": "quit"])
-    DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
-      guard let self else { return }
-      if let p = self.supervisorProcess, p.isRunning {
-        p.terminate()
-      }
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-        NSApp.terminate(nil)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self, weak proc] in
+      guard let self, let proc, self.supervisorProcess === proc, proc.isRunning else { return }
+      proc.terminate()
+      DispatchQueue.main.asyncAfter(deadline: .now() + self.supervisorExitGrace) { [weak self, weak proc] in
+        guard let self, let proc, self.supervisorProcess === proc, proc.isRunning else { return }
+        kill(proc.processIdentifier, SIGKILL)
+        // terminationHandler owns the single reply to AppKit.
       }
     }
+    return true
   }
 
   private func loadBundleConfig() -> BundleConfig? {
@@ -560,7 +604,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     return nil
   }
 
-  private func findNodeCandidatesInGlobDir(_ baseDir: String) -> [String] {
+  nonisolated private static func findNodeCandidatesInGlobDir(_ baseDir: String) -> [String] {
     let fm = FileManager.default
     guard let entries = try? fm.contentsOfDirectory(atPath: baseDir) else { return [] }
     return entries
@@ -570,7 +614,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       }
   }
 
-  private func resolveNodePath(config: BundleConfig?, projectDir: String) -> String? {
+  nonisolated private static func resolveNodePath(config: BundleConfig?, projectDir: String) -> String? {
     let fm = FileManager.default
     let home = NSHomeDirectory()
     var candidates: [String] = []
@@ -597,7 +641,9 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
 
     let checkScript = URL(fileURLWithPath: projectDir).appendingPathComponent("scripts/check-runtime.mjs").path
     var checked = Set<String>()
+    let deadline = DispatchTime.now() + 15
     for candidate in candidates where !candidate.isEmpty && checked.insert(candidate).inserted {
+      if DispatchTime.now() >= deadline { break }
       guard fm.isExecutableFile(atPath: candidate) else { continue }
       let check = Process()
       check.executableURL = URL(fileURLWithPath: candidate)
@@ -606,8 +652,16 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       check.standardOutput = FileHandle.nullDevice
       check.standardError = FileHandle.nullDevice
       do {
+        let exited = DispatchSemaphore(value: 0)
+        check.terminationHandler = { _ in exited.signal() }
         try check.run()
-        check.waitUntilExit()
+        if exited.wait(timeout: min(deadline, .now() + 3)) == .timedOut {
+          if check.isRunning { check.terminate() }
+          if exited.wait(timeout: .now() + 0.25) == .timedOut && check.isRunning {
+            kill(check.processIdentifier, SIGKILL)
+          }
+          continue
+        }
         if check.terminationStatus == 0 { return candidate }
       } catch { continue }
     }
@@ -636,8 +690,22 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       )
       return
     }
+    guard !probingRuntime && !isQuitting else { return }
+    probingRuntime = true
     let bundledNode = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/node").path
-    let runtime = embeddedProject == nil ? resolveNodePath(config: config, projectDir: projectDir) : bundledNode
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let runtime = embeddedProject == nil
+        ? LuminaTrayController.resolveNodePath(config: config, projectDir: projectDir) : bundledNode
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.probingRuntime = false
+        guard !self.isQuitting, self.supervisorProcess == nil else { return }
+        self.startSupervisor(runtime: runtime, projectDir: projectDir, bundled: embeddedProject != nil)
+      }
+    }
+  }
+
+  private func startSupervisor(runtime: String?, projectDir: String, bundled: Bool) {
     guard let nodePath = runtime, FileManager.default.isExecutableFile(atPath: nodePath) else {
       showFatalAlert(
         title: "未找到兼容的 Node.js",
@@ -659,7 +727,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       Bundle.main.bundlePath,
     ]
 
-    if embeddedProject != nil {
+    if bundled {
       proc.arguments?.append("--bundled-runtime")
     }
     var env = ProcessInfo.processInfo.environment
@@ -693,14 +761,19 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     supervisorProcess = proc
     supervisorWriteHandle = inPipe.fileHandleForWriting
 
+    let ioDrained = DispatchGroup()
+    ioDrained.enter()
+    ioDrained.enter()
     proc.terminationHandler = { [weak self] finishedProc in
+      // Wait off the main thread for queued stdout/stderr diagnostics from a fast failure.
+      _ = ioDrained.wait(timeout: .now() + 0.5)
       DispatchQueue.main.async {
         guard let self, self.supervisorProcess === finishedProc else { return }
         self.supervisorProcess = nil
         try? self.supervisorWriteHandle?.close()
         self.supervisorWriteHandle = nil
         if self.isQuitting || finishedProc.terminationStatus == 0 {
-          NSApp.terminate(nil)
+          self.finishTermination()
           return
         }
         self.currentStatus = "error"
@@ -718,6 +791,8 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     do {
       try proc.run()
     } catch {
+      ioDrained.leave()
+      ioDrained.leave()
       try? inPipe.fileHandleForWriting.close()
       try? outPipe.fileHandleForReading.close()
       try? errPipe.fileHandleForReading.close()
@@ -730,8 +805,8 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       return
     }
 
-    startReadingHandle(outPipe.fileHandleForReading, supervisor: proc)
-    startReadingStderr(errPipe.fileHandleForReading, supervisor: proc)
+    startReadingHandle(outPipe.fileHandleForReading, supervisor: proc, drained: ioDrained)
+    startReadingStderr(errPipe.fileHandleForReading, supervisor: proc, drained: ioDrained)
   }
 }
 

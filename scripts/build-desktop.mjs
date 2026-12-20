@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { desktopExecEscape, xmlEscape } from './autostart.mjs';
+import { desktopExecEscape, sanitizeDesktopScalar, xmlEscape } from './autostart.mjs';
 import { requireSupportedRuntime } from './check-runtime.mjs';
 import {
   getMacosDevBundlePath,
@@ -197,8 +197,8 @@ export function buildLinuxLauncherDesktop({
     'GenericName=本地隐私相册',
     'Comment=双击启动本地隐私相册并在系统托盘显示运行状态',
     `Exec=${execArgs.join(' ')}`,
-    `Path=${resolvedProjectDir.replace(/[\r\n]/g, '')}`,
-    `Icon=${resolvedIconPath.replace(/[\r\n]/g, '')}`,
+    `Path=${sanitizeDesktopScalar(resolvedProjectDir)}`,
+    `Icon=${sanitizeDesktopScalar(resolvedIconPath)}`,
     'Terminal=false',
     'Categories=Graphics;Photography;',
     'StartupNotify=false',
@@ -325,7 +325,8 @@ export async function buildDesktop({
 
         const trayBin = path.join(macosDir, 'LuminaTray');
         const swiftArgs = ['-O', '-framework', 'AppKit', '-file-prefix-map', `${resolvedProjectDir}=.`];
-        if (macosDeploymentTarget) swiftArgs.push('-target', `${process.arch}-apple-macosx${macosDeploymentTarget}`);
+        const swiftArch = process.arch === 'x64' ? 'x86_64' : process.arch;
+        if (macosDeploymentTarget) swiftArgs.push('-target', `${swiftArch}-apple-macosx${macosDeploymentTarget}`);
         swiftArgs.push(path.relative(resolvedProjectDir, swiftSrc), '-o', trayBin);
         execFileSync(swiftcBin, swiftArgs, { cwd: resolvedProjectDir, stdio: 'inherit' });
         fs.chmodSync(trayBin, 0o755);

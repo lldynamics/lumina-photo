@@ -44,10 +44,52 @@ async function main() {
   const ai = new AiManager(db, cfg);
   const autoIngest = new AutoIngestManager(db, cfg, scanner, { ai });
   const lan = new LanDiscoveryService();
+  const shortSearchAbort = new AbortController();
+  let shortSearchBackfill: Promise<void> | null = null;
+  let app: Awaited<ReturnType<typeof buildApp>> | null = null;
 
-  const app = await buildApp(cfg, db, scanner, lan, ai, autoIngest);
+  let shuttingDown = false;
+  const runCleanup = async (label: string, fn: () => unknown) => {
+    try {
+      await fn();
+    } catch (err) {
+      console.error(`关闭时发生错误 (${label}):`, err);
+    }
+  };
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    shortSearchAbort.abort();
+    console.log(`\n正在关闭 自己用的一个相册 (${signal})...`);
+    await runCleanup('video', () => killActiveVideoProcesses());
+    if (app) await runCleanup('http', () => app!.close());
+    await runCleanup('autoIngest', () => autoIngest.stopAll());
+    await runCleanup('ai', () => ai.stopAll());
+    await runCleanup('scanner', () => scanner.stopAll());
+    if (shortSearchBackfill) await runCleanup('shortSearch', () => shortSearchBackfill!);
+    await runCleanup('lan', () => lan.stop());
+    await runCleanup('exiftool', () => exiftool.end());
+    await runCleanup('optimize', () => db.exec('PRAGMA optimize'));
+    await runCleanup('db', () => db.close());
+    await runCleanup('dataLock', () => dataLock.close());
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  if (process.env.LUMINA_SUPERVISED === '1') {
+    process.once('disconnect', () => void shutdown('supervisor-disconnect'));
+    if (!process.connected) {
+      await shutdown('supervisor-disconnect');
+      return;
+    }
+  }
+
+  app = await buildApp(cfg, db, scanner, lan, ai, autoIngest);
+  if (shuttingDown) return;
 
   await app.listen({ host: cfg.host, port: cfg.port });
+  if (shuttingDown) return;
   const addr = app.server.address();
   if (!addr || typeof addr === 'string') throw new Error('无法确定服务监听地址');
   const { port: boundPort, address: boundHost } = addr;
@@ -61,8 +103,7 @@ async function main() {
   scanner.processPendingThumbnails().catch((err) => {
     console.error('[thumbs] Background resume failed:', err);
   });
-  const shortSearchAbort = new AbortController();
-  const shortSearchBackfill = resumeSearchIndex().catch((err) => {
+  shortSearchBackfill = resumeSearchIndex().catch((err) => {
     console.error('[search] Short-term index backfill failed:', err);
   });
   async function resumeSearchIndex() {
@@ -98,7 +139,8 @@ async function main() {
   console.log(`  数据目录:   ${cfg.dataDir}`);
   console.log('==================================================\n');
 
-  process.send?.({
+  if (shuttingDown) return;
+  if (process.connected) process.send?.({
     type: 'ready',
     port: boundPort,
     host: boundHost,
@@ -113,43 +155,12 @@ async function main() {
       interfaceName: a.interfaceName,
     })),
     tailscaleUrl: netInfo.tailscaleAddress?.url ?? null,
-  });
-
-  let shuttingDown = false;
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    shortSearchAbort.abort();
-    console.log(`\n正在关闭 自己用的一个相册 (${signal})...`);
-    try {
-      killActiveVideoProcesses();
-      await app.close();
-      await autoIngest.stopAll();
-      await ai.stopAll();
-      await scanner.stopAll();
-      await shortSearchBackfill;
-      lan.stop();
-      await exiftool.end();
-      try {
-        db.exec('PRAGMA optimize');
-      } catch {
-        // ignore optimize error on shutdown
-      }
-      db.close();
-      dataLock.close();
-    } catch (err) {
-      console.error('关闭时发生错误:', err);
-    }
-    process.exit(0);
-  };
-
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  }, () => {});
 }
 
 main().catch((err) => {
   console.error('自己用的一个相册 启动失败:', err);
-  process.send?.({
+  if (process.connected) process.send?.({
     type: 'error',
     message: err instanceof Error ? err.message : String(err),
   });

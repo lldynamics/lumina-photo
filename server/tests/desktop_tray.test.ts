@@ -197,7 +197,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       desktopExecEscape('/opt/my folder/node%1'),
       '"/opt/my folder/node%%1"',
     );
-    assert.equal(desktopExecEscape(`quote"here$var`), `"quote\\"here\\$var"`);
+    assert.equal(desktopExecEscape(`quote"here$var`), `"quote\\\\"here\\\\$var"`);
   });
 
   it('builds and toggles macOS LaunchAgent and Linux autostart desktop entries cleanly in isolated HOME', () => {
@@ -331,6 +331,16 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       LUMINA_TLS_CERT: path.join(tmpRoot, 'cert "name" & 100%.pem'),
       LUMINA_TLS_KEY: path.join(tmpRoot, 'private key.pem'),
       LUMINA_PUBLIC_ORIGIN: 'https://photos.example.test:9443',
+      LUMINA_AUTO_BACKUP_INTERVAL_HOURS: '1',
+      LUMINA_AUTO_BACKUP_KEEP: '12',
+      LUMINA_TRASH_DIR: path.join(tmpRoot,'trash & recovered'),
+      LUMINA_SCAN_INTERVAL_MIN: '30',
+      LUMINA_SCAN_CONCURRENCY: '3',
+      LUMINA_AI_QUIET_HOURS: '01:00-07:00',
+      LUMINA_AI_THROTTLE_MS: '125',
+      LUMINA_LG_CACHE_MB: '12288',
+      LUMINA_VIDEO_HWACCEL: 'auto',
+      LUMINA_VAAPI_DEVICE: '/dev/dri/renderD129',
     };
     const previous: Array<[string, string | undefined]> = Object.entries(settings).map(([key]) => [key, process.env[key]]);
     const common = { homeDir: tempHome, runLaunchctl: false };
@@ -524,6 +534,12 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
   it('starts headless with --no-tray and shuts down cleanly on SIGTERM', async () => {
     const dataDir = path.join(tmpRoot, 'headless-data');
     const port = await getFreePort();
+    const webEntry = path.join(fixtureDir, 'web/dist/index.html');
+    const serverEntry = path.join(fixtureDir, 'server/dist/index.js');
+    fs.mkdirSync(path.dirname(webEntry), {recursive:true});
+    fs.mkdirSync(path.dirname(serverEntry), {recursive:true});
+    if (!fs.existsSync(serverEntry)) fs.writeFileSync(serverEntry, 'process.exit(1)');
+    fs.writeFileSync(webEntry, '<!-- stale build fixture -->');
 
     const child = spawn(process.execPath, [startScript, '--no-tray', '--no-open'], {
       cwd: fixtureDir,
@@ -539,6 +555,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
 
     const res = await fetchOwnerInfo(dataDir, port);
     assert.equal(res.status, 200);
+    assert.ok(!fs.readFileSync(webEntry, 'utf8').includes('stale build fixture'));
 
     child.kill('SIGTERM');
     const exitCode = await new Promise<number | null>((resolve) =>
@@ -611,7 +628,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
   }, () => {
     const launcherHome = path.join(tmpRoot, 'Finder home');
     const trace = path.join(launcherHome, 'node-calls');
-    for (const [version, name, exit] of [['v25.0.0', 'first', 1], ['v24.0.0', 'second', 0]]) {
+    for (const [version, name, exit] of [['v25.0.0', 'first', 1], ['v24.9.0', 'older', 0], ['v24.10.0', 'second', 0]]) {
       const bin = path.join(launcherHome, '.nvm', 'versions', 'node', String(version), 'bin');
       fs.mkdirSync(bin, { recursive: true });
       fs.writeFileSync(path.join(bin, 'node'), [
@@ -756,6 +773,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       'package.json',
       'scripts/start.mjs',
       'scripts/check-runtime.mjs',
+      'scripts/run-child.mjs',
       'scripts/autostart.mjs',
       'scripts/build-desktop.mjs',
       'scripts/desktop-paths.mjs',
@@ -861,6 +879,9 @@ starting = mod.build_menu_spec(s)
 assert starting[0] == ('disabled', '◐ 正在启动相册服务...')
 assert any(item[0] == 'action' and item[2] == 'open' and item[4] is False for item in starting)
 assert ('action', '软件更新…', 'updates', None, False) in starting
+for status in ('starting', 'building', 'restarting'):
+    s.status=status
+    assert ('action', '重启服务', 'restart', None, False) in mod.build_menu_spec(s)
 s.apply({
   'status': 'running',
   'port': 3840,
@@ -875,6 +896,7 @@ s.apply({
 })
 running = mod.build_menu_spec(s)
 assert ('action', '软件更新…', 'updates', None, True) in running
+assert ('action', '重启服务', 'restart', None, True) in running
 assert running[0] == ('disabled', '● 自己用的一个相册 · 运行中 (端口 3840)')
 assert any(item[0] == 'copy' and '192.168.1.5:3840' in item[1] for item in running)
 assert any(item[0] == 'check' and item[3] is True for item in running)

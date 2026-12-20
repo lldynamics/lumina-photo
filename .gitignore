@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .data/
+/data/
+/release/
 .lumina-photo/
 tmp/
 *.db
@@ -32,6 +34,9 @@ desktop/assets/*.png
 *.pem
 *.p12
 *.pfx
+.admin_secret
+.share_secret
+.owner-access
 
 # Backups and media recovery files
 lumina-backup-*.zip

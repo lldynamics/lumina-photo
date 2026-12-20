@@ -5,6 +5,8 @@ mobile/
 dist
 desktop
 自己用的一个相册.app
+自己用的一个相册.app.previous
+自己用的一个相册（开发版）.app
 node_modules
 server/node_modules
 server/dist
@@ -15,3 +17,26 @@ web/dist
 web/tests
 *.log
 .DS_Store
+
+# Persistent data, unpublished builds and private configuration
+data
+.data
+release
+.lumina-photo
+**/.lumina-build-*
+web/benchmarks
+**/.env
+**/.env.*
+**/*.env
+**/*.db*
+**/*.sqlite*
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+**/*.pfx
+**/.admin_secret
+**/.share_secret
+**/.owner-access
+**/lumina-backup-*.zip
+**/pre-restore-*.zip

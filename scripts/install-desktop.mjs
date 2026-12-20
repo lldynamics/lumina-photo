@@ -82,7 +82,9 @@ export async function installDesktop({
   }
 
   if (process.platform === 'linux') {
-    const appsDir = path.join(os.homedir(), '.local', 'share', 'applications');
+    const dataHome = path.isAbsolute(process.env.XDG_DATA_HOME ?? '')
+      ? process.env.XDG_DATA_HOME : path.join(os.homedir(), '.local', 'share');
+    const appsDir = path.join(dataHome, 'applications');
     fs.mkdirSync(appsDir, { recursive: true });
     const destDesktop = path.join(appsDir, 'lumina-photo.desktop');
     const content = buildLinuxLauncherDesktop({ projectDir: resolvedProjectDir });
