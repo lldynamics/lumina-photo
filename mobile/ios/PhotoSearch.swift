@@ -41,6 +41,7 @@ final class PhotoSearch {
     var error: String?
     var started = false
     var more: Int { page?.remaining ?? 0 }
+    var earlierPages: Int { page?.start ?? 0 }
     private var job: Task<Void, Never>?
     private var page: GalleryPage?
     private var remote = [RemotePhoto]()
@@ -48,7 +49,7 @@ final class PhotoSearch {
     private var owner: UUID?
     private(set) var checkedNAS = false
     var localCount: Int { localHits.count }
-    var remoteCount: Int { checkedNAS ? remote.count : 0 }
+    var remoteCount: Int { checkedNAS ? (page?.ids.count ?? remote.count) : 0 }
 
     func restore(_ store: GalleryStore) {
         owner = store.visibleScope
@@ -79,9 +80,14 @@ final class PhotoSearch {
         localHits = []
     }
 
-    func run(_ store: GalleryStore, append: Bool = false, typing: Bool = false) {
+    func nextPage(_ store: GalleryStore, newer: Bool) async {
+        if !loading { run(store, append: true, newer: newer) }
+        await job?.value
+    }
+
+    func run(_ store: GalleryStore, append: Bool = false, typing: Bool = false, newer: Bool = false) {
         if append {
-            guard !loading && more > 0 else { return }
+            guard !loading && (newer ? earlierPages : more) > 0 else { return }
         } else { reset() }
         let value = draft
         guard !value.title.isEmpty, owner == store.visibleScope, !typing || value.mode == 0 else { return }
@@ -151,11 +157,11 @@ final class PhotoSearch {
                         }
                     }
                     try Task.checkCancellation()
-                    let batch = try await api.items(next)
+                    let batch = try await api.items(newer ? next.newer : next)
                     try Task.checkCancellation()
-                    next.cursor += next.next.count
+                    guard owner == store.visibleScope, api.session == store.api?.session, value == draft else { return }
+                    remote = try next.merge(batch, with: append ? remote : [], newer: newer)
                     page = next
-                    remote += batch
                 }
                 checkedNAS = true
                 await display(store, value: value, parsed: parsed)

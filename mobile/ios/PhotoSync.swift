@@ -94,10 +94,15 @@ final class PhotoSync {
         trigger += 1
     }
 
-    func changedFavorite(_ id: Int, value: Bool, scope: UUID) {
+    func changedFavorites(_ marks: [Int: Bool], scope: UUID) {
         guard enabled, current == scope else { return }
         favoriteRevision += 1
-        if value { favoriteIDs?.insert(id) } else { favoriteIDs?.remove(id) }
+        if var existing = favoriteIDs {
+            for (id,value) in marks {
+                if value { existing.insert(id) } else { existing.remove(id) }
+            }
+            favoriteIDs = existing
+        }
         trigger += 1
     }
 
@@ -325,11 +330,14 @@ final class PhotoSync {
             let sends = try reconcile(store: store, pulled: pulled, plan: plan, photos: photos, state: &state)
             let projected = (prefs.string(forKey: "gallery.pins." + scope.uuidString) ?? "")
                 .split(separator: "\n").map { ReplicaState.digest(String($0)) }
-            if revision == favoriteRevision { favoriteIDs = favorites }
+            if revision == favoriteRevision {
+                if let old = favoriteIDs, old != favorites { store.remoteFavoritesChanged() }
+                favoriteIDs = favorites
+            }
             if revision == favoriteRevision, store.remote.contains(where: { $0.isFavorite != favorites.contains($0.id) }) {
                 store.remote = store.remote.map { p in var updated = p; updated.isFavorite = favorites.contains(p.id); return updated }
                 store.revision += 1
-                await store.cache?.snapshot(store.remote)
+                if !store.hasUnlockedFolders { await store.cache?.snapshot(store.remote, first: store.newerCount) }
                 try verify()
             }
             if state != original {
@@ -389,6 +397,10 @@ struct SyncLifecycle: ViewModifier {
     }
     func body(content: Content) -> some View {
         content
+            .task(id: "\(lifecycle)-\(store.offline)-\(update)") {
+                guard phase == .active, !store.offline else { return }
+                await store.favorites.flush(store)
+            }
             .task(id: lifecycle) {
                 guard phase == .active, sync.enabled, store.localReady else { return }
                 while !Task.isCancelled {

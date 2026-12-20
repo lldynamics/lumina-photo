@@ -43,7 +43,7 @@ struct WallFilter: Equatable, Sendable {
     }
 
     var count: Int { (source == .all ? 0 : 1) + (favorites ? 1 : 0) + (status == .all ? 0 : 1) }
-    var pagesNAS: Bool { source != .phone && !favorites }
+    var pagesNAS: Bool { source != .phone && status != .saved }
     var bookmark: String {
         // Keep the original unfiltered and favorites-only positions across upgrades.
         let scope = favorites ? (source == .all ? "收藏" : source.rawValue + ".收藏") : source.rawValue

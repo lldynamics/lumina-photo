@@ -19,6 +19,152 @@ struct SharePanel: UIViewControllerRepresentable {
 }
 
 @MainActor @Observable
+final class FavoriteOutbox {
+    private(set) var changes = FavoriteLedger()
+    private var flushAgain = false
+    private(set) var sending = false
+    private(set) var issue: String?
+    private var scope: UUID?
+    private var flight = UUID()
+    private var unreadable = false
+    private var sent = [Int: FavoriteChange]()
+    private let prefs = UserDefaults.standard
+    private static func key(_ scope: UUID) -> String { "gallery.favorite.changes." + scope.uuidString }
+
+    func attach(_ scope: UUID?) {
+        flight = UUID()
+        sending = false
+        flushAgain = false
+        unreadable = false
+        issue = nil
+        sent = [:]
+        self.scope = scope
+        changes = FavoriteLedger()
+        if let scope, let data = prefs.data(forKey: Self.key(scope)) {
+            do { changes = try JSONDecoder().decode(FavoriteLedger.self, from: data) }
+            catch { unreadable = true; issue = "无法读取待同步收藏，已保留原记录。" }
+        }
+    }
+
+    func forget(_ scope: UUID) {
+        if self.scope == scope { attach(nil) }
+        prefs.removeObject(forKey: Self.key(scope))
+    }
+
+    private func save(_ next: FavoriteLedger) throws {
+        guard let scope else { throw GalleryError.expired }
+        guard !unreadable else { throw GalleryError.invalid }
+        if next.pending.isEmpty { prefs.removeObject(forKey: Self.key(scope)) }
+        else { prefs.set(try JSONEncoder().encode(next), forKey: Self.key(scope)) }
+        changes = next
+    }
+
+    func queue(_ photos: [RemotePhoto], value: Bool, scope: UUID) throws {
+        guard self.scope == scope else { throw GalleryError.expired }
+        var next = changes
+        next.put(photos, value: value)
+        try save(next)
+        if sending { flushAgain = true }
+    }
+
+    func discard() {
+        guard !sending else { return }
+        do { try save(FavoriteLedger()); issue = nil }
+        catch { issue = error.localizedDescription }
+    }
+
+    func value(_ photo: RemotePhoto, sync: PhotoSync) -> Bool {
+        if let desired = changes.desired(photo) { return desired }
+        if let value = sync.favoriteIDs?.contains(photo.id) { return value }
+        if let mark = sent[photo.id], mark.matches(photo) { return mark.value }
+        return photo.isFavorite
+    }
+
+    func observed(_ rows: [RemotePhoto]) {
+        if sent.isEmpty { return }
+        for row in rows where sent[row.id] != nil && sent[row.id]?.value != row.isFavorite { sent[row.id] = nil }
+    }
+
+    // Retire only the token acknowledged by the server. A second tap while a
+    // request is in flight must remain queued and supersede the old operation.
+    func flush(_ store: GalleryStore) async {
+        guard let api = store.api, let owner = scope, owner == api.session.scope, !sending,
+              !store.offline, !changes.pending.isEmpty, api.session.expires > Date() else { return }
+        let token = UUID()
+        flight = token
+        sending = true
+        issue = nil
+        defer {
+            if flight == token {
+                sending = false
+                if flushAgain {
+                    flushAgain = false
+                    Task { await self.flush(store) }
+                }
+            }
+        }
+        let batch = changes.pending.values.sorted { $0.id < $1.id }
+        var unavailable = 0
+        var completed = [FavoriteChange]()
+        func active() -> Bool {
+            flight == token && store.visibleScope == owner && store.api?.unlockCookie == api.unlockCookie &&
+            api.session.expires > Date()
+        }
+        func commit() async throws {
+            guard active(), !completed.isEmpty else { return }
+            var next = changes
+            var applied = [Int: Bool]()
+            for edit in completed {
+                next.acknowledge(edit)
+                sent[edit.id] = edit
+                applied[edit.id] = edit.value
+            }
+            try save(next)
+            store.sync.changedFavorites(applied, scope: owner)
+            if sent.count > 4096 { sent = Dictionary(uniqueKeysWithValues: completed.map { ($0.id, $0) }) }
+            await store.applyFavorites(completed, scope: owner)
+            completed.removeAll(keepingCapacity: true)
+        }
+        do {
+            for start in stride(from: 0, to: batch.count, by: 128) {
+                guard active(), !Task.isCancelled else { break }
+                let chunk = batch[start..<min(start + 128, batch.count)]
+                let fresh = try await api.items(GalleryPage(ids: chunk.map(\.id), filter: [:]))
+                let refs = Dictionary(fresh.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                var updates = [(FavoriteChange, RemotePhoto)]()
+                for edit in chunk {
+                    guard active(), !Task.isCancelled else { break }
+                    guard changes.pending[edit.id]?.token == edit.token else { continue }
+                    guard let photo = refs[edit.id], edit.matches(photo) else {
+                        unavailable += 1
+                        continue
+                    }
+                    if photo.isFavorite == edit.value { completed.append(edit) }
+                    else { updates.append((edit, photo)) }
+                }
+                for desired in [true, false] {
+                    guard active(), !Task.isCancelled else { break }
+                    let group = updates.filter { $0.0.value == desired && changes.pending[$0.0.id]?.token == $0.0.token }
+                    guard !group.isEmpty else { continue }
+                    try await api.favorite(group.map(\.1), value: desired)
+                    completed.append(contentsOf: group.map(\.0))
+                }
+                try await commit()
+            }
+            guard active() else { return }
+            if unavailable > 0 { issue = "\(unavailable) 项原件已变化或暂不可访问，请检查后重试。" }
+        } catch {
+            guard active() else { return }
+            try? await commit()
+            if active(), !Task.isCancelled {
+                issue = "NAS 收藏尚未同步。\(error.localizedDescription)"
+                await store.handle(error, scope: owner)
+            }
+        }
+    }
+}
+
+@MainActor @Observable
 final class GalleryActions {
     var toast: String?
     var message: String?
@@ -140,8 +286,12 @@ final class GalleryActions {
         job = Task {
             defer { busy = false; job = nil }
             var completed = 0
-            var changedNAS = false
             do {
+                let targets = items.compactMap { row -> RemotePhoto? in
+                    guard both || nas || row.local == nil, row.remote?.isMissing != true else { return nil }
+                    return row.remote
+                }
+                if !targets.isEmpty && (api == nil || api?.session.role == "viewer") { throw GalleryError.access }
                 let localIDs = nas && !both ? [] : items.compactMap { $0.local?.id }
                 if !localIDs.isEmpty {
                     let assets = PHAsset.fetchAssets(withLocalIdentifiers: localIDs, options: nil)
@@ -149,30 +299,24 @@ final class GalleryActions {
                     try await PHPhotoLibrary.shared().performChanges {
                         assets.enumerateObjects { asset, _, _ in PHAssetChangeRequest(for: asset).isFavorite = value }
                     }
-                    completed += localIDs.count
+                    completed = localIDs.count
                     for id in localIDs { favorites["p:" + id] = value }
                     store.scheduleRefresh(work: work)
                 }
-                for item in items where both || nas || item.local == nil {
-                    guard let remote = item.remote else { continue }
-                    try Task.checkCancellation()
-                    if both && (api == nil || store.offline) { continue }
-                    guard let api, !store.offline, store.visibleScope == api.session.scope else {
-                        throw TransferError.unavailable
+                if let api, !targets.isEmpty {
+                    try store.favorites.queue(targets, value: value, scope: api.session.scope)
+                    await store.favorites.flush(store)
+                    guard store.visibleScope == api.session.scope else { return }
+                    let pending = targets.filter { store.favorites.changes.desired($0) != nil }.count
+                    if pending > 0 {
+                        message = store.favorites.issue ?? "已记录 \(pending) 项 NAS 收藏更改，联网后自动重试。可在待处理中心查看。"
                     }
-                    try await api.favorite(remote.id, value: value)
-                    guard store.visibleScope == api.session.scope else { throw CancellationError() }
-                    store.sync.changedFavorite(remote.id, value: value, scope: api.session.scope)
-                    changedNAS = true
-                    if !both || item.local == nil { completed += 1 }
-                    favorites["n:\(remote.id)"] = value
-                }
-                if items.count > 1 { toast = "已更新 \(completed) 项收藏" }
+                    if items.count > 1 { toast = "本机 \(completed) 项 · NAS \(targets.count - pending) 项已同步" }
+                } else if items.count > 1 { toast = "本机已更新 \(completed) 项收藏" }
             } catch {
-                if !Task.isCancelled { message = "已更新 \(completed) / \(items.count) 项。\n" + error.localizedDescription }
+                if !Task.isCancelled { message = "本机已更新 \(completed) 项。\n" + error.localizedDescription }
                 if let api { await store.handle(error, scope: api.session.scope) }
             }
-            if changedNAS, store.visibleScope == api?.session.scope { await store.refreshRemote() }
         }
     }
 }

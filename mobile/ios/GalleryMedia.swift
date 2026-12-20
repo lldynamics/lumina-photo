@@ -20,7 +20,7 @@ final class ThumbnailMemoryCache {
     private init() {
         warningTask = Task { @MainActor [weak self] in
             for await _ in NotificationCenter.default.notifications(named: UIApplication.didReceiveMemoryWarningNotification) {
-                self?.cache.removeAllObjects()
+                self?.clearAll()
             }
         }
     }
@@ -52,6 +52,7 @@ final class ThumbnailMemoryCache {
 
     func clearAll() {
         cache.removeAllObjects()
+        LargePreviewPool.shared.clear()
     }
 
     nonisolated static func decode(_ data: Data) async -> UIImage? {
@@ -59,6 +60,55 @@ final class ThumbnailMemoryCache {
             guard let img = UIImage(data: data) else { return nil }
             return img.preparingForDisplay() ?? img
         }.value
+    }
+}
+
+// Keep adjacent large previews out of the thumbnail LRU. Active requests and
+// neighbor warming share the same decode. Full-resolution originals never enter it.
+@MainActor
+final class LargePreviewPool {
+    static let shared = LargePreviewPool()
+    private let images = NSCache<NSString, UIImage>()
+    private var jobs = [String: (UUID, Task<UIImage, Error>)]()
+    private var order = [String]()
+
+    private init() {
+        images.countLimit = 3
+        images.totalCostLimit = 40 * 1_048_576
+    }
+
+    func clear() {
+        images.removeAllObjects()
+        for (_, job) in jobs.values { job.cancel() }
+        jobs.removeAll()
+        order.removeAll()
+    }
+
+    func picture(_ photo: RemotePhoto, api: GalleryAPI) async throws -> UIImage {
+        let key = "\(api.session.scope)-\(photo.id)-\(photo.revision)"
+        if let image = images.object(forKey: key as NSString) { return image }
+        if let job = jobs[key] { return try await job.1.value }
+        while order.count >= 5 { jobs.removeValue(forKey: order.removeFirst())?.1.cancel() }
+        let token = UUID()
+        let task = Task { () throws -> UIImage in
+            let (data, reusable) = try await api.thumbnailData(photo, large: true)
+            try Task.checkCancellation()
+            guard let image = await ThumbnailMemoryCache.decode(data) else { throw GalleryError.invalid }
+            try Task.checkCancellation()
+            if reusable, api.unlockCookie == nil, let cg = image.cgImage {
+                images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
+            }
+            return image
+        }
+        order.append(key)
+        jobs[key] = (token, task)
+        defer {
+            if jobs[key]?.0 == token {
+                jobs[key] = nil
+                order.removeAll { $0 == key }
+            }
+        }
+        return try await task.value
     }
 }
 
@@ -509,7 +559,11 @@ struct GalleryImage: View {
         guard !Task.isCancelled else { return }
         guard !store.offline, image == nil || large else { failed = image == nil; return }
         do {
-            if !large && !cover {
+            if large {
+                let picture = try await LargePreviewPool.shared.picture(photo, api: api)
+                guard !Task.isCancelled, store.visibleScope == api.session.scope, store.api?.unlockCookie == api.unlockCookie else { return }
+                image = picture
+            } else if !cover {
                 let picture = try await ThumbnailBatchCoalescer.shared.fetch(photo, store: store, api: api)
                 guard !Task.isCancelled, store.api?.session.scope == api.session.scope else { return }
                 image = picture
@@ -548,10 +602,25 @@ struct ViewerSelection: Identifiable {
     let index: Int
 }
 
+@MainActor
+struct ViewerPaging {
+    let snapshot: () -> GridSnapshot
+    let available: (_ newer: Bool) -> Bool
+    let load: (_ newer: Bool) async -> Void
+}
+
 struct GalleryViewer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(GalleryStore.self) private var store
-    let items: [GalleryItem]
+    @State private var items: [GalleryItem]
+    @State private var pageJob: Task<Void, Never>?
+    @State private var pageIssue = false
+    @State private var pageRequest = UUID()
+    @State private var neighborCache = WallPreheater(large: true)
+    @State private var lastDirection = 1
+    @State private var priorID: String
+    @State private var pageCenter: Int
+    private let paging: ViewerPaging?
     @State private var index: Int
     @State private var restoring = false
     @State private var removal: RemovalPlan?
@@ -587,14 +656,108 @@ struct GalleryViewer: View {
     private let closeWindow: (() -> Void)?
     private let nativeZoomDismiss: Bool
 
-    init(selection: ViewerSelection, album: AlbumLink? = nil, closeWindow: (() -> Void)? = nil,
+    init(selection: ViewerSelection, album: AlbumLink? = nil, paging: ViewerPaging? = nil, closeWindow: (() -> Void)? = nil,
          nativeZoomDismiss: Bool = false, moved: @escaping (String)->Void) {
         self.closeWindow = closeWindow
         self.album = album
         self.nativeZoomDismiss = nativeZoomDismiss
         self.moved = moved
-        items = selection.items
+        self.paging = paging
+        _items = State(initialValue: selection.items)
+        _priorID = State(initialValue: selection.id)
         _index = State(initialValue: selection.index)
+        _pageCenter = State(initialValue: selection.index)
+    }
+
+    private func adopt(_ snapshot: GridSnapshot) {
+        let anchor = current
+        guard let next = snapshot.index[anchor.id] ?? anchor.remote.flatMap({ photo in
+            snapshot.items.firstIndex { $0.remote?.id == photo.id }
+        }) else { return }
+        let shift = next - index
+        if let origin = scrubOrigin { scrubOrigin = origin + shift }
+        if fullIndex == index { fullIndex = next }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            items = snapshot.items
+            pageCenter = min(items.count - 1, max(0, pageCenter + shift))
+            index = next
+        }
+        moved(snapshot.items[next].id)
+    }
+
+    private func requestPage() {
+        guard let paging, pageJob == nil else { return }
+        let grid = paging.snapshot()
+        let direction = ViewerEdge.direction(index: index, count: items.count,
+            first: grid.firstNAS, last: grid.lastNAS, forward: lastDirection >= 0,
+            hasNewer: paging.available(true), hasOlder: paging.available(false))
+        pageIssue = false
+        guard let newer = direction else { return }
+        let request = UUID()
+        let requestedID = current.id
+        pageRequest = request
+        pageJob = Task {
+            await paging.load(newer)
+            guard !Task.isCancelled, request == pageRequest else { return }
+            pageJob = nil
+            let fresh = paging.snapshot()
+            if fresh.revision != grid.revision { adopt(fresh) }
+            else if paging.available(newer) { pageIssue = true }
+            // A fast swipe or scrub may have crossed to the opposite edge
+            // while this request was still in flight. Recheck the current page.
+            if current.id != requestedID { requestPage() }
+        }
+    }
+
+    private struct Page: Identifiable {
+        let index: Int
+        let item: GalleryItem
+        var id: String { item.id }
+    }
+
+    // Keep the same neighbors throughout a swipe. Moving the whole ForEach
+    // range during PageTabView's transition can make a reverse swipe snap
+    // back to the same photo. Only the five nearest pages load media.
+    private var photoPages: some View {
+        let center = abs(index - pageCenter) > 14 ? index : pageCenter
+        let visible = max(0, center - 16)..<min(items.count, center + 17)
+        let pages = visible.map { Page(index: $0, item: items[$0]) }
+        let selection = Binding<String>(get: { current.id }, set: { next in
+            guard next != current.id else { return }
+            if let page = pages.first(where: { $0.id == next }),
+               items.indices.contains(page.index), items[page.index].id == next {
+                index = page.index
+            } else if let i = items.firstIndex(where: { $0.id == next }) {
+                index = i
+            }
+        })
+        return TabView(selection: selection) {
+            ForEach(pages) { page in
+                viewerPage(page).tag(page.id)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+    }
+
+    @ViewBuilder private func viewerPage(_ page: Page) -> some View {
+        let active = current.id == page.id
+        if abs(page.index - index) > 2 {
+            Color.black
+        } else if active && page.item.video {
+            MoviePage(item: page.item, immersive: !chrome) { withAnimation(transition) { chrome.toggle() } }
+        } else if active && motion {
+            if let local = page.item.local { LivePlayback(id: local.id) }
+            else { MoviePage(item: page.item, motion: true) }
+        } else {
+            GalleryImage(item: page.item, large: true, tapped: {
+                if current.id == page.id { withAnimation(transition) { chrome.toggle() } }
+            }, zoomChanged: { if current.id == page.id { zoomed = $0 } }, active: active, qualityChanged: { loaded in
+                if loaded && current.id == page.id { fullIndex = index }
+                else if fullIndex == page.index { fullIndex = nil }
+            })
+        }
     }
 
     private func closeViewer() {
@@ -678,25 +841,7 @@ struct GalleryViewer: View {
         NavigationStack {
             ZStack {
                 Color.black.opacity(max(0.06, 1 - Double(dismissProgress) * 0.88)).ignoresSafeArea()
-                TabView(selection: $index) {
-                    ForEach(max(0, index - 2)..<min(items.count, index + 3), id: \.self) { i in
-                        Group {
-                            if i == index && items[i].video { MoviePage(item: items[i], immersive: !chrome) { withAnimation(transition) { chrome.toggle() } } }
-                            else if i == index && motion {
-                                if let local = items[i].local { LivePlayback(id: local.id) }
-                                else { MoviePage(item: items[i], motion: true) }
-                            } else {
-                                GalleryImage(item: items[i], large: true, tapped: {
-                                    if index == i { withAnimation(transition) { chrome.toggle() } }
-                                }, zoomChanged: { if index == i { zoomed = $0 } }, active: i == index, qualityChanged: { loaded in
-                                    if loaded && index == i { fullIndex = i }
-                                    else if fullIndex == i { fullIndex = nil }
-                                })
-                            }
-                        }.tag(i)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
+                photoPages
                 .offset(dragOffset)
                 .scaleEffect(reduced ? 1 : max(0.76, 1 - dismissProgress * 0.22))
                 .overlay(alignment: .topLeading) {
@@ -758,9 +903,9 @@ struct GalleryViewer: View {
                 case "f":
                     let local = current.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
                     let nas = current.remote.map {
-                        store.sync.favoriteIDs?.contains($0.id) ?? actions.favorites["n:\($0.id)"] ?? $0.isFavorite
+                        store.favorites.value($0, sync: store.sync)
                     } ?? false
-                    actions.favorite([current], value: !(local || nas), store: store, work: work,
+                    actions.favorite([current], value: !(current.local != nil && current.remote != nil ? local && nas : local || nas), store: store, work: work,
                                      both: current.local != nil && current.remote != nil)
                     return .handled
                 case "i":
@@ -783,11 +928,45 @@ struct GalleryViewer: View {
             .allowsHitTesting(!locked)
             .accessibilityAction(.escape) { if !locked { closeViewer() } }
             .simultaneousGesture(interactiveDismissGesture)
-            .onChange(of: index) { _, _ in zoomed = false; motion = false; holdingLive = false; pullUpAmount = 0; moved(current.id) }
+            .onChange(of: index) { old, next in
+                if items.indices.contains(old) && items[old].id == priorID { lastDirection = next - old }
+                priorID = current.id
+            }
+            .onChange(of: current.id) { _, _ in
+                zoomed = false; motion = false; holdingLive = false; pullUpAmount = 0
+                moved(current.id)
+            }
+            .onChange(of: paging?.snapshot().revision) { _, _ in
+                if let paging, pageJob == nil { adopt(paging.snapshot()) }
+            }
+            .onDisappear { pageRequest = UUID(); pageJob?.cancel(); pageJob = nil; neighborCache.stop() }
+            .task(id: current.revision) {
+                guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { neighborCache.stop(); return }
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                let order = lastDirection < 0 ? [index - 1, index + 1] : [index + 1, index - 1]
+                let nearby = order.filter { items.indices.contains($0) }.map { items[$0] }
+                await neighborCache.warm(nearby[...], store: store)
+            }
+            .overlay(alignment: .top) {
+                if pageIssue {
+                    Button("重试加载相邻照片", systemImage: "arrow.clockwise") { requestPage() }
+                        .font(.caption).buttonStyle(.borderedProminent).padding(.top, 8)
+                } else if pageJob != nil && (index == 0 || index == items.count - 1) {
+                    ProgressView("加载相邻照片…").tint(.white).foregroundStyle(.white)
+                }
+            }
             .task(id: current.id) {
+                requestPage()
                 let photo = current, scope = store.visibleScope
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
-                if scope == store.visibleScope && !Task.isCancelled { store.remember([photo]) }
+                if scope == store.visibleScope && !Task.isCancelled && current.id == photo.id {
+                    store.remember([photo])
+                    if abs(index - pageCenter) >= 8 && scrubOrigin == nil {
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) { pageCenter = index }
+                    }
+                }
             }
             .navigationTitle(current.date == .distantPast ? "日期未知" : current.date.formatted(date: .abbreviated, time: .shortened))
             .navigationBarTitleDisplayMode(.inline)
@@ -1054,17 +1233,20 @@ struct GalleryViewer: View {
     @ViewBuilder private var favoriteControl: some View {
         let local = current.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
         let nas = current.remote.map {
-            store.sync.favoriteIDs?.contains($0.id) ?? actions.favorites["n:\($0.id)"] ?? $0.isFavorite
+            store.favorites.value($0, sync: store.sync)
         } ?? false
-        let liked = local || nas
         let hasBoth = current.local != nil && current.remote != nil
-        Button(liked ? "取消收藏" : "收藏", systemImage: liked ? "heart.fill" : "heart") {
+        let liked = hasBoth ? local && nas : local || nas
+        Button(liked ? "取消收藏" : "收藏", systemImage: liked ? "heart.fill" : hasBoth && local != nas ? "heart.lefthalf.filled" : "heart") {
             actions.favorite([current], value: !liked, store: store, work: work, both: hasBoth)
         }
         .foregroundStyle(liked ? Color.pink : .white)
         .symbolEffect(.bounce, value: liked)
         .contextMenu {
             if hasBoth {
+                Button(liked ? "两端取消收藏" : "两端都收藏", systemImage: "arrow.triangle.2.circlepath") {
+                    actions.favorite([current], value: !liked, store: store, work: work, both: true)
+                }
                 Button(local ? "仅取消本机收藏" : "仅本机收藏", systemImage: "iphone") {
                     actions.favorite([current], value: !local, store: store, work: work)
                 }
@@ -1288,6 +1470,21 @@ struct PhotoDetails: View {
             if let lat = item.local?.latitude ?? detail.gpsLat, let lng = item.local?.longitude ?? detail.gpsLng {
                 Section("拍摄地点") {
                     PlacePreview(lat:lat,lng:lng,title:item.remote?.locationName)
+                }
+            }
+            Section("收藏状态") {
+                if let local = item.local {
+                    let state = store.local.first { $0.id == local.id }?.favorite ?? local.favorite
+                    LabeledContent("本机", value: state ? "已收藏" : "未收藏")
+                }
+                if let remote = item.remote {
+                    let pending = store.favorites.changes.desired(remote) != nil
+                    let value = store.favorites.value(remote, sync: store.sync)
+                    LabeledContent("NAS", value: (value ? "已收藏" : "未收藏") + (pending ? " · 待同步" : ""))
+                    if pending {
+                        Button("重试同步收藏") { Task { await store.favorites.flush(store) } }
+                            .disabled(store.offline || store.favorites.sending)
+                    }
                 }
             }
             if canEditNAS {

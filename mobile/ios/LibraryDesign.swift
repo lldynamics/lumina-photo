@@ -298,6 +298,10 @@ struct PhotoFilterMenu: View {
     @Binding var source: PhotoSource
     @Binding var favorites: Bool
     @Binding var filter: BackupFilter
+    var order: WallOrder = .capture
+    var newer = 0
+    var legacy = false
+    var loadNewer: (() -> Void)?
     @State private var explaining = false
 
     private var active: WallFilter { .init(source: source, favorites: favorites, status: filter) }
@@ -315,6 +319,11 @@ struct PhotoFilterMenu: View {
                 Text(filter.label)
             }.pickerStyle(.menu)
             Divider()
+            if newer > 0, let loadNewer {
+                Button("加载较新的 \(newer) 项", systemImage: "arrow.up.circle", action: loadNewer)
+            }
+            if legacy && source != .phone { Text("当前 NAS 仅支持按拍摄时间浏览") }
+            else { Text("按\(order.label)排列") }
             Button("状态说明", systemImage: "questionmark.circle") { explaining = true }
             if active.count > 0 {
                 Button("清除全部筛选", systemImage: "xmark.circle", role: .destructive) {

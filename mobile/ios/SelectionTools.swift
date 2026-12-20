@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum PhotoCommand { case compare, adjust, download, share, album, favorite, movie, copies, delete, batchDate, batchTags, removeFromAlbum, shareLink, moveToFolder, vault }
+enum PhotoCommand { case compare, adjust, download, share, album, favorite, unmark, movie, copies, delete, batchDate, batchTags, removeFromAlbum, shareLink, moveToFolder, vault }
 
 struct SelectionTools: View {
     let selection: PhotoSelection
@@ -32,7 +32,7 @@ struct SelectionTools: View {
             Button("制作回忆视频", systemImage: "film.stack") { perform(.movie) }
                 .disabled(selection.stills.isEmpty)
             Button("加入收藏", systemImage: "heart") { perform(.favorite) }
-                .disabled(selection.unavailable > 0)
+            Button("取消收藏", systemImage: "heart.slash") { perform(.unmark) }
             Button("调整拍摄时间", systemImage: "calendar.badge.clock") { perform(.batchDate) }
                 .disabled(selection.items.isEmpty)
             Button("标签与星级评分", systemImage: "tag") { perform(.batchTags) }

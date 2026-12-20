@@ -232,11 +232,37 @@ struct GalleryAPI: Sendable {
         return reply
     }
 
-    func favorite(_ id: Int, value: Bool) async throws {
+    func favorite(_ photos: [RemotePhoto], value: Bool) async throws {
+        struct Marks: Encodable {
+            let action: String
+            let mediaIds: [Int]
+            let expectedSourceVersions: [Int: String]
+            let requireAll = true
+        }
+        guard !photos.isEmpty else { return }
+        guard photos.count <= 128 else { throw GalleryError.invalid }
+        if photos.count == 1 || photos.contains(where: { $0.sourceVersion == nil }) {
+            for photo in photos {
+                try Task.checkCancellation()
+                try await favorite(photo.id, value: value, sourceVersion: photo.sourceVersion)
+            }
+            return
+        }
+        var versions = [Int: String]()
+        for photo in photos { versions[photo.id] = photo.sourceVersion }
+        guard versions.count == photos.count else { throw GalleryError.invalid }
+        let request = Marks(action: value ? "favorite" : "unfavorite", mediaIds: photos.map(\.id),
+                            expectedSourceVersions: versions)
+        let reply = try await mutate("media/batch", request)
+        try Self.confirmBatch(reply, count: photos.count)
+    }
+
+    func favorite(_ id: Int, value: Bool, sourceVersion: String? = nil) async throws {
+        struct Mark: Encodable { let isFavorite: Bool; let expectedSourceVersion: String? }
         var request = try authorizedRequest("media/\(id)")
         request.httpMethod = "PATCH"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(["isFavorite": value])
+        request.httpBody = try JSONEncoder().encode(Mark(isFavorite: value, expectedSourceVersion: sourceVersion))
         let (_, response) = try await GalleryTransport.shared.data(for: request)
         try check(response, mutation: true)
     }
@@ -809,13 +835,15 @@ struct MediaMetadataPatch: Encodable, Sendable, Equatable {
     var estimatedDate: HistoricalEstimatePayload??
     var scanDate: String??
 
-    enum CodingKeys: String, CodingKey { case notes, rating, takenAt, estimatedDate, scanDate }
+    var expectedSourceVersion: String?
+    enum CodingKeys: String, CodingKey { case notes, rating, takenAt, estimatedDate, scanDate, expectedSourceVersion }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         if let notes {
             if let value = notes { try c.encode(value, forKey: .notes) } else { try c.encodeNil(forKey: .notes) }
         }
         if let rating { try c.encode(rating, forKey: .rating) }
+        try c.encodeIfPresent(expectedSourceVersion, forKey: .expectedSourceVersion)
         if let takenAt { try c.encode(takenAt, forKey: .takenAt) }
         if let estimatedDate {
             if let value = estimatedDate { try c.encode(value, forKey: .estimatedDate) } else { try c.encodeNil(forKey: .estimatedDate) }
@@ -1041,7 +1069,14 @@ extension GalleryAPI {
     }
 
     func batchDate(_ payload: BatchDatePayload) async throws {
-        _ = try await mutate("media/batch-date", payload, method: "POST")
+        let data = try await mutate("media/batch-date", payload, method: "POST")
+        try Self.confirmBatch(data, count: payload.mediaIds.count)
+    }
+
+    static func confirmBatch(_ data: Data, count: Int) throws {
+        struct Result: Decodable { let ok: Bool, affected: Int }
+        let result = try JSONDecoder().decode(Result.self, from: data)
+        guard count > 0, result.ok && result.affected == count else { throw GalleryError.mismatch }
     }
 
     func fetchTags() async throws -> [MediaTag] {

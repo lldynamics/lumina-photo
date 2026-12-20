@@ -290,6 +290,8 @@ private struct PhotosHome: View {
     @AppStorage("gallery.last.source") private var savedSource = "全部"
     @AppStorage("gallery.favoriteOnly") private var favorites = false
     private var choice: WallFilter { .init(source: store.source, favorites: favorites, status: filter) }
+    private var newer: Int { store.available(favorites, newer: true) }
+    private var remaining: Int { store.available(favorites, newer: false) }
     private func clearFilters() { store.source = .all; favorites = false; filter = .all }
     private var order: WallOrder {
         store.source == .phone ? store.wallOrder : store.catalog?.order ?? store.wallOrder
@@ -399,8 +401,8 @@ private struct PhotosHome: View {
 
     var body: some View {
         @Bindable var gallery = store
-        GalleryWall(grid: grid, home: true, nextPage: store.more > 0 && choice.pagesNAS ? {
-            Task { await store.loadMore() }
+        GalleryWall(grid: grid, home: true, paging: viewerPaging, nextPage: remaining > 0 && choice.pagesNAS ? {
+            Task { await store.loadMore(favorites: favorites) }
         } : nil) {
             if store.canRead || store.api != nil {
                 PhotoFilters(source: $gallery.source, favorites: $favorites, filter: $filter)
@@ -424,7 +426,7 @@ private struct PhotosHome: View {
                     ContentUnavailableView {
                         Label("当前范围没有符合条件的照片", systemImage: "line.3.horizontal.decrease.circle")
                     } description: {
-                        Text(choice.pagesNAS && store.more > 0 ? "还有 NAS 照片未加载，可继续加载后查看。" : "试试其他来源或减少筛选条件。")
+                        Text(choice.pagesNAS && remaining > 0 ? "还有 NAS 照片未加载，可继续加载后查看。" : "试试其他来源或减少筛选条件。")
                     } actions: {
                         Button("显示全部照片", action: clearFilters).galleryPrimaryAction()
                     }
@@ -436,8 +438,8 @@ private struct PhotosHome: View {
                 PhotoAccessLink(text: "仅显示已授权的本机项目 · 管理权限")
             }
         } footer: {
-            if choice.pagesNAS && store.more > 0 {
-                Button("继续加载 NAS 照片 · 剩余 \(store.more) 项") { Task { await store.loadMore() } }
+            if choice.pagesNAS && remaining > 0 {
+                Button("继续加载 NAS 照片 · 剩余 \(remaining) 项") { Task { await store.loadMore(favorites: favorites) } }
                     .buttonStyle(.bordered).disabled(store.loadingRemote)
             }
             if !rows.isEmpty {
@@ -463,7 +465,10 @@ private struct PhotosHome: View {
                 }.keyboardShortcut("f")
                     .accessibilityIdentifier("gallery.search")
                 if store.canRead || store.api != nil {
-                    PhotoFilterMenu(source: $gallery.source, favorites: $favorites, filter: $filter)
+                    PhotoFilterMenu(source: $gallery.source, favorites: $favorites, filter: $filter, order: order,
+                                    newer: choice.pagesNAS ? newer : 0, legacy: store.catalog?.legacy != nil) {
+                        Task { await store.loadNewer(favorites: favorites) }
+                    }
                 }
             }
         }
@@ -489,85 +494,105 @@ private struct PhotosHome: View {
         .onChange(of: store.source) { _, source in savedSource = source.rawValue }
         .onChange(of: queueGeneration) { _, _ in scheduleQueueRefresh() }
         .onDisappear { queueRefresh?.cancel(); queueRefresh = nil }
-        .task(id: key) {
-            computing = true
-            defer {
-                if !Task.isCancelled {
-                    computing = false
-                    scheduleQueueRefresh()
-                }
+        .task(id: key) { if !viewerLoading { await rebuildWall() } }
+    }
+
+    @State private var viewerLoading = false
+
+    private var viewerPaging: ViewerPaging {
+        ViewerPaging(snapshot: { grid }, available: { previous in
+            choice.pagesNAS && !store.offline && (previous ? newer : remaining) > 0
+        }, load: { previous in
+            let original = choice
+            viewerLoading = true
+            defer { viewerLoading = false }
+            await store.extend(newer: previous, favorites: original.favorites)
+            guard original == choice, !Task.isCancelled else { return }
+            // A full-screen cover can suspend the wall's .task. Publish the
+            // same grid explicitly so the viewer stays live while covered.
+            if grid.feed?.revision != store.revision { await rebuildWall() }
+        })
+    }
+
+    private func rebuildWall() async {
+        computing = true
+        defer {
+            if !Task.isCancelled {
+                computing = false
+                scheduleQueueRefresh()
             }
-            let inputKey = sourceKey
-            if statusRows?.key != inputKey { statusRows = nil }
-            let cached = statusRows
-            problem = cached?.problem
-            let selection = choice, order = self.order
-            let position = WallBookmark.key(scope: store.visibleScope, source: selection.source, filter: filter, favorites: favorites)
-                + (order == .capture ? "" : "." + order.rawValue)
-            if grid.position != position && !rows.isEmpty { grid = GridSnapshot() }
-            let local = store.local
-            var remote = store.remote
-            if cached == nil && (store.offline || filter == .saved) {
-                let saved = store.savedOriginals
-                let seen = Set(remote.map(\.id))
-                remote += saved.values.filter { !seen.contains($0.id) && (filter == .saved || !store.trashedIDs.contains($0.id)) }
-            }
-            if cached == nil && selection.favorites && selection.source != .phone, let api = store.api {
-                if store.offline { problem = "离线中，仅显示缓存的收藏" }
-                else {
-                    do {
-                        let list = try await api.wallFavorites(order)
-                        guard !Task.isCancelled, api.session.scope == store.visibleScope else { return }
-                        remote = list + remote
-                    } catch {
-                        guard !Task.isCancelled else { return }
-                        await store.handle(error, scope: api.session.scope)
-                        problem = "NAS 收藏未完整加载"
-                    }
-                }
-            }
-            guard inputKey == sourceKey, !Task.isCancelled else { return }
-            let generation = queueGeneration
-            let states = filter.dependsOnQueue ? work.libraryQueue : [:]
-            let saved = store.savedOriginals
-            let tail = Set(store.remote.suffix(42).map(\.id))
-            let records = store.insights.records, version = store.revision
-            let info = store.insights.revision
-            let online = selection.pagesNAS && selection.status == .all ? store.catalog : nil
-            let addition = store.addition, old = grid.position == position ? grid.feed : nil
-            let previousGrid = grid
-            let result = await WallComputation.run { [remote] in
-                let delta: [RemotePhoto]?
-                if let addition, let old, online != nil, old.revision == addition.base, version == addition.base + 1,
-                   old.insightVersion == info, old.canExtend(addition.items) { delta = addition.items }
-                else { delta = nil }
-                let all: [GalleryItem]
-                if let cached { all = cached.rows }
-                else if let delta { all = delta.map { GalleryItem(local: nil, remote: $0) } }
-                else {
-                    // WallFeed already sorts NAS and combined days using the chosen order.
-                    all = try GalleryItem.combined(local: local, remote: remote, sort: selection.source == .phone,
-                                                   check: Task.checkCancellation)
-                }
-                let rows = try WallComputation.select(all, filter: selection, queue: states, saved: saved)
-                if cached != nil, rows.count == previousGrid.items.count,
-                   rows.allSatisfy({ !Task.isCancelled && previousGrid.index[$0.id] != nil }) {
-                    return (previousGrid, all)
-                }
-                try Task.checkCancellation()
-                var feed = WallFeed.build(rows, order: order, phone: selection.source == .phone, records: records,
-                                          catalog: online, previous: delta == nil ? nil : old,
-                                          allLocal: online == nil ? nil : local)
-                feed.revision = version
-                feed.insightVersion = info
-                let next = try GridSnapshot(feed.items, position: position, tail: tail, feed: feed, check: Task.checkCancellation)
-                return (next, all)
-            }
-            guard let result, !Task.isCancelled, inputKey == sourceKey else { return }
-            if result.0.revision != grid.revision { grid = result.0 }
-            if selection.status.dependsOnQueue && cached == nil { statusRows = (inputKey, result.1, problem) }
-            appliedQueue = generation
         }
+        let inputKey = sourceKey
+        if statusRows?.key != inputKey { statusRows = nil }
+        let cached = statusRows
+        problem = cached?.problem
+        let selection = choice, order = self.order
+        let position = WallBookmark.key(scope: store.visibleScope, source: selection.source, filter: filter, favorites: favorites)
+            + (order == .capture ? "" : "." + order.rawValue)
+        if grid.position != position && !rows.isEmpty { grid = GridSnapshot() }
+        let local = store.local
+        var remote = store.remote
+        if cached == nil && (store.offline || filter == .saved) {
+            let saved = store.savedOriginals
+            let seen = Set(remote.map(\.id))
+            remote += saved.values.filter { !seen.contains($0.id) && (filter == .saved || !store.trashedIDs.contains($0.id)) }
+        }
+        if cached == nil && selection.favorites && selection.pagesNAS, let api = store.api {
+            if store.offline { problem = "离线中，仅显示缓存的收藏" }
+            else {
+                do {
+                    let anchor = UserDefaults.standard.object(forKey: position + ".remote") as? Int
+                    try await store.prepareFavorites(order: order, anchor: anchor)
+                    guard !Task.isCancelled, api.session.scope == store.visibleScope else { return }
+                    remote = store.wallRows(true)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    await store.handle(error, scope: api.session.scope)
+                    problem = "NAS 收藏未完整加载"
+                }
+            }
+        }
+        guard inputKey == sourceKey, !Task.isCancelled else { return }
+        let generation = queueGeneration
+        let states = filter.dependsOnQueue ? work.libraryQueue : [:]
+        let saved = store.savedOriginals
+        let tail = Set(store.wallRows(favorites).suffix(42).map(\.id))
+        let records = store.insights.records, version = store.revision
+        let info = store.insights.revision
+        let online = selection.pagesNAS && selection.status == .all ? store.wallIndex(favorites) : nil
+        let addition = favorites ? nil : store.addition, old = grid.position == position ? grid.feed : nil
+        let previousGrid = grid
+        let result = await WallComputation.run { [remote] in
+            let delta: [RemotePhoto]?
+            if let addition, let old, online != nil, old.revision == addition.base, version == addition.base + 1,
+               old.insightVersion == info, old.canExtend(addition.items) { delta = addition.items }
+            else { delta = nil }
+            let all: [GalleryItem]
+            if let cached { all = cached.rows }
+            else if let delta { all = delta.map { GalleryItem(local: nil, remote: $0) } }
+            else {
+                // WallFeed already sorts NAS and combined days using the chosen order.
+                all = try GalleryItem.combined(local: local, remote: remote, sort: selection.source == .phone,
+                                               check: Task.checkCancellation)
+            }
+            let rows = try WallComputation.select(all, filter: selection, queue: states, saved: saved)
+            if cached != nil, rows.count == previousGrid.items.count,
+               rows.allSatisfy({ !Task.isCancelled && previousGrid.index[$0.id] != nil }) {
+                return (previousGrid, all)
+            }
+            try Task.checkCancellation()
+            var feed = WallFeed.build(rows, order: order, phone: selection.source == .phone, records: records,
+                                      catalog: online, previous: delta == nil ? nil : old,
+                                      allLocal: online == nil ? nil : local)
+            feed.revision = version
+            feed.insightVersion = info
+            let next = try GridSnapshot(feed.items, position: position, tail: tail, feed: feed, check: Task.checkCancellation)
+            return (next, all)
+        }
+        guard let result, !Task.isCancelled, inputKey == sourceKey else { return }
+        if result.0.revision != grid.revision { grid = result.0 }
+        if selection.status.dependsOnQueue && cached == nil { statusRows = (inputKey, result.1, problem) }
+        appliedQueue = generation
     }
 }
 
@@ -718,7 +743,10 @@ struct AlbumPhotos: View {
     @State private var problem: String?
 
     var body: some View {
-        GalleryWall(grid: grid, album: link, nextPage: (page?.remaining ?? 0) > 0 ? {
+        GalleryWall(grid: grid, album: link, paging: ViewerPaging(snapshot: { grid }, available: { previous in
+            guard let page else { return false }
+            return previous ? page.start > 0 : page.remaining > 0
+        }, load: { previous in await load(more: true, newer: previous) }), nextPage: (page?.remaining ?? 0) > 0 ? {
             if !loading { Task { await load(more: true) } }
         } : nil) {
             if let problem {
@@ -810,20 +838,19 @@ struct AlbumPhotos: View {
                 let batch = try await api.items(request)
                 try Task.checkCancellation()
                 guard store.api?.session.scope == api.session.scope else { return }
-                if newer { next.start -= request.next.count }
-                else { next.cursor += request.next.count }
-                page = next
-                let photos = (more ? rows.compactMap(\.remote) : []) + batch
+                let photos = try next.merge(batch, with: more ? rows.compactMap(\.remote) : [], newer: newer)
                 let snapshot = await Task.detached { [local = store.local, link] in
                     GridSnapshot(link.gallery(local: local, remote: photos))
                 }.value
                 try Task.checkCancellation()
+                guard store.api?.session == api.session else { return }
+                page = next
                 grid = snapshot
-            } else { grid = GridSnapshot() }
+            } else { page = nil; grid = GridSnapshot() }
         } catch {
             if Task.isCancelled { return }
             problem = error.localizedDescription
-            if !more { grid = GridSnapshot() }
+            if !more { page = nil; grid = GridSnapshot() }
             if let api { await store.handle(error, scope: api.session.scope) }
         }
     }

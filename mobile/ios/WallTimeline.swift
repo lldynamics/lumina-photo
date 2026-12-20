@@ -197,18 +197,6 @@ extension GalleryAPI {
             return try WallCatalog(.init(days: days, revision: "", anchorDay: key, rank: rank), order: .capture, legacy: ids, favorites: favorites)
         }
     }
-    func wallFavorites(_ order: WallOrder) async throws -> [RemotePhoto] {
-        var index = try await wallCatalog(order:order,anchor:nil,favorites:true)
-        var result = [RemotePhoto]()
-        while index.loaded.upperBound < index.total {
-            try Task.checkCancellation()
-            let next = index.page(newer:false)
-            result += try await window(index,range:next)
-            index.loaded = 0..<next.upperBound
-        }
-        return result
-    }
-
     func window(_ catalog: WallCatalog, range: Range<Int>) async throws -> [RemotePhoto] {
         if range.isEmpty { return [] }
         struct Batch: Decodable { let items: [RemotePhoto] }

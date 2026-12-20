@@ -733,7 +733,9 @@ struct ExploreHome: View {
         search.draft.mode == 2 ? "海边的日落" : search.draft.mode == 1 ? "文件名、标签或地点" : "日期、场景、图片中的文字"
     }
     var body: some View {
-        GalleryWall(grid: search.grid, nextPage: search.more > 0 ? { search.run(store, append: true) } : nil,
+        GalleryWall(grid: search.grid, paging: ViewerPaging(snapshot: { search.grid }, available: { previous in
+            (previous ? search.earlierPages : search.more) > 0
+        }, load: { previous in await search.nextPage(store, newer: previous) }), nextPage: search.more > 0 ? { search.run(store, append: true) } : nil,
                     highlight: search.highlight) {
             LazyVStack(alignment: .leading, spacing: 16) {
                 SearchOptions(model: search, years: years, focus: $focus, nativeField: native)

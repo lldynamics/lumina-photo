@@ -24,6 +24,7 @@ struct GridSnapshot: Sendable {
     let byMonth: [String:WallPeriod]
     let rail: RailScale
     let firstNAS: Int?
+    let lastNAS: Int?
     func day(at index: Int) -> TimelineDay? {
         var start = 0, end = timeline.count
         while start < end {
@@ -48,14 +49,14 @@ struct GridSnapshot: Sendable {
         rail = RailScale(feed?.months ?? [])
         byStamp = Dictionary(uniqueKeysWithValues:(feed?.stops ?? []).map { ($0.id,$0) })
         byMonth = Dictionary(uniqueKeysWithValues:rail.periods.map { ($0.id,$0) })
-        var nas: Int?
+        var nas: Int?, endNAS: Int?
         var lookup = [String: Int]()
         lookup.reserveCapacity(items.count)
         var boundary = max(0, items.count - 36)
         var first = Date.distantFuture, last = Date.distantPast
         for (index, item) in items.enumerated() {
             if index.isMultiple(of: 256) { try check() }
-            if nas == nil, item.remote != nil { nas = index }
+            if item.remote != nil { if nas == nil { nas = index }; endNAS = index }
             if lookup[item.id] == nil { lookup[item.id] = index }
             first = min(first, item.date)
             last = max(last, item.date)
@@ -65,6 +66,7 @@ struct GridSnapshot: Sendable {
         threshold = boundary
         self.items = items
         firstNAS = nas
+        lastNAS = endNAS
         index = lookup
     }
 }
@@ -232,6 +234,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var removal: RemovalPlan?
     @State private var requested: UUID?
     @State private var confirmFavorites = false
+    @State private var markFavorite = true
     @State private var compose = false
     @State private var batchEditing = false
     @State private var batchReceipt: BatchAdjustments?
@@ -249,6 +252,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     let grid: GridSnapshot
     var album: AlbumLink?
     var home = false
+    var paging: ViewerPaging?
     var nextPage: (() -> Void)?
     var highlight: [String: OCRHit] = [:]
     @ViewBuilder let header: () -> Header
@@ -363,19 +367,37 @@ struct GalleryWall<Header: View, Footer: View>: View {
             .onChange(of: backup) { _, _ in if home { finishSelection(); top = nil; compact = false } }
             .fullScreenCover(item: $viewer) { selection in
                 if #available(iOS 18, *), !reduced {
-                    GalleryViewer(selection: selection, album: album, nativeZoomDismiss: true, moved: follow)
+                    GalleryViewer(selection: selection, album: album, paging: paging, nativeZoomDismiss: true, moved: follow)
                         .presentationBackground(.clear)
                         .navigationTransition(.zoom(sourceID: viewedID ?? selection.id, in: zoom))
                 } else {
-                    GalleryViewer(selection: selection, album: album, moved: follow)
+                    GalleryViewer(selection: selection, album: album, paging: paging, moved: follow)
                         .presentationBackground(.clear)
                 }
             }
-            .confirmationDialog("将选中的 \(chosen.count) 项加入收藏？", isPresented: $confirmFavorites, titleVisibility: .visible) {
-                Button("加入收藏") { actions.favorite(selectedItems, value: true, store: store, work: work) }
+            .confirmationDialog(markFavorite ? "加入收藏" : "取消收藏", isPresented: $confirmFavorites, titleVisibility: .visible) {
+                if confirmFavorites {
+                    let local = selectedItems.filter { $0.local != nil }
+                    let nas = selectedItems.filter { $0.remote != nil && $0.remote?.isMissing != true }
+                    if !local.isEmpty && !nas.isEmpty {
+                        Button("两端 · 本机 \(local.count) 项、NAS \(nas.count) 项") {
+                            actions.favorite(selectedItems, value: markFavorite, store: store, work: work, both: true)
+                        }
+                    }
+                    if !local.isEmpty {
+                        Button("仅本机 · \(local.count) 项") {
+                            actions.favorite(local, value: markFavorite, store: store, work: work)
+                        }
+                    }
+                    if !nas.isEmpty {
+                        Button("仅 NAS · \(nas.count) 项") {
+                            actions.favorite(nas, value: markFavorite, store: store, work: work, nas: true)
+                        }
+                    }
+                }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("有本机副本的项目只更新系统相册。仅在 NAS 的项目会更新 NAS 收藏。")
+                Text("仅更新所选位置已有的照片。NAS 离线时将在重新连接后核对原件并同步。")
             }
             .galleryPresentation(actions)
     }
@@ -561,6 +583,10 @@ struct GalleryWall<Header: View, Footer: View>: View {
                         .onGeometryChange(for: Bool.self) { geo in
                             geo.frame(in: .named("photoWall")).minY >= 0
                         } action: { showingStart = $0 }
+                    if !home && !selecting, let paging, paging.available(true) {
+                        Button("加载上一页", systemImage: "arrow.up") { Task { await paging.load(true) } }
+                            .font(.footnote)
+                    }
                     if scale != .all && home && !navigable && store.source != .phone && !favorites && store.more > 0 {
                         Button("已加载的时间段 · 继续加载 NAS 照片") { Task { await store.loadMore() } }
                             .font(.footnote).disabled(store.loadingRemote)
@@ -636,6 +662,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
             guard masonry, scale == .all, grid.index[target] != nil else { return }
             proxy.scrollTo(target, anchor: .top)
         }
+        .onChange(of: viewer?.id) { previous, active in
+            guard previous != nil, active == nil, let target = viewedID, grid.index[target] != nil else { return }
+            if groupDays && home && !masonry, let i = grid.index[target], let day = grid.day(at: i) {
+                move(WallJump(stamp: day.stamp, photo: target))
+            } else { proxy.scrollTo(target, anchor: .center) }
+        }
         .onChange(of: viewedID) { _, target in
             guard let target, scale == .all, grid.index[target] != nil else { return }
             proxy.scrollTo(target)
@@ -660,9 +692,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @ViewBuilder private func inspectorPane(for focused: GalleryItem) -> some View {
         let localLiked = focused.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
         let nasLiked = focused.remote.map {
-            store.sync.favoriteIDs?.contains($0.id) ?? actions.favorites["n:\($0.id)"] ?? $0.isFavorite
+            store.favorites.value($0, sync: store.sync)
         } ?? false
-        let isLiked = localLiked || nasLiked
+        let isLiked = focused.local != nil && focused.remote != nil ? localLiked && nasLiked : localLiked || nasLiked
         VStack(spacing: 0) {
             HStack {
                 Text(selecting ? "已选 \(chosen.count) 项" : "照片信息").font(.headline)
@@ -728,14 +760,15 @@ struct GalleryWall<Header: View, Footer: View>: View {
         }.background(appearance.isOLED ? Color.black : Color(uiColor: .secondarySystemBackground))
     }
 
-    private func follow(_ id:String) {
-        guard grid.index[id] != nil else { return }
+    private func follow(_ id: String) {
+        let latest = paging?.snapshot() ?? grid
+        guard let i = latest.index[id] else { return }
         viewedID = id
-        if let i = grid.index[id], home || album != nil {
-            WallBookmark.save(rows[i], key: positionKey)
-            store.sync.track([rows[i]], position: store.source)
+        if home || album != nil {
+            WallBookmark.save(latest.items[i], key: positionKey)
+            store.sync.track([latest.items[i]], position: store.source)
         }
-        if let i = grid.index[id], let day = grid.day(at:i), !day.stacks.isEmpty { expanded.insert(day.id) }
+        if let day = latest.day(at: i), !day.stacks.isEmpty { expanded.insert(day.id) }
         top = id
         if inspect { focusID = id }
     }
@@ -1105,7 +1138,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     .clipped().accessibilityHidden(true)
                 }
                 .onAppear {
-                    if pending == nil, let nextPage, let i = grid.index[item.id], i >= grid.threshold,
+                    if viewer == nil, pending == nil, let nextPage, let i = grid.index[item.id], i >= grid.threshold,
                        requested != grid.revision, !selecting {
                         requested = grid.revision
                         nextPage()
@@ -1134,7 +1167,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         grid.day(at: top.flatMap { grid.index[$0] } ?? 0)
     }
     private var currentStamp: String { currentDay?.stamp ?? grid.timeline.first?.stamp ?? "" }
-    private var navigable: Bool { home && !favorites && backup == .all && store.source != .phone }
+    private var navigable: Bool { home && backup == .all && store.source != .phone }
     private var cards: [WallPeriod] {
         guard let feed = grid.feed else { return [] }
         switch scale {
@@ -1147,9 +1180,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
     private func bookmark() -> WallJump? {
         guard let day = currentDay else { return nil }
         let item = rows[top.flatMap { grid.index[$0] } ?? day.range.lowerBound]
-        let offset = item.remote.flatMap { remote in store.remote.firstIndex { $0.id == remote.id } }.map { store.newerCount + $0 }
+        let offset = item.remote.flatMap { remote in store.wallRows(favorites).firstIndex { $0.id == remote.id } }.map { store.available(favorites, newer: true) + $0 }
         return WallJump(stamp:day.stamp,photo:item.id,offset:offset,remoteID:item.remote?.id,
-                        atStart:showingStart && item.id == rows.first?.id && store.newerCount == 0)
+                        atStart:showingStart && item.id == rows.first?.id && store.available(favorites, newer: true) == 0)
     }
     private func navigate(_ period: WallPeriod) {
         back = scale == .all ? bookmark() : scaleOrigin
@@ -1164,7 +1197,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     private func resolve(_ jump: WallJump, proxy: ScrollViewProxy, viewport: CGSize) async {
         if navigable, jump.attempts < 2, jump.photo == nil || grid.index[jump.photo ?? ""] == nil {
             let before = store.revision
-            await store.seek(jump.stamp,offset:jump.offset)
+            await store.seek(jump.stamp, offset: jump.offset, favorites: favorites)
             guard pending?.id == jump.id, !Task.isCancelled else { return }
             if store.revision != before { return } // next snapshot restarts this task
         }
@@ -1366,13 +1399,14 @@ struct GalleryWall<Header: View, Footer: View>: View {
     }
 
     private func preload(_ id: String?) async {
-        guard home, scale == .all, !selecting, pending == nil, let id, let i = grid.index[id] else { return }
+        guard viewer == nil, home || paging != nil, scale == .all, !selecting, pending == nil, let id, let i = grid.index[id] else { return }
         let forward = i >= lastTop
         lastTop = i
         do { try await Task.sleep(for:.milliseconds(95)) } catch { return }
-        if !forward, navigable, store.newerCount > 0, let first = grid.firstNAS, i <= first+16 {
-            await store.loadNewer()
+        if !forward, (!home || navigable), let paging, paging.available(true), let first = grid.firstNAS, i <= first+16 {
+            await paging.load(true)
         }
+        guard home else { return }
         let range = forward ? min(rows.count,i+12)..<min(rows.count,i+52) : max(0,i-40)..<i
         if !Task.isCancelled { await preheater.warm(rows[range],store:store) }
     }
@@ -1516,7 +1550,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
             switch command {
             case .share: actions.share(selected.items, store: store)
             case .album: showAdd = true
-            case .favorite: confirmFavorites = true
+            case .favorite, .unmark:
+                markFavorite = command == .favorite
+                confirmFavorites = true
             case .download: confirmDownload = true
             case .copies: actions.dragCopies(selected.items, store: store)
             case .adjust: batchEditing = true

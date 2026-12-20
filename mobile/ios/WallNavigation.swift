@@ -355,7 +355,10 @@ struct ExcerptSheet: View {
 @MainActor
 final class WallPreheater {
     private var assets = [PHAsset]()
-    private let size = CGSize(width:360,height:360)
+    private let large: Bool
+    private var size: CGSize { large ? CGSize(width: 2800, height: 2800) : CGSize(width: 360, height: 360) }
+    private var fit: PHImageContentMode { large ? .aspectFit : .aspectFill }
+    init(large: Bool = false) { self.large = large }
     private let options: PHImageRequestOptions = {
         let options = PHImageRequestOptions()
         options.resizeMode = .fast
@@ -365,7 +368,7 @@ final class WallPreheater {
     }()
     func stop() {
         if !assets.isEmpty {
-            PhoneMedia.manager.stopCachingImages(for:assets,targetSize:size,contentMode:.aspectFill,options:options)
+            PhoneMedia.manager.stopCachingImages(for:assets,targetSize:size,contentMode:fit,options:options)
             assets = []
         }
     }
@@ -377,11 +380,19 @@ final class WallPreheater {
         if !ids.isEmpty && (access == .authorized || access == .limited) {
             let result = PHAsset.fetchAssets(withLocalIdentifiers:ids,options:nil)
             assets = (0..<result.count).map { result.object(at:$0) }
-            PhoneMedia.manager.startCachingImages(for:assets,targetSize:size,contentMode:.aspectFill,options:options)
+            PhoneMedia.manager.startCachingImages(for:assets,targetSize:size,contentMode:fit,options:options)
         }
         guard !store.offline, let api = store.api else { return }
         let remotes = Array(rows.compactMap({ $0.local == nil ? $0.remote : nil }).prefix(24))
         guard !remotes.isEmpty, !Task.isCancelled, store.visibleScope == api.session.scope else { return }
+        if large {
+            for photo in remotes.prefix(2) where photo.mediaType != "video" && !store.hasOfflineCopy(photo) {
+                guard !Task.isCancelled, store.visibleScope == api.session.scope,
+                      store.api?.unlockCookie == api.unlockCookie, !store.hasUnlockedFolders else { return }
+                _ = try? await LargePreviewPool.shared.picture(photo, api: api)
+            }
+            return
+        }
         await ThumbnailBatchCoalescer.shared.prefetch(remotes, store: store)
     }
 }

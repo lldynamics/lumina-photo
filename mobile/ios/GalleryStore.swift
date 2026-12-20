@@ -179,6 +179,7 @@ final class GalleryStore {
     static let shared = GalleryStore()
     let downloads = DownloadCenter()
     let sync = PhotoSync()
+    let favorites = FavoriteOutbox()
     let intelligence = VisionIndex()
     var tab = GalleryTab.photos
     var backupPage: TransferTab?
@@ -215,6 +216,7 @@ final class GalleryStore {
         guard var current = api else { return }
         current.unlockCookie = (cookie?.isEmpty == false) ? cookie : nil
         api = current
+        invalidateFavorites()
         ThumbnailMemoryCache.shared.clearAll()
     }
     func lockAllPrivacyFolders() async {
@@ -290,6 +292,35 @@ final class GalleryStore {
     // One deadline drives every surface, including sheets and the toolbar.
     var retentionDate = Date()
     var albumDrop: AlbumDrop?
+    private(set) var favoritePage: WallWindow?
+    private var favoriteRequest = 0
+    private func invalidateFavorites() {
+        favoriteRequest += 1
+        favoritePage = nil
+    }
+
+    func wallIndex(_ favorites: Bool) -> WallCatalog? { favorites ? favoritePage?.catalog : catalog }
+    func wallRows(_ favorites: Bool) -> [RemotePhoto] { favorites ? (favoritePage?.photos ?? []) : remote }
+    func available(_ favorites: Bool, newer: Bool) -> Int {
+        guard let index = wallIndex(favorites) else { return 0 }
+        return newer ? index.loaded.lowerBound : index.total - index.loaded.upperBound
+    }
+
+    func prepareFavorites(order: WallOrder, anchor: Int?) async throws {
+        guard let api, !offline, favoritePage?.catalog.order != order else { return }
+        favoriteRequest += 1
+        let request = favoriteRequest
+        var index = try await api.wallCatalog(order: order, anchor: anchor, favorites: true)
+        try Task.checkCancellation()
+        let range = index.near(index.anchor)
+        let batch = try await api.window(index, range: range)
+        try Task.checkCancellation()
+        guard request == favoriteRequest, api.session == self.api?.session, !offline,
+              api.unlockCookie == self.api?.unlockCookie else { throw CancellationError() }
+        index.loaded = range
+        favoritePage = WallWindow(catalog: index, photos: batch)
+    }
+
     private(set) var catalog: WallCatalog?
     private(set) var addition: (base: Int, items: [RemotePhoto])?
     var wallOrder = WallOrder(rawValue: UserDefaults.standard.string(forKey: "wall.order") ?? "") ?? .capture {
@@ -377,6 +408,7 @@ final class GalleryStore {
         cacheEnabled = enabled
         api = GalleryAPI(session: session)
         sync.attach(session.scope)
+        favorites.attach(session.scope)
         for entry in profiles.sessions {
             lastLibraryUpdate[entry.scope] = prefs.object(forKey: "library.update." + entry.scope.uuidString) as? Date
         }
@@ -585,7 +617,7 @@ final class GalleryStore {
         guard current == version, !confirmed.isEmpty else { return 0 }
         remote = remote.map { confirmed[$0.id] ?? $0 }
         revision += 1
-        await cache?.snapshot(remote)
+        if !hasUnlockedFolders { await cache?.snapshot(remote, first: newerCount) }
         return confirmed.count
     }
 
@@ -704,7 +736,7 @@ final class GalleryStore {
         }
         await cache.setEnabled(enabled)
         guard api?.session.scope == scope else { return }
-        if enabled { await cache.snapshot(remote) }
+        if enabled { if !hasUnlockedFolders { await cache.snapshot(remote, first: newerCount) } }
         else {
             ThumbnailMemoryCache.shared.clearAll()
             if offline { remote = []; revision += 1 }
@@ -724,6 +756,8 @@ final class GalleryStore {
         studioIssue = nil
         DailyCards.clearNAS()
         sync.attach(nil)
+        favorites.attach(nil)
+        invalidateFavorites()
         downloads.reset()
         savedOriginals = [:]
         trashedIDs = []
@@ -763,6 +797,7 @@ final class GalleryStore {
             message = expired ? GalleryError.expired.localizedDescription : nil
         }
         SearchJournal.erase(scope)
+        favorites.forget(scope)
         for suffix in ["", ".start", ".end"] {
             UserDefaults.standard.removeObject(forKey: "travelPack." + scope.uuidString + suffix)
         }
@@ -792,6 +827,39 @@ final class GalleryStore {
         await forget(session, expired: true)
     }
 
+    func remoteFavoritesChanged() {
+        guard favoritePage != nil else { return }
+        invalidateFavorites()
+        addition = nil
+        revision += 1
+    }
+
+    func applyFavorites(_ edits: [FavoriteChange], scope: UUID) async {
+        guard !edits.isEmpty, visibleScope == scope else { return }
+        invalidateFavorites()
+        let marks = Dictionary(edits.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var ranks = IndexSet()
+        for i in remote.indices {
+            guard let mark = marks[remote[i].id], mark.matches(remote[i]) else { continue }
+            remote[i].isFavorite = mark.value
+            ranks.insert(i + newerCount)
+        }
+        var saved = [Int: FavoriteChange]()
+        for (id, edit) in marks {
+            guard let photo = savedOriginals[id], edit.matches(photo) else { continue }
+            savedOriginals[id]?.isFavorite = edit.value
+            saved[id] = edit
+        }
+        revision += 1
+        do {
+            if !hasUnlockedFolders { try await cache?.markFavorites(marks, ranks: ranks) }
+        } catch {
+            if visibleScope == scope { message = "收藏已同步，离线预览索引暂未更新。" }
+        }
+        guard !saved.isEmpty, visibleScope == scope else { return }
+        do { try await OfflineFiles.shared.markFavorites(saved, scope: scope) }
+        catch { if visibleScope == scope { message = "收藏已同步，离线相册的收藏记录暂未更新。" } }
+    }
     func refreshRemote() async {
         guard let api else { return }
         version += 1
@@ -810,13 +878,15 @@ final class GalleryStore {
             restoredScope = api.session.scope
             trashedIDs.subtract(batch.map(\.id))
             remote = batch; catalog = index; more = index.total - range.upperBound
+            invalidateFavorites()
             addition = nil
             if index.order != wallOrder { wallOrder = index.order }
             offline = false; message = nil; revision += 1
+            favorites.observed(batch)
             let now = Date()
             lastLibraryUpdate[api.session.scope] = now
             UserDefaults.standard.set(now, forKey: "library.update." + api.session.scope.uuidString)
-            await cache?.snapshot(remote)
+            if !hasUnlockedFolders { await cache?.snapshot(remote, first: range.lowerBound) }
             guard version == current else { return }
             await loadCollections(api, current: current)
         } catch {
@@ -834,6 +904,7 @@ final class GalleryStore {
                 await cache?.snapshot([])
             }
             guard current == version else { return }
+            invalidateFavorites()
             catalog = nil; addition = nil; more = 0; albums = []; folders = []; discovery = Discovery()
             revision += 1
         }
@@ -849,6 +920,7 @@ final class GalleryStore {
             version += 1
             loadingRemote = false
             addition = nil
+            invalidateFavorites()
             trashedIDs.formUnion(result.trashed.map(\.id))
             trashedIDs.subtract(result.restored)
             remote.removeAll { trashedIDs.contains($0.id) }
@@ -859,23 +931,23 @@ final class GalleryStore {
             changeGeneration += 1
         }
         if sameAccount && result.sentNASRequest {
-            await cache?.snapshot(remote)
+            if !hasUnlockedFolders { await cache?.snapshot(remote, first: newerCount) }
             guard api?.session == session else { return }
             await refreshRemote()
         }
     }
 
-    func loadNewer() async { await extend(newer: true) }
-    func loadMore() async { await extend(newer: false) }
+    func loadNewer(favorites: Bool = false) async { await extend(newer: true, favorites: favorites) }
+    func loadMore(favorites: Bool = false) async { await extend(newer: false, favorites: favorites) }
 
-    private func extend(newer: Bool) async {
-        guard !loadingRemote, !changingPhotos, let index = catalog else { return }
+    func extend(newer: Bool, favorites: Bool) async {
+        guard !loadingRemote, !changingPhotos, let index = wallIndex(favorites) else { return }
         let range = index.page(newer: newer)
         if !range.isEmpty { await readWindow(index, range, replace: false) }
     }
 
-    func seek(_ stamp: String, offset: Int? = nil) async {
-        guard !changingPhotos, let index = catalog, let target = index.target(stamp, preferred:offset) else { return }
+    func seek(_ stamp: String, offset: Int? = nil, favorites: Bool = false) async {
+        guard !changingPhotos, let index = wallIndex(favorites), let target = index.target(stamp, preferred:offset) else { return }
         if index.loaded.contains(target) { return }
         await readWindow(index, index.near(target), replace: true)
     }
@@ -890,22 +962,28 @@ final class GalleryStore {
             let batch = try await api.window(index, range: range)
             guard current == version, request == windowRequest, !Task.isCancelled else { return }
             trashedIDs.subtract(batch.map(\.id))
-            var next = index
-            if replace {
-                next.loaded = range
-                remote = batch
-                addition = nil
-            } else {
-                next.loaded = min(range.lowerBound,index.loaded.lowerBound)..<max(range.upperBound,index.loaded.upperBound)
-                if range.upperBound == index.loaded.lowerBound { remote.insert(contentsOf: batch, at: 0) }
-                else { remote.append(contentsOf: batch) }
-                addition = (revision, batch)
-            }
-            catalog = next
-            more = next.total - next.loaded.upperBound
+            guard api.unlockCookie == self.api?.unlockCookie,
+                  wallIndex(index.favorites)?.loaded == index.loaded,
+                  wallIndex(index.favorites)?.revision == index.revision else { return }
+            var window = WallWindow(catalog: index, photos: wallRows(index.favorites))
+            let additive = try window.merge(batch, at: range, replace: replace)
             message = nil
+            if index.favorites {
+                favoritePage = window
+                addition = nil
+                revision += 1
+                return
+            }
+            remote = window.photos
+            catalog = window.catalog
+            addition = additive ? (revision, batch) : nil
+            more = index.total - window.catalog.loaded.upperBound
             revision += 1
-            await cache?.snapshot(remote)
+            guard !hasUnlockedFolders else { return }
+            if replace { await cache?.snapshot(remote, first: range.lowerBound) }
+            else {
+                await cache?.extend(batch, page: range, prior: index.loaded, keeping: window.catalog.loaded, fallback: remote)
+            }
         } catch GalleryError.unavailable(409) {
             if current == version && request == windowRequest { await refreshRemote() }
         } catch {

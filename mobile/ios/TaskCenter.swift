@@ -30,7 +30,7 @@ struct TaskCenterButton: View {
     @Binding var presented: Bool
 
     var body: some View {
-        let news = !store.alerts.ingest.isEmpty || !store.alerts.missing.isEmpty ||
+        let news = !store.favorites.changes.pending.isEmpty || store.favorites.issue != nil || !store.alerts.ingest.isEmpty || !store.alerts.missing.isEmpty ||
             !work.failures.isEmpty || !work.failedReceiptIDs.isEmpty ||
             (store.sync.enabled && !store.sync.conflicts.isEmpty) || !store.familyNews.isEmpty ||
             store.downloads.jobs.contains { $0.phase == .failed } ||
@@ -50,12 +50,29 @@ struct TaskCenter: View {
     @Environment(GalleryStore.self) private var store
     @EnvironmentObject private var work: UploadModel
     @State private var transfer: TransferTab?
+    @State private var discardMarks = false
     @State private var followUpIDs = Set<String>()
 
     var body: some View {
         let pending = PendingWork(store, work, now: store.retentionDate)
         List {
-            if !pending.hasNews {
+            if !store.favorites.changes.pending.isEmpty || store.favorites.issue != nil {
+                Section("NAS 收藏 · 待同步 \(store.favorites.changes.pending.count) 项") {
+                    if let issue = store.favorites.issue { Text(issue).foregroundStyle(.secondary) }
+                    Button("重新连接并同步收藏") {
+                        Task {
+                            if store.offline { await store.refreshRemote() }
+                            await store.favorites.flush(store)
+                        }
+                    }.disabled(store.favorites.sending)
+                    Button("放弃未同步的收藏更改", role: .destructive) { discardMarks = true }
+                        .disabled(store.favorites.sending)
+                        .confirmationDialog("放弃本账号待同步的收藏更改？已同步的收藏和原件不受影响。",
+                                            isPresented: $discardMarks, titleVisibility: .visible) {
+                            Button("确认放弃", role: .destructive) { store.favorites.discard() }
+                        }
+                }
+            } else if !pending.hasNews {
                 ContentUnavailableView("暂无待处理事项", systemImage: "checkmark.circle",
                     description: Text("查看任务与回执可进一步核对备份进度。"))
                     .listRowBackground(Color.clear)
