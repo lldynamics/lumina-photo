@@ -3,19 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/lumina-policy.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-{
-  cat ios/tests/resource-policy-fixtures.swift
-  printf '\n'
-  awk '/^func resourcePlan\(/{active=1} /^@MainActor/{active=0} active' ios/LuminaTransfer.swift
-} > "$scratch/main.swift"
-xcrun swift -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" "$scratch/main.swift"
+cp ios/tests/resource-policy-fixtures.swift "$scratch/main.swift"
+xcrun swiftc -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
+    ios/ResourcePolicy.swift "$scratch/main.swift" -o "$scratch/resource"
+"$scratch/resource"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
     ios/SharedInbox.swift ios/tests/share-inbox-fixtures.swift -o "$scratch/share-inbox"
 "$scratch/share-inbox"
-awk '/^struct CardSchedule:/{active=1} active' ios/TransferShared.swift > "$scratch/schedule"
-{ printf 'import Foundation\n'; cat "$scratch/schedule"; } > "$scratch/schedule.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
-    "$scratch/schedule.swift" ios/tests/widget-fixtures.swift -o "$scratch/widget"
+    ios/TransferShared.swift ios/tests/widget-fixtures.swift -o "$scratch/widget"
 "$scratch/widget"
 # Exercise the same observation bridge used by chunk progress, without
 # constructing a Photos library or activating any real upload worker.

@@ -119,6 +119,27 @@ struct StorageLedger: View {
                         Label("查看超大视频 · \(large.count) 段", systemImage: "film.stack")
                     }.disabled(large.count == 0)
                 }
+                if !nas {
+                    let backupEndpoint = CredentialStore.loadEndpoint()
+                    let backupToken = CredentialStore.loadToken()
+                    if !backupEndpoint.isEmpty && !backupToken.isEmpty {
+                        let mappedSize: SpaceReleaseSizeFilter =
+                            threshold >= 1_000_000_000 ? .gb1 :
+                            threshold >= 500_000_000 ? .mb500 : .mb100
+                        NavigationLink {
+                            PhotoSpaceView(
+                                work: TransferAutomation.shared.work,
+                                endpoint: backupEndpoint,
+                                token: backupToken,
+                                initialFilter: .largeVideosPreset(minBytes: mappedSize),
+                                presetTitle: "释放超大视频"
+                            )
+                        } label: {
+                            Label("释放已备份的超大视频（\(mappedSize.title)）", systemImage: "checkmark.shield")
+                        }
+                        .accessibilityIdentifier("ledger.releaseLargeVideos")
+                    }
+                }
                 if let issue { Text(issue) }
             } header: { Text(nas ? "NAS 超大视频" : "本机超大视频") } footer: {
                 if !nas && !loading && !store.local.isEmpty { Text("已测量 \(report.measured) / \(store.local.count) 项。尚未测量的原件不参与占用或超大视频判断。") }

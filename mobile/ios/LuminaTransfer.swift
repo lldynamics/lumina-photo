@@ -11,40 +11,6 @@ import Security
 
 // MARK: - Protocol Models
 
-struct Verdict: Codable, Sendable {
-    struct Item: Codable, Sendable {
-        var sha256: String
-        var role: String
-        var present: Bool
-        var backed: Bool
-    }
-    var items: [Item]
-    var complete: Bool
-    var backupVerified: Bool
-    var syntheticOnly: Bool
-    var cleanupEligible: Bool
-}
-
-struct ServerStatus: Codable, Sendable {
-    var ok: Bool
-    var syntheticOnly: Bool
-    var backupMounted: Bool
-    var primaryFreeBytes: Int64?
-    var backupFreeBytes: Int64?
-    var minFreeBytes: Int64?
-    var chunkedUploadSupported: Bool?
-    var chunkSizeBytes: Int?
-    var catalogConnected: Bool?
-    var exportEnabled: Bool?
-    var exportFreeBytes: Int64?
-    var maxResourceBytes: Int64?
-    var serverId: String?
-    var targetId: String?
-    var verifyBatchSupported: Bool?
-    var chunkHashSupported: Bool?
-    var devicesSupported: Bool?
-}
-
 struct BackupDeviceList: Decodable, Sendable {
     struct Device: Decodable, Identifiable, Sendable {
         let id: String
@@ -203,11 +169,10 @@ enum CredentialStore {
         return str
     }
 
-    static func saveToken(_ value: String, account: String = CredentialStore.account) {
+    static func saveToken(_ value: String, account: String = CredentialStore.account) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            deleteToken(account: account)
-            return
+            return deleteToken(account: account)
         }
         let data = Data(trimmed.utf8)
         let query: [String: Any] = [
@@ -224,17 +189,20 @@ enum CredentialStore {
             var addQuery = query
             addQuery[kSecValueData as String] = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            _ = SecItemAdd(addQuery as CFDictionary, nil)
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
         }
+        return updateStatus == errSecSuccess
     }
 
-    static func deleteToken(account: String = CredentialStore.account) {
+    @discardableResult
+    static func deleteToken(account: String = CredentialStore.account) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        _ = SecItemDelete(query as CFDictionary)
+        let result = SecItemDelete(query as CFDictionary)
+        return result == errSecSuccess || result == errSecItemNotFound
     }
 }
 
@@ -263,126 +231,6 @@ final class ChunkUploadActivity {
         let active = identifier
         identifier = .invalid
         UIApplication.shared.endBackgroundTask(active)
-    }
-}
-
-// MARK: - Background URLSession Upload Runner
-
-final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
-    static let shared = BackgroundUploadRunner()
-
-    private struct PendingUpload {
-        var continuation: CheckedContinuation<(Data, URLResponse), Error>
-        var buffer: Data
-        var onProgress: (@Sendable (Int64, Int64) -> Void)?
-    }
-
-    private let lock = NSLock()
-    private struct TaskKey: Hashable {
-        var session: ObjectIdentifier
-        var task: Int
-        init(_ session: URLSession, _ task: URLSessionTask) {
-            self.session = ObjectIdentifier(session)
-            self.task = task.taskIdentifier
-        }
-    }
-    static let identifier = "com.jinfang.luminatransfer.bg.v1"
-    private var pending: [TaskKey: PendingUpload] = [:]
-    private var finishHandlers: [@Sendable () -> Void] = []
-    private let sessionLock = NSLock()
-
-    private lazy var bgSession: URLSession = {
-        let cfg = URLSessionConfiguration.background(withIdentifier: Self.identifier)
-        cfg.allowsCellularAccess = true
-        cfg.isDiscretionary = false
-        cfg.sessionSendsLaunchEvents = true
-        cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 3600
-        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    }()
-
-    private lazy var fgSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.allowsCellularAccess = true
-        cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 1800
-        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    }()
-
-    func reconnect(completion: @escaping @Sendable () -> Void) {
-        lock.withLock { finishHandlers.append(completion) }
-        _ = sessionLock.withLock { bgSession }
-    }
-
-    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        let handlers = lock.withLock {
-            let copy = finishHandlers
-            finishHandlers.removeAll()
-            return copy
-        }
-        DispatchQueue.main.async { for completion in handlers { completion() } }
-    }
-
-    func uploadFile(
-        _ fileURL: URL,
-        request: URLRequest,
-        useBackground: Bool,
-        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
-    ) async throws -> (Data, URLResponse) {
-        let session = sessionLock.withLock { useBackground ? bgSession : fgSession }
-        let task = session.uploadTask(with: request, fromFile: fileURL)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                guard !Task.isCancelled else {
-                    lock.unlock()
-                    task.cancel()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                pending[TaskKey(session, task)] = PendingUpload(
-                    continuation: continuation,
-                    buffer: Data(),
-                    onProgress: onProgress
-                )
-                lock.unlock()
-                task.resume()
-            }
-        } onCancel: {
-            let registered = self.lock.withLock { self.pending[TaskKey(session, task)] != nil }
-            if registered { task.cancel() }
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        lock.lock()
-        let cb = pending[TaskKey(session, task)]?.onProgress
-        lock.unlock()
-        cb?(totalBytesSent, totalBytesExpectedToSend)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock()
-        pending[TaskKey(session, dataTask)]?.buffer.append(data)
-        lock.unlock()
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let entry = pending.removeValue(forKey: TaskKey(session, task))
-        lock.unlock()
-        guard let entry else { return }
-        if let error {
-            if (error as NSError).code == NSURLErrorCancelled {
-                entry.continuation.resume(throwing: CancellationError())
-            } else {
-                entry.continuation.resume(throwing: error)
-            }
-        } else if let response = task.response {
-            entry.continuation.resume(returning: (entry.buffer, response))
-        } else {
-            entry.continuation.resume(throwing: TransferError.wrongReceipt)
-        }
     }
 }
 
@@ -429,6 +277,7 @@ struct NASClient: Sendable {
     private func request(_ path: String, method: String, timeout: TimeInterval = 180) -> URLRequest {
         var r = URLRequest(url: base.appending(path: path), timeoutInterval: timeout)
         r.httpMethod = method
+        if method == "GET" { r.cachePolicy = .reloadIgnoringLocalCacheData }
         r.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         let policy = UserDefaults.standard.data(forKey: TransferRules.settingsKey)
             .flatMap { try? JSONDecoder().decode(TransferRules.self, from: $0) }
@@ -459,7 +308,7 @@ struct NASClient: Sendable {
         for attempt in 0...2 {
             try Task.checkCancellation()
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await GalleryTransport.shared.data(for: req)
                 try validate(response)
                 return data
             } catch {
@@ -538,6 +387,31 @@ struct NASClient: Sendable {
         guard groups.count == results.count else { throw TransferError.wrongReceipt }
         for (verdict, group) in zip(results, groups) { try validateVerdict(verdict, group) }
         return results
+    }
+
+    func precheckBatch(_ groups: [[AssetPart]], supported: Bool) async throws -> [PrecheckVerdict]? {
+        guard supported else { return nil }
+        guard !groups.isEmpty else { return [] }
+        struct Batch: Encodable { var items: [Probe] }
+        struct Results: Decodable { var previewOnly: Bool; var items: [PrecheckVerdict] }
+        var output: [PrecheckVerdict] = []
+        output.reserveCapacity(groups.count)
+        for start in stride(from: 0, to: groups.count, by: 80) {
+            try Task.checkCancellation()
+            let slice = Array(groups[start..<min(start + 80, groups.count)])
+            var r = request("v1/verify/precheck", method: "POST", timeout: 60)
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONEncoder().encode(Batch(items: slice.map(Probe.init)))
+            let decoded = try JSONDecoder().decode(Results.self, from: await send(r))
+            guard decoded.previewOnly, decoded.items.count == slice.count else { throw TransferError.wrongReceipt }
+            for (verdict, group) in zip(decoded.items, slice) {
+                guard !group.isEmpty, verdict.items.count == group.count, zip(verdict.items, group).allSatisfy({
+                    $0.0.role == $0.1.role && $0.0.sha256 == $0.1.sha256
+                }) else { throw TransferError.wrongReceipt }
+            }
+            output.append(contentsOf: decoded.items)
+        }
+        return output
     }
 
     func upload(_ part: AssetPart, file: URL, useBackground: Bool = false, access: AssetReadCheck? = nil,
@@ -667,7 +541,7 @@ struct NASClient: Sendable {
         }
     }
 
-    @MainActor private static let deviceId: String = {
+    @MainActor static let deviceId: String = {
         let key = "lumina.deviceId.v1"
         if let saved = UserDefaults.standard.string(forKey: key) { return saved }
         let value = UUID().uuidString
@@ -706,6 +580,69 @@ struct NASClient: Sendable {
         return receipt
     }
 
+    nonisolated static func isHexSHA256(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    func fetchReceiptsBatch(_ ids: [String], supported: Bool) async throws -> [String: CommitReceipt] {
+        var unique: [String] = []
+        var seen = Set<String>()
+        for id in ids where Self.isHexSHA256(id) {
+            if seen.insert(id).inserted { unique.append(id) }
+        }
+        guard !unique.isEmpty else { return [:] }
+        if supported {
+            struct Batch: Encodable { var ids: [String] }
+            struct Results: Decodable { var receipts: [String: CommitReceipt?] }
+            var output: [String: CommitReceipt] = [:]
+            for start in stride(from: 0, to: unique.count, by: 100) {
+                try Task.checkCancellation()
+                let slice = Array(unique[start..<min(start + 100, unique.count)])
+                var r = request("v1/receipts/batch", method: "POST", timeout: 30)
+                r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                r.httpBody = try JSONEncoder().encode(Batch(ids: slice))
+                let decoded = try JSONDecoder().decode(Results.self, from: await send(r))
+                for id in slice {
+                    if let receipt = decoded.receipts[id] ?? nil {
+                        guard receipt.receiptId == id else { throw TransferError.wrongReceipt }
+                        output[id] = receipt
+                    }
+                }
+            }
+            return output
+        }
+        var output: [String: CommitReceipt] = [:]
+        var next = 0
+        try await withThrowingTaskGroup(of: (String, CommitReceipt?).self) { group in
+            let width = min(4, unique.count)
+            for _ in 0..<width {
+                let id = unique[next]
+                next += 1
+                group.addTask {
+                    do { return (id, try await self.fetchReceipt(id)) }
+                    catch TransferError.rejected(404) { return (id, nil) }
+                }
+            }
+            while let (id, receipt) = try await group.next() {
+                try Task.checkCancellation()
+                if let receipt { output[id] = receipt }
+                if next < unique.count {
+                    let nextID = unique[next]
+                    next += 1
+                    group.addTask {
+                        do { return (nextID, try await self.fetchReceipt(nextID)) }
+                        catch TransferError.rejected(404) { return (nextID, nil) }
+                    }
+                }
+            }
+        }
+        return output
+    }
+
+    func fetchReceiptStatuses(_ ids: [String], supported: Bool) async throws -> [String: String] {
+        try await fetchReceiptsBatch(ids, supported: supported).mapValues(\.ingestStatus)
+    }
+
     private static func extractChunk(from source: URL, offset: UInt64, length: Int, to destination: URL) throws -> String {
         var hash = SHA256()
         let reader = try FileHandle(forReadingFrom: source)
@@ -727,124 +664,6 @@ struct NASClient: Sendable {
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
-}
-
-// MARK: - Pure Resource & Pairing Policies (Directly Verified by ios/tests/run-resource-policy.sh)
-
-// Only complete, explicitly supported resource sets may reach the cleanup flow.
-func resourcePlan(media:PHAssetMediaType, live:Bool,
-                  resources:[(type:PHAssetResourceType, content:UTType)]) -> [(Int,String)]? {
-    if live && media != .image {return nil}
-    let expected:[(PHAssetResourceType,String)]
-    switch (media,live) {
-    case (.image,true): expected=[(.photo,"live-photo"),(.pairedVideo,"live-video")]
-    case (.image,false): expected=[(.photo,"photo")]
-    case (.video,false): expected=[(.video,"video")]
-    default: return nil
-    }
-    guard resources.count==expected.count else {return nil}
-    var plan:[(Int,String)]=[]
-    for (type,role) in expected {
-        guard let index=resources.firstIndex(where:{$0.type==type}) else {return nil}
-        let content=resources[index].content
-        if type == .photo {
-            guard [.heic,.heif,.jpeg,.png].contains(content) else {return nil}
-        } else {
-            guard [.quickTimeMovie,.mpeg4Movie].contains(content) else {return nil}
-        }
-        plan.append((index,role))
-    }
-    return plan
-}
-
-struct PlannedResource: Equatable, Sendable {
-    var index: Int
-    var role: String
-}
-
-struct BackupPlan: Equatable, Sendable {
-    var entries: [PlannedResource]
-    var cleanupAllowed: Bool
-}
-
-// Decouples backup eligibility from cleanup eligibility:
-// - Exact unedited sets (resourcePlan != nil) return cleanupAllowed = true.
-// - Edited photos/videos, ProRAW/RAW+JPG, GIF/TIFF/WebP return cleanupAllowed = false (backup-only, NEVER eligible for deletion).
-func backupResourcePlan(media: PHAssetMediaType, live: Bool,
-                        resources: [(type: PHAssetResourceType, content: UTType)]) -> BackupPlan? {
-    if let exact = resourcePlan(media: media, live: live, resources: resources) {
-        return BackupPlan(entries: exact.map { PlannedResource(index: $0.0, role: $0.1) }, cleanupAllowed: true)
-    }
-    // One primary, an optional Live pair and up to six distinct auxiliaries.
-    // Refuse the entire asset if any resource cannot be represented by the receiver.
-    guard !resources.isEmpty, resources.count <= 8, !live || media == .image else { return nil }
-    var entries: [PlannedResource] = []
-    if media == .image {
-        guard let still = resources.firstIndex(where: {
-            $0.type == .photo && ($0.content.conforms(to: .image) || $0.content.conforms(to: .rawImage))
-        }) else { return nil }
-        entries.append(PlannedResource(index: still, role: live ? "live-photo" : "photo"))
-    }
-    if live || media == .video {
-        guard let motion = resources.firstIndex(where: {
-            $0.type == (live ? .pairedVideo : .video) &&
-                ($0.content.conforms(to: .movie) || [.quickTimeMovie, .mpeg4Movie].contains($0.content))
-        }) else { return nil }
-        entries.append(PlannedResource(index: motion, role: live ? "live-video" : "video"))
-    }
-    guard !entries.isEmpty else { return nil }
-    let primary = Set(entries.map(\.index))
-    var roles = Set<String>()
-    for (index, resource) in resources.enumerated() where !primary.contains(index) {
-        let role: String
-        switch resource.type {
-        case .fullSizePhoto where media == .image: role = "adjusted-photo"
-        case .alternatePhoto where media == .image: role = "raw-photo"
-        case .fullSizePairedVideo where live, .fullSizeVideo where media == .video: role = "adjusted-video"
-        case .adjustmentBasePhoto where media == .image: role = "adjustment-base-photo"
-        case .adjustmentBasePairedVideo where live: role = "adjustment-base-paired-video"
-        case .adjustmentBaseVideo where media == .video: role = "adjustment-base-video"
-        case .adjustmentData: role = "adjustment-data"
-        default: return nil
-        }
-        guard roles.insert(role).inserted else { return nil }
-        entries.append(PlannedResource(index: index, role: role))
-    }
-    return BackupPlan(entries: entries, cleanupAllowed: false)
-}
-
-struct PairingPayload: Equatable, Sendable {
-    var endpoint: String
-    var token: String
-    var gallery: String? = nil
-}
-
-func parsePairingString(_ raw: String) -> PairingPayload? {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
-    func validated(_ endpoint: String?, _ token: String?, _ gallery: String?) -> PairingPayload? {
-        guard let e = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let t = token?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let url = URL(string: e), url.scheme == "https", url.host != nil,
-              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-              t.count >= 32 else { return nil }
-        return PairingPayload(endpoint: e, token: t, gallery: gallery)
-    }
-    if trimmed.hasPrefix("{") {
-        if let data = trimmed.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let endpoint = (obj["endpoint"] as? String) ?? (obj["url"] as? String)
-            let token = obj["token"] as? String
-            return validated(endpoint, token, obj["gallery"] as? String)
-        }
-        return nil
-    }
-    if let comps = URLComponents(string: trimmed), let items = comps.queryItems {
-        let endpoint = items.first(where: { $0.name == "endpoint" || $0.name == "url" })?.value
-        let token = items.first(where: { $0.name == "token" })?.value
-        return validated(endpoint, token, items.first(where: { $0.name == "gallery" })?.value)
-    }
-    return nil
 }
 
 // MARK: - Upload Model
@@ -1074,17 +893,6 @@ final class UploadModel: ObservableObject {
         }.value
     }
 
-    @discardableResult
-    private static func recheckIngest(_ receipt: Receipt, client: NASClient, status: ServerStatus) async throws -> String {
-        guard let id = receipt.receiptId else { throw TransferError.wrongReceipt }
-        let fresh = try await client.fetchReceipt(id)
-        let valid = status.exportEnabled == true
-            ? ["imported", "duplicate"].contains(fresh.ingestStatus)
-            : fresh.ingestStatus == "disabled"
-        guard valid else { throw TransferError.ingestFailed }
-        return fresh.ingestStatus
-    }
-
     // Explicit, read-only promotion of history to a freshly verified local original.
     // Deletion still performs its own independent recheck and system confirmation.
     func inspectHistory(_ candidates: [Receipt], client: NASClient) async {
@@ -1270,6 +1078,24 @@ final class UploadModel: ObservableObject {
             throw TransferError.inaccessibleAsset
         }
         return a
+    }
+
+    nonisolated static func fetchAssets(ids: [String]) -> [String: PHAsset] {
+        guard !ids.isEmpty else { return [:] }
+        var map: [String: PHAsset] = [:]
+        map.reserveCapacity(ids.count)
+        let opts = PHFetchOptions()
+        opts.includeHiddenAssets = true
+        opts.includeAllBurstAssets = true
+        for start in stride(from: 0, to: ids.count, by: 256) {
+            let chunk = Array(ids[start..<min(start + 256, ids.count)])
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: chunk, options: opts)
+            for i in 0..<fetched.count {
+                let item = fetched.object(at: i)
+                map[item.localIdentifier] = item
+            }
+        }
+        return map
     }
 
     nonisolated static func supportedResources(_ asset: PHAsset, requireExactCleanupPolicy: Bool) throws -> ([PHAssetResource], BackupPlan) {

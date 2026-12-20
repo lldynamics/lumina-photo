@@ -464,7 +464,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             let sample = Data(repeating: 1, count: 1_048_576)
             let start = Date()
-            let (data, response) = try await URLSession.shared.upload(for: request, from: sample)
+            let (data, response) = try await GalleryTransport.shared.upload(for: request, from: sample)
             struct Report: Decodable { var bytes: Int }
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   try JSONDecoder().decode(Report.self, from: data).bytes == sample.count else { throw TransferError.wrongReceipt }
@@ -508,6 +508,7 @@ final class TransferAppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundUploadRunner.identifier else { completionHandler(); return }
         let callback: @MainActor @Sendable () -> Void = { completionHandler() }
         BackgroundUploadRunner.shared.reconnect { Task { @MainActor in callback() } }
     }

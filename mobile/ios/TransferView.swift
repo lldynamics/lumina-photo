@@ -576,16 +576,18 @@ struct TransferView: View {
                 return
             }
             if !endpoint.isEmpty && !token.isEmpty {
-                CredentialStore.saveToken(token, account: endpoint)
+                guard CredentialStore.saveToken(token, account: endpoint) else {
+                    manager.diagnostics = "无法保留原账户的钥匙串记录，请解锁后重试。"
+                    return
+                }
                 if !manager.rules.endpoints.contains(endpoint) { manager.rules.endpoints.append(endpoint) }
             }
-            CredentialStore.saveToken(client.token, account: key)
-            guard CredentialStore.loadToken(account: key) == client.token else {
+            guard CredentialStore.saveToken(client.token, account: key),
+                  CredentialStore.loadToken(account: key) == client.token else {
                 manager.diagnostics = "无法保存到钥匙串，请解锁后重试。"
                 return
             }
-            CredentialStore.saveToken(client.token)
-            guard CredentialStore.loadToken() == client.token else {
+            guard CredentialStore.saveToken(client.token), CredentialStore.loadToken() == client.token else {
                 manager.diagnostics = "无法切换钥匙串账户。"
                 return
             }
@@ -967,9 +969,10 @@ struct TransferView: View {
                     Button { tab = .queue } label: {
                         LabeledContent("任务与回执", value: taskSummary)
                     }.accessibilityLabel("任务与回执").accessibilityValue(taskSummary).accessibilityIdentifier("backup.tasks")
+                    releasePhotosLink
                     NavigationLink { receiptPage } label: {
                         HStack {
-                            Label("管理存储与释放空间", systemImage: "internaldrive")
+                            Label("回执与高级核验", systemImage: "internaldrive")
                             Spacer()
                             if !homeCleanableReceipts.isEmpty {
                                 Text(cleanableBytesText)
@@ -1595,6 +1598,21 @@ struct TransferView: View {
         .background(tint.opacity(count > 0 ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
+    private var releasePhotosLink: some View {
+        NavigationLink {
+            PhotoSpaceView(work: work, endpoint: endpoint, token: token)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("空间释放中心", systemImage: "checkmark.shield")
+                Text("安全释放已核验的照片、实况与视频")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("backup.freeUpSpace")
+        .disabled(busy)
+    }
+
     private var receiptPage: some View {
         let verifiedReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .verified }
         let pendingBackupReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .pendingBackup }
@@ -1610,6 +1628,7 @@ struct TransferView: View {
                 }
             }
             Section("释放设备空间") {
+                if reviewIDs == nil && !endpoint.isEmpty { releasePhotosLink }
                 Toggle("保留最近 30 天", isOn: $keepRecent).accessibilityIdentifier("backup.keepRecent")
                     .onChange(of: keepRecent) { selectedCleanupIDs.removeAll() }
                 Text("开启后也保留日期未知的原件。启用 iCloud 照片时，系统删除会同步到其他设备。").font(.footnote)

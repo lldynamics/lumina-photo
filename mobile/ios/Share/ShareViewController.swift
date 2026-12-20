@@ -55,6 +55,7 @@ private final class ShareStageModel {
 
     func cancel() {
         task?.cancel()
+        currentLoad?.cancel()
         task = nil
         if phase == .staging {
             phase = .cancelled
@@ -100,6 +101,8 @@ private final class ShareStageModel {
         }
     }
 
+    @ObservationIgnored private var currentLoad: Progress?
+
     private func stageSingle(
         provider: NSItemProvider,
         type: UTType,
@@ -109,21 +112,36 @@ private final class ShareStageModel {
     ) async -> StagedPreviewItem? {
         let typeID = type.identifier
         let preferredExt = type.preferredFilenameExtension
+        let cancellation = Progress(totalUnitCount: 1)
+        currentLoad = cancellation
+        defer { currentLoad = nil }
         return await withCheckedContinuation { continuation in
-            provider.loadFileRepresentation(forTypeIdentifier: typeID) { source, _ in
-                guard let source else { continuation.resume(returning: nil); return }
+            let load = provider.loadFileRepresentation(forTypeIdentifier: typeID) { source, _ in
+                guard let source, !cancellation.isCancelled else { continuation.resume(returning: nil); return }
                 let fm = FileManager.default
                 let id = UUID().uuidString
                 let staging = inbox.appending(path: "." + id)
                 do {
                     try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-                    var name = source.lastPathComponent
-                    if source.pathExtension.isEmpty, let ext = preferredExt { name += "." + ext }
+                    let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    let free = try inbox.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    guard info.isRegularFile == true, info.isSymbolicLink != true,
+                          let bytes = info.fileSize, bytes > 0,
+                          let capacity = free.volumeAvailableCapacityForImportantUsage,
+                          Int64(bytes) <= capacity - 64 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+                    let invalid = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\"))
+                    var name = source.lastPathComponent.components(separatedBy: invalid).joined(separator: "_")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if name.isEmpty || name.hasPrefix(".") || name.utf8.count > 230 {
+                        name = id + "." + (preferredExt ?? "bin")
+                    }
+                    if !name.hasPrefix(id + "."), source.pathExtension.isEmpty, let ext = preferredExt { name += "." + ext }
                     let stagedFile = staging.appending(component: name)
                     try fm.copyItem(at: source, to: stagedFile)
                     try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagedFile.path)
                     let size = Int64((try? stagedFile.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                     let finalDir = inbox.appending(path: id)
+                    guard !cancellation.isCancelled, size == Int64(bytes) else { throw CancellationError() }
                     try fm.moveItem(at: staging, to: finalDir)
                     let finalFile = finalDir.appending(component: name)
                     let thumb: UIImage? = captureThumb ? Self.makeThumbnail(url: finalFile, isVideo: isVideo) : nil
@@ -135,6 +153,7 @@ private final class ShareStageModel {
                     continuation.resume(returning: nil)
                 }
             }
+            cancellation.addChild(load, withPendingUnitCount: 1)
         }
     }
 

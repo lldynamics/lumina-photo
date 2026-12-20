@@ -1,5 +1,7 @@
 import Foundation
+#if os(iOS)
 import ActivityKit
+#endif
 
 struct TransferSnapshot: Codable, Hashable {
     var done = 0
@@ -27,9 +29,11 @@ struct TransferSnapshot: Codable, Hashable {
     }
 }
 
+#if os(iOS)
 struct UploadActivity: ActivityAttributes {
     typealias ContentState = TransferSnapshot
 }
+#endif
 
 struct DownloadSnapshot: Codable, Hashable, Sendable {
     var title = "离线下载"
@@ -40,9 +44,11 @@ struct DownloadSnapshot: Codable, Hashable, Sendable {
     var fraction: Double { total == 0 ? 0 : min(1, Double(done) / Double(total)) }
 }
 
+#if os(iOS)
 struct DownloadActivity: ActivityAttributes {
     typealias ContentState = DownloadSnapshot
 }
+#endif
 
 struct PhotoCard:Codable,Sendable {
     let day:Date

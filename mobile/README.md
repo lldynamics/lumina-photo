@@ -2,6 +2,8 @@
 
 iOS 1.0（构建 4）使用 `LuminaTransfer.xcodeproj`，可浏览本机与 NAS 图库。无需登录即可查看已授权的本机照片，登录主相册也无需设置上传接收端。
 
+移动端与接收器统一在 `photo/mobile` 维护。独立仓库保留作历史对照。
+
 本目录包含 [Xcode 工程](LuminaTransfer.xcodeproj)、[应用源码](ios/) 和 [Node.js 上传接收器](nas/)。下文的命令均从 `mobile/` 执行。[主服务](../README.md)和接收器可以分开部署。当前仓库的主服务支持照片墙、版本核验、回收站、跨设备同步和二维码配对。本次源码中的主服务还提供家庭选片、年度相册和组合条件搜索，使用这些功能需同时更新主服务。自动发现接收器需要单独配置。
 
 ## 浏览与恢复
@@ -108,7 +110,13 @@ iOS 1.0（构建 4）使用 `LuminaTransfer.xcodeproj`，可浏览本机与 NAS 
 
 相册主服务设置 `LUMINA_TRANSFER_ENDPOINT` 为接收器公开的 HTTPS 地址。主服务和接收器都设置相同的 `LUMINA_TRANSFER_PAIRING_KEY`，每个接收器单独生成 32 至 256 位可打印 ASCII 随机密钥，建议使用 32 字节随机数的十六进制编码。与 `LUMINA_TRANSFER_TOKEN` 分开保管，勿写入前端、配对码或仓库。接收器需支持 `node:sqlite`，部署接收器时保留整个 `nas` 目录。
 
-在手机上以全局管理员登录后，未配对的备份页可发现接收端。请核对显示的地址，再授权本机。每次授权签发独立凭据并保存到本机钥匙串。浏览会话退出不撤销独立备份授权。健康报告显示设备类型、标识末六位、最近连接和提交次数。管理员配对设备可撤销其他设备，此操作保留照片。旧版共用令牌仍可配对，不能逐台撤销。请随接收器主目录妥善保留 `.lumina-devices.sqlite`，丢失撤销记录时应更换配对密钥并重新授权设备。关闭配对或轮换密钥会使旧设备凭据失效。
+在手机上以全局管理员登录后，未配对的备份页可发现接收端。请核对显示的地址，再授权本机。每次授权签发独立凭据并保存到本机钥匙串。浏览会话退出不撤销独立备份授权。仅使用接收器主令牌的客户端能在健康报告中查看设备并撤销配对。由管理员登录签发的单设备凭据没有设备管理权限。撤销操作保留照片。旧版共用令牌仍可配对，不能逐台撤销。请随接收器主目录妥善保留 `.lumina-devices.sqlite`，丢失撤销记录时应更换配对密钥并重新授权设备。关闭配对或轮换密钥会使旧设备凭据失效。
+
+接收器默认按直连地址累计认证失败。仅当回环反向代理覆盖 `X-Forwarded-For` 时才设置 `LUMINA_TRANSFER_TRUST_PROXY=1`，按最右侧有效地址限流。该选项独立于相册主服务的反代设置。
+
+## 释放空间
+
+`POST /v1/verify/precheck` 只检查候选资源的文件状态，预筛通过不授权删除。批量读取入库回执使用 `POST /v1/receipts/batch`。完整核验使用 `POST /v1/verify/batch`，旧接收器可逐项核验。确认前仍会检查本机资源、主存储和独立备份以及适用的入库回执，最终由系统图库确认删除。
 
 ## 备份页
 
@@ -141,6 +149,7 @@ iOS 1.0（构建 4）使用 `LuminaTransfer.xcodeproj`，可浏览本机与 NAS 
 ```sh
 node --test nas/server.test.mjs
 node nas/bridge-check.mjs ../server
+bash ios/tests/run-space-release.sh
 bash ios/tests/run-resource-policy.sh --benchmark
 ```
 

@@ -415,10 +415,19 @@ final class TransferStore: @unchecked Sendable {
     }
 
     func receiptPage(scope: String, offset: Int, limit: Int = 100) throws -> [Receipt] {
+        try historyPage(scope: scope, offset: offset, limit: limit).map(\.receipt)
+    }
+
+    // Keep the backed-up PhotoKit revision, but strip all cached cleanup authority.
+    func historyPage(scope: String, offset: Int, limit: Int = 100) throws -> [CachedSyncRecord] {
         try read(CachedSyncRecord.self, from: """
             SELECT payload FROM records WHERE scope=? ORDER BY rowid DESC LIMIT ? OFFSET ?
             """, [scope, String(max(1, min(100, limit))), String(max(0, offset))])
-            .map { $0.receipt.cachedCopy() }
+            .map { record in
+                var copy = record
+                copy.receipt = record.receipt.cachedCopy()
+                return copy
+            }
     }
 
     func count(scope: String) throws -> Int {
