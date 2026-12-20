@@ -1,3 +1,5 @@
+import { type ChunkUploadMeta, assemble, digest, preserveUploadTime, sanitizeUploadFilename,
+  sanitizeUploadRelativeDir, uploadPath } from './uploadStaging.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -45,27 +47,6 @@ import { albumHasUnauthorizedMedia } from './albums.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, isLibraryAllowed, requireGlobalAdmin } from './auth.js';
 import { normalizeTagPath } from './media.js';
 import { parsePositiveId, sendRouteError } from './routeUtils.js';
-
-function sanitizeUploadFilename(raw: string): string {
-  if (/[\x00-\x1f\x7f]/.test(raw)) return '';
-  const base = path.basename(raw.replace(/\\/g, '/')).trim();
-  if (!base || base.startsWith('.') || (process.platform === 'win32' && /:|\.$/.test(base))) return '';
-  return base;
-}
-
-function uploadPath(dir: string, name: string): string {
-  const target = path.join(dir, name);
-  if (!name || sanitizeUploadFilename(name) !== name || path.dirname(target) !== path.normalize(dir)) {
-    throw new FolderOperationError('上传文件名无效', 400);
-  }
-  return target;
-}
-
-function sanitizeUploadRelativeDir(raw: unknown): string {
-  const dir = parseUploadDirectory(raw);
-  if (dir === null) throw new FolderOperationError(INVALID_UPLOAD_DIRECTORY, 400);
-  return dir;
-}
 
 const sendTargetAuthError = (reply: FastifyReply, err: unknown, fallback?: string) => {
   if (err instanceof FolderOperationError && err.statusCode === 403 && err.message.includes('加密')) {
@@ -147,15 +128,17 @@ export function registerImportRoutes(
       },
     };
   };
-  const freeSpace = () => {
-    const stats = fs.statfsSync(cfg.tmpDir);
+  const freeSpace = async () => {
+    const stats = await fsPromises.statfs(cfg.tmpDir);
     return stats.bavail * stats.bsize;
   };
   let activeMultipart = 0;
   let activeChunkRequests = 0;
   let pendingChunkBytes = 0;
   let pendingAssemblyBytes = 0;
-  const hasFreeSpace = (reserveBytes: number) => freeSpace() >= GIB + pendingAssemblyBytes + pendingChunkBytes + reserveBytes;
+  let pendingMultipartBytes = 0;
+  const hasFreeSpace = (available: number, reserveBytes: number) =>
+    available >= GIB + pendingAssemblyBytes + pendingChunkBytes + pendingMultipartBytes + reserveBytes;
 
   const currentDuplicate = db.prepare('SELECT m.rel_path, l.name FROM media m JOIN libraries l ON l.id = m.library_id WHERE m.id = ?');
   const visibleDuplicates = (req: FastifyRequest, duplicates: ImportDuplicateInfo[]) =>
@@ -208,11 +191,6 @@ export function registerImportRoutes(
     }
     return { libraryId: resolvedLibId, folderPath };
   };
-
-  async function preserveUploadTime(file: string, ms: number) {
-    const date = new Date(ms);
-    if (ms > 0 && Number.isFinite(date.getTime())) await fsPromises.utimes(file, date, date);
-  }
 
   app.post<{ Body: ClientDuplicateCheckRequest }>('/api/import/check-duplicates', async (req, reply) => {
     try {
@@ -314,6 +292,7 @@ export function registerImportRoutes(
     let preCheckedBeforeFiles = false;
     let stagedBytes = 0;
     let nextSpaceCheck = 0;
+    let multipartWindow = 0;
     const precomputedHashes = new Map<string, PrecomputedFileHash>();
 
     try {
@@ -407,12 +386,18 @@ export function registerImportRoutes(
           await fsPromises.mkdir(path.dirname(targetPath), { recursive: true });
           const fileHasher = crypto.createHash('sha256');
           const budget = new Transform({
-            transform(chunk: Buffer, _encoding, callback) {
+            async transform(chunk: Buffer, _encoding, callback) {
               stagedBytes += chunk.length;
               if (stagedBytes > 8 * GIB) return callback(new FolderOperationError('本次上传总大小超过 8 GiB', 413));
               if (stagedBytes >= nextSpaceCheck) {
                 try {
-                  if (!hasFreeSpace(32 * 1024 ** 2)) return callback(new FolderOperationError('可用空间不足，请先释放磁盘空间', 507));
+                  // Reserve one write window per active request. Check and claim
+                  // synchronously after statfs so concurrent streams see each other.
+                  const window = Math.max(32 * 1024 ** 2, chunk.length);
+                  const available = await freeSpace();
+                  if (!hasFreeSpace(available, window - multipartWindow)) return callback(new FolderOperationError('可用空间不足，请先释放磁盘空间', 507));
+                  pendingMultipartBytes += window - multipartWindow;
+                  multipartWindow = window;
                 } catch (error) {
                   return callback(error as Error);
                 }
@@ -475,6 +460,7 @@ export function registerImportRoutes(
       }
       return sendTargetAuthError(reply, err, '导入失败');
     } finally {
+      pendingMultipartBytes -= multipartWindow;
       activeMultipart--;
       if (stagingCreated) await fsPromises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -847,26 +833,6 @@ export function registerImportRoutes(
     }
   });
 
-  interface ChunkUploadMeta {
-    uploadId: string;
-    version?: 2;
-    chunkHashes?: string[];
-    owner?: string;
-    sourceKey?: string;
-    filename: string;
-    fileSize: number;
-    mtimeMs: number;
-    libraryId: number;
-    targetFolderPath: string;
-    organizeByMonth: boolean;
-    structureMode?: 'flat' | 'preserve' | 'by_month';
-    relativeDir?: string;
-    skipDuplicates: boolean;
-    chunkSize: number;
-    totalChunks: number;
-  }
-
-  const digest = (data: Buffer | string) => crypto.createHash('sha256').update(data).digest('hex');
   const completing = new Map<string, { owner: string; size: number }>();
   const deleting = new Set<string>();
   const writers = new Map<string, number>();
@@ -894,6 +860,10 @@ export function registerImportRoutes(
         try {
           meta = JSON.parse(await fsPromises.readFile(path.join(sessionDir, 'meta.json'), 'utf8'));
         } catch (err) {
+          if (err instanceof SyntaxError) {
+            if (ent.name === id) throw new FolderOperationError('该上传会话损坏，请重新选择文件', 409);
+            continue; // Keep the broken directory isolated until normal stale cleanup.
+          }
           if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
             const dirStat = await fsPromises.stat(sessionDir).catch(() => null);
             if (dirStat && now - dirStat.mtimeMs > 60_000) {
@@ -903,7 +873,10 @@ export function registerImportRoutes(
           }
           throw new FolderOperationError('存在无法核验的上传会话，请稍后重试', 503);
         }
-        if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize <= 0) throw new FolderOperationError('上传会话信息异常', 503);
+        if (!Number.isSafeInteger(meta?.fileSize) || meta.fileSize <= 0) {
+          if (ent.name === id) throw new FolderOperationError('该上传会话损坏，请重新选择文件', 409);
+          continue;
+        }
         total += meta.fileSize;
         count++;
         if (meta.owner === owner) {
@@ -935,7 +908,7 @@ export function registerImportRoutes(
       if ((!resumed && (count >= 128 || ownCount >= 32)) || total + added > 64 * GIB || own + added > 16 * GIB) {
         throw new FolderOperationError('未完成上传占用的额度已满，请先完成或等待过期', 429);
       }
-      if (freeSpace() < total + added + pendingAssemblyBytes + GIB) throw new FolderOperationError('可用空间不足以安全继续上传', 507);
+      if (!hasFreeSpace(await freeSpace(), total + added)) throw new FolderOperationError('可用空间不足以安全继续上传', 507);
       pendingSessions.set(id, { owner, size });
       return () => pendingSessions.delete(id);
     });
@@ -975,7 +948,10 @@ export function registerImportRoutes(
     const file = path.join(cfg.tmpDir, 'chunks', id, 'meta.json');
     const raw = await fsPromises.readFile(file, 'utf8').catch(() => null);
     if (!raw) throw new FolderOperationError('上传会话不存在或已过期', 404);
-    const meta: ChunkUploadMeta = JSON.parse(raw);
+    let meta: ChunkUploadMeta;
+    try { meta = JSON.parse(raw); }
+    catch { throw new FolderOperationError('上传会话已损坏', 409); }
+    if (!Number.isSafeInteger(meta?.fileSize) || meta.fileSize <= 0) throw new FolderOperationError('上传会话已损坏', 409);
     let owned = meta.owner === ownerKey(req);
     if (meta.owner === undefined && meta.uploadId === id && legacySessionId(req, meta) === id) {
       const user = getRequestAuth(req)?.currentUser;
@@ -984,44 +960,6 @@ export function registerImportRoutes(
     }
     if (!owned || !isLibraryAllowed(req, meta.libraryId)) throw new FolderOperationError('无权使用该上传会话', 403);
     return meta;
-  }
-
-  async function assemble(meta: ChunkUploadMeta, stagingDir: string): Promise<{ absPath: string; hash: string; revision: string | null }> {
-    if (meta.relativeDir && sanitizeUploadRelativeDir(meta.relativeDir) !== meta.relativeDir) {
-      throw new FolderOperationError('上传目录无效', 400);
-    }
-    const subDir = meta.structureMode === 'preserve' && meta.relativeDir
-      ? path.join(stagingDir, ...meta.relativeDir.split('/'))
-      : stagingDir;
-    await fsPromises.mkdir(subDir, { recursive: true });
-    const destPath = uploadPath(subDir, meta.filename);
-    const dest = await fsPromises.open(destPath, 'wx');
-    const fullHasher = crypto.createHash('sha256');
-    try {
-      for (let i = 0; i < meta.totalChunks; i++) {
-        const part = path.join(cfg.tmpDir, 'chunks', meta.uploadId, `chunk_${i}.part`);
-        const buf = await fsPromises.readFile(part).catch(() => null);
-        if (buf?.length !== Math.min(meta.chunkSize, meta.fileSize - i * meta.chunkSize)) {
-          verifiedChunkRevisions.get(meta.uploadId)?.delete(i);
-          throw new FolderOperationError(`分片 #${i} 不完整，请继续上传`, 400);
-        }
-        if (meta.chunkHashes && digest(buf) !== meta.chunkHashes[i]) {
-          verifiedChunkRevisions.get(meta.uploadId)?.delete(i);
-          throw new FolderOperationError(`分片 #${i} 校验失败，请重新选择原文件续传`, 409);
-        }
-        fullHasher.update(buf);
-        await dest.writeFile(buf);
-      }
-    } finally {
-      await dest.close();
-    }
-    await preserveUploadTime(destPath, meta.mtimeMs);
-    const st = await fsPromises.lstat(destPath, { bigint: true }).catch(() => null);
-    return {
-      absPath: path.resolve(destPath),
-      hash: fullHasher.digest('hex'),
-      revision: st?.isFile() ? fileRevision(st) : null,
-    };
   }
 
   app.post<{
@@ -1145,12 +1083,14 @@ export function registerImportRoutes(
               const part = await fsPromises.readFile(partFile).catch(() => null);
               if (!part || part.length !== expectedLen || digest(part) !== chunkHashes[i]) continue;
               if (candidate !== uploadId) {
-                if (freeSpace() < part.length + GIB) continue;
+                if (!hasFreeSpace(await freeSpace(), part.length)) continue;
+                pendingChunkBytes += part.length;
                 const tmp = path.join(chunkDir, `${crypto.randomUUID()}.tmp`);
                 try {
                   await fsPromises.writeFile(tmp, part);
                   await fsPromises.rename(tmp, path.join(chunkDir, entry));
                 } finally {
+                  pendingChunkBytes -= part.length;
                   await fsPromises.rm(tmp, { force: true });
                 }
               }
@@ -1245,6 +1185,7 @@ export function registerImportRoutes(
       async (req, reply) => {
         const { uploadId, chunkIndex: rawIdx } = req.params;
         const meta = chunkAdmission.get(req)!;
+        const available = await freeSpace();
         if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
         if (pendingSessions.has(uploadId) || completing.has(uploadId) || deleting.has(uploadId)) {
           return reply.code(409).send({ error: '文件正在合并或清理' });
@@ -1261,7 +1202,7 @@ export function registerImportRoutes(
         if (meta.version !== 2) return reply.code(409).send({ error: '请重新选择原文件以验证旧上传会话' });
         if (meta.chunkHashes && digest(buf) !== meta.chunkHashes[chunkIndex]) return reply.code(409).send({ error: '分片内容与所选原文件不一致' });
 
-        if (!hasFreeSpace(buf.byteLength)) return reply.code(507).send({ error: '可用空间不足，请先释放磁盘空间' });
+        if (!hasFreeSpace(available, buf.byteLength)) return reply.code(507).send({ error: '可用空间不足，请先释放磁盘空间' });
         const partPath = path.join(cfg.tmpDir, 'chunks', uploadId, `chunk_${chunkIndex}.part`);
         const tmpPath = `${partPath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
         pendingChunkBytes += buf.byteLength;
@@ -1347,12 +1288,13 @@ export function registerImportRoutes(
         sessions.push(companion);
       }
       if (sessions.some((p) => p.version !== 2)) return reply.code(409).send({ error: '请重新选择原文件以验证旧上传会话' });
+      const available = await freeSpace();
       if (sessions.some((p) => pendingSessions.has(p.uploadId) || completing.has(p.uploadId) || writers.has(p.uploadId) || deleting.has(p.uploadId))) {
         return reply.code(409).send({ error: '该文件正在传输或合并' });
       }
 
       const assemblyBytes = sessions.reduce((total, p) => total + p.fileSize, 0);
-      if (!hasFreeSpace(assemblyBytes)) return reply.code(507).send({ error: '可用空间不足以合并上传文件' });
+      if (!hasFreeSpace(available, assemblyBytes)) return reply.code(507).send({ error: '可用空间不足以合并上传文件' });
 
       let postAssign: ImportPostAssignOptions | undefined;
       try {
@@ -1369,7 +1311,7 @@ export function registerImportRoutes(
         await fsPromises.mkdir(stagingDir);
         const precomputedHashes = new Map<string, PrecomputedFileHash>();
         for (const p of sessions) {
-          const assembled = await assemble(p, stagingDir);
+          const assembled = await assemble(cfg, verifiedChunkRevisions, p, stagingDir);
           if (assembled.revision) {
             precomputedHashes.set(assembled.absPath, { hash: assembled.hash, revision: assembled.revision });
           }

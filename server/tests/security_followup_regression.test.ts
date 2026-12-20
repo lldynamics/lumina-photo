@@ -168,14 +168,17 @@ test('folder creation uses the same path for privacy checks and disk operations'
 });
 
 test('chunk assembly reserves space for the second copy and can retry when space returns', async (t) => {
-  const { app, library, libraryId } = await setup(t);
+  const { app, cfg, library, libraryId } = await setup(t);
+  const corrupt = path.join(cfg.tmpDir, 'chunks', '0'.repeat(24));
+  fs.mkdirSync(corrupt, {recursive:true});
+  fs.writeFileSync(path.join(corrupt,'meta.json'), '{');
   const image = await sharp({ create: { width: 4, height: 4, channels: 3, background: 'blue' } }).jpeg().toBuffer();
   const init = await app.inject({ method: 'POST', url: '/api/import/chunked/init', payload: { libraryId, filename: 'image.jpg', fileSize: image.length } });
   assert.equal(init.statusCode, 200, init.body);
   const url = '/api/import/chunked/' + init.json().uploadId;
   const part = await app.inject({ method: 'PUT', url: url + '/0', headers: { 'content-type': 'application/octet-stream' }, payload: image });
   assert.equal(part.statusCode, 200, part.body);
-  const constrained = t.mock.method(fs, 'statfsSync', () => ({ bavail: 1024 ** 3, bsize: 1 }));
+  const constrained = t.mock.method(fs.promises, 'statfs', async () => ({ bavail: 1024 ** 3, bsize: 1 }));
   try {
     const denied = await app.inject({ method: 'POST', url: url + '/complete' });
     assert.equal(denied.statusCode, 507, denied.body);
@@ -251,4 +254,41 @@ test('passcode update rechecks global library scope after hashing', { timeout: 1
   finally { gate.release(); }
   assert.equal((await pending).statusCode, 409);
   assert.equal(db.prepare("SELECT value FROM app_settings WHERE key='admin_passcode_hash'").get(), undefined);
+});
+
+test('concurrent multipart streams share the available space and release their reservations', {timeout: 15000}, async t => {
+  const {app,cfg,libraryId} = await setup(t);
+  const upload = async (color: string) => {
+    const image = await sharp({create:{width:6,height:6,channels:3,background:color}}).jpeg().toBuffer();
+    const form = new FormData();
+    form.append('libraryId', String(libraryId));
+    form.append('files', new Blob([new Uint8Array(image)], {type:'image/jpeg'}), color + '.jpg');
+    const encoded = new Response(form);
+    return app.inject({method:'POST',url:'/api/import/upload',
+      headers:{'content-type':encoded.headers.get('content-type')!}, payload:Buffer.from(await encoded.arrayBuffer())});
+  };
+  assert.equal((await upload('green')).statusCode,200);
+  const original = fs.promises.statfs;
+  t.mock.method(fs.promises, 'statfs', async (dir: string) =>
+    dir === cfg.tmpDir ? { bavail: 1024 ** 3 + 48 * 1024 ** 2, bsize: 1 } : original(dir));
+  // Hold the first request after its write, with its next window still reserved.
+  const staged = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const lstat = fs.promises.lstat;
+  t.mock.method(fs.promises, 'lstat', async (...args: Parameters<typeof lstat>) => {
+    const file = String(args[0]);
+    if (file.startsWith(cfg.tmpDir + path.sep) && path.basename(file) === 'navy.jpg' && fs.existsSync(file)) {
+      staged.resolve();
+      await resume.promise;
+    }
+    return lstat(...args);
+  });
+  const first = upload('navy');
+  await staged.promise;
+  try {
+    const denied = await upload('red');
+    assert.equal(denied.statusCode,507,denied.body);
+  } finally { resume.resolve(); }
+  assert.equal((await first).statusCode,200);
+  assert.equal((await upload('yellow')).statusCode,200);
 });
