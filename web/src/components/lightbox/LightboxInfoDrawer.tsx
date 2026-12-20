@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera, Copy, FolderOpen, ImagePlus, MapPin, Pencil,
   Plus, ScanFace, ScanSearch, ScanText, Tag, X,
@@ -34,7 +34,7 @@ interface LightboxInfoDrawerProps {
   onCloseLightbox: () => void;
   onDetailUpdated: (updated: MediaDetail) => void;
   onApplyBatch: (action: BatchActionType, extra?: { albumId?: number; tagPath?: string; rating?: number }) => Promise<void>;
-  onApplySingleUpdate: (payload: MediaMetadataPatch) => Promise<void>;
+  onApplySingleUpdate: (payload: MediaMetadataPatch, opts?: { rethrow?: boolean }) => Promise<void>;
   onMoveToFolder?: (mediaId: number, targetLibraryId: number, targetFolderPath: string) => Promise<void>;
   onSetFolderCover?: (libraryId: number, folderPath: string, mediaId: number) => Promise<void>;
   onJumpToPerson?: (personId: number) => void;
@@ -59,6 +59,8 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   const [reassignTargetId, setReassignTargetId] = useState('__new__');
   const [reassignNewName, setReassignNewName] = useState('');
   const [reassigning, setReassigning] = useState(false);
+  const moving = useRef(false);
+  const [movingFolder, setMovingFolder] = useState(false);
   const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(
     true, onCloseDrawer, '(min-width: 48rem), (vertical-viewport-segments: 2) and (min-height: 40rem)',
   );
@@ -128,12 +130,23 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
             </div>
             {!readOnly && flatFolders.length > 0 && onMoveToFolder && (
               <select
+                aria-label="移动到文件夹" disabled={movingFolder}
                 value={formatFolderKey(detail.libraryId, detail.folderPath)}
                 onChange={async (e) => {
                   const target = parseFolderKey(e.target.value);
                   if (!target || (target.libraryId === detail.libraryId && target.folderPath === detail.folderPath)) return;
-                  await onMoveToFolder(detail.id, target.libraryId, target.folderPath);
-                  onDetailUpdated(await api.getMediaDetail(detail.id));
+                  if (moving.current) return;
+                  moving.current = true;
+                  setMovingFolder(true);
+                  try {
+                    await onMoveToFolder(detail.id, target.libraryId, target.folderPath);
+                    onDetailUpdated(await api.getMediaDetail(detail.id));
+                  } catch (error) {
+                    onNotify?.((error as Error).message || '移动或刷新照片详情失败');
+                  } finally {
+                    moving.current = false;
+                    setMovingFolder(false);
+                  }
                 }}
                 className={DARK_FIELD}
               >
@@ -224,7 +237,13 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
           )}
 
           {(!readOnly || detail.estimatedDate || detail.scanDate) && (
-            <HistoricalDateSection key={detail.id} item={detail} readOnly={readOnly} saving={savingMeta} onSave={onApplySingleUpdate} />
+            <HistoricalDateSection
+              key={detail.id}
+              item={detail}
+              readOnly={readOnly}
+              saving={savingMeta}
+              onSave={(patch) => onApplySingleUpdate(patch, { rethrow: true })}
+            />
           )}
 
           {!readOnly && (

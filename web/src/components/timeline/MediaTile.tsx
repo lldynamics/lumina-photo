@@ -8,6 +8,7 @@ import React, {
 } from 'react';
 import { Check, Heart, Play, Sparkles, Star } from 'lucide-react';
 import { formatDuration, mediaThumbSmUrl, mediaVideoPreviewUrl } from '../../lib/format';
+import { getSessionProofVersion, subscribeSessionProofVersion } from '../../lib/gallerySession';
 import { decodeThumbHashUrl } from '../../lib/thumbhash';
 import { sharedSmallThumbCache } from '../../lib/thumbCache';
 import type { MediaItem } from '../../lib/types';
@@ -82,9 +83,15 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       useBatchThumbCache,
       item.mtimeMs,
     );
+    const proofVersion = useSyncExternalStore(
+      subscribeSessionProofVersion,
+      getSessionProofVersion,
+      getSessionProofVersion,
+    );
     const directUrl = useMemo(
       () => mediaThumbSmUrl(item.id, shareToken, item.mtimeMs),
-      [item.id, shareToken, item.mtimeMs],
+      // proofVersion re-signs private galleryReadUrl() when the session proof rotates in place
+      [item.id, shareToken, item.mtimeMs, proofVersion],
     );
     const alreadySeenDirect =
       !useBatchThumbCache || pendingFallback
@@ -147,13 +154,14 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           e.stopPropagation();
           if (!longPressFiredRef.current) onContextMenuItem(e, item);
         } : undefined}
+        onPointerDown={onSelect ? () => { longPressFiredRef.current = false; } : undefined}
         onTouchStart={onSelect ? (e) => {
+          if (e.touches.length === 1) longPressFiredRef.current = false;
           if (e.touches.length !== 1 || selectionMode) {
             cancelLongPress();
             return;
           }
           cancelLongPress();
-          longPressFiredRef.current = false;
           longPressStartRef.current = {
             x: e.touches[0].clientX, y: e.touches[0].clientY,
             stopObserving: observeViewportChanges(cancelLongPress),
@@ -177,7 +185,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           if (Math.hypot(dx, dy) > 10) cancelLongPress();
         } : undefined}
         onTouchEnd={onSelect ? cancelLongPress : undefined}
-        onTouchCancel={onSelect ? cancelLongPress : undefined}
+        onTouchCancel={onSelect ? () => { cancelLongPress(); longPressFiredRef.current = false; } : undefined}
         className={`group absolute overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800 cursor-pointer select-none transition-transform duration-150 ${
           isSelected
             ? 'ring-3 ring-blue-500 scale-[0.97]'

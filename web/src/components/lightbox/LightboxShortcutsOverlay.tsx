@@ -1,5 +1,6 @@
 import React from 'react';
 import { Keyboard, X } from 'lucide-react';
+import { useModalFocus } from '../../hooks/useModalFocus';
 
 const BROWSE_SHORTCUTS: Array<[string, string]> = [
   ['← / →', '上一张 / 下一张'],
@@ -24,6 +25,7 @@ export const LightboxShortcutsOverlay: React.FC<{
   readOnly?: boolean;
   onClose: () => void;
 }> = ({ open, shareToken, readOnly = false, onClose }) => {
+  const dialogRef = useModalFocus(open, onClose);
   if (!open) return null;
 
   const sections: Array<{ title: string; items: Array<[string, string]> }> = [
@@ -38,13 +40,20 @@ export const LightboxShortcutsOverlay: React.FC<{
       className="fixed inset-0 z-40 safe-card flex items-center justify-center bg-black/65 backdrop-blur-xs"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="w-full max-w-md max-h-full rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl overflow-y-auto text-xs text-zinc-200">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="灯箱快捷键速查"
+        tabIndex={-1}
+        className="w-full max-w-md max-h-full rounded-2xl bg-zinc-900/95 border border-zinc-700/80 shadow-2xl overflow-y-auto text-xs text-zinc-200 outline-none"
+      >
         <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
           <div className="flex items-center gap-2 font-semibold text-sm text-white">
             <Keyboard className="w-4 h-4 text-sky-400" />
             灯箱快捷键速查
           </div>
-          <button type="button" onClick={onClose} className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400">
+          <button type="button" aria-label="关闭" onClick={onClose} className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400">
             <X className="w-4 h-4" />
           </button>
         </div>

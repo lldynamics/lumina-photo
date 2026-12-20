@@ -4,11 +4,11 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Crop,
   Download,
   Film,
   FolderArchive,
-  FolderOpen,
   Heart,
   History,
   Image as ImageIcon,
@@ -175,6 +175,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [transcodeStartSec, setTranscodeStartSec] = useState(0);
   const [playheadOffsetSec, setPlayheadOffsetSec] = useState(0);
   const [transcodeDraftSec, setTranscodeDraftSec] = useState<number | null>(null);
+  const seekDraft = useRef<number | null>(null);
+  const commitSeek = useCallback(() => {
+    if (seekDraft.current === null) return;
+    setTranscodeStartSec(seekDraft.current);
+    setPlayheadOffsetSec(0);
+    seekDraft.current = null;
+    setTranscodeDraftSec(null);
+  }, []);
   const [videoError, setVideoError] = useState(false);
   const [videoRetryKey, setVideoRetryKey] = useState(0);
   const [splittingLive, setSplittingLive] = useState(false);
@@ -347,6 +355,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setVideoQuality(prefQuality);
     setTranscodeStartSec(0);
     setPlayheadOffsetSec(0);
+    seekDraft.current = null;
     setTranscodeDraftSec(null);
     setVideoError(false);
     setVideoRetryKey(0);
@@ -448,7 +457,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [slideshowPlaying, slideshowIntervalSec, currentItem, items.length, playingLive, advanceSlideshow]);
 
   const applySingleUpdate = useCallback(
-    async (patch: MediaMetadataPatch) => {
+    async (patch: MediaMetadataPatch, opts?: { rethrow?: boolean }) => {
       if (!currentItem || shareToken || readOnly || trashingIdsRef.current.has(currentItem.id)) return;
       const edit = { id: currentItem.id, patch };
       setPendingEdits(prev => [...prev, edit]);
@@ -460,6 +469,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         onMutated({ change: structural ? 'dates' : 'marks', structural });
       } catch (err) {
         onNotify?.((err as Error).message || '保存更改失败');
+        if (opts?.rethrow) throw err;
       } finally {
         setPendingEdits(prev => prev.filter(item => item !== edit));
       }
@@ -512,11 +522,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   const runImageEdit = useCallback(
     async <T,>(mode: 'rotate' | 'transform', task: (id: number) => Promise<T>, onSuccess: (res: T, id: number, isCurrent: boolean) => void) => {
-      if (!currentItem || shareToken || readOnly || rotating || transformBusy) return;
+      if (!currentItem || shareToken || readOnly || rotating || transformBusy || trashingIdsRef.current.has(currentItem.id)) return;
       const id = currentItem.id;
       setImageEdit(id, mode);
       try {
-        const res = await task(id);
+        const res = await enqueueMediaEdit(editQueue.current, id, () => task(id));
         onSuccess(res, id, activeDetailId.current === id);
       } catch (err) {
         onNotify?.((err as Error).message);
@@ -645,7 +655,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
       } else if (!shareToken && !readOnly && key === 'r') {
         e.preventDefault();
         void handleRotate(e.shiftKey ? 270 : 90);
-      } else if (!shareToken && !readOnly && currentItem?.mediaType === 'photo' && key === 'c') {
+      } else if (!shareToken && !readOnly && !editBusy && currentItem?.mediaType === 'photo' && key === 'c') {
         e.preventDefault();
         openCropEditor();
       }
@@ -654,7 +664,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    cropModeOpen, infoOpen, transformBusy, liveDownloadOpen, shortcutsOpen, onClose, goPrev, goNext,
+    cropModeOpen, infoOpen, transformBusy, editBusy, liveDownloadOpen, shortcutsOpen, onClose, goPrev, goNext,
     items.length, shareToken, readOnly, applySingleUpdate, applyBatch, handleRotate, openCropEditor,
     adjustZoom, resetZoom, isFav, detail?.faces, currentItem?.mediaType,
   ]);
@@ -736,6 +746,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setVideoError(false);
     setTranscodeStartSec(0);
     setPlayheadOffsetSec(0);
+    seekDraft.current = null;
     setTranscodeDraftSec(null);
     setTranscodeVideo(nextTranscode || nextQuality !== 'original');
     setVideoQuality(nextQuality);
@@ -792,13 +803,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 {currentItem.hasLivePhoto && !shareToken && !readOnly && (
                   <button
                     type="button"
-                    disabled={splittingLive}
+                    disabled={splittingLive || editBusy}
                     className="px-2.5 py-1.5 rounded-full text-xs bg-white/10 hover:bg-white/20 disabled:opacity-50"
                     onClick={async () => {
+                      if (trashingIdsRef.current.has(currentItem.id)) return;
                       if (!window.confirm('将照片和视频分开显示？两个原文件都会保留，重新扫描后也会保持独立。')) return;
                       setSplittingLive(true);
                       try {
-                        const res = await api.splitLivePhoto(currentItem.id);
+                        const res = await enqueueMediaEdit(editQueue.current, currentItem.id, () => api.splitLivePhoto(currentItem.id));
                         setDetail(res.media);
                         if (activeDetailId.current === currentItem.id) setPlayingLive(false);
                         onItemPatched?.(res.media);
@@ -1037,6 +1049,11 @@ export const Lightbox: React.FC<LightboxProps> = ({
           ref={stageRef}
           className="flex-1 relative isolate flex items-center justify-center overflow-hidden touch-none"
           onTouchStart={(e) => {
+            const targetEl = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
+            if (targetEl?.closest('video, input, button, a, select, textarea, [role="slider"]')) {
+              cancelGesture();
+              return;
+            }
             if (cropModeOpen) return;
             clearLiveLongPress();
             if (e.touches.length === 2 && currentItem.mediaType === 'photo') {
@@ -1173,7 +1190,8 @@ export const Lightbox: React.FC<LightboxProps> = ({
           onDoubleClick={(e) => {
             // Zoomed drags capture the pointer here. Touch double taps already zoom in onTouchEnd.
             if (touchPointerRef.current || cropModeOpen || currentItem.mediaType !== 'photo') return;
-            if ((e.target as Element).closest('button, a, video, input, select')) return;
+            const targetEl = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
+            if (targetEl?.closest('button, a, video, input, select')) return;
             if (scale > 1) resetZoom();
             else setScale(2);
           }}
@@ -1196,6 +1214,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
           onPointerUp={endPanDrag}
           onPointerCancel={endPanDrag}
         >
+          {!shareToken && !infoOpen && !cropModeOpen && dismissDragY < -14 && (
+            <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-25 px-3.5 py-1.5 rounded-full bg-zinc-900/90 border border-white/15 text-xs font-medium text-white shadow-xl flex items-center gap-1.5 backdrop-blur-md">
+              <ChevronUp className="w-3.5 h-3.5" />
+              <span>{dismissDragY <= -26 ? '松手查看详情与整理' : '继续上滑查看详情'}</span>
+            </div>
+          )}
+
           {!cropModeOpen && currentIndex > 0 && (
             <button type="button" onClick={goPrev} className={`${NAV_BTN} left-4`} title="上一张 (←)">
               <ChevronLeft className="w-6 h-6" />
@@ -1229,6 +1254,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   src={mediaVideoUrl(currentItem.id, isTranscodingActive, shareToken, isTranscodingActive ? transcodeStartSec : undefined, videoQuality)}
                   poster={mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime)}
                   controls autoPlay playsInline
+                  controlsList={!allowDownload ? 'nodownload' : undefined}
                   onTimeUpdate={(e) => isTranscodingActive && setPlayheadOffsetSec(e.currentTarget.currentTime || 0)}
                   onEnded={() => slideshowPlaying && advanceSlideshow()}
                   onError={() => (!isTranscodingActive ? resetVideoState(true, 'original') : setVideoError(true))}
@@ -1239,19 +1265,21 @@ export const Lightbox: React.FC<LightboxProps> = ({
               {isTranscodingActive && !videoError && currentItem.durationMs && currentItem.durationMs > 1000 && (() => {
                 const maxSeekSec = Math.max(0, Math.floor((currentItem.durationMs - 1000) / 1000));
                 const currentDisplaySec = transcodeDraftSec ?? Math.min(maxSeekSec, Math.floor(transcodeStartSec + playheadOffsetSec));
-                const commitSeek = () => {
-                  if (transcodeDraftSec === null) return;
-                  setTranscodeStartSec(transcodeDraftSec);
-                  setPlayheadOffsetSec(0);
-                  setTranscodeDraftSec(null);
-                };
                 return (
                   <div className="w-full max-w-md flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-white/10 text-[11px] text-zinc-200">
                     <span className="tabular-nums shrink-0">{formatDuration(currentDisplaySec * 1000)}</span>
                     <input
                       type="range" min={0} max={maxSeekSec} step={1} value={currentDisplaySec}
-                      onChange={(e) => setTranscodeDraftSec(Number(e.target.value))}
+                      onPointerDown={e => e.currentTarget.setPointerCapture?.(e.pointerId)}
+                      onChange={e => {
+                        seekDraft.current = e.currentTarget.valueAsNumber;
+                        setTranscodeDraftSec(seekDraft.current);
+                        if (e.nativeEvent.type === 'change') commitSeek();
+                      }}
                       onPointerUp={commitSeek}
+                      onPointerCancel={commitSeek}
+                      onLostPointerCapture={commitSeek}
+                      onBlur={commitSeek}
                       onKeyUp={commitSeek}
                       aria-label="转码流定位进度"
                       className="flex-1 accent-blue-500 cursor-pointer"
@@ -1381,10 +1409,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
                     key={star}
                     type="button"
                     onClick={() => void applySingleUpdate({ rating: rating === star ? 0 : star })}
-                    className="p-1.5 sm:p-1 hover:scale-110 transition-transform"
+                    className="size-10 sm:size-auto sm:p-1 flex items-center justify-center hover:scale-110 transition-transform"
                     title={`设为 ${star} 星 (快捷键 ${star})`}
                   >
-                    <Star className={`w-4 h-4 ${star <= rating ? 'text-amber-400 fill-amber-400' : 'text-zinc-600'}`} />
+                    <Star className={`w-5 h-5 sm:w-4 sm:h-4 ${star <= rating ? 'text-amber-400 fill-amber-400' : 'text-zinc-600'}`} />
                   </button>
                 ))
               ) : rating > 0 ? (
@@ -1399,16 +1427,24 @@ export const Lightbox: React.FC<LightboxProps> = ({
             </div>
 
             {!readOnly && (
-              <div className="flex lg:hidden items-center justify-between w-full @min-[26rem]:w-auto @min-[16rem]:gap-1.5">
+              <div className="flex lg:hidden items-stretch justify-between w-full @min-[26rem]:w-auto gap-1.5">
                 {[
-                  { show: true, label: isFav ? '取消收藏' : '收藏', cls: isFav ? 'bg-rose-500/25 text-rose-400' : 'bg-white/10 text-zinc-200', icon: <Heart className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />, onClick: () => void applySingleUpdate({ isFavorite: !isFav }) },
-                  { show: true, label: isOrg ? '移回待整理' : '标记已整理', cls: isOrg ? 'bg-emerald-500/25 text-emerald-400' : 'bg-white/10 text-zinc-200', icon: <CheckCircle2 className="w-4 h-4" />, onClick: () => void applySingleUpdate({ isOrganized: !isOrg }) },
-                  { show: currentItem.mediaType === 'photo', label: '裁剪与翻转', cls: 'bg-white/10 text-zinc-200', icon: <Crop className="w-4 h-4" />, onClick: openCropEditor },
-                  { show: true, label: '整理与相册目录', cls: 'bg-white/10 text-zinc-200', icon: <FolderOpen className="w-4 h-4" />, onClick: () => setInfoOpen(true) },
-                  { show: true, label: '移入回收站', cls: 'bg-rose-600/25 text-rose-400', icon: <Trash2 className="w-4 h-4" />, onClick: () => void applyBatch('trash') },
+                  { show: true, disabled: false, ariaLabel: isFav ? '取消收藏' : '收藏', text: isFav ? '已收藏' : '收藏', cls: isFav ? 'bg-rose-500/25 text-rose-400' : 'bg-white/10 text-zinc-200', icon: <Heart className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />, onClick: () => void applySingleUpdate({ isFavorite: !isFav }) },
+                  { show: true, disabled: false, ariaLabel: isOrg ? '移回待整理' : '标记已整理', text: isOrg ? '已整理' : '待整理', cls: isOrg ? 'bg-emerald-500/25 text-emerald-400' : 'bg-white/10 text-zinc-200', icon: <CheckCircle2 className="w-4 h-4" />, onClick: () => void applySingleUpdate({ isOrganized: !isOrg }) },
+                  { show: currentItem.mediaType === 'photo', disabled: editBusy, ariaLabel: '裁剪与翻转', text: '裁剪', cls: 'bg-white/10 text-zinc-200', icon: <Crop className="w-4 h-4" />, onClick: openCropEditor },
+                  { show: true, disabled: false, ariaLabel: '照片详情与整理', text: '详情', cls: infoOpen ? 'bg-blue-500/25 text-blue-300' : 'bg-white/10 text-zinc-200', icon: <Info className="w-4 h-4" />, onClick: () => setInfoOpen((v) => !v) },
+                  { show: true, disabled: false, ariaLabel: '移入回收站', text: '删除', cls: 'bg-rose-600/25 text-rose-400', icon: <Trash2 className="w-4 h-4" />, onClick: () => void applyBatch('trash') },
                 ].filter((b) => b.show).map((b) => (
-                  <button key={b.label} type="button" onClick={b.onClick} aria-label={b.label} className={`p-3.5 rounded-full transition-colors ${b.cls}`}>
+                  <button
+                    key={b.ariaLabel}
+                    type="button"
+                    disabled={b.disabled}
+                    onClick={b.onClick}
+                    aria-label={b.ariaLabel}
+                    className={`min-h-12 flex-1 @min-[26rem]:flex-none @min-[26rem]:min-w-14 px-1.5 py-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium active:scale-95 transition-all disabled:opacity-40 disabled:pointer-events-none ${b.cls}`}
+                  >
                     {b.icon}
+                    <span>{b.text}</span>
                   </button>
                 ))}
               </div>
@@ -1462,7 +1498,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
           onDetailUpdated={(refreshed) => { setDetail(refreshed); onItemPatched?.(refreshed); }}
           onApplyBatch={applyBatch}
           onApplySingleUpdate={applySingleUpdate}
-          onMoveToFolder={onMoveToFolder}
+          onMoveToFolder={onMoveToFolder && (async (id, libraryId, folderPath) => {
+            if (trashingIdsRef.current.has(id)) throw new Error('照片正在移入回收站');
+            await enqueueMediaEdit(editQueue.current, id, () => onMoveToFolder(id, libraryId, folderPath));
+          })}
           onSetFolderCover={onSetFolderCover}
           onJumpToPerson={onJumpToPerson}
           onFindVisualSimilar={onFindVisualSimilar}

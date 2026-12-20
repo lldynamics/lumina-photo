@@ -37,6 +37,8 @@ function sliceVisibleRows(
 interface TimelineCanvasProps {
   canvasRef: React.RefObject<HTMLDivElement | null>;
   totalCanvasHeight: number;
+  canvasOffset: number;
+  compressed: boolean;
   headerHeight: number;
   marqueeRect: MarqueeRect | null;
   isFullSkeletonMode: boolean;
@@ -67,6 +69,8 @@ interface TimelineCanvasProps {
 export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   canvasRef,
   totalCanvasHeight,
+  canvasOffset,
+  compressed,
   headerHeight,
   marqueeRect,
   isFullSkeletonMode,
@@ -121,13 +125,14 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   );
 
   return (
-    <div ref={canvasRef} className="relative w-full" style={{ height: `${totalCanvasHeight}px` }}>
+    <div ref={canvasRef} className="relative w-full"
+      style={{ height: `${totalCanvasHeight}px`, overflow: compressed ? 'clip' : undefined }}>
       {marqueeRect && marqueeRect.width > 2 && marqueeRect.height > 2 && (
         <div
           className="absolute z-30 border-2 border-blue-500 bg-blue-500/15 rounded-xs pointer-events-none"
           style={{
             left: `${marqueeRect.left}px`,
-            top: `${marqueeRect.top}px`,
+            top: `${marqueeRect.top - canvasOffset}px`,
             width: `${marqueeRect.width}px`,
             height: `${marqueeRect.height}px`,
           }}
@@ -148,7 +153,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 bucket={span.bucket.bucket}
                 count={span.bucket.count}
                 headerHeight={headerHeight}
-                top={span.top}
+                top={span.top - canvasOffset}
                 showSelectButton={!!onSelectTile && count > 0}
                 allSelected={allSelected}
                 selectionMode={selectionMode}
@@ -162,7 +167,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
           {renderedSkeletonRows.map((box) => {
             const item = itemsById.get(box.id);
-            if (item) return renderTile(item, box.left, box.top, box.width, box.height, useBatchThumbCache);
+            if (item) return renderTile(item, box.left, box.top - canvasOffset, box.width, box.height, useBatchThumbCache);
             return (
               <div
                 key={box.id}
@@ -170,7 +175,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 className={`absolute overflow-hidden rounded-lg bg-zinc-200/80 dark:bg-zinc-800/80 ${
                   selectedIds.has(box.id) ? 'ring-3 ring-blue-500 scale-[0.97]' : ''
                 }`}
-                style={{ left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` }}
+                style={{ left: `${box.left}px`, top: `${box.top - canvasOffset}px`, width: `${box.width}px`, height: `${box.height}px` }}
               />
             );
           })}
@@ -190,7 +195,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             <section
               key={bp.key}
               className="absolute left-0 right-0"
-              style={{ top: `${bp.top}px`, height: `${bp.height}px` }}
+              style={{ top: `${bp.top - canvasOffset}px`, height: `${bp.height}px` }}
             >
               {bp.headerHeight > 0 && (
                 <TimelineBucketHeader

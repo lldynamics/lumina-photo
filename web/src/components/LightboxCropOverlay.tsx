@@ -54,13 +54,24 @@ export interface LightboxCropOverlayProps {
 }
 
 function fitCenteredAspectCrop(normRatio: number): PhotoCropRect {
-  const safeRatio = Math.max(0.05, Math.min(20, normRatio));
-  if (safeRatio >= 1) {
-    const height = Math.max(MIN_CROP_SPAN, Math.min(1, 1 / safeRatio));
+  if (normRatio >= 1) {
+    const height = 1 / normRatio;
     return { x: 0, y: (1 - height) / 2, width: 1, height };
   }
-  const width = Math.max(MIN_CROP_SPAN, Math.min(1, safeRatio));
+  const width = normRatio;
   return { x: (1 - width) / 2, y: 0, width, height: 1 };
+}
+
+// The editor accepts spans of at least 1% on both axes. For panoramic
+// images the desired touch target can be larger than the available span.
+function boundedCrop({ x, y, width, height }: PhotoCropRect): PhotoCropRect {
+  width = Math.min(1, Math.max(0.01, width));
+  height = Math.min(1, Math.max(0.01, height));
+  return {
+    x: Math.max(0, Math.min(1 - width, x)),
+    y: Math.max(0, Math.min(1 - height, y)),
+    width, height,
+  };
 }
 
 function isFullFrameCrop(c: PhotoCropRect): boolean {
@@ -133,14 +144,14 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   const stageGeometry = useMemo(() => {
     const maxW = Math.max(1, viewportSize.width - 56);
     const maxH = Math.max(1, viewportSize.height - 48);
-    const aspect = Math.max(0.05, postW / Math.max(1, postH));
+    const aspect = postW / Math.max(1, postH);
     let width = maxW;
     let height = width / aspect;
     if (height > maxH) {
       height = maxH;
       width = height * aspect;
     }
-    return { width: Math.round(width), height: Math.round(height) };
+    return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
   }, [viewportSize.width, viewportSize.height, postW, postH]);
 
   const applyPreset = useCallback(
@@ -210,7 +221,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
 
   const onStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = dragStateRef.current;
-    if (!st || stageGeometry.width <= 0 || stageGeometry.height <= 0) return;
+    if (!st || e.pointerId !== st.pointerId || stageGeometry.width <= 0 || stageGeometry.height <= 0) return;
     const dx = (e.clientX - st.startClientX) / stageGeometry.width;
     const dy = (e.clientY - st.startClientY) / stageGeometry.height;
     const s = st.startCrop;
@@ -233,12 +244,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
       const right = st.handle.includes('e') ? Math.min(1, Math.max(left + MIN_CROP_SPAN, anchorRight + dx)) : anchorRight;
       const top = st.handle.includes('n') ? Math.max(0, Math.min(anchorBottom - MIN_CROP_SPAN, s.y + dy)) : s.y;
       const bottom = st.handle.includes('s') ? Math.min(1, Math.max(top + MIN_CROP_SPAN, anchorBottom + dy)) : anchorBottom;
-      setCrop({
-        x: left,
-        y: top,
-        width: Math.max(MIN_CROP_SPAN, right - left),
-        height: Math.max(MIN_CROP_SPAN, bottom - top),
-      });
+      setCrop(boundedCrop({ x: left, y: top, width: right - left, height: bottom - top }));
       return;
     }
 
@@ -249,28 +255,28 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
     if (st.handle === 'e' || st.handle === 'w') {
       const maxW = Math.min(st.handle === 'e' ? 1 - s.x : anchorRight, 2 * Math.min(centerY, 1 - centerY) * ratio);
       const minW = Math.max(MIN_CROP_SPAN, MIN_CROP_SPAN * ratio);
-      const newW = Math.max(minW, Math.min(maxW, st.handle === 'e' ? s.width + dx : s.width - dx));
+      const newW = Math.min(maxW, Math.max(minW, st.handle === 'e' ? s.width + dx : s.width - dx));
       const newH = newW / ratio;
-      setCrop({
+      setCrop(boundedCrop({
         x: st.handle === 'e' ? s.x : anchorRight - newW,
-        y: Math.max(0, Math.min(1 - newH, centerY - newH / 2)),
+        y: centerY - newH / 2,
         width: newW,
         height: newH,
-      });
+      }));
       return;
     }
 
     if (st.handle === 'n' || st.handle === 's') {
       const maxH = Math.min(st.handle === 's' ? 1 - s.y : anchorBottom, (2 * Math.min(centerX, 1 - centerX)) / ratio);
       const minH = Math.max(MIN_CROP_SPAN, MIN_CROP_SPAN / ratio);
-      const newH = Math.max(minH, Math.min(maxH, st.handle === 's' ? s.height + dy : s.height - dy));
+      const newH = Math.min(maxH, Math.max(minH, st.handle === 's' ? s.height + dy : s.height - dy));
       const newW = newH * ratio;
-      setCrop({
-        x: Math.max(0, Math.min(1 - newW, centerX - newW / 2)),
+      setCrop(boundedCrop({
+        x: centerX - newW / 2,
         y: st.handle === 's' ? s.y : anchorBottom - newH,
         width: newW,
         height: newH,
-      });
+      }));
       return;
     }
 
@@ -281,11 +287,11 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
     const rawW = fromWest ? s.width - dx : s.width + dx;
     const rawH = fromNorth ? s.height - dy : s.height + dy;
     const desiredScale = (rawW / Math.max(1e-4, s.width) + rawH / Math.max(1e-4, s.height)) / 2;
-    const newW = Math.max(minW, Math.min(capW, s.width * desiredScale));
+    const newW = Math.min(capW, Math.max(minW, s.width * desiredScale));
     const newH = newW / ratio;
     const nx = fromWest ? anchorRight - newW : s.x;
     const ny = fromNorth ? anchorBottom - newH : s.y;
-    setCrop({ x: Math.max(0, Math.min(1 - newW, nx)), y: Math.max(0, Math.min(1 - newH, ny)), width: newW, height: newH });
+    setCrop(boundedCrop({ x: nx, y: ny, width: newW, height: newH }));
   };
 
   const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -468,7 +474,8 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
             <button
               key={preset.key}
               type="button"
-              disabled={busy}
+              disabled={busy || (preset.ratio !== null && preset.ratio > 0 &&
+                (preset.ratio * postH / postW < 0.01 || preset.ratio * postH / postW > 100))}
               onClick={() => applyPreset(preset.key)}
               aria-pressed={aspectPreset === preset.key}
               className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${

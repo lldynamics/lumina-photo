@@ -40,7 +40,7 @@ export interface TimelineGeometryLayout {
   rowHeight: Float32Array;
   /** Length rowCount; bit 0 = isLastRow */
   rowFlags: Uint8Array;
-  /** Length rowCount; owning bucket index */
+  /** Length rowCount; index into this layout’s non-empty bucket spans */
   rowBucketIndex: Uint32Array;
 }
 
@@ -225,7 +225,7 @@ export function buildTimelineGeometryLayout(
       rowTop[rowCount] = bodyTop + bodyY;
       rowHeight[rowCount] = rh;
       rowFlags[rowCount] = isLastRow ? ROW_FLAG_IS_LAST : 0;
-      rowBucketIndex[rowCount] = bIdx;
+      rowBucketIndex[rowCount] = bucketSpans.length;
       rowCount += 1;
 
       bodyY += rh + gap;

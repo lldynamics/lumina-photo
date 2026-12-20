@@ -6,6 +6,85 @@ import { LightboxActions } from '../src/components/lightbox/LightboxActions.tsx'
 import { enqueueMediaEdit, pendingMarks } from '../src/components/lightbox/mediaEdits.ts';
 import { removeFallbackItem, removeFromFallbackPages } from '../src/lib/timelineLayoutEngine.ts';
 import type { TimelineSkeletonData } from '../src/lib/types.ts';
+import { activeBucketHeader, bucketScrollTop, buildYearOverviewGroups } from '../src/lib/timelineNavigation.ts';
+import { logicalScrollTop, MAX_CANVAS_HEIGHT, timelineScrollRange } from '../src/lib/timelineScroll.ts';
+
+test('remeasuring a placeholder while pinned at End recomputes the visible last page at the same scrollTop', () => {
+  const viewport = 728;
+  const header = 196;
+  const padding = 64;
+  const old = timelineScrollRange(41_500_000, viewport, header);
+  const measured = timelineScrollRange(41_492_000, viewport, header);
+  const physicalEnd = MAX_CANVAS_HEIGHT - viewport + header + padding;
+  const previous = { range: old, native: physicalEnd, top: old.toLogical(physicalEnd) };
+  const bottom = 41_492_000 - viewport + header + padding;
+  assert.equal(logicalScrollTop(measured, physicalEnd, previous, bottom + viewport), bottom);
+  assert.equal(logicalScrollTop(measured, physicalEnd, previous), bottom);
+  const target = 41_105_000.25;
+  const rounded = Math.round(measured.toNative(target));
+  const top = logicalScrollTop(measured, rounded, previous, target);
+  assert.equal(top, target);
+  assert.equal(logicalScrollTop(measured, rounded, { range: measured, native: rounded, top }), target);
+});
+
+test('large timelines reach the final month without scaling tiles or losing offsets to the browser height limit', () => {
+  const viewport = 728;
+  const header = 258;
+  for (const height of [0, 750, MAX_CANVAS_HEIGHT, MAX_CANVAS_HEIGHT + 1, 41_508_300, 215_887_351]) {
+    const range = timelineScrollRange(height, viewport, header);
+    assert.equal(range.compressed, height > MAX_CANVAS_HEIGHT);
+    assert.equal(range.canvasHeight, Math.min(height, MAX_CANVAS_HEIGHT));
+    assert.equal(range.toNative(header - 1), header - 1);
+    assert.equal(range.toLogical(header), header);
+    const end = Math.max(0, height - viewport);
+    const last = Math.max(0, range.canvasHeight - viewport);
+    let previous = -1;
+    for (const fraction of [0, 0.11, 0.5, 0.991, 0.999, 1]) {
+      const top = header + fraction * end;
+      const native = range.toNative(top);
+      assert.ok(native >= previous && native <= header + last);
+      if (!range.compressed) assert.equal(native, top);
+      assert.ok(Math.abs(range.toLogical(native) - top) < 0.000001);
+      const shift = top - native;
+      const row = top + 170;
+      assert.ok(Math.abs(row - shift - native - 170) < 0.000001, 'rendered offset stays in CSS pixels');
+      assert.ok(Math.abs(native + 170 + shift - row) < 0.000001, 'marquee selects the rendered row');
+      previous = native;
+    }
+    assert.equal(range.toNative(header + end + 64), header + last + 64);
+    assert.equal(range.toLogical(header + last + 64), header + end + 64);
+  }
+});
+
+test('a rounded jump near the end of a 20M-pixel canvas uses the visible month, including the last bucket', () => {
+  const headers = [{ top: 0, name: '2019-12' }, { top: 20_300_000, name: '2010-02' },
+    { top: 20_479_997.4, name: '2010-01' }];
+  assert.equal(activeBucketHeader([], 10, 44), null);
+  assert.deepEqual(activeBucketHeader(headers, 20_479_996, 44), { span: headers[2], headerPassed: false });
+  assert.deepEqual(activeBucketHeader(headers, headers[2].top - 24, 44), { span: headers[1], headerPassed: false });
+  assert.deepEqual(activeBucketHeader(headers, headers[2].top - 80, 44), { span: headers[1], headerPassed: true });
+  assert.deepEqual(activeBucketHeader(headers, headers[2].top + 300, 44), { span: headers[2], headerPassed: true });
+});
+
+test('year and month drill-down reach the first fallback page without a media ID in a 300k+ timeline', () => {
+  const bucket = (key:string,count:number) => ({
+    bucket:key,count,photoCount:count,videoCount:0,earliestTakenAtTs:0,latestTakenAtTs:0,
+  });
+  const buckets = [bucket('2026-10',300000),bucket('2025-12',256),bucket('2025-09',1)];
+  const years = buildYearOverviewGroups({
+    header:{version:1,mode:'fallback',totalCount:300257,buckets},ids:new Uint32Array(),ratios:new Uint16Array(),
+  });
+  assert.equal(years[1].firstMediaId,0);
+  const pages = [
+    {bucket:buckets[0],top:0}, {bucket:buckets[1],top:1250000},
+    {bucket:buckets[1],top:1255000}, {bucket:buckets[2],top:1260000},
+  ];
+  assert.equal(bucketScrollTop(pages,years[1].months[0].bucket,74),1250074);
+  assert.equal(bucketScrollTop(pages,years[1].months[1].bucket,74),1260074);
+  assert.equal(bucketScrollTop(pages,'2025',0),1250000);
+  assert.equal(bucketScrollTop(pages,'2026-10',0),0);
+  assert.equal(bucketScrollTop(pages,'2025-01',74),null);
+});
 
 test('one photo saves edits in order, including after a failure, without blocking other photos', async () => {
   const queue = new Map<number, Promise<unknown>>();

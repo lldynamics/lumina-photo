@@ -31,6 +31,7 @@ function setsEqual(a: Set<number>, b: Set<number>): boolean {
 
 export function useTimelineMarquee({
   canvasRef,
+  canvasOffsetRef,
   shareToken,
   selectedIdsRef,
   onReplaceSelectionRef,
@@ -39,6 +40,7 @@ export function useTimelineMarquee({
   fallbackPositionsRef,
 }: {
   canvasRef: React.RefObject<HTMLDivElement | null>;
+  canvasOffsetRef: React.RefObject<number>;
   shareToken?: string;
   selectedIdsRef: React.RefObject<Set<number>>;
   onReplaceSelectionRef: React.RefObject<((ids: Set<number>) => void) | undefined>;
@@ -70,7 +72,7 @@ export function useTimelineMarquee({
       marqueeCleanupRef.current?.();
       const startRect = canvas.getBoundingClientRect();
       const startX = e.clientX - startRect.left;
-      const startY = e.clientY - startRect.top;
+      const startY = e.clientY - startRect.top + canvasOffsetRef.current;
       const baseIds = e.shiftKey || e.metaKey || e.ctrlKey ? new Set(selectedIdsRef.current) : new Set<number>();
       let activated = false;
       let rafId: number | null = null;
@@ -84,7 +86,7 @@ export function useTimelineMarquee({
         if (!ev || !curCanvas) return;
         const rect = curCanvas.getBoundingClientRect();
         const curX = ev.clientX - rect.left;
-        const curY = ev.clientY - rect.top;
+        const curY = ev.clientY - rect.top + canvasOffsetRef.current;
         if (!activated && Math.hypot(curX - startX, curY - startY) < 6) return;
         activated = true;
 
@@ -151,7 +153,7 @@ export function useTimelineMarquee({
       window.addEventListener('mouseup', onMouseUp);
       window.addEventListener('blur', onMouseUp);
     },
-    [canvasRef, fallbackPositionsRef, fullLayoutRef, onReplaceSelectionRef, selectedIdsRef, shareToken, skeletonRef],
+    [canvasRef, canvasOffsetRef, fallbackPositionsRef, fullLayoutRef, onReplaceSelectionRef, selectedIdsRef, shareToken, skeletonRef],
   );
 
   return { marqueeRect, handleMouseDownMarquee };
