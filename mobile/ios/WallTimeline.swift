@@ -127,6 +127,48 @@ struct WallCatalog: Sendable {
     }
 }
 
+enum ViewerEdge {
+    static func direction(index: Int, count: Int, first: Int?, last: Int?, forward: Bool,
+                          hasNewer: Bool, hasOlder: Bool) -> Bool? {
+        guard index >= 0, index < count else { return nil }
+        let nearStart = hasNewer && index <= (first ?? 0) + 10
+        let nearEnd = hasOlder && index >= (last ?? count - 1) - 10
+        if nearEnd && (forward || !nearStart) { return false }
+        return nearStart ? true : nil
+    }
+}
+
+// The full day index stays available for jumps. Only nearby medium-sized
+// media records stay resident. The user can always page back into evicted days.
+struct WallWindow: Sendable {
+    static let limit = 12 * 256
+    var catalog: WallCatalog
+    var photos: [RemotePhoto]
+
+    mutating func merge(_ batch: [RemotePhoto], at page: Range<Int>, replace: Bool = false) throws -> Bool {
+        let old = catalog.loaded
+        guard page.count == batch.count, page.count <= 256, !page.isEmpty, page.lowerBound >= 0, page.upperBound <= catalog.total,
+              Set(batch.map(\.id)).count == batch.count else { throw GalleryError.invalid }
+        if replace || old.isEmpty {
+            catalog.loaded = page
+            photos = batch
+            return false
+        }
+        let earlier = page.upperBound == old.lowerBound
+        guard old.count == photos.count, earlier || old.upperBound == page.lowerBound,
+              Set(photos.map(\.id)).isDisjoint(with: batch.map(\.id)) else { throw GalleryError.invalid }
+        let clipped = old.count + page.count > Self.limit
+        if earlier {
+            photos = batch + photos.prefix(Self.limit - page.count)
+            catalog.loaded = page.lowerBound..<(page.lowerBound + photos.count)
+        } else {
+            photos = photos.suffix(Self.limit - page.count) + batch
+            catalog.loaded = (page.upperBound - photos.count)..<page.upperBound
+        }
+        return !clipped
+    }
+}
+
 extension GalleryAPI {
     func wallCatalog(order: WallOrder, anchor: Int?, favorites: Bool = false) async throws -> WallCatalog {
         var query = ["order": order.rawValue]

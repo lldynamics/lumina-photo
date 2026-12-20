@@ -50,6 +50,18 @@ enum GalleryWorkflowFixtures {
         let facts = PhotoAvailability(both, queue: nil, saved: true)
         precondition(facts.nas == "已匹配原件" && facts.backup == "尚未核验" && facts.offline == "已保存")
         precondition(PhotoAvailability(lost, queue: nil, saved: false).backup.contains("原件缺失"))
+        var outbox = FavoriteLedger()
+        outbox.put([remote(7)], value: true)
+        let originalMark = outbox.pending[7]!
+        outbox.put([remote(7)], value: false)
+        outbox.acknowledge(originalMark)
+        var restoredMarks = try JSONDecoder().decode(FavoriteLedger.self, from: JSONEncoder().encode(outbox))
+        var changedPhoto = remote(7)
+        changedPhoto.sourceVersion = "changed"
+        precondition(restoredMarks.desired(remote(7)) == false && restoredMarks.desired(changedPhoto) == nil)
+        precondition(restoredMarks.desired(remote(7, missing: true)) == nil)
+        restoredMarks.acknowledge(restoredMarks.pending[7]!)
+        precondition(restoredMarks.pending.isEmpty)
         let warnings = LibraryAlerts(local: [], remote: [remote(1), remote(2, missing: true)])
         precondition(warnings.missing.map(\.id) == [2])
         let baseline = [a.local!, b.local!, photo("keep").local!]

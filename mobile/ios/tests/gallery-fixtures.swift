@@ -322,6 +322,7 @@ enum GalleryFixtures {
         try PlusFixtures.run()
         try await GalleryWorkflowFixtures.run()
         try TimelineFixtures.run()
+        try await TimelineFixtures.paging(in: folder)
         let cancelled = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return await WallComputation.run { true }

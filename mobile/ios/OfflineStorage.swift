@@ -106,10 +106,37 @@ actor OfflineFiles {
   func remove(_ album: SavedAlbum, scope: UUID) throws {
     try FileManager.default.removeItem(at: folder(scope).appending(path: album.id.uuidString))
   }
+  // Saved album manifests and original files stay immutable. An acknowledgement
+  // belongs only to the downloaded version and expires when it is re-downloaded.
+  private struct FavoriteNote: Codable {
+    let mark: FavoriteChange
+    let savedAt: Date
+  }
+  private func notes(_ scope: UUID) throws -> [Int: FavoriteNote] {
+    let url = folder(scope).appending(path: ".favorites.json")
+    guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
+    return try JSONDecoder().decode([Int: FavoriteNote].self, from: Data(contentsOf: url))
+  }
+
+  func markFavorites(_ changes: [Int: FavoriteChange], scope: UUID) throws {
+    guard !invalidated.contains(scope), let rows = indexed[scope], !rows.isEmpty else { return }
+    var next = try notes(scope).filter { rows[$0.key]?.2 == $0.value.savedAt }
+    var changed = false
+    for (id, edit) in changes {
+      guard let (entry, _, savedAt) = rows[id], let photo = entry.photo, edit.matches(photo) else { continue }
+      next[id] = photo.isFavorite == edit.value ? nil : FavoriteNote(mark: edit, savedAt: savedAt)
+      changed = true
+    }
+    if changed {
+      let url = folder(scope).appending(path: ".favorites.json")
+      try JSONEncoder().encode(next).write(to: url, options: [.atomic, .completeFileProtection])
+    }
+  }
   func catalog(_ scope: UUID) throws -> [Int: RemotePhoto] {
     guard !invalidated.contains(scope) else { return [:] }
     var result = [Int: RemotePhoto]()
     var paths = [Int: (SavedAlbum.Entry, URL, Date)]()
+    let marks = (try? notes(scope)) ?? [:]
     for album in try list(scope) {
       for entry in album.entries where paths[entry.id] == nil {
         guard let photo = entry.photo else { continue }
@@ -118,7 +145,11 @@ actor OfflineFiles {
         guard files.count == (photo.hasLivePhoto ? 2 : 1),
               files.allSatisfy({ FileManager.default.fileExists(atPath: directory.appending(path: $0).path) })
         else { continue }
-        result[entry.id] = photo
+        var current = photo
+        if let note = marks[entry.id], note.savedAt == album.date, note.mark.matches(photo) {
+          current.isFavorite = note.mark.value
+        }
+        result[entry.id] = current
         paths[entry.id] = (entry, directory, album.date)
       }
     }

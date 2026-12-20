@@ -492,17 +492,146 @@ actor GalleryCache {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             try data.write(to: file(key), options: [.atomic, .completeFileProtection])
             writes += 1
-            if writes == 1 || writes % 32 == 0 || data.count > 1_000_000 { trim() }
+            if writes == 1 || writes % 32 == 0 || data.count >= min(1_000_000, capacity / 32) { trim() }
         } catch { return }
     }
 
-    func snapshot(_ photos: [RemotePhoto]) {
-        if enabled, let data = try? JSONEncoder().encode(photos) { store(data, key: "index") }
+    private struct Piece: Codable {
+        let key: UUID
+        let first: Int
+        let count: Int
+        var range: Range<Int> { first..<(first + count) }
+    }
+
+    private struct Directory: Codable {
+        let first: Int
+        let last: Int
+        let pieces: [Piece]
+
+        var valid: Bool {
+            first >= 0 && last >= first && last - first <= WallWindow.limit &&
+                pieces.allSatisfy { $0.first >= 0 && $0.count > 0 && $0.count <= 256 && $0.first <= Int.max - $0.count }
+        }
+    }
+
+    private var pageFolder: URL { root.appending(path: "timeline-v2", directoryHint: .isDirectory) }
+    private func pageURL(_ piece: Piece) -> URL { pageFolder.appending(path: piece.key.uuidString) }
+
+    // Write the new page first. The atomic manifest swap is the commit point,
+    // so a failed write never leaves a partial offline timeline.
+    private func publish(_ pieces: [Piece], keeping range: Range<Int>) throws {
+        let next = Directory(first: range.lowerBound, last: range.upperBound, pieces: pieces)
+        let flags: Data.WritingOptions = [.atomic, .completeFileProtection]
+        try JSONEncoder().encode(next).write(to: file("index"), options: flags)
+        let keep = Set(pieces.map { $0.key.uuidString })
+        for url in (try? FileManager.default.contentsOfDirectory(at: pageFolder, includingPropertiesForKeys: nil)) ?? []
+        where UUID(uuidString: url.lastPathComponent) != nil && !keep.contains(url.lastPathComponent) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func writePage(_ photos: [RemotePhoto], first: Int) throws -> Piece {
+        try FileManager.default.createDirectory(at: pageFolder, withIntermediateDirectories: true)
+        let piece = Piece(key: UUID(), first: first, count: photos.count)
+        try JSONEncoder().encode(photos).write(to: pageURL(piece), options: [.atomic, .completeFileProtection])
+        return piece
+    }
+
+    func snapshot(_ photos: [RemotePhoto], first: Int = 0) {
+        guard enabled else { return }
+        do {
+            var pieces = [Piece]()
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            for i in stride(from: 0, to: photos.count, by: 256) {
+                pieces.append(try writePage(Array(photos[i..<min(photos.count, i + 256)]), first: first + i))
+            }
+            try publish(pieces, keeping: first..<(first + photos.count))
+        } catch { return }
+    }
+
+    func extend(_ photos: [RemotePhoto], page: Range<Int>, prior: Range<Int>, keeping range: Range<Int>,
+                fallback: [RemotePhoto]) {
+        guard enabled else { return }
+        guard photos.count == page.count, page.count <= 256, !page.isEmpty, range.count == fallback.count,
+              let data = read("index"), let old = try? JSONDecoder().decode(Directory.self, from: data),
+              old.valid, old.first == prior.lowerBound, old.last == prior.upperBound,
+              page.lowerBound == old.last || page.upperBound == old.first else {
+            snapshot(fallback, first: range.lowerBound)
+            return
+        }
+        do {
+            let new = try writePage(photos, first: page.lowerBound)
+            // Boundary pages may have been clipped at either end. Keep their true
+            // file offsets, newest page first when two pieces cover the same rank.
+            var covered = IndexSet(integersIn: page)
+            var retained = [new]
+            for part in old.pieces {
+                let slice = part.range.clamped(to: range)
+                if !slice.isEmpty && !covered.contains(integersIn: slice) {
+                    retained.append(part)
+                    covered.insert(integersIn: slice)
+                }
+            }
+            guard covered.contains(integersIn: range) else {
+                snapshot(fallback, first: range.lowerBound)
+                return
+            }
+            try publish(retained, keeping: range)
+        } catch { return }
     }
 
     func snapshot() -> [RemotePhoto] {
         guard let data = read("index") else { return [] }
-        return (try? JSONDecoder().decode([RemotePhoto].self, from: data)) ?? []
+        let decoder = JSONDecoder()
+        guard let manifest = try? decoder.decode(Directory.self, from: data) else {
+            // v1 used a single JSON array. Upgrade lazily on the next successful refresh.
+            return (try? decoder.decode([RemotePhoto].self, from: data)) ?? []
+        }
+        guard manifest.valid else { return [] }
+        var slots = [RemotePhoto?](repeating: nil, count: manifest.last - manifest.first)
+        for part in manifest.pieces {
+            guard let data = try? Data(contentsOf: pageURL(part)),
+                  let rows = try? decoder.decode([RemotePhoto].self, from: data), rows.count == part.count else { return [] }
+            for rank in part.range.clamped(to: manifest.first..<manifest.last) {
+                let i = rank - manifest.first
+                if slots[i] == nil { slots[i] = rows[rank - part.first] }
+            }
+        }
+        let items = slots.compactMap { $0 }
+        return items.count == slots.count ? items : []
+    }
+
+    // Make acknowledgements visible to a new offline session. Only rewrite
+    // touched pieces and never transfer a mark to a replacement with the same ID.
+    func markFavorites(_ updates: [Int: FavoriteChange], ranks: IndexSet) throws {
+        guard !ranks.isEmpty, let data = read("index") else { return }
+        let decoder = JSONDecoder()
+        guard let index = try? decoder.decode(Directory.self, from: data) else {
+            var legacy = try decoder.decode([RemotePhoto].self, from: data)
+            for i in legacy.indices {
+                if let mark = updates[legacy[i].id], mark.matches(legacy[i]) { legacy[i].isFavorite = mark.value }
+            }
+            try JSONEncoder().encode(legacy).write(to: file("index"), options: [.atomic, .completeFileProtection])
+            return
+        }
+        guard index.valid else { throw GalleryError.invalid }
+        var pieces = index.pieces
+        var changed = false
+        for (offset, part) in index.pieces.enumerated() where ranks.intersects(integersIn: part.range) {
+            var rows = try decoder.decode([RemotePhoto].self, from: Data(contentsOf: pageURL(part)))
+            guard rows.count == part.count else { throw GalleryError.invalid }
+            var touched = false
+            for i in rows.indices {
+                guard let mark = updates[rows[i].id], mark.matches(rows[i]), mark.value != rows[i].isFavorite else { continue }
+                rows[i].isFavorite = mark.value
+                touched = true
+            }
+            if touched {
+                pieces[offset] = try writePage(rows, first: part.first)
+                changed = true
+            }
+        }
+        if changed { try publish(pieces, keeping: index.first..<index.last) }
     }
 
     // Only thumbnail blobs in this login's cache. Keep the offline index and

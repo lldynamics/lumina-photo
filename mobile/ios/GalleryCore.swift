@@ -117,6 +117,48 @@ struct RemotePhoto: Codable, Identifiable, Sendable {
     }
 }
 
+// Contains only the intended mark and the existing scan identity. Never retain
+// thumbnails, paths, session credentials or media in pending edits.
+struct FavoriteChange: Codable, Equatable, Sendable, Identifiable {
+    let id: Int
+    let token: UUID
+    let value: Bool
+    let revision: String
+    let library: Int?
+
+    init(_ photo: RemotePhoto, value: Bool) {
+        id = photo.id
+        token = UUID()
+        self.value = value
+        revision = photo.preferenceRevision
+        library = photo.libraryId
+    }
+
+    func matches(_ photo: RemotePhoto) -> Bool {
+        id == photo.id && photo.isMissing != true && photo.deletedAt == nil &&
+        (library == nil || library == photo.libraryId) && revision == photo.preferenceRevision
+    }
+}
+
+struct FavoriteLedger: Codable, Sendable {
+    private(set) var pending = [Int: FavoriteChange]()
+
+    mutating func put(_ photos: [RemotePhoto], value: Bool) {
+        for photo in photos {
+            pending[photo.id] = FavoriteChange(photo, value: value)
+        }
+    }
+
+    mutating func acknowledge(_ item: FavoriteChange) {
+        if pending[item.id]?.token == item.token { pending[item.id] = nil }
+    }
+
+    func desired(_ photo: RemotePhoto) -> Bool? {
+        guard let item = pending[photo.id], item.matches(photo) else { return nil }
+        return item.value
+    }
+}
+
 enum PhotoIdentity {
     static func key(video: Bool, live: Bool, content: String) -> String? {
         let parts = content.split(separator: ":", omittingEmptySubsequences: false)
@@ -424,6 +466,28 @@ struct GalleryPage: Sendable {
     var months: [String: Int] = [:]
     var next: [Int] { Array(ids.dropFirst(cursor).prefix(256)) }
     var remaining: Int { max(0, ids.count - cursor) }
+
+    // Albums and searches retain their server ID order, but not every row
+    // ever opened. Do not advance either cursor on an incomplete response.
+    mutating func merge(_ batch: [RemotePhoto], with prior: [RemotePhoto], newer: Bool) throws -> [RemotePhoto] {
+        guard start >= 0, start <= cursor, cursor <= ids.count else { throw GalleryError.invalid }
+        let request = newer ? self.newer.next : next
+        guard batch.count == request.count, Set(batch.map(\.id)) == Set(request),
+              prior.count == cursor - start else { throw GalleryError.invalid }
+        var first = newer ? start - batch.count : start
+        var last = newer ? cursor : cursor + batch.count
+        if newer { last = min(last, first + WallWindow.limit) }
+        else { first = max(first, last - WallWindow.limit) }
+        var rows = [Int: RemotePhoto]()
+        for photo in prior + batch {
+            guard rows.updateValue(photo, forKey: photo.id) == nil else { throw GalleryError.invalid }
+        }
+        let result = ids[first..<last].compactMap { rows.removeValue(forKey: $0) }
+        guard result.count == last - first else { throw GalleryError.invalid }
+        start = first
+        cursor = last
+        return result
+    }
 }
 
 struct AlbumLink: Identifiable, Sendable {
