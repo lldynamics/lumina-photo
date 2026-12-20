@@ -57,8 +57,13 @@ for check in queue automation; do
     "$scratch/$check" "$@"
 done
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
-    ios/CoreQueue.swift ios/GalleryCore.swift ios/SearchConditions.swift ios/ReviewBook.swift ios/SpaceAdvice.swift ios/TravelPack.swift ios/FamilyBallot.swift ios/EditHistory.swift ios/PhotoRemoval.swift ios/StudioArchive.swift ios/GalleryOrganization.swift ios/WallTimeline.swift ios/tests/timeline-fixtures.swift ios/GalleryPlus.swift ios/Replica.swift ios/CityIndex.swift ios/GalleryIntelligence.swift ios/GalleryAPI.swift ios/OfflineStorage.swift ios/PhotoAdjustments.swift ios/PhotoHistogram.swift ios/VaultArchive.swift ios/tests/plus-fixtures.swift ios/tests/offline-fixtures.swift ios/tests/gallery-workflow-fixtures.swift ios/tests/photo-removal-fixtures.swift ios/tests/round4-fixtures.swift ios/tests/gallery-fixtures.swift -o "$scratch/gallery"
+    ios/CoreQueue.swift ios/GalleryCore.swift ios/SearchConditions.swift ios/ReviewBook.swift ios/SpaceAdvice.swift ios/TravelPack.swift ios/FamilyBallot.swift ios/EditHistory.swift ios/PhotoRemoval.swift ios/StudioArchive.swift ios/GalleryOrganization.swift ios/WallTimeline.swift ios/tests/timeline-fixtures.swift ios/GalleryPlus.swift ios/Replica.swift ios/CityIndex.swift ios/GalleryIntelligence.swift ios/GalleryAPI.swift ios/OfflineStorage.swift ios/PhotoAdjustments.swift ios/PhotoHistogram.swift ios/VaultArchive.swift ios/tests/plus-fixtures.swift ios/tests/offline-fixtures.swift ios/tests/gallery-workflow-fixtures.swift ios/tests/photo-removal-fixtures.swift ios/tests/round4-fixtures.swift ios/tests/http-fixtures.swift ios/tests/gallery-fixtures.swift -o "$scratch/gallery"
 "$scratch/gallery" "$@"
+for option in "$@"; do
+    if [[ "$option" == --gallery-http ]]; then
+        node ios/tests/gallery-http.mjs "$scratch/gallery" "$@"
+    fi
+done
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-ios" -sdk "$sdk" -target arm64-apple-ios17.0 -typecheck ios/*.swift
 for target in Widget Share; do

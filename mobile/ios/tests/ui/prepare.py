@@ -1,0 +1,61 @@
+"""Generate a disposable, unsignable-for-distribution simulator fixture with a unique ID.
+
+No install, simctl, account, device selection or changes to the source checkout.
+Pass a new output directory outside mobile/. Keep the generated bundle ID for
+preflight and cleanup under the same managed simulator lock as test execution.
+"""
+from pathlib import Path
+from shutil import copytree, copyfile, ignore_patterns
+import sys
+import uuid
+
+here = Path(__file__).resolve().parent
+src = here.parents[2]
+dst = Path(sys.argv[1]).resolve()
+if dst.exists() or src == dst or src in dst.parents:
+    raise SystemExit("Specify a new directory outside mobile/")
+bundle = "org.lumina.fixture.g" + uuid.uuid4().hex[:16]
+copytree(src, dst, ignore=ignore_patterns(".git", "build", "DerivedData", "xcuserdata", "node_modules", "project.xcworkspace"))
+(dst / "fixture.bundle").write_text(bundle + "\n")
+for path in (dst / "ios").rglob("*"):
+    if "tests" in path.relative_to(dst / "ios").parts or path.suffix not in (".swift", ".plist", ".entitlements"):
+        continue
+    original = path.read_text()
+    updated = (original.replace("com.lumina.photo", bundle)
+               .replace("com.jinfang.luminatransfer", bundle + ".transfer")
+               .replace("com.jinfang.lumina", bundle + ".gallery")
+               .replace("luminagallery", "fixture" + bundle.rsplit(".", 1)[-1]))
+    if original != updated:
+        path.write_text(updated)
+
+app = dst / "ios/TransferView.swift"
+entry = "WindowGroup { GalleryRoot() }"
+assert app.read_text().count(entry) == 1
+app.write_text(app.read_text().replace(entry, "WindowGroup { FixtureEntry() }") + "\n" + (here / "Fixture.swift").read_text())
+copyfile(here / "GalleryUITests.swift", dst / "GalleryUITests.swift")
+pr = dst / "LuminaTransfer.xcodeproj"
+s = (pr / "project.pbxproj").read_text().replace("com.lumina.photo", bundle)
+assert s.count("targets = (1000") == 1
+s=s.replace('targets = (1000','targets = (CC0000000000000000000001,1000').replace('children = (AB0000000000000000000000','children = (CC0000000000000000000002,AB0000000000000000000000').replace('children = (100000000000000000000008','children = (CC0000000000000000000003,100000000000000000000008')
+extra="""
+CC0000000000000000000001 = {isa = PBXNativeTarget; buildConfigurationList = CC0000000000000000000004; buildPhases = (CC0000000000000000000005); buildRules = (); dependencies = (CC0000000000000000000006); name = GalleryUITests; productName = GalleryUITests; productReference = CC0000000000000000000003; productType = "com.apple.product-type.bundle.ui-testing"; };
+CC0000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryUITests.swift; sourceTree = "<group>"; };
+CC0000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = GalleryUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+CC0000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (CC0000000000000000000007,CC0000000000000000000008); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+CC0000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (CC0000000000000000000009); runOnlyForDeploymentPostprocessing = 0; };
+CC0000000000000000000006 = {isa = PBXTargetDependency; target = 100000000000000000000005; targetProxy = CC000000000000000000000A; };
+CC0000000000000000000009 = {isa = PBXBuildFile; fileRef = CC0000000000000000000002; };
+CC000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 100000000000000000000005; remoteInfo = LuminaTransfer; };
+"""
+for n,config in enumerate(['Debug','Release'],7):
+ extra+=f'CC000000000000000000000{n} = {{isa = XCBuildConfiguration; name = {config}; buildSettings = {{GENERATE_INFOPLIST_FILE = YES; TEST_TARGET_NAME = LuminaTransfer; PRODUCT_BUNDLE_IDENTIFIER = "{bundle}.GalleryUITests"; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = "1,2"; SWIFT_VERSION = 5.0; }}; }};\n'
+assert s.count('CC0000000000000000000001,1000') == 1
+(pr/'project.pbxproj').write_text(s.replace('objects = {','objects = {'+extra))
+d=pr/'xcshareddata/xcschemes'
+d.mkdir(exist_ok=True,parents=True)
+ref='<BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="CC0000000000000000000001" BuildableName="GalleryUITests.xctest" BlueprintName="GalleryUITests" ReferencedContainer="container:LuminaTransfer.xcodeproj"/>'
+(d/'GalleryRegression.xcscheme').write_text(f'''<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="1600" version="1.7">
+<BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES"><BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="YES">{ref}</BuildActionEntry></BuildActionEntries></BuildAction>
+<TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES"><Testables><TestableReference skipped="NO" parallelizable="NO">{ref}</TestableReference></Testables></TestAction>
+</Scheme>''')

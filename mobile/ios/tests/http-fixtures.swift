@@ -1,0 +1,157 @@
+import Foundation
+
+enum GalleryHTTPFixture {
+    static func run() async throws {
+        let args = CommandLine.arguments
+        guard args.count == 4, let url = URL(string: args[2]), url.scheme == "http",
+              url.host == "127.0.0.1", url.port != nil else { throw GalleryError.invalid }
+        let legacy = args[3] == "legacy"
+        let session = GallerySession(origin: url, displayName: "Synthetic", cookie: "synthetic=1",
+                                     proof: "fixture", expires: .distantFuture, scope: UUID())
+        let api = GalleryAPI(session: session)
+        if let size = Int(args[3]) {
+            try await timeline(api, size: size)
+            return
+        }
+        let all = SelectionSpan(.all, start: .now, end: .now)
+        for order in WallOrder.allCases {
+            var index = try await api.wallCatalog(order: order, anchor: 700)
+            precondition(index.total == 1530 && (index.legacy != nil) == legacy)
+            index.loaded = index.near(index.anchor)
+            var items = try await api.window(index, range: index.loaded)
+            precondition(items.contains { $0.id == 700 })
+            for newer in [true, false] {
+                while newer ? index.loaded.lowerBound > 0 : index.loaded.upperBound < index.total {
+                    let range = index.page(newer: newer)
+                    precondition(!range.isEmpty && range.count <= 256)
+                    let batch = try await api.window(index, range: range)
+                    items = newer ? batch + items : items + batch
+                    index.loaded = min(range.lowerBound, index.loaded.lowerBound)..<max(range.upperBound, index.loaded.upperBound)
+                }
+            }
+            precondition(Set(items.map(\.id)) == Set(1...1530) && items.count == 1530)
+            let feed = WallFeed.build(items.map { GalleryItem(local: nil, remote: $0) }, order: index.order,
+                                      phone: false, records: [:], catalog: index)
+            precondition(feed.stops.allSatisfy { $0.missing == 0 } && feed.items.count == 1530)
+            let catalog = try await api.wallCatalog(order: order, anchor: nil, favorites: true)
+            let first = try await api.window(catalog, range: catalog.near(0))
+            precondition(first.count == 256 && catalog.total == 510)
+            let favorites = try await api.complete(catalog, span: all) { _, _ in }
+            precondition(first.map(\.id) == favorites.prefix(256).map(\.id))
+            precondition(favorites.count == 510 && favorites.allSatisfy { $0.id % 3 == 0 && $0.isFavorite })
+            print("HTTP \(order.rawValue), legacy=\(legacy): both directions, first 256 and all 510 favorites passed")
+        }
+        if !legacy { try await familyAndEdits(api) }
+    }
+
+    static func timeline(_ api: GalleryAPI, size: Int) async throws {
+        let clock = ContinuousClock()
+        func milliseconds(since time: ContinuousClock.Instant) -> Double {
+            let duration = time.duration(to: clock.now).components
+            return Double(duration.seconds) * 1000 + Double(duration.attoseconds) / 1e15
+        }
+        let middle = size / 2
+        let indexStart = clock.now
+        var catalog = try await api.wallCatalog(order: .capture, anchor: middle)
+        precondition(catalog.total == size && catalog.anchor == middle - 1)
+        let summary = milliseconds(since: indexStart)
+        var samples = [Double]()
+        for offset in [middle-1,0,size-1] + (1...10).map({ size * $0 / 11 }) {
+            let start = clock.now
+            let range = catalog.near(offset)
+            let rows = try await api.window(catalog, range: range)
+            catalog.loaded = range
+            let feed = WallFeed.build(rows.map { GalleryItem(local: nil, remote: $0) }, order: .capture,
+                                      phone: false, records: [:], catalog: catalog)
+            samples.append(milliseconds(since: start))
+            precondition(rows.map(\.id) == range.map { $0 + 1 })
+            precondition(feed.items.count == 256 && feed.items.contains { $0.remote?.id == offset + 1 })
+        }
+        let start = clock.now
+        let favorites = try await api.wallCatalog(order: .capture, anchor: nil, favorites: true)
+        let items = try await api.window(favorites, range: favorites.near(0))
+        let firstFavorite = milliseconds(since: start)
+        precondition(favorites.total == size / 10 && items.map(\.id) == (1...256).map { $0 * 10 })
+        let elapsed = [summary, samples[0], samples.sorted()[samples.count / 2], samples.max()!, firstFavorite]
+        let formatted = elapsed.map { String(format: "%.1f", $0) }.joined(separator: ", ")
+        print("HTTP \(size) rows · ms [index, first jump, 13 jumps median/max, favorite index and first 256]: \(formatted)")
+    }
+
+    static func familyAndEdits(_ api: GalleryAPI) async throws {
+        struct Allowed: Decodable { let ids: [Int] }
+        let query = PhotoQuery("去年在杭州拍摄的家庭合照", today: Date(timeIntervalSince1970: 1_812_000_000))
+        let allowed: Allowed = try await api.get("mobile/search-conditions", query.conditions.remote)
+        let matches = try await api.selection(query.filter)
+        let ids = matches.ids.filter(Set(allowed.ids).contains)
+        precondition(Set(ids) == [1, 2])
+        let page = GalleryPage(ids: ids, filter: query.filter)
+        let photos = try await api.complete(page) { _, _ in }
+        precondition(photos.first { $0.id == 1 }?.searchTags == ["旅行/西湖"])
+        precondition(photos.allSatisfy { $0.sourceVersion?.count == 64 && !$0.isFavorite })
+        let originalPages = try await api.checkMetadataTargets(photos)
+        precondition(originalPages?.count == 1)
+        try await api.favorite(photos, value: true)
+        var stale = photos
+        stale[0].sourceVersion = String(repeating: "0", count: 64)
+        do {
+            try await api.favorite(stale, value: false)
+            preconditionFailure("stale batch accepted")
+        } catch { precondition((error as NSError).code == 409) }
+        do {
+            try await api.batchDate(BatchDatePayload(mediaIds: ids, mode: "keep", locationName: .some("应被拒绝"),
+                                                     expectedEditPages: originalPages))
+            preconditionFailure("stale metadata accepted")
+        } catch { precondition((error as NSError).code == 409) }
+        let pages = try await api.checkMetadataTargets(photos)
+        try await api.batchDate(BatchDatePayload(mediaIds: ids, mode: "keep", locationName: .some("西湖"),
+                                                expectedEditPages: pages))
+        let updated = try await api.complete(page) { _, _ in }
+        precondition(updated.allSatisfy { $0.isFavorite && $0.locationName == "西湖" })
+        precondition(updated.map(\.takenAtTs) == photos.map(\.takenAtTs))
+        let range = GalleryPage(ids: Array((10...522).reversed()), filter: [:])
+        let album = try await api.complete(range) { _, _ in }
+        let firstCheck = try await api.checkMetadataTargets(album)
+        precondition(firstCheck?.count == 3)
+        try await api.batchAlbum("1", mediaIds: range.ids, removing: false, expectedEditPages: firstCheck)
+        let membership = try await api.selection(["albumId": "1"])
+        precondition(Set(membership.ids) == Set(range.ids))
+        let nextCheck = try await api.checkMetadataTargets(album)
+        try await api.batchTag(range.ids, tagPath: "三页", expectedEditPages: nextCheck)
+        let tagged = try await api.complete(range) { _, _ in }
+        precondition(tagged.count == 513 && tagged.allSatisfy { $0.searchTags == ["三页"] })
+        let rateCheck = try await api.checkMetadataTargets(album)
+        try await api.batchRate(range.ids, rating: 4, expectedEditPages: rateCheck)
+        let finalCheck = try await api.checkMetadataTargets(album)
+        try await api.batchAlbum("1", mediaIds: range.ids, removing: true, expectedEditPages: finalCheck)
+        let empty = try await api.selection(["albumId": "1"])
+        precondition(empty.ids.isEmpty)
+        print("HTTP 513 items over three pages: add to album, tag, rate and remove membership passed")
+        let years: FamilyYears = try await api.get("family/1/years")
+        let groups = try years.validated()
+        precondition(groups.count == 1 && groups.first?.year == 2026 && Set(groups[0].ids) == [1, 2, 3])
+        let path = "family/1/picks"
+        let initial: FamilyBallot = try await api.get(path)
+        let deadline = FamilyBallot.Deadline(closes: initial.now + 120_000, previous: 0)
+        _ = try await api.mutate(path + "/deadline", deadline)
+        let started: FamilyBallot = try await api.get(path)
+        guard let poll = started.poll else { throw GalleryError.invalid }
+        _ = try await api.mutate(path + "/vote", FamilyBallot.Vote(poll: poll.id, mediaId: 2, selected: true))
+        let voted: FamilyBallot = try await api.get(path)
+        precondition(voted.leaders == [2] && voted.participants == 1)
+        for kind in FamilyBallot.Kind.allCases {
+            var project = voted.project(kind, album: "西湖")
+            precondition(project.ids == [2])
+            project.ids.append(1)
+            _ = try await api.mutate(path + "/project", project)
+            do {
+                _ = try await api.mutate(path + "/project", project)
+                preconditionFailure("stale project accepted")
+            } catch { precondition((error as NSError).code == 409) }
+            let saved: FamilyBallot = try await api.get(path)
+            project.version = 1
+            precondition(saved.project(kind, album: "西湖") == project)
+            if kind == .movie { _ = try project.movie(photos) }
+        }
+        print("HTTP Chinese search, tags, batch favorite, location, family votes, yearly groups and conflict checks passed")
+    }
+}
