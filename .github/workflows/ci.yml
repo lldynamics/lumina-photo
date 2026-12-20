@@ -47,6 +47,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y attr dosfstools desktop-file-utils libheif-examples libraw-bin
 
+      - name: Test mobile NAS receiver
+        run: node --test mobile/nas/server.test.mjs
+
+      - name: Check Swift 6 policies, release flow and iOS targets
+        if: matrix.os == 'macos-latest' && matrix.node == '24'
+        run: |
+          bash mobile/ios/tests/run-space-release.sh
+          bash mobile/ios/tests/run-resource-policy.sh
+
       - name: Run server & web tests
         run: npm test
 
