@@ -4,6 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { setTimeout as realDelay } from 'node:timers/promises';
+import Fastify from 'fastify';
+import { registerBackupRoutes } from '../src/routes/backup.js';
 import sharp from 'sharp';
 import {
   createConfig,
@@ -499,6 +502,34 @@ test('POST /api/import/check-duplicates skips verified duplicates while preventi
   });
   assert.equal(afterDrift.statusCode, 200);
   assert.deepEqual(afterDrift.json().duplicates, []);
+});
+
+test('hourly backup uses the last archive timestamp even when startup is out of phase', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'lumina-backup-clock-'));
+  const cfg = createConfig({dataDir:root,autoBackupIntervalHours:1});
+  ensureDataDirs(cfg);
+  const db = openDatabase(cfg.dbPath);
+  initSchema(db);
+  const app = Fastify();
+  t.after(async () => { await app.close(); db.close(); await fs.rm(root,{recursive:true,force:true}); });
+  const last = path.join(cfg.backupsDir,AUTO_BACKUP_PREFIX+'-previous.zip');
+  await fs.writeFile(last,'previous');
+  const stamp = Math.floor(Date.now()/1000)*1000 - 57*60000;
+  await fs.utimes(last,new Date(stamp),new Date(stamp));
+  const archives = async () => (await fs.readdir(cfg.backupsDir)).filter(f=>f.endsWith('.zip'));
+  t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:stamp+57*60000});
+  registerBackupRoutes(app,cfg,db);
+  await app.ready();
+  t.mock.timers.tick(60000);
+  for (let i=0; i<100 && (await app.inject('/api/backup/progress')).json().active; i++) await realDelay(10);
+  t.mock.timers.tick(119999);
+  assert.equal((await archives()).length,1);
+  t.mock.timers.tick(1);
+  for (let i=0; i<500 && (await archives()).length < 2; i++) await realDelay(10);
+  assert.equal((await archives()).length,2);
+  await app.close();
+  t.mock.timers.tick(3600_000);
+  assert.equal((await archives()).length,2);
 });
 
 test('NAS scheduled auto-backup prunes only old auto-backups while preserving manual snapshots, and POST /api/system/clear-cache safely clears regenerable caches', async (t) => {

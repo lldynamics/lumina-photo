@@ -95,11 +95,12 @@ export function restorePeopleAndFaces(
   touchedMediaIds: Set<number>,
   plan: ReturnType<typeof planPeople>,
   splitPeople = false,
+  faceOrigins: RowRecord[] = [],
 ) {
   const oldPersonToLivePerson = new Map<number, number>(plan.resolvedOldToLive);
   let restoredPeople = 0;
   let restoredFaces = 0;
-  if (backupPeople.length === 0 || backupFaces.length === 0) {
+  if (backupFaces.length === 0 && faceOrigins.length === 0) {
     return { oldPersonToLivePerson, restoredPeople, restoredFaces };
   }
 
@@ -122,6 +123,7 @@ export function restorePeopleAndFaces(
   const updatedLivePeople = new Set<number>();
   const restoredFaceMedia = new Set<number>();
   const incompleteFaceMedia = new Set<number>();
+  const reboundFaces = new Map<number, { id: number; media: number }>();
 
   const getOrCreatePerson = (oldPid: number, meta: { name: string | null; isHidden: number }, existingPid: number | bigint | null) => {
     let targetLivePid = oldPersonToLivePerson.get(oldPid) ?? null;
@@ -161,6 +163,7 @@ export function restorePeopleAndFaces(
     if (matchedLiveFace) {
       targetLivePid = getOrCreatePerson(oldPid, bpMeta, split ? null : matchedLiveFace.person_id);
       updFacePerson.run(targetLivePid, toNumber(matchedLiveFace.id));
+      if (faceOrigins.length) reboundFaces.set(toNumber(bf.id), { id: toNumber(matchedLiveFace.id), media: liveMediaId });
     } else if (
       isFiniteEmbedding(bf.embedding) &&
       Number.isFinite(bx) &&
@@ -187,6 +190,7 @@ export function restorePeopleAndFaces(
         nowIso,
       );
       const newFaceId = toNumber(faceIns.lastInsertRowid);
+      if (faceOrigins.length) reboundFaces.set(toNumber(bf.id), { id: newFaceId, media: liveMediaId });
       updPersonCover.run(newFaceId, targetLivePid);
     } else {
       incompleteFaceMedia.add(liveMediaId);
@@ -201,6 +205,50 @@ export function restorePeopleAndFaces(
       restoredPeople++;
     }
     if (bpMeta.name) touchedMediaIds.add(liveMediaId);
+  }
+
+  // A clipped face points at its newly matched live face. A fully cropped
+  // face needs a private key until revert allocates a fresh media_faces ID.
+  if (faceOrigins.length) {
+    const remember = db.prepare(`INSERT INTO edit_face_origins
+      (media_id,face_id,box_x,box_y,box_w,box_h,person_id,confidence,embedding,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`);
+    let archivedKey = -1;
+    for (const origin of faceOrigins) {
+      const mediaId = oldToLiveMediaId.get(toNumber(origin.media_id));
+      const [x, y, w, h] = [origin.box_x, origin.box_y, origin.box_w, origin.box_h].map(Number);
+      if (!mediaId || ![x, y, w, h].every(Number.isFinite) || x < 0 || y < 0 || x > 1 || y > 1 ||
+          w <= 0 || h <= 0 || w > 1 || h > 1) continue;
+      if (origin.embedding == null) {
+        const active = reboundFaces.get(toNumber(origin.face_id));
+        if (active?.media === mediaId) remember.run(mediaId, active.id, x, y, w, h, null, null, null, null);
+        continue;
+      }
+      if (!isFiniteEmbedding(origin.embedding)) continue;
+      let pid: number | null = null;
+      if (origin.person_id != null) {
+        const oldPid = toNumber(origin.person_id);
+        const meta = backupPersonById.get(oldPid);
+        if (!meta || (!splitPeople && plan.conflictingPeople.has(oldPid))) continue;
+        pid = getOrCreatePerson(oldPid, meta, null);
+        if (!updatedLivePeople.has(pid)) {
+          updPerson.run(meta.name, meta.isHidden, nowIso, pid);
+          updatedLivePeople.add(pid);
+          restoredPeople++;
+        }
+      }
+      const confidence = Number(origin.confidence);
+      remember.run(mediaId, archivedKey--, x, y, w, h, pid, Number.isFinite(confidence) ? confidence : 0,
+        origin.embedding, nowIso);
+    }
+  }
+
+  // A name change affects search results for all existing photos of the
+  // person, including photos added after the backup was made.
+  if (updatedLivePeople.size) {
+    const rows = db.prepare('SELECT DISTINCT media_id FROM media_faces WHERE person_id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify([...updatedLivePeople]));
+    for (const row of rows) touchedMediaIds.add(toNumber(row.media_id));
   }
 
   const markFacesDone = db.prepare(`

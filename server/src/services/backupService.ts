@@ -32,7 +32,7 @@ import { extractMediaMetadata } from '../media/metadata.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
 import type { ScanManager } from '../media/scanner.js';
 import type { BackupArchiveItem, BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../types.js';
-import { planOriginalRestore } from './restoreOriginals.js';
+import { planOriginalRestore, restoreEditGeometry } from './restoreOriginals.js';
 import { extractZipEntryToFile, restorableSize } from './zipExtractor.js';
 
 export const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]+\.zip$/;
@@ -76,7 +76,7 @@ export async function runScheduledAutoBackup(
   cfg: AppConfig,
   db: DatabaseSync,
   opts: { signal?: AbortSignal; force?: boolean; onProgress?: (progress: BackupProgress) => void } = {},
-): Promise<{ created: BackupArchiveItem | null; pruned: string[] }> {
+): Promise<{ created: BackupArchiveItem | null; pruned: string[]; nextDueAt?: number }> {
   if (await diskSpace(cfg).check() === 'blocked') {
     return { created: null, pruned: [] };
   }
@@ -85,7 +85,7 @@ export async function runScheduledAutoBackup(
     const intervalMs = cfg.autoBackupIntervalHours * 3600_000;
     if (newest !== null && Date.now() - newest < intervalMs) {
       const pruned = await pruneAutoBackupArchives(cfg.backupsDir, cfg.autoBackupKeep);
-      return { created: null, pruned };
+      return { created: null, pruned, nextDueAt: Math.ceil(newest + intervalMs) };
     }
   }
   const created = await createBackupArchive(cfg, db, AUTO_BACKUP_PREFIX, {
@@ -93,7 +93,7 @@ export async function runScheduledAutoBackup(
     onProgress: opts.onProgress,
   });
   const pruned = await pruneAutoBackupArchives(cfg.backupsDir, cfg.autoBackupKeep);
-  return { created, pruned };
+  return { created, pruned, nextDueAt: Date.parse(created.createdAt) + cfg.autoBackupIntervalHours * 3600_000 };
 }
 
 async function listBackupArchives(cfg: AppConfig): Promise<BackupArchiveItem[]> {
@@ -431,11 +431,15 @@ function applyLiveSplitPlans(
   const insertedMotions = new Map<number, number>();
   for (const plan of splitPlans.values()) {
     const { info, motion, photoRevision, movieRevision, motionRelPath } = plan;
+    const photoStat = fs.lstatSync(resolveSafeMediaPath(info.rootPath, info.relPath), { bigint: true, throwIfNoEntry: false });
+    const movieStat = fs.lstatSync(resolveSafeMediaPath(info.rootPath, motionRelPath), { bigint: true, throwIfNoEntry: false });
     if (
       oldToLiveMediaId.get(plan.oldId) !== info.id ||
       !rootAvailable(info.rootPath, info.rootIdentity) ||
-      fileRevision(fs.lstatSync(resolveSafeMediaPath(info.rootPath, info.relPath), { bigint: true })) !== photoRevision ||
-      fileRevision(fs.lstatSync(resolveSafeMediaPath(info.rootPath, motionRelPath), { bigint: true })) !== movieRevision ||
+      !photoStat ||
+      !movieStat ||
+      fileRevision(photoStat) !== photoRevision ||
+      fileRevision(movieStat) !== movieRevision ||
       findByPath.get(info.libraryId, motionRelPath) ||
       !updateIndexedLiveSplit(db, info)
     ) {
@@ -667,11 +671,12 @@ function restoreFolderCoversAndExclusions(
     ORDER BY (lock_passcode_hash IS NOT NULL) DESC, folder_path ASC
     LIMIT 1
   `);
-  const updFpExcluded = db.prepare('UPDATE folder_privacy SET is_excluded = 1, updated_at = ? WHERE library_id = ? AND folder_path = ?');
+  // A view-only preference in a backup must never weaken a live global exclusion.
   const insFp = db.prepare(`
     INSERT INTO folder_privacy (library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at)
-    VALUES (?, ?, 1, NULL, NULL, ?)
-    ON CONFLICT(library_id, folder_path) DO UPDATE SET is_excluded = 1, updated_at = excluded.updated_at
+    VALUES (?, ?, ?, NULL, NULL, ?)
+    ON CONFLICT(library_id, folder_path) DO UPDATE SET is_excluded = excluded.is_excluded, updated_at = excluded.updated_at
+    WHERE folder_privacy.is_excluded != 1
   `);
   for (const fp of backupExcludedFolders) {
     const libId = libraryMap.get(toNumber(fp.library_id));
@@ -684,12 +689,9 @@ function restoreFolderCoversAndExclusions(
     }
     if (isLibraryCaseInsensitive(db, libId)) {
       const existingFolded = findFoldedFp.get(libId, cleanFp) as { folder_path: string } | undefined;
-      if (existingFolded) {
-        updFpExcluded.run(nowIso, libId, existingFolded.folder_path);
-        continue;
-      }
+      if (existingFolded) cleanFp = existingFolded.folder_path;
     }
-    insFp.run(libId, cleanFp, nowIso);
+    insFp.run(libId, cleanFp, toNumber(fp.is_excluded), nowIso);
   }
 }
 
@@ -796,6 +798,7 @@ export async function restoreFromBackupZipFile(
     preview?: boolean;
     planId?: string;
     splitPeople?: boolean;
+    assertAllowed?: () => void;
     signal?: AbortSignal;
     onProgress?: (progress: BackupProgress) => void;
   } = {},
@@ -832,9 +835,11 @@ export async function restoreFromBackupZipFile(
     }
 
     options.signal?.throwIfAborted();
-    // Stop background AI tasks before mutating catalog/people/faces during restore
+    options.assertAllowed?.();
     const sourceDb = backupDb;
     const runMerge = async (): Promise<BackupRestoreResult> => {
+    options.signal?.throwIfAborted();
+    options.assertAllowed?.();
     // Separate commits and writes made through this connection both matter.
     const revision = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version");
     const before = revision.get()!;
@@ -878,7 +883,7 @@ export async function restoreFromBackupZipFile(
       sourceDb,
       tables,
       'folder_privacy',
-      'SELECT library_id, folder_path FROM folder_privacy WHERE is_excluded = 1',
+      'SELECT library_id, folder_path, is_excluded FROM folder_privacy WHERE is_excluded IN (1, 2)',
     );
     const backupAiStates = readOptionalTable(
       sourceDb,
@@ -944,7 +949,10 @@ export async function restoreFromBackupZipFile(
     let restoredFaces = 0;
     const touchedMediaIds = new Set<number>();
 
+    options.signal?.throwIfAborted();
+    options.assertAllowed?.();
     if (!options.preview) withTransaction(db, () => {
+      options.assertAllowed?.();
       const now = revision.get()!;
       if (before.local !== now.local || before.external !== now.external) {
         throw new MergeConflict('合并期间图库发生变化，已停止合并并保留最新修改。请等待扫描和编辑结束后重试。');
@@ -977,7 +985,11 @@ export async function restoreFromBackupZipFile(
         if (ocrText) touchedMediaIds.add(liveMediaId);
       }
 
-      const peopleRes = restorePeopleAndFaces(db, backupPeople, backupFaces, oldToLiveMediaId, nowIso, touchedMediaIds, peoplePlan, options.splitPeople);
+      const faceOrigins = originals.geometryTargets.length ? restoreEditGeometry(db, originals.geometryTargets, oldToLiveMediaId,
+        readOptionalTable(sourceDb, tables, 'edit_geometry', 'SELECT * FROM edit_geometry'),
+        readOptionalTable(sourceDb, tables, 'edit_face_origins', 'SELECT * FROM edit_face_origins')) : [];
+      const peopleRes = restorePeopleAndFaces(db, backupPeople, backupFaces, oldToLiveMediaId, nowIso, touchedMediaIds,
+        peoplePlan, options.splitPeople, faceOrigins);
       restoredPeople = peopleRes.restoredPeople;
       restoredFaces = peopleRes.restoredFaces;
 
@@ -1022,13 +1034,13 @@ export async function restoreFromBackupZipFile(
       restoredSmartAlbums,
       restoredPeople,
       restoredFaces,
-      skippedFaces: backupFaces.filter((face) => face.person_id !== null).length - restoredFaces,
+      skippedFaces: options.preview ? 0 : backupFaces.filter((face) => face.person_id !== null).length - restoredFaces,
       safetyBackupFilename: safetyBackup?.filename ?? '',
     };
     };
     // Both requests must see a stable catalog. Background thumbnail or AI
     // commits during preview would otherwise invalidate a freshly built plan.
-    const merge = () => scanner ? scanner.withThumbnailsPaused(runMerge) : runMerge();
+    const merge = () => scanner ? scanner.withThumbnailsPaused(runMerge, options.signal) : runMerge();
     return ai ? await ai.withTasksPaused(merge, options.signal) : await merge();
   } finally {
     try { backupDb?.close(); } catch { /* ignore */ }
