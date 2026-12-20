@@ -230,6 +230,43 @@ enum GalleryFixtures {
         precondition(group.estimate(keeping: second.id, records: [first.id: score]).bytes == 12)
         choices.queue(first, in: group)
         choices.prune([second])
+        try await MainActor.run {
+            let dir = URL.temporaryDirectory.appending(path: "review-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let file = dir.appending(path: "LocalReviewChoices.json")
+            let book = ReviewBook(directory: dir)
+            book.updateAccess([first, second], limited: false)
+            book.edit { saved in
+                saved.choose(second, in: group)
+                saved.queue(first, in: group)
+            }
+            let before = try Data(contentsOf: file)
+            book.suspend()
+            book.edit { $0 = ReviewDecisions() }
+            let after = try Data(contentsOf: file)
+            precondition(before == after && book.choices.pending.isEmpty && !book.canUndo)
+            book.updateAccess([second], limited: true)
+            precondition(book.choices.pending.isEmpty)
+            book.edit { $0.ignore(second, in: .large) }
+            let reopened = ReviewBook(directory: dir)
+            reopened.updateAccess([first, second], limited: false)
+            precondition(reopened.choices.pending[first.id] == first.modified && first.modified != nil)
+            precondition(reopened.choices.keeper(group)?.id == second.id)
+            precondition(reopened.choices.ignoredSuggestions?.count == 1)
+            reopened.edit { $0.pending[first.id] = nil }
+            precondition(reopened.choices.pending.isEmpty && reopened.canUndo)
+            reopened.undo([first, second])
+            precondition(reopened.choices.pending[first.id] == first.modified)
+            let invalid = Data("preserve this".utf8)
+            try invalid.write(to: file, options: .atomic)
+            let damaged = ReviewBook(directory: dir)
+            damaged.updateAccess([first], limited: true)
+            damaged.suspend()
+            damaged.edit { $0.ignore(first, in: .large) }
+            let kept = try Data(contentsOf: file)
+            precondition(kept == invalid && damaged.issue != nil)
+            print("Review decisions: loss of access, limited edits, restored choices, undo and unreadable files preserved")
+        }
         precondition(choices.pending.isEmpty)
         choices.dismiss(group)
         precondition(choices.hidden.contains(ReviewSet(kind: group.kind, photos: group.photos.reversed()).id))

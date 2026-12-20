@@ -277,9 +277,10 @@ final class GalleryStore {
             .prefix(24).map(StudioReference.init)
         guard !refs.isEmpty else { return }
         let values = Array(refs)
+        let screenshots = items.prefix(24).compactMap { $0.local?.screenshot == true ? $0.local?.id : nil }
         Task {
             do {
-                try await StudioArchive.shared.record(values, editing: editing, scope: scope)
+                try await StudioArchive.shared.record(values, editing: editing, scope: scope, screenshots: screenshots)
                 if scope == visibleScope { studioGeneration += 1 }
             } catch { if scope == visibleScope { studioIssue = "暂时无法保存最近记录。" } }
         }
@@ -467,7 +468,7 @@ final class GalleryStore {
             ThumbnailMemoryCache.shared.clearAll()
             analysis.stop(pause: false)
             intelligence.revokeLocal()
-            review.clear()
+            review.suspend()
             localGeneration += 1
             localReady = true
             matchTask?.cancel()
@@ -512,7 +513,7 @@ final class GalleryStore {
         localGeneration += 1
         local = snapshot.photos
         localAlbums = snapshot.albums
-        review.prune(snapshot.photos)
+        review.updateAccess(snapshot.photos, limited: status == .limited)
         let generation = localGeneration
         Task {
             guard generation == localGeneration, canRead else { return }

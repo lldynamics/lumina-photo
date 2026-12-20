@@ -69,3 +69,77 @@ struct SpaceAdvice: Identifiable, Sendable {
         }
     }
 }
+
+enum OrganizationCategory: String, CaseIterable, Sendable, Identifiable {
+    case blurry = "可能模糊", screenshots = "长期未使用截图", large = "超大视频"
+    case unfiled = "未归入相册", unverified = "尚未独立备份"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .blurry: "camera.aperture"
+        case .screenshots: "rectangle.dashed"
+        case .large: "video"
+        case .unfiled: "rectangle.stack.badge.plus"
+        case .unverified: "externaldrive.badge.exclamationmark"
+        }
+    }
+    var explanation: String {
+        switch self {
+        case .blurry: "根据已完成的本机清晰度分析推荐。请先放大检查。"
+        case .screenshots: "截取和修改已满 180 天，排除收藏、已入册和应用内的近期使用记录。未开启历史或未记录的使用无法判断。"
+        case .large: "已知原件大小至少 1 GB，包含收藏。未知大小的项目需完成本机分析。"
+        case .unfiled: "不在可访问的普通相册中。系统分类和微信来源相册不计入。"
+        case .unverified: "缺少有效的独立备份回执，可能是仅本机照片。请先核验备份。"
+        }
+    }
+    func key(_ photo: LocalPhoto) -> String { rawValue + "|" + photo.id }
+}
+
+struct OrganizationReport: Sendable {
+    var groups: [String:[ReviewSet]] = [:]
+    var entries: [OrganizationCategory:[LocalPhoto]] = [:]
+    var unknownVideos = 0
+    var unanalyzed = 0
+
+    static func make(_ photos: [LocalPhoto], records: [String:PhotoInsight], groups: [ReviewSet],
+                     membership: AlbumMembership?, history: StudioHistory, choices: ReviewDecisions,
+                     now: Date = Date()) throws -> Self {
+        var report = Self()
+        let cutoff = now.addingTimeInterval(-180 * 86400)
+        let recent = Set((history.viewed + history.edited).compactMap(\.local))
+        let visible = Dictionary(photos.map { ($0.id, $0) }, uniquingKeysWith: { a,_ in a })
+        for group in groups where !choices.hidden.contains(group.id) {
+            try Task.checkCancellation()
+            guard group.photos.count > 1, group.photos.allSatisfy({ photo in
+                guard let value = visible[photo.id] else { return false }
+                return photo.modified != nil && value.modified == photo.modified
+            }) else { continue }
+            report.groups[group.kind, default: []].append(group)
+        }
+        for (i, photo) in photos.enumerated() {
+            if i.isMultiple(of: 128) { try Task.checkCancellation() }
+            func append(_ category: OrganizationCategory) {
+                if let modified = photo.modified, choices.ignoredSuggestions?[category.key(photo)] == modified { return }
+                report.entries[category, default: []].append(photo)
+            }
+            let info = records[photo.id].flatMap { photo.modified != nil && $0.modified == photo.modified ? $0 : nil }
+            if photo.video {
+                let bytes = max(info?.bytes ?? 0, photo.originalBytes ?? 0)
+                if bytes >= 1_000_000_000 { append(.large) }
+                if bytes == 0 { report.unknownVideos += 1 }
+            } else if let info {
+                if info.problems.contains("模糊") { append(.blurry) }
+            } else { report.unanalyzed += 1 }
+            if let membership, !membership.filed.contains(photo.id) {
+                append(.unfiled)
+                if photo.screenshot, !photo.favorite, photo.date != .distantPast, photo.date <= cutoff,
+                   (photo.modified ?? .infinity) <= cutoff.timeIntervalSince1970,
+                   !recent.contains(photo.id), (history.screenshotActivity?[photo.id] ?? .distantPast) <= cutoff {
+                    append(.screenshots)
+                }
+            }
+            if !photo.backed || photo.ingestFailed { append(.unverified) }
+        }
+        return report
+    }
+}

@@ -27,6 +27,15 @@ struct StudioReference: Hashable, Codable, Sendable {
 struct StudioHistory: Codable, Sendable {
     var viewed = [StudioReference]()
     var edited = [StudioReference]()
+    var screenshotActivity: [String:Date]?
+
+    mutating func noteScreenshots(_ ids: [String], now: Date = Date()) {
+        guard !ids.isEmpty else { return }
+        let limit = now.addingTimeInterval(-180 * 86400)
+        var saved = (screenshotActivity ?? [:]).filter { $0.value >= limit }
+        for id in ids { saved[id] = now }
+        screenshotActivity = saved
+    }
 
     mutating func add(_ items: [StudioReference], editing: Bool) {
         var seen = Set<StudioReference>()
@@ -242,9 +251,10 @@ actor StudioArchive {
         return try JSONDecoder().decode(StudioHistory.self, from: Data(contentsOf: url))
     }
 
-    func record(_ refs: [StudioReference], editing: Bool, scope: UUID?) throws {
+    func record(_ refs: [StudioReference], editing: Bool, scope: UUID?, screenshots: [String] = []) throws {
         var recent = try history(scope)
         recent.add(refs, editing: editing)
+        recent.noteScreenshots(screenshots)
         let dir = folder(scope)
         try prepare(dir)
         try JSONEncoder().encode(recent).write(to: dir.appending(path: "history.json"), options: [.atomic, .completeFileProtection])

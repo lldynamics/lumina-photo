@@ -3,6 +3,7 @@ import Foundation
 enum FourthRound {
     static func run() async throws {
         try edits()
+        try organization()
         advice()
         search()
         try await familyPaging()
@@ -142,6 +143,42 @@ enum FourthRound {
         precondition(PhotoQuery("0.5GB 以上").conditions.minimumBytes == 500_000_000)
         print("All six Chinese search examples, missing metadata, mixed sources, calendar and size boundaries passed")
         print("Combined search: family and group, city, dates, album membership, backups, chips and smart rules passed")
+    }
+
+    static func organization() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = now.addingTimeInterval(-181 * 86400)
+        let photos = (0..<8).map { i in
+            LocalPhoto(id:"s\(i)", date:old, modified:old.timeIntervalSince1970, video:i == 3, live:false,
+                       duration:0, favorite:i == 4, backed:i != 5, screenshot:i != 3,
+                       originalBytes:i == 3 ? 1_000_000_000 : 1_000)
+        }
+        var history = StudioHistory()
+        history.noteScreenshots(["s2"], now: now)
+        let duplicate = ReviewSet(kind:"完全重复", photos:[photos[0],photos[1]])
+        let similar = ReviewSet(kind:"相似", photos:[photos[4],photos[5]])
+        let records = ["s1":PhotoInsight(modified:old.timeIntervalSince1970, sharpness:1),
+                       "s4":PhotoInsight(modified:1, sharpness:0)]
+        let membership = AlbumMembership(filed:["s0"])
+        func make(_ state: ReviewDecisions) throws -> OrganizationReport {
+            try OrganizationReport.make(photos, records:records, groups:[duplicate,similar], membership:membership,
+                                        history:history, choices:state, now:now)
+        }
+        let first = try make(.init())
+        precondition(first.groups.count == 2 && first.entries[.unfiled]?.count == 7)
+        precondition(first.entries[.large]?.map(\.id) == ["s3"])
+        precondition(first.entries[.blurry]?.map(\.id) == ["s1"])
+        precondition(first.entries[.unverified]?.map(\.id) == ["s5"])
+        precondition(first.entries[.screenshots]?.map(\.id) == ["s1","s5","s6","s7"])
+        var state = try JSONDecoder().decode(ReviewDecisions.self, from:Data(#"{"picks":{},"hidden":[],"pending":{}}"#.utf8))
+        let before = state
+        state.ignore(photos[5], in:.screenshots)
+        state.dismiss(duplicate)
+        let after = try make(try JSONDecoder().decode(ReviewDecisions.self, from:JSONEncoder().encode(state)))
+        precondition(after.groups.count == 1 && after.entries[.screenshots]?.count == 3 && after.entries[.unverified]?.count == 1)
+        let restored = try make(before)
+        precondition(restored.groups.count == 2 && restored.entries[.screenshots]?.count == 4)
+        print("Organization: seven recommendation categories, recent screenshot activity, stale versions, ignore and undo passed")
     }
 
     static func advice() {

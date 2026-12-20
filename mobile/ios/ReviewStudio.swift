@@ -1,39 +1,5 @@
 import SwiftUI
 
-@MainActor @Observable final class ReviewBook {
-    private static let file = URL.applicationSupportDirectory.appending(path: "LocalReviewChoices.json")
-    var choices = ReviewDecisions()
-    var revision = 0
-    var issue: String?
-
-    init() {
-        if let data = try? Data(contentsOf: Self.file) {
-            do { choices = try JSONDecoder().decode(ReviewDecisions.self, from: data) }
-            catch { issue = "无法读取上次的复核列表。" }
-        }
-    }
-    func edit(_ update: (inout ReviewDecisions) -> Void) {
-        update(&choices)
-        revision += 1
-        do {
-            try FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
-            try JSONEncoder().encode(choices).write(to: Self.file, options: [.atomic, .completeFileProtection])
-            issue = nil
-        } catch { issue = "复核选择未写入设备，请检查存储空间。" }
-    }
-    func prune(_ photos: [LocalPhoto]) {
-        guard !choices.pending.isEmpty else { return }
-        edit { $0.prune(photos) }
-    }
-    func clear() {
-        choices = ReviewDecisions()
-        if FileManager.default.fileExists(atPath: Self.file.path) {
-            do { try FileManager.default.removeItem(at: Self.file) }
-            catch { issue = "无法清除复核记录。" }
-        }
-    }
-}
-
 struct ReviewRow: View {
     @Environment(GalleryStore.self) private var store
     let group: ReviewSet
@@ -84,11 +50,12 @@ struct ReviewStudio: View {
                     Text("保留这一项，其余原件合计约 " + formatByteSize(estimate.bytes) +
                          (estimate.unknown == 0 ? "" : "，另有 \(estimate.unknown) 项大小未知"))
                         .font(.footnote).foregroundStyle(.secondary)
-                    if group.kind == "相似" {
-                        Button("不是相似照片", systemImage: "eye.slash") {
-                            book.edit { $0.dismiss(group) }
-                            dismiss()
-                        }
+                    Button(group.kind == "相似" ? "不是相似照片" : "忽略此组建议", systemImage: "eye.slash") {
+                        book.edit { $0.dismiss(group) }
+                        if book.issue == nil { dismiss() }
+                    }
+                    if book.canUndo {
+                        Button("撤销上次整理标记", systemImage: "arrow.uturn.backward") { book.undo(store.local) }
                     }
                 } footer: { Text("仅标记建议，不会自动删除。实际释放的空间取决于本机原件和系统存储策略。") }
                 Section("逐项比较") {

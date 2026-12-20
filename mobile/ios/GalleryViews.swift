@@ -286,6 +286,7 @@ private struct PhotosHome: View {
     @State private var problem: String?
     @State private var retry = 0
     @State private var expandNotices = false
+    @State private var lowDeviceSpace = false
     @AppStorage("gallery.backup.filter") private var filter = BackupFilter.all
     @AppStorage("gallery.last.source") private var savedSource = "全部"
     @AppStorage("gallery.favoriteOnly") private var favorites = false
@@ -324,22 +325,24 @@ private struct PhotosHome: View {
 
     private var notices: [HomeNotice] {
         var list = [HomeNotice]()
+        if !work.failures.isEmpty || !work.failedReceiptIDs.isEmpty || !store.alerts.ingest.isEmpty {
+            list.append(.init(id: "backup", icon: "exclamationmark.icloud", text: "有备份任务失败 · 查看并重试", tint: .red))
+        }
+        if let status = work.serverStatus, SpaceWarning.nas(primary: status.primaryFreeBytes,
+                backup: status.backupMounted ? status.backupFreeBytes : nil, reserve: status.minFreeBytes) {
+            list.append(.init(id: "nasSpace", icon: "externaldrive.badge.exclamationmark", text: "备份目标空间已到预留值 · 查看存储", tint: .orange))
+        }
+        if lowDeviceSpace {
+            list.append(.init(id: "localSpace", icon: "internaldrive", text: "本机可用空间不足 1 GB · 查看建议", tint: .orange))
+        }
         if let problem { list.append(.init(id: "problem", icon: "exclamationmark.triangle", text: problem + " · 点按重试", tint: .orange)) }
-        if let message = store.message { list.append(.init(id: "message", icon: "arrow.clockwise", text: message, tint: .orange)) }
         if store.offline && choice.pagesNAS {
-            list.append(.init(id: "offline", icon: "wifi.slash", text: "离线 · 仅显示本机与已缓存的 NAS 项目", tint: .secondary))
+            list.append(.init(id: "message", icon: "wifi.slash", text: "NAS 离线 · 点按重新连接", tint: .orange))
+        } else if let message = store.message, !store.offline {
+            list.append(.init(id: "message", icon: "arrow.clockwise", text: message, tint: .orange))
         }
-        if store.newerCount > 0 && choice.pagesNAS {
-            list.append(.init(id: "newer", icon: "arrow.up.circle", text: "加载较新的 NAS 照片 · \(store.newerCount) 项", tint: .accentColor))
-        }
-        if store.downloads.outstanding > 0 {
-            list.append(.init(id: "downloads", icon: "arrow.down.circle", text: "下载任务 · \(store.downloads.outstanding)", tint: .accentColor))
-        }
-        if order != .capture {
-            list.append(.init(id: "order", icon: "arrow.up.arrow.down", text: "按\(order.label)排列", tint: .secondary))
-        }
-        if store.catalog?.legacy != nil && choice.pagesNAS {
-            list.append(.init(id: "legacy", icon: "clock", text: "当前 NAS 仅支持按拍摄时间浏览", tint: .secondary))
+        if store.downloads.jobs.contains(where: { $0.phase == .failed }) {
+            list.append(.init(id: "downloads", icon: "arrow.down.circle", text: "下载失败 · 查看任务", tint: .orange))
         }
         return list
     }
@@ -386,10 +389,16 @@ private struct PhotosHome: View {
             Button { Task { await refresh() } } label: {
                 Label(item.text, systemImage: item.icon).font(.caption.weight(.medium)).foregroundStyle(item.tint).lineLimit(1)
             }.buttonStyle(.plain)
-        case "newer":
-            Button { Task { await store.loadNewer() } } label: {
-                Label(item.text, systemImage: item.icon).font(.caption.weight(.medium)).foregroundStyle(item.tint).lineLimit(1)
-            }.buttonStyle(.plain).disabled(store.loadingRemote)
+        case "backup", "nasSpace":
+            Button {
+                if item.id == "backup" { showingTasks = true } else { store.backupPage = .settings }
+            } label: {
+                Label(item.text, systemImage: item.icon).font(.caption.weight(.semibold)).foregroundStyle(item.tint)
+            }.buttonStyle(.plain)
+        case "localSpace":
+            NavigationLink { SpaceRecommendations() } label: {
+                Label(item.text, systemImage: item.icon).font(.caption.weight(.medium)).foregroundStyle(item.tint)
+            }.buttonStyle(.plain)
         case "downloads":
             NavigationLink { OfflinePage() } label: {
                 Label(item.text, systemImage: item.icon).font(.caption.weight(.medium)).foregroundStyle(item.tint).lineLimit(1)
@@ -494,6 +503,13 @@ private struct PhotosHome: View {
         .onChange(of: store.source) { _, source in savedSource = source.rawValue }
         .onChange(of: queueGeneration) { _, _ in scheduleQueueRefresh() }
         .onDisappear { queueRefresh?.cancel(); queueRefresh = nil }
+        .task(id: store.retentionDate) {
+            let free = await Task.detached(priority: .utility) {
+                (try? URL.applicationSupportDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
+                    .volumeAvailableCapacity.map(Int64.init)
+            }.value
+            if !Task.isCancelled { lowDeviceSpace = SpaceWarning.phone(free) }
+        }
         .task(id: key) { if !viewerLoading { await rebuildWall() } }
     }
 
@@ -1021,7 +1037,7 @@ private struct AccountHome: View {
             }
             PhotoWidgetSettings()
             Section("图库与空间") {
-                NavigationLink { InsightPanel() } label: { Label("图库分析与智能整理", systemImage: "sparkles.rectangle.stack") }
+                NavigationLink { OrganizationCenter() } label: { Label("整理工作台", systemImage: "sparkles.rectangle.stack") }
                 NavigationLink { SpacePanel() } label: { Label("空间管理", systemImage: "internaldrive") }
                 if let free = work.serverStatus?.primaryFreeBytes { LabeledContent("NAS 可用空间", value: formatByteSize(free)) }
                 if let free = work.serverStatus?.backupFreeBytes { LabeledContent("独立备份可用空间", value: formatByteSize(free)) }

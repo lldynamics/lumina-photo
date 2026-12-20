@@ -1144,6 +1144,16 @@ struct ReviewDecisions: Codable, Sendable {
     var picks = [String: String]()
     var hidden = Set<String>()
     var pending = [String: TimeInterval]()
+    // Category-specific so "ignore blurry" never suppresses a backup warning.
+    // Optional to keep previously saved decisions decodable.
+    var ignoredSuggestions: [String:TimeInterval]?
+
+    mutating func ignore(_ photo: LocalPhoto, in category: OrganizationCategory) {
+        guard let stamp = photo.modified else { return }
+        if ignoredSuggestions == nil { ignoredSuggestions = [:] }
+        ignoredSuggestions?[category.key(photo)] = stamp
+    }
+
     func keeper(_ group: ReviewSet) -> LocalPhoto? {
         if let pick = picks[group.id], let item = group.photos.first(where: { $0.id == pick }) { return item }
         return group.photos.first
@@ -1154,7 +1164,7 @@ struct ReviewDecisions: Codable, Sendable {
         pending[photo.id] = nil
     }
     mutating func dismiss(_ group: ReviewSet) {
-        guard group.kind == "相似" else { return }
+        guard ["相似", "完全重复", "连拍"].contains(group.kind) else { return }
         hidden.insert(group.id)
         picks[group.id] = nil
         for photo in group.photos { pending[photo.id] = nil }
