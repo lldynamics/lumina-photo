@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { parsePeriodKey } from '../dateEstimate.js';
-import { buildPrivacySqlCondition, getBlockingLockRule, listFolderPrivacyRules } from '../media/folderPrivacy.js';
+import { buildAllPhotosVisibilitySql, buildPrivacySqlCondition, getBlockingLockRule, listFolderPrivacyRules } from '../media/folderPrivacy.js';
+import { normalizeFolderPath } from '../media/folderPath.js';
 import { RAW_EXTS } from '../media/formats.js';
 import type { MediaFilterParams, MediaItem, MediaType } from '../types.js';
 import { toNumber } from './connection.js';
@@ -40,7 +41,7 @@ export function buildScopedMediaFilter(
 
 export function hasUnauthorizedLinkedMedia(
   db: DatabaseSync,
-  joinTable: 'album_media' | 'media_tags' | 'media_faces',
+  joinTable: 'album_media' | 'media_tags' | 'media_faces' | 'edit_face_origins',
   joinColumn: 'album_id' | 'tag_id' | 'person_id',
   ids: number[],
   allowed: number[] | null,
@@ -82,6 +83,33 @@ export function getDescendantAlbumIds(db: DatabaseSync, rootAlbumId: number): nu
   return rows.map((r) => toNumber(r.id));
 }
 
+// Mutating a child can reveal the names of its ancestors. Include both
+// directions without broadening the actual selection or deletion subtree.
+export function albumScopeDenied(db: DatabaseSync, ids: number[], allowed: number[] | null, unlockedKeys?: ReadonlySet<string>) {
+  if (!ids.length) return false;
+  const scope = buildScopedMediaFilter(db, 'm', allowed, { kind: 'global', unlockedKeys });
+  if (!scope.hasScope) return false;
+  const roots = `WITH RECURSIVE targets(id) AS (SELECT value FROM json_each(?)),
+    parents(id) AS (SELECT id FROM targets UNION SELECT a.parent_id FROM albums a JOIN parents p ON a.id=p.id WHERE a.parent_id IS NOT NULL)`;
+  const input = JSON.stringify(ids);
+  const related = db.prepare(`${roots},
+    children(id) AS (SELECT id FROM targets UNION SELECT a.id FROM albums a JOIN children c ON a.parent_id=c.id)
+    SELECT id FROM parents UNION SELECT id FROM children
+  `).all(input).map(row => toNumber(row.id));
+  if (hasUnauthorizedLinkedMedia(db, 'album_media', 'album_id', related, allowed, unlockedKeys)) return true;
+
+  // Mirror getAlbumTree pruning. Even an empty sibling is hidden when its
+  // parent has only hidden media. A public sibling of a visible parent is OK.
+  return Boolean(db.prepare(`${roots},
+    branches(root, id) AS (
+      SELECT id, id FROM parents UNION SELECT b.root, a.id FROM albums a JOIN branches b ON a.parent_id=b.id
+    )
+    SELECT 1 FROM branches b JOIN album_media am ON am.album_id=b.id JOIN media m ON m.id=am.media_id
+    GROUP BY b.root HAVING COUNT(*) > COUNT(CASE WHEN 1 ${scope.andSql} THEN 1 END)
+      AND COUNT(CASE WHEN m.deleted_at IS NULL ${scope.andSql} THEN 1 END) = 0 LIMIT 1
+  `).get(input, ...scope.params, ...scope.params));
+}
+
 export const indexedSearchSource = {
   media_fts: 'FROM media_fts WHERE media_fts MATCH ?',
   media_fts_short: 'FROM media_fts_short WHERE media_fts_short MATCH ?',
@@ -107,13 +135,13 @@ function addJoinFilter(
     clauses.push('1 = 0');
     return;
   }
-  const op = ids.length === 1 ? '= ?' : `IN (${ids.map(() => '?').join(',')})`;
+  const op = ids.length === 1 ? '= ?' : 'IN (SELECT value FROM json_each(?))';
   clauses.push(
     useDrivingSubquery
       ? `m.id IN (SELECT media_id FROM ${table} WHERE ${col} ${op})`
       : `EXISTS (SELECT 1 FROM ${table} ${alias} WHERE ${alias}.media_id = m.id AND ${alias}.${col} ${op})`,
   );
-  params.push(...ids);
+  params.push(ids.length === 1 ? ids[0] : JSON.stringify(ids));
 }
 
 export function buildWhereClause(
@@ -139,6 +167,16 @@ export function buildWhereClause(
     params.push(...rawList);
   }
   if (filter.hasLivePhotoOnly) clauses.push("m.live_photo_rel_path IS NOT NULL AND m.live_photo_rel_path != ''");
+  if (filter.overviewBucket) {
+    const bucket = filter.overviewBucket;
+    if (parsePeriodKey(bucket)) {
+      clauses.push('m.estimated_period = ?');
+      params.push(bucket);
+    } else if (/^\d{4}-\d{2}(-\d{2})?$/.test(bucket)) {
+      clauses.push('m.estimated_period IS NULL AND ' + (bucket.length === 7 ? 'm.month_bucket' : 'm.day_bucket') + ' = ?');
+      params.push(bucket);
+    } else clauses.push('0');
+  }
   if (filter.location?.trim()) { clauses.push('m.location_name = ?'); params.push(filter.location.trim()); }
 
   if (filter.minLat !== undefined && filter.maxLat !== undefined && filter.minLng !== undefined && filter.maxLng !== undefined) {
@@ -195,7 +233,7 @@ export function buildWhereClause(
   if (filter.tagPath?.trim()) {
     const cleanTag = filter.tagPath.trim();
     const tagIds = (
-      db.prepare("SELECT id FROM tags WHERE path = ? OR path LIKE ? ESCAPE '\\'").all(cleanTag, `${escapeLike(cleanTag)}/%`) as Array<{ id: number | bigint }>
+      db.prepare("SELECT id FROM tags WHERE path = ? OR instr(path, ?) = 1").all(cleanTag, `${cleanTag}/`) as Array<{ id: number | bigint }>
     ).map((r) => toNumber(r.id));
     addJoinFilter(clauses, params, useDrivingSubquery, 'media_tags', 'mt', 'tag_id', tagIds);
   }
@@ -204,7 +242,10 @@ export function buildWhereClause(
   }
 
   let match: WhereSpec['match'];
-  if (filter.search) {
+  if (filter.search?.includes('\0')) {
+    // FTS5 parses NUL-terminated strings even for bound parameters.
+    clauses.push('0');
+  } else if (filter.search) {
     const terms = Array.from(new Set(filter.search.trim().slice(0, 200).split(/\s+/).filter(Boolean))).slice(0, 10);
     const useTrigram = isFtsTrigramEnabled();
     let useShortIndex: boolean | undefined;
@@ -245,7 +286,7 @@ export function buildWhereClause(
   }
 
   const scopedCollectionView = filter.albumId !== undefined || filter.tagPath !== undefined || filter.personId !== undefined;
-  const privacyCond = filter.trashedOnly
+  const privacyCond = filter.trashedOnly || filter.includeExcludedForVerify
     ? buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys: filter.unlockedFolderKeys })
     : filter.libraryId !== undefined && filter.folderPath !== undefined
       ? buildPrivacySqlCondition(db, 'm', {
@@ -261,6 +302,16 @@ export function buildWhereClause(
   if (privacyCond.clause) {
     clauses.push(privacyCond.clause);
     params.push(...privacyCond.params);
+  }
+
+  // This page preference only narrows the normal global visibility rules.
+  if (filter.allPhotosView && !filter.search?.trim() && !scopedCollectionView &&
+      !filter.trashedOnly && !filter.favoriteOnly && !filter.inboxOnly && filter.folderPath === undefined) {
+    const visible = buildAllPhotosVisibilitySql(db, 'm');
+    if (visible.clause) {
+      clauses.push(visible.clause);
+      params.push(...visible.params);
+    }
   }
 
   clauses.push(...extraClauses);
@@ -300,13 +351,35 @@ export function mapMediaRow(row: Record<string, unknown>): MediaItem {
 export const MEDIA_ITEM_SELECT =
   'm.id, m.library_id, m.filename, m.media_type, m.width, m.height, m.duration_ms, m.taken_at, m.taken_at_ts, m.month_bucket, m.estimated_period, m.day_bucket, m.thumbhash, m.thumb_ready, m.missing_since, m.live_photo_rel_path, m.is_favorite, m.rating, m.is_organized, m.is_screenshot, m.file_size, m.mtime_ms, m.location_name, m.deleted_at';
 
-const TRUE_FLAG_KEYS = ['matchNone', 'favoriteOnly', 'inboxOnly', 'screenshotsOnly', 'rawOnly', 'hasLivePhotoOnly'] as const;
+const TRUE_FLAG_KEYS = ['matchNone', 'favoriteOnly', 'inboxOnly', 'screenshotsOnly', 'rawOnly', 'hasLivePhotoOnly', 'namedLocationOnly'] as const;
 const BOOL_KEYS = ['includeSubAlbums', 'includeSubfolders'] as const;
-const TRIM_STR_KEYS = ['tagPath', 'location', 'search', 'dateFrom', 'dateTo'] as const;
+const TRIM_STR_KEYS = ['tagPath', 'location', 'search', 'overviewBucket', 'dateFrom', 'dateTo'] as const;
 const POS_INT_KEYS = ['personId', 'libraryId', 'albumId'] as const;
+
+export function invalidSavedFilter(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const { folderPath, search } = raw as Record<string, unknown>;
+  if (typeof search === 'string' && search.includes('\0')) return true;
+  if (folderPath === undefined || folderPath === '') return false;
+  if (typeof folderPath !== 'string' || /[\x00-\x1f\x7f]/.test(folderPath)) return true;
+  try {
+    return !normalizeFolderPath(folderPath.replace(/\\/g, '/').trim());
+  } catch {
+    return true;
+  }
+}
+
+export function parseStoredMediaFilter(json: string): MediaFilterParams | null {
+  try {
+    const raw: unknown = JSON.parse(json);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || invalidSavedFilter(raw)) return null;
+    return sanitizeMediaFilterParams(raw);
+  } catch { return null; }
+}
 
 export function sanitizeMediaFilterParams(raw: unknown): MediaFilterParams {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (invalidSavedFilter(raw)) return { matchNone: true };
   const obj = raw as Record<string, unknown>;
   const out: MediaFilterParams = {};
   if (obj.mediaType === 'photo' || obj.mediaType === 'video') out.mediaType = obj.mediaType;
@@ -328,17 +401,13 @@ export function sanitizeMediaFilterParams(raw: unknown): MediaFilterParams {
     out.recentDays = Math.min(365_000, Math.max(1, Math.round(obj.recentDays)));
   }
   if (typeof obj.folderPath === 'string') {
-    const cleanFp = obj.folderPath.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '').trim();
-    if (obj.folderPath === '' || (cleanFp && !cleanFp.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.')))) {
-      out.folderPath = cleanFp;
-    } else {
-      out.matchNone = true;
-    }
+    out.folderPath = normalizeFolderPath(obj.folderPath.replace(/\\/g, '/').trim());
   }
   return out;
 }
 
 export function isSmartAlbumFilterVisible(
+  db: DatabaseSync,
   filter: MediaFilterParams,
   allowedLibraryIds: number[] | null | undefined,
   unlockedKeys: ReadonlySet<string> | undefined,
@@ -347,6 +416,8 @@ export function isSmartAlbumFilterVisible(
   if (Array.isArray(allowedLibraryIds) && (filter.libraryId === undefined || !allowedLibraryIds.includes(filter.libraryId))) {
     return false;
   }
+  if (invalidSavedFilter(filter)) return false;
+  if (filter.albumId !== undefined && albumScopeDenied(db, [filter.albumId], allowedLibraryIds ?? null, unlockedKeys)) return false;
   const folder = filter.folderPath;
   return (
     folder === undefined ||

@@ -2,7 +2,7 @@ import { timed } from '../services/performanceMonitor.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { privacyCaseFold } from './privacyCaseFold.js';
+import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from './privacyCaseFold.js';
 
 let sqliteSupportVerified = false;
 
@@ -31,11 +31,25 @@ export function openCatalogReader(dbPath: string): DatabaseSync {
   return connect(dbPath, true);
 }
 
-function connect(dbPath: string, readOnly: boolean): DatabaseSync {
-  const db = new DatabaseSync(dbPath, { readOnly });
+const pathFunctions = new WeakSet<DatabaseSync>();
+export function registerPathFunctions(db: DatabaseSync): void {
+  if (pathFunctions.has(db)) return;
+  db.function('lumina_replace_folder_prefix', { deterministic: true }, (value, target, source) =>
+    typeof value === 'string' && typeof target === 'string' && typeof source === 'string'
+      ? replaceFolderPrefix(value, target, source) : null,
+  );
   db.function('lumina_privacy_fold', { deterministic: true }, (value) =>
     typeof value === 'string' ? privacyCaseFold(value) : null,
   );
+  db.function('lumina_privacy_exact', { deterministic: true }, (value) =>
+    typeof value === 'string' ? privacyExactPath(value) : null,
+  );
+  pathFunctions.add(db);
+}
+
+function connect(dbPath: string, readOnly: boolean): DatabaseSync {
+  const db = new DatabaseSync(dbPath, { readOnly });
+  registerPathFunctions(db);
   // Keep the main connection's file mapping comparable to its page cache.
   // Schema checks can otherwise fault hundreds of MiB into RSS on startup.
   // The background reader only streams results and needs no mapping.

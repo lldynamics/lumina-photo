@@ -3,6 +3,7 @@ export type MediaType = 'photo' | 'video';
 export type UserRole = 'admin' | 'member' | 'viewer';
 
 export interface FamilyUser {
+  ownedAlbumIds?: number[];
   id: number;
   username: string;
   displayName: string;
@@ -17,8 +18,10 @@ export interface AuthStatusResponse {
   authRequired: boolean;
   authenticated: boolean;
   hasPasscode: boolean;
-  hasUsers?: boolean;
+  setupRequired?: boolean;
+  setupAllowed?: boolean;
   usernameRequired?: boolean;
+  hasUsers?: boolean;
   isLoopback: boolean;
   requireOnLoopback: boolean;
   envManaged: boolean;
@@ -66,6 +69,8 @@ export interface MediaMetadataPatch extends HistoricalDatePatch {
 }
 
 export interface MediaItem {
+  sourceVersion?: string;
+  contentKey?: string;
   estimatedDate?: CapturePeriod | null;
   id: number;
   libraryId: number;
@@ -221,8 +226,12 @@ export interface ThumbBatchHeader {
 }
 
 export interface MediaFilterParams {
+  /** Browsing All Photos only. Never saved as a smart album condition. */
+  allPhotosView?: boolean;
   /** Internal mobile sync scope. Never parsed from a query or a saved rule. */
   includeUnlockedForSync?: true;
+  /** Internal checked-trash verification scope. Never parsed from a query or a saved rule. */
+  includeExcludedForVerify?: true;
   matchNone?: boolean;
   namedLocationOnly?: boolean;
   mediaType?: MediaType;
@@ -247,6 +256,7 @@ export interface MediaFilterParams {
   maxLat?: number;
   minLng?: number;
   maxLng?: number;
+  overviewBucket?: string;
   dateFrom?: string;
   dateTo?: string;
   recentDays?: number;
@@ -364,6 +374,7 @@ export interface NetworkInfo {
 
 export interface LibraryStats {
   totalMedia: number;
+  allPhotosCount?: number;
   photoCount: number;
   videoCount: number;
   favoriteCount: number;
@@ -472,6 +483,11 @@ export interface DuplicateGroup {
   items: DuplicateMediaItem[];
 }
 
+export interface DuplicateReview {
+  ids: number[]; // First entry is the proposed keeper.
+  contentKey: string;
+}
+
 export interface SimilarSearchCoverage {
   eligible: number;
   candidates: number;
@@ -496,6 +512,8 @@ export interface MemoryYearGroup {
   items: MediaItem[];
 }
 
+export type FolderExclusionScope = 'none' | 'global' | 'allPhotos';
+
 export interface FolderAlbumNode {
   libraryId: number;
   name: string;
@@ -504,6 +522,8 @@ export interface FolderAlbumNode {
   totalCount: number;
   coverMediaId: number | null;
   children: FolderAlbumNode[];
+  exclusionScope?: FolderExclusionScope;
+  effectiveAllPhotosOnly?: boolean;
   isExcluded?: boolean;
   effectiveExcluded?: boolean;
   isLocked?: boolean;
@@ -519,6 +539,7 @@ export interface LibraryFolderTree {
   totalCount: number;
   directCount: number;
   children: FolderAlbumNode[];
+  exclusionScope?: FolderExclusionScope;
   isExcluded?: boolean;
   isLocked?: boolean;
   isUnlocked?: boolean;
@@ -528,6 +549,7 @@ export interface FolderPrivacyRuleItem {
   libraryId: number;
   libraryName: string;
   folderPath: string;
+  exclusionScope: FolderExclusionScope;
   isExcluded: boolean;
   isLocked: boolean;
   isUnlocked: boolean;
@@ -703,6 +725,13 @@ export interface BatchActionResult {
 export interface PurgeRequest {
   mediaIds: number[] | 'all_trashed';
   confirm: boolean;
+  planId?: string;
+}
+
+export interface PurgePreview {
+  planId: string;
+  count: number;
+  bytes: number;
 }
 
 export interface PurgeResult {
@@ -730,6 +759,7 @@ export interface GpsPointCluster {
   key: string;
   lat: number;
   lng: number;
+  bounds: { minLat: number; maxLat: number; minLng: number; maxLng: number };
   count: number;
   locationName: string | null;
   coverMediaId: number | null;

@@ -4,17 +4,22 @@ import path from 'node:path';
 import type { FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
-import { privacyCaseFold } from '../db/privacyCaseFold.js';
+import { privacyCaseFold, privacyExactPath } from '../db/privacyCaseFold.js';
 import { safeCompareHex, signTokenHmac } from '../services/cryptoAuth.js';
 import { normalizeFolderPath } from './folderPath.js';
+import type { FolderExclusionScope } from '../types.js';
 
 export const FOLDER_UNLOCK_COOKIE_NAME = 'lumina_folder_unlocks';
 export const FOLDER_UNLOCK_TTL_SEC = 4 * 3600;
 const FOLDER_UNLOCK_TTL_MS = FOLDER_UNLOCK_TTL_SEC * 1000;
 
+// folder_privacy.is_excluded keeps its original 0/1 meanings for existing databases and backups.
+export const exclusionCodes = { none: 0, global: 1, allPhotos: 2 } as const;
+
 export interface FolderPrivacyRule {
   libraryId: number;
   folderPath: string;
+  exclusionScope: FolderExclusionScope;
   isExcluded: boolean;
   lockPasscodeHash: string | null;
   isLocked: boolean;
@@ -47,6 +52,7 @@ export class FolderPrivacyUnavailableError extends Error {
 function swapFirstAsciiCase(str: string): string | null {
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
+    if (!/[A-Za-z]/.test(ch)) continue;
     const [upper, lower] = [ch.toUpperCase(), ch.toLowerCase()];
     if (upper !== lower) return str.slice(0, i) + (ch === upper ? lower : upper) + str.slice(i + 1);
   }
@@ -163,7 +169,7 @@ interface UnlockCookiePayload {
   exp: number;
   u?: string;
   nonce?: string;
-  generation?: number;
+  generation?: number | string;
   items: Array<{ l: number; p: string; f: string }>;
 }
 
@@ -178,16 +184,29 @@ export function getUnlockSubjectKey(userId: number | null | undefined, req?: Fas
 
 export function revokeFolderUnlocks(db: DatabaseSync, subjectKey: string): void {
   const now = Date.now();
-  db.prepare('DELETE FROM folder_unlock_generations WHERE updated_at < ?').run(now - FOLDER_UNLOCK_TTL_MS);
+  db.prepare('DELETE FROM folder_unlock_generations WHERE updated_at < ?').run(now - 30 * 24 * 3600_000);
   db.prepare(
-    `INSERT INTO folder_unlock_generations (subject, generation, updated_at) VALUES (?, 1, ?)
-     ON CONFLICT(subject) DO UPDATE SET generation = generation + 1, updated_at = excluded.updated_at`,
-  ).run(subjectKey, now);
+    `INSERT INTO folder_unlock_generations (subject, generation, updated_at, epoch) VALUES (?, 1, ?, ?)
+     ON CONFLICT(subject) DO UPDATE SET epoch = excluded.epoch, updated_at = excluded.updated_at`,
+  ).run(subjectKey, now, crypto.randomBytes(16).toString('hex'));
 }
 
-function unlockGeneration(db: DatabaseSync, subjectKey: string): number {
-  const row = db.prepare('SELECT generation FROM folder_unlock_generations WHERE subject = ?').get(subjectKey);
-  return row ? toNumber(row.generation) : 0;
+export function revokeUserFolderUnlocks(db: DatabaseSync, userId: number): void {
+  const now = Date.now();
+  db.prepare('DELETE FROM folder_unlock_generations WHERE updated_at < ?').run(now - 30 * 24 * 3600_000);
+  const rows = db
+    .prepare('SELECT subject FROM folder_unlock_generations WHERE subject LIKE ?')
+    .all(`u:${userId}:%`) as Array<{ subject: string }>;
+  const upd = db.prepare('UPDATE folder_unlock_generations SET epoch = ?, updated_at = ? WHERE subject = ?');
+  for (const row of rows) {
+    upd.run(crypto.randomBytes(16).toString('hex'), now, row.subject);
+  }
+}
+
+function unlockGeneration(db: DatabaseSync, subjectKey: string): number | string {
+  const row = db.prepare('SELECT generation, epoch FROM folder_unlock_generations WHERE subject = ?').get(subjectKey);
+  // Accept existing sessions until their next revocation during upgrade.
+  return typeof row?.epoch === 'string' ? row.epoch : toNumber(row?.generation);
 }
 
 function verifyUnlockCookie(
@@ -240,8 +259,8 @@ export function isPathCoveredByRule(
 ): boolean {
   if (libraryId !== rule.libraryId) return false;
   if (rule.folderPath === '') return true;
-  const target = rule.caseInsensitive ? privacyCaseFold(targetFolderPath) : targetFolderPath;
-  const rulePath = rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : rule.folderPath;
+  const target = rule.caseInsensitive ? privacyCaseFold(targetFolderPath) : privacyExactPath(targetFolderPath);
+  const rulePath = rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : privacyExactPath(rule.folderPath);
   return target === rulePath || target.startsWith(`${rulePath}/`);
 }
 
@@ -251,10 +270,12 @@ export function computeLockFingerprint(lockPasscodeHash: string): string {
 
 function mapPrivacyRuleRow(r: Record<string, unknown>, caseInsensitive: boolean): FolderPrivacyRule {
   const hash = r.lock_passcode_hash ? String(r.lock_passcode_hash) : null;
+  const code = toNumber(r.is_excluded);
   return {
     libraryId: toNumber(r.library_id),
     folderPath: String(r.folder_path ?? ''),
-    isExcluded: toNumber(r.is_excluded) === 1,
+    exclusionScope: code === exclusionCodes.global ? 'global' : code === exclusionCodes.allPhotos ? 'allPhotos' : 'none',
+    isExcluded: code === exclusionCodes.global,
     lockPasscodeHash: hash,
     isLocked: hash !== null && hash.length > 0,
     lockUpdatedAt: r.lock_updated_at ? String(r.lock_updated_at) : null,
@@ -263,14 +284,18 @@ function mapPrivacyRuleRow(r: Record<string, unknown>, caseInsensitive: boolean)
   };
 }
 
-export function listFolderPrivacyRules(db: DatabaseSync): FolderPrivacyRule[] {
+export function listFolderPrivacyRules(db: DatabaseSync, scope: 'privacy' | 'allPhotosOnly' | 'all' = 'privacy'): FolderPrivacyRule[] {
   try {
+    // Keep display preferences out of permission checks, scanner and AI queries.
+    const condition = scope === 'allPhotosOnly' ? 'fp.is_excluded = 2'
+      : scope === 'all' ? 'fp.is_excluded IN (1, 2) OR fp.lock_passcode_hash IS NOT NULL'
+      : 'fp.is_excluded = 1 OR fp.lock_passcode_hash IS NOT NULL';
     const rows = db
       .prepare(
         `SELECT fp.library_id, fp.folder_path, fp.is_excluded, fp.lock_passcode_hash,
                 fp.lock_updated_at, fp.updated_at, l.root_path
          FROM folder_privacy fp LEFT JOIN libraries l ON l.id = fp.library_id
-         WHERE fp.is_excluded = 1 OR fp.lock_passcode_hash IS NOT NULL
+         WHERE ${condition}
          ORDER BY fp.library_id ASC, LENGTH(fp.folder_path) ASC, fp.folder_path ASC`,
       )
       .all() as Array<Record<string, unknown>>;
@@ -303,7 +328,7 @@ export function getFolderPrivacyRule(
       .prepare(
         `SELECT library_id, folder_path, is_excluded, lock_passcode_hash, lock_updated_at, updated_at
          FROM folder_privacy WHERE library_id = ? AND ${
-           caseInsensitive ? 'lumina_privacy_fold(folder_path) = lumina_privacy_fold(?)' : 'folder_path = ?'
+           caseInsensitive ? 'lumina_privacy_fold(folder_path) = lumina_privacy_fold(?)' : 'lumina_privacy_exact(folder_path) = lumina_privacy_exact(?)'
          }`,
       )
       .all(libraryId, folderPath) as Array<Record<string, unknown>>;
@@ -319,10 +344,12 @@ export function parseUnlockedFolderKeys(
   db: DatabaseSync,
   secret: string,
   subjectKey = 'admin',
+  options?: { mapKey?: (key: string) => string; onExpiry?: (exp: number) => void },
 ): Set<string> {
   const payload = verifyUnlockCookie(req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME], db, secret, subjectKey);
   if (typeof payload !== 'object' || !Array.isArray(payload.items)) return new Set();
 
+  options?.onExpiry?.(payload.exp);
   const fingerprintByKey = new Map<string, string>();
   for (const r of listFolderPrivacyRules(db)) {
     if (r.isLocked && r.lockPasscodeHash) {
@@ -339,6 +366,7 @@ export function parseUnlockedFolderKeys(
     } catch {
       continue;
     }
+    key = options?.mapKey?.(key) ?? key;
     const currentFp = fingerprintByKey.get(key);
     if (currentFp && safeCompareHex(it.f, currentFp)) unlocked.add(key);
   }
@@ -367,6 +395,7 @@ export function buildUnlockCookieValue(
   }
   if (items.length === 0) return null;
 
+  db.prepare('UPDATE folder_unlock_generations SET updated_at = ? WHERE subject = ?').run(Date.now(), subjectKey);
   const payload: UnlockCookiePayload = {
     exp: Date.now() + FOLDER_UNLOCK_TTL_MS,
     u: subjectKey,
@@ -412,7 +441,7 @@ export function remapUnlockedKeysOnRelocate(
   const targetClean = targetFolderPathRaw ? normalizeFolderPath(targetFolderPathRaw) : '';
   if (!sourceClean || unlockedKeys.size === 0) return { keys: new Set(unlockedKeys), changed: false };
   const sourceSegs = sourceClean.split('/');
-  const sourceFolded = caseInsensitive ? privacyCaseFold(sourceClean) : sourceClean;
+  const sourceFolded = caseInsensitive ? privacyCaseFold(sourceClean) : privacyExactPath(sourceClean);
   const next = new Set<string>();
   let changed = false;
 
@@ -422,7 +451,7 @@ export function remapUnlockedKeysOnRelocate(
       next.add(key);
       continue;
     }
-    const keyFolded = caseInsensitive ? privacyCaseFold(parsed.folderPath) : parsed.folderPath;
+    const keyFolded = caseInsensitive ? privacyCaseFold(parsed.folderPath) : privacyExactPath(parsed.folderPath);
     if (keyFolded === sourceFolded) {
       next.add(folderPrivacyKey(targetLibraryId, targetClean));
       changed = true;
@@ -464,7 +493,7 @@ function getRuleIndex(rules: readonly FolderPrivacyRule[]) {
       index.set(rule.libraryId, library);
     }
     const paths = library[Number(Boolean(rule.caseInsensitive))];
-    const key = rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : rule.folderPath;
+    const key = rule.caseInsensitive ? privacyCaseFold(rule.folderPath) : privacyExactPath(rule.folderPath);
     const entries = paths.get(key);
     if (entries) entries.push({ rule, rank });
     else paths.set(key, [{ rule, rank }]);
@@ -491,15 +520,17 @@ export function getFolderPrivacyState(
   const index = getRuleIndex(rules).get(libraryId);
   let effectiveLocked = false;
   let effectiveExcluded = false;
+  let allPhotosOnly = false;
   let blocking: RankedRule | null = null;
   if (index) {
     const unlocked = unlockedKeys instanceof Set ? unlockedKeys : new Set(unlockedKeys);
     for (const [fold, paths] of index.entries()) {
       if (!paths.size) continue;
-      for (const ancestor of folderAncestors(fold ? privacyCaseFold(clean) : clean)) {
+      for (const ancestor of folderAncestors(fold ? privacyCaseFold(clean) : privacyExactPath(clean))) {
         for (const match of paths.get(ancestor) ?? []) {
           effectiveLocked ||= match.rule.isLocked;
           effectiveExcluded ||= match.rule.isExcluded || match.rule.isLocked;
+          allPhotosOnly ||= match.rule.exclusionScope === 'allPhotos';
           if (
             match.rule.isLocked &&
             (!blocking || match.rank < blocking.rank) &&
@@ -511,7 +542,7 @@ export function getFolderPrivacyState(
       }
     }
   }
-  return { effectiveLocked, effectiveExcluded, blockingLock: blocking?.rule ?? null };
+  return { effectiveLocked, effectiveExcluded, effectiveAllPhotosOnly: allPhotosOnly && !effectiveExcluded, blockingLock: blocking?.rule ?? null };
 }
 
 export function getBlockingLockRule(
@@ -613,7 +644,7 @@ function buildLegacyPrivacySqlCondition(
   if (suppressed.length > 32) {
     const folderCol = `${prefix}folder_path`;
     const paths = [
-      ...(suppressed.some((r) => !r.caseInsensitive) ? [`SELECT 0, ${folderCol}`] : []),
+      ...(suppressed.some((r) => !r.caseInsensitive) ? [`SELECT 0, lumina_privacy_exact(${folderCol})`] : []),
       ...(suppressed.some((r) => r.caseInsensitive) ? [`SELECT 1, lumina_privacy_fold(${folderCol})`] : []),
     ];
     return {
@@ -633,7 +664,7 @@ function buildLegacyPrivacySqlCondition(
         WHERE r.lib = ${prefix}library_id AND r.folded = a.folded AND r.folder = a.folder
       )`,
       params: [
-        JSON.stringify(suppressed.map((r) => [r.libraryId, Number(Boolean(r.caseInsensitive)), r.caseInsensitive ? privacyCaseFold(r.folderPath) : r.folderPath])),
+        JSON.stringify(suppressed.map((r) => [r.libraryId, Number(Boolean(r.caseInsensitive)), r.caseInsensitive ? privacyCaseFold(r.folderPath) : privacyExactPath(r.folderPath)])),
       ],
     };
   }
@@ -645,8 +676,8 @@ function buildLegacyPrivacySqlCondition(
       parts.push(`(${prefix}library_id != ?)`);
       params.push(r.libraryId);
     } else {
-      const colExpr = r.caseInsensitive ? `lumina_privacy_fold(${prefix}folder_path)` : `${prefix}folder_path`;
-      const rhsExpr = r.caseInsensitive ? 'lumina_privacy_fold(?)' : '?';
+      const colExpr = r.caseInsensitive ? `lumina_privacy_fold(${prefix}folder_path)` : `lumina_privacy_exact(${prefix}folder_path)`;
+      const rhsExpr = r.caseInsensitive ? 'lumina_privacy_fold(?)' : 'lumina_privacy_exact(?)';
       parts.push(`NOT (${prefix}library_id = ? AND (${colExpr} = ${rhsExpr} OR instr(${colExpr}, ${rhsExpr}) = 1))`);
       params.push(r.libraryId, r.folderPath, `${r.folderPath}/`);
     }
@@ -689,6 +720,17 @@ export function buildPrivacySqlCondition(
     if (mode.kind === 'global') return sealed || rule.isExcluded;
     return sealed || ((rule.isExcluded || rule.isLocked) && !isPathCoveredByRule(mode.targetLibraryId, mode.targetFolderPath, rule));
   });
+  return buildFolderSuppressionSql(db, tableAlias, suppressed);
+}
+
+/** Additional display filter applied after access checks and global exclusions. */
+export function buildAllPhotosVisibilitySql(db: DatabaseSync, tableAlias: string) {
+  return buildFolderSuppressionSql(db, tableAlias, listFolderPrivacyRules(db, 'allPhotosOnly'));
+}
+
+function buildFolderSuppressionSql(
+  db: DatabaseSync, tableAlias: string, suppressed: FolderPrivacyRule[],
+): { clause: string; params: Array<string | number> } {
   if (suppressed.length === 0) return { clause: '', params: [] };
 
   const prefix = tableAlias ? `${tableAlias}.` : '';
@@ -700,7 +742,7 @@ export function buildPrivacySqlCondition(
     if (r.folderPath === '' || blockedLibraries.has(r.libraryId)) continue;
     const targetMap = r.caseInsensitive ? foldedRulesByLib : exactRulesByLib;
     const set = targetMap.get(r.libraryId) ?? new Set<string>();
-    set.add(r.caseInsensitive ? privacyCaseFold(r.folderPath) : r.folderPath);
+    set.add(r.caseInsensitive ? privacyCaseFold(r.folderPath) : privacyExactPath(r.folderPath));
     targetMap.set(r.libraryId, set);
   }
 
@@ -727,7 +769,7 @@ export function buildPrivacySqlCondition(
       const exactSet = exactRulesByLib.get(libId);
       const foldedSet = foldedRulesByLib.get(libId);
       if (
-        (exactSet !== undefined && matchesFolderRulePrefix(exactSet, fp)) ||
+        (exactSet !== undefined && matchesFolderRulePrefix(exactSet, privacyExactPath(fp))) ||
         (foldedSet !== undefined && matchesFolderRulePrefix(foldedSet, privacyCaseFold(fp)))
       ) {
         const list = blockedFoldersByLib.get(libId) ?? [];

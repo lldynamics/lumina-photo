@@ -6,12 +6,14 @@ const mediaColumns = [
   'rating', 'is_organized', 'is_screenshot', 'file_size', 'ext', 'live_photo_rel_path',
   'location_name', 'gps_lat', 'gps_lng', 'estimated_period', 'taken_at_ts',
   'month_bucket', 'day_bucket', 'width', 'height',
+  'mtime_ms', 'live_photo_size', 'created_at', 'taken_at', 'missing_since', 'camera_make', 'camera_model',
 ];
 
 const domains = {
   media: ['media'],
   libraries: ['libraries', 'edit_originals'],
   albums: ['albums', 'album_media'],
+  family: ['family_items', 'family_covers'],
   tags: ['tags', 'media_tags'],
   people: ['media_faces', 'people'],
   privacy: ['folder_privacy'],
@@ -63,4 +65,28 @@ export function catalogRevision(db: DatabaseSync, keys: readonly CatalogDomain[]
   const rows = db.prepare('SELECT domain, revision FROM catalog_revisions').all();
   const revisions = new Map(rows.map(row => [row.domain, row.revision]));
   return [external, ...keys.map(key => revisions.get(key))].join(':');
+}
+
+// Resolve access before lookup and use the complete SQL scope, including bound
+// values. Rolled-back revisions can be reused, so never cache a transaction.
+export function catalogSummaryCache<T>(domains: readonly CatalogDomain[], maxScopes = 16) {
+  const entries = new WeakMap<DatabaseSync, { revision: string; scopes: Map<string, T> }>();
+  return (db: DatabaseSync, scope: string, read: () => T): T => {
+    if (db.isTransaction || scope.length > 64 * 1024) return read();
+    const revision = catalogRevision(db, domains);
+    let cache = entries.get(db);
+    if (!cache || cache.revision !== revision) {
+      cache = { revision, scopes: new Map() };
+      entries.set(db, cache);
+    }
+    const hit = cache.scopes.get(scope);
+    if (hit !== undefined) return hit;
+    const value = read();
+    if (cache.scopes.size >= maxScopes) {
+      const oldest = cache.scopes.keys().next().value;
+      if (oldest !== undefined) cache.scopes.delete(oldest);
+    }
+    cache.scopes.set(scope, value);
+    return value;
+  };
 }

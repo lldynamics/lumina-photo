@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber, withTransaction } from '../db/connection.js';
-import { escapeLike, getTagsWithCounts, recomputeOrganizedFlag, syncMediaFtsBatch } from '../db/queries.js';
+import { getTagsWithCounts, recomputeOrganizedFlag, syncMediaFtsBatch } from '../db/queries.js';
 import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds } from './auth.js';
 import { normalizeTagPath } from './media.js';
@@ -18,7 +18,7 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     }
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
-    const tagIds = (db.prepare(`SELECT id FROM tags WHERE id = ? OR path LIKE ? ESCAPE '\\'`).all(id, `${escapeLike(existing.path)}/%`) as Array<{ id: number | bigint }>).map((r) => toNumber(r.id));
+    const tagIds = (db.prepare(`SELECT id FROM tags WHERE id = ? OR instr(path, ?) = 1`).all(id, `${existing.path}/`) as Array<{ id: number | bigint }>).map((r) => toNumber(r.id));
     if (hasUnauthorizedLinkedMedia(db, 'media_tags', 'tag_id', tagIds, allowed, unlocked)) {
       reply.code(403).send({ error: `该标签关联了无权访问图库的照片，仅管理员可${verb}` });
       return null;
@@ -31,7 +31,10 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
   }));
 
   app.post<{ Body: { path: string; color?: string | null } }>('/api/tags', async (req, reply) => {
-    const tagPath = normalizeTagPath(req.body?.path ?? '');
+    if (typeof req.body?.path !== 'string' || (req.body.color != null && typeof req.body.color !== 'string')) {
+      return reply.code(400).send({ error: '标签路径和颜色必须为文本' });
+    }
+    const tagPath = normalizeTagPath(req.body.path);
     if (!tagPath) return reply.code(400).send({ error: '标签路径不能为空' });
     if (db.prepare('SELECT id FROM tags WHERE path = ?').get(tagPath)) {
       return reply.code(409).send({ error: '该标签已存在' });
@@ -48,6 +51,9 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     if (!target) return;
     const { id, existing, allowed, unlocked } = target;
     const body = req.body ?? {};
+    if ((body.path !== undefined && typeof body.path !== 'string') || (body.color != null && typeof body.color !== 'string')) {
+      return reply.code(400).send({ error: '标签路径和颜色必须为文本' });
+    }
     try {
       withTransaction(db, () => {
         if (body.color !== undefined) {
@@ -58,26 +64,36 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
           if (!newPath) throw Object.assign(new Error('标签路径不能为空'), { statusCode: 400 });
           const oldPath = existing.path;
           if (newPath !== oldPath) {
-            if (db.prepare('SELECT id FROM tags WHERE path = ? AND id != ?').get(newPath, id)) {
+            const descendants = db.prepare(`SELECT id, path FROM tags WHERE instr(path, ?) = 1`).all(`${oldPath}/`) as Array<{ id: number | bigint; path: string }>;
+            const movingIds = new Set<number>([id, ...descendants.map((d) => toNumber(d.id))]);
+            const conflictRow = db.prepare('SELECT id FROM tags WHERE path = ?').get(newPath) as { id: number | bigint } | undefined;
+            if (conflictRow && !movingIds.has(toNumber(conflictRow.id))) {
               throw Object.assign(new Error(`目标标签「${newPath}」已存在`), { statusCode: 409 });
             }
-            const descendants = db.prepare(`SELECT id, path FROM tags WHERE path LIKE ? ESCAPE '\\'`).all(`${escapeLike(oldPath)}/%`) as Array<{ id: number | bigint; path: string }>;
-            for (const d of descendants) {
-              const targetDesc = `${newPath}${d.path.slice(oldPath.length)}`;
-              if (db.prepare('SELECT id FROM tags WHERE path = ? AND id != ?').get(targetDesc, toNumber(d.id))) {
-                throw Object.assign(new Error(`子标签路径冲突：「${targetDesc}」已存在`), { statusCode: 409 });
+            const planned: Array<{ id: number; oldPath: string; targetPath: string }> = [
+              { id, oldPath, targetPath: newPath },
+              ...descendants.map((d) => ({
+                id: toNumber(d.id),
+                oldPath: d.path,
+                targetPath: `${newPath}${d.path.slice(oldPath.length)}`,
+              })),
+            ];
+            for (const entry of planned.slice(1)) {
+              const hit = db.prepare('SELECT id FROM tags WHERE path = ?').get(entry.targetPath) as { id: number | bigint } | undefined;
+              if (hit && !movingIds.has(toNumber(hit.id))) {
+                throw Object.assign(new Error(`子标签路径冲突：「${entry.targetPath}」已存在`), { statusCode: 409 });
               }
             }
-            db.prepare('UPDATE tags SET path = ? WHERE id = ?').run(newPath, id);
+            // Order updates so shifting an overlapping ancestor/descendant chain (e.g. a/b -> a, a/b/b -> a/b)
+            // never collides mid-transaction on the UNIQUE(path) index.
+            planned.sort((a, b) => (newPath.length < oldPath.length ? a.oldPath.length - b.oldPath.length : b.oldPath.length - a.oldPath.length));
             const upd = db.prepare('UPDATE tags SET path = ? WHERE id = ?');
-            const changedTagIds = [id];
-            for (const d of descendants) {
-              const did = toNumber(d.id);
-              changedTagIds.push(did);
-              upd.run(`${newPath}${d.path.slice(oldPath.length)}`, did);
+            const changedTagIds: number[] = [];
+            for (const entry of planned) {
+              changedTagIds.push(entry.id);
+              upd.run(entry.targetPath, entry.id);
             }
-            const ph = changedTagIds.map(() => '?').join(',');
-            const mediaRows = db.prepare(`SELECT DISTINCT media_id FROM media_tags WHERE tag_id IN (${ph})`).all(...changedTagIds) as Array<{ media_id: number | bigint }>;
+            const mediaRows = db.prepare(`SELECT DISTINCT media_id FROM media_tags WHERE tag_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(changedTagIds)) as Array<{ media_id: number | bigint }>;
             syncMediaFtsBatch(db, mediaRows.map((r) => toNumber(r.media_id)));
           }
         }
@@ -93,9 +109,8 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     if (!target) return;
     const { allowed, unlocked, tagIds } = target;
     withTransaction(db, () => {
-      const ph = tagIds.map(() => '?').join(',');
-      const mediaIds = (db.prepare(`SELECT DISTINCT media_id FROM media_tags WHERE tag_id IN (${ph})`).all(...tagIds) as Array<{ media_id: number | bigint }>).map((r) => toNumber(r.media_id));
-      db.prepare(`DELETE FROM tags WHERE id IN (${ph})`).run(...tagIds);
+      const mediaIds = (db.prepare(`SELECT DISTINCT media_id FROM media_tags WHERE tag_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(tagIds)) as Array<{ media_id: number | bigint }>).map((r) => toNumber(r.media_id));
+      db.prepare(`DELETE FROM tags WHERE id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(tagIds));
       recomputeOrganizedFlag(db, mediaIds);
       syncMediaFtsBatch(db, mediaIds);
     });

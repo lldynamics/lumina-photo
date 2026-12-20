@@ -63,6 +63,18 @@ export const FFPROBE_BIN = selectFfprobe([
   'ffprobe',
 ]);
 
+// Every untrusted input is a single local file, including descriptor paths.
+export function mediaInputArgs(file: string, heic = false): string[] {
+  const mov = 'mov,mp4,m4a,3gp,3g2,mj2';
+  // MOV external references default to disabled. Passing that demuxer-specific
+  // option to other formats makes FFmpeg reject valid MKV, AVI and TS files.
+  return [
+    '-protocol_whitelist', 'file',
+    '-format_whitelist', heic ? mov : mov + ',matroska,webm,avi,mpegts',
+    '-i', file,
+  ];
+}
+
 export interface VideoProbeInfo {
   width: number;
   height: number;
@@ -194,7 +206,7 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
   try {
     ({ stdout } = await execFileAsync(
       FFPROBE_BIN,
-      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', ...mediaInputArgs(filePath)],
       { maxBuffer: 4 * 1024 * 1024, timeout: 15000 },
     ));
   } catch (error) {
@@ -270,6 +282,19 @@ export function killActiveVideoProcesses(): void {
   }
 }
 
+export function sendAccessGuardedStream(reply: FastifyReply, stream: fs.ReadStream, checkAccess?: () => void) {
+  const guarded = createAccessGuardTransform(checkAccess);
+  const cancel = () => guarded.destroy();
+  reply.raw.once('close', cancel);
+  guarded.once('close', () => reply.raw.off('close', cancel));
+  void pipeline(stream, guarded).catch(error => guarded.destroy(error));
+  if (reply.raw.destroyed || reply.raw.closed) {
+    cancel();
+    return reply;
+  }
+  return reply.send(guarded);
+}
+
 function createAccessGuardTransform(checkAccess?: () => void, onError?: () => void, onChunk?: () => void): Transform {
   let lastCheck = 0;
   return new Transform({
@@ -340,7 +365,7 @@ export async function extractVideoPoster(
   await withVideoInput(filePath, access, access?.tmpDir ?? os.tmpdir(), true, async (inputFile, fd) => {
     const run = async (seek: string[]) => {
       access?.checkAccess?.();
-      await spawnFfmpeg(['-y', ...seek, '-i', inputFile, '-frames:v', '1', '-q:v', '2', outJpgPath], {
+      await spawnFfmpeg(['-y', ...seek, ...mediaInputArgs(inputFile), '-frames:v', '1', '-q:v', '2', outJpgPath], {
         timeout: 20_000,
         fd,
         errorMsg: '视频预览转换失败',
@@ -367,16 +392,14 @@ export async function streamVideoRange(
   const { handle, stat } = await openCheckedReadFile(filePath, libraryRoot);
   let streaming = false;
   try {
+    if (req.raw.aborted || reply.raw.destroyed) return reply;
     checkAccess?.();
     const fileSize = Number(stat.size);
     const range = req.headers.range;
     const sendStream = (options?: { start: number; end: number }) => {
       const stream = handle.createReadStream(options);
-      const cancel = () => stream.destroy();
-      reply.raw.once('close', cancel);
-      stream.once('close', () => reply.raw.off('close', cancel));
       streaming = true;
-      return reply.send(stream);
+      return sendAccessGuardedStream(reply, stream, checkAccess);
     };
 
     if (!range) {
@@ -509,7 +532,11 @@ export async function ensurePrivateVideo(
   const opened = await openCheckedReadFile(source, access.libraryRoot);
   try {
     access.checkAccess?.();
-    return await cachePrivateVideo(cfg, source, reply, opened, access);
+    const result = await cachePrivateVideo(cfg, source, reply, opened, access);
+    if (reply.raw.destroyed) throw new Error('请求已关闭');
+    // Revalidate each viewer separately, including cache hits and joined jobs.
+    access.checkAccess?.();
+    return result;
   } finally {
     await opened.handle.close();
   }
@@ -531,10 +558,15 @@ async function cachePrivateVideo(
   if (reply.raw.destroyed) throw new Error('请求已关闭');
   retainVideoForResponse(reply, dest, directory, cfg.lgCacheMaxBytes);
   if (fs.existsSync(dest)) {
-    await fsPromises.utimes(dest, new Date(), new Date());
-    return dest;
+    try {
+      await fsPromises.utimes(dest, new Date(), new Date());
+      return dest;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
   if (await diskSpace(cfg).check() === 'blocked') throw Object.assign(new Error(DISK_MESSAGE), { statusCode: 507 });
+  if (reply.raw.destroyed) throw new Error('请求已关闭');
   const pending = privateVideoJobs.get(dest);
   if (pending) return pending;
   if (privateVideoJobs.size >= 2) throw Object.assign(new Error('正在准备其他视频，请稍后重试'), { statusCode: 503 });
@@ -633,7 +665,7 @@ export async function ensureVideoHoverPreview(
         const args = [
           '-y',
           ...(startSec > 0 ? ['-ss', String(startSec)] : []),
-          '-i', inputFile, '-map', '0:V:0', '-t', '3', '-an',
+          ...mediaInputArgs(inputFile), '-map', '0:V:0', '-t', '3', '-an',
           '-vf', "scale='max(2,trunc(min(360,iw)/2)*2)':-2,fps=15",
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmpOut,
         ];
@@ -742,7 +774,7 @@ export function buildVideoTranscodeArgs(opts: {
 
   return [
     ...prefix,
-    '-i', opts.inputFile,
+    ...mediaInputArgs(opts.inputFile),
     '-map', '0:V:0', '-map', '0:a:0?',
     ...metadataArgs,
     '-vf', vf,
@@ -932,6 +964,10 @@ export async function streamTranscodedVideo(
       const child = trackFfmpegChild(spawn(FFMPEG_BIN, args, {
         stdio: ['ignore', 'pipe', 'pipe', ...(resolvedInput.fd === undefined ? [] : [resolvedInput.fd])],
       }));
+      const startTimer = setTimeout(() => {
+        killChild();
+        finishError(new Error('视频转码启动超时'));
+      }, TRANSCODE_STALL_TIMEOUT_MS).unref();
       let stderrBuf = '';
       let settled = false;
       const killChild = () => {
@@ -940,22 +976,26 @@ export async function streamTranscodedVideo(
       const onDisconnect = () => {
         if (settled) return;
         settled = true;
+        clearTimeout(startTimer);
         killChild();
         reject(new Error('请求已关闭'));
       };
       const finishError = (err: Error) => {
         if (settled) return;
         settled = true;
+        clearTimeout(startTimer);
         reply.raw.off('close', onDisconnect);
         reject(err);
       };
       reply.raw.once('close', onDisconnect);
+      if (req.raw.aborted || reply.raw.destroyed) onDisconnect();
       child.stderr?.on('data', (chunk: Buffer) => {
         if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8', 0, Math.min(chunk.length, 4096 - stderrBuf.length));
       });
       child.stdout?.once('data', (chunk: Buffer) => {
         if (settled) return;
         settled = true;
+        clearTimeout(startTimer);
         reply.raw.off('close', onDisconnect);
         child.stdout?.pause();
         resolve({ proc: child, firstChunk: chunk });
@@ -991,8 +1031,11 @@ export async function streamTranscodedVideo(
       stallTimer = null;
     }
   };
+  let finalized = false;
   const cleanup = () => {
     clearStallTimer();
+    try { proc.stdout?.destroy(); } catch { /* ignore */ }
+    try { proc.stderr?.destroy(); } catch { /* ignore */ }
     try { if (!proc.killed) proc.kill('SIGKILL'); } catch { /* ignore */ }
   };
   const resetStallTimer = () => {
@@ -1005,20 +1048,29 @@ export async function streamTranscodedVideo(
   };
 
   const guarded = createAccessGuardTransform(access.checkAccess, cleanup, resetStallTimer);
-  reply.raw.once('close', cleanup);
-  guarded.once('close', cleanup);
-  proc.once('close', () => {
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
     clearStallTimer();
     releaseSlot();
     reply.raw.off('close', cleanup);
     guarded.off('close', cleanup);
     void releaseInput().catch(() => {});
-  });
+  };
+  reply.raw.once('close', cleanup);
+  guarded.once('close', cleanup);
+  proc.once('exit', finalize);
+  proc.once('close', finalize);
   proc.once('error', (error) => {
     clearStallTimer();
     guarded.destroy(error);
   });
 
+  if (req.raw.aborted || reply.raw.destroyed) {
+    cleanup();
+    guarded.destroy();
+    return reply;
+  }
   resetStallTimer();
   guarded.write(firstChunk);
   proc.stdout!.pipe(guarded);

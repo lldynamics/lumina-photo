@@ -30,7 +30,7 @@ function summaryKey(where, maxItems, groupBy) {
 }
 
 const scratch = {};
-parentPort.on('message', ({ key, where, size, maxItems, groupBy, wantMatches, queuedAt }) => {
+function read({ key, where, size, maxItems, groupBy, wantMatches, queuedAt }) {
   if (profiling && queuedAt !== undefined) {
     const ms = performance.now() - queuedAt;
     mergeTimings({ workerQueue: { count: 1, ms, maxMs: ms, cpuMs: null } });
@@ -61,6 +61,20 @@ parentPort.on('message', ({ key, where, size, maxItems, groupBy, wantMatches, qu
     parentPort.postMessage({ key, bytes, matches, timings: profiling ? drainTimings() : undefined }, [bytes.buffer]);
   } finally {
     db.exec('ROLLBACK');
+  }
+}
+parentPort.on('message', job => {
+  if (job.close) {
+    parentPort.close();
+    return;
+  }
+  try {
+    read(job);
+  } catch (err) {
+    // A failed query should only fall back for this key. If rollback itself
+    // failed, discard the connection instead of reusing a stale snapshot.
+    if (db.isTransaction) throw err;
+    parentPort.postMessage({ key: job.key, bytes: null });
   }
 });
 parentPort.on('close', () => db.close());

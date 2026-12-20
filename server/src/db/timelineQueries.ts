@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
-import { buildPrivacySqlCondition } from '../media/folderPrivacy.js';
 import {
   clampAspectRatio,
   SKELETON_MAX_ITEMS,
@@ -22,7 +21,7 @@ import type {
 import { timed } from '../services/performanceMonitor.js';
 import { timelineMatches, type TimelineMatchData } from './timelineMatches.js';
 import { toNumber } from './connection.js';
-import { buildAllowedLibraryCondition, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
+import { buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
 
 const timelineBucketSql = (groupBy: TimelineGroupBy) => `COALESCE(m.estimated_period, m.${groupBy === 'day' ? 'day_bucket' : 'month_bucket'})`;
 
@@ -96,7 +95,7 @@ export function getTimelineSkeleton(
 }
 
 // For a broad size range SQLite otherwise walks the file-size index and sorts
-// the entire result. Probe at most 65 entries in idx_media_filesize, then let
+// the entire result. Probe at most 65 entries in idx_media_storage_bytes, then let
 // the timeline index supply the order when few live rows fall outside the range.
 // The probe and read must share a snapshot. Trashed items use the normal filter.
 export function applyTimelineSizeBounds(
@@ -106,10 +105,10 @@ export function applyTimelineSizeBounds(
     [size.minFileSizeBytes, '>=', '<'], [size.maxFileSizeBytes, '<=', '>'],
   ] as const) {
     if (!bound || bound <= 0) continue;
-    const outside = `SELECT id FROM media WHERE deleted_at IS NULL AND file_size ${exclude} ?`;
+    const outside = `SELECT id FROM media WHERE deleted_at IS NULL AND (file_size + COALESCE(live_photo_size, 0)) ${exclude} ?`;
     const count = toNumber(db.prepare(`SELECT COUNT(*) AS n FROM (${outside} LIMIT 65)`).get(bound)!.n);
     if (count === 0) continue;
-    where.sql += count <= 64 ? ` AND m.id NOT IN (${outside})` : ` AND m.file_size ${include} ?`;
+    where.sql += count <= 64 ? ` AND m.id NOT IN (${outside})` : ` AND (m.file_size + COALESCE(m.live_photo_size, 0)) ${include} ?`;
     where.params.push(bound);
   }
 }
@@ -398,28 +397,24 @@ export function getBucketPage(
     : { bucket, ids: rows.map((row) => toNumber(row.id)), nextCursor };
 }
 
-function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], allowedLibraryIds?: number[] | null): MemoryYearGroup[] {
-  const scope = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
-  const privacy = buildPrivacySqlCondition(db, 'm', { kind: 'global' });
+function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], scope: WhereSpec, cutoff = `${year}-01-01`): MemoryYearGroup[] {
   const conditions = [
-    'm.deleted_at IS NULL',
+    scope.sql,
     'm.estimated_period IS NULL',
     'm.day_bucket < ?',
     `substr(m.day_bucket, 6, 5) IN (${patterns.map(() => '?').join(',')})`,
-    scope.clause,
-    privacy.clause,
-  ].filter(Boolean);
+  ];
   const rows = db
     .prepare(
       `WITH ranked AS (
          SELECT m.id, substr(m.day_bucket, 1, 4) AS year, count(*) OVER (PARTITION BY substr(m.day_bucket, 1, 4)) AS total,
                 row_number() OVER (PARTITION BY substr(m.day_bucket, 1, 4) ORDER BY m.taken_at_ts DESC, m.id DESC) AS position
-         FROM media m WHERE ${conditions.join(' AND ')}
+         FROM media m ${conditions.join(' AND ')}
        )
        SELECT ${MEDIA_ITEM_SELECT}, ranked.year, ranked.total FROM ranked JOIN media m ON m.id=ranked.id
        WHERE ranked.position <= 18 ORDER BY ranked.year DESC, ranked.position`,
     )
-    .all(`${year}-01-01`, ...patterns, ...scope.params, ...privacy.params);
+    .all(...scope.params, cutoff, ...patterns);
   const years = new Map<number, MemoryYearGroup>();
   for (const row of rows) {
     const previous = Number(row.year);
@@ -434,12 +429,17 @@ function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], allo
 const monthDayPattern = (date: Date) => `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
 export const getOnThisDayMemories = (db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null): MemoryYearGroup[] =>
-  getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], allowedLibraryIds);
+  getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], buildWhereClause(db, { allowedLibraryIds: allowedLibraryIds ?? undefined }));
 
-export function getOnThisDayMemoriesWithFallback(db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null): MemoriesResponse {
-  const exact = getOnThisDayMemories(db, refDate, allowedLibraryIds);
+export function getOnThisDayMemoriesWithFallback(
+  db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null, allPhotosView = false,
+): MemoriesResponse {
+  const scope = buildWhereClause(db, { allowedLibraryIds: allowedLibraryIds ?? undefined, allPhotosView });
+  const exact = getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], scope);
   if (exact.length) return { memories: exact, isNearbyFallback: false };
   const patterns = [-3, -2, -1, 1, 2, 3].map((offset) => monthDayPattern(new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() + offset)));
-  const memories = getMemoryYears(db, refDate.getFullYear(), patterns, allowedLibraryIds);
+  const earliest = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() - 3);
+  const cutoff = earliest.getFullYear() < refDate.getFullYear() ? `${earliest.getFullYear()}-${monthDayPattern(earliest)}` : undefined;
+  const memories = getMemoryYears(db, refDate.getFullYear(), patterns, scope, cutoff);
   return { memories, isNearbyFallback: memories.length > 0 };
 }

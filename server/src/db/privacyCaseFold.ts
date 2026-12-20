@@ -1,7 +1,11 @@
 // A conservative Unicode fold for privacy comparisons on case-insensitive
 // filesystems. Overmatching is preferable to exposing a protected directory.
 export function privacyCaseFold(value: string): string {
-  return value.normalize('NFKC').toUpperCase().toLowerCase().normalize('NFC');
+  // Compatibility folding must never turn a character inside a filename
+  // into a path separator (notably the fullwidth slash).
+  return value.split('/').map(segment =>
+    segment.normalize('NFKC').toUpperCase().toLowerCase().normalize('NFC').replaceAll('/', '／'),
+  ).join('/');
 }
 
 export function privacyExactPath(value: string): string {

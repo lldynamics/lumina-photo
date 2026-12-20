@@ -1,8 +1,8 @@
-import { initWallIndexes } from './wallOrder.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { reverseGeocodeOffline } from '../media/geocoder.js';
 import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js';
-import { toNumber, withTransaction } from './connection.js';
+import { initWallIndexes } from './wallOrder.js';
+import { registerPathFunctions, toNumber, withTransaction } from './connection.js';
 import { initShortSearchIndex, insertMediaFtsSql, resetShortSearchIndex, syncMediaFtsBatch } from './mediaFts.js';
 
 const pendingGeocode = 'gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0';
@@ -16,7 +16,25 @@ function upsertSetting(db: DatabaseSync, key: string, value: string, nowIso: str
   ).run(key, value, nowIso);
 }
 
+function initFolderInventory(db: DatabaseSync): void {
+  const installed = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='trigger'
+    AND name IN ('lumina_catalog_folders_del','lumina_catalog_folders_move')`).get()?.n;
+  if (installed === 2) return;
+  // One rebuild when upgrading an insert-only catalog. Both live and trashed
+  // media need their original path for the privacy rules to keep working.
+  const prune = `DELETE FROM catalog_folders WHERE library_id=OLD.library_id AND folder_path=OLD.folder_path
+    AND NOT EXISTS (SELECT 1 FROM media WHERE library_id=OLD.library_id AND folder_path=OLD.folder_path AND deleted_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM media WHERE library_id=OLD.library_id AND folder_path=OLD.folder_path AND deleted_at IS NOT NULL);`;
+  db.exec(`DELETE FROM catalog_folders;
+    INSERT INTO catalog_folders (library_id,folder_path) SELECT DISTINCT library_id,folder_path FROM media;
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_folders_del AFTER DELETE ON media BEGIN ${prune} END;
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_folders_move AFTER UPDATE OF library_id,folder_path ON media
+      WHEN OLD.library_id IS NOT NEW.library_id OR OLD.folder_path IS NOT NEW.folder_path BEGIN ${prune} END;`);
+}
+
 export function initSchema(db: DatabaseSync): void {
+  registerPathFunctions(db);
+  const newDatabase = !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
   db.exec(`
     CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS folder_unlock_generations (subject TEXT PRIMARY KEY, generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -49,7 +67,6 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_media_day_bucket ON media(deleted_at, day_bucket);
     CREATE INDEX IF NOT EXISTS idx_media_gps ON media(deleted_at, gps_lat, gps_lng);
     CREATE INDEX IF NOT EXISTS idx_media_location ON media(deleted_at, location_name);
-    CREATE INDEX IF NOT EXISTS idx_media_filesize ON media(deleted_at, file_size DESC);
     CREATE TABLE IF NOT EXISTS smart_albums (
       id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'sparkles',
       filter_json TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -124,6 +141,19 @@ export function initSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_faces_media ON media_faces(media_id);
     CREATE INDEX IF NOT EXISTS idx_faces_person ON media_faces(person_id);
+    CREATE TABLE IF NOT EXISTS edit_geometry (
+      media_id INTEGER PRIMARY KEY REFERENCES edit_originals(media_id) ON DELETE CASCADE,
+      transforms TEXT NOT NULL
+    );
+    -- Active faces retain their live assignments. Only faces removed by a crop
+    -- need their assignment and embedding stored alongside the original box.
+    CREATE TABLE IF NOT EXISTS edit_face_origins (
+      media_id INTEGER NOT NULL REFERENCES edit_geometry(media_id) ON DELETE CASCADE,
+      face_id INTEGER NOT NULL, box_x REAL NOT NULL, box_y REAL NOT NULL, box_w REAL NOT NULL, box_h REAL NOT NULL,
+      person_id INTEGER REFERENCES people(id) ON DELETE SET NULL, confidence REAL, embedding BLOB, created_at TEXT,
+      PRIMARY KEY(media_id, face_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_edit_faces_person ON edit_face_origins(person_id) WHERE person_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('admin', 'member', 'viewer')), passcode_hash TEXT NOT NULL,
@@ -133,6 +163,12 @@ export function initSchema(db: DatabaseSync): void {
 
   migrateSharesTableIfNeeded(db);
   withTransaction(db, () => {
+    // Migrate old destructive account and guest-role triggers together, once.
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='protect_family_owner'").get()) {
+      db.exec(`DROP TRIGGER IF EXISTS family_admin_vote_removed;
+        DROP TRIGGER IF EXISTS family_vote_removed;
+        DROP TRIGGER IF EXISTS mobile_account_removed;`);
+    }
     const hasColumn = (table: string, name: string) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name);
     const addColumn = (table: string, name: string, declaration: string) => {
       if (!hasColumn(table, name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);
@@ -165,6 +201,7 @@ export function initSchema(db: DatabaseSync): void {
 
     initWallIndexes(db);
     db.exec(`
+      DROP INDEX IF EXISTS idx_media_filesize;
       DROP INDEX IF EXISTS idx_media_period_geom_cover;
       DROP INDEX IF EXISTS idx_media_period_timeline;
       DROP INDEX IF EXISTS idx_media_timeline;
@@ -223,6 +260,15 @@ export function initSchema(db: DatabaseSync): void {
         role TEXT NOT NULL CHECK(role IN ('read','add')), PRIMARY KEY(album,user_id)
       );
       CREATE INDEX IF NOT EXISTS family_user ON family_roles(user_id);
+      -- The built-in owner (0) has no users row. Keep cascading membership
+      -- for regular accounts and expose one read view to all family routes.
+      CREATE TABLE IF NOT EXISTS family_admin_roles (
+        album INTEGER PRIMARY KEY REFERENCES family_albums(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('read','add'))
+      );
+      CREATE VIEW IF NOT EXISTS family_members AS
+        SELECT album,user_id,role FROM family_roles
+        UNION ALL SELECT album,0 AS user_id,role FROM family_admin_roles;
       CREATE TABLE IF NOT EXISTS family_items (
         album INTEGER NOT NULL REFERENCES family_albums(id) ON DELETE CASCADE,
         media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, PRIMARY KEY(album,media_id)
@@ -265,6 +311,14 @@ export function initSchema(db: DatabaseSync): void {
       CREATE TRIGGER IF NOT EXISTS family_project_prune_empty AFTER DELETE ON family_pages
         WHEN NOT EXISTS (SELECT 1 FROM family_pages WHERE album=OLD.album AND kind=OLD.kind)
         BEGIN DELETE FROM family_projects WHERE album=OLD.album AND kind=OLD.kind; END;
+      DELETE FROM family_projects WHERE NOT EXISTS (
+        SELECT 1 FROM family_pages p WHERE p.album=family_projects.album AND p.kind=family_projects.kind
+      );
+      CREATE TRIGGER IF NOT EXISTS family_admin_vote_removed AFTER DELETE ON family_admin_roles
+        WHEN NOT EXISTS (SELECT 1 FROM family_albums WHERE id=OLD.album AND owner=0)
+        BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=0; END;
+      CREATE TRIGGER IF NOT EXISTS family_admin_vote_readonly AFTER UPDATE OF role ON family_admin_roles WHEN NEW.role='read'
+        BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=0; END;
       CREATE TRIGGER IF NOT EXISTS family_vote_removed AFTER DELETE ON family_roles
         WHEN NOT EXISTS (SELECT 1 FROM family_albums WHERE id=OLD.album AND owner=OLD.user_id)
         BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=OLD.user_id; END;
@@ -276,10 +330,12 @@ export function initSchema(db: DatabaseSync): void {
       );
       CREATE INDEX IF NOT EXISTS mobile_state_account ON mobile_state(account,revision);
       CREATE UNIQUE INDEX IF NOT EXISTS mobile_wall_position ON mobile_state(account) WHERE kind='wall';
+      CREATE TRIGGER IF NOT EXISTS protect_family_owner BEFORE DELETE ON users
+        WHEN EXISTS (SELECT 1 FROM family_albums WHERE owner=OLD.id)
+        BEGIN SELECT RAISE(ABORT,'请先移交家庭相册'); END;
       CREATE TRIGGER IF NOT EXISTS mobile_account_removed AFTER DELETE ON users
         BEGIN
           DELETE FROM mobile_state WHERE account=OLD.id;
-          DELETE FROM family_albums WHERE owner=OLD.id;
         END;
       CREATE TRIGGER IF NOT EXISTS mobile_item_removed AFTER DELETE ON media
         BEGIN DELETE FROM mobile_state WHERE item=OLD.id; END;
@@ -320,6 +376,8 @@ export function initSchema(db: DatabaseSync): void {
       CREATE TRIGGER IF NOT EXISTS set_library_stable AFTER INSERT ON libraries WHEN NEW.stable_id IS NULL
       BEGIN UPDATE libraries SET stable_id = lower(hex(randomblob(16))) WHERE id = NEW.id; END;
       CREATE INDEX IF NOT EXISTS idx_media_live_rel ON media(library_id, live_photo_rel_path) WHERE live_photo_rel_path IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_media_retained_name ON media(library_id, rel_path COLLATE NOCASE);
+      CREATE INDEX IF NOT EXISTS idx_media_retained_motion ON media(library_id, live_photo_rel_path COLLATE NOCASE) WHERE live_photo_rel_path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS ingest_watchers (
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, source_path TEXT NOT NULL UNIQUE,
         target_library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, target_folder_path TEXT NOT NULL DEFAULT '',
@@ -362,21 +420,30 @@ export function initSchema(db: DatabaseSync): void {
         INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) VALUES (NEW.library_id, NEW.folder_path);
       END;
     `);
-    if (!db.prepare('SELECT 1 FROM catalog_folders LIMIT 1').get() && db.prepare('SELECT 1 FROM media LIMIT 1').get()) {
-      db.exec('INSERT OR IGNORE INTO catalog_folders (library_id, folder_path) SELECT DISTINCT library_id, folder_path FROM media');
-    }
+    initFolderInventory(db);
     addColumn('live_fingerprints', 'file_revision', 'TEXT');
     // Pin existing mobile settings to the scanned file pair, not the availability of a lazy hash.
     if (!hasColumn('mobile_state', 'source_revision')) {
       db.exec(`ALTER TABLE mobile_state ADD COLUMN source_revision TEXT;
         ALTER TABLE mobile_state ADD COLUMN content_key TEXT;
         UPDATE mobile_state AS s SET (source_revision,content_key) = (
-          SELECT json_array(m.indexed_file_revision,m.live_photo_rel_path IS NOT NULL,lf.file_revision),
+          SELECT json_array(m.indexed_file_revision || coalesce(m.source_epoch,''),m.live_photo_rel_path IS NOT NULL,lf.file_revision),
             CASE WHEN m.live_photo_rel_path IS NULL THEN m.full_hash ELSE m.full_hash || ':' || lf.motion_hash END
           FROM media m LEFT JOIN live_fingerprints lf ON lf.media_id=m.id WHERE m.id=s.item
         ) WHERE s.item>0;`);
     }
     addColumn('ingest_watchers', 'source_identity', 'TEXT');
+    // Only infer the old generated wrapper once. A new phone may itself have an album named iPhone.
+    if (!hasColumn('ingest_watchers', 'legacy_album_root')) {
+      db.exec(`ALTER TABLE ingest_watchers ADD COLUMN legacy_album_root INTEGER REFERENCES albums(id) ON DELETE SET NULL;
+        UPDATE ingest_watchers AS w SET legacy_album_root=(
+          SELECT a.id FROM albums a WHERE a.parent_id IS NULL AND a.name='iPhone'
+            AND a.description=('Lumina 上传助手 · 收件箱 ' || w.id)
+            AND EXISTS (SELECT 1 FROM albums child WHERE child.parent_id=a.id AND child.description=a.description)
+            AND NOT EXISTS (SELECT 1 FROM albums other WHERE other.parent_id IS NULL AND other.description=a.description AND other.id<>a.id)
+            AND NOT EXISTS (SELECT 1 FROM album_media m WHERE m.album_id=a.id)
+        );`);
+    }
     addColumn('transfer_ingest_bindings', 'request_id', 'TEXT');
     addColumn('trash_fingerprints', 'operation_id', 'TEXT');
     addColumn('ingest_watchers', 'auto_index_ai', 'INTEGER NOT NULL DEFAULT 1');
@@ -384,12 +451,18 @@ export function initSchema(db: DatabaseSync): void {
     addColumn('ingest_watchers', 'retry_pending', 'INTEGER NOT NULL DEFAULT 0');
     addColumn('ingest_copied_sources', 'media_id', 'INTEGER REFERENCES media(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_ingest_copied_media ON ingest_copied_sources(media_id)');
+    addColumn('folder_unlock_generations', 'epoch', 'TEXT');
+    addColumn('users', 'session_epoch', 'INTEGER NOT NULL DEFAULT 0');
     initCatalogRevisions(db);
     initShortSearchIndex(db);
   });
   backfillOfflineLocationsIfNeeded(db);
   withTransaction(db, () => migrateFtsTableIfNeeded(db));
   seedDefaultSmartAlbumsIfNeeded(db);
+  // Only a brand new database may enter enrollment. Never infer it from an empty password.
+  if (newDatabase) {
+    db.exec("INSERT INTO app_settings VALUES ('admin_setup_pending', '1', datetime('now'))");
+  }
 }
 
 function migrateSharesTableIfNeeded(db: DatabaseSync): void {

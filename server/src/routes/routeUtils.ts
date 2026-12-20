@@ -28,13 +28,15 @@ import {
   resolveSafeMediaPath,
   UnsafePathError,
 } from '../media/osTrash.js';
-import { streamTranscodedVideo, streamVideoRange, type VideoTranscodeQuality } from '../media/videoPipeline.js';
+import { sendAccessGuardedStream, streamTranscodedVideo, streamVideoRange, type VideoTranscodeQuality } from '../media/videoPipeline.js';
 import { appendZipBuffer, appendZipFile, ZipEntryNames } from '../media/zipEntries.js';
 import { SECURITY_RESPONSE_HEADERS } from '../services/cryptoAuth.js';
 
 export type OnlineMediaInfo = NonNullable<ReturnType<typeof getOnlineMediaFilePaths>>;
 
 export function parsePositiveId(raw: unknown): number | null {
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null;
+  if (typeof raw === 'string' && !raw.trim()) return null;
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
@@ -53,8 +55,8 @@ export function parsePositiveIdArray(raw: unknown): number[] {
   const seen = new Set<number>();
   const out: number[] = [];
   for (const x of raw) {
-    const n = Number(x);
-    if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+    const n = parsePositiveId(x);
+    if (n !== null && !seen.has(n)) {
       seen.add(n);
       out.push(n);
     }
@@ -63,12 +65,20 @@ export function parsePositiveIdArray(raw: unknown): number[] {
 }
 
 export function parseCsvPositiveIds(
-  raw: string | undefined,
+  raw: unknown,
   maxCount: number,
   reply: FastifyReply,
   msgs: { empty: string; tooMany: string; invalid: string },
 ): number[] | null {
-  const rawIds = raw?.trim() ?? '';
+  if (raw === undefined) {
+    reply.code(400).send({ error: msgs.empty });
+    return null;
+  }
+  if (typeof raw !== 'string') {
+    reply.code(400).send({ error: msgs.invalid });
+    return null;
+  }
+  const rawIds = raw.trim();
   if (!rawIds) {
     reply.code(400).send({ error: msgs.empty });
     return null;
@@ -133,14 +143,20 @@ export function filterIdsToAllowedLibraries(
   db: DatabaseSync,
   mediaIds: number[],
   allowedLibraryIds: number[] | null,
+  opts?: { activeOnly?: boolean },
 ): number[] {
-  if (!Array.isArray(allowedLibraryIds) || mediaIds.length === 0) return mediaIds;
-  if (allowedLibraryIds.length === 0) return [];
-  const rows = db
-    .prepare(
-      'SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND library_id IN (SELECT value FROM json_each(?))',
-    )
-    .all(JSON.stringify(mediaIds), JSON.stringify(allowedLibraryIds)) as Array<{ id: number | bigint }>;
+  if (mediaIds.length === 0) return [];
+  if (Array.isArray(allowedLibraryIds) && allowedLibraryIds.length === 0) return [];
+  const activeCond = opts?.activeOnly ? ' AND deleted_at IS NULL' : '';
+  const rows = Array.isArray(allowedLibraryIds)
+    ? (db
+        .prepare(
+          `SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?)) AND library_id IN (SELECT value FROM json_each(?))${activeCond}`,
+        )
+        .all(JSON.stringify(mediaIds), JSON.stringify(allowedLibraryIds)) as Array<{ id: number | bigint }>)
+    : (db
+        .prepare(`SELECT id FROM media WHERE id IN (SELECT value FROM json_each(?))${activeCond}`)
+        .all(JSON.stringify(mediaIds)) as Array<{ id: number | bigint }>);
   return rows.map((r) => toNumber(r.id));
 }
 
@@ -169,12 +185,12 @@ export function resolveScopedMediaIds(
     }
     return [];
   }
-  const unlockedIds = filterUnlockedMediaIds(db, rawIds, unlocked);
-  if (unlockedIds.length === 0 && opts.lockedError) {
+  const scoped = filterIdsToAllowedLibraries(db, rawIds, allowed);
+  const mediaIds = filterUnlockedMediaIds(db, scoped, unlocked);
+  if (scoped.length && mediaIds.length === 0 && opts.lockedError) {
     reply.code(403).send({ error: opts.lockedError, folderLocked: true });
     return null;
   }
-  const mediaIds = filterIdsToAllowedLibraries(db, unlockedIds, allowed);
   if (mediaIds.length === 0) {
     reply.code(403).send({ error: opts.forbiddenError });
     return null;
@@ -244,7 +260,7 @@ export async function sendCheckedFileStream(
   if (opts.downloadFilename) {
     reply.header('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(opts.downloadFilename)}`);
   }
-  return reply.send(handle.createReadStream());
+  return sendAccessGuardedStream(reply, handle.createReadStream(), opts.checkAccess);
 }
 
 export async function serveMediaThumbnail(
@@ -610,6 +626,8 @@ export function openSseStream(
 
   reply.hijack();
   const res = reply.raw;
+  const disconnected = () => req.raw.aborted || res.destroyed || res.closed || res.writableEnded;
+  if (disconnected()) return null;
   res.writeHead(200, {
     ...SECURITY_RESPONSE_HEADERS,
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -618,17 +636,30 @@ export function openSseStream(
     ...(req.raw.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
     ...opts.extraHeaders,
   });
+  if (disconnected()) return null;
   opts.streams.set(res, opts.owner);
+  const cleanup = () => {
+    if (!opts.streams.delete(res)) return;
+    clearInterval(heartbeat);
+    res.off('close', cleanup);
+    res.off('finish', cleanup);
+    // subscribe() may synchronously send the first event before returning
+    // its disposer. Let the route finish assigning it before unsubscribing.
+    queueMicrotask(opts.onClose);
+  };
 
   const sendRaw = (record: string) => {
-    if (res.destroyed || res.writableEnded) return;
+    if (disconnected()) return cleanup();
     try {
       if (!opts.sessionStillCurrent(req)) {
         res.end('event: access-changed\ndata: {}\n\n');
+        cleanup();
       } else if (!res.write(record)) {
+        cleanup();
         res.destroy();
       }
     } catch {
+      cleanup();
       res.destroy();
     }
   };
@@ -642,11 +673,8 @@ export function openSseStream(
   }, opts.heartbeatMs);
   heartbeat.unref();
 
-  res.once('close', () => {
-    clearInterval(heartbeat);
-    opts.streams.delete(res);
-    opts.onClose();
-  });
+  res.once('close', cleanup);
+  res.once('finish', cleanup);
 
   return { sendRaw, sendEvent };
 }

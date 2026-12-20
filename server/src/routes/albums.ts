@@ -4,25 +4,20 @@ import { toNumber, withTransaction } from '../db/connection.js';
 import { getAlbumTree, getDescendantAlbumIds, recomputeOrganizedFlag } from '../db/queries.js';
 import { getUnlockedFolderKeys, isMediaIdLockedForRequest } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds } from './auth.js';
-import { hasUnauthorizedLinkedMedia, requirePositiveId, resolveScopedMediaIds } from './routeUtils.js';
+import { albumScopeDenied } from '../db/queryFilters.js';
+import { requirePositiveId, resolveScopedMediaIds } from './routeUtils.js';
 
 function wouldCreateCycle(db: DatabaseSync, albumId: number, targetParentId: number | null): boolean {
   if (targetParentId === null) return false;
   return targetParentId === albumId || getDescendantAlbumIds(db, albumId).includes(targetParentId);
 }
 
-export function albumHasUnauthorizedMedia(
-  db: DatabaseSync,
-  albumIds: number[],
-  allowed: number[] | null,
-  unlockedKeys?: ReadonlySet<string>,
-): boolean {
-  return hasUnauthorizedLinkedMedia(db, 'album_media', 'album_id', albumIds, allowed, unlockedKeys);
-}
+export const albumHasUnauthorizedMedia = albumScopeDenied;
 
 export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): void {
   function mutateAlbumMedia(req: FastifyRequest<{ Params: { id: string }; Body: { mediaIds: number[] } }>, reply: FastifyReply, mode: 'add' | 'remove') {
-    const albumId = Number(req.params.id);
+    const albumId = requirePositiveId(req.params.id, reply, '无效的相册 ID');
+    if (!albumId) return;
     if (mode === 'add' && !db.prepare('SELECT id FROM albums WHERE id = ?').get(albumId)) {
       return reply.code(404).send({ error: '相册不存在' });
     }
@@ -58,15 +53,23 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
   }));
 
   app.post<{ Body: { name: string; description?: string; parentId?: number | null } }>('/api/albums', async (req, reply) => {
-    const name = req.body?.name?.trim();
+    if (typeof req.body?.name !== 'string' || (req.body.description != null && typeof req.body.description !== 'string')) {
+      return reply.code(400).send({ error: '相册名称和说明必须为文本' });
+    }
+    const name = req.body.name.trim();
     if (!name) return reply.code(400).send({ error: '相册名称不能为空' });
 
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
-    const parentId = req.body.parentId !== undefined && req.body.parentId !== null ? Number(req.body.parentId) : null;
+    let parentId: number | null = null;
+    if (req.body.parentId !== undefined && req.body.parentId !== null) {
+      const pid = requirePositiveId(req.body.parentId, reply, '无效的父级相册 ID');
+      if (!pid) return;
+      parentId = pid;
+    }
     if (parentId !== null) {
       if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(parentId)) return reply.code(404).send({ error: '父级相册不存在' });
-      if (albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, parentId), allowed, unlocked)) {
+      if (albumHasUnauthorizedMedia(db, [parentId], allowed, unlocked)) {
         return reply.code(403).send({ error: '无权修改该父相册层级' });
       }
     }
@@ -90,7 +93,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
 
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
-    if (albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, id), allowed, unlocked)) {
+    if (albumHasUnauthorizedMedia(db, [id], allowed, unlocked)) {
       return reply.code(403).send({ error: '该相册包含无权访问图库的照片，仅管理员可修改' });
     }
 
@@ -98,6 +101,10 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     const sets: string[] = [];
     const params: Array<string | number | null> = [];
 
+    if ((body.name !== undefined && typeof body.name !== 'string') ||
+        (body.description != null && typeof body.description !== 'string')) {
+      return reply.code(400).send({ error: '相册名称和说明必须为文本' });
+    }
     if (body.name !== undefined) {
       const name = body.name.trim();
       if (!name) return reply.code(400).send({ error: '相册名称不能为空' });
@@ -109,15 +116,20 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
       params.push(body.description ? body.description.trim() : null);
     }
     if (body.parentId !== undefined) {
-      const pid = body.parentId === null ? null : Number(body.parentId);
+      let pid: number | null = null;
+      if (body.parentId !== null) {
+        const parsedPid = requirePositiveId(body.parentId, reply, '无效的目标父相册 ID');
+        if (!parsedPid) return;
+        pid = parsedPid;
+      }
       const oldParent = existing.parent_id === null ? null : toNumber(existing.parent_id);
-      if (oldParent !== null && oldParent !== pid && albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, oldParent), allowed, unlocked)) {
+      if (oldParent !== null && oldParent !== pid && albumHasUnauthorizedMedia(db, [oldParent], allowed, unlocked)) {
         return reply.code(403).send({ error: '无权修改原父相册层级' });
       }
       if (pid !== null) {
         if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(pid)) return reply.code(404).send({ error: '目标父相册不存在' });
         if (wouldCreateCycle(db, id, pid)) return reply.code(400).send({ error: '不能将相册移动到自己或子相册下' });
-        if (albumHasUnauthorizedMedia(db, getDescendantAlbumIds(db, pid), allowed, unlocked)) {
+        if (albumHasUnauthorizedMedia(db, [pid], allowed, unlocked)) {
           return reply.code(403).send({ error: '无权修改目标父相册层级' });
         }
       }
@@ -132,12 +144,12 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
         const cid = requirePositiveId(body.coverMediaId, reply, '无效的封面照片 ID');
         if (!cid) return;
         const mediaRow = db.prepare('SELECT id, library_id FROM media WHERE id = ? AND deleted_at IS NULL').get(cid) as { id: number | bigint; library_id: number | bigint } | undefined;
-        if (!mediaRow) return reply.code(404).send({ error: '指定的封面照片不存在' });
-        if (allowed !== null && !allowed.includes(toNumber(mediaRow.library_id))) {
+        if (
+          !mediaRow ||
+          (allowed !== null && !allowed.includes(toNumber(mediaRow.library_id))) ||
+          isMediaIdLockedForRequest(db, cid, unlocked)
+        ) {
           return reply.code(403).send({ error: '无权使用该照片作为相册封面' });
-        }
-        if (isMediaIdLockedForRequest(db, cid, unlocked)) {
-          return reply.code(403).send({ error: '该照片位于已加密文件夹中，请先解锁', folderLocked: true });
         }
         sets.push('cover_media_id = ?');
         params.push(cid);
@@ -160,13 +172,12 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
     const albumIds = getDescendantAlbumIds(db, id);
-    if (albumHasUnauthorizedMedia(db, albumIds, allowed, unlocked)) {
+    if (albumHasUnauthorizedMedia(db, [id], allowed, unlocked)) {
       return reply.code(403).send({ error: '该相册包含无权访问图库的照片，仅管理员可删除' });
     }
 
     withTransaction(db, () => {
-      const ph = albumIds.map(() => '?').join(',');
-      const affectedRows = db.prepare(`SELECT DISTINCT media_id FROM album_media WHERE album_id IN (${ph})`).all(...albumIds) as Array<{ media_id: number | bigint }>;
+      const affectedRows = db.prepare('SELECT DISTINCT media_id FROM album_media WHERE album_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(albumIds)) as Array<{ media_id: number | bigint }>;
       db.prepare('DELETE FROM albums WHERE id = ?').run(id);
       recomputeOrganizedFlag(db, affectedRows.map((r) => toNumber(r.media_id)));
     });

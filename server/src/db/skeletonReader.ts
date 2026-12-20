@@ -9,7 +9,10 @@ import { buildWhereClause } from './queryFilters.js';
 // and non-shareable databases keep the synchronous path without starting a thread.
 export class SkeletonReader {
   private worker?: Worker;
-  private disabled = false;
+  private closed = false;
+  private retryAt = 0;
+  private retryDelay = 1000;
+  private readonly stopping = new Set<Promise<void>>();
   private idle?: NodeJS.Timeout;
   private readonly pending = new Map<string, {
     receive?: (data: TimelineMatchData) => void;
@@ -20,7 +23,7 @@ export class SkeletonReader {
   constructor(private readonly db: DatabaseSync) {}
 
   read(key: string, filter: MediaFilterParams, maxItems: number, groupBy: TimelineGroupBy): Promise<Buffer | null> | null {
-    if (this.disabled || this.db.isTransaction) return null;
+    if (this.closed || Date.now() < this.retryAt || this.db.isTransaction) return null;
     const shared = this.pending.get(key);
     if (shared) return shared.promise;
     // Apply backpressure before cloning another query into the worker mailbox.
@@ -28,41 +31,14 @@ export class SkeletonReader {
       const oldest = this.pending.values().next().value!;
       return oldest.promise.then(() => this.read(key, filter, maxItems, groupBy));
     }
+    let dbPath;
     if (!this.worker) {
       if (!this.db.prepare('SELECT 1 FROM media WHERE id >= 20000 LIMIT 1').get()) return null;
       const path = this.db.prepare('PRAGMA database_list').get()?.file;
       if (!path || this.db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') return null;
-      const worker = new Worker(new URL('./skeletonWorker.mjs', import.meta.url), {
-        workerData: { path, source: import.meta.url.endsWith('.ts') },
-      });
-      this.worker = worker;
-      worker.on('message', ({ key, bytes, matches, timings }: { key: string; bytes: Uint8Array; matches?: TimelineMatchData; timings?: Timings }) => {
-        if (timings) mergeTimings(timings);
-        const job = this.pending.get(key);
-        if (matches && !this.disabled) job?.receive?.(matches);
-        job?.resolve(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-        this.pending.delete(key);
-        if (!this.pending.size) {
-          worker.unref();
-          this.idle = setTimeout(() => {
-            this.worker = undefined;
-            void worker.terminate();
-          }, 60_000).unref();
-        }
-      });
-      worker.on('error', error => console.warn('[timeline] Falling back to synchronous reads', error));
-      worker.on('exit', () => {
-        if (worker !== this.worker) return;
-        clearTimeout(this.idle);
-        this.disabled = true;
-        for (const job of this.pending.values()) job.resolve(null);
-        this.pending.clear();
-        this.worker = undefined;
-      });
-      worker.unref();
+      dbPath = path;
     }
-    // Resolve permissions, short-search readiness and tokenizer choice on the app connection.
-    // The worker chooses a size index plan inside its own read transaction.
+    // Resolve permissions and tokenizer readiness before acquiring a worker.
     const { minFileSizeBytes, maxFileSizeBytes } = filter;
     const size = !filter.trashedOnly && (minFileSizeBytes || maxFileSizeBytes)
       ? { minFileSizeBytes, maxFileSizeBytes } : undefined;
@@ -70,6 +46,39 @@ export class SkeletonReader {
       ? { ...filter, minFileSizeBytes: undefined, maxFileSizeBytes: undefined }
       : filter);
     const receive = prepareMatchReceiver(this.db, where);
+    if (!this.worker) {
+      const worker = new Worker(new URL('./skeletonWorker.mjs', import.meta.url), {
+        workerData: { path: dbPath, source: import.meta.url.endsWith('.ts') },
+      });
+      this.worker = worker;
+      worker.on('message', ({ key, bytes, matches, timings }: { key: string; bytes: Uint8Array | null; matches?: TimelineMatchData; timings?: Timings }) => {
+        if (worker !== this.worker) return;
+        this.retryDelay = 1000;
+        if (timings) mergeTimings(timings);
+        const job = this.pending.get(key);
+        if (matches && !this.closed) {
+          // A stale or busy revision read must not strand a completed request.
+          try { job?.receive?.(matches); } catch (error) { console.warn('[timeline] Skipping match cache update', error); }
+        }
+        job?.resolve(bytes ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : null);
+        this.pending.delete(key);
+        if (!this.pending.size) {
+          worker.unref();
+          this.idle = setTimeout(() => this.stopWorker(), 60_000).unref();
+        }
+      });
+      worker.on('error', error => console.warn('[timeline] Falling back to synchronous reads', error));
+      worker.on('exit', () => {
+        if (worker !== this.worker) return;
+        clearTimeout(this.idle);
+        this.retryAt = Date.now() + this.retryDelay;
+        this.retryDelay = Math.min(60_000, this.retryDelay * 2);
+        for (const job of this.pending.values()) job.resolve(null);
+        this.pending.clear();
+        this.worker = undefined;
+      });
+      worker.unref();
+    }
     let resolve!: (value: Buffer | null) => void;
     const promise = new Promise<Buffer | null>(done => { resolve = done; });
     clearTimeout(this.idle);
@@ -79,9 +88,29 @@ export class SkeletonReader {
     return promise;
   }
 
+  private stopWorker() {
+    const worker = this.worker;
+    if (!worker) return;
+    this.worker = undefined;
+    for (const job of this.pending.values()) job.resolve(null);
+    this.pending.clear();
+    worker.ref();
+    const stopped = new Promise<void>(resolve => {
+      const timer = setTimeout(() => { void worker.terminate(); }, 5000).unref();
+      worker.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      worker.postMessage({ close: true });
+    });
+    this.stopping.add(stopped);
+    void stopped.then(() => this.stopping.delete(stopped));
+  }
+
   async close() {
-    this.disabled = true;
+    this.closed = true;
     clearTimeout(this.idle);
-    await this.worker?.terminate();
+    this.stopWorker();
+    await Promise.all(this.stopping);
   }
 }

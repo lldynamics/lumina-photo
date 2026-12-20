@@ -1,30 +1,19 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
-import { getDescendantAlbumIds, getSmartAlbumsWithCounts, isSmartAlbumFilterVisible, sanitizeMediaFilterParams } from '../db/queries.js';
+import { invalidSavedFilter, parseStoredMediaFilter } from '../db/queryFilters.js';
+import { getSmartAlbumsWithCounts, isSmartAlbumFilterVisible, sanitizeMediaFilterParams } from '../db/queries.js';
 import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
-import { albumHasUnauthorizedMedia } from './albums.js';
-import { getAllowedLibraryIds } from './auth.js';
+import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin } from './auth.js';
 import { requirePositiveId } from './routeUtils.js';
 
-function hasInvalidFolderPath(raw: unknown): boolean {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const fp = (raw as Record<string, unknown>).folderPath;
-  if (typeof fp !== 'string' || fp === '') return false;
-  const clean = fp.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '').trim();
-  return !clean || clean.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'));
-}
-
 export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync): void {
-  const filterVisible = (req: FastifyRequest, filter: ReturnType<typeof sanitizeMediaFilterParams>) =>
-    isSmartAlbumFilterVisible(filter, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), listFolderPrivacyRules(db));
-
-  const parseStoredFilter = (raw: string) => {
-    try {
-      return sanitizeMediaFilterParams(JSON.parse(raw));
-    } catch {
-      return {};
-    }
+  const filterVisible = (req: FastifyRequest, json: string) => {
+    const filter = parseStoredMediaFilter(json);
+    // Corrupt rules cannot safely be assigned to a scope. Allow the owner
+    // to repair/remove one by ID without exposing it through the list.
+    if (!filter) return isGlobalAdmin(req) && getRequestAuth(req)?.currentUser?.id === null;
+    return isSmartAlbumFilterVisible(db, filter, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), listFolderPrivacyRules(db));
   };
 
   function validateAndSanitizeFilter(
@@ -33,8 +22,8 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
     rawFilter: unknown,
     opts: { allowAutoScope: boolean; scopeErr: string },
   ) {
-    if (hasInvalidFolderPath(rawFilter)) {
-      reply.code(400).send({ error: '无效的文件夹路径' });
+    if (invalidSavedFilter(rawFilter)) {
+      reply.code(400).send({ error: '无效的文件夹路径或搜索条件' });
       return null;
     }
     const allowed = getAllowedLibraryIds(req);
@@ -47,15 +36,8 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
         return null;
       }
     }
-    if (filter.albumId !== undefined) {
-      const albumScope = filter.includeSubAlbums === false ? [filter.albumId] : getDescendantAlbumIds(db, filter.albumId);
-      if (albumHasUnauthorizedMedia(db, albumScope, allowed, unlocked)) {
-        reply.code(403).send({ error: '无权引用包含未授权图库或已加密文件夹媒体的相册' });
-        return null;
-      }
-    }
-    if (!isSmartAlbumFilterVisible(filter, allowed, unlocked, listFolderPrivacyRules(db))) {
-      reply.code(403).send({ error: '无权引用未解锁的文件夹' });
+    if (!isSmartAlbumFilterVisible(db, filter, allowed, unlocked, listFolderPrivacyRules(db))) {
+      reply.code(403).send({ error: '无权引用该相册或未解锁的文件夹' });
       return null;
     }
     return filter;
@@ -66,8 +48,13 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
   }));
 
   app.post<{ Body: { name?: string; icon?: string; filter?: unknown } }>('/api/smart-albums', async (req, reply) => {
-    const name = String(req.body?.name ?? '').trim();
+    if (typeof req.body?.name !== 'string') return reply.code(400).send({ error: '智能相册名称不能为空且不能超过 80 个字符' });
+    const name = req.body.name.trim();
     if (!name || name.length > 80) return reply.code(400).send({ error: '智能相册名称不能为空且不能超过 80 个字符' });
+    if (req.body?.icon !== undefined && typeof req.body.icon !== 'string') {
+      return reply.code(400).send({ error: '无效的智能相册图标' });
+    }
+    const icon = (req.body?.icon ?? 'sparkles').trim() || 'sparkles';
     const filter = validateAndSanitizeFilter(req, reply, req.body?.filter, {
       allowAutoScope: true,
       scopeErr: '受限成员创建智能相册必须指定已授权图库范围',
@@ -78,7 +65,7 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
     const maxRow = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS mx FROM smart_albums').get() as { mx: number | bigint };
     const res = db
       .prepare('INSERT INTO smart_albums (name, icon, filter_json, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name, String(req.body?.icon ?? 'sparkles').trim() || 'sparkles', JSON.stringify(filter), toNumber(maxRow.mx) + 1, nowIso, nowIso);
+      .run(name, icon, JSON.stringify(filter), toNumber(maxRow.mx) + 1, nowIso, nowIso);
 
     return { id: toNumber(res.lastInsertRowid), smartAlbums: getSmartAlbumsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)) };
   });
@@ -90,21 +77,23 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
       if (!id) return;
       const existing = db.prepare('SELECT id, filter_json FROM smart_albums WHERE id = ?').get(id) as { id: number | bigint; filter_json: string } | undefined;
       if (!existing) return reply.code(404).send({ error: '智能相册不存在' });
-      if (!filterVisible(req, parseStoredFilter(existing.filter_json))) return reply.code(403).send({ error: '无权修改该智能相册' });
+      if (!filterVisible(req, existing.filter_json)) return reply.code(403).send({ error: '无权修改该智能相册' });
 
       const body = req.body ?? {};
       const sets: string[] = [];
       const params: Array<string | number> = [];
 
       if (body.name !== undefined) {
-        const name = String(body.name).trim();
+        if (typeof body.name !== 'string') return reply.code(400).send({ error: '智能相册名称不能为空且不能超过 80 个字符' });
+        const name = body.name.trim();
         if (!name || name.length > 80) return reply.code(400).send({ error: '智能相册名称不能为空且不能超过 80 个字符' });
         sets.push('name = ?');
         params.push(name);
       }
       if (body.icon !== undefined) {
+        if (typeof body.icon !== 'string') return reply.code(400).send({ error: '无效的智能相册图标' });
         sets.push('icon = ?');
-        params.push(String(body.icon).trim() || 'sparkles');
+        params.push(body.icon.trim() || 'sparkles');
       }
       if (body.filter !== undefined) {
         const sanitized = validateAndSanitizeFilter(req, reply, body.filter, {
@@ -131,7 +120,7 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
     if (!id) return;
     const existing = db.prepare('SELECT filter_json FROM smart_albums WHERE id = ?').get(id) as { filter_json: string } | undefined;
     if (!existing) return reply.code(404).send({ error: '智能相册不存在' });
-    if (!filterVisible(req, parseStoredFilter(existing.filter_json))) return reply.code(403).send({ error: '无权删除该智能相册' });
+    if (!filterVisible(req, existing.filter_json)) return reply.code(403).send({ error: '无权删除该智能相册' });
     db.prepare('DELETE FROM smart_albums WHERE id = ?').run(id);
     return { ok: true, smartAlbums: getSmartAlbumsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)) };
   });

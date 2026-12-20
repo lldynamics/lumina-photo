@@ -10,7 +10,7 @@ import Fastify from 'fastify';
 import { openDatabase, withTransaction } from '../src/db/connection.js';
 import { backfillShortSearchIndex, shortSearchReady } from '../src/db/mediaFts.js';
 import {
-  getBucketMedia, getBucketPage, getMediaItemsByIds, getSmartAlbumsWithCounts, getTimelineBuckets,
+  getBucketMedia, getBucketPage, getLibraryStats, getMediaItemsByIds, getOnThisDayMemoriesWithFallback, getSmartAlbumsWithCounts, getTimelineBuckets,
   getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
 } from '../src/db/queries.js';
 import { buildWhereClause } from '../src/db/queryFilters.js';
@@ -40,6 +40,44 @@ function fixture(t: TestContext, file = ':memory:') {
   }
   return { db, add };
 }
+
+test('All Photos follows folder boundaries without changing search, collections or global exclusions', t => {
+  const { db, add } = fixture(t);
+  add(1, '旅行.jpg', 'work');
+  add(2, '旅行.jpg', 'work/child');
+  add(3, '旅行.jpg', 'workshop');
+  add(4, '旅行.jpg', 'work', 2);
+  add(5, '旅行.jpg', 'work/excluded');
+  add(6, '旅行.jpg', 'work/locked');
+  db.exec(`
+    UPDATE media SET is_favorite=1, rating=5;
+    INSERT INTO folder_privacy VALUES (1,'work',2,NULL,NULL,'now'),
+      (1,'work/excluded',1,NULL,NULL,'now'), (1,'work/locked',0,'hash',NULL,'now');
+    INSERT INTO albums (id, name, created_at, updated_at) VALUES (1, 'Album', 'now', 'now');
+    INSERT INTO album_media (album_id,media_id,added_at) SELECT 1,id,'now' FROM media;
+  `);
+  syncMediaFtsBatch(db, [1, 2, 3, 4, 5, 6]);
+  const ids = (filter: MediaFilterParams) => [...getTimelineSkeleton(db, filter).ids];
+  const home = { allPhotosView: true, minRating: 4, mediaType: 'photo' } as const;
+  assert.deepEqual(ids(home), [4, 3]);
+  assert.deepEqual(ids({ ...home, allowedLibraryIds: [1] }), [3]);
+  assert.equal(getTimelineSkeleton(db, home, 1, 'day').header.totalCount, 2);
+  assert.deepEqual(getMediaItemsByIds(db, [1, 2, 3, 4], home).map(item => item.id), [3, 4]);
+  assert.deepEqual(getBucketPage(db, '2025-06', home, { limit: 10, offset: 0, previous: false, idsOnly: true }).ids, [4, 3]);
+  for (const filter of [{ search: '旅行' }, { ...home, search: '旅行' }, { favoriteOnly: true }, { inboxOnly: true }, { albumId: 1 }]) {
+    assert.deepEqual(ids(filter), [4, 3, 2, 1]);
+  }
+  assert.deepEqual(ids({ libraryId: 1, folderPath: 'work', includeSubfolders: true }), [2, 1]);
+  const stats = getLibraryStats(db, [1]);
+  assert.equal(stats.allPhotosCount, 1);
+  assert.equal(stats.totalMedia, 3);
+  assert.equal(stats.favoriteCount, 3);
+  for (const day of [12, 13]) {
+    const date = new Date(2026, 5, day);
+    assert.equal(getOnThisDayMemoriesWithFallback(db, date, [1]).memories[0].count, 3);
+    assert.equal(getOnThisDayMemoriesWithFallback(db, date, [1], true).memories[0].count, 1);
+  }
+});
 
 test('old FTS data stays searchable during resumable backfill, with the same short-term matches and scope', async (t) => {
   const { db, add } = fixture(t);

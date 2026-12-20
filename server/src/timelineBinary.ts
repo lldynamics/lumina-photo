@@ -43,17 +43,23 @@ export function dequantizeAspectRatio(quantized: number): number {
   return Math.min(TIMELINE_MAX_ASPECT_RATIO, Math.max(TIMELINE_MIN_ASPECT_RATIO, ar));
 }
 
+// Bitwise alignment would wrap above the signed 32-bit range.
+function alignedHeaderEnd(headerBytes: number): number {
+  if (headerBytes > 0xffff_ffff) throw new Error('时间线骨架头部长度无效');
+  return Math.ceil((8 + headerBytes) / 4) * 4;
+}
+
 export function encodeTimelineSkeletonBinary(
   header: TimelineSkeletonHeader,
   ids: Uint32Array,
   ratios: Uint16Array,
 ): Uint8Array {
-  const includeArrays = header.mode === 'full' && !header.locked && ids.length > 0;
+  const includeArrays = header.mode === 'full' && !header.locked;
   if (includeArrays && (ids.length !== ratios.length || ids.length !== header.totalCount)) {
     throw new Error('Skeleton binary payload lengths do not match header.totalCount');
   }
   const headerBytes = textEncoder.encode(JSON.stringify(header));
-  const alignedPayloadStart = (8 + headerBytes.byteLength + 3) & ~3;
+  const alignedPayloadStart = alignedHeaderEnd(headerBytes.byteLength);
   const idsByteLen = includeArrays ? ids.length * 4 : 0;
   const ratiosByteLen = includeArrays ? ratios.length * 2 : 0;
   const totalBytes = alignedPayloadStart + idsByteLen + ratiosByteLen;
@@ -112,7 +118,14 @@ export function decodeTimelineSkeletonBinary(buffer: ArrayBuffer): TimelineSkele
     throw new Error('时间线骨架版本不受支持');
   }
 
-  if (header.mode !== 'full' || header.locked || header.totalCount <= 0) {
+  if ((header.mode !== 'full' && header.mode !== 'fallback') ||
+      !Number.isSafeInteger(header.totalCount) || header.totalCount < 0 ||
+      (header.mode === 'full' && header.totalCount > SKELETON_MAX_ITEMS) ||
+      header.buckets.some(b => !b || !Number.isSafeInteger(b.count) || b.count < 0 || b.count > header.totalCount)) {
+    throw new Error('时间线骨架数量或模式无效');
+  }
+
+  if (header.mode !== 'full' || header.locked || header.totalCount === 0) {
     return {
       header,
       ids: new Uint32Array(0),
@@ -120,7 +133,7 @@ export function decodeTimelineSkeletonBinary(buffer: ArrayBuffer): TimelineSkele
     };
   }
 
-  const alignedPayloadStart = (headerEnd + 3) & ~3;
+  const alignedPayloadStart = alignedHeaderEnd(headerByteLen);
   const idsByteLen = header.totalCount * 4;
   const ratiosByteLen = header.totalCount * 2;
   if (alignedPayloadStart + idsByteLen + ratiosByteLen > buffer.byteLength) {
@@ -203,8 +216,14 @@ export function decodeThumbBatchBinary(buffer: ArrayBuffer): DecodedThumbBatchIt
   let offset = headerEnd;
   const decoded: DecodedThumbBatchItem[] = [];
   for (const entry of header.items) {
-    if (entry.status === 'ok' && entry.byteLength > 0) {
-      if (offset + entry.byteLength > buffer.byteLength) {
+    if (!entry || !Number.isSafeInteger(entry.id) || entry.id <= 0 || !Number.isFinite(entry.mtimeMs) ||
+        !Number.isSafeInteger(entry.byteLength) || entry.byteLength < 0 ||
+        !['ok', 'denied', 'pending', 'missing'].includes(entry.status) ||
+        (entry.status === 'ok') !== (entry.byteLength > 0)) {
+      throw new Error('批量缩略图条目或长度无效');
+    }
+    if (entry.status === 'ok') {
+      if (entry.byteLength > buffer.byteLength - offset) {
         throw new Error('批量缩略图数据截断');
       }
       decoded.push({
@@ -223,5 +242,6 @@ export function decodeThumbBatchBinary(buffer: ArrayBuffer): DecodedThumbBatchIt
       });
     }
   }
+  if (offset !== buffer.byteLength) throw new Error('批量缩略图数据长度不符');
   return decoded;
 }

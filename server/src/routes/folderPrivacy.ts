@@ -8,8 +8,10 @@ import {
   buildUnlockCookieValue,
   canonicalizeLibraryFolderPath,
   canonicalizeLibraryFolderPathById,
+  exclusionCodes,
   folderPrivacyKey,
-  folderUnlockCookieIsCurrent,
+  parseUnlockedFolderKeys,
+  FOLDER_UNLOCK_COOKIE_NAME,
   getBlockingLockRule,
   getFolderPrivacyRule,
   getUnlockedFolderKeys,
@@ -28,7 +30,7 @@ import {
   SlidingWindowRateLimiter,
   verifySecretAsync,
 } from '../services/cryptoAuth.js';
-import type { FolderPrivacyRuleItem } from '../types.js';
+import type { FolderExclusionScope, FolderPrivacyRuleItem } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isLibraryAllowed, isSecureRequest, requireGlobalAdmin } from './auth.js';
 import { requirePositiveId, sendRouteError, writeFolderUnlockCookie } from './routeUtils.js';
 
@@ -56,12 +58,13 @@ function buildRuleItems(
   const libRows = db.prepare('SELECT id, name FROM libraries').all() as Array<{ id: number | bigint; name: string }>;
   const libNameMap = new Map<number, string>(libRows.map((r) => [toNumber(r.id), r.name]));
 
-  return listFolderPrivacyRules(db)
+  return listFolderPrivacyRules(db, 'all')
     .filter((r) => allowedLibraryIds === null || allowedLibraryIds.includes(r.libraryId))
     .map((r) => ({
       libraryId: r.libraryId,
       libraryName: libNameMap.get(r.libraryId) ?? `图库 #${r.libraryId}`,
       folderPath: r.folderPath,
+      exclusionScope: r.exclusionScope,
       isExcluded: r.isExcluded,
       isLocked: r.isLocked,
       isUnlocked: r.isLocked ? unlockedKeys.has(folderPrivacyKey(r.libraryId, r.folderPath)) : false,
@@ -77,8 +80,10 @@ export function registerFolderPrivacyRoutes(
   adminSecret: string,
   sessionStillCurrent?: (req: FastifyRequest) => boolean,
 ): void {
-  const getScopedTrees = (req: FastifyRequest, unlockedKeys: ReadonlySet<string>) =>
-    buildFolderAlbumTrees(db, unlockedKeys, getAllowedLibraryIds(req));
+  const getScopedTrees = (req: FastifyRequest) => buildFolderAlbumTrees(db, () => {
+    if (sessionStillCurrent && !sessionStillCurrent(req)) throw new FolderOperationError('访问权限已变化，请重新登录', 401);
+    return parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req));
+  }, getAllowedLibraryIds(req));
 
   function setUnlockCookie(
     reply: FastifyReply,
@@ -88,12 +93,13 @@ export function registerFolderPrivacyRoutes(
     revokePrevious = true,
   ): void {
     const subject = getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req);
-    if (!folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
-      unlocked.clear();
-      if (newlyVerifiedKey) unlocked.add(newlyVerifiedKey);
+    const valid = parseUnlockedFolderKeys(req, db, adminSecret, subject);
+    for (const key of unlocked) {
+      if (key !== newlyVerifiedKey && !valid.has(key)) unlocked.delete(key);
     }
     if (revokePrevious) revokeFolderUnlocks(db, subject);
     const cookieVal = buildUnlockCookieValue(unlocked, db, adminSecret, subject);
+    req.cookies[FOLDER_UNLOCK_COOKIE_NAME] = cookieVal ?? undefined;
     setRequestUnlockedFolders(req, unlocked);
     writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookieVal);
   }
@@ -108,6 +114,7 @@ export function registerFolderPrivacyRoutes(
     Body: {
       libraryId: number;
       folderPath?: string;
+      exclusionScope?: FolderExclusionScope;
       isExcluded?: boolean;
       lockAction?: 'set' | 'change' | 'remove';
       currentPasscode?: string;
@@ -121,6 +128,9 @@ export function registerFolderPrivacyRoutes(
     const libRow = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(libraryId) as { id: number | bigint; root_path: string } | undefined;
     if (!libRow) return reply.code(404).send({ error: '图库不存在' });
 
+    if (req.body?.folderPath !== undefined && typeof req.body.folderPath !== 'string') {
+      return reply.code(400).send({ error: '无效的文件夹路径' });
+    }
     const folderPath = resolveFolderOr400(reply, () =>
       req.body?.folderPath ? canonicalizeLibraryFolderPath(libRow.root_path, req.body.folderPath) : '',
     );
@@ -128,7 +138,14 @@ export function registerFolderPrivacyRoutes(
 
     const existing = getFolderPrivacyRule(db, libraryId, folderPath);
     const resolvedRulePath = existing ? existing.folderPath : folderPath;
-    const nextExcluded = typeof req.body?.isExcluded === 'boolean' ? req.body.isExcluded : (existing?.isExcluded ?? false);
+    const scope = req.body?.exclusionScope;
+    if (scope !== undefined && (typeof scope !== 'string' || !Object.hasOwn(exclusionCodes, scope))) {
+      return reply.code(400).send({ error: '无效的文件夹显示范围' });
+    }
+    // Legacy clients only set isExcluded. Password-only changes preserve the display scope.
+    const nextScope = scope ?? (typeof req.body?.isExcluded === 'boolean'
+      ? (req.body.isExcluded ? 'global' : 'none')
+      : existing?.exclusionScope ?? 'none');
     let nextLockHash = existing?.lockPasscodeHash ?? null;
     let nextLockUpdatedAt = existing?.lockUpdatedAt ?? null;
     const nowIso = new Date().toISOString();
@@ -138,7 +155,11 @@ export function registerFolderPrivacyRoutes(
     const key = folderPrivacyKey(libraryId, resolvedRulePath);
 
     const validateAndHashNewPasscode = async (tooShortMsg: string) => {
-      const pw = String(req.body?.newPasscode ?? '').trim();
+      if (typeof req.body?.newPasscode !== 'string') {
+        reply.code(400).send({ error: tooShortMsg });
+        return null;
+      }
+      const pw = req.body.newPasscode.trim();
       if (pw.length < 4) {
         reply.code(400).send({ error: tooShortMsg });
         return null;
@@ -151,7 +172,11 @@ export function registerFolderPrivacyRoutes(
     };
     const verifyCurrentPasscodeIfRequired = async (invalidMsg: string): Promise<boolean> => {
       if (!existing?.isLocked || !existing.lockPasscodeHash || req.body?.forceAdminReset) return true;
-      const ok = await verifySecretAsync(String(req.body?.currentPasscode ?? ''), existing.lockPasscodeHash);
+      if (typeof req.body?.currentPasscode !== 'string') {
+        reply.code(401).send({ error: invalidMsg });
+        return false;
+      }
+      const ok = await verifySecretAsync(req.body.currentPasscode, existing.lockPasscodeHash);
       if (!ok) reply.code(401).send({ error: invalidMsg });
       return ok;
     };
@@ -184,7 +209,7 @@ export function registerFolderPrivacyRoutes(
     const current = getFolderPrivacyRule(db, libraryId, folderPath);
     if (
       (current?.lockPasscodeHash ?? null) !== (existing?.lockPasscodeHash ?? null) ||
-      (current?.isExcluded ?? false) !== (existing?.isExcluded ?? false) ||
+      current?.exclusionScope !== existing?.exclusionScope ||
       (current?.updatedAt ?? null) !== (existing?.updatedAt ?? null)
     ) {
       return reply.code(409).send({ error: '文件夹隐私规则已更改，请重试' });
@@ -192,12 +217,12 @@ export function registerFolderPrivacyRoutes(
 
     const caseInsensitive = isCaseInsensitiveDirectory(libRow.root_path);
     withTransaction(db, () => {
-      if (!nextExcluded && !nextLockHash) {
+      if (nextScope === 'none' && !nextLockHash) {
         if (!caseInsensitive || existing) {
           db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing ? existing.folderPath : folderPath);
         }
       } else {
-        if (caseInsensitive && existing && existing.folderPath !== folderPath) {
+        if (existing && existing.folderPath !== folderPath) {
           db.prepare('DELETE FROM folder_privacy WHERE library_id = ? AND folder_path = ?').run(libraryId, existing.folderPath);
         }
         db.prepare(
@@ -208,7 +233,7 @@ export function registerFolderPrivacyRoutes(
              lock_passcode_hash = excluded.lock_passcode_hash,
              lock_updated_at = excluded.lock_updated_at,
              updated_at = excluded.updated_at`,
-        ).run(libraryId, folderPath, nextExcluded ? 1 : 0, nextLockHash, nextLockUpdatedAt, nowIso);
+        ).run(libraryId, folderPath, exclusionCodes[nextScope], nextLockHash, nextLockUpdatedAt, nowIso);
       }
     });
 
@@ -222,7 +247,7 @@ export function registerFolderPrivacyRoutes(
       ok: true,
       rules,
       unlockedCount: rules.filter((r) => r.isUnlocked).length,
-      libraries: await getScopedTrees(req, unlocked),
+      libraries: await getScopedTrees(req),
     };
   });
 
@@ -234,6 +259,9 @@ export function registerFolderPrivacyRoutes(
       if (!libraryId) return;
       if (!isLibraryAllowed(req, libraryId)) return reply.code(403).send({ error: '无权访问该图库' });
 
+      if (req.body?.folderPath !== undefined && typeof req.body.folderPath !== 'string') {
+        return reply.code(400).send({ error: '无效的文件夹路径' });
+      }
       const folderPath = resolveFolderOr400(reply, () =>
         req.body?.folderPath ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath) : '',
       );
@@ -243,7 +271,11 @@ export function registerFolderPrivacyRoutes(
       const unlocked = new Set(getUnlockedFolderKeys(req));
       const blocking = getBlockingLockRule(allRules, libraryId, folderPath, unlocked);
       if (!blocking || !blocking.lockPasscodeHash) {
-        return { ok: true, unlocked: true, libraries: await getScopedTrees(req, unlocked) };
+        return { ok: true, unlocked: true, libraries: await getScopedTrees(req) };
+      }
+
+      if (typeof req.body?.passcode !== 'string') {
+        return reply.code(400).send({ error: '请输入有效的文件夹密码' });
       }
 
       const clientIp = extractClientIp(req, cfg);
@@ -255,7 +287,7 @@ export function registerFolderPrivacyRoutes(
         return reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
       }
 
-      const passcode = String(req.body?.passcode ?? '');
+      const passcode = req.body.passcode;
       if (passcode.length > MAX_SECRET_LENGTH || !(await verifySecretAsync(passcode, blocking.lockPasscodeHash))) {
         return reply.code(401).send({ error: '文件夹密码不正确' });
       }
@@ -272,7 +304,7 @@ export function registerFolderPrivacyRoutes(
       unlocked.add(verifiedKey);
       setUnlockCookie(reply, req, unlocked, verifiedKey, false);
 
-      const libraries = await getScopedTrees(req, unlocked);
+      const libraries = await getScopedTrees(req);
       const stillBlocked = getBlockingLockRule(allRules, libraryId, folderPath, unlocked);
       return {
         ok: true,
@@ -290,7 +322,11 @@ export function registerFolderPrivacyRoutes(
       if (req.body?.all || req.body?.libraryId === undefined) {
         unlocked.clear();
       } else {
-        const libraryId = Number(req.body.libraryId);
+        const libraryId = requirePositiveId(req.body.libraryId, reply, '无效的图库 ID');
+        if (!libraryId) return;
+        if (req.body.folderPath !== undefined && typeof req.body.folderPath !== 'string') {
+          return reply.code(400).send({ error: '无效的文件夹路径' });
+        }
         const folderPath = resolveFolderOr400(reply, () =>
           req.body?.folderPath ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath) : '',
         );
@@ -302,7 +338,7 @@ export function registerFolderPrivacyRoutes(
       }
 
       setUnlockCookie(reply, req, unlocked);
-      return { ok: true, libraries: await getScopedTrees(req, unlocked) };
+      return { ok: true, libraries: await getScopedTrees(req) };
     },
   );
 }

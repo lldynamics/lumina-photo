@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { RAW_EXTS } from '../media/formats.js';
+import { buildAllPhotosVisibilitySql } from '../media/folderPrivacy.js';
 import type {
   GpsPointCluster,
   LibraryStats,
@@ -9,7 +10,7 @@ import type {
   MediaType,
   StorageBreakdownResponse,
 } from '../types.js';
-import { catalogRevision } from './catalogRevisions.js';
+import { catalogRevision, catalogSummaryCache } from './catalogRevisions.js';
 import { toNumber } from './connection.js';
 import { buildAllowedLibraryCondition, buildScopedMediaFilter, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT } from './queryFilters.js';
 
@@ -36,7 +37,7 @@ export function getLocationsSummary(db: DatabaseSync, allowedLibraryIds?: number
     dbCache = { rev, byScope: new Map() };
     locationsSummaryCache.set(db, dbCache);
   }
-  const cached = dbCache.byScope.get(scopeKey);
+  const cached = !db.isTransaction && dbCache.byScope.get(scopeKey);
   if (cached) return cached;
 
   const scope = buildScopedMediaFilter(db, '', allowedLibraryIds);
@@ -52,7 +53,8 @@ export function getLocationsSummary(db: DatabaseSync, allowedLibraryIds?: number
   const pointRows = db
     .prepare(
       `SELECT ROUND(gps_lat, 1) AS lat_bin, ROUND(gps_lng, 1) AS lng_bin, AVG(gps_lat) AS avg_lat,
-              AVG(gps_lng) AS avg_lng, COUNT(*) AS cnt, MAX(location_name) AS loc_name, MAX(id) AS cover_id
+              AVG(gps_lng) AS avg_lng, COUNT(*) AS cnt, MAX(location_name) AS loc_name, MAX(id) AS cover_id,
+              MIN(gps_lat) AS min_lat, MAX(gps_lat) AS max_lat, MIN(gps_lng) AS min_lng, MAX(gps_lng) AS max_lng
        FROM media WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL ${scope.andSql}
        GROUP BY ROUND(gps_lat, 1), ROUND(gps_lng, 1) ORDER BY cnt DESC LIMIT 500`,
     )
@@ -78,6 +80,7 @@ export function getLocationsSummary(db: DatabaseSync, allowedLibraryIds?: number
     const coverId = optId(r.cover_id);
     return {
       key: `${r.lat_bin},${r.lng_bin}`,
+      bounds: clusterBounds(r),
       lat: Number(r.avg_lat ?? r.lat_bin),
       lng: Number(r.avg_lng ?? r.lng_bin),
       count: toNumber(r.cnt),
@@ -109,8 +112,17 @@ export function getLocationsSummary(db: DatabaseSync, allowedLibraryIds?: number
     const oldest = dbCache.byScope.keys().next().value;
     if (oldest !== undefined) dbCache.byScope.delete(oldest);
   }
-  dbCache.byScope.set(scopeKey, result);
+  if (!db.isTransaction) dbCache.byScope.set(scopeKey, result);
   return result;
+}
+
+// The occupied rectangle is clipped to the actual viewport and cannot include
+// adjacent bins, even when the centroid is very close to the grid boundary.
+function clusterBounds(row: Record<string, unknown>): GpsPointCluster['bounds'] {
+  return {
+    minLat: Number(row.min_lat), maxLat: Number(row.max_lat),
+    minLng: Number(row.min_lng), maxLng: Number(row.max_lng),
+  };
 }
 
 /** Zoom- and viewport-adaptive GPS cluster query so panning anywhere never drops regions outside the global top-500. */
@@ -134,6 +146,9 @@ export function getViewportLocationClusters(
       `SELECT CAST(FLOOR(gps_lat / ?) AS INTEGER) AS lat_idx,
               CAST(FLOOR(gps_lng / ?) AS INTEGER) AS lng_idx,
               AVG(gps_lat) AS avg_lat, AVG(gps_lng) AS avg_lng,
+              MIN(gps_lat) AS min_lat, MAX(gps_lat) AS max_lat,
+              COALESCE(MIN(gps_lng) FILTER (WHERE gps_lng >= ?), MIN(gps_lng)) AS min_lng,
+              COALESCE(MAX(gps_lng) FILTER (WHERE gps_lng <= ?), MAX(gps_lng)) AS max_lng,
               COUNT(*) AS cnt, MAX(location_name) AS loc_name, MAX(id) AS cover_id
        FROM media
        WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
@@ -142,7 +157,7 @@ export function getViewportLocationClusters(
        ORDER BY cnt DESC
        LIMIT 250`,
     )
-    .all(cellDeg, cellDeg, ...boundsParams, ...scope.params) as Array<Record<string, unknown>>;
+    .all(cellDeg, cellDeg, minLng, maxLng, ...boundsParams, ...scope.params) as Array<Record<string, unknown>>;
 
   const optId = (v: unknown) => (v === null ? null : toNumber(v));
   const mtimeMap = getCoverMtimeMap(db, rows.map((r) => optId(r.cover_id)));
@@ -150,6 +165,7 @@ export function getViewportLocationClusters(
     const coverId = optId(r.cover_id);
     return {
       key: `${cellDeg}:${r.lat_idx},${r.lng_idx}`,
+      bounds: clusterBounds(r),
       lat: Number(r.avg_lat),
       lng: Number(r.avg_lng),
       count: toNumber(r.cnt),
@@ -177,7 +193,15 @@ export function getViewportLocationClusters(
 
 export function getStorageBreakdown(
   db: DatabaseSync,
-  opts: { mediaType?: MediaType; minBytes?: number; screenshotsOnly?: boolean; rawOnly?: boolean; limit?: number; allowedLibraryIds?: number[] | null } = {},
+  opts: {
+    mediaType?: MediaType;
+    minBytes?: number;
+    screenshotsOnly?: boolean;
+    rawOnly?: boolean;
+    limit?: number;
+    allowedLibraryIds?: number[] | null;
+    unlockedKeys?: ReadonlySet<string>;
+  } = {},
 ): StorageBreakdownResponse {
   const libTableCond = buildAllowedLibraryCondition('l.id', opts.allowedLibraryIds);
   const libs = db
@@ -192,13 +216,14 @@ export function getStorageBreakdown(
   }
 
   const rev = catalogRevision(db, ['media', 'privacy']);
-  const libScopeKey = libs.map((l) => `${toNumber(l.id)}:${l.name}`).join('|');
+  const unlockedKey = opts.unlockedKeys?.size ? JSON.stringify([...opts.unlockedKeys].sort()) : '';
+  const libScopeKey = `${JSON.stringify(libs.map(l => [toNumber(l.id), l.name]))}::${unlockedKey}`;
   let dbCache = storageSummaryCache.get(db);
   if (!dbCache || dbCache.rev !== rev) {
     dbCache = { rev, byScope: new Map() };
     storageSummaryCache.set(db, dbCache);
   }
-  let cachedSummary = dbCache.byScope.get(libScopeKey);
+  let cachedSummary = db.isTransaction ? undefined : dbCache.byScope.get(libScopeKey);
 
   if (!cachedSummary) {
     const rawExts = Array.from(RAW_EXTS);
@@ -264,6 +289,14 @@ export function getStorageBreakdown(
         .sort((a, b) => b.totalBytes - a.totalBytes || a.libraryId - b.libraryId);
     }
 
+    const trashScope = buildScopedMediaFilter(db, '', opts.allowedLibraryIds, { kind: 'locked_only', unlockedKeys: opts.unlockedKeys });
+    const trashRow = db
+      .prepare(
+        `SELECT COUNT(*) AS trash_count, COALESCE(SUM(file_size + COALESCE(live_photo_size, 0)), 0) AS trash_bytes
+         FROM media WHERE deleted_at IS NOT NULL ${trashScope.andSql}`,
+      )
+      .get(...trashScope.params) as { trash_count: number | bigint; trash_bytes: number | bigint };
+
     cachedSummary = {
       totalBytes: toNumber(summary.total_bytes),
       totalCount: toNumber(summary.total_count),
@@ -276,15 +309,15 @@ export function getStorageBreakdown(
       rawBytes: toNumber(summary.raw_bytes),
       rawCount: toNumber(summary.raw_count),
       livePhotoBytes: toNumber(summary.live_bytes),
-      trashBytes: toNumber(summary.trash_bytes),
-      trashCount: toNumber(summary.trash_count),
+      trashBytes: toNumber(trashRow.trash_bytes),
+      trashCount: toNumber(trashRow.trash_count),
       byLibrary,
     };
     if (dbCache.byScope.size >= 32) {
       const oldest = dbCache.byScope.keys().next().value;
       if (oldest !== undefined) dbCache.byScope.delete(oldest);
     }
-    dbCache.byScope.set(libScopeKey, cachedSummary);
+    if (!db.isTransaction) dbCache.byScope.set(libScopeKey, cachedSummary);
   }
 
   const filter: MediaFilterParams = {
@@ -301,7 +334,7 @@ export function getStorageBreakdown(
        FROM media m JOIN libraries l ON l.id = m.library_id ${where.sql}
        ORDER BY (m.file_size + COALESCE(m.live_photo_size, 0)) DESC, m.id DESC LIMIT ?`,
     )
-    .all(...where.params, Math.min(300, Math.max(10, opts.limit ?? 100))) as Array<Record<string, unknown>>;
+    .all(...where.params, Number.isFinite(opts.limit) ? Math.min(300, Math.max(10, Math.trunc(opts.limit!))) : 100) as Array<Record<string, unknown>>;
 
   return {
     ...cachedSummary,
@@ -316,6 +349,8 @@ export function getStorageBreakdown(
   };
 }
 
+const readStats = catalogSummaryCache<LibraryStats>(['media', 'privacy']);
+
 export function getLibraryStats(
   db: DatabaseSync,
   allowedLibraryIds?: number[] | null,
@@ -323,30 +358,37 @@ export function getLibraryStats(
 ): LibraryStats {
   const activeScope = buildScopedMediaFilter(db, '', allowedLibraryIds, { kind: 'global' });
   const trashScope = buildScopedMediaFilter(db, '', allowedLibraryIds, { kind: 'locked_only', unlockedKeys });
-  const activeRow = db
-    .prepare(
-      `SELECT COUNT(*) AS total_media, COUNT(CASE WHEN media_type = 'photo' THEN 1 END) AS photo_count,
-              COUNT(CASE WHEN media_type = 'video' THEN 1 END) AS video_count, COUNT(CASE WHEN is_favorite = 1 THEN 1 END) AS favorite_count,
-              COUNT(CASE WHEN is_organized = 0 THEN 1 END) AS inbox_count,
-              COALESCE(SUM(file_size + COALESCE(live_photo_size, 0)), 0) AS total_bytes
-       FROM media WHERE deleted_at IS NULL ${activeScope.andSql}`,
-    )
-    .get(...activeScope.params) as Record<string, unknown>;
-  const trashRow = db
-    .prepare(
-      `SELECT COUNT(*) AS trash_count, COALESCE(SUM(file_size + COALESCE(live_photo_size, 0)), 0) AS trash_bytes
-       FROM media WHERE deleted_at IS NOT NULL ${trashScope.andSql}`,
-    )
-    .get(...trashScope.params) as Record<string, unknown>;
+  const visible = buildAllPhotosVisibilitySql(db, '');
+  const scopeKey = JSON.stringify([activeScope.andSql, activeScope.params, trashScope.andSql, trashScope.params, visible]);
+  const result = readStats(db, scopeKey, () => {
+    const activeRow = db
+      .prepare(
+        `SELECT COUNT(*) AS total_media, COUNT(CASE WHEN media_type = 'photo' THEN 1 END) AS photo_count,
+                ${visible.clause ? `COUNT(*) FILTER (WHERE ${visible.clause}) AS all_photos_count,` : ''}
+                COUNT(CASE WHEN media_type = 'video' THEN 1 END) AS video_count, COUNT(CASE WHEN is_favorite = 1 THEN 1 END) AS favorite_count,
+                COUNT(CASE WHEN is_organized = 0 THEN 1 END) AS inbox_count,
+                COALESCE(SUM(file_size + COALESCE(live_photo_size, 0)), 0) AS total_bytes
+         FROM media WHERE deleted_at IS NULL ${activeScope.andSql}`,
+      )
+      .get(...visible.params, ...activeScope.params) as Record<string, unknown>;
+    const trashRow = db
+      .prepare(
+        `SELECT COUNT(*) AS trash_count, COALESCE(SUM(file_size + COALESCE(live_photo_size, 0)), 0) AS trash_bytes
+         FROM media WHERE deleted_at IS NOT NULL ${trashScope.andSql}`,
+      )
+      .get(...trashScope.params) as Record<string, unknown>;
 
-  return {
-    totalMedia: toNumber(activeRow.total_media),
-    photoCount: toNumber(activeRow.photo_count),
-    videoCount: toNumber(activeRow.video_count),
-    favoriteCount: toNumber(activeRow.favorite_count),
-    inboxCount: toNumber(activeRow.inbox_count),
-    trashCount: toNumber(trashRow.trash_count),
-    trashBytes: toNumber(trashRow.trash_bytes),
-    totalBytes: toNumber(activeRow.total_bytes),
-  };
+    return {
+      totalMedia: toNumber(activeRow.total_media),
+      allPhotosCount: toNumber(activeRow.all_photos_count ?? activeRow.total_media),
+      photoCount: toNumber(activeRow.photo_count),
+      videoCount: toNumber(activeRow.video_count),
+      favoriteCount: toNumber(activeRow.favorite_count),
+      inboxCount: toNumber(activeRow.inbox_count),
+      trashCount: toNumber(trashRow.trash_count),
+      trashBytes: toNumber(trashRow.trash_bytes),
+      totalBytes: toNumber(activeRow.total_bytes),
+    };
+  });
+  return { ...result };
 }

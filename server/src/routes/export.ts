@@ -13,6 +13,7 @@ import { FolderOperationError, resolveSafeFolderDir } from '../media/folderAlbum
 import { normalizeFolderPath } from '../media/folderPath.js';
 import { buildPrivacySqlCondition, getUnlockedFolderKeyList, getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
 import { renderJpegExportBuffer } from '../media/imagePipeline.js';
+import { assertNotOverlappingIngestWatchers } from '../media/autoIngest.js';
 import { assertNotOverlappingRegisteredLibraries } from '../media/importer.js';
 import { rootAttachment, rootAvailable } from '../media/libraryRoots.js';
 import { appStorageExclusion, isPathWithinAllowedRoots, resolveSafeMediaPath } from '../media/osTrash.js';
@@ -45,6 +46,11 @@ const EXPORT_MEDIA_SELECT = `
 function validateExportRequest(body: ExportRequest | undefined, reply: FastifyReply): body is ExportRequest {
   if (!body || !['selection', 'folder', 'filter'].includes(body.scope)) {
     reply.code(400).send({ error: '无效的导出范围' });
+    return false;
+  }
+  if ([body.zipName, body.destPath, body.folderPath].some(value =>
+    value !== undefined && (typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value)))) {
+    reply.code(400).send({ error: '导出文件名或路径无效' });
     return false;
   }
   if ((body.mediaIds && (!Array.isArray(body.mediaIds) || body.mediaIds.length > EXPORT_SELECTION_LIMIT)) || Buffer.byteLength(JSON.stringify(body)) > 2_000_000) {
@@ -112,6 +118,7 @@ function resolveExportMediaList(
         : undefined;
     const filter: MediaFilterParams = {
       ...sanitizeMediaFilterParams(rawFilter),
+      ...(rawFilter?.allPhotosView === true ? { allPhotosView: true } : {}),
       ...(rawFilter?.trashedOnly === true ? { trashedOnly: true } : {}),
       ...finiteCoords,
       unlockedFolderKeys: Array.isArray(unlockedKeys) ? unlockedKeys : unlockedKeys ? Array.from(unlockedKeys) : [],
@@ -344,52 +351,55 @@ export function registerExportRoutes(
     }
 
     activeDownloads.add(req.params.jobId);
-    const expected = items.length + unavailableSelections(job.req, items.length) + items.filter((item) => job.req.includeLiveVideo && item.livePhotoRelPath).length;
-    const includeDeleted = Boolean(job.req.scope === 'filter' && job.req.filter?.trashedOnly);
+    try {
+      const expected = items.length + unavailableSelections(job.req, items.length) + items.filter((item) => job.req.includeLiveVideo && item.livePhotoRelPath).length;
+      const includeDeleted = Boolean(job.req.scope === 'filter' && job.req.filter?.trashedOnly);
 
-    await streamMediaZipArchive(reply, {
-      zipFilename: safeZipFilename(job.req.zipName?.trim() || '自己用的一个相册导出', 'export'),
-      items,
-      initialWarnings: selectionWarnings(job.req, items.length),
-      onFinally: () => { activeDownloads.delete(req.params.jobId); },
-      isRevokedError: (err) => err instanceof ExportAccessChanged,
-      formatItemError: (item, err) => `${item.relPath}: ${(err as Error).message || '读取或转码失败'}`,
-      formatWarningsFile: (warnings, written) => `预计 ${expected} 个文件，已写入 ${written} 个。以下项目未完整导出：\n${warnings.join('\n')}\n`,
-      processItem: async (item, { archive, raw, names, signal, warnings, addWritten }) => {
-        const check = () => {
-          if (!mediaAccessStillCurrent(req, item.id, includeDeleted)) throw new ExportAccessChanged('访问权限已变化');
-        };
-        check();
-        if (!rootAvailable(item.rootPath, item.rootIdentity)) throw new Error('图库原磁盘未连接');
-        const absPath = await verifyExportFile(item.rootPath, item.relPath, item.fileSize);
-        const relDir = computeRelativeExportDir(item, job.req);
-        const rendered = await renderItemForExport(cfg, item, absPath, job.req.quality ?? 'original', check);
-        if (signal.aborted || raw.destroyed) return;
-        check();
-        const motionExt = job.req.includeLiveVideo && item.livePhotoRelPath ? path.extname(item.livePhotoRelPath) : undefined;
-        const entry = names.reserve(relDir, exportFilename(item, job.req.quality ?? 'original'), motionExt);
+      await streamMediaZipArchive(reply, {
+        zipFilename: safeZipFilename(job.req.zipName?.trim() || '自己用的一个相册导出', 'export'),
+        items,
+        initialWarnings: selectionWarnings(job.req, items.length),
+        isRevokedError: (err) => err instanceof ExportAccessChanged,
+        formatItemError: (item, err) => `${item.relPath}: ${(err as Error).message || '读取或转码失败'}`,
+        formatWarningsFile: (warnings, written) => `预计 ${expected} 个文件，已写入 ${written} 个。以下项目未完整导出：\n${warnings.join('\n')}\n`,
+        processItem: async (item, { archive, raw, names, signal, warnings, addWritten }) => {
+          const check = () => {
+            if (!mediaAccessStillCurrent(req, item.id, includeDeleted)) throw new ExportAccessChanged('访问权限已变化');
+          };
+          check();
+          if (!rootAvailable(item.rootPath, item.rootIdentity)) throw new Error('图库原磁盘未连接');
+          const absPath = await verifyExportFile(item.rootPath, item.relPath, item.fileSize);
+          const relDir = computeRelativeExportDir(item, job.req);
+          const rendered = await renderItemForExport(cfg, item, absPath, job.req.quality ?? 'original', check);
+          if (signal.aborted || raw.destroyed) return;
+          check();
+          const motionExt = job.req.includeLiveVideo && item.livePhotoRelPath ? path.extname(item.livePhotoRelPath) : undefined;
+          const entry = names.reserve(relDir, exportFilename(item, job.req.quality ?? 'original'), motionExt);
 
-        if (rendered) {
-          const srcStat = await fsPromises.stat(absPath).catch(() => null);
-          await appendZipBuffer(archive, raw, rendered, entry.primary, srcStat ? srcStat.mtime : undefined);
-        } else {
-          await appendZipFile(archive, raw, absPath, entry.primary, item.fileSize, check, item.rootPath);
-        }
-        addWritten();
-
-        if (job.req.includeLiveVideo && item.livePhotoRelPath) {
-          const liveAbs = resolveSafeMediaPath(item.rootPath, item.livePhotoRelPath);
-          try {
-            check();
-            await appendZipFile(archive, raw, liveAbs, entry.motion!, item.liveSize, check, item.rootPath);
-            addWritten();
-          } catch (err) {
-            if (err instanceof ExportAccessChanged) throw err;
-            warnings.push(`${item.livePhotoRelPath} — 实况视频缺失或不可读`);
+          if (rendered) {
+            const srcStat = await fsPromises.stat(absPath).catch(() => null);
+            await appendZipBuffer(archive, raw, rendered, entry.primary, srcStat ? srcStat.mtime : undefined);
+          } else {
+            await appendZipFile(archive, raw, absPath, entry.primary, item.fileSize, check, item.rootPath);
           }
-        }
-      },
-    });
+          addWritten();
+
+          if (job.req.includeLiveVideo && item.livePhotoRelPath) {
+            const liveAbs = resolveSafeMediaPath(item.rootPath, item.livePhotoRelPath);
+            try {
+              check();
+              await appendZipFile(archive, raw, liveAbs, entry.motion!, item.liveSize, check, item.rootPath);
+              addWritten();
+            } catch (err) {
+              if (err instanceof ExportAccessChanged) throw err;
+              warnings.push(`${item.livePhotoRelPath} — 实况视频缺失或不可读`);
+            }
+          }
+        },
+      });
+    } finally {
+      activeDownloads.delete(req.params.jobId);
+    }
   });
 
   app.post<{ Body: ExportRequest }>('/api/export/local', async (req, reply): Promise<LocalExportResult> => {
@@ -409,11 +419,13 @@ export function registerExportRoutes(
         return reply.code(409).send({ error: '本地导出目标目录不能与应用数据或缓存目录重叠' }) as unknown as LocalExportResult;
       }
       assertNotOverlappingRegisteredLibraries(db, destRoot, '本地导出目标目录');
+      assertNotOverlappingIngestWatchers(db, destRoot);
 
       const items = resolveExportMediaList(db, body, getAllowedLibraryIds(req), getUnlockedFolderKeys(req));
       if (items.length === 0) return reply.code(400).send({ error: '没有可导出的照片或视频' }) as unknown as LocalExportResult;
 
       await fsPromises.mkdir(destRoot, { recursive: true });
+      assertNotOverlappingIngestWatchers(db, destRoot);
       const destMount = rootAttachment(destRoot);
       const verifyDestination = () => {
         if (!destMount || rootAttachment(destRoot) !== destMount) throw new Error('导出目标磁盘已断开或已更换');
