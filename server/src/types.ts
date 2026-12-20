@@ -57,6 +57,7 @@ export interface HistoricalDatePatch {
 }
 
 export interface MediaMetadataPatch extends HistoricalDatePatch {
+  expectedSourceVersion?: string;
   isFavorite?: boolean;
   isOrganized?: boolean;
   rating?: number;
@@ -670,6 +671,9 @@ export type BatchActionType =
   | 'restore';
 
 export interface BatchActionRequest {
+  expectedEditPages?: string[];
+  requireAll?: boolean;
+  expectedSourceVersions?: Record<string, string>;
   mediaIds: number[] | 'all_trashed';
   action: BatchActionType;
   rating?: number;
@@ -751,6 +755,8 @@ export interface SmartAlbum {
 }
 
 export interface BatchDateRequest extends HistoricalDatePatch {
+  expectedEditPages?: string[];
+  requireAll?: boolean;
   mediaIds: number[];
   mode: 'offset' | 'set' | 'keep';
   offsetMinutes?: number;

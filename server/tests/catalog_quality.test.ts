@@ -162,6 +162,74 @@ test('one selection captures visible IDs with inclusive period bounds, filters a
   assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=6').get()?.is_favorite, 0);
 });
 
+test('iOS batch scope rejects stale pages before updates and preserves dates, favorites and GPS for place names', async t => {
+  const { db, app, add } = await fixture(t);
+  add(1); add(2);
+  db.exec("UPDATE media SET indexed_file_revision='fixture1',gps_lat=30,gps_lng=120,is_favorite=1 WHERE id=1");
+  const before = db.prepare('SELECT taken_at_ts,is_favorite,gps_lat,gps_lng FROM media WHERE id=1').get();
+  const query = async (payload: Record<string,unknown>, route = 'batch-date') =>
+    app.inject({method:'POST', url:'/api/media/'+route, payload:{requireAll:true, mediaIds:[1,2], ...payload}});
+  const location = {mode:'keep', locationName:'杭州'};
+  assert.equal((await query(location)).json().affected,2);
+  assert.deepEqual(db.prepare('SELECT taken_at_ts,is_favorite,gps_lat,gps_lng FROM media WHERE id=1').get(),before);
+  assert.equal((await query({...location, locationName:[]})).statusCode,400);
+  const current = (await app.inject('/api/timeline/items?ids=1&contentKey=1')).json().items[0];
+  assert.ok(current.sourceVersion);
+  const mark = (expectedSourceVersion:string) => app.inject({method:'PATCH',url:'/api/media/1',payload:{isFavorite:false,expectedSourceVersion}});
+  assert.equal((await mark('outdated')).statusCode,409);
+  assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=1').get()!.is_favorite,1);
+  assert.equal((await mark(current.sourceVersion)).statusCode,200);
+  db.exec("UPDATE media SET indexed_file_revision='fixture2' WHERE id=2");
+  const other = (await app.inject('/api/timeline/items?ids=2&contentKey=1')).json().items[0];
+  const expectedSourceVersions = {1:current.sourceVersion, 2:other.sourceVersion};
+  const markMany = (versions: Record<string,string>, action = 'favorite') =>
+    query({action,expectedSourceVersions:versions},'batch');
+  assert.equal((await markMany({1:current.sourceVersion})).statusCode,400);
+  assert.equal((await markMany({...expectedSourceVersions, 2:'stale'})).statusCode,409);
+  assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=1').get()?.is_favorite,0);
+  assert.equal((await markMany(expectedSourceVersions)).json().affected,2);
+  assert.equal(db.prepare('SELECT sum(is_favorite) n FROM media').get()?.n,2);
+  assert.equal((await markMany(expectedSourceVersions,'unfavorite')).json().affected,2);
+  assert.equal(db.prepare('SELECT sum(is_favorite) n FROM media').get()?.n,0);
+  db.exec("UPDATE media SET folder_path='locked' WHERE id=2; INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at) VALUES(1,'locked','fixture','now')");
+  assert.equal((await query({mode:'keep',locationName:null})).statusCode,409);
+  assert.equal((await query({action:'rate',rating:5},'batch')).statusCode,409);
+  assert.equal(db.prepare('SELECT location_name FROM media WHERE id=1').get()!.location_name,'杭州');
+  assert.equal(db.prepare('SELECT rating FROM media WHERE id=1').get()!.rating,0);
+});
+
+test('edits revalidate the last selected page before touching any earlier page', async t => {
+  const { db, app, add } = await fixture(t);
+  for (let id = 1; id <= 257; id++) add(id);
+  db.exec("UPDATE media SET indexed_file_revision='first'; INSERT INTO albums(id,name,created_at,updated_at) VALUES (1,'old','','')");
+  const ids = Array.from({length:257}, (_,i) => 257-i);
+  const version = async (page: number[]) => {
+    const response = await app.inject('/api/timeline/items?contentKey=1&editCheck=1&ids=' + page.join(','));
+    assert.equal(response.statusCode,200);
+    return response.json().editVersion as string;
+  };
+  const pages = [await version(ids.slice(0,256)), await version([1])];
+  const edit = (body: Record<string,unknown>, route='batch') => app.inject({
+    method: 'POST', url: '/api/media/'+route, payload: { requireAll:true, mediaIds:ids, expectedEditPages:pages, ...body },
+  });
+  const rate = { action:'rate', rating:5 };
+  assert.equal((await edit({ ...rate, expectedEditPages:pages.slice(0,1) })).statusCode,400);
+  db.exec("UPDATE media SET indexed_file_revision='second' WHERE id=1");
+  assert.equal((await edit(rate)).statusCode,409);
+  assert.equal((await edit({ action:'addToAlbum', albumId:1 })).statusCode,409);
+  assert.equal((await edit({ action:'addTag', tagPath:'old' })).statusCode,409);
+  assert.equal((await edit({ mode:'keep', locationName:'old' },'batch-date')).statusCode,409);
+  assert.equal(db.prepare('SELECT count(*) n FROM media WHERE rating<>0 OR location_name IS NOT NULL').get()!.n,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM album_media').get()!.n,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM media_tags').get()!.n,0);
+  pages[1] = await version([1]);
+  assert.equal((await edit({action:'addToAlbum', albumId:1})).json().affected,257);
+  db.exec('DELETE FROM album_media WHERE media_id=1');
+  assert.equal((await edit({action:'removeFromAlbum', albumId:1,expectedEditPages:undefined})).statusCode,409);
+  assert.equal(db.prepare('SELECT count(*) n FROM album_media').get()!.n,256);
+  assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL').get()!.n,257);
+});
+
 test('timeline routes reject ambiguous scalar filters with a client error', async t => {
   const { app } = await fixture(t);
   assert.equal((await app.inject({ url: '/api/timeline/buckets?search=one&search=two' })).statusCode, 400);

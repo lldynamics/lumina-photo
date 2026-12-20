@@ -161,6 +161,22 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
        VALUES (?, 'test-model', 4, ?, ?)`,
     ).run(photoAId, float32ToBuffer(vec), nowIso);
 
+    const preview = await app.inject({ method: 'GET', url: '/api/timeline/items?ids=' + photoAId + '&contentKey=1' });
+    assert.equal(preview.statusCode, 200);
+    const row = preview.json().items[0];
+    const token = row.sourceVersion || row.contentKey;
+    assert.ok(token);
+    const expected = { [photoAId]: token + '#' + row.filename };
+    for (const stale of [{}, { [photoAId]: token + '#renamed.jpg' }, { [photoAId]: 'changed#' + row.filename }]) {
+      const rejected = await app.inject({
+        method: 'POST', url: '/api/media/move-to-folder',
+        payload: { mediaIds: [photoAId], targetLibraryId: libAId, targetFolderPath: 'NeverCreated', mode: 'move', expected: stale },
+      });
+      assert.equal(rejected.statusCode, 409, rejected.body);
+      assert.ok(fs.existsSync(path.join(libADir, 'move_me.jpg')));
+      assert.ok(!fs.existsSync(path.join(libADir, 'NeverCreated')));
+      assert.equal(db.prepare('SELECT rel_path FROM media WHERE id=?').get(photoAId)?.rel_path, 'move_me.jpg');
+    }
     const moveRes = await app.inject({
       method: 'POST',
       url: '/api/media/move-to-folder',
@@ -169,6 +185,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
         targetLibraryId: libAId,
         targetFolderPath: 'Dest',
         mode: 'move',
+        expected,
       },
     });
     assert.equal(moveRes.statusCode, 200);

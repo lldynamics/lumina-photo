@@ -1,3 +1,4 @@
+import { editPageVersion } from '../db/timelineQueries.js';
 import { periodKey, validateHistoricalDate } from '../dateEstimate.js';
 import { changedTrashVersion, recheckTrashRestoreFile, trashMedia, verifyTrashRestoreFile } from '../media/trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from '../media/libraryRoots.js';
@@ -150,6 +151,32 @@ function rememberEditedOriginal(
       db.prepare('INSERT OR REPLACE INTO superseded_edits VALUES (?, ?, ?)').run(libraryId, dir, fileRevision(stat));
     }
   }
+}
+
+// Always check the whole selection before the first update. Permission
+// filtering may reorder IDs, so compare in the original request order.
+function checkEditPages(db: DatabaseSync, ids: number[], expected: unknown, requireAll: unknown,
+  allowed: number[] | null, unlocked: ReadonlySet<string>, reply: FastifyReply): boolean {
+  if (expected === undefined) return true;
+  if (requireAll !== true || !Array.isArray(expected) || expected.length !== Math.ceil(ids.length / 256)
+      || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
+      || expected.some(hash => typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash))) {
+    reply.code(400).send({ error: '请核对所选项目的版本' });
+    return false;
+  }
+  const filter = {
+    allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked], includeUnlockedForSync: true as const,
+  };
+  for (let start = 0; start < ids.length; start += 256) {
+    const page = ids.slice(start, start + 256);
+    const rows = getMediaItemsByIds(db, page, filter, true);
+    if (rows.length !== page.length || rows.some(row => row.isMissing || row.deletedAt) ||
+        editPageVersion(rows) !== expected[start / 256]) {
+      reply.code(409).send({ error: '提交前原件或整理信息已变化，请刷新后重新核对' });
+      return false;
+    }
+  }
+  return true;
 }
 
 export function registerMediaRoutes(
@@ -460,6 +487,15 @@ export function registerMediaRoutes(
     if (!access) return;
     const { id } = access;
     const body = req.body ?? {};
+    if (body.expectedSourceVersion !== undefined) {
+      const [current] = getMediaItemsByIds(db, [id], {
+        allowedLibraryIds: getAllowedLibraryIds(req) ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
+        includeUnlockedForSync: true,
+      }, true);
+      if (!current?.sourceVersion || current.sourceVersion !== body.expectedSourceVersion) {
+        return reply.code(409).send({ error: '原件已变化，请重新选择' });
+      }
+    }
     const dateError = validateHistoricalDate(body);
     if (dateError || (body.takenAt !== undefined && body.estimatedDate)) {
       return reply.code(400).send({ error: dateError || '请选择精确日期或大致日期' });
@@ -699,6 +735,28 @@ export function registerMediaRoutes(
     });
     if (!mediaIds) return;
 
+    if (body.requireAll === true && (mediaIds.length !== body.mediaIds.length ||
+        toNumber(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))')
+          .get(JSON.stringify(mediaIds))!.n) !== mediaIds.length)) {
+      return reply.code(409).send({ error: '项目或访问范围发生变化，请刷新后核对全部项目' });
+    }
+
+    if (!checkEditPages(db, body.mediaIds, body.expectedEditPages, body.requireAll, allowed, unlocked, reply)) return;
+    const expected = body.expectedSourceVersions;
+    if (expected !== undefined) {
+      if (body.requireAll !== true || !['favorite', 'unfavorite'].includes(body.action) || !expected ||
+          typeof expected !== 'object' || Array.isArray(expected) || Object.keys(expected).length !== mediaIds.length) {
+        return reply.code(400).send({ error: '请核对每项收藏的原件版本' });
+      }
+      const sources = getMediaItemsByIds(db, mediaIds, {
+        allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked], includeUnlockedForSync: true,
+      }, true);
+      if (sources.length !== mediaIds.length || sources.some(row => !row.sourceVersion || row.deletedAt || row.isMissing ||
+          expected[row.id] !== row.sourceVersion)) {
+        return reply.code(409).send({ error: '原件已变化，请核对后重试收藏' });
+      }
+    }
+
     let affected = mediaIds.length;
     let trashUndo: Awaited<ReturnType<typeof trashMedia>> | undefined;
     const mediaIdsJson = JSON.stringify(mediaIds);
@@ -751,6 +809,11 @@ export function registerMediaRoutes(
           }
           case 'removeFromAlbum': {
             const albumId = Number(body.albumId);
+            if (body.requireAll === true && toNumber(db.prepare(
+              'SELECT count(*) n FROM album_media WHERE album_id=? AND media_id IN (SELECT value FROM json_each(?))',
+            ).get(albumId, mediaIdsJson)!.n) !== mediaIds.length) {
+              throw Object.assign(new Error('相册内容已变化，未移出照片'), { statusCode: 409 });
+            }
             if (albumHasUnauthorizedMedia(db, [albumId], allowed, unlocked)) {
               throw Object.assign(new Error('无权修改包含其他未授权图库媒体的相册'), { statusCode: 403 });
             }
@@ -982,6 +1045,18 @@ export function registerMediaRoutes(
     });
     if (!mediaIds) return;
 
+    if (body.requireAll === true && (mediaIds.length !== body.mediaIds.length ||
+        toNumber(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))')
+          .get(JSON.stringify(mediaIds))!.n) !== mediaIds.length)) {
+      return reply.code(409).send({ error: '项目或访问范围发生变化，请刷新后核对全部项目' });
+    }
+
+    if (!checkEditPages(db, body.mediaIds, body.expectedEditPages, body.requireAll,
+      getAllowedLibraryIds(req), getUnlockedFolderKeys(req), reply)) return;
+    if (body.locationName !== null && body.locationName !== undefined &&
+        (typeof body.locationName !== 'string' || body.locationName.length > 256)) {
+      return reply.code(400).send({ error: '请检查地点名称' });
+    }
     const mode = body.mode;
     if (mode !== 'offset' && mode !== 'set' && mode !== 'keep') {
       return reply.code(400).send({ error: '无效的修改模式' });

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { editPageVersion } from '../db/timelineQueries.js';
 import { wallWindow } from '../db/wallWindow.js';
 import { parsePeriodKey } from '../dateEstimate.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -285,7 +286,7 @@ export function registerTimelineRoutes(
   });
 
   let identityReads = 0;
-  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string } }>('/api/timeline/items', async (req, reply) => {
+  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string; editCheck?: string } }>('/api/timeline/items', async (req, reply) => {
     const { filter, lock } = scopedFilter(req);
     reply.header('Cache-Control', 'private, no-cache');
     if (lock) return sendLockedFolderReply(reply, lock);
@@ -321,6 +322,12 @@ export function registerTimelineRoutes(
       }
     }
     if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+    if (req.query.editCheck === '1' && req.query.contentKey === '1') {
+      if (items.length !== parsedIds.length || items.some(row => row.isMissing || row.deletedAt)) {
+        return reply.code(409).send({ error: '项目或访问范围已变化，请刷新后重新核对' });
+      }
+      return { items, editVersion: editPageVersion(items) };
+    }
     return { items };
   });
 

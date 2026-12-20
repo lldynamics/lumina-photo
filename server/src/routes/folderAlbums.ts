@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber } from '../db/connection.js';
-import { getLibraryStats } from '../db/queries.js';
+import { getLibraryStats, getMediaItemsByIds } from '../db/queries.js';
 import {
   buildFolderAlbumTrees,
   createFolderAlbum,
@@ -212,7 +212,7 @@ export function registerFolderAlbumRoutes(
     },
   );
 
-  app.post<{ Body: { mediaIds: number[]; targetLibraryId: number; targetFolderPath?: string; mode?: 'move' | 'copy' } }>(
+  app.post<{ Body: { mediaIds: number[]; targetLibraryId: number; targetFolderPath?: string; mode?: 'move' | 'copy'; expected?: Record<string, string> } }>(
     '/api/media/move-to-folder',
     async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.targetLibraryId, req.body?.targetFolderPath, {
@@ -227,12 +227,31 @@ export function registerFolderAlbumRoutes(
       });
       if (!mediaIds) return;
 
+      // A paged selection is a snapshot. Reject the entire request before
+      // creating directories if any original, name or permission has changed.
+      const expected = req.body.expected;
+      const matchesSnapshot = (ids: number[]) => {
+        if (expected === undefined) return true;
+        const rows = getMediaItemsByIds(db, ids, {
+          allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...auth.unlocked], includeUnlockedForSync: true,
+        }, true);
+        return rows.length === ids.length && rows.every(row => {
+          const key = row.sourceVersion || row.contentKey;
+          return key && !row.isMissing && !row.deletedAt && expected[row.id] === key + '#' + row.filename;
+        });
+      };
+      if (expected !== undefined && (!expected || typeof expected !== 'object' || Array.isArray(expected) ||
+          !mediaIds.length || req.body.mediaIds.length !== mediaIds.length ||
+          Object.keys(expected).length !== mediaIds.length || !matchesSnapshot(mediaIds))) {
+        return reply.code(409).send({ error: '选择范围或原件已变化，请刷新后重新选择' });
+      }
       const mode = req.body?.mode === 'copy' ? 'copy' : 'move';
       const result = await moveOrCopyMediaToFolder(
         db, cfg, scanner, mediaIds, auth.libraryId, auth.folderPath, mode,
         (folder) => assertFolderAccess(req, auth.libraryId, folder),
         (id) => {
           if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id)) throw new FolderOperationError('来源照片访问权限已变化', 403);
+          if (!matchesSnapshot([id])) throw new FolderOperationError('来源照片已变化，请重新选择', 409);
         },
       );
       if (mode === 'move' && result.movedCount > 0 && aiManager) {

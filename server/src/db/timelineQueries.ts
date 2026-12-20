@@ -240,6 +240,17 @@ export function readTimelineSkeleton(
 }
 
 type TimelineItem = MediaItem & { contentKey?: string; sourceVersion?: string };
+
+// A page-sized precondition keeps large selections compact. Hash the same
+// ordered rows from the authorized read and the final pre-write check. A
+// thumbnail generated in the meantime does not change the original.
+export function editPageVersion(rows: TimelineItem[]): string {
+  return createHash('sha256').update(JSON.stringify(rows.map(item => [
+    item.id, item.libraryId, item.sourceVersion ?? item.contentKey, item.filename, item.mediaType,
+    item.hasLivePhoto, item.fileSize, item.mtimeMs, item.takenAtTs, item.estimatedDate, item.locationName,
+    item.isFavorite, item.rating, item.isOrganized, item.deletedAt, item.isMissing,
+  ]))).digest('hex');
+}
 const contentDigest = /^[a-f0-9]{64}$/i;
 
 export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}, includeContentKey = false, includeVersion = includeContentKey): TimelineItem[] {
