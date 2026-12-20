@@ -32,6 +32,8 @@ export interface Entry {
   payload: string;
   mtime?: number;
   bytes?: number;
+  sourceVersion?: string;
+  contentKey?: string;
 }
 export interface SyncPage { changes: Entry[]; photos: MediaItem[]; readonly: boolean; more: boolean }
 export interface Receipt { kind: SyncKind; item: number; revision: number; conflict: boolean }
@@ -63,6 +65,7 @@ export function encodeEntry<K extends SyncKind>(kind: K, data: Settings[K], item
   }
   if ((kind === 'progress' && item?.mediaType !== 'video') || (kind === 'adjust' && item?.mediaType !== 'photo') ||
       (kind === 'layout' && item)) throw new Error('同步类型与文件不符');
+  if (item && !item.sourceVersion) throw new Error('缺少原件版本，请刷新后再试');
   if ('pending' in data && reviewConflict(data)) throw new Error('手机会优先保留此项，请先取消保留或取消待复核');
   // iPhone compares the encoded string, including key order. All payloads are
   // flat records with scalars and arrays of strings.
@@ -70,6 +73,8 @@ export function encodeEntry<K extends SyncKind>(kind: K, data: Settings[K], item
   if (payload.length > 16384) throw new Error('记录超过同步容量，请减少置顶项目');
   return {
     kind, item: item?.id ?? 0, revision, payload,
+    ...(item?.sourceVersion && { sourceVersion: item.sourceVersion }),
+    ...(item?.contentKey && { contentKey: item.contentKey }),
     ...(item && { mtime: item.mtimeMs, bytes: item.fileSize }),
   };
 }

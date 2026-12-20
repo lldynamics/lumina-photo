@@ -1,6 +1,7 @@
 import { statfs } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { catalogSummaryCache } from '../db/catalogRevisions.js';
 import { withTransaction } from '../db/connection.js';
 import { sourceRevision, contentKey, currentVersion } from '../db/mobileVersion.js';
 import { buildScopedMediaFilter, getMediaItemsByIds } from '../db/queries.js';
@@ -73,25 +74,30 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
     return { total:info.blocks*info.bsize, free:info.bavail*info.bsize };
   });
 
+  const readOverview = catalogSummaryCache<{ months: object[]; devices: object[]; visits: object[] }>(['media', 'privacy'], 4);
+
   // Statistics span the full authorized collection, independently of the loaded timeline page.
   app.get<{Querystring:{year?:string}}>('/api/mobile/overview', async (req,reply) => {
     account(req);
     const year = req.query.year;
-    if (year !== undefined && !/^\d{4}$/.test(year)) return reply.code(400).send({error:'无效的年份'});
+    if (year !== undefined && (typeof year !== 'string' || !/^\d{4}$/.test(year))) return reply.code(400).send({error:'无效的年份'});
     const allowed = scope(req);
     const where = `FROM media m WHERE m.deleted_at IS NULL ${allowed.andSql}` +
-      (year === undefined ? '' : ' AND m.month_bucket BETWEEN ? AND ?');
-    const params = [...allowed.params,...(year === undefined ? [] : [year+'-01',year+'-12'])];
-    const months = db.prepare(`SELECT m.month_bucket AS month,m.media_type AS type,COUNT(*) AS count,
-      SUM(m.file_size+COALESCE(m.live_photo_size,0)) AS bytes ${where}
-      GROUP BY m.month_bucket,m.media_type ORDER BY month DESC,type`).all(...params);
-    const devices = db.prepare(`SELECT TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make)) AS name,COUNT(*) AS count
-      ${where} AND TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make,'')) <> ''
-      GROUP BY name ORDER BY count DESC,name LIMIT 30`).all(...params);
-    const visits = db.prepare(`SELECT m.day_bucket AS day,m.location_name AS city,COUNT(*) AS count,
-      AVG(m.gps_lat) AS latitude,AVG(m.gps_lng) AS longitude,MIN(m.taken_at_ts) AS taken
-      ${where} AND COALESCE(m.location_name,'')<>'' GROUP BY m.day_bucket,m.location_name ORDER BY taken,city`).all(...params);
-    return {months,devices,visits};
+      (year === undefined ? '' : ` AND ((m.estimated_period IS NULL AND m.month_bucket BETWEEN ? AND ?)
+        OR (substr(m.estimated_period,1,4) BETWEEN '0001' AND ? AND substr(m.estimated_period,6,4)>=?))`);
+    const params = [...allowed.params,...(year === undefined ? [] : [year+'-01',year+'-12',year,year])];
+    return readOverview(db, JSON.stringify([where, params]), () => {
+      const months = db.prepare(`SELECT COALESCE(m.estimated_period,m.month_bucket) AS month,m.media_type AS type,COUNT(*) AS count,
+        SUM(m.file_size+COALESCE(m.live_photo_size,0)) AS bytes ${where}
+        GROUP BY COALESCE(m.estimated_period,m.month_bucket),m.media_type ORDER BY month DESC,type`).all(...params);
+      const devices = db.prepare(`SELECT TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make)) AS name,COUNT(*) AS count
+        ${where} AND TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make,'')) <> ''
+        GROUP BY name ORDER BY count DESC,name LIMIT 30`).all(...params);
+      const visits = db.prepare(`SELECT COALESCE(m.estimated_period,m.day_bucket) AS day,m.location_name AS city,COUNT(*) AS count,
+        AVG(m.gps_lat) AS latitude,AVG(m.gps_lng) AS longitude,MIN(m.taken_at_ts) AS taken
+        ${where} AND COALESCE(m.location_name,'')<>'' GROUP BY COALESCE(m.estimated_period,m.day_bucket),m.location_name ORDER BY taken,city`).all(...params);
+      return {months,devices,visits};
+    });
   });
 
   // A newly available digest is not an edit. A replaced original, including the motion

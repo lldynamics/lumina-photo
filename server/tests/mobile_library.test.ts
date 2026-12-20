@@ -288,7 +288,12 @@ test('person thumbnail, multi-face split and correction preserve covers and reje
     {faceIds,targetPersonId}:{faceIds,newPersonName:'Split'});
   assert.equal((await move([1,4])).statusCode,409);
   assert.equal((await move([1],2)).statusCode,404);
+  // A fully hidden person is indistinguishable from an absent person.
+  assert.equal((await move([1],3)).statusCode,404);
+  assert.equal((await move([1],999)).statusCode,404);
+  db.exec("INSERT INTO media_faces(id,media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at) VALUES(6,1,3,0,0,1,1,1,X'00','')");
   assert.equal((await move([1],3)).statusCode,403);
+  db.exec("DELETE FROM media_faces WHERE id=6");
   assert.equal((await data('people/1/faces')).faces.length,3);
   const split=await move([1,2]);
   assert.equal(split.statusCode,200,split.body);
@@ -297,6 +302,61 @@ test('person thumbnail, multi-face split and correction preserve covers and reje
   assert.equal((await move([3],split.json().personId)).statusCode,200);
   assert.equal(db.prepare('SELECT id FROM people WHERE id=1').get(),undefined);
   assert.equal((await data('people/'+split.json().personId+'/faces')).faces.length,3);
+});
+
+test('mobile overview reuses only the same scope and invalidates on camera changes and locks', async t => {
+  const { data, db, lock, as } = setup(t);
+  const prepare = t.mock.method(db, 'prepare');
+  const all = await data('mobile/overview');
+  prepare.mock.resetCalls();
+  assert.deepEqual(await data('mobile/overview'), all);
+  assert.equal(prepare.mock.calls.filter(call => call.arguments[0].includes('GROUP BY m.month_bucket')).length, 0);
+  as(2);
+  assert.deepEqual((await data('mobile/overview')).devices, [{ name: 'Device1', count: 3 }]);
+  lock();
+  assert.deepEqual((await data('mobile/overview')).devices, [{ name: 'Device1', count: 2 }]);
+  db.exec("UPDATE media SET camera_model='',camera_make='New' WHERE id=1");
+  assert.equal((await data('mobile/overview')).devices[1].name, 'New');
+  assert.deepEqual((await data('mobile/overview?year=2024')).devices, []);
+});
+
+test('family grid reads a single requested page and preserves cursor clients', async t => {
+  const {add,send,data,get}=setup(t);
+  for (let n=5;n<=125;n++) add(n,1);
+  await send('family',{name:'Large',ids:Array.from({length:125},(_,i)=>i+1)});
+  const url='family/1/items';
+  const summary = async () => (await data('family?summary=1')).albums[0];
+  const version = (await summary()).itemVersion;
+  assert.ok(version);
+  assert.equal((await summary()).itemVersion,version);
+  const all=(await data(url)).ids;
+  assert.equal(all.length,125);
+  for(let page=0;page<3;page++) {
+    const part=await data(url+'?page='+page);
+    assert.equal(part.page,page);
+    assert.deepEqual(part.ids,all.slice(page*60,page*60+60));
+  }
+  assert.equal((await get(url+'?page=-1')).statusCode,400);
+  await send('family/1/activity',{kind:'cover',mediaId:4});
+  const refreshed = await summary();
+  assert.notEqual(refreshed.itemVersion,version);
+  assert.equal(refreshed.coverId,4);
+});
+
+test('estimated periods appear in every matching year and never leak into exact date cards', async t => {
+  const {db,data}=setup(t);
+  const {getTimelineSelection} = await import('../src/db/timelineQueries.js');
+  const key = '1984~1988~winter';
+  db.prepare('UPDATE media SET estimated_period=? WHERE id=1').run(key);
+  const year=await data('mobile/overview?year=1985');
+  assert.deepEqual(year.months.map((r:{month:string})=>r.month),[key]);
+  assert.equal(year.visits[0].day,key);
+  assert.deepEqual((await data('mobile/overview?year=1989')).months,[]);
+  const ids=(overviewBucket:string)=>getTimelineSelection(db,{overviewBucket}).buckets.flatMap(b=>b.ids);
+  assert.deepEqual(ids(key),[1]);
+  assert.deepEqual(ids('2025-12'),[4,3,2]);
+  assert.deepEqual(ids('2025-12-01'),[4,3,2]);
+  assert.equal((await data('mobile/overview?year=2025')).months.reduce((n:number,m:{count:number})=>n+m.count,0),3);
 });
 
 test('组合搜索按当前图库、相册、有效人脸、夜间时区、大小和截图来源取交集', async t => {

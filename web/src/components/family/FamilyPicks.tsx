@@ -4,7 +4,7 @@ import { useAsyncAction } from '../../hooks/useAsync';
 import { useRefreshOnReturn, useResource } from '../../hooks/useResource';
 import { family, type FamilyAlbum } from '../../lib/family';
 import {
-  canSaveCut, familyWinners, moveCutItem, openCut, projectLimit, projectName, toggleCutItem,
+  canSaveCut, currentCutVersion, familyWinners, moveCutItem, openCut, projectLimit, projectName, toggleCutItem,
   type Ballot, type FamilyCut,
 } from '../../lib/familyPicks';
 import { mediaThumbLgUrl, mediaThumbSmUrl } from '../../lib/format';
@@ -20,9 +20,8 @@ function Editor({cut, ballot, update, close, save, busy}: {
   const [confirm, setConfirm] = useState(false);
   const [limit, setLimit] = useState(48);
   const movie = cut.kind === 'movie';
-  const current = ballot.projects.find(p => p.kind === cut.kind);
   const visible = new Set(ballot.items.filter(item => !movie || !item.video).map(item => item.id));
-  const stale = (current?.version ?? 0) !== cut.version;
+  const stale = !currentCutVersion(ballot, cut);
   const id = cut.ids[position] ?? cut.ids[0];
   const patch = (value: Partial<FamilyCut>) => { update({...cut, ...value}); setConfirm(false); };
   useEffect(() => {
@@ -76,8 +75,10 @@ function Editor({cut, ballot, update, close, save, busy}: {
     {ballot.edit && !stale && <>
       <div className="flex items-center flex-wrap gap-3">
         {confirm ? <>
-          <span className="text-sm">将更新全家的{projectName[cut.kind]}，共 {cut.ids.length} 项。保留所有原件。</span>
-          <button className="tool-primary" disabled={busy || !canSaveCut(ballot, cut)} onClick={save}>确认共享第 {cut.version+1} 版</button>
+          <span className="text-sm">{cut.rebuildStamp
+            ? '部分照片暂时不可用。重建将替换原有编排，照片恢复后也不会自动加回。'
+            : '将更新全家的' + projectName[cut.kind] + '。'}共 {cut.ids.length} 项，保留所有原件。</span>
+          <button className="tool-primary" disabled={busy || !canSaveCut(ballot, cut)} onClick={save}>确认{cut.rebuildStamp ? '重建' : '共享'}第 {cut.version+1} 版</button>
           <button className="tool-btn" onClick={() => setConfirm(false)}>取消</button>
         </> : <button className="tool-primary" disabled={busy || !canSaveCut(ballot, cut)} onClick={() => setConfirm(true)}>保存共享作品</button>}
       </div>
@@ -169,7 +170,7 @@ export function FamilyPicks({album, dirty, setDirty}: {
           return <button type="button" key={kind} className="tool-btn" disabled={!project || blocked}
             onClick={() => {clearError(); setNotice(''); update(project);}}>
             {projectName[kind]}{!project ? ballot.restricted.includes(kind) ? ' · 项目不可用' : ' · 暂无作品' :
-              project.version ? ' · 第 ' + project.version + ' 版' : ' · 用选片新建'}
+              project.rebuildStamp ? ' · 重新编排' : project.version ? ' · 第 ' + project.version + ' 版' : ' · 用选片新建'}
           </button>;
         })}
       </div>

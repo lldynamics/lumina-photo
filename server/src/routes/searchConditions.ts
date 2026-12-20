@@ -49,7 +49,7 @@ export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync)
     }
     if (family) {
       extra.push(`EXISTS (SELECT 1 FROM family_items i JOIN family_albums a ON a.id=i.album
-        WHERE i.media_id=m.id AND (a.owner=? OR EXISTS (SELECT 1 FROM family_roles r WHERE r.album=a.id AND r.user_id=?)))`);
+        WHERE i.media_id=m.id AND (a.owner=? OR EXISTS (SELECT 1 FROM family_members r WHERE r.album=a.id AND r.user_id=?)))`);
       args.push(user.id ?? 0,user.id ?? 0);
     }
     if (group || person) {

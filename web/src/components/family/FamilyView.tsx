@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { HeartHandshake, Images, MessageCircle, MessagesSquare, Play, Plus, Users } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
 import { useNavigation } from '../../context/NavigationContext';
@@ -6,8 +6,9 @@ import { useOverlay } from '../../context/OverlayContext';
 import { useAsyncAction } from '../../hooks/useAsync';
 import { useRefreshOnReturn, useResource } from '../../hooks/useResource';
 import { api } from '../../lib/api';
-import { family, familyReadKey, lastSeen, markSeen, roleLabels, type FamilyAlbum } from '../../lib/family';
+import { family, gridPageSize, familyReadKey, lastSeen, markSeen, roleLabels, type FamilyAlbum } from '../../lib/family';
 import { formatDuration, mediaThumbLgUrl, mediaThumbSmUrl } from '../../lib/format';
+import { getSessionProofVersion, subscribeSessionProofVersion } from '../../lib/gallerySession';
 import { CollectionHeader, LoadNotice, ToolModal } from '../shared/CollectionTools';
 import { MediaPicker } from '../shared/MediaPicker';
 import { ErrorBanner } from '../shared/ModalShell';
@@ -38,13 +39,16 @@ function CreateModal({ created }: { created: (id: number) => void }) {
 function AlbumGrid({ album, refresh }: { album: FamilyAlbum; refresh: number }) {
   const { openLightbox, setToolDialog } = useOverlay();
   const [index, setIndex] = useState(0);
-  const size = 60;
-  const count = Math.ceil(album.ids.length / size);
+  const count = Math.ceil((album.itemCount ?? album.ids.length) / gridPageSize);
   const page = Math.max(0, Math.min(index, count - 1));
-  const ids = album.ids.slice(page * size, (page + 1) * size);
-  const { data, error, reload } = useResource(ids.length ? refresh + '/' + ids.join(',') : null,
-    signal => api.getTimelineItemsByIds(ids, {}, signal));
-  if (!ids.length) return (
+  const { data, error, reload } = useResource(count ? [album.id, refresh, page, count, album.itemCount, album.itemVersion ??
+    album.ids.slice(page * gridPageSize, (page + 1) * gridPageSize).join(',')].join('/') : null,
+    async signal => {
+      const ids = await family.pageIds(album, page, signal);
+      return ids.length ? api.getTimelineItemsByIds(ids, {}, signal) : { items: [] };
+    });
+  useRefreshOnReturn(() => { if (!album.itemVersion) reload(); }, 45000);
+  if (!count || data?.items.length === 0) return (
     <div className="flex flex-col items-center py-10 gap-3 text-center">
       <Images className="size-12 text-zinc-400" />
       <p className="text-sm text-zinc-500">这个相册还没有可见的照片或视频</p>
@@ -106,7 +110,7 @@ function AnnualAlbums({album, refresh}: {album: FamilyAlbum; refresh: number}) {
         onClick={() => select(y.year)}>{y.year} 年 · {y.ids.length} 项</button>)}
     </div>
     <p className="tool-muted mb-3">按可见项目的拍摄年份自动更新。无需复制或移动照片。</p>
-    <AlbumGrid key={year.year} album={{...album, ids: year.ids}} refresh={refresh} />
+    <AlbumGrid key={year.year} album={{...album, ids: year.ids, itemCount: undefined, itemVersion: undefined}} refresh={refresh} />
   </>;
 }
 
@@ -123,17 +127,19 @@ function AlbumDetail({ album, reload, dirty, setDirty }: {
   const { toolDialog, setToolDialog } = useOverlay();
   const owner = album.role === 'owner';
   const edit = album.role !== 'read';
+  const existing = useResource(edit && toolDialog?.kind === 'addPhotos' ? 'add/' + album.id + '/' + album.itemVersion : null,
+    signal => family.itemIds(album, signal));
   const mediaId = toolDialog?.kind === 'discussion' ? toolDialog.mediaId : null;
   useEffect(() => {
-    if ((mediaId && !album.ids.includes(mediaId)) || (!owner && toolDialog?.kind === 'members') ||
+    if ((!owner && toolDialog?.kind === 'members') ||
         (!edit && toolDialog?.kind === 'addPhotos')) setToolDialog(null);
-  }, [mediaId, album, edit, owner, toolDialog, setToolDialog]);
+  }, [edit, owner, toolDialog, setToolDialog]);
 
   return (
     <>
       <div className="mx-auto max-w-6xl px-3 pb-5 sm:px-5">
         <div className="flex items-center justify-between py-2 gap-2">
-          <div className="tool-muted">{album.ids.length.toLocaleString()} 项 · {roleLabels[album.role]}</div>
+          <div className="tool-muted">{(album.itemCount ?? album.ids.length).toLocaleString()} 项 · {roleLabels[album.role]}</div>
           {owner && <button type="button" className="tool-icon px-2 text-sm" onClick={() => setToolDialog({ kind: 'members' })}>
             <Users />成员 ({album.members.length})</button>}
         </div>
@@ -148,7 +154,10 @@ function AlbumDetail({ album, reload, dirty, setDirty }: {
           tab === 'picks' && album.picks ? <FamilyPicks album={album} dirty={dirty} setDirty={setDirty} /> : <AlbumGrid album={album} refresh={reloadToken} />}
       </div>
       {toolDialog?.kind === 'members' && owner && <MemberModal album={album} reload={reload} />}
-      {toolDialog?.kind === 'addPhotos' && edit && <MediaPicker title="添加照片或视频" existing={album.ids}
+      {toolDialog?.kind === 'addPhotos' && edit && !existing.data && <ToolModal title="添加照片或视频">
+        <LoadNotice error={existing.error} retry={existing.reload} />
+      </ToolModal>}
+      {toolDialog?.kind === 'addPhotos' && edit && existing.data && <MediaPicker title="添加照片或视频" existing={existing.data}
         onAdd={async ids => {
           await family.add(album.id, ids);
           setToolDialog(null);
@@ -156,7 +165,7 @@ function AlbumDetail({ album, reload, dirty, setDirty }: {
           reload();
           showToast('已添加 ' + ids.length + ' 项');
         }} />}
-      {mediaId && album.ids.includes(mediaId) && <FamilyActivity key={mediaId} album={album} mediaId={mediaId} reload={reload} />}
+      {mediaId && <FamilyActivity key={mediaId} album={album} mediaId={mediaId} reload={reload} />}
     </>
   );
 }
@@ -165,10 +174,12 @@ export default function FamilyView() {
   const { authStatus, reloadToken } = useCatalog();
   const { activeAlbumId, selectFamily } = useNavigation();
   const { toolDialog, setToolDialog } = useOverlay();
+  // Re-sign private lazy thumbnail URLs when the session proof rotates in place.
+  useSyncExternalStore(subscribeSessionProofVersion, getSessionProofVersion, getSessionProofVersion);
   const user = authStatus?.currentUser?.id;
   const [dirty, setDirty] = useState(false);
   useEffect(() => { setDirty(false); }, [activeAlbumId, user]);
-  const { data, error, loading, reload } = useResource('family', async signal => {
+  const { data, error, loading, reload } = useResource('family/' + user + '/' + (activeAlbumId ?? 'list'), async signal => {
     // Read the notification cursor first so additions made during the album
     // request cannot be acknowledged before the photo list contains them.
     const { updates } = await family.updates(signal);
@@ -209,7 +220,7 @@ export default function FamilyView() {
                     <span className="absolute top-2 left-2 rounded-full px-2 py-1 bg-blue-600 text-white text-xs">{familyNotice(data.updates.get(a.id), lastSeen(familyReadKey(user, a.id)))}</span>}
                 </div>
                 <span className="block truncate text-sm font-semibold mt-2">{a.name}</span>
-                <span className="tool-muted">{a.ids.length.toLocaleString()} 项 · {roleLabels[a.role]}</span>
+                <span className="tool-muted">{(a.itemCount ?? a.ids.length).toLocaleString()} 项 · {roleLabels[a.role]}</span>
               </button>
             ))}
           </div>
@@ -224,7 +235,6 @@ export default function FamilyView() {
       </section>
       {toolDialog?.kind === 'createFamily' && data?.canCreate && <CreateModal created={id => {
         setToolDialog(null);
-        reload();
         selectFamily(id);
       }} />}
     </>

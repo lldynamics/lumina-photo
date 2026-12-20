@@ -2,15 +2,18 @@ import { apiGet, apiPost } from './api';
 
 import type { Ballot, FamilyCut, FamilyUpdate } from './familyPicks';
 
+export const gridPageSize = 60;
 export type MemberRole = 'read' | 'add';
 export interface FamilyAlbum {
   id: number;
   name: string;
   role: 'owner' | MemberRole;
   ids: number[];
-  coverId: number | null;
+  itemCount?: number;
+  itemVersion?: string;
   picks?: boolean;
   annual?: boolean;
+  coverId: number | null;
   members: { username: string; role: MemberRole }[];
 }
 export interface FamilyEvent {
@@ -30,8 +33,50 @@ export interface Activity {
 }
 
 export const roleLabels = { owner: '创建者', add: '可添加', read: '只读' };
+interface AlbumPage {
+  albums: FamilyAlbum[];
+  canCreate: boolean;
+  createWithItems?: boolean;
+  nextBefore?: number | null;
+}
+
 export const family = {
-  albums: (signal: AbortSignal) => apiGet<{ albums: FamilyAlbum[]; canCreate: boolean }>('/api/family', signal),
+  async albums(signal: AbortSignal): Promise<AlbumPage> {
+    const first = await apiGet<AlbumPage>('/api/family?summary=1', signal);
+    let before = first.nextBefore;
+    while (before) {
+      const page = await apiGet<AlbumPage>('/api/family?summary=1&before=' + before, signal);
+      if (page.nextBefore && page.nextBefore >= before) throw new Error('相册分页位置无效');
+      first.albums.push(...page.albums);
+      before = page.nextBefore;
+    }
+    return { ...first, nextBefore: null };
+  },
+  async pageIds(album: FamilyAlbum, page: number, signal: AbortSignal) {
+    const offset = page * gridPageSize;
+    if (album.itemCount === undefined) return album.ids.slice(offset, offset + gridPageSize);
+    const result = await apiGet<{ page?: number; ids: number[] }>(`/api/family/${album.id}/items?page=${page}`, signal);
+    if (result.page === page) return result.ids;
+    // Older receivers only support cursor pagination.
+    return (await family.itemIds(album, signal)).slice(offset, offset + gridPageSize);
+  },
+  async itemIds(album: FamilyAlbum, signal: AbortSignal) {
+    // Receivers predating summaries put the complete list on the album.
+    if (album.itemCount === undefined || !album.itemCount) return album.ids;
+    type Cursor = { ts: number; id: number };
+    const ids = new Set<number>();
+    let cursor: Cursor | null = null;
+    do {
+      const query: string = cursor ? '?beforeTs=' + cursor.ts + '&beforeId=' + cursor.id : '';
+      const page: { ids: number[]; next: Cursor | null } = await apiGet('/api/family/' + album.id + '/items' + query, signal);
+      if (cursor && page.next && (page.next.ts > cursor.ts || (page.next.ts === cursor.ts && page.next.id >= cursor.id))) {
+        throw new Error('照片分页位置无效');
+      }
+      for (const id of page.ids) ids.add(id);
+      cursor = page.next;
+    } while (cursor);
+    return [...ids];
+  },
   updates: (signal: AbortSignal) => apiGet<{ updates: FamilyUpdate[] }>('/api/family/updates?interactions=1', signal),
   years: (id: number, signal: AbortSignal) => apiGet<{years: {year: number; ids: number[]}[]}>('/api/family/' + id + '/years', signal),
   picks: (id: number, signal: AbortSignal) => apiGet<Ballot>('/api/family/' + id + '/picks', signal),
@@ -41,7 +86,7 @@ export const family = {
     apiPost('/api/family/' + id + '/picks/deadline', {closes, previous}),
   save: (id: number, project: FamilyCut) =>
     apiPost<{version: number}>('/api/family/' + id + '/picks/project', project),
-  create: (name: string) => apiPost<{ id: number }>('/api/family', { name: name.trim() }),
+  create: (name: string, ids?: number[]) => apiPost<{ id: number }>('/api/family', { name: name.trim(), ids }),
   member: (id: number, username: string, role: MemberRole | 'remove') =>
     apiPost('/api/family/' + id + '/member', { username: username.trim(), role }),
   add: (id: number, ids: number[]) => apiPost('/api/family/' + id + '/items', { ids }),

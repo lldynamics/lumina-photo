@@ -28,6 +28,17 @@ test('家庭选片处理并列、来源类型、增减和无损排序', () => {
   assert.equal(canSaveCut(ballot,{...movie,ids:[5,5]}),false);
 });
 
+test('重建不可用的作品需要创建者确认当前版本和项目范围', () => {
+  const source = {...ballot, owner:true, rebuild:{trip:{version: 4, stamp:'checked'}}};
+  const cut = openCut(source,'trip','旅行')!;
+  assert.equal(cut.version,4);
+  assert.equal(canSaveCut(source,cut),true);
+  assert.equal(openCut({...source,owner:false},'trip','旅行'),null);
+  assert.equal(canSaveCut({...source,owner:false},cut),false);
+  assert.equal(canSaveCut(source,{...cut,rebuildStamp:'old'}),false);
+  assert.equal(canSaveCut({...source,rebuild:{}},cut),false);
+});
+
 test('权限变化、过期作品和已读动态不能被重复提交或展示', () => {
   const movie = {...openCut(ballot,'movie','家人')!,version:2};
   const changed = {...ballot,projects:[movie]};

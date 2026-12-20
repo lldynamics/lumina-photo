@@ -23,6 +23,10 @@ export function loadRecentFolderKeys(storage?: Pick<Storage, 'getItem'> | null):
   }
 }
 
+export function clearRecentFolders(): void {
+  try { localStorage.removeItem(RECENT_FOLDERS_STORAGE_KEY); } catch { /* storage unavailable */ }
+}
+
 export function recordRecentFolderKey(
   libraryId: number,
   folderPath: string,
@@ -50,7 +54,7 @@ export function resolveRecentFolders(
   if (recentKeys.length === 0 || flatFolders.length === 0) return [];
   const byKey = new Map<string, FlatFolderOption>();
   for (const f of flatFolders) {
-    if (!f.isLockedSealed) {
+    if (!f.isLockedSealed && !f.isEffectiveLocked) {
       byKey.set(makeFolderTargetKey(f.libraryId, f.folderPath), f);
     }
   }
@@ -280,6 +284,24 @@ export async function consumeSharedTargetFiles(handoff: string | null = null): P
   } finally {
     await caches.delete(name).catch(() => {});
   }
+}
+
+export function resolveSelectionFavoriteAction(
+  selectedIds: ReadonlySet<number>,
+  loadedItems: ReadonlyMap<number, { isFavorite?: boolean }>,
+  section: string,
+): 'favorite' | 'unfavorite' {
+  if (selectedIds.size === 0) return 'favorite';
+  if (section === 'favorites') return 'unfavorite';
+  for (const id of selectedIds) {
+    const item = loadedItems.get(id);
+    if (!item || !item.isFavorite) return 'favorite';
+  }
+  return 'unfavorite';
+}
+
+export function shouldShowTriageGestureHint(processedCount: number): boolean {
+  return processedCount < 2;
 }
 
 export async function clearSharedTargetCache(): Promise<void> {

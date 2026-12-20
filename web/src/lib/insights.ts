@@ -1,3 +1,4 @@
+import { parsePeriodKey } from '../../../server/src/dateEstimate';
 import type { MediaFilterParams, MediaType } from './types';
 
 export interface Capacity { total: number | null; free: number | null }
@@ -19,11 +20,19 @@ export function overviewTotals(rows: Overview['months']) {
     periods.set(row.month, period);
   }
   const months = Array.from(periods, ([month, sum]) => ({ month, ...sum, count: sum.photo + sum.video }));
-  const years = [...new Set(months.filter(m => /^\d{4}-(0[1-9]|1[0-2])$/.test(m.month)).map(m => m.month.slice(0, 4)))].sort().reverse();
+  const available = new Set<string>();
+  for (const { month } of months) {
+    const period = parsePeriodKey(month);
+    if (period?.startYear && period.endYear) {
+      for (let y = period.startYear; y <= period.endYear; y++) available.add(String(y).padStart(4, '0'));
+    } else if (/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) available.add(month.slice(0, 4));
+  }
+  const years = [...available].sort().reverse();
   return { ...totals, count: totals.photo + totals.video, years, months };
 }
 
 export function periodFilter(value: string): MediaFilterParams | null {
+  if (parsePeriodKey(value)) return { overviewBucket: value };
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     const day = new Date(value + 'T00:00:00Z');
     if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== value) return null;

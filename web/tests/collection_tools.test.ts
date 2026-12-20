@@ -15,7 +15,7 @@ import {
 } from '../src/lib/mobileSync';
 import type { MediaItem } from '../src/lib/types';
 
-const photo = { id: 7, mediaType: 'photo', mtimeMs: 1730251709872.25, fileSize: 287160 } as MediaItem;
+const photo = { sourceVersion:'a'.repeat(64), id: 7, mediaType: 'photo', mtimeMs: 1730251709872.25, fileSize: 287160 } as MediaItem;
 const video = { ...photo, id: 10, mediaType: 'video' } as MediaItem;
 
 test('single choice exposes only the open action while a multi-select tile still has a pressed state', () => {
@@ -228,4 +228,15 @@ test('preview crops in rotated coordinates and uses a top-origin offset at every
     assert.ok(Math.abs(rect.width / rect.height - expected) < 1e-9);
     assert.ok(rect.left >= 0 && rect.top >= 0 && rect.left + rect.width <= rect.fullWidth && rect.top + rect.height <= rect.fullHeight);
   }
+});
+
+test('a first draft sends both indexed identities and overview lists estimated years', () => {
+  const item = {...photo, sourceVersion:'a'.repeat(64), contentKey:'b'.repeat(64)};
+  assert.throws(() => encodeEntry('adjust', defaults.adjust, {...item,sourceVersion:undefined}, 0), /原件版本/);
+  const change = encodeEntry('adjust', defaults.adjust, item, 0);
+  assert.equal(change.sourceVersion,item.sourceVersion);
+  assert.equal(change.contentKey,item.contentKey);
+  const month = '1984~1988~winter';
+  assert.deepEqual(periodFilter(month),{overviewBucket:month});
+  assert.deepEqual(overviewTotals([{month,count:1,type:'photo',bytes:8}]).years,['1988','1987','1986','1985','1984']);
 });

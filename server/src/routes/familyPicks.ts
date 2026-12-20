@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { withTransaction } from '../db/connection.js';
 import { buildPrivacySqlCondition } from '../media/folderPrivacy.js';
+import { getAllowedLibraryIds } from './auth.js';
 
 type Access = {
   account(req: FastifyRequest): {id: number; readonly: boolean};
@@ -11,6 +13,7 @@ type Access = {
 type Params = {id: string};
 type Cut = {
   kind: 'trip' | 'movie'; version: number; title: string; ids: number[];
+  rebuildStamp?: string;
   seconds: number; portrait: boolean; fade: boolean; sound: string; hd: boolean;
 };
 
@@ -62,6 +65,19 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
     ).all(album, kind, ...privacy.params).map(row => Number(row.media_id));
   }
 
+  // A missing page must not make an existing work look like a new project.
+  // Only its owner, with access to every library, can explicitly replace it.
+  function rebuildStamp(req: FastifyRequest, album: number, kind: string, version: number, ids: number[], live: number[]) {
+    if (!ids.length || ids.length === live.length) return;
+    const libs = getAllowedLibraryIds(req);
+    if (libs !== null) {
+      const rows = db.prepare('SELECT DISTINCT library_id FROM media WHERE id IN (SELECT value FROM json_each(?))')
+        .all(JSON.stringify(ids));
+      if (rows.some(row => !libs.includes(Number(row.library_id)))) return;
+    }
+    return createHash('sha256').update(JSON.stringify([album, kind, version, ids, live])).digest('hex');
+  }
+
   // Virtual albums are recomputed from currently visible members of the
   // parent album. No copies, changes to membership or calendar writes.
   app.get<{Params:Params}>('/api/family/:id/years', async (req,reply) => {
@@ -106,17 +122,22 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
     items.sort((a,b) => b.count-a.count);
     const projects = [];
     const restricted = [];
+    const rebuild: Record<string, {version: number; stamp: string}> = {};
     for (const project of db.prepare('SELECT kind,title,version,settings FROM family_projects WHERE album=?').all(album)) {
       const kind = String(project.kind);
       const ids = pages(album, kind);
       if (ids.length === 0) continue;
       if (ids.some(id => !shown.has(id))) {
-        restricted.push(project.kind);
+        const live = liveGlobalPages(album, kind);
+        const version = Number(project.version);
+        const stamp = user.owner && live.every(id => shown.has(id)) && rebuildStamp(req, album, kind, version, ids, live);
+        if (stamp) rebuild[kind] = {version, stamp};
+        else restricted.push(project.kind);
         continue;
       }
       projects.push({kind:project.kind,title:project.title,version:project.version,ids,...JSON.parse(String(project.settings))});
     }
-    return {poll:poll ?? null,now:Date.now(),owner:user.owner,edit:user.edit,participants:voters.size,items,projects,restricted};
+    return {poll:poll ?? null,now:Date.now(),owner:user.owner,edit:user.edit,participants:voters.size,items,projects,restricted,rebuild};
   });
 
   app.post<{Params:Params;Body:{closes:number;previous:number}}>('/api/family/:id/picks/deadline', async (req,reply) => {
@@ -158,7 +179,8 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
 
   app.post<{Params:Params;Body:Cut}>('/api/family/:id/picks/project', async (req,reply) => {
     const album = Number(req.params.id);
-    if (!member(req,album).edit) return reply.code(403).send({error:'没有共同制作权限'});
+    const actor = member(req,album);
+    if (!actor.edit) return reply.code(403).send({error:'没有共同制作权限'});
     if (!validCut(req.body)) return reply.code(400).send({error:'请核对共同作品设置'});
     const {kind,title,version,ids,seconds,portrait,fade,hd,sound} = req.body;
     let nextVersion = version + 1;
@@ -170,9 +192,12 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
       const allowed = visibleItems(req,album,check);
       if (allowed.size !== check.length) return 403;
       const expectedVersion = current ? Number(current.version) : 0;
-      // Do not overwrite a shared project while any asset is temporarily
-      // inaccessible, in Trash or out of scope, even with a new-project token.
-      if (current && (!existingAll.length || existingAll.length !== existingLive.length)) return 403;
+      if (current && (!existingAll.length || existingAll.length !== existingLive.length)) {
+        if (!actor.owner || !req.body.rebuildStamp) return 403;
+        const stamp = rebuildStamp(req, album, kind, expectedVersion, existingAll, existingLive);
+        if (!stamp) return 403;
+        if (req.body.rebuildStamp !== stamp) return 409;
+      } else if (req.body.rebuildStamp !== undefined) return 409;
       if (expectedVersion !== version) return 409;
       if (kind === 'movie' && ids.some(id => allowed.get(id))) return 400;
       nextVersion = expectedVersion + 1;

@@ -4,6 +4,7 @@ export type FamilyCut = {
   title: string;
   ids: number[];
   version: number;
+  rebuildStamp?: string;
   seconds: number;
   sound: '舒缓' | '轻快' | '无配乐';
   portrait: boolean;
@@ -20,6 +21,7 @@ export type Ballot = {
   items: PickItem[];
   projects: FamilyCut[];
   restricted: ProjectKind[];
+  rebuild?: Partial<Record<ProjectKind, { version: number; stamp: string }>>;
 };
 export type FamilyUpdate = { album: number; latest: number; added?: number | null; reacted?: number | null };
 
@@ -42,9 +44,12 @@ export function openCut(ballot: Ballot, kind: ProjectKind, album: string): Famil
   const current = ballot.projects.find(p => p.kind === kind);
   if (current) return { ...current, ids: [...current.ids] };
   if (!ballot.edit) return null;
+  const prior = ballot.rebuild?.[kind];
+  if (prior && !ballot.owner) return null;
   const ids = ballot.items.filter(item => item.count > 0 && (kind === 'trip' || !item.video))
     .sort((a,b) => b.count - a.count).slice(0, projectLimit(kind)).map(item => item.id);
-  return {kind, title: Array.from(album + ' · ' + projectName[kind]).slice(0,60).join(''), ids, version: 0,
+  return {kind, title: Array.from(album + ' · ' + projectName[kind]).slice(0,60).join(''), ids, version: prior?.version ?? 0,
+    ...(prior ? {rebuildStamp: prior.stamp} : {}),
     seconds: 3, sound: '舒缓', portrait: false, fade: true, hd: true};
 }
 
@@ -62,10 +67,16 @@ export function moveCutItem(cut: FamilyCut, index: number, step: 1 | -1): Family
   return {...cut, ids};
 }
 
+export function currentCutVersion(ballot: Ballot, cut: FamilyCut) {
+  const prior = ballot.rebuild?.[cut.kind];
+  if (prior) return ballot.owner && prior.version === cut.version && prior.stamp === cut.rebuildStamp;
+  return cut.rebuildStamp === undefined && (ballot.projects.find(p => p.kind === cut.kind)?.version ?? 0) === cut.version;
+}
+
 export function canSaveCut(ballot: Ballot, cut: FamilyCut) {
   const visible = new Set(ballot.items.filter(item => cut.kind === 'trip' || !item.video).map(item => item.id));
   return ballot.edit && !ballot.restricted.includes(cut.kind) && cut.title.trim().length > 0 &&
     Array.from(cut.title).length <= 60 && cut.ids.length > 0 && cut.ids.length <= projectLimit(cut.kind) &&
     new Set(cut.ids).size === cut.ids.length && cut.ids.every(id => visible.has(id)) &&
-    (ballot.projects.find(p => p.kind === cut.kind)?.version ?? 0) === cut.version;
+    currentCutVersion(ballot, cut);
 }
