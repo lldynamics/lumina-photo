@@ -892,7 +892,12 @@ export async function restoreFromBackupZipFile(
       "SELECT media_id, ocr_done, ocr_text FROM media_ai_state WHERE ocr_done = 1 OR (ocr_text IS NOT NULL AND TRIM(ocr_text) != '')",
     );
     const backupPeople = readOptionalTable(sourceDb, tables, 'people', 'SELECT * FROM people');
-    const backupFaces = readOptionalTable(sourceDb, tables, 'media_faces', 'SELECT * FROM media_faces');
+    // Two ordered passes share a cursor order, never a retained array of embeddings.
+    const hasFaces = tables.includes('media_faces');
+    const backupFaces = () => hasFaces
+      ? sourceDb.prepare('SELECT * FROM media_faces ORDER BY id').iterate() : [];
+    const assignedFaces = hasFaces
+      ? Number(sourceDb.prepare('SELECT count(*) AS n FROM media_faces WHERE person_id IS NOT NULL').get()?.n) : 0;
     const backupLibraries = sourceDb.prepare('SELECT * FROM libraries').all();
 
     const { splitPlans, plannedMotions } = await prepareLiveSplitPlans(db, backupMedia, matchBackupLibraries(db, backupLibraries));
@@ -924,14 +929,14 @@ export async function restoreFromBackupZipFile(
     }
     const originals = await planOriginalRestore(db,
       readOptionalTable(sourceDb, tables, 'edit_originals', 'SELECT * FROM edit_originals'), oldToLiveMediaId, libraryMap);
-    const peoplePlan = planPeople(db, backupFaces, oldToLiveMediaId);
+    const peoplePlan = planPeople(db, backupFaces(), oldToLiveMediaId);
     if (fileRevision(await fsPromises.lstat(zipPath,{bigint:true})) !== fileRevision(archive.stat)) {
       throw new MergeConflict('备份文件已变化，请重新预览');
     }
     const fingerprint = mergeFingerprint(db,archive.hash,oldToLiveMediaId,[
       [...libraryMap],missing,ambiguous,skippedSplitParts,[...splitPlans.keys()],originals,
       [...peoplePlan.conflicts],[...peoplePlan.conflictingPeople],
-      [...peoplePlan.matches].map(([old,live]) => [old.id,live.id,live.person_id]),
+      [...peoplePlan.matches].map(([,live]) => [live.oldId,live.id,live.person_id]),
     ]);
     const checked = revision.get()!;
     if (checked.local !== before.local || checked.external !== before.external) {
@@ -988,7 +993,7 @@ export async function restoreFromBackupZipFile(
       const faceOrigins = originals.geometryTargets.length ? restoreEditGeometry(db, originals.geometryTargets, oldToLiveMediaId,
         readOptionalTable(sourceDb, tables, 'edit_geometry', 'SELECT * FROM edit_geometry'),
         readOptionalTable(sourceDb, tables, 'edit_face_origins', 'SELECT * FROM edit_face_origins')) : [];
-      const peopleRes = restorePeopleAndFaces(db, backupPeople, backupFaces, oldToLiveMediaId, nowIso, touchedMediaIds,
+      const peopleRes = restorePeopleAndFaces(db, backupPeople, backupFaces(), oldToLiveMediaId, nowIso, touchedMediaIds,
         peoplePlan, options.splitPeople, faceOrigins);
       restoredPeople = peopleRes.restoredPeople;
       restoredFaces = peopleRes.restoredFaces;
@@ -1024,8 +1029,8 @@ export async function restoreFromBackupZipFile(
       skippedOriginals: originals.skipped,
       personConflicts: peoplePlan.conflicts.size,
       matchedFaces: peoplePlan.matches.size,
-      preservedFaces: options.splitPeople ? 0 : Array.from(peoplePlan.matches.keys())
-        .filter(face => peoplePlan.conflictingPeople.has(toNumber(face.person_id))).length,
+      preservedFaces: options.splitPeople ? 0 : Array.from(peoplePlan.matches.values())
+        .filter(face => peoplePlan.conflictingPeople.has(face.oldPerson)).length,
       missingMedia: missing,
       ambiguousMedia: ambiguous + skippedSplitParts,
       restoredAlbums,
@@ -1034,7 +1039,7 @@ export async function restoreFromBackupZipFile(
       restoredSmartAlbums,
       restoredPeople,
       restoredFaces,
-      skippedFaces: options.preview ? 0 : backupFaces.filter((face) => face.person_id !== null).length - restoredFaces,
+      skippedFaces: options.preview ? 0 : assignedFaces - restoredFaces,
       safetyBackupFilename: safetyBackup?.filename ?? '',
     };
     };

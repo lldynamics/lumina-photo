@@ -14,13 +14,15 @@ function isFiniteEmbedding(raw: unknown): raw is Uint8Array {
   return true;
 }
 
-export function planPeople(db: DatabaseSync, faces: RowRecord[], media: Map<number, number>) {
-  const matches = new Map<RowRecord, { id: number | bigint; person_id: number | bigint | null }>();
+export function planPeople(db: DatabaseSync, faces: Iterable<RowRecord>, media: Map<number, number>) {
+  const matches = new Map<number, { oldId: number; oldPerson: number; id: number | bigint; person_id: number | bigint | null }>();
   const matchedFaceIds = new Set<number>();
   const owners = new Map<number, Set<number>>();
   const oldToLiveOwners = new Map<number, Set<number>>();
   const selLiveFaces = db.prepare('SELECT id, person_id, box_x, box_y, box_w, box_h FROM media_faces WHERE media_id = ?');
+  let index = 0;
   for (const bf of faces) {
+    index++;
     const liveMediaId = media.get(toNumber(bf.media_id));
     const oldPid = toNumber(bf.person_id);
     if (!liveMediaId || !oldPid) continue;
@@ -49,7 +51,7 @@ export function planPeople(db: DatabaseSync, faces: RowRecord[], media: Map<numb
 
     if (!matchedLiveFace) continue;
     matchedFaceIds.add(toNumber(matchedLiveFace.id));
-    matches.set(bf, matchedLiveFace);
+    matches.set(index, { oldId: toNumber(bf.id), oldPerson: oldPid, ...matchedLiveFace });
     const pid = toNumber(matchedLiveFace.person_id);
     if (!pid) continue;
     const group = owners.get(pid) ?? new Set<number>();
@@ -89,7 +91,7 @@ export function planPeople(db: DatabaseSync, faces: RowRecord[], media: Map<numb
 export function restorePeopleAndFaces(
   db: DatabaseSync,
   backupPeople: RowRecord[],
-  backupFaces: RowRecord[],
+  backupFaces: Iterable<RowRecord>,
   oldToLiveMediaId: Map<number, number>,
   nowIso: string,
   touchedMediaIds: Set<number>,
@@ -100,9 +102,7 @@ export function restorePeopleAndFaces(
   const oldPersonToLivePerson = new Map<number, number>(plan.resolvedOldToLive);
   let restoredPeople = 0;
   let restoredFaces = 0;
-  if (backupFaces.length === 0 && faceOrigins.length === 0) {
-    return { oldPersonToLivePerson, restoredPeople, restoredFaces };
-  }
+
 
   const backupPersonById = new Map<number, { name: string | null; isHidden: number }>();
   for (const p of backupPeople) {
@@ -138,7 +138,9 @@ export function restorePeopleAndFaces(
     return targetLivePid;
   };
 
+  let index = 0;
   for (const bf of backupFaces) {
+    index++;
     const liveMediaId = oldToLiveMediaId.get(toNumber(bf.media_id));
     if (!liveMediaId) continue;
     const oldPid = bf.person_id === null ? null : toNumber(bf.person_id);
@@ -153,7 +155,7 @@ export function restorePeopleAndFaces(
     const by = Number(bf.box_y);
     const bw = Number(bf.box_w);
     const bh = Number(bf.box_h);
-    const matchedLiveFace = plan.matches.get(bf);
+    const matchedLiveFace = plan.matches.get(index);
     const split = plan.conflictingPeople.has(oldPid);
     if (split && !splitPeople) {
       incompleteFaceMedia.add(liveMediaId);
