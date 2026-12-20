@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import sharp from 'sharp';
+import { AiManager } from '../src/ai/aiManager.js';
 import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
@@ -59,7 +61,7 @@ async function fixture(t: TestContext) {
     return id;
   }
 
-  return { root, db, app, scanner, post, register };
+  return { root, db, cfg, app, scanner, post, register };
 }
 
 async function createPhoto(file: string) {
@@ -70,6 +72,41 @@ async function createPhoto(file: string) {
   await fs.writeFile(file, bytes);
   return bytes;
 }
+
+test('duplicate cleanup refuses an outdated favorite order and a missing keeper before trashing any copy', async t => {
+  const {root,db,app,register} = await fixture(t);
+  const lib = path.join(root,'duplicate-library');
+  for (const file of ['one.jpg','two.jpg','three.jpg']) await createPhoto(path.join(lib,file));
+  await register(lib);
+  const review = async () => {
+    const response = await app.inject('/api/timeline/duplicates');
+    assert.equal(response.statusCode,200,response.body);
+    const group = response.json().groups[0];
+    assert.equal(group.count,3);
+    return {ids:group.items.map((item:{id:number})=>item.id) as number[],contentKey:group.fullHash as string};
+  };
+  const clean = (plan:Awaited<ReturnType<typeof review>>) => app.inject({
+    method:'POST',url:'/api/media/batch',payload:{action:'trashDuplicates',mediaIds:plan.ids.slice(1),groups:[plan]},
+  });
+  const first = await review();
+  const favorite = first.ids[2];
+  const mark = await app.inject({method:'PATCH',url:'/api/media/'+favorite,payload:{isFavorite:true}});
+  assert.equal(mark.statusCode,200,mark.body);
+  assert.equal((await clean(first)).statusCode,409);
+  const next = await review();
+  assert.equal(next.ids[0],favorite);
+  const file = path.join(lib,String(db.prepare('SELECT rel_path FROM media WHERE id=?').get(favorite)!.rel_path));
+  const offline = path.join(root,'parked.jpg');
+  await fs.rename(file,offline);
+  assert.equal((await clean(next)).statusCode,409);
+  assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NOT NULL').get()?.n,0);
+  await fs.rename(offline,file);
+  const result = await clean(next);
+  assert.equal(result.statusCode,200,result.body);
+  assert.equal(result.json().affected,2);
+  assert.deepEqual(result.json().trashUndo.mediaIds.sort(),next.ids.slice(1).sort());
+  assert.equal(db.prepare('SELECT id FROM media WHERE deleted_at IS NULL').get()?.id,favorite);
+});
 
 test('retained cleanup binds the displayed set and rechecks content and online copies', async t => {
   const {root,db,app,post,register} = await fixture(t);
@@ -109,6 +146,37 @@ test('retained cleanup binds the displayed set and rechecks content and online c
     assert.equal((await clean(fresh.retainedPlanId)).statusCode,409);
     assert.equal((await remaining()).length,1);
   } finally { await original.close(); }
+});
+
+test('empty trash binds the displayed set and deletion batch, including a same-ID re-delete', async t => {
+  const { root, db, app, register, post } = await fixture(t);
+  const lib = path.join(root, 'library');
+  for (const name of ['a.jpg', 'b.jpg']) await createPhoto(path.join(lib, name));
+  await register(lib);
+  const [a, b] = db.prepare('SELECT id FROM media ORDER BY rel_path').all().map(r => Number(r.id));
+  const trash = (id: number) => post('/api/media/batch', { mediaIds: [id], action: 'trash' });
+  const preview = () => post('/api/media/purge/preview', { mediaIds: 'all_trashed' });
+  const confirm = (planId?: string) => app.inject({ method: 'POST', url: '/api/media/purge',
+    payload: { mediaIds: 'all_trashed', confirm: true, planId } });
+  await trash(a);
+  const first = await preview();
+  assert.equal(first.count, 1);
+  assert.equal(first.bytes, (await fs.stat(path.join(lib, 'a.jpg'))).size);
+  await trash(b);
+  assert.equal((await confirm(first.planId)).statusCode, 409);
+  assert.equal((await confirm()).statusCode, 409);
+  const second = await preview();
+  assert.equal(second.count, 2);
+  await post('/api/media/batch', { mediaIds: [a], action: 'restore' });
+  await trash(a);
+  assert.equal((await confirm(second.planId)).statusCode, 409);
+  assert.deepEqual((await fs.readdir(lib)).sort(), ['a.jpg', 'b.jpg']);
+  const current = await preview();
+  const result = await confirm(current.planId);
+  assert.equal(result.statusCode, 200, result.body);
+  assert.equal(result.json().purgedCount, 2);
+  assert.equal((await confirm(current.planId)).statusCode, 409);
+  assert.deepEqual((await fs.readdir(path.join(root, 'fake-trash'))).sort(), ['a.jpg', 'b.jpg']);
 });
 
 test('undo restores only the rows changed by one trash operation and refuses a later deletion of the same id', async t => {
@@ -370,6 +438,35 @@ test('an accepted concurrent change aborts the merge and survives', async t => {
   assert.equal((await post('/api/backup/restore', { filename, confirm: true })).ok, true);
 });
 
+for (const hashed of [false, true]) test('move and all edit modes reject a replaced original, indexed hash ' + hashed, async t => {
+  const { root, db, register, post, app, scanner } = await fixture(t);
+  const library = path.join(root, 'library'), file = path.join(library, 'photo.jpg');
+  const original = await createPhoto(file);
+  const lib = await register(library);
+  await scanner.processPendingThumbnails();
+  const id = Number(db.prepare('SELECT id FROM media').get()!.id);
+  db.prepare("UPDATE media SET rating=5,notes='original',full_hash=? WHERE id=?")
+    .run(hashed ? createHash('sha256').update(original).digest('hex') : null, id);
+  const other = await sharp({ create: { width: 178, height: 40, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  await fs.writeFile(file, other);
+  for (const [op, payload] of [['rotate', { angle: 90 }], ['transform', { flipH: true }],
+    ['transform', { saveMode: 'copy', flipV: true }]] as const) {
+    const res = await app.inject({ method: 'POST', url: `/api/media/${id}/${op}`, payload });
+    assert.equal(res.statusCode, 409, res.body);
+    assert.deepEqual(await fs.readFile(file), other);
+  }
+  const moved = await post('/api/media/move-to-folder', {
+    mediaIds: [id], targetLibraryId: lib, targetFolderPath: 'dest', mode: 'move',
+  });
+  assert.equal(moved.movedCount, 0);
+  assert.match(moved.errors[0], /重新扫描/);
+  assert.deepEqual(await fs.readFile(file), other);
+  assert.deepEqual(await fs.readdir(path.join(library, 'dest')), []);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM edit_originals').get()?.n, 0);
+  assert.deepEqual(db.prepare('SELECT rel_path,rating,notes FROM media').all().map(row => ({...row})),
+    [{rel_path: 'photo.jpg', rating: 5, notes: 'original'}]);
+});
+
 test('copy refuses an externally replaced file until scan updates the indexed revision', async t => {
   const { root, db, register, post, scanner } = await fixture(t);
   const library = path.join(root, 'library');
@@ -420,6 +517,93 @@ test('a changed master stays unbound after preview, merge and cleanup', async t 
   }
   assert.equal((await post('/api/timeline/storage/clean-retained')).cleanedCount, 0);
   assert.equal(await fs.readFile(master, 'utf8'), 'changed by another application');
+});
+
+test('a full face identity distinguishes a timestamp-only change from a same-sample replacement', async t => {
+  const { root, db, cfg, scanner, register } = await fixture(t);
+  const library = path.join(root, 'library'), file = path.join(library, 'photo.jpg');
+  const bytes = Buffer.concat([await createPhoto(file), Buffer.alloc(200_000)]);
+  await fs.writeFile(file, bytes);
+  const libraryId = await register(library);
+  const id = Number(db.prepare('SELECT id FROM media').get()!.id);
+  const ai = new AiManager(db,cfg,{faceEngine:{
+    isLoaded:()=>true, dispose:async()=>{}, detectFaces:async()=>[
+      {boxX:0.1,boxY:0.1,boxW:0.2,boxH:0.2,confidence:1,embedding:new Float32Array([1,0])},
+    ],
+  }});
+  try {
+    await ai.startTask('face');
+    const end = Date.now() + 8000;
+    while (ai.getStatus().tasks.face.running && Date.now() < end) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(ai.getStatus().tasks.face.running,false);
+    const faceId = Number(db.prepare('SELECT id FROM media_faces').get()!.id);
+    const assigned = ai.reassignFace(faceId,null,'Alice');
+    assert.equal(assigned?.mediaId,id);
+    const changedTime = new Date('2020-01-01T00:00:00Z');
+    await fs.utimes(file,changedTime,changedTime);
+    await scanner.queueLibraryScan(libraryId);
+    assert.equal(db.prepare('SELECT person_id FROM media_faces WHERE id=?').get(faceId)?.person_id,assigned!.personId);
+    assert.equal(db.prepare('SELECT name FROM people WHERE id=?').get(assigned!.personId)?.name,'Alice');
+    // A middle byte is outside both 64 KiB samples.
+    bytes[100000] = 1;
+    await fs.writeFile(file, bytes);
+    await fs.utimes(file, changedTime, changedTime);
+    await scanner.queueLibraryScan(libraryId);
+    assert.equal(db.prepare('SELECT id FROM media_faces WHERE id=?').get(faceId),undefined);
+  } finally { await ai.stopAll(); }
+});
+
+test('reverting multiple edits restores even a fully cropped person and respects later reassignment', async t => {
+  const { root, db, register, post } = await fixture(t);
+  const library = path.join(root, 'library');
+  await createPhoto(path.join(library, 'photo.jpg'));
+  await register(library);
+  const id = db.prepare('SELECT id FROM media').get()!.id;
+  const person = db.prepare("INSERT INTO people(name,created_at,updated_at) VALUES(?,'now','now')");
+  const face = db.prepare("INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at) VALUES (?,?,?,0.25,0.1,0.2,1,?,'now')");
+  const alice = person.run('Alice').lastInsertRowid;
+  const bob = person.run('Bob').lastInsertRowid;
+  const a = face.run(id,alice,0.1,Buffer.alloc(512)).lastInsertRowid;
+  const b = face.run(id,bob,0.8,Buffer.alloc(512)).lastInsertRowid;
+  await post(`/api/media/${id}/transform`, {crop:{x:0,y:0,width:0.5,height:1}});
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM media_faces').get()?.n,1);
+  await post(`/api/media/${id}/rotate`, { angle: 90 });
+  const carol = person.run('Carol').lastInsertRowid;
+  db.prepare('UPDATE media_faces SET person_id=? WHERE id=?').run(carol,a);
+  await post(`/api/media/${id}/revert-original`);
+  const faces = db.prepare('SELECT f.id,p.name,f.box_x,f.box_y FROM media_faces f JOIN people p ON p.id=f.person_id ORDER BY f.id').all();
+  assert.deepEqual(faces.map(f=>[f.id,f.name,f.box_x,f.box_y]),[[a,'Carol',0.1,0.25],[b,'Bob',0.8,0.25]]);
+});
+
+test('backup rebinds clipped and cropped faces after a rescan even when local face IDs are reused', async t => {
+  const { root, db, app, register, post } = await fixture(t);
+  const library = path.join(root, 'library');
+  const file = path.join(library, 'photo.jpg');
+  const before = await createPhoto(file);
+  const lib = await register(library);
+  const id = db.prepare('SELECT id FROM media').get()!.id;
+  const person = db.prepare("INSERT INTO people(name,created_at,updated_at) VALUES(?,'now','now')");
+  const face = db.prepare(`INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at)
+    VALUES (?,?,?,0.25,0.1,0.2,1,?,'now')`);
+  face.run(id, person.run('Alice').lastInsertRowid, 0.45, Buffer.alloc(512));
+  const hidden = face.run(id, person.run('Bob').lastInsertRowid, 0.8, Buffer.alloc(512)).lastInsertRowid;
+  await post(`/api/media/${id}/transform`, { crop: { x: 0, y: 0, width: 0.5, height: 1 } });
+  const { filename } = (await post('/api/backup/create')).backup;
+  assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${lib}` })).statusCode, 200);
+  await register(library);
+  const next = db.prepare('SELECT id FROM media').get()!.id;
+  assert.notEqual(next, id);
+  const other = face.run(next, person.run('Carol').lastInsertRowid, 0.2, Buffer.alloc(512)).lastInsertRowid;
+  db.prepare('UPDATE media_faces SET id=? WHERE id=?').run(hidden, other);
+  const result = await post('/api/backup/restore', { filename, confirm: true });
+  assert.equal(result.restoredOriginals, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM media_faces').get()?.n, 2);
+  await post(`/api/media/${next}/revert-original`);
+  const faces = db.prepare(`SELECT f.id,p.name,f.box_x,f.box_w FROM media_faces f JOIN people p ON p.id=f.person_id
+    WHERE f.media_id=? ORDER BY p.name`).all(next);
+  assert.deepEqual(faces.map(f => [f.name, f.box_x, f.box_w]), [['Alice', 0.45, 0.1], ['Bob', 0.8, 0.1], ['Carol', 0.1, 0.05]]);
+  assert.equal(faces[2].id, hidden);
+  assert.deepEqual(await fs.readFile(file), before);
 });
 
 test('all quick rotation angles map a named face and an inverse rotation restores its box', async t => {

@@ -146,7 +146,7 @@ test('a metadata-copy failure leaves the original untouched during move and rota
   let failOnce = true;
   const observer = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
     const file = String(args[0]);
-    const creating = typeof args[1] === 'number' && (args[1] & constants.O_CREAT) !== 0;
+    const creating = args[1] === 'wx' || (typeof args[1] === 'number' && (args[1] & constants.O_CREAT) !== 0);
     if (failOnce && !creating && (file === failTarget || (failTarget === 'rotation' && path.basename(file).startsWith('.lumina-rot-')))) {
       failOnce = false;
       throw new Error('synthetic metadata-copy failure');

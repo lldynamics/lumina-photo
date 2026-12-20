@@ -847,7 +847,11 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     assert.equal(revertedMedia.width, 400);
     assert.equal(revertedMedia.height, 200);
     assert.equal(revertedMedia.hasOriginalBackup, false);
-    assert.equal(revertedMedia.faces.length, 0);
+    assert.equal(revertedMedia.faces.length, 2);
+    assert.deepEqual(revertedMedia.faces.map((face: { personName: string; boxX: number; boxY: number; boxW: number; boxH: number }) =>
+      [face.personName, face.boxX, face.boxY, face.boxW, face.boxH]).sort(), [
+      ['Alice', 0.1, 0.1, 0.2, 0.2], ['Alice', 0.7, 0.6, 0.2, 0.2],
+    ]);
     assertDerivedDataReset(0);
 
     const restoredBytes = await fsPromises.readFile(quadPath);

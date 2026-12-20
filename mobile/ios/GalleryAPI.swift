@@ -1396,6 +1396,29 @@ struct NASClearCacheResult: Decodable, Equatable, Sendable {
     let targets: [String]
 }
 
+enum NASPurgeTarget: Encodable, Equatable, Sendable {
+    case all
+    case selected([Int])
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .all: try value.encode("all_trashed")
+        case .selected(let ids):
+            guard !ids.isEmpty, ids.allSatisfy({ $0 > 0 }), Set(ids).count == ids.count else { throw RemovalFailure.changed }
+            try value.encode(ids)
+        }
+    }
+}
+
+struct NASPurgePlan: Sendable {
+    let target: NASPurgeTarget
+    let scope: UUID
+    let planId: String
+    let count: Int
+    let bytes: Int64
+}
+
 struct NASPurgeResult: Decodable, Equatable, Sendable {
     let purgedCount: Int
     let freedBytes: Int64
@@ -1539,15 +1562,27 @@ extension GalleryAPI {
         return try JSONDecoder().decode(NASClearCacheResult.self, from: data)
     }
 
-    func purgeTrash(mediaIds: [Int]) async throws -> NASPurgeResult {
-        struct Body: Encodable { let mediaIds: [Int]; let confirm: Bool }
-        let data = try await mutate("media/purge", Body(mediaIds: mediaIds, confirm: true))
-        return try JSONDecoder().decode(NASPurgeResult.self, from: data)
+    func previewPurge(_ target: NASPurgeTarget) async throws -> NASPurgePlan {
+        guard session.isGlobalAdmin else { throw RemovalFailure.readOnly }
+        struct Body: Encodable { let mediaIds: NASPurgeTarget }
+        struct Preview: Decodable { let planId: String; let count: Int; let bytes: Int64 }
+        let data: Data
+        do { data = try await mutate("media/purge/preview", Body(mediaIds: target)) }
+        catch GalleryError.unavailable(404) { throw RemovalFailure.incompatible }
+        catch let error as NSError where error.domain == "LuminaAPI" && error.code == 404 {
+            throw RemovalFailure.incompatible
+        }
+        let plan = try JSONDecoder().decode(Preview.self, from: data)
+        guard !plan.planId.isEmpty, plan.count > 0, plan.bytes >= 0 else { throw RemovalFailure.changed }
+        if case .selected(let ids) = target, ids.count != plan.count { throw RemovalFailure.changed }
+        return NASPurgePlan(target: target, scope: session.scope, planId: plan.planId, count: plan.count, bytes: plan.bytes)
     }
 
-    func purgeAllTrash() async throws -> NASPurgeResult {
-        struct Body: Encodable { let mediaIds: String; let confirm: Bool }
-        let data = try await mutate("media/purge", Body(mediaIds: "all_trashed", confirm: true))
+    func purgeTrash(_ plan: NASPurgePlan) async throws -> NASPurgeResult {
+        guard session.isGlobalAdmin else { throw RemovalFailure.readOnly }
+        guard session.scope == plan.scope else { throw RemovalFailure.account }
+        struct Body: Encodable { let mediaIds: NASPurgeTarget; let planId: String; let confirm: Bool }
+        let data = try await mutate("media/purge", Body(mediaIds: plan.target, planId: plan.planId, confirm: true))
         return try JSONDecoder().decode(NASPurgeResult.self, from: data)
     }
 

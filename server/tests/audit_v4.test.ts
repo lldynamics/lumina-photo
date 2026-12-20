@@ -554,10 +554,13 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
     );
 
     // Purge Recycle Bin -> TempTrip must ALSO be removed from disk and NEVER resurrect!
+    const preview = await app.inject({ method: 'POST', url: '/api/media/purge/preview', payload: { mediaIds: 'all_trashed' } });
+    assert.equal(preview.statusCode, 200);
+    assert.ok(preview.json().planId);
     const purgeRes = await app.inject({
       method: 'POST',
       url: '/api/media/purge',
-      payload: { mediaIds: 'all_trashed', confirm: true },
+      payload: { mediaIds: 'all_trashed', confirm: true, planId: preview.json().planId },
     });
     assert.equal(purgeRes.statusCode, 200);
     assert.equal(fs.existsSync(tripDir), false);
@@ -758,6 +761,13 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
         newPasscode: 'secretlock',
       },
     });
+    for (const folderPath of ['OnlyInTimeline', 'StrongerLiveRule']) {
+      const result = await app.inject({
+        method: 'PUT', url: '/api/folder-privacy/rule',
+        payload: { libraryId: lib1Id, folderPath, exclusionScope: 'allPhotos' },
+      });
+      assert.equal(result.statusCode, 200);
+    }
     const backup = await createBackupArchive(cfg, db, 'v4-privacy-check');
     const zipPath = path.join(cfg.backupsDir, backup.filename);
     const snapPath = path.join(rootDir, 'v4-snap.db');
@@ -777,8 +787,12 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
 
     // Clear folder_privacy, then restore backup -> is_excluded=1 is restored!
     db.exec('DELETE FROM folder_privacy;');
+    db.prepare("INSERT INTO folder_privacy(library_id, folder_path, is_excluded, updated_at) VALUES (?, 'StrongerLiveRule', 1, 'now')").run(lib1Id);
     const {planId} = await restoreFromBackupZipFile(cfg, db, zipPath, ai, undefined, {preview:true});
     await restoreFromBackupZipFile(cfg, db, zipPath, ai, undefined, {planId});
+    const scope = db.prepare('SELECT is_excluded FROM folder_privacy WHERE library_id = ? AND folder_path = ?');
+    assert.equal(scope.get(lib1Id, 'OnlyInTimeline')?.is_excluded, 2);
+    assert.equal(scope.get(lib1Id, 'StrongerLiveRule')?.is_excluded, 1);
     const restoredFp = db
       .prepare(
         "SELECT is_excluded, lock_passcode_hash FROM folder_privacy WHERE library_id = ? AND folder_path = 'SomeExcluded'",

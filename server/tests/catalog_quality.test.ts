@@ -198,6 +198,33 @@ test('iOS batch scope rejects stale pages before updates and preserves dates, fa
   assert.equal(db.prepare('SELECT rating FROM media WHERE id=1').get()!.rating,0);
 });
 
+test('batch offset is atomic for a stale selection and a checked request cannot shift twice', async t => {
+  const { db, app, add } = await fixture(t);
+  add(1); add(2);
+  db.exec("UPDATE media SET indexed_file_revision='fixture'");
+  const offset = (expectedEditPages?: string[]) => app.inject({
+    method:'POST', url:'/api/media/batch-date',
+    payload:{mediaIds:[1,2],mode:'offset',offsetMinutes:60,requireAll:true,expectedEditPages},
+  });
+  const times = () => db.prepare('SELECT taken_at_ts FROM media ORDER BY id').all().map(row => row.taken_at_ts);
+  const preview = (mediaIds = [1,2]) => app.inject({method:'POST',url:'/api/media/batch-date/preview',payload:{mediaIds}});
+  assert.equal((await preview([1,1])).statusCode,400);
+  db.exec("UPDATE media SET deleted_at='now' WHERE id=2");
+  assert.equal((await preview()).statusCode,409);
+  assert.equal((await offset()).statusCode,409);
+  assert.deepEqual(times(),[0,0]);
+  db.exec("UPDATE media SET deleted_at=NULL, missing_since='now' WHERE id=2");
+  assert.equal((await preview()).statusCode,409);
+  assert.equal((await offset()).statusCode,409);
+  assert.deepEqual(times(),[0,0]);
+  db.exec('UPDATE media SET missing_since=NULL WHERE id=2');
+  const check = (await app.inject('/api/timeline/items?contentKey=1&editCheck=1&ids=1,2')).json();
+  assert.deepEqual((await preview()).json().expectedEditPages,[check.editVersion]);
+  assert.equal((await offset([check.editVersion])).json().affected,2);
+  assert.equal((await offset([check.editVersion])).statusCode,409);
+  assert.deepEqual(times(),[3600000,3600000]);
+});
+
 test('edits revalidate the last selected page before touching any earlier page', async t => {
   const { db, app, add } = await fixture(t);
   for (let id = 1; id <= 257; id++) add(id);
@@ -209,6 +236,10 @@ test('edits revalidate the last selected page before touching any earlier page',
     return response.json().editVersion as string;
   };
   const pages = [await version(ids.slice(0,256)), await version([1])];
+  const preview = await app.inject({method:'POST',url:'/api/media/batch-date/preview',payload:{mediaIds:ids}});
+  assert.equal(preview.statusCode,200,preview.body);
+  assert.deepEqual(preview.json().expectedEditPages,pages);
+  assert.equal(preview.json().sampleItem.id,1);
   const edit = (body: Record<string,unknown>, route='batch') => app.inject({
     method: 'POST', url: '/api/media/'+route, payload: { requireAll:true, mediaIds:ids, expectedEditPages:pages, ...body },
   });
@@ -228,6 +259,40 @@ test('edits revalidate the last selected page before touching any earlier page',
   assert.equal((await edit({action:'removeFromAlbum', albumId:1,expectedEditPages:undefined})).statusCode,409);
   assert.equal(db.prepare('SELECT count(*) n FROM album_media').get()!.n,256);
   assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL').get()!.n,257);
+});
+
+test('map exports keep the named-only scope and a marker selects only its visible grid members', async t => {
+  const { db, app, add, library } = await fixture(t);
+  db.prepare('UPDATE libraries SET root_identity=? WHERE id=1').run(rootIdentity(library));
+  for (let id=1; id<=4; id++) {
+    add(id);
+    await fs.writeFile(path.join(library,id+'.jpg'),'x');
+  }
+  db.exec("UPDATE media SET location_name='Hangzhou' WHERE id=1");
+  const gps = db.prepare('UPDATE media SET gps_lat=?,gps_lng=120.001000123 WHERE id=?');
+  gps.run(30.001000123,2);
+  gps.run(30.003000123,3);
+  gps.run(30.0001,4); // same cell as 2, just outside the viewport
+  const prepare = async (filter:object,expectedCount:number) => {
+    const res = await app.inject({method:'POST',url:'/api/export/prepare',payload:{scope:'filter',filter,expectedCount}});
+    assert.equal(res.statusCode,200,res.body);
+    assert.equal(res.json().count,expectedCount);
+    assert.deepEqual(res.json().warnings,[]);
+  };
+  const select = async (query:string) => (await app.inject('/api/timeline/selection?'+query)).json().buckets
+    .flatMap((b:{ids:number[]})=>b.ids).sort();
+  const summary = (await app.inject('/api/timeline/locations')).json();
+  assert.equal(summary.totalWithLocation,1);
+  assert.deepEqual(await select('namedLocationOnly=1'),[1]);
+  await prepare({namedLocationOnly:true},summary.totalWithLocation);
+  assert.deepEqual(await select(new URLSearchParams(summary.points[0].bounds).toString()),[2,3,4]);
+  const fine = (await app.inject('/api/timeline/locations/clusters?minLat=30.0005&maxLat=30.01&minLng=120&maxLng=120.01&zoom=15')).json();
+  assert.equal(fine.points.length,2);
+  for (const marker of fine.points) {
+    assert.equal(marker.count,1);
+    assert.deepEqual(await select(new URLSearchParams(marker.bounds).toString()),[marker.coverMediaId]);
+    await prepare(marker.bounds,marker.count);
+  }
 });
 
 test('timeline routes reject ambiguous scalar filters with a client error', async t => {

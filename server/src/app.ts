@@ -75,6 +75,7 @@ const VIEWER_ALLOWED_MUTATIONS = new Set(['/api/export/prepare', '/api/folder-pr
 
 const MEMBER_FORBIDDEN_EXACT = new Set([
   '/api/media/purge',
+  '/api/media/purge/preview',
   '/api/timeline/storage/clean-retained',
   '/api/auth/passcode',
   '/api/system/browse-dirs',
@@ -432,7 +433,7 @@ export async function buildApp(
     const current = getCurrentAccessSnapshot(req, false);
     return current.sameAsInitial && unlockedAtDispatch.every(key => current.unlocked.has(key));
   }, importTargetStillCurrent);
-  registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds, readCurrentUnlocks);
+  registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds, sessionStillCurrent, readCurrentUnlocks);
   registerAlbumRoutes(app, db);
   registerFamilyAlbums(app, db);
   registerSearchConditions(app, db);

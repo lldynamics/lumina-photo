@@ -8,6 +8,12 @@ enum GalleryHTTPFixture {
         let legacy = args[3] == "legacy"
         let session = GallerySession(origin: url, displayName: "Synthetic", cookie: "synthetic=1",
                                      proof: "fixture", expires: .distantFuture, scope: UUID())
+        if args[3] == "purge" {
+            var admin = session
+            admin.role = "admin"
+            try await purge(GalleryAPI(session: admin))
+            return
+        }
         let api = GalleryAPI(session: session)
         if let size = Int(args[3]) {
             try await timeline(api, size: size)
@@ -42,6 +48,48 @@ enum GalleryHTTPFixture {
             print("HTTP \(order.rawValue), legacy=\(legacy): both directions, first 256 and all 510 favorites passed")
         }
         if !legacy { try await familyAndEdits(api) }
+        else {
+            var admin = session
+            admin.role = "admin"
+            do {
+                _ = try await GalleryAPI(session: admin).previewPurge(.all)
+                preconditionFailure("legacy server cannot preview trash")
+            } catch RemovalFailure.incompatible {}
+        }
+    }
+
+    static func purge(_ api: GalleryAPI) async throws {
+        let all = try await api.previewPurge(.all)
+        precondition(all.count == 2 && all.bytes == 2000)
+        let part = try await api.previewPurge(.selected([1529]))
+        precondition(part.count == 1 && part.bytes == 1000 && part.planId != all.planId)
+        var other = api.session
+        other.role = "member"
+        do {
+            _ = try await GalleryAPI(session: other).purgeTrash(part)
+            preconditionFailure("member cannot purge")
+        } catch RemovalFailure.readOnly {}
+        let changed = GallerySession(origin: api.session.origin, displayName: "Other", cookie: "synthetic=2",
+                                     proof: "fixture", expires: .distantFuture, scope: UUID(), role: "admin")
+        do {
+            _ = try await GalleryAPI(session: changed).purgeTrash(part)
+            preconditionFailure("changed account cannot confirm an earlier preview")
+        } catch RemovalFailure.account {}
+        let result = try await api.purgeTrash(part)
+        precondition(result.purgedCount == 1 && result.errors.isEmpty)
+        do {
+            _ = try await api.purgeTrash(all)
+            preconditionFailure("stale list accepted")
+        } catch { precondition((error as NSError).code == 409) }
+        let current = try await api.previewPurge(.all)
+        precondition(current.count == 1 && current.bytes == 1000)
+        let final = try await api.purgeTrash(current)
+        precondition(final.purgedCount == 1 && final.errors.isEmpty)
+        do {
+            _ = try await api.purgeTrash(current)
+            preconditionFailure("consumed list accepted")
+        } catch { precondition((error as NSError).code == 409) }
+        print("HTTP purge: selected and all, account changes, invalidation, refresh and replay passed")
     }
 
     static func timeline(_ api: GalleryAPI, size: Int) async throws {

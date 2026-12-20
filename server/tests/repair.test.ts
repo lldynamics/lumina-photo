@@ -317,6 +317,30 @@ describe('Originals, curation, shares and paging', () => {
     assert.ok((await fs.stat(path.join(dir, 'event.mov'))).isFile());
   });
 
+  it('skips both sides of an ambiguous Live Photo split and restores independent items', async () => {
+    const dir = path.join(root, 'photos');
+    await photo(path.join(dir, 'event.jpg'));
+    await fs.copyFile(path.join(dir, 'event.jpg'), path.join(dir, 'duplicate.jpg'));
+    await photo(path.join(dir, 'independent.jpg'), 'blue');
+    video(path.join(dir, 'event.mov'), 'red');
+    const lib = await register(dir);
+    await post(`/api/media/${media(lib, 'event.jpg')}/split-live`, {});
+    db.exec("UPDATE media SET notes = 'saved'");
+    const backup = (await post('/api/backup/create', {})).backup;
+    db.prepare('DELETE FROM media WHERE library_id=?').run(lib);
+    await fs.unlink(path.join(dir, 'duplicate.jpg'));
+    await scanner.queueLibraryScan(lib);
+    const payload = { filename: backup.filename, confirm: true };
+    const restored = await post('/api/backup/restore', payload);
+    assert.equal(restored.ambiguousMedia, 3);
+    assert.equal(restored.restoredMediaMeta, 1);
+    assert.equal(db.prepare("SELECT notes FROM media WHERE rel_path='independent.jpg'").get()?.notes, 'saved');
+    const live = db.prepare("SELECT live_photo_rel_path, notes FROM media WHERE rel_path='event.jpg'").get();
+    assert.equal(live?.live_photo_rel_path, 'event.mov');
+    assert.equal(live?.notes, null);
+    assert.equal(db.prepare("SELECT 1 FROM media WHERE rel_path='event.mov'").get(), undefined);
+  });
+
   it('restores a verified split and the separate movie notes after rebuilding the catalog', async () => {
     const dir = path.join(root, 'photos');
     await photo(path.join(dir,'event.jpg'));
@@ -718,7 +742,8 @@ describe('Originals, curation, shares and paging', () => {
     const controls = await share(true, false);
     assert.deepEqual((await app.inject(controls + '/media/' + clip + '/original')).rawPayload, original);
     for (const [i, url] of [safe + '/media/' + clip + '/original', safe + '/media/' + clip + '/video',
-      safe + '/media/' + still + '/live-video', viewing + '/media/' + clip + '/video'].entries()) {
+      safe + '/media/' + still + '/live-video', viewing + '/media/' + clip + '/video',
+      viewing + '/media/' + clip + '/video?transcode=1', viewing + '/media/' + still + '/live-video?transcode=1'].entries()) {
       const res = await app.inject(url);
       assert.equal(res.statusCode, 200, res.statusMessage);
       assert.equal(res.headers['content-type'], 'video/mp4');
@@ -738,6 +763,7 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal((await app.inject(viewing + '/media/' + still + '/original')).statusCode, 403);
     assert.equal((await app.inject(viewing + '/media/' + still + '/video')).statusCode, 404);
     assert.equal((await app.inject(viewing + '/download-zip')).statusCode, 403);
+    assert.equal((await app.inject(viewing + '/media/' + still + '/live-video?transcode=1&download=1')).statusCode, 403);
     const range = await app.inject({ method: 'GET', url: safe + '/media/' + clip + '/video', headers: { range: 'bytes=0-15' } });
     assert.equal(range.statusCode, 206);
     assert.equal(range.rawPayload.length, 16);

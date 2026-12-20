@@ -1,5 +1,6 @@
-import { editPageVersion } from '../db/timelineQueries.js';
 import { periodKey, validateHistoricalDate } from '../dateEstimate.js';
+import { createHash } from 'node:crypto';
+import { previewPlans } from '../services/previewPlans.js';
 import { changedTrashVersion, recheckTrashRestoreFile, trashMedia, verifyTrashRestoreFile } from '../media/trashIdentity.js';
 import { retainedFileLookup, rootAvailable } from '../media/libraryRoots.js';
 import fs from 'node:fs';
@@ -10,6 +11,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { indexedSourceHash } from '../db/restoreIdentity.js';
+import { editPageVersion } from '../db/timelineQueries.js';
+import { compareDuplicateCandidates } from '../duplicateOrder.js';
+import type { DuplicateReview } from '../types.js';
 import {
   buildScopedMediaFilter,
   cloneMediaRow,
@@ -32,6 +37,7 @@ import {
   isTruthyQueryFlag,
   type OnlineMediaInfo,
   parseCsvPositiveIds,
+  parsePositiveId,
   parsePositiveIdArray,
   requirePositiveId,
   resolveOnlineMediaFile,
@@ -57,7 +63,7 @@ import {
   getUnlockedFolderKeys,
   isMediaIdLockedForRequest,
 } from '../media/folderPrivacy.js';
-import { computeQuickHash, fileIdentity, fileRevision } from '../media/hash.js';
+import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../media/hash.js';
 import { deleteCachedThumbs, getSmallThumbPath } from '../media/imagePipeline.js';
 import {
   normalizeCropRect,
@@ -76,6 +82,7 @@ import type {
   BatchActionRequest,
   BatchDateRequest,
   HistoricalDatePatch,
+  MediaItem,
   MediaMetadataPatch,
   PhotoTransformRequest,
   PurgeRequest,
@@ -88,7 +95,8 @@ type SelectionVersion = {
   contentKey: string; sourceVersion?: string; deletedAt?: string | null;
 };
 type MediaBatch = Omit<BatchActionRequest, 'action'> & {
-  action: BatchActionRequest['action'] | 'trashChecked' | 'restoreChecked' | 'undoTrash';
+  action: BatchActionRequest['action'] | 'trashChecked' | 'restoreChecked' | 'undoTrash' | 'trashDuplicates';
+  groups?: DuplicateReview[];
   operationId?: string;
   expected?: SelectionVersion[];
 };
@@ -150,33 +158,60 @@ function rememberEditedOriginal(
     if (stat?.isDirectory()) {
       db.prepare('INSERT OR REPLACE INTO superseded_edits VALUES (?, ?, ?)').run(libraryId, dir, fileRevision(stat));
     }
+  } else {
+    db.prepare('DELETE FROM edit_geometry WHERE media_id=?').run(id);
+    db.prepare("INSERT INTO edit_geometry(media_id,transforms) VALUES (?, '[]')").run(id);
   }
 }
 
-// Always check the whole selection before the first update. Permission
-// filtering may reorder IDs, so compare in the original request order.
-function checkEditPages(db: DatabaseSync, ids: number[], expected: unknown, requireAll: unknown,
-  allowed: number[] | null, unlocked: ReadonlySet<string>, reply: FastifyReply): boolean {
-  if (expected === undefined) return true;
-  if (requireAll !== true || !Array.isArray(expected) || expected.length !== Math.ceil(ids.length / 256)
-      || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
-      || expected.some(hash => typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash))) {
-    reply.code(400).send({ error: '请核对所选项目的版本' });
-    return false;
+function manualDateBuckets(date: Date) {
+  const year = date.getFullYear();
+  if (!Number.isFinite(year) || year < 1 || year > 9999) {
+    throw Object.assign(new Error('拍摄时间必须在 0001 至 9999 年之间'), { statusCode: 400 });
   }
-  const filter = {
-    allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked], includeUnlockedForSync: true as const,
-  };
+  return formatBucketsFromDate(date);
+}
+
+function editSelectionChanged() {
+  return Object.assign(new Error('原件、整理信息或选择范围已变化，请刷新后重新核对'), { statusCode: 409 });
+}
+
+function* editPages(db: DatabaseSync, ids: number[], allowed: number[] | null, unlocked: ReadonlySet<string>) {
+  const filter = { allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked],
+    includeUnlockedForSync: true as const, includeExcludedForVerify: true as const };
   for (let start = 0; start < ids.length; start += 256) {
     const page = ids.slice(start, start + 256);
     const rows = getMediaItemsByIds(db, page, filter, true);
-    if (rows.length !== page.length || rows.some(row => row.isMissing || row.deletedAt) ||
-        editPageVersion(rows) !== expected[start / 256]) {
-      reply.code(409).send({ error: '提交前原件或整理信息已变化，请刷新后重新核对' });
-      return false;
-    }
+    if (rows.length !== page.length || rows.some(row => row.isMissing || row.deletedAt)) throw editSelectionChanged();
+    yield { rows, index: start / 256 };
   }
-  return true;
+}
+
+// Called inside the write transaction. Check every page in the original
+// selection order before touching even the first photo.
+function assertEditSelection(db: DatabaseSync, ids: number[], scoped: number[],
+  body: Pick<BatchActionRequest, 'requireAll' | 'expectedEditPages' | 'expectedSourceVersions'> & { action?: string },
+  allowed: number[] | null, unlocked: ReadonlySet<string>) {
+  const { expectedEditPages: pages, expectedSourceVersions: sources } = body;
+  if (body.requireAll !== true && pages === undefined && sources === undefined) return;
+  if (body.requireAll !== true || ids.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+      (pages !== undefined && (!Array.isArray(pages) || pages.length !== Math.ceil(ids.length / 256) ||
+        pages.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))) ||
+      (sources !== undefined && (!sources || typeof sources !== 'object' || Array.isArray(sources) ||
+        (body.action !== 'favorite' && body.action !== 'unfavorite') || Object.keys(sources).length !== ids.length))) {
+    throw Object.assign(new Error('请核对全部所选项目的版本'), { statusCode: 400 });
+  }
+  if (ids.length !== scoped.length) throw editSelectionChanged();
+  if (!pages && !sources) {
+    const count = db.prepare(`SELECT count(*) n FROM media WHERE deleted_at IS NULL AND missing_since IS NULL
+      AND id IN (SELECT value FROM json_each(?))`).get(JSON.stringify(ids));
+    if (count?.n !== ids.length) throw editSelectionChanged();
+    return;
+  }
+  for (const { rows, index } of editPages(db, ids, allowed, unlocked)) {
+    if ((sources && rows.some(row => !row.sourceVersion || row.sourceVersion !== sources[row.id])) ||
+        (pages && editPageVersion(rows) !== pages[index])) throw editSelectionChanged();
+  }
 }
 
 export function registerMediaRoutes(
@@ -187,6 +222,7 @@ export function registerMediaRoutes(
   ai?: AiManager,
   mediaAccessStillCurrent?: (req: FastifyRequest, id: number, includeDeleted?: boolean) => boolean,
   filterStillAccessibleMediaIds?: (req: FastifyRequest, ids: number[], includeDeleted?: boolean) => Set<number>,
+  sessionStillCurrent?: (req: FastifyRequest) => boolean,
   readCurrentUnlocks = getUnlockedFolderKeys,
 ): void {
   const assertCurrentAccess = (req: FastifyRequest, id: number, includeDeleted = false) => {
@@ -225,7 +261,7 @@ export function registerMediaRoutes(
   app.get<{ Params: { id: string } }>('/api/media/:id', async (req, reply) => {
     const access = resolveMediaRequest(req, reply);
     if (!access) return;
-    const detail = getMediaDetail(db, access.id, access.allowed);
+    const detail = getMediaDetail(db, access.id, access.allowed, getUnlockedFolderKeys(req));
     if (!detail) return reply.code(404).send({ error: '未找到该照片或视频' });
     return detail;
   });
@@ -252,8 +288,9 @@ export function registerMediaRoutes(
       },
     });
     if (!split) return reply.code(409).send({ error: '配对文件已变化或无法访问，请重新连接图库并刷新' });
+    assertCurrentAccess(req, id);
     const indexed = Boolean(db.prepare('SELECT 1 FROM media WHERE library_id=? AND rel_path=? AND deleted_at IS NULL').get(libraryId, livePhotoRelPath));
-    return { media: getMediaDetail(db, id, allowed), videoIndexed: indexed };
+    return { media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req)), videoIndexed: indexed };
   });
 
   const selectBatchThumbsStmt = db.prepare(`
@@ -362,6 +399,9 @@ export function registerMediaRoutes(
       }
     }
 
+    const canPersist = !unlocked.size && !readCurrentUnlocks(req).size;
+    reply.header('X-Lumina-Persist-Allowed', canPersist ? '1' : '0');
+    if (!canPersist) reply.header('Cache-Control', 'private, no-store');
     const encoded = encodeThumbBatchBinary(entries, payloads);
     return reply.code(200).type('application/octet-stream').send(Buffer.from(encoded.buffer, encoded.byteOffset, encoded.byteLength));
   });
@@ -487,15 +527,6 @@ export function registerMediaRoutes(
     if (!access) return;
     const { id } = access;
     const body = req.body ?? {};
-    if (body.expectedSourceVersion !== undefined) {
-      const [current] = getMediaItemsByIds(db, [id], {
-        allowedLibraryIds: getAllowedLibraryIds(req) ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
-        includeUnlockedForSync: true,
-      }, true);
-      if (!current?.sourceVersion || current.sourceVersion !== body.expectedSourceVersion) {
-        return reply.code(409).send({ error: '原件已变化，请重新选择' });
-      }
-    }
     const dateError = validateHistoricalDate(body);
     if (dateError || (body.takenAt !== undefined && body.estimatedDate)) {
       return reply.code(400).send({ error: dateError || '请选择精确日期或大致日期' });
@@ -527,9 +558,12 @@ export function registerMediaRoutes(
       params.push(notes);
     }
     if (body.takenAt !== undefined) {
+      if (typeof body.takenAt !== 'string' || !body.takenAt.trim()) {
+        return reply.code(400).send({ error: '无效的拍摄时间格式' });
+      }
       const d = new Date(body.takenAt);
       if (Number.isNaN(d.getTime())) return reply.code(400).send({ error: '无效的拍摄时间格式' });
-      const b = formatBucketsFromDate(d);
+      const b = manualDateBuckets(d);
       sets.push('taken_at = ?, taken_at_ts = ?, month_bucket = ?, day_bucket = ?, time_source = ?');
       params.push(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, 'manual');
     }
@@ -538,6 +572,15 @@ export function registerMediaRoutes(
       sets.push('updated_at = ?');
       params.push(new Date().toISOString(), id);
       withTransaction(db, () => {
+        if (body.expectedSourceVersion !== undefined) {
+          const [current] = getMediaItemsByIds(db, [id], {
+            allowedLibraryIds: access.allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
+            includeUnlockedForSync: true, includeExcludedForVerify: true,
+          }, true);
+          if (!current?.sourceVersion || current.sourceVersion !== body.expectedSourceVersion) {
+            throw Object.assign(new Error('原件已变化，请重新选择'), { statusCode: 409 });
+          }
+        }
         const notesChanged = body.notes !== undefined && Boolean(db.prepare('SELECT 1 FROM media WHERE id=? AND notes IS NOT ?').get(id, notes));
         db.prepare(`UPDATE media SET ${sets.join(', ')} WHERE id = ?`).run(...params);
         if (body.isFavorite !== undefined || body.isOrganized !== undefined || body.rating !== undefined) {
@@ -547,7 +590,7 @@ export function registerMediaRoutes(
       });
     }
 
-    return getMediaDetail(db, id);
+    return getMediaDetail(db, id, access.allowed, getUnlockedFolderKeys(req));
   });
 
   const purgingIds = new Set<number>();
@@ -564,9 +607,42 @@ export function registerMediaRoutes(
     const checked = input.action === 'trashChecked' || input.action === 'restoreChecked';
     const restoreChecked = input.action === 'restoreChecked';
     const undo = input.action === 'undoTrash';
-    const body = { ...input, action: undo ? 'restore' : checked ? (restoreChecked ? 'restore' : 'trash') : input.action };
+    const duplicates = input.action === 'trashDuplicates';
+    const body = { ...input, action: undo || restoreChecked ? 'restore' : checked || duplicates ? 'trash' : input.action };
+    if ((body.action === 'trash' || body.action === 'restore') &&
+        (body.expectedEditPages !== undefined || body.expectedSourceVersions !== undefined || body.requireAll === true)) {
+      return reply.code(400).send({ error: '请用回收站的原件核验操作' });
+    }
     let verifySelection: (() => void) | undefined;
-    if (undo) {
+    let keepers: Set<number> | undefined;
+    if (duplicates) {
+      const { mediaIds, groups } = input;
+      if (!Array.isArray(mediaIds) || !Array.isArray(groups) || !groups.length || groups.length > 200 ||
+          groups.some(g => !g || !Array.isArray(g.ids) || g.ids.length < 2 ||
+            !g.ids.every(id => Number.isSafeInteger(id) && id > 0) || typeof g.contentKey !== 'string' ||
+            !/^[a-f0-9]{64}(:[a-f0-9]{64})?$/.test(g.contentKey))) {
+        return reply.code(400).send({ error: '请重新核对重复项和建议保留项' });
+      }
+      const all = groups.flatMap(g => g.ids);
+      const rest = groups.flatMap(g => g.ids.slice(1));
+      if (new Set(all).size !== all.length || rest.length !== mediaIds.length || rest.some((id,i) => id !== mediaIds[i])) {
+        return reply.code(400).send({ error: '清理范围与保留建议不一致' });
+      }
+      keepers = new Set(groups.map(g => g.ids[0]));
+      verifySelection = () => {
+        const rows = getMediaItemsByIds(db, all, { allowedLibraryIds: allowed ?? undefined }, true);
+        let offset = 0;
+        for (const group of groups) {
+          const items = rows.slice(offset, offset + group.ids.length);
+          if (items.length !== group.ids.length || items.some((it, i) =>
+            it.id !== group.ids[i] || it.contentKey !== group.contentKey || compareDuplicateCandidates(it, items[0]) < 0)) {
+            throw Object.assign(new Error('重复项或保留建议已变化，请刷新后重新确认'), { statusCode: 409 });
+          }
+          offset += items.length;
+        }
+      };
+      verifySelection();
+    } else if (undo) {
       const {mediaIds,operationId} = input;
       if (!Array.isArray(mediaIds) || !mediaIds.length || new Set(mediaIds).size !== mediaIds.length ||
           !mediaIds.every(id=>Number.isSafeInteger(id) && id>0) || typeof operationId !== 'string' ||
@@ -589,7 +665,7 @@ export function registerMediaRoutes(
       verifySelection = () => {
         const rows = getMediaItemsByIds(db, ids, {
           allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
-          includeUnlockedForSync: true, trashedOnly: restoreChecked,
+          includeUnlockedForSync: true, includeExcludedForVerify: true, trashedOnly: restoreChecked,
         }, true);
         if (rows.length !== ids.length) changedTrashVersion();
         for (const [i, row] of rows.entries()) {
@@ -678,6 +754,8 @@ export function registerMediaRoutes(
           }
           verified.push({ row, files });
         }
+        if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
+        for (const issue of restoreIssues) assertCurrentAccess(req, issue.mediaId, true);
         const restoredIds: number[] = [];
         withTransaction(db, () => {
           verifySelection?.();
@@ -720,7 +798,7 @@ export function registerMediaRoutes(
           const reasons = [...new Set(restoreIssues.map((issue) => restoreIssueMessages[issue.reason]))];
           return reply.code(409).send({ error: `未能恢复 ${restoreIssues.length} 项（${reasons.join('；')}）`, restoreIssues });
         }
-        return { ok: true, affected: restoredIds.length, restoredIds, restoreIssues, stats: getLibraryStats(db, allowed, unlocked) };
+        return { ok: true, affected: restoredIds.length, restoredIds, restoreIssues, stats: getLibraryStats(db, allowed, readCurrentUnlocks(req)) };
       } finally {
         restoresInProgress--;
       }
@@ -735,38 +813,18 @@ export function registerMediaRoutes(
     });
     if (!mediaIds) return;
 
-    if (body.requireAll === true && (mediaIds.length !== body.mediaIds.length ||
-        toNumber(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))')
-          .get(JSON.stringify(mediaIds))!.n) !== mediaIds.length)) {
-      return reply.code(409).send({ error: '项目或访问范围发生变化，请刷新后核对全部项目' });
-    }
-
-    if (!checkEditPages(db, body.mediaIds, body.expectedEditPages, body.requireAll, allowed, unlocked, reply)) return;
-    const expected = body.expectedSourceVersions;
-    if (expected !== undefined) {
-      if (body.requireAll !== true || !['favorite', 'unfavorite'].includes(body.action) || !expected ||
-          typeof expected !== 'object' || Array.isArray(expected) || Object.keys(expected).length !== mediaIds.length) {
-        return reply.code(400).send({ error: '请核对每项收藏的原件版本' });
-      }
-      const sources = getMediaItemsByIds(db, mediaIds, {
-        allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked], includeUnlockedForSync: true,
-      }, true);
-      if (sources.length !== mediaIds.length || sources.some(row => !row.sourceVersion || row.deletedAt || row.isMissing ||
-          expected[row.id] !== row.sourceVersion)) {
-        return reply.code(409).send({ error: '原件已变化，请核对后重试收藏' });
-      }
-    }
-
     let affected = mediaIds.length;
+    const requestedIds = body.mediaIds;
     let trashUndo: Awaited<ReturnType<typeof trashMedia>> | undefined;
     const mediaIdsJson = JSON.stringify(mediaIds);
     try {
       if (body.action === 'trash') {
-        if (verifySelection && mediaIds.length !== input.expected?.length) changedTrashVersion();
-        trashUndo = await trashMedia(db, mediaIds, nowIso, (id) => assertCurrentAccess(req, id), verifySelection, scanner.recheckDigestMismatch);
+        if (verifySelection && mediaIds.length !== requestedIds.length) changedTrashVersion();
+        trashUndo = await trashMedia(db, mediaIds, nowIso, (id) => assertCurrentAccess(req, id), verifySelection, scanner.recheckDigestMismatch, keepers);
         affected = trashUndo.mediaIds.length;
       }
       withTransaction(db, () => {
+        if (body.action !== 'trash') assertEditSelection(db, requestedIds, mediaIds, body, allowed, readCurrentUnlocks(req));
         const bulkUpdateMedia = (setClause: string, ...args: Array<string | number>) => {
           db.prepare(`UPDATE media SET ${setClause}, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))`).run(...args, nowIso, mediaIdsJson);
         };
@@ -795,7 +853,8 @@ export function registerMediaRoutes(
             break;
           }
           case 'addToAlbum': {
-            const albumId = Number(body.albumId);
+            const albumId = parsePositiveId(body.albumId);
+            if (!albumId) throw Object.assign(new Error('无效的目标相册 ID'), { statusCode: 400 });
             if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(albumId)) {
               throw Object.assign(new Error('目标相册不存在'), { statusCode: 404 });
             }
@@ -808,10 +867,11 @@ export function registerMediaRoutes(
             break;
           }
           case 'removeFromAlbum': {
-            const albumId = Number(body.albumId);
-            if (body.requireAll === true && toNumber(db.prepare(
+            const albumId = parsePositiveId(body.albumId);
+            if (!albumId) throw Object.assign(new Error('无效的目标相册 ID'), { statusCode: 400 });
+            if (body.requireAll === true && db.prepare(
               'SELECT count(*) n FROM album_media WHERE album_id=? AND media_id IN (SELECT value FROM json_each(?))',
-            ).get(albumId, mediaIdsJson)!.n) !== mediaIds.length) {
+            ).get(albumId, mediaIdsJson)?.n !== mediaIds.length) {
               throw Object.assign(new Error('相册内容已变化，未移出照片'), { statusCode: 409 });
             }
             if (albumHasUnauthorizedMedia(db, [albumId], allowed, unlocked)) {
@@ -822,7 +882,8 @@ export function registerMediaRoutes(
             break;
           }
           case 'addTag': {
-            const tagPath = normalizeTagPath(body.tagPath ?? '');
+            if (typeof body.tagPath !== 'string') throw Object.assign(new Error('标签名称必须为文本'), { statusCode: 400 });
+            const tagPath = normalizeTagPath(body.tagPath);
             if (!tagPath) throw Object.assign(new Error('标签名称不能为空'), { statusCode: 400 });
             let tagRow = db.prepare('SELECT id FROM tags WHERE path = ?').get(tagPath) as { id: number | bigint } | undefined;
             if (!tagRow) {
@@ -833,7 +894,8 @@ export function registerMediaRoutes(
             break;
           }
           case 'removeTag': {
-            const tagPath = normalizeTagPath(body.tagPath ?? '');
+            if (typeof body.tagPath !== 'string') throw Object.assign(new Error('标签名称必须为文本'), { statusCode: 400 });
+            const tagPath = normalizeTagPath(body.tagPath);
             const tagRow = db.prepare('SELECT id FROM tags WHERE path = ?').get(tagPath) as { id: number | bigint } | undefined;
             if (tagRow) syncTagMutation(toNumber(tagRow.id), 'remove');
             break;
@@ -861,7 +923,54 @@ export function registerMediaRoutes(
       ai?.removeMediaVectors(trashUndo?.mediaIds ?? []);
     }
 
-    return { ok: true, affected, trashUndo: affected ? trashUndo : undefined, stats: getLibraryStats(db, allowed, unlocked) };
+    if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
+    return { ok: true, affected, trashUndo: affected ? trashUndo : undefined, stats: getLibraryStats(db, allowed, readCurrentUnlocks(req)) };
+  });
+
+  const purgePlans = previewPlans();
+  const purgeSelection = (req: FastifyRequest, reply: FastifyReply, target: PurgeRequest['mediaIds']) => {
+    const unlocked = getUnlockedFolderKeys(req);
+    const select = `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.live_photo_rel_path,
+      m.file_size, m.live_photo_size, m.deleted_at, t.operation_id, t.detached, t.primary_hash, t.motion_hash
+      FROM media m JOIN libraries l ON l.id = m.library_id LEFT JOIN trash_fingerprints t ON t.media_id=m.id`;
+    let rows: Record<string, unknown>[];
+    if (target === 'all_trashed') {
+      const scope = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys: unlocked });
+      rows = db.prepare(`${select} WHERE m.deleted_at IS NOT NULL ${scope.clause ? 'AND ' + scope.clause : ''} ORDER BY m.id`)
+        .all(...scope.params);
+    } else if (Array.isArray(target) && target.length) {
+      const ids = filterUnlockedMediaIds(db, parsePositiveIdArray(target), unlocked);
+      if (!ids.length) {
+        reply.code(403).send({ error: '所选文件位于已加密文件夹中或无效，请先解锁' });
+        return;
+      }
+      rows = db.prepare(`${select} WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`).all(JSON.stringify(ids));
+      if (rows.length !== target.length) {
+        reply.code(409).send({ error: '选择已变化，请重新选择要清理的照片' });
+        return;
+      }
+      if (rows.some(r => r.deleted_at === null)) {
+        reply.code(400).send({ error: '只能彻底清理已在软件回收站中的项目，请先移入回收站' });
+        return;
+      }
+    } else {
+      reply.code(400).send({ error: '请指定要彻底清理的项目' });
+      return;
+    }
+    // Hash in ID order so even a restore + new deletion of the same ID invalidates the preview.
+    const digest = createHash('sha256').update(target === 'all_trashed' ? 'all' : 'selection');
+    let bytes = 0;
+    for (const row of rows) {
+      digest.update(JSON.stringify(row));
+      bytes += toNumber(row.file_size) + toNumber(row.live_photo_size ?? 0);
+    }
+    return { rows, bytes, fingerprint: digest.digest('hex') };
+  };
+
+  app.post<{ Body: Pick<PurgeRequest, 'mediaIds'> }>('/api/media/purge/preview', async (req, reply) => {
+    const plan = purgeSelection(req, reply, req.body?.mediaIds);
+    if (!plan) return;
+    return { planId: purgePlans.issue(db, plan.fingerprint), count: plan.rows.length, bytes: plan.bytes };
   });
 
   app.post<{ Body: PurgeRequest }>('/api/media/purge', async (req, reply) => {
@@ -869,40 +978,14 @@ export function registerMediaRoutes(
     if (!body || body.confirm !== true) {
       return reply.code(400).send({ error: '必须经过二次确认才能彻底移入系统废纸篓' });
     }
-
-    const unlocked = getUnlockedFolderKeys(req);
-    const lockScope = buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys: unlocked });
-    const lockSql = lockScope.clause ? `AND ${lockScope.clause}` : '';
-
-    let rows: Array<Record<string, unknown>> = [];
-    if (body.mediaIds === 'all_trashed') {
-      rows = db
-        .prepare(
-          `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.live_photo_rel_path,
-                  m.file_size, m.live_photo_size, m.deleted_at
-           FROM media m JOIN libraries l ON l.id = m.library_id
-           WHERE m.deleted_at IS NOT NULL ${lockSql}`,
-        )
-        .all(...lockScope.params) as Array<Record<string, unknown>>;
-    } else if (Array.isArray(body.mediaIds) && body.mediaIds.length > 0) {
-      const ids = filterUnlockedMediaIds(db, parsePositiveIdArray(body.mediaIds), unlocked);
-      if (ids.length === 0) return reply.code(403).send({ error: '所选文件位于已加密文件夹中或无效，请先解锁' });
-      rows = db
-        .prepare(
-          `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.live_photo_rel_path,
-                  m.file_size, m.live_photo_size, m.deleted_at
-           FROM media m JOIN libraries l ON l.id = m.library_id
-           WHERE m.id IN (SELECT value FROM json_each(?))`,
-        )
-        .all(JSON.stringify(ids)) as Array<Record<string, unknown>>;
-
-      if (rows.some((r) => r.deleted_at === null)) {
-        return reply.code(400).send({ error: '只能彻底清理已在软件回收站中的项目，请先移入回收站' });
-      }
-    } else {
-      return reply.code(400).send({ error: '请指定要彻底清理的项目' });
+    const plan = purgeSelection(req, reply, body.mediaIds);
+    if (!plan) return;
+    // Older clients can only submit explicit IDs. Never expand a stale "all" request.
+    if ((body.mediaIds === 'all_trashed' || body.planId !== undefined) &&
+        !purgePlans.consume(db, body.planId, plan.fingerprint)) {
+      return reply.code(409).send({ error: '回收站内容已变化或预览已过期，请重新核对后再确认' });
     }
-
+    const { rows } = plan;
     if (rows.length === 0) return { purgedCount: 0, freedBytes: 0, errors: [] };
 
     const involvedLibIds = Array.from(new Set(rows.map((r) => toNumber(r.library_id))));
@@ -1026,12 +1109,39 @@ export function registerMediaRoutes(
       await cleanupEmptyDeletedFoldersAfterPurge(db, scanner, involvedLibIds);
       invalidateFolderTreeCache();
 
+      if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
       return { purgedCount: purgedIds.length, freedBytes, errors };
     } catch (err) {
       return sendRouteError(reply, err);
     } finally {
       purgingIds.clear();
     }
+  });
+
+  // One compact response even for a large selection. The example is the first
+  // item in the same chronological order used for per-photo increments below.
+  app.post<{ Body: Pick<BatchDateRequest, 'mediaIds'> }>('/api/media/batch-date/preview', async (req, reply) => {
+    const ids = req.body?.mediaIds;
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+        new Set(ids).size !== ids.length) return reply.code(400).send({ error: '请检查所选项目' });
+    const allowed = getAllowedLibraryIds(req);
+    const unlocked = readCurrentUnlocks(req);
+    const scoped = resolveScopedMediaIds(db, ids, allowed, unlocked, reply, {
+      emptyForbiddenIfArrayNonEmpty: true,
+      forbiddenError: '所选项目不在允许操作的图库范围内或位于已加密文件夹中',
+    });
+    if (!scoped) return;
+    if (scoped.length !== ids.length) throw editSelectionChanged();
+    const expectedEditPages: string[] = [];
+    let sampleItem: MediaItem | undefined;
+    for (const { rows } of editPages(db, ids, allowed, unlocked)) {
+      expectedEditPages.push(editPageVersion(rows));
+      for (const item of rows) {
+        if (!sampleItem || item.takenAtTs < sampleItem.takenAtTs ||
+            (item.takenAtTs === sampleItem.takenAtTs && item.id < sampleItem.id)) sampleItem = item;
+      }
+    }
+    return { expectedEditPages, sampleItem };
   });
 
   app.post<{ Body: BatchDateRequest }>('/api/media/batch-date', async (req, reply) => {
@@ -1045,16 +1155,7 @@ export function registerMediaRoutes(
     });
     if (!mediaIds) return;
 
-    if (body.requireAll === true && (mediaIds.length !== body.mediaIds.length ||
-        toNumber(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))')
-          .get(JSON.stringify(mediaIds))!.n) !== mediaIds.length)) {
-      return reply.code(409).send({ error: '项目或访问范围发生变化，请刷新后核对全部项目' });
-    }
-
-    if (!checkEditPages(db, body.mediaIds, body.expectedEditPages, body.requireAll,
-      getAllowedLibraryIds(req), getUnlockedFolderKeys(req), reply)) return;
-    if (body.locationName !== null && body.locationName !== undefined &&
-        (typeof body.locationName !== 'string' || body.locationName.length > 256)) {
+    if (body.locationName != null && (typeof body.locationName !== 'string' || body.locationName.length > 256)) {
       return reply.code(400).send({ error: '请检查地点名称' });
     }
     const mode = body.mode;
@@ -1075,7 +1176,7 @@ export function registerMediaRoutes(
 
     let baseSetDate: Date | null = null;
     if (mode === 'set') {
-      if (!body.takenAt) return reply.code(400).send({ error: '请选择目标拍摄时间' });
+      if (typeof body.takenAt !== 'string' || !body.takenAt.trim()) return reply.code(400).send({ error: '请选择目标拍摄时间' });
       const d = new Date(body.takenAt);
       if (Number.isNaN(d.getTime())) return reply.code(400).send({ error: '无效的拍摄时间格式' });
       baseSetDate = d;
@@ -1086,6 +1187,7 @@ export function registerMediaRoutes(
     const mediaIdsJson = JSON.stringify(mediaIds);
 
     withTransaction(db, () => {
+      assertEditSelection(db, body.mediaIds, mediaIds, body, getAllowedLibraryIds(req), readCurrentUnlocks(req));
       if (mode === 'offset' || (mode === 'set' && baseSetDate)) {
         const rows = db
           .prepare('SELECT id, taken_at_ts FROM media WHERE id IN (SELECT value FROM json_each(?)) ORDER BY taken_at_ts ASC, id ASC')
@@ -1096,7 +1198,7 @@ export function registerMediaRoutes(
         const deltaMs = mode === 'offset' ? Math.round(Number(body.offsetMinutes) * 60_000) : 0;
         const baseTs = baseSetDate?.getTime() ?? 0;
         rows.forEach((r, idx) => {
-          const b = formatBucketsFromDate(new Date(mode === 'offset' ? toNumber(r.taken_at_ts) + deltaMs : baseTs + idx * incSec * 1000));
+          const b = manualDateBuckets(new Date(mode === 'offset' ? toNumber(r.taken_at_ts) + deltaMs : baseTs + idx * incSec * 1000));
           upd.run(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, nowIso, toNumber(r.id));
         });
       }
@@ -1172,6 +1274,14 @@ export function registerMediaRoutes(
     return { id, allowed, info, absPath };
   };
 
+  const indexedEditHash = async (info: OnlineMediaInfo) => {
+    const row = db.prepare(`SELECT m.*,l.root_path,l.root_identity FROM media m JOIN libraries l ON l.id=m.library_id
+      WHERE m.id=? AND m.library_id=? AND m.rel_path=? AND m.deleted_at IS NULL`).get(info.id, info.libraryId, info.relPath);
+    const hash = row && row.root_path === info.rootPath && await indexedSourceHash(row);
+    if (!hash) throw Object.assign(new Error('原片内容已变化，请重新扫描'), { statusCode: 409 });
+    return hash;
+  };
+
   const runInPlacePhotoEdit = async <T>(
     req: FastifyRequest,
     reply: FastifyReply,
@@ -1183,10 +1293,12 @@ export function registerMediaRoutes(
     const releases = stagingTargets.map((target) => acquireActiveStagingPath(target));
     inFlightMediaTransforms.add(id);
     try {
-      return await scanner.withWatchSuppressed([info.libraryId], async () => {
+      const result = await scanner.withWatchSuppressed([info.libraryId], async () => {
         assertCurrentAccess(req, id);
         return await fn();
       });
+      assertCurrentAccess(req, id);
+      return result;
     } catch (err) {
       return sendRouteError(reply, err);
     } finally {
@@ -1209,10 +1321,10 @@ export function registerMediaRoutes(
     }
     const { id, allowed, info, absPath } = target;
     return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath)], async () => {
-      const rot = await rotatePhotoFile(absPath, info.ext, angle as 90 | 180 | 270);
+      const rot = await rotatePhotoFile(absPath, info.ext, angle as 90 | 180 | 270, await indexedEditHash(info));
       rememberEditedOriginal(db, id, info.libraryId, info.rootPath, info.relPath, rot);
       await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rot, orientation: 1, fullHash: rot.outputHash }, faceTransform: { rotate: angle } }, ai);
-      return { media: getMediaDetail(db, id, allowed)!, originalBackup: rot.originalBackup, rotatedAngle: angle };
+      return { media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req))!, originalBackup: rot.originalBackup, rotatedAngle: angle };
     });
   });
 
@@ -1242,14 +1354,14 @@ export function registerMediaRoutes(
 
     if (saveMode === 'replace') {
       return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath)], async () => {
-        const edited = await transformPhotoFile(absPath, info.ext, transformOpts);
+        const edited = await transformPhotoFile(absPath, info.ext, transformOpts, await indexedEditHash(info));
         rememberEditedOriginal(db, id, info.libraryId, info.rootPath, info.relPath, edited);
         await refreshEditedPhotoIndex(
           db, cfg,
           { media: info, absPath, edit: { ...edited, orientation: 1, fullHash: edited.outputHash }, faceTransform: transformOpts },
           ai,
         );
-        return { ok: true, saveMode: 'replace' as const, originalBackup: edited.originalBackup, media: getMediaDetail(db, id, allowed)! };
+        return { ok: true, saveMode: 'replace' as const, originalBackup: edited.originalBackup, media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req))! };
       });
     }
 
@@ -1263,6 +1375,7 @@ export function registerMediaRoutes(
 
       const rendered = await renderTransformedPhotoCopyBuffer(cfg, absPath, info.ext, transformOpts, {
         libraryRoot: info.rootPath,
+        expectedHash: await indexedEditHash(info),
         checkAccess: () => assertCurrentAccess(req, id),
       });
       const tmpStageDir = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'transform-copy-'));
@@ -1277,10 +1390,14 @@ export function registerMediaRoutes(
             tmpSourceFile, null, destDir, desiredName, 'copy',
             async (finalFilename, _liveName, verifiedHashes) => {
               const destAbs = path.join(destDir, finalFilename);
-              const destStat = await fsPromises.stat(destAbs);
+              const destStat = await fsPromises.stat(destAbs, { bigint: true });
+              const destFileSize = Number(destStat.size);
+              const destMtimeMs = Math.round(fileMtimeMs(destStat));
+              const destFileKey = `${destStat.dev}:${destStat.ino}`;
+              const destRevision = fileRevision(destStat);
               const nextRelPath = folderPath ? `${folderPath}/${finalFilename}` : finalFilename;
               const [quickHash, resolvedFullHash] = await Promise.all([
-                computeQuickHash(destAbs, destStat.size),
+                computeQuickHash(destAbs, destFileSize),
                 verifiedHashes[0] ? Promise.resolve(verifiedHashes[0]) : computeFullHash(destAbs),
               ]);
               const nowIso = new Date().toISOString();
@@ -1299,12 +1416,12 @@ export function registerMediaRoutes(
                     ext: rendered.outExt,
                     mediaType: 'photo',
                     mimeType: rendered.mimeType,
-                    fileSize: destStat.size,
-                    mtimeMs: Math.round(destStat.mtimeMs),
+                    fileSize: destFileSize,
+                    mtimeMs: destMtimeMs,
                     quickHash,
                     fullHash: resolvedFullHash,
-                    indexedFileKey: null,
-                    indexedFileRevision: null,
+                    indexedFileKey: destFileKey,
+                    indexedFileRevision: destRevision,
                     phash: null,
                     width: rendered.width,
                     height: rendered.height,
@@ -1331,7 +1448,9 @@ export function registerMediaRoutes(
         );
 
         invalidateFolderTreeCache(info.rootPath);
-        return { ok: true, saveMode: 'copy' as const, createdMediaId: copyResult, media: getMediaDetail(db, copyResult, allowed)! };
+        assertCurrentAccess(req, id);
+        assertCurrentAccess(req, copyResult);
+        return { ok: true, saveMode: 'copy' as const, createdMediaId: copyResult, media: getMediaDetail(db, copyResult, allowed, readCurrentUnlocks(req))! };
       } finally {
         await fsPromises.rm(tmpStageDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -1362,6 +1481,14 @@ export function registerMediaRoutes(
       return reply.code(403).send({ error: '原片备份位于无权访问或未解锁的文件夹' });
     }
     return await runInPlacePhotoEdit(req, reply, id, info, [path.dirname(absPath), original.backupFile], async () => {
+      if (
+        original.sourceLibraryId !== null &&
+        ((allowed !== null && !allowed.includes(original.sourceLibraryId)) ||
+          original.sourceFolderPath === null ||
+          getBlockingLockForFolder(db, original.sourceLibraryId, original.sourceFolderPath, readCurrentUnlocks(req)))
+      ) {
+        throw Object.assign(new Error('原片备份位于无权访问或未解锁的文件夹'), { statusCode: 403 });
+      }
       const prevEditRow = db.prepare('SELECT backup_library_id, backup_rel_path FROM edit_originals WHERE media_id = ?').get(id) as
         | { backup_library_id: number | bigint; backup_rel_path: string }
         | undefined;
@@ -1384,9 +1511,8 @@ export function registerMediaRoutes(
         const displacedFromRoot = parentRel === '.' ? rev.displacedRelDir : path.posix.join(parentRel, rev.displacedRelDir);
         markSuperseded(info.libraryId, info.rootPath, displacedFromRoot);
       }
-      db.prepare('DELETE FROM edit_originals WHERE media_id = ?').run(id);
       await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rev, fullHash: original.originalHash } }, ai);
-      return { ok: true, media: getMediaDetail(db, id, allowed)! };
+      return { ok: true, media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req))! };
     });
   });
 }

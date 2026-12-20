@@ -2,17 +2,19 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const require = createRequire(new URL('../../../server/package.json', import.meta.url));
-require('tsx/esm/api').register();
+await import(pathToFileURL(require.resolve('tsx/esm')).href);
 const { openDatabase } = await import('../../../server/src/db/connection.ts');
 const { initSchema } = await import('../../../server/src/db/schema.ts');
 const { createConfig, ensureDataDirs } = await import('../../../server/src/config.ts');
 const { ScanManager } = await import('../../../server/src/media/scanner.ts');
+const { rootIdentity } = await import('../../../server/src/media/libraryRoots.ts');
 const { exiftool } = await import('../../../server/src/media/metadata.ts');
 const { setRequestAuth } = await import('../../../server/src/routes/auth.ts');
 const { registerFamilyAlbums } = await import('../../../server/src/routes/familyAlbums.ts');
@@ -32,17 +34,18 @@ async function run(mode, timeline = db) {
   app.addHook('onRequest', async (req, reply) => {
     const path = req.url.split('?')[0];
     if (mode === 'legacy' && path === '/api/timeline/wall') return reply.code(404).send({});
-    if (!path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
+    const purge = mode === 'purge' && ['/api/media/purge/preview', '/api/media/purge'].includes(path);
+    if (!purge && !path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
         !['/api/mobile/search-conditions', '/api/media/batch', '/api/media/batch-date'].includes(path)) {
       return reply.code(404).send({});
     }
     setRequestAuth(req, {
       authenticated: true, authRequired: true, hasPasscode: true, isLoopback: true, requireOnLoopback: false,
-      envManaged: false, currentUser: { role: 'member', id: 1, username: 'test', displayName: 'Test', allowedLibraryIds: null },
+      envManaged: false, currentUser: { role: purge ? 'admin' : 'member', id: 1, username: 'test', displayName: 'Test', allowedLibraryIds: null },
     });
   });
   registerTimelineRoutes(app, timeline);
-  if (mode === 'current') {
+  if (mode === 'current' || mode === 'purge') {
     registerSearchConditions(app, db);
     registerFamilyAlbums(app, db);
     registerMediaRoutes(app, cfg, db, scanner);
@@ -90,6 +93,14 @@ try {
   assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL').get().n, 1530);
   assert.equal(db.prepare('SELECT count(*) n FROM album_media').get().n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM media WHERE id IN (1,2) AND gps_lat=30 AND gps_lng=120 AND location_name='西湖'").get().n, 2);
+  // Two catalog-only entries in an empty, disposable volume. No OS trash calls.
+  const photos = join(root, 'photos');
+  await mkdir(photos);
+  db.prepare('UPDATE libraries SET root_identity=? WHERE id=1').run(rootIdentity(photos));
+  db.exec("UPDATE media SET deleted_at='fixture' WHERE id IN (1529,1530)");
+  await run('purge');
+  assert.equal(db.prepare('SELECT count(*) n FROM media').get().n, 1528);
+  assert.equal(db.prepare('SELECT count(*) n FROM media WHERE id IN (1529,1530)').get().n, 0);
 } finally {
   await scanner.stopAll();
   await exiftool.end();

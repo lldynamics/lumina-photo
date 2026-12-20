@@ -52,15 +52,14 @@ private struct NASTrash: View {
     @State private var purgeNotice: NASPurgeResult?
     @State private var purgeError: String?
     @State private var pending = [RemotePhoto]()
-    @State private var confirmPurgeSelected = false
-    @State private var confirmPurgeAll = false
+    @State private var checkingPurge = false
+    @State private var purgePlan: NASPurgePlan?
     @State private var generation = 0
 
-    private var busy: Bool { loading || restoring || purging || store.changingPhotos }
+    private var busy: Bool { loading || restoring || checkingPurge || purging || store.changingPhotos }
     private var writable: Bool { api.session.canManageTrash && !store.offline && api.session.expires > Date() }
     private var destination: String { "\(api.session.displayName) · \(api.session.origin.host ?? "")" }
-    private var selectedBytes: Int64 { rows.filter { selected.contains($0.id) }.reduce(0) { $0 + max(0, $1.fileSize) } }
-    private var totalTrashCount: Int { page?.ids.count ?? rows.count }
+    private var canPurge: Bool { writable && api.session.isGlobalAdmin }
 
     var body: some View {
         List {
@@ -75,7 +74,7 @@ private struct NASTrash: View {
             if let purged = purgeNotice {
                 Section {
                     Label(
-                        "已彻底清理 \(purged.purgedCount) 项，释放 \(formatByteSize(purged.freedBytes))",
+                        "已清理 \(purged.purgedCount) 项，移入系统废纸篓 \(formatByteSize(purged.freedBytes))",
                         systemImage: purged.errors.isEmpty ? "checkmark.circle" : "exclamationmark.triangle"
                     )
                     .font(.subheadline)
@@ -136,9 +135,9 @@ private struct NASTrash: View {
         }
         .toolbar {
             if writable && !rows.isEmpty {
-                if !selecting {
+                if !selecting && canPurge {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("清空", role: .destructive) { confirmPurgeAll = true }
+                        Button("清空", role: .destructive) { previewPurge(.all) }
                             .tint(.red)
                             .disabled(busy)
                     }
@@ -154,6 +153,8 @@ private struct NASTrash: View {
         .safeAreaInset(edge: .bottom) {
             if restoring {
                 ProgressView("正在恢复到 NAS 图库…").frame(maxWidth: .infinity).padding().background(.bar)
+            } else if checkingPurge {
+                ProgressView("正在核对回收站清单…").frame(maxWidth: .infinity).padding().background(.bar)
             } else if purging {
                 ProgressView("正在核验原件并彻底清理…").frame(maxWidth: .infinity).padding().background(.bar)
             } else if selecting {
@@ -162,10 +163,12 @@ private struct NASTrash: View {
                         .buttonStyle(.borderedProminent)
                         .frame(maxWidth: .infinity)
                         .disabled(selected.isEmpty || !writable || busy)
-                    Button("彻底删除", role: .destructive) { confirmPurgeSelected = true }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .disabled(selected.isEmpty || !writable || busy)
+                    if canPurge {
+                        Button("彻底删除", role: .destructive) { previewPurge(.selected(selected.sorted())) }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .disabled(selected.isEmpty || busy)
+                    }
                 }
                 .padding().background(.bar)
             }
@@ -179,19 +182,16 @@ private struct NASTrash: View {
         } message: { _ in
             Text("将恢复到 \(destination)，不会下载或覆盖本机原件。")
         }
-        .alert("彻底删除所选 \(selected.count) 项？", isPresented: $confirmPurgeSelected) {
+        .alert(purgePlan?.target == .all ? "清空 NAS 回收站？" : "彻底删除所选项目？",
+               isPresented: Binding(get: { purgePlan != nil }, set: { if !$0 { purgePlan = nil } }),
+               presenting: purgePlan) { plan in
             Button("取消", role: .cancel) {}
-            Button("确认彻底删除", role: .destructive) { purge(all: false) }
-        } message: {
-            Text("预计释放 \(formatByteSize(selectedBytes))。服务端将逐项核对原件哈希后永久移除目录记录并将文件移入 NAS 系统废纸篓/回收目录，此操作不可在相册内撤销。")
-        }
-        .alert("清空 NAS 回收站（共 \(totalTrashCount) 项）？", isPresented: $confirmPurgeAll) {
-            Button("取消", role: .cancel) {}
-            Button("确认清空回收站", role: .destructive) { purge(all: true) }
-        } message: {
-            Text("将彻底清理当前可访问回收站中的全部 \(totalTrashCount) 个项目（已锁定的加密文件夹内容不受影响）。原件若发生变动，服务端会自动保护并跳过。")
+            Button(plan.target == .all ? "确认清空回收站" : "确认彻底删除", role: .destructive) { purge(plan) }
+        } message: { plan in
+            Text("\(destination) 已核对 \(plan.count) 项，共 \(formatByteSize(plan.bytes))。原件将移入 NAS 系统废纸篓或回收目录，无法在相册内撤销。清单变化后需重新核对。")
         }
         .task(id: api.session) {
+            purgePlan = nil
             rows = []; page = nil; notice = nil; purgeNotice = nil; purgeError = nil; pending = []; selected = []; selecting = false
             await load()
         }
@@ -199,7 +199,7 @@ private struct NASTrash: View {
             if !busy { await load() }
         }
         .onChange(of: store.changeGeneration) { _, _ in
-            if !restoring && !purging { Task { await load() } }
+            if !restoring && !purging && !checkingPurge && purgePlan == nil { Task { await load() } }
         }
     }
 
@@ -294,9 +294,29 @@ private struct NASTrash: View {
         }
     }
 
-    private func purge(all: Bool) {
-        let ids = Array(selected)
-        guard !busy, writable, all || !ids.isEmpty else { return }
+    private func previewPurge(_ target: NASPurgeTarget) {
+        guard !busy, canPurge else { return }
+        checkingPurge = true
+        purgeNotice = nil
+        purgeError = nil
+        let session = api.session
+        Task {
+            defer { checkingPurge = false }
+            do {
+                let plan = try await api.previewPurge(target)
+                guard store.api?.session == session, canPurge else { return }
+                purgePlan = plan
+            } catch {
+                guard store.api?.session == session else { return }
+                purgeError = error.localizedDescription
+                await store.handle(error, scope: session.scope)
+                if store.api?.session == session { await load() }
+            }
+        }
+    }
+
+    private func purge(_ plan: NASPurgePlan) {
+        guard !busy, canPurge, store.api?.session == api.session else { return }
         purging = true
         purgeNotice = nil
         purgeError = nil
@@ -304,7 +324,7 @@ private struct NASTrash: View {
         Task {
             defer { purging = false }
             do {
-                let result = all ? try await api.purgeAllTrash() : try await api.purgeTrash(mediaIds: ids)
+                let result = try await api.purgeTrash(plan)
                 guard store.api?.session == session else { return }
                 purgeNotice = result
                 selected = []; selecting = false
@@ -314,6 +334,7 @@ private struct NASTrash: View {
                 guard store.api?.session == session else { return }
                 purgeError = error.localizedDescription
                 await store.handle(error, scope: session.scope)
+                if store.api?.session == session { await load() }
             }
         }
     }
