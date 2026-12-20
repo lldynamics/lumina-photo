@@ -5,13 +5,20 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import sharp from 'sharp';
 import { AiManager, type AiManagerOverrides } from '../src/ai/aiManager.js';
+import Fastify from 'fastify';
+import { registerAiRoutes } from '../src/routes/ai.js';
+import { setRequestAuth } from '../src/routes/auth.js';
+import { Siglip2Engine } from '../src/ai/clipEngine.js';
+import { TesseractOcrEngine } from '../src/ai/ocrEngine.js';
 import { clusterFaces, clusterFacesAsync, createFaceCentroidCache, serializeFaceEmbedding } from '../src/ai/faceEngine.js';
 import { createConfig, ensureDataDirs, parseAiQuietHours } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
+import { indexedSourceHash, snapshotPrimaryHash } from '../src/db/restoreIdentity.js';
 import { fileIdentity, computeQuickHash, fileRevision, fileMtimeMs } from '../src/media/hash.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
 import { createBackupArchive, restoreFromBackupZipFile } from '../src/services/backupService.js';
+import { planPeople, restorePeopleAndFaces } from '../src/services/restorePeople.js';
 
 async function setup(t: TestContext, overrides: AiManagerOverrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'lumina-v8-ai-'));
@@ -71,6 +78,51 @@ for (const cancel of [true,false]) test('restore preserves AI search and status 
   assert.equal((await ai.semanticSearch('test')).query,'test');
 });
 
+test('a session revoked during fingerprint matching cannot commit the restore', async t => {
+  const { db,cfg,ai,add } = await setup(t);
+  await add(1);
+  const archive = await createBackupArchive(cfg,db,'lumina-backup');
+  db.exec("UPDATE media SET notes='keep this'");
+  let current = true;
+  await assert.rejects(restoreFromBackupZipFile(cfg,db,path.join(cfg.backupsDir,archive.filename),ai,undefined,{
+    planId:(await restoreFromBackupZipFile(cfg,db,path.join(cfg.backupsDir,archive.filename),ai,undefined,{preview:true})).planId,
+    onProgress: p => { if (p.phase === 'matching') current = false; },
+    assertAllowed: () => { if (!current) throw new Error('revoked'); },
+  }), /revoked/);
+  assert.equal(db.prepare('SELECT notes FROM media').get()?.notes,'keep this');
+  assert.equal((await ai.semanticSearch('test')).query,'test');
+});
+
+test('snapshot tolerates only a changed device number on the same verified volume', async t => {
+  const { db,add } = await setup(t);
+  const { hash } = await add(1);
+  const row = db.prepare('SELECT m.*,l.root_path,l.root_identity FROM media m JOIN libraries l ON m.library_id=l.id').get()!;
+  const parts = String(row.indexed_file_revision).split('/');
+  parts[0] = '948961';
+  assert.equal(await snapshotPrimaryHash({...row,full_hash:null,indexed_file_revision:parts.join('/')}),hash);
+  const originalCtime = parts[4];
+  parts[4] = '1';
+  const renamed = {...row,full_hash:null,indexed_file_revision:parts.join('/')};
+  assert.equal(await snapshotPrimaryHash(renamed),null);
+  assert.equal(await indexedSourceHash(renamed),hash);
+  assert.equal(await indexedSourceHash({...renamed,quick_hash:'mismatched'}),null);
+  parts[4] = originalCtime;
+  parts[1] = '0';
+  assert.equal(await indexedSourceHash({...renamed,indexed_file_revision:parts.join('/')}),null);
+  assert.equal(await snapshotPrimaryHash({...row,full_hash:null,indexed_file_revision:parts.join('/')}),null);
+});
+
+test('restoring a person name also refreshes existing media outside the archive', async t => {
+  const { db,add,face,person } = await setup(t);
+  await add(1); await add(2);
+  person(8,'before'); face(1,1,8); face(2,2,8);
+  const faces = db.prepare('SELECT * FROM media_faces WHERE id=1').all();
+  const media = new Map([[1,1]]);
+  const touched = new Set<number>();
+  restorePeopleAndFaces(db,[{id:8,name:'after',is_hidden:0}],faces,media,'now',touched,planPeople(db,faces,media));
+  assert.deepEqual([...touched].sort(),[1,2]);
+});
+
 for (const asyncMode of [false,true]) test('private centroids and assignments stay isolated across rule changes, async=' + asyncMode, async t => {
   const { db,add,face,person,assignment } = await setup(t);
   await add(1,'locked'); await add(2,'excluded'); await add(3);
@@ -103,6 +155,16 @@ test('a person named during an async clustering yield keeps the original face', 
   await pending;
   assert.equal(assignment(1),5);
   assert.equal(db.prepare('SELECT name FROM people WHERE id=5').get()?.name,'chosen');
+});
+
+test('semantic queries do not cancel a scheduled quiet-hours run', async t => {
+  const { ai } = await setup(t);
+  await ai.queueAutoIndexForNewMedia(new Date('2026-01-01T12:00:00'));
+  const state = ai as unknown as {quietHoursTimer: NodeJS.Timeout | null};
+  const timer = state.quietHoursTimer;
+  assert.ok(timer);
+  await ai.semanticSearch('hello');
+  assert.equal(state.quietHoursTimer,timer);
 });
 
 async function waitForTask(ai: AiManager, key: 'face' | 'ocr' | 'clip') {
@@ -170,4 +232,197 @@ for (const asyncMode of [false,true]) test('repeated reclustering preserves hidd
   }
   ai.updatePerson(7,{isHidden:false});
   assert.equal(ai.getPeople()[0].id,7);
+});
+
+test('a reset OCR worker defers only the failing photo, preserving retry on a later run', async t => {
+  let calls = 0;
+  const { ai,db,add } = await setup(t,{ocrEngine:{
+    isLoaded: () => calls > 1,
+    extractText: async () => { if (++calls === 1) throw new Error('recognizer reset'); return 'text'; },
+    dispose: async () => {},
+  }});
+  await add(1); await add(2);
+  db.exec('UPDATE media SET is_screenshot=1');
+  await ai.startTask('ocr');
+  await waitForTask(ai,'ocr');
+  assert.equal(calls,2);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media_ai_state WHERE ocr_done=1').get()?.n,1);
+  await ai.startTask('ocr');
+  await waitForTask(ai,'ocr');
+  assert.equal(calls,3);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media_ai_state WHERE ocr_done=1').get()?.n,2);
+});
+
+test('an OCR disposal request waits in the recognition queue before accepting another image', async t => {
+  const { cfg,add } = await setup(t);
+  const { file } = await add(1);
+  const engine = new TesseractOcrEngine(cfg);
+  const events: string[] = [];
+  const mock = engine as unknown as {worker: unknown; getWorker: () => Promise<unknown>};
+  let serial = 0;
+  mock.getWorker = async () => {
+    if (!mock.worker) {
+      const id = ++serial;
+      mock.worker = {
+        recognize: async () => { events.push('read' + id); return {data:{text:'ok'}}; },
+        terminate: async () => { events.push('stop' + id); },
+      };
+    }
+    return mock.worker;
+  };
+  await Promise.all([engine.extractText(file),engine.dispose(),engine.extractText(file)]);
+  await engine.dispose();
+  assert.deepEqual(events,['read1','stop1','read2','stop2']);
+});
+
+test('an analysis started before locking cannot commit private faces, text or embeddings', async t => {
+  let lock!: () => void;
+  const { db,ai,add } = await setup(t, {
+    faceEngine: {isLoaded:()=>true,dispose:async()=>{},detectFaces:async()=>{
+      lock();
+      return [{boxX:0.1,boxY:0.1,boxW:0.3,boxH:0.3,confidence:1,embedding:new Float32Array([1,0])}];
+    }},
+    ocrEngine: {isLoaded:()=>true,dispose:async()=>{},extractText:async()=>{ lock(); return 'text'; }},
+    clipEngine: {modelId:'fixture',isLoaded:()=>true,dispose:async()=>{},embedText:async()=>new Float32Array([1,0]),
+      embedImage:async()=>{ lock(); return new Float32Array([1,0]); }},
+  });
+  await add(1,'secret');
+  db.exec('UPDATE media SET is_screenshot=1');
+  lock = () => db.exec("INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at) VALUES(1,'secret','hash','now')");
+  for (const key of ['face','clip','ocr'] as const) {
+    db.exec('DELETE FROM folder_privacy');
+    await ai.startTask(key);
+    await waitForTask(ai,key);
+    for (const table of ['media_faces','media_ai_state','media_embeddings']) {
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM '+table).get()?.n,0,table);
+    }
+  }
+});
+
+test('face reindex removes obsolete unnamed people and repairs the remaining cover', async t => {
+  const { db,ai,add,face,person } = await setup(t, {
+    faceEngine: {isLoaded:()=>true,dispose:async()=>{},detectFaces:async()=>[]},
+  });
+  await add(1); await add(2,'locked');
+  person(1,null); person(2,null);
+  face(1,1,1); face(2,1,2); face(3,2,2);
+  db.exec(`UPDATE people SET cover_face_id=id;
+    INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at) VALUES(1,'locked','hash','now')`);
+  await ai.startTask('face',{reindex:true});
+  await waitForTask(ai,'face');
+  assert.equal(db.prepare('SELECT id FROM people WHERE id=1').get(),undefined);
+  assert.equal(db.prepare('SELECT cover_face_id FROM people WHERE id=2').get()?.cover_face_id,3);
+});
+
+test('mixed dimensions cannot overrun the packed face store', async t => {
+  const { db,add,person,face } = await setup(t);
+  await add(1);
+  for (let i=1;i<=150;i++) {
+    person(i,'name'+i);
+    face(i,1,i);
+    if (i>1 && i<150) db.prepare('UPDATE media_faces SET embedding=? WHERE id=?').run(serializeFaceEmbedding(new Float32Array([1,0])),i);
+  }
+  face(151,1,null);
+  assert.equal((await clusterFacesAsync(db)).assignedFaces,1);
+});
+
+test('a member can reopen an idle cached text channel but cannot initiate a download', async t => {
+  const { cfg,db } = await setup(t);
+  const engine = new Siglip2Engine(cfg);
+  let cached = false;
+  engine.getCacheInfo = () => ({cacheDir:'',sizeBytes:20,visionCached:false,textCached:cached,cached:false});
+  const requests: boolean[] = [];
+  const intercept = engine as unknown as {getTransformersModule: () => Promise<unknown>};
+  intercept.getTransformersModule = async () => ({
+    hf: {
+      AutoTokenizer:{from_pretrained:async (_id: string, opts: {local_files_only:boolean}) => {
+        requests.push(opts.local_files_only); return () => ({});
+      }},
+      SiglipTextModel:{from_pretrained:async (_id: string, opts: {local_files_only:boolean}) => {
+        requests.push(opts.local_files_only); return () => ({pooler_output:{data:[1,0]}});
+      }},
+    },
+  });
+  const ai = new AiManager(db,cfg,{clipEngine:engine});
+  const app = Fastify();
+  app.addHook('onRequest',async req=>{
+    setRequestAuth(req,{authenticated:true,authRequired:true,hasPasscode:true,isLoopback:false,requireOnLoopback:false,envManaged:false,
+      currentUser:{role:'member',id:1,username:'u1',displayName:'name1',allowedLibraryIds:[1]}});
+  });
+  registerAiRoutes(app,ai,()=>true,()=>true);
+  try {
+    assert.equal((await app.inject('/api/ai/search?q=test')).statusCode,403);
+    assert.deepEqual(requests,[]);
+    cached = true;
+    const response = await app.inject('/api/ai/search?q=test');
+    assert.equal(response.statusCode,200,response.body);
+    assert.deepEqual(requests,[true,true]);
+  } finally { await app.close(); await ai.stopAll(); }
+});
+
+test('a failed tokenizer load disposes the companion ONNX model even if it resolves later', async t => {
+  const { cfg } = await setup(t);
+  const engine = new Siglip2Engine(cfg);
+  let disposed = 0;
+  const intercept = engine as unknown as {getTransformersModule: () => Promise<unknown>};
+  intercept.getTransformersModule = async () => ({
+    hf: {
+      AutoTokenizer:{from_pretrained:async () => { throw new Error('bad tokenizer'); }},
+      SiglipTextModel:{from_pretrained:async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        return {dispose:async () => { disposed++; }};
+      }},
+    },
+  });
+  await assert.rejects(engine.embedText('test'),/bad tokenizer/);
+  await new Promise(resolve => setImmediate(resolve));
+  await engine.dispose();
+  assert.equal(disposed,1);
+});
+
+test('a failed semantic search clears stale progress and throttles status notifications', async t => {
+  const { ai } = await setup(t,{clipEngine:{
+    modelId:'fixture',isLoaded:()=>false,dispose:async()=>{},embedImage:async()=>new Float32Array([1]),
+    embedText:async (_text,onProgress)=>{
+      for(let i=0;i<20;i++) onProgress?.(i,'loading');
+      throw new Error('cancelled');
+    },
+  }});
+  let updates = 0;
+  ai.onStatusChange(()=>{updates++;});
+  await assert.rejects(ai.semanticSearch('test'),/cancelled/);
+  assert.equal(ai.getStatus().tasks.clip.downloadProgress,null);
+  assert.ok(updates < 5);
+});
+
+test('shutdown frees a loaded model even if the companion processor never resolves', { timeout: 5000 }, async t => {
+  const { db, cfg } = await setup(t);
+  const engine = new Siglip2Engine(cfg);
+  const ai = new AiManager(db, cfg, { clipEngine: engine });
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<unknown>();
+  let disposed = 0;
+  const intercept = engine as unknown as { getTransformersModule: () => Promise<unknown> };
+  intercept.getTransformersModule = async () => ({
+    hf: {
+      AutoProcessor: { from_pretrained: () => pending.promise },
+      SiglipVisionModel: { from_pretrained: async () => {
+        started.resolve();
+        return { dispose: async () => { disposed++; } };
+      } },
+    },
+  });
+  try {
+    await ai.downloadClipModel();
+    await started.promise;
+    await ai.stopAll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(disposed, 1);
+    assert.equal(engine.isLoaded('vision'), false);
+  } finally {
+    pending.resolve({});
+    await new Promise(resolve => setImmediate(resolve));
+    await ai.stopAll();
+  }
+  assert.equal(disposed, 1);
 });

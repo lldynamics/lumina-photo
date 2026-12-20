@@ -9,9 +9,11 @@ import {
   buildScopedMediaFilter,
   mapMediaRow,
   MEDIA_ITEM_SELECT,
+  repairPeopleCovers,
   syncMediaFts,
 } from '../db/queries.js';
 import { HEIC_EXTS, RAW_EXTS } from '../media/formats.js';
+import { COMPLETE_QUICK_HASH_MAX_BYTES, fileIdentity, fileRevision } from '../media/hash.js';
 import { ensureLargePreview, getLargeThumbPath, getSmallThumbPath } from '../media/imagePipeline.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import {
@@ -39,7 +41,7 @@ import {
   serializeFaceEmbedding,
   type FaceDetectionEngine,
 } from './faceEngine.js';
-import { TesseractOcrEngine, type OcrEngine } from './ocrEngine.js';
+import { OcrInitializationError, TesseractOcrEngine, type OcrEngine } from './ocrEngine.js';
 import {
   AiPermissionError,
   ensureFaceThumb,
@@ -140,6 +142,7 @@ export class AiManager {
   private hfMirror: 'official' | 'mirror' = 'official';
   private ocrScope: 'screenshots' | 'all' = 'screenshots';
   private stoppedAll = false;
+  private readonly ocrFailures = new Map<number, { revision: string; attempts: number }>();
   private resumeAfterMaintenance: Set<AiTaskKey> | null = null;
   private autoIndexDeferred = false;
   private clusterQueue: Promise<void> = Promise.resolve();
@@ -175,6 +178,7 @@ export class AiManager {
   private quietHoursTimer: NodeJS.Timeout | null = null;
   private throttleWakers = new Set<() => void>();
   private activeQueries = 0;
+  private searchProgressOwner: symbol | null = null;
   private static readonly IDLE_MODEL_TTL_MS = 10 * 60_000;
 
   constructor(db: DatabaseSync, cfg: AppConfig, overrides: AiManagerOverrides = {}) {
@@ -225,11 +229,6 @@ export class AiManager {
       clearTimeout(this.idleDisposeTimer);
       this.idleDisposeTimer = null;
     }
-    if (this.quietHoursTimer) {
-      clearTimeout(this.quietHoursTimer);
-      this.quietHoursTimer = null;
-    }
-    this.wakeThrottles();
     if (this.stoppedAll) return;
     this.idleDisposeTimer = setTimeout(() => {
       this.idleDisposeTimer = null;
@@ -569,6 +568,7 @@ export class AiManager {
           downloadMessage: null,
           promise: null,
         });
+        this.touchModelActivity();
         this.emitStatus(true);
       }
     })();
@@ -679,7 +679,7 @@ export class AiManager {
     for (const key of candidates) {
       const task = status.tasks[key];
       if (!task.running && !task.paused && task.pending > 0) {
-        await this.startTask(key);
+        await this.startTask(key, { automatic: true });
         triggered.push(key);
       }
     }
@@ -688,7 +688,7 @@ export class AiManager {
 
   async startTask(
     task: AiTaskKey | 'all',
-    opts: { reindex?: boolean; allowedLibraryIds?: number[] | null } = {},
+    opts: { reindex?: boolean; allowedLibraryIds?: number[] | null; automatic?: boolean } = {},
   ): Promise<AiStatusResponse> {
     if (this.stoppedAll) return this.getStatus(opts.allowedLibraryIds);
     if (this.resumeAfterMaintenance) throw new AiPermissionError('正在恢复图库，请稍后重试', 409);
@@ -697,11 +697,14 @@ export class AiManager {
     for (const k of keys) {
       const state = this.tasks[k];
       if (state.running) continue;
+      if (k === 'ocr' && !opts.automatic) this.ocrFailures.clear();
       if (opts.reindex) {
         this.db.prepare(`UPDATE media_ai_state SET ${TASK_FLAG_BY_KEY[k]} = 0, updated_at = ?`).run(new Date().toISOString());
       }
       state.stopRequested = false;
       state.lastError = null;
+      this.resetTaskProgress(state);
+      if (k === 'clip') this.searchProgressOwner = null;
       state.running = true;
 
       let startedExecuting = false;
@@ -819,7 +822,9 @@ export class AiManager {
     const nowIso = new Date().toISOString();
     let committed = false;
     withTransaction(this.db, () => {
-      const row = this.db.prepare('SELECT mtime_ms, file_size, indexed_file_revision FROM media WHERE id = ? AND deleted_at IS NULL').get(mediaId);
+      const scope = buildScopedMediaFilter(this.db, 'm');
+      const row = this.db.prepare(`SELECT m.mtime_ms, m.file_size, m.indexed_file_revision FROM media m
+        WHERE m.id = ? AND m.deleted_at IS NULL AND m.missing_since IS NULL ${scope.andSql}`).get(mediaId, ...scope.params);
       if (!row || !mediaRevisionMatches(row, expected)) return;
       fn(nowIso);
       committed = true;
@@ -867,9 +872,11 @@ export class AiManager {
     mediaId: number,
     faces: Array<{ boxX: number; boxY: number; boxW: number; boxH: number; confidence: number; embedding: Float32Array }>,
     expected: MediaRevision,
+    primaryHash?: string,
   ): void {
     const staleFaceIds: number[] = [];
-    this.commitIfRevisionCurrent(mediaId, expected, (nowIso) => {
+    const committed = this.commitIfRevisionCurrent(mediaId, expected, (nowIso) => {
+      if (primaryHash) this.db.prepare('UPDATE media SET full_hash=? WHERE id=? AND full_hash IS NULL').run(primaryHash, mediaId);
       const prevFaces = this.db
         .prepare(
           `SELECT mf.id, mf.person_id, mf.box_x, mf.box_y, mf.box_w, mf.box_h, mf.embedding, p.name AS person_name, p.is_hidden
@@ -933,10 +940,18 @@ export class AiManager {
           ins.run(mediaId, null, f.boxX, f.boxY, f.boxW, f.boxH, f.confidence, serializeFaceEmbedding(f.embedding), nowIso);
         }
       }
+      const affected = prevFaces.flatMap(f => f.person_id === null ? [] : [toNumber(f.person_id)]);
+      if (affected.length) {
+        this.db.prepare(`DELETE FROM people WHERE id IN (SELECT value FROM json_each(?))
+          AND COALESCE(TRIM(name), '') = '' AND NOT EXISTS (SELECT 1 FROM media_faces WHERE person_id=people.id)`)
+          .run(JSON.stringify(affected));
+        repairPeopleCovers(this.db, { nowIso, personIds: affected });
+      }
       this.upsertAiStateDone(mediaId, 'face_done', nowIso);
       if (hadNamedPrev) syncMediaFts(this.db, mediaId);
     });
 
+    if (committed) this.invalidateFaceCentroidCache();
     for (const fid of staleFaceIds) {
       fs.promises.unlink(path.join(this.cfg.facesCacheDir, `${fid}.webp`)).catch(() => {});
     }
@@ -958,12 +973,13 @@ export class AiManager {
     const offlineLibraryIds = new Set<number>();
     let after: Pick<PendingAiMedia, 'id' | 'takenAtTs'> | null = null;
 
-    // A previous process may have committed detections and stopped before
-    // clustering. Catch up from SQLite even if no photo needs detection.
-    if (key === 'face' && !st.stopRequested && !this.stoppedAll && !space.blocked) {
-      await this.enqueueClustering(false);
-    }
-    while (!st.stopRequested && !this.stoppedAll) {
+    try {
+      // A previous process may have committed detections and stopped before
+      // clustering. Catch up from SQLite even if no photo needs detection.
+      if (key === 'face' && !st.stopRequested && !this.stoppedAll && !space.blocked) {
+        await this.enqueueClustering(false);
+      }
+      while (!st.stopRequested && !this.stoppedAll) {
       let batch = this.fetchPendingBatch(key, after, offlineLibraryIds, deferredIds);
       if (batch.length === 0 && after) batch = this.fetchPendingBatch(key, null, offlineLibraryIds, deferredIds);
       if (batch.length === 0) break;
@@ -972,6 +988,12 @@ export class AiManager {
       for (const item of batch) {
         if (!await space.wait(() => st.stopRequested || this.stoppedAll)) break;
         if (offlineLibraryIds.has(item.libraryId) || deferredIds.has(item.id)) continue;
+        const revision = item.indexedRevision ?? `${item.mtimeMs}/${item.fileSize}`;
+        const failures = key === 'ocr' ? this.ocrFailures.get(item.id) : undefined;
+        if (failures?.revision === revision && failures.attempts >= 3) {
+          deferredIds.add(item.id);
+          continue;
+        }
         st.currentFile = item.filename;
         st.currentFileLibraryId = item.libraryId;
         st.currentFileFolderPath = item.folderPath;
@@ -1011,8 +1033,21 @@ export class AiManager {
             this.markClipDone(item.id, vec, item);
           } else if (key === 'face') {
             const faces = await this.faceEngine.detectFaces(source.filePath);
+            // A sampled hash cannot validate a later timestamp-only change. Bind
+            // detections to the original bytes while the indexed revision is known.
+            let primaryHash: string | undefined;
+            if (faces.length && item.fileSize > COMPLETE_QUICK_HASH_MAX_BYTES && item.indexedRevision &&
+                rootAvailable(item.rootPath, item.rootIdentity) &&
+                this.db.prepare('SELECT 1 FROM media WHERE id=? AND full_hash IS NULL').get(item.id)) {
+              const original = await fileIdentity(resolveSafeMediaPath(item.rootPath, item.relPath));
+              if (fileRevision(original.stat) !== item.indexedRevision) {
+                deferredIds.add(item.id);
+                continue;
+              }
+              primaryHash = original.hash;
+            }
             await this.clusterQueue;
-            this.markFaceDone(item.id, faces, item);
+            this.markFaceDone(item.id, faces, item, primaryHash);
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
               if (unprocessedFacesSinceCluster >= 40 && !st.stopRequested && !this.stoppedAll) {
@@ -1022,9 +1057,14 @@ export class AiManager {
             }
           } else {
             this.markOcrDone(item.id, await this.ocrEngine.extractText(source.filePath), item);
+            this.ocrFailures.delete(item.id);
           }
         } catch (err) {
           if (isDiskFull(err)) {
+            space.reportFull();
+            continue;
+          }
+          if (err instanceof OcrInitializationError && isDiskFull(err.cause)) {
             space.reportFull();
             continue;
           }
@@ -1034,11 +1074,16 @@ export class AiManager {
           const isModelFailure =
             (key === 'clip' && !this.clipEngine.isLoaded('vision')) ||
             (key === 'face' && !this.faceEngine.isLoaded()) ||
-            (key === 'ocr' && !this.ocrEngine.isLoaded());
+            (key === 'ocr' && err instanceof OcrInitializationError);
           if (isModelFailure) {
             st.stopRequested = true;
             this.emitStatus(true);
             break;
+          }
+          if (key === 'ocr') {
+            const attempts = failures?.revision === revision ? failures.attempts + 1 : 1;
+            this.ocrFailures.set(item.id, { revision, attempts });
+            if (this.ocrFailures.size > 10_000) this.ocrFailures.delete(this.ocrFailures.keys().next().value!);
           }
           deferredIds.add(item.id);
         } finally {
@@ -1054,10 +1099,12 @@ export class AiManager {
       }
     }
 
-    if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked && !st.stopRequested && !this.stoppedAll) {
-      await this.enqueueClustering(false);
+      if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked && !this.stoppedAll && !st.stopRequested) {
+        await this.enqueueClustering(false);
+      }
+    } finally {
+      this.touchModelActivity();
     }
-    this.touchModelActivity();
   }
 
   private countScopedPhotos(allowedLibraryIds?: number[] | null): number {
@@ -1121,29 +1168,41 @@ export class AiManager {
 
     const t0 = performance.now();
     this.activeQueries++;
+    const owner = Symbol();
     try {
+      if (!this.canLoadClipLocally('text') && allowModelLoad && (await diskSpace(this.cfg).check()) === 'blocked') {
+        throw Object.assign(new Error(DISK_MESSAGE), { statusCode: 507 });
+      }
       await this.ensureVectorIndex();
       const queryVec = await this.clipEngine.embedText(
         clean,
         (pct, msg) => {
+          if (this.tasks.clip.running || this.stoppedAll) return;
+          this.searchProgressOwner = owner;
           this.tasks.clip.downloadProgress = pct;
           this.tasks.clip.downloadMessage = msg;
-          this.emitStatus();
+          this.emitStatus(false);
         },
         { allowLoad: allowModelLoad },
       );
-      this.tasks.clip.downloadProgress = null;
-      this.tasks.clip.downloadMessage = null;
       await this.ensureVectorIndex();
-      this.touchModelActivity();
       return this.buildVectorSearchResponse({ query: clean, vec: queryVec, limit, minScore: 0.05, allowedLibraryIds, totalPhotos, t0 });
     } finally {
       this.activeQueries--;
+      this.touchModelActivity();
+      if (this.searchProgressOwner === owner) {
+        this.searchProgressOwner = null;
+        if (!this.tasks.clip.running) {
+          this.tasks.clip.downloadProgress = null;
+          this.tasks.clip.downloadMessage = null;
+          this.emitStatus(false);
+        }
+      }
     }
   }
 
-  isClipLoaded(kind: 'vision' | 'text'): boolean {
-    return this.clipEngine.isLoaded(kind);
+  canLoadClipLocally(kind: 'vision' | 'text'): boolean {
+    return this.clipEngine.isLoaded(kind) || this.clipEngine.getCacheInfo?.()[kind === 'text' ? 'textCached' : 'visionCached'] === true;
   }
 
   async findSimilarByMediaId(
@@ -1158,7 +1217,7 @@ export class AiManager {
     const selectSource = this.db.prepare(
       `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext, m.mtime_ms, m.file_size, m.indexed_file_revision
        FROM media m JOIN libraries l ON l.id = m.library_id
-       WHERE m.id = ? AND m.deleted_at IS NULL ${libCond.clause ? `AND ${libCond.clause}` : ''}`,
+       WHERE m.id = ? AND m.deleted_at IS NULL AND m.media_type = 'photo' ${libCond.clause ? `AND ${libCond.clause}` : ''}`,
     );
     const sourceCheck = selectSource.get(mediaId, ...libCond.params);
     if (!sourceCheck) return null;
@@ -1180,6 +1239,9 @@ export class AiManager {
         }
       }
       if (!vec && allowEmbedding) {
+        if ((await diskSpace(this.cfg).check()) === 'blocked') {
+          throw Object.assign(new Error(DISK_MESSAGE), { statusCode: 507 });
+        }
         const source = await this.resolveAnalysisImageSource(
           {
             id: toNumber(sourceCheck.id),
@@ -1193,7 +1255,9 @@ export class AiManager {
         if (source && !source.offline) {
           try {
             vec = await this.clipEngine.embedImage(source.filePath);
-            this.markClipDone(mediaId, vec, expected);
+            if (!this.resumeAfterMaintenance && !this.stoppedAll && !diskSpace(this.cfg).blocked) {
+              this.markClipDone(mediaId, vec, expected);
+            }
           } finally {
             await source.cleanup().catch(() => {});
           }
@@ -1201,7 +1265,6 @@ export class AiManager {
       }
 
       await this.ensureVectorIndex();
-      this.touchModelActivity();
       const currentSource = selectSource.get(mediaId, ...libCond.params);
       if (!currentSource || !mediaRevisionMatches(currentSource, expected) || isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) {
         return null;
@@ -1219,6 +1282,7 @@ export class AiManager {
       });
     } finally {
       this.activeQueries--;
+      this.touchModelActivity();
     }
   }
 
@@ -1337,6 +1401,8 @@ export class AiManager {
     );
   }
 
+  /** Drain catalog writers without disposing models, forgetting user pauses,
+   * or terminating subscriptions. Always recover, including on cancellation. */
   async withTasksPaused<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
     if (this.stoppedAll || this.resumeAfterMaintenance) throw new AiPermissionError('AI 服务正在维护', 409);
@@ -1377,7 +1443,7 @@ export class AiManager {
         try {
           for (const key of resume) {
             if (this.stoppedAll || this.resumeAfterMaintenance) break;
-            await this.startTask(key);
+            await this.startTask(key, { automatic: true });
           }
           if (this.autoIndexDeferred && !this.stoppedAll && !this.resumeAfterMaintenance) {
             this.autoIndexDeferred = false;
@@ -1399,6 +1465,7 @@ export class AiManager {
 
   async stopAll(): Promise<void> {
     this.stoppedAll = true;
+    this.clipEngine.cancelLoads?.();
     this.invalidateFaceCentroidCache();
     this.hiddenIndexedCache = null;
     this.inFlightFaceThumbs.clear();

@@ -6,6 +6,13 @@ import type { AppConfig } from '../config.js';
 
 const require = createRequire(import.meta.url);
 
+export class OcrInitializationError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'OCR 语言包加载失败', { cause });
+    this.name = 'OcrInitializationError';
+  }
+}
+
 export interface OcrEngine {
   isLoaded(): boolean;
   extractText(imagePath: string): Promise<string>;
@@ -103,7 +110,7 @@ export class TesseractOcrEngine implements OcrEngine {
 
   async extractText(imagePath: string): Promise<string> {
     const task = this.queue.then(async () => {
-      const worker = await this.getWorker();
+      const worker = await this.getWorker().catch(cause => { throw new OcrInitializationError(cause); });
       const pngBuffer = await sharp(imagePath)
         .rotate()
         .resize(2000, 4096, { fit: 'inside', withoutEnlargement: true })
@@ -144,14 +151,14 @@ export class TesseractOcrEngine implements OcrEngine {
   }
 
   async dispose(): Promise<void> {
-    await this.queue.catch(() => undefined);
-    if (this.loadingPromise) {
-      await this.loadingPromise.then((w) => w.terminate()).catch(() => undefined);
-    }
-    if (this.worker) {
-      const w = this.worker;
+    // Accept new work only after this worker has terminated. getWorker()
+    // itself runs on the same queue, so there is exactly one owner here.
+    const task = this.queue.then(async () => {
+      const worker = this.worker;
       this.worker = null;
-      await w.terminate().catch(() => undefined);
-    }
+      if (worker) await worker.terminate().catch(() => undefined);
+    });
+    this.queue = task.catch(() => undefined);
+    return task;
   }
 }

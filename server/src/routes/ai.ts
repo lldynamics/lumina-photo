@@ -17,6 +17,7 @@ export function registerAiRoutes(
   sessionStillCurrent: (req: FastifyRequest) => boolean,
   mediaAccessStillCurrent: (req: FastifyRequest, id: number) => boolean,
   filterStillAccessibleMediaIds?: (req: FastifyRequest, ids: number[]) => Set<number>,
+  readCurrentUnlocks = getUnlockedFolderKeys,
 ): void {
   const aiEventStreams = new Map<ServerResponse, number | null>();
   const activeSearches = new Set<number | null>();
@@ -25,7 +26,16 @@ export function registerAiRoutes(
   });
 
   const redactStatus = (req: FastifyRequest, status: ReturnType<typeof ai.getStatus>) =>
-    isGlobalAdmin(req) ? status : { ...status, clipModel: { ...status.clipModel, cacheDir: '' } };
+    isGlobalAdmin(req)
+      ? status
+      : {
+          ...status,
+          clipModel: {
+            ...status.clipModel,
+            cacheDir: '',
+            lastError: status.clipModel.lastError ? '模型加载失败，请查看服务器日志' : null,
+          },
+        };
 
   async function runVectorSearch<T extends { items: Array<{ media: { id: number } }> }>(
     req: FastifyRequest,
@@ -51,8 +61,9 @@ export function registerAiRoutes(
           : res.items.filter((item) => mediaAccessStillCurrent(req, item.media.id)),
       };
     } catch (err) {
-      if (err instanceof FolderPrivacyUnavailableError) throw err;
-      return reply.code(503).send({ error: `${errPrefix}: ${(err as Error).message}` });
+      if (err instanceof FolderPrivacyUnavailableError || isSpaceError(err)) throw err;
+      const msg = isGlobalAdmin(req) ? `${errPrefix}: ${(err as Error).message}` : `${errPrefix}，请查看服务器日志`;
+      return reply.code(503).send({ error: msg });
     } finally {
       activeSearches.delete(owner);
     }
@@ -62,7 +73,10 @@ export function registerAiRoutes(
 
   app.patch<{ Body: { hfMirror?: 'official' | 'mirror'; ocrScope?: 'screenshots' | 'all' } }>(
     '/api/ai/settings',
-    async (req) => ai.updateSettings(req.body ?? {}),
+    async (req, reply) => {
+      if (!requireGlobalAdmin(req, reply, '仅管理员可修改 AI 设置')) return;
+      return ai.updateSettings(req.body ?? {});
+    },
   );
 
   app.post('/api/ai/models/clip/download', async (req, reply) => {
@@ -117,7 +131,7 @@ export function registerAiRoutes(
     if (q.length > 1024) return reply.code(400).send({ error: '搜索关键词太长' });
     const limit = Number(req.query.limit || 60);
     const globalAdmin = isGlobalAdmin(req);
-    if (q && !globalAdmin && !ai.isClipLoaded('text')) {
+    if (q && !globalAdmin && !ai.canLoadClipLocally('text')) {
       return reply.code(403).send({ error: '请管理员先加载语义搜索模型' });
     }
     return await runVectorSearch(req, reply, '本地语义搜索模型不可用', async () => {
@@ -197,7 +211,9 @@ export function registerAiRoutes(
   app.post<{ Body: { threshold?: number } }>('/api/people/recluster', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可执行全库人物重新聚类')) return;
     const threshold = typeof req.body?.threshold === 'number' ? req.body.threshold : undefined;
-    return { ...(await ai.reclusterUnnamedFaces(threshold)), people: ai.getPeople(false, null, getUnlockedFolderKeys(req)) };
+    const result = await ai.reclusterUnnamedFaces(threshold);
+    if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
+    return { ...result, people: ai.getPeople(false, null, readCurrentUnlocks(req)) };
   });
 
   app.get<{ Params: { faceId: string } }>('/api/faces/:faceId/thumb', async (req, reply) => {

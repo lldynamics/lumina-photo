@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -21,6 +22,7 @@ export interface SemanticEmbeddingEngine {
   setHfMirror?(mirror: 'official' | 'mirror'): void;
   getCacheInfo?(): ClipModelDiskInfo;
   prefetch?(onProgress?: DownloadProgressCallback): Promise<void>;
+  cancelLoads?(): void;
   clearCache?(): Promise<void>;
   embedImage(imagePath: string, onProgress?: DownloadProgressCallback): Promise<Float32Array>;
   embedText(query: string, onProgress?: DownloadProgressCallback, options?: { allowLoad?: boolean }): Promise<Float32Array>;
@@ -28,6 +30,23 @@ export interface SemanticEmbeddingEngine {
 }
 
 export const DEFAULT_CLIP_MODEL_ID = 'onnx-community/siglip2-base-patch16-224-ONNX';
+
+// Transformers has a shared fetch hook, but downloads from distinct model
+// channels must not cancel each other or interfere with unrelated requests.
+const modelRequest = new AsyncLocalStorage<{ signal: AbortSignal; localOnly: boolean }>();
+const installedFetch = new WeakSet<object>();
+function installModelFetch(env: { fetch: typeof fetch }) {
+  if (installedFetch.has(env)) return;
+  const request = env.fetch.bind(env);
+  env.fetch = (input, init) => {
+    const context = modelRequest.getStore();
+    if (!context) return request(input, init);
+    if (context.localOnly) return Promise.reject(new Error('仅允许使用本地缓存的模型'));
+    const signal = init?.signal ? AbortSignal.any([context.signal, init.signal]) : context.signal;
+    return request(input, { ...init, signal });
+  };
+  installedFetch.add(env);
+}
 
 interface TensorLike {
   data: Float32Array | number[];
@@ -45,8 +64,8 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
   private textModel: ((inputs: unknown) => Promise<Record<string, TensorLike>>) | null = null;
   private RawImageCtor: (new (data: Uint8ClampedArray, w: number, h: number, ch: number) => unknown) | null = null;
 
-  private visionLoadPromise: Promise<void> | null = null;
-  private textLoadPromise: Promise<void> | null = null;
+  private readonly loading = new Set<AbortController>();
+  private closing = false;
   private visionChain: Promise<unknown> = Promise.resolve();
   private textChain: Promise<unknown> = Promise.resolve();
   private cachedDiskInfo: { stamp: string; info: ClipModelDiskInfo } | null = null;
@@ -180,6 +199,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
       hf.env.cacheDir = this.cacheDir;
       hf.env.remoteHost = this.hfMirror === 'mirror' ? 'https://hf-mirror.com/' : 'https://huggingface.co/';
       hf.env.allowLocalModels = true;
+      installModelFetch(hf.env);
     }
     this.RawImageCtor = hf.RawImage;
     const progressCallback = (info: { status?: string; file?: string; progress?: number }) => {
@@ -194,46 +214,62 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     return { hf, progressCallback };
   }
 
-  private async ensureChannelLoaded(channel: 'vision' | 'text', onProgress?: DownloadProgressCallback): Promise<void> {
-    if (channel === 'vision') {
-      if (this.processor && this.visionModel && this.RawImageCtor) return;
-      if (this.visionLoadPromise) return this.visionLoadPromise;
-      this.visionLoadPromise = (async () => {
-        const { hf, progressCallback } = await this.getTransformersModule(onProgress);
-        const [processor, visionModel] = await Promise.all([
-          hf.AutoProcessor.from_pretrained(this.modelId, { progress_callback: progressCallback }),
-          hf.SiglipVisionModel.from_pretrained(this.modelId, { dtype: 'uint8', progress_callback: progressCallback }),
-        ]);
-        this.processor = processor;
-        this.visionModel = visionModel;
-        this.cachedDiskInfo = null;
-        onProgress?.(null, null);
-      })();
-      try {
-        await this.visionLoadPromise;
-      } finally {
-        this.visionLoadPromise = null;
-      }
-      return;
-    }
+  cancelLoads(): void {
+    this.closing = true;
+    for (const controller of this.loading) controller.abort(new Error('模型加载已取消'));
+  }
 
-    if (this.tokenizer && this.textModel) return;
-    if (this.textLoadPromise) return this.textLoadPromise;
-    this.textLoadPromise = (async () => {
-      const { hf, progressCallback } = await this.getTransformersModule(onProgress);
-      const [tokenizer, textModel] = await Promise.all([
-        hf.AutoTokenizer.from_pretrained(this.modelId, { progress_callback: progressCallback }),
-        hf.SiglipTextModel.from_pretrained(this.modelId, { dtype: 'uint8', progress_callback: progressCallback }),
-      ]);
-      this.tokenizer = tokenizer;
-      this.textModel = textModel;
-      this.cachedDiskInfo = null;
-      onProgress?.(null, null);
-    })();
+  // Callers run on the per-channel queue (or the shared prefetch barrier).
+  private async ensureChannelLoaded(channel: 'vision' | 'text', onProgress?: DownloadProgressCallback, localOnly = false): Promise<void> {
+    if (this.closing) throw new Error('服务正在关闭');
+    if (channel === 'vision' ? this.processor && this.visionModel && this.RawImageCtor : this.tokenizer && this.textModel) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.loading.add(controller);
+    const timer = setTimeout(() => controller.abort(new Error('模型加载超时，请检查网络后重试')), 180_000).unref();
+    const cancelled = new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const load = modelRequest.run({ signal, localOnly }, async () => {
+      const { hf, progressCallback } = await this.getTransformersModule((pct, message) => {
+        if (signal.aborted) return;
+        timer.refresh();
+        onProgress?.(pct, message);
+      });
+      signal.throwIfAborted();
+      const options = { local_files_only: localOnly, progress_callback: progressCallback };
+      const helper = channel === 'vision' ? hf.AutoProcessor : hf.AutoTokenizer;
+      const model = channel === 'vision' ? hf.SiglipVisionModel : hf.SiglipTextModel;
+      const prepared = Promise.resolve().then(() => helper.from_pretrained(this.modelId, options));
+      const weights = Promise.resolve().then(() => model.from_pretrained(this.modelId, { ...options, dtype: 'uint8' }));
+      try {
+        // Enter cleanup on cancellation even when only one half has settled.
+        const [processor, network] = await Promise.race([Promise.all([prepared, weights]), cancelled]);
+        signal.throwIfAborted();
+        if (channel === 'vision') {
+          this.processor = processor;
+          this.visionModel = network;
+        } else {
+          this.tokenizer = processor;
+          this.textModel = network;
+        }
+        this.cachedDiskInfo = null;
+      } catch (error) {
+        // Either half can finish after its companion has failed. Release
+        // late native sessions without awaiting a stuck companion.
+        for (const part of [prepared, weights]) void part.then(value => value?.dispose?.()).catch(() => {});
+        throw error;
+      }
+    });
     try {
-      await this.textLoadPromise;
+      await Promise.race([load, cancelled]);
+      onProgress?.(null, null);
+    } catch (error) {
+      controller.abort(error);
+      throw error;
     } finally {
-      this.textLoadPromise = null;
+      clearTimeout(timer);
+      this.loading.delete(controller);
     }
   }
 
@@ -266,10 +302,10 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     options?: { allowLoad?: boolean },
   ): Promise<Float32Array> {
     return this.runExclusive('text', async () => {
-      if (options?.allowLoad === false && (!this.tokenizer || !this.textModel)) {
+      if (options?.allowLoad === false && !this.isLoaded('text') && !this.getCacheInfo().textCached) {
         throw new Error('请管理员先加载语义搜索模型');
       }
-      await this.ensureChannelLoaded('text', onProgress);
+      await this.ensureChannelLoaded('text', onProgress, options?.allowLoad === false);
       const inputs = await this.tokenizer!([query.trim()], { padding: 'max_length', truncation: true });
       return this.extractNormalizedVector(await this.textModel!(inputs));
     });

@@ -101,19 +101,14 @@ export function assertPersonMutable(
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string>,
 ): void {
-  const visible =
-    Boolean(db.prepare('SELECT id FROM people WHERE id = ?').get(personId)) &&
-    (!Array.isArray(allowedLibraryIds) ||
-      Boolean(
-        db
-          .prepare(
-            `SELECT 1 FROM media_faces mf JOIN media m ON m.id = mf.media_id
-             WHERE mf.person_id = ? AND m.deleted_at IS NULL AND m.library_id IN (SELECT value FROM json_each(?)) LIMIT 1`,
-          )
-          .get(personId, JSON.stringify(allowedLibraryIds)),
-      ));
+  const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
+  const visible = scope.hasScope
+    ? db.prepare(`SELECT 1 FROM media_faces mf JOIN media m ON m.id = mf.media_id
+        WHERE mf.person_id = ? AND m.deleted_at IS NULL ${scope.andSql} LIMIT 1`).get(personId, ...scope.params)
+    : db.prepare('SELECT id FROM people WHERE id = ?').get(personId);
   if (!visible) throw new AiPermissionError('人物不存在', 404);
-  if (hasUnauthorizedLinkedMedia(db, 'media_faces', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys)) {
+  if (hasUnauthorizedLinkedMedia(db, 'media_faces', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys) ||
+      hasUnauthorizedLinkedMedia(db, 'edit_face_origins', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys)) {
     throw new AiPermissionError(
       allowedLibraryIds == null
         ? '该人物关联了已加密文件夹中的照片，请先解锁对应文件夹后再修改或合并'
@@ -196,6 +191,7 @@ export function mergePeople(
     for (const r of mediaRows) affectedMedia.add(toNumber(r.media_id));
 
     db.prepare('UPDATE media_faces SET person_id = ? WHERE person_id IN (SELECT value FROM json_each(?))').run(targetPersonId, srcJson);
+    db.prepare('UPDATE edit_face_origins SET person_id = ? WHERE person_id IN (SELECT value FROM json_each(?))').run(targetPersonId, srcJson);
     db.prepare('DELETE FROM people WHERE id IN (SELECT value FROM json_each(?))').run(srcJson);
     db.prepare('UPDATE people SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), targetPersonId);
   });
@@ -231,7 +227,7 @@ export function movePersonFaces(db: DatabaseSync, from: number, ids: number[], t
       VALUES(?,?,?,?)`).run(name || null,ids[0],now,now).lastInsertRowid);
     db.prepare('UPDATE media_faces SET person_id=? WHERE id IN (SELECT value FROM json_each(?))').run(personId,chosen);
     if (!db.prepare('SELECT 1 FROM media_faces WHERE person_id=? LIMIT 1').get(from)) {
-      db.prepare('DELETE FROM people WHERE id=?').run(from);
+      db.prepare('DELETE FROM people WHERE id=? AND NOT EXISTS (SELECT 1 FROM edit_face_origins WHERE person_id=people.id)').run(from);
     } else {
       db.prepare(`UPDATE people SET updated_at=?,cover_face_id=(
         SELECT f.id FROM media_faces f JOIN media m ON m.id=f.media_id
@@ -265,7 +261,7 @@ export function reassignFace(
 
   const mediaId = toNumber(face.media_id);
   if (isMediaIdLockedForRequest(db, mediaId, unlockedKeys)) {
-    throw new AiPermissionError('该照片位于已加密文件夹中，请先解锁', 403);
+    throw new AiPermissionError('未找到人脸记录', 404);
   }
   if (targetPersonId && targetPersonId > 0) assertPersonMutable(db, targetPersonId, allowedLibraryIds, unlockedKeys);
   const oldPersonId = face.person_id === null ? null : toNumber(face.person_id);
@@ -289,7 +285,7 @@ export function reassignFace(
 
     if (oldPersonId && oldPersonId !== finalPersonId) {
       if (!db.prepare('SELECT 1 FROM media_faces WHERE person_id = ? LIMIT 1').get(oldPersonId)) {
-        db.prepare('DELETE FROM people WHERE id = ?').run(oldPersonId);
+        db.prepare('DELETE FROM people WHERE id = ? AND NOT EXISTS (SELECT 1 FROM edit_face_origins WHERE person_id=people.id)').run(oldPersonId);
       } else {
         const activeCover = db
           .prepare(
