@@ -339,8 +339,13 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
         .all(...rangedWhere.params)
         .map((r) => String(r.detail))
         .join(' | ');
-      assert.match(rangedPlan, /EXISTS/, `Expected EXISTS for ranged query in ${rangedPlan}`);
+      // SQLite 3.49 reports a correlated subquery. Newer builds label the index lookup itself EXISTS.
+      assert.match(rangedWhere.sql, /\bEXISTS\s*\(SELECT 1 FROM album_media am WHERE am\.media_id = m\.id\b/);
+      assert.match(rangedPlan, /\b(?:SEARCH am EXISTS|CORRELATED SCALAR SUBQUERY \d+)\b/);
+      assert.match(rangedPlan, /SEARCH am(?: EXISTS)? USING (?:COVERING )?INDEX [^|]*\(album_id=\? AND media_id=\?\)/);
       assert.ok(!rangedPlan.includes('LIST SUBQUERY'), `Did not expect LIST SUBQUERY in ${rangedPlan}`);
+      const rangedIds = db.prepare(`SELECT m.id FROM media m ${rangedWhere.sql} ORDER BY m.id`).all(...rangedWhere.params);
+      assert.deepEqual(rangedIds.map(row => row.id), [1, 3]);
 
       const checkFilter = (filter: { tagPath?: string; albumId?: number; personId?: number }, expectedIds: number[]) => {
         const buckets = getTimelineBuckets(db, filter);

@@ -5,5 +5,5 @@
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "types": ["vite/client", "../server/node_modules/@types/node"]
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests", "benchmarks/**/*.mts"]
 }

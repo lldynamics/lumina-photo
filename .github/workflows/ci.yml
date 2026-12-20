@@ -41,14 +41,18 @@ jobs:
       - name: Typecheck server & web
         run: npm run typecheck
 
+      - name: Install Linux verification and media tools
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y attr dosfstools desktop-file-utils libheif-examples libraw-bin
+
       - name: Run server & web tests
         run: npm test
 
       - name: Verify Linux filesystem moves on separate volumes
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y attr dosfstools
           fixture_dir=$(mktemp -d "$RUNNER_TEMP/lumina-fs.XXXXXX")
           mkdir "$fixture_dir/source" "$fixture_dir/target" "$fixture_dir/noattrs"
           trap 'for disk in noattrs target source; do if mountpoint -q "$fixture_dir/$disk"; then sudo umount "$fixture_dir/$disk"; fi; done' EXIT
@@ -72,11 +76,20 @@ jobs:
 
       - name: Verify desktop tray assets & launchers
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            npm run build:desktop
-          elif [ "$RUNNER_OS" = "Linux" ]; then
+          npm run build:desktop
+          if [ "$RUNNER_OS" = "Linux" ]; then
             python3 -m py_compile desktop/linux/lumina-tray.py
           fi
+
+      - name: Verify Linux launcher, NAS release and container
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: |
+          desktop-file-validate ./*.desktop
+          npm run package:nas
+          python3 -m zipfile -t dist/nas/Lumina-Release-*.zip
+          docker compose config --quiet
+          docker build --tag lumina-local-check .
+          docker run --rm --network none lumina-local-check node -e "require('./server/node_modules/sharp')"
 
   windows-metadata:
     runs-on: windows-latest

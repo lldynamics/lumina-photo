@@ -23,7 +23,8 @@
     "benchmark:timeline": "cd server && node --import tsx benchmarks/timeline.mts",
     "test:server": "npm --prefix server test",
     "test:web": "npm --prefix server exec -- tsx --test web/tests/*.test.ts",
-    "test": "npm run test:server && npm run test:web",
+    "test:roundtrip": "node --test scripts/check-upload-roundtrip.mjs",
+    "test": "npm run test:server && npm run test:web && npm run test:roundtrip",
     "prestart": "node scripts/build.mjs --if-needed"
   }
 }
