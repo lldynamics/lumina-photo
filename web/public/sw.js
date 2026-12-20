@@ -162,7 +162,7 @@ self.addEventListener('fetch', (event) => {
         } catch {
           return new Response('', { status: 503 });
         }
-        if (res.ok && !isHtml(res)) {
+        if (res.status === 200 && !isHtml(res)) {
           keepAlive(writeShell(req, res, true));
         }
         return res;
@@ -180,7 +180,7 @@ self.addEventListener('fetch', (event) => {
       readShell(req).then((cached) => {
         const fetched = fetch(req)
           .then((res) => {
-            if (res.ok && !isHtml(res)) {
+            if (res.status === 200 && !isHtml(res)) {
               keepAlive(writeShell(req, res));
             }
             return res;

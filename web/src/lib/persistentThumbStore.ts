@@ -7,7 +7,7 @@ export interface PersistedThumbRecord {
 }
 
 export interface PersistentThumbStore {
-  ensureScope?(scopeKey: string): Promise<void>;
+  ensureScope?(scopeKey: string): Promise<boolean | void>;
   getMany(scopeKey: string, ids: number[]): Promise<PersistedThumbRecord[]>;
   putMany(scopeKey: string, items: PersistedThumbRecord[]): Promise<void>;
   delete(scopeKey: string, id: number): Promise<void>;
@@ -34,7 +34,8 @@ const DB_NAME = 'lumina-thumb-cache-v1';
 const STORE_NAME = 'thumbs';
 const META_STORE_NAME = 'thumb_meta';
 const SCOPE_META_KEY = '__active_scope__';
-const DB_VERSION = 2;
+// Discard entries written before the server signalled whether a batch was public.
+const DB_VERSION = 3;
 const PRUNE_INTERVAL_WRITES = 256;
 const LRU_TOUCH_INTERVAL_MS = 60_000;
 
@@ -64,48 +65,42 @@ export function createIndexedDbThumbStore(opts?: {
   const maxEntries = opts?.maxEntries ?? (isConstrained ? 1000 : 2000);
 
   let dbPromise: Promise<IDBDatabase | null> | null = null;
-  let disabled = false;
+  let clearEpoch = 0;
   let writesSincePrune = 0;
   let pruning = false;
   const lastTouchByKey = new Map<string, number>();
 
   const openDb = (): Promise<IDBDatabase | null> => {
-    if (disabled) return Promise.resolve(null);
     if (dbPromise) return dbPromise;
-    dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-      try {
-        const req = indexedDB.open(DB_NAME, DB_VERSION);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (db.objectStoreNames.contains(STORE_NAME)) db.deleteObjectStore(STORE_NAME);
-          if (db.objectStoreNames.contains(META_STORE_NAME)) db.deleteObjectStore(META_STORE_NAME);
-          db.createObjectStore(STORE_NAME, { keyPath: 'storageKey' });
-          const metaStore = db.createObjectStore(META_STORE_NAME, { keyPath: 'storageKey' });
-          metaStore.createIndex('accessedAt', 'accessedAt', { unique: false });
+    let req: IDBOpenDBRequest;
+    try { req = indexedDB.open(DB_NAME, DB_VERSION); } catch { return Promise.resolve(null); }
+    const opening = new Promise<IDBDatabase | null>((resolve) => {
+      let blocked = false;
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (db.objectStoreNames.contains(STORE_NAME)) db.deleteObjectStore(STORE_NAME);
+        if (db.objectStoreNames.contains(META_STORE_NAME)) db.deleteObjectStore(META_STORE_NAME);
+        db.createObjectStore(STORE_NAME, { keyPath: 'storageKey' });
+        const metaStore = db.createObjectStore(META_STORE_NAME, { keyPath: 'storageKey' });
+        metaStore.createIndex('accessedAt', 'accessedAt', { unique: false });
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        if (blocked) { db.close(); return; }
+        db.onclose = db.onversionchange = () => {
+          db.close();
+          if (dbPromise === opening) dbPromise = null;
         };
-        req.onsuccess = () => {
-          const db = req.result;
-          db.onversionchange = () => {
-            db.close();
-            dbPromise = null;
-          };
-          resolve(db);
-        };
-        req.onerror = () => {
-          disabled = true;
-          dbPromise = null;
-          resolve(null);
-        };
-        req.onblocked = () => {
-          resolve(null);
-        };
-      } catch {
-        disabled = true;
-        dbPromise = null;
+        resolve(db);
+      };
+      req.onerror = req.onblocked = () => {
+        blocked = true;
+        if (dbPromise === opening) dbPromise = null;
         resolve(null);
-      }
+      };
     });
-    return dbPromise;
+    dbPromise = opening;
+    return opening;
   };
 
   const pruneIfNeeded = async (db: IDBDatabase): Promise<void> => {
@@ -192,23 +187,40 @@ export function createIndexedDbThumbStore(opts?: {
       const tx = db.transaction(META_STORE_NAME, 'readwrite');
       const metaStore = tx.objectStore(META_STORE_NAME);
       for (const h of stale) {
-        metaStore.put({ storageKey: h.storageKey, scopeKey, byteLength: h.byteLength, accessedAt: now } satisfies StoredThumbMetaRow);
+        const req = metaStore.get(h.storageKey);
+        req.onsuccess = () => {
+          const row = req.result as StoredThumbMetaRow | undefined;
+          if (row?.scopeKey === scopeKey) metaStore.put({ ...row, accessedAt: now });
+        };
       }
     } catch { /* best-effort LRU touch */ }
   };
 
+  let activeClear: Promise<void> | null = null;
+  const waitForClear = async (epoch: number): Promise<boolean> => {
+    while (activeClear) {
+      await activeClear;
+      if (epoch !== clearEpoch) return false;
+    }
+    return epoch === clearEpoch;
+  };
+
   return {
     async ensureScope(scopeKey) {
-      if (!scopeKey) return;
+      if (!scopeKey) return false;
+      const epoch = clearEpoch;
+      if (!(await waitForClear(epoch))) return false;
       const db = await openDb();
-      if (!db) return;
+      if (!db || !(await waitForClear(epoch))) return false;
       try {
+        let committed = false;
         await new Promise<void>((resolve) => {
           const tx = db.transaction([STORE_NAME, META_STORE_NAME], 'readwrite');
           const store = tx.objectStore(STORE_NAME);
           const metaStore = tx.objectStore(META_STORE_NAME);
           const getReq = store.get(SCOPE_META_KEY);
           getReq.onsuccess = () => {
+            if (epoch !== clearEpoch || activeClear) return;
             const existing = getReq.result as { scopeKey?: string } | undefined;
             if (existing?.scopeKey !== scopeKey) {
               store.clear();
@@ -217,19 +229,22 @@ export function createIndexedDbThumbStore(opts?: {
               store.put({ storageKey: SCOPE_META_KEY, scopeKey });
             }
           };
-          tx.oncomplete = () => resolve();
+          tx.oncomplete = () => { committed = epoch === clearEpoch && !activeClear; resolve(); };
           tx.onerror = () => resolve();
           tx.onabort = () => resolve();
         });
+        return committed;
       } catch {
-        // ignore scope check errors
+        return false;
       }
     },
 
     async getMany(scopeKey, ids) {
       if (!scopeKey || ids.length === 0) return [];
+      const epoch = clearEpoch;
+      if (!(await waitForClear(epoch))) return [];
       const db = await openDb();
-      if (!db) return [];
+      if (!db || !(await waitForClear(epoch))) return [];
       try {
         const hits: Array<{ storageKey: string; byteLength: number }> = [];
         const out = await new Promise<PersistedThumbRecord[]>((resolve) => {
@@ -251,6 +266,7 @@ export function createIndexedDbThumbStore(opts?: {
           tx.onerror = () => resolve(records);
           tx.onabort = () => resolve([]);
         });
+        if (epoch !== clearEpoch) return [];
         if (hits.length > 0) touchMetaKeys(db, scopeKey, hits);
         return out;
       } catch {
@@ -260,31 +276,37 @@ export function createIndexedDbThumbStore(opts?: {
 
     async putMany(scopeKey, items) {
       if (!scopeKey || items.length === 0) return;
+      const epoch = clearEpoch;
+      if (!(await waitForClear(epoch))) return;
       const db = await openDb();
-      if (!db) return;
+      if (!db || !(await waitForClear(epoch))) return;
       try {
         const now = Date.now();
         await new Promise<void>((resolve) => {
           const tx = db.transaction([STORE_NAME, META_STORE_NAME], 'readwrite');
           const store = tx.objectStore(STORE_NAME);
           const metaStore = tx.objectStore(META_STORE_NAME);
-          store.put({ storageKey: SCOPE_META_KEY, scopeKey });
-          for (const item of items) {
-            if (!item.bytes || item.bytes.byteLength === 0) continue;
-            const buf = toArrayBuffer(item.bytes);
-            const storageKey = makeStorageKey(scopeKey, item.id);
-            const row: StoredThumbRow = {
-              storageKey,
-              scopeKey,
-              id: item.id,
-              mtimeMs: item.mtimeMs,
-              bytes: buf,
-              byteLength: buf.byteLength,
-            };
-            store.put(row);
-            metaStore.put({ storageKey, scopeKey, byteLength: buf.byteLength, accessedAt: now } satisfies StoredThumbMetaRow);
-            lastTouchByKey.set(storageKey, now);
-          }
+          // A different tab may have switched account since this batch started.
+          const scope = store.get(SCOPE_META_KEY);
+          scope.onsuccess = () => {
+            if (clearEpoch !== epoch || scope.result?.scopeKey !== scopeKey) return;
+            for (const item of items) {
+              if (!item.bytes || item.bytes.byteLength === 0) continue;
+              const buf = toArrayBuffer(item.bytes);
+              const storageKey = makeStorageKey(scopeKey, item.id);
+              const row: StoredThumbRow = {
+                storageKey,
+                scopeKey,
+                id: item.id,
+                mtimeMs: item.mtimeMs,
+                bytes: buf,
+                byteLength: buf.byteLength,
+              };
+              store.put(row);
+              metaStore.put({ storageKey, scopeKey, byteLength: buf.byteLength, accessedAt: now } satisfies StoredThumbMetaRow);
+              lastTouchByKey.set(storageKey, now);
+            }
+          };
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
           tx.onabort = () => resolve();
@@ -301,8 +323,10 @@ export function createIndexedDbThumbStore(opts?: {
 
     async delete(scopeKey, id) {
       if (!scopeKey) return;
+      const epoch = clearEpoch;
+      if (!(await waitForClear(epoch))) return;
       const db = await openDb();
-      if (!db) return;
+      if (!db || !(await waitForClear(epoch))) return;
       try {
         const storageKey = makeStorageKey(scopeKey, id);
         lastTouchByKey.delete(storageKey);
@@ -320,21 +344,38 @@ export function createIndexedDbThumbStore(opts?: {
     },
 
     async clear() {
-      const db = await openDb();
-      if (!db) return;
+      clearEpoch += 1;
+      if (activeClear) {
+        await activeClear;
+        return;
+      }
+      const run = (async () => {
+        while (true) {
+          const targetEpoch = clearEpoch;
+          const db = await openDb();
+          if (!db) break;
+          try {
+            lastTouchByKey.clear();
+            await new Promise<void>((resolve) => {
+              const tx = db.transaction([STORE_NAME, META_STORE_NAME], 'readwrite');
+              tx.objectStore(STORE_NAME).clear();
+              tx.objectStore(META_STORE_NAME).clear();
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => resolve();
+              tx.onabort = () => resolve();
+            });
+            writesSincePrune = 0;
+          } catch {
+            // ignore clear errors
+          }
+          if (clearEpoch === targetEpoch) break;
+        }
+      })();
+      activeClear = run;
       try {
-        lastTouchByKey.clear();
-        await new Promise<void>((resolve) => {
-          const tx = db.transaction([STORE_NAME, META_STORE_NAME], 'readwrite');
-          tx.objectStore(STORE_NAME).clear();
-          tx.objectStore(META_STORE_NAME).clear();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        });
-        writesSincePrune = 0;
-      } catch {
-        // ignore clear errors
+        await run;
+      } finally {
+        if (activeClear === run) activeClear = null;
       }
     },
   };

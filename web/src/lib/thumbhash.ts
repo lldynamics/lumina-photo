@@ -3,6 +3,10 @@ import { thumbHashToDataURL } from 'thumbhash';
 const MAX_CACHE = 4000;
 const cache = new Map<string, string>();
 
+export function clearThumbHashCache(): void {
+  cache.clear();
+}
+
 export function decodeThumbHashUrl(base64Hash: string | null): string | null {
   if (!base64Hash) return null;
   const cached = cache.get(base64Hash);

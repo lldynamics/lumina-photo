@@ -1,5 +1,5 @@
 import { galleryFetch, sessionProof, transferDevice } from './gallerySession';
-import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary, type DecodedThumbBatchItem } from '../../../server/src/timelineBinary';
+import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary } from '../../../server/src/timelineBinary';
 import type {
   AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
   BackupSummaryResponse, BatchActionRequest, BatchActionResult, BatchDateRequest, ChunkedUploadInitResponse,
@@ -162,8 +162,12 @@ export const api = {
     decodeTimelineSkeletonBinary(await apiGetBinary(`/api/timeline/skeleton${appendQuery(filter, { groupBy: groupBy === 'day' ? 'day' : undefined })}`, signal)),
   getTimelineItemsByIds: (ids: number[], filter: MediaFilterParams, signal?: AbortSignal) =>
     apiGet<TimelineItemsResponse>(`/api/timeline/items${appendQuery(filter, { ids: ids.join(',') })}`, signal),
-  getSmallThumbBatch: async (ids: number[], signal?: AbortSignal): Promise<DecodedThumbBatchItem[]> =>
-    decodeThumbBatchBinary(await apiGetBinary(`/api/media/thumbs/sm-batch?ids=${ids.join(',')}`, signal)),
+  getSmallThumbBatch: async (ids: number[], signal?: AbortSignal) => {
+    const res = await galleryFetch(`/api/media/thumbs/sm-batch?ids=${ids.join(',')}`, { signal, credentials: 'same-origin' });
+    await ensureResponseOk(res);
+    const batch = decodeThumbBatchBinary(await res.arrayBuffer());
+    return Object.assign(batch, { persistAllowed: res.headers.get('X-Lumina-Persist-Allowed') === '1' });
+  },
   getBucketMedia: (bucket: string, filter: MediaFilterParams, signal?: AbortSignal, page: { offset?: number; cursor?: string; direction?: 'prev' | 'next' } = {}) =>
     apiGet<{ bucket: string; items: MediaItem[]; nextCursor: string | null }>(`/api/timeline/bucket/${encodeURIComponent(bucket)}${appendQuery(filter, page)}`, signal),
   getTimelineSelection: (filter: MediaFilterParams, range?: [string, string], signal?: AbortSignal, groupBy: 'month' | 'day' = 'month') =>

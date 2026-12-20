@@ -6,6 +6,7 @@ import {
   type PersistentThumbStore,
 } from './persistentThumbStore';
 import { getAdaptiveClientBudgets } from './timelineScheduler';
+import { clearThumbHashCache } from './thumbhash';
 
 export interface ThumbBatchRequestItem {
   id: number;
@@ -18,10 +19,14 @@ export interface ThumbCacheEntry {
   id: number;
   mtimeMs: number;
   objectUrl: string;
+  // Only alias the revision which caused this network fetch. File mtimes can also move backwards.
+  requestedMtimeMs?: number;
   byteLength: number;
   timelineIndex: number;
   lastAccessSeq: number;
 }
+
+type ThumbBatch = DecodedThumbBatchItem[] & { persistAllowed?: boolean };
 
 export interface ThumbCacheOptions {
   maxBytes?: number;
@@ -29,7 +34,7 @@ export interface ThumbCacheOptions {
   batchSize?: number;
   createObjectUrl?: (bytes: Uint8Array) => string;
   revokeObjectUrl?: (url: string) => void;
-  fetchBatch?: (ids: number[], signal?: AbortSignal) => Promise<DecodedThumbBatchItem[]>;
+  fetchBatch?: (ids: number[], signal?: AbortSignal) => Promise<ThumbBatch>;
   persistentStore?: PersistentThumbStore | null;
 }
 
@@ -57,10 +62,12 @@ export class SmallThumbCache {
   private readonly fetchBatch: (
     ids: number[],
     signal?: AbortSignal,
-  ) => Promise<DecodedThumbBatchItem[]>;
+  ) => Promise<ThumbBatch>;
   private readonly persistentStore: PersistentThumbStore | null;
   private scopeKey: string | null = null;
-  private persistenceAllowed = true;
+  private persistenceAllowed = false;
+  private needsScopeCheck = false;
+  private scopeEnsurePromise: Promise<boolean> | null = null;
 
   private entries = new Map<string, ThumbCacheEntry>();
   private idToKey = new Map<number, string>();
@@ -97,6 +104,35 @@ export class SmallThumbCache {
     this.persistentStore = opts.persistentStore ?? null;
   }
 
+  private triggerEnsureScope(activeScope: string): Promise<boolean> {
+    if (!this.persistentStore?.ensureScope) {
+      this.needsScopeCheck = false;
+      return Promise.resolve(true);
+    }
+    const myEpoch = this.epoch;
+    this.needsScopeCheck = false;
+    const p = this.persistentStore
+      .ensureScope(activeScope)
+      .then((ok) => {
+        const succeeded = ok !== false;
+        if (!succeeded && this.scopeKey === activeScope && this.epoch === myEpoch) {
+          this.needsScopeCheck = true;
+        }
+        return succeeded;
+      })
+      .catch(() => {
+        if (this.scopeKey === activeScope && this.epoch === myEpoch) {
+          this.needsScopeCheck = true;
+        }
+        return false;
+      })
+      .finally(() => {
+        if (this.scopeEnsurePromise === p) this.scopeEnsurePromise = null;
+      });
+    this.scopeEnsurePromise = p;
+    return p;
+  }
+
   /**
    * Binds persistent IndexedDB thumbnail storage to the active auth/library scope.
    * Switching to a different non-null scope or clearing auth immediately wipes persisted thumbnails.
@@ -105,14 +141,14 @@ export class SmallThumbCache {
     if (this.scopeKey === nextScopeKey) return;
     const hadScope = this.scopeKey !== null;
     this.scopeKey = nextScopeKey;
-    if (nextScopeKey === null) {
-      if (hadScope) void this.persistentStore?.clear();
-      return;
-    }
-    if (hadScope) {
-      void this.persistentStore?.clear().then(() => this.persistentStore?.ensureScope?.(nextScopeKey));
+    this.persistenceAllowed = false;
+    this.scopeEnsurePromise = null;
+    if (hadScope) void this.clearAll();
+    if (nextScopeKey) {
+      this.needsScopeCheck = true;
+      void this.triggerEnsureScope(nextScopeKey);
     } else {
-      void this.persistentStore?.ensureScope?.(nextScopeKey);
+      this.needsScopeCheck = false;
     }
   }
 
@@ -143,12 +179,11 @@ export class SmallThumbCache {
   }
 
   getObjectUrl(id: number, mtimeMs?: number): string | null {
-    const key =
-      mtimeMs !== undefined ? makeThumbKey(id, mtimeMs) : this.idToKey.get(id);
+    const key = this.idToKey.get(id);
     if (!key) return null;
     const entry = this.entries.get(key);
     if (!entry) return null;
-    if (mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) return null;
+    if (mtimeMs !== undefined && entry.mtimeMs !== mtimeMs && entry.requestedMtimeMs !== mtimeMs) return null;
     entry.lastAccessSeq = ++this.accessSeq;
     return entry.objectUrl;
   }
@@ -226,12 +261,13 @@ export class SmallThumbCache {
     mtimeMs: number,
     bytes: Uint8Array,
     timelineIndex: number,
-    opts?: { deferEvict?: boolean },
+    opts?: { deferEvict?: boolean; requestedMtimeMs?: number },
   ): string {
     const key = makeThumbKey(id, mtimeMs);
     const existing = this.entries.get(key);
     if (existing) {
       existing.timelineIndex = timelineIndex;
+      existing.requestedMtimeMs = opts?.requestedMtimeMs;
       existing.lastAccessSeq = ++this.accessSeq;
       return existing.objectUrl;
     }
@@ -247,6 +283,7 @@ export class SmallThumbCache {
       key,
       id,
       mtimeMs,
+      requestedMtimeMs: opts?.requestedMtimeMs,
       objectUrl,
       byteLength: bytes.byteLength,
       timelineIndex,
@@ -412,6 +449,9 @@ export class SmallThumbCache {
 
     const myEpoch = this.epoch;
     const activeScope = this.scopeKey;
+    const ensurePromise = activeScope && this.needsScopeCheck
+      ? this.triggerEnsureScope(activeScope)
+      : this.scopeEnsurePromise;
     const canReadPersist = Boolean(this.persistentStore && activeScope);
     const canWritePersist = Boolean(canReadPersist && this.persistenceAllowed && opts?.persist !== false);
 
@@ -463,10 +503,10 @@ export class SmallThumbCache {
               const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
               const requestedMtime = reqMtimeById.get(res.id);
               if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
-                this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true });
+                this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true, requestedMtimeMs: requestedMtime });
                 addedAny = true;
                 changedIds.push(res.id);
-                if (canWritePersist && activeScope === this.scopeKey) {
+                if (canWritePersist && decoded.persistAllowed !== false && activeScope === this.scopeKey) {
                   toPersist.push({ id: res.id, mtimeMs: res.mtimeMs, bytes: res.bytes });
                 }
               } else if (res.status === 'pending') {
@@ -484,7 +524,16 @@ export class SmallThumbCache {
               this.notifyIds(changedIds);
             }
             if (toPersist.length > 0 && this.persistenceAllowed && this.persistentStore && activeScope && activeScope === this.scopeKey && myEpoch === this.epoch) {
-              void this.persistentStore.putMany(activeScope, toPersist);
+              const write = () => {
+                if (this.persistenceAllowed && this.persistentStore && activeScope === this.scopeKey && myEpoch === this.epoch) {
+                  void this.persistentStore.putMany(activeScope, toPersist);
+                }
+              };
+              if (ensurePromise) {
+                void ensurePromise.then((ok) => { if (ok) write(); });
+              } else {
+                write();
+              }
             }
           })
           .catch(() => {
@@ -544,10 +593,12 @@ export class SmallThumbCache {
    * clears persistent IndexedDB thumbnail storage, and aborts in-flight requests
    * (used on logout, folder lock, or SSE access-changed).
    */
-  clearAll(): void {
+  async clearAll(): Promise<void> {
     this.epoch += 1;
     this.abortAllInFlight();
-    void this.persistentStore?.clear();
+    this.scopeEnsurePromise = null;
+    this.needsScopeCheck = true;
+    const clearing = this.persistentStore?.clear();
     const touchedIds = Array.from(this.listenersById.keys());
     const urlsToRevoke = Array.from(this.entries.values(), (entry) => entry.objectUrl);
     this.entries.clear();
@@ -555,6 +606,7 @@ export class SmallThumbCache {
     this.pendingById.clear();
     this.deniedById.clear();
     this.seenDirectUrls.clear();
+    clearThumbHashCache();
     this.totalBytes = 0;
     if (touchedIds.length > 0) {
       this.notifyIds(touchedIds);
@@ -562,6 +614,7 @@ export class SmallThumbCache {
     for (const url of urlsToRevoke) {
       this.safeRevokeUrl(url);
     }
+    await clearing;
   }
 }
 
