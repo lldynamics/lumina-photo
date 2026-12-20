@@ -192,6 +192,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
         drained?.leave()
       }
       var buffer = Data()
+      var discardingLine = false
       while true {
         guard let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty else {
           DispatchQueue.main.async {
@@ -203,7 +204,8 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
         while let newlineIndex = buffer.firstIndex(of: 0x0A) {
           let lineData = buffer.subdata(in: 0..<newlineIndex)
           buffer.removeSubrange(0...newlineIndex)
-          guard !lineData.isEmpty else { continue }
+          if discardingLine { discardingLine = false; continue }
+          guard !lineData.isEmpty, lineData.count <= 262_144 else { continue }
           if let msg = try? JSONDecoder().decode(TrayMessage.self, from: lineData) {
             DispatchQueue.main.async {
               guard let self, supervisor == nil || self.supervisorProcess === supervisor else { return }
@@ -212,6 +214,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
           }
         }
         if buffer.count > 262_144 {
+          discardingLine = true
           buffer.removeAll(keepingCapacity: false)
         }
       }
