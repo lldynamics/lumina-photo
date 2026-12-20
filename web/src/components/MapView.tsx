@@ -60,6 +60,9 @@ export const MapView: React.FC<{
   onBucketsLoaded, onContextMenuTile, onTotalCountChange,
 }) => {
   const [data, setData] = useState<LocationsSummaryResponse | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [clusterError, setClusterError] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(true);
   const [activeFilter, setActiveFilter] = useState<ActiveMapFilter | null>(null);
   const [hoveredPoint, setHoveredPoint] = useState<GpsPointCluster | null>(null);
@@ -71,7 +74,7 @@ export const MapView: React.FC<{
   const hasAutoFittedRef = useRef(false);
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const [viewportSize, setViewportSize] = useState({ width: 920, height: 420 });
-  const dragRef = useRef({ active: false, moved: false, startX: 0, startY: 0, origCenterWorldX: 0, origCenterWorldY: 0 });
+  const dragRef = useRef({ pointerId: -1, active: false, moved: false, startX: 0, startY: 0, origCenterWorldX: 0, origCenterWorldY: 0 });
   const pinchRef = useRef<{
     startDist: number;
     startZoom: number;
@@ -104,6 +107,7 @@ export const MapView: React.FC<{
   useEffect(() => {
     const ctrl = new AbortController();
     setLoading(true);
+    setLoadError(false);
     api.getLocations(ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return;
@@ -115,11 +119,11 @@ export const MapView: React.FC<{
           setZoom(fitted.zoom);
         }
       })
-      .catch(() => {})
+      .catch(() => { if (!ctrl.signal.aborted) setLoadError(true); })
       .finally(() => { if (!ctrl.signal.aborted) setLoading(false); });
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reloadToken]);
+  }, [reloadToken, retry]);
 
   useEffect(() => {
     if (!activeFilter && data) onTotalCountChange?.(data.totalWithLocation);
@@ -138,6 +142,7 @@ export const MapView: React.FC<{
 
   // Fetch zoom-adaptive viewport clusters so regions outside global top-500 are always visible and drillable.
   useEffect(() => {
+    setClusterError(false);
     if (!data || data.totalWithGps === 0) {
       setViewportClusters(null);
       return;
@@ -155,13 +160,13 @@ export const MapView: React.FC<{
         .then((res) => {
           if (!ctrl.signal.aborted) setViewportClusters(res);
         })
-        .catch(() => {});
+        .catch(() => { if (!ctrl.signal.aborted) { setViewportClusters(null); setClusterError(true); } });
     }, 180);
     return () => {
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [data, reloadToken, viewportBounds.minLat, viewportBounds.maxLat, viewportBounds.minLng, viewportBounds.maxLng, zoom]);
+  }, [data, reloadToken, retry, viewportBounds.minLat, viewportBounds.maxLat, viewportBounds.minLng, viewportBounds.maxLng, zoom]);
 
   const activePoints = viewportClusters?.points ?? data?.points ?? [];
   const maxPointCount = useMemo(
@@ -310,7 +315,7 @@ export const MapView: React.FC<{
               />
             </div>
             {onOpenMapSettings && (
-              <button type="button" onClick={onOpenMapSettings} title="配置自定义瓦片底图与偏好" className="p-1.5 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:border-emerald-400 text-zinc-500">
+              <button type="button" onClick={onOpenMapSettings} aria-label="配置自定义瓦片底图与偏好" title="配置自定义瓦片底图与偏好" className="p-1.5 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:border-emerald-400 text-zinc-500">
                 <Settings className="w-3.5 h-3.5" />
               </button>
             )}
@@ -374,21 +379,20 @@ export const MapView: React.FC<{
           onTouchEnd={(e) => { if (e.touches.length < 2) pinchRef.current = null; }}
           onTouchCancel={() => { pinchRef.current = null; }}
           onPointerDown={(e) => {
-            if (e.button !== 0 || pinchRef.current) return;
+            if (e.button !== 0 || pinchRef.current || dragRef.current.active || (e.target as Element).closest('button,a,input')) return;
+            e.currentTarget.setPointerCapture(e.pointerId);
             const cWorld = latLngToWorldPx(center.lat, center.lng, zoom);
-            dragRef.current = { active: true, moved: false, startX: e.clientX, startY: e.clientY, origCenterWorldX: cWorld.x, origCenterWorldY: cWorld.y };
+            dragRef.current = { pointerId: e.pointerId, active: true, moved: false, startX: e.clientX, startY: e.clientY, origCenterWorldX: cWorld.x, origCenterWorldY: cWorld.y };
           }}
           onPointerMove={(e) => {
-            if (!dragRef.current.active || pinchRef.current) return;
+            if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId || pinchRef.current) return;
             const dx = e.clientX - dragRef.current.startX;
             const dy = e.clientY - dragRef.current.startY;
             if (Math.hypot(dx, dy) > 4) dragRef.current.moved = true;
             const next = worldPxToLatLng(dragRef.current.origCenterWorldX - dx, dragRef.current.origCenterWorldY - dy, zoom);
             setCenter({ lat: clampLat(next.lat), lng: next.lng });
           }}
-          onPointerUp={() => { dragRef.current.active = false; }}
-          onPointerCancel={() => { dragRef.current.active = false; }}
-          onPointerLeave={() => { dragRef.current.active = false; }}
+          onLostPointerCapture={e => { if (e.pointerId === dragRef.current.pointerId) dragRef.current.active = false; }}
         >
           <svg width={viewportSize.width} height={viewportSize.height} className="absolute inset-0 pointer-events-none">
             {basemap === 'offline' && (
@@ -474,9 +478,9 @@ export const MapView: React.FC<{
 
           <div className="absolute bottom-3 right-3 z-20 flex items-center gap-1 bg-slate-900/85 border border-slate-700 rounded-xl p-1 text-xs text-white shadow-lg">
             <span className="px-1.5 text-[10px] text-slate-400 tabular-nums">Z{zoom.toFixed(1)}</span>
-            <button type="button" onClick={() => zoomAtPoint(-1)} className="p-1.5 rounded-lg hover:bg-slate-800" title="缩小"><ZoomOut className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={handleFitAll} className="p-1.5 rounded-lg hover:bg-slate-800" title="适配全部足迹"><RotateCcw className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={() => zoomAtPoint(1)} className="p-1.5 rounded-lg hover:bg-slate-800" title="放大"><ZoomIn className="w-3.5 h-3.5" /></button>
+            <button type="button" onClick={() => zoomAtPoint(-1)} className="p-1.5 rounded-lg hover:bg-slate-800" aria-label="缩小" title="缩小"><ZoomOut className="w-3.5 h-3.5" /></button>
+            <button type="button" onClick={handleFitAll} className="p-1.5 rounded-lg hover:bg-slate-800" aria-label="适配全部足迹" title="适配全部足迹"><RotateCcw className="w-3.5 h-3.5" /></button>
+            <button type="button" onClick={() => zoomAtPoint(1)} className="p-1.5 rounded-lg hover:bg-slate-800" aria-label="放大" title="放大"><ZoomIn className="w-3.5 h-3.5" /></button>
           </div>
 
           <div className="absolute bottom-3 left-3 z-20 px-2 py-0.5 rounded-lg bg-slate-950/75 text-[10px] text-slate-300 backdrop-blur-xs">
@@ -488,9 +492,13 @@ export const MapView: React.FC<{
         </div>
       </div>
 
+      {(loadError || clusterError) && <div role="alert" className="text-sm text-amber-700 py-3">
+        {loadError ? '地点数据加载失败，请检查网络。' : '当前范围加载失败，暂时显示全局足迹。'}
+        <button type="button" className="ml-2 underline" onClick={() => setRetry(n => n + 1)}>重试</button>
+      </div>}
       {loading ? (
         <div className="py-12 text-center text-xs text-zinc-400">正在统计足迹城市...</div>
-      ) : !data || data.cities.length === 0 ? (
+      ) : loadError && !data ? null : !data || data.cities.length === 0 ? (
         <EmptyState
           icon={<Compass className="w-10 h-10 mb-1" />}
           title="暂未检测到带有地点或 GPS 坐标的照片"
@@ -505,7 +513,7 @@ export const MapView: React.FC<{
             {data.cities.length > 5 && (
               <div className="relative w-48">
                 <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input value={citySearch} onChange={(e) => setCitySearch(e.target.value)} placeholder="快速筛选城市..." className="w-full pl-8 pr-2.5 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 outline-none focus:border-emerald-500" />
+                <input aria-label="筛选城市" value={citySearch} onChange={(e) => setCitySearch(e.target.value)} placeholder="快速筛选城市..." className="w-full pl-8 pr-2.5 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 outline-none focus:border-emerald-500" />
               </div>
             )}
           </div>

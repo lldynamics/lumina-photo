@@ -165,7 +165,9 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const imgKey = `${imgSrc}#${imgRetryKey}`;
   const [imageResult, setImageResult] = useState<{ key: string; status: 'loaded' | 'error' } | null>(null);
   // Discard the previous attempt even on A → B → A before B has finished loading.
-  if (imageResult && imageResult.key !== imgKey) setImageResult(null);
+  React.useLayoutEffect(() => {
+    setImageResult(previous => previous?.key === imgKey ? previous : null);
+  }, [imgKey]);
   const mainImgLoaded = imageResult?.key === imgKey && imageResult.status === 'loaded';
   const mainImgError = imageResult?.key === imgKey && imageResult.status === 'error';
   const [transcodeVideo, setTranscodeVideo] = useState(defaultVideoQuality !== 'original');
@@ -733,7 +735,8 @@ export const Lightbox: React.FC<LightboxProps> = ({
   };
 
   const endPanDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current.pointerId !== null) e.currentTarget.releasePointerCapture?.(dragRef.current.pointerId);
+    if (dragRef.current.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     dragRef.current.dragging = false;
     dragRef.current.pointerId = null;
   };
@@ -1197,13 +1200,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
           }}
           onPointerDown={(e) => {
             touchPointerRef.current = e.pointerType === 'touch';
-            if (cropModeOpen || scale <= 1 || e.button !== 0 || pinchRef.current) return;
+            if (dragRef.current.dragging || cropModeOpen || scale <= 1 || e.button !== 0 || pinchRef.current) return;
             if ((e.target as HTMLElement | null)?.closest('button, a, input, select, video')) return;
             e.currentTarget.setPointerCapture?.(e.pointerId);
             dragRef.current = { dragging: true, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
           }}
           onPointerMove={(e) => {
-            if (!dragRef.current.dragging || pinchRef.current) return;
+            if (!dragRef.current.dragging || e.pointerId !== dragRef.current.pointerId || pinchRef.current) return;
             const maxX = Math.max(0, ((scale - 1) * (stageRef.current?.clientWidth ?? window.innerWidth)) / 2);
             const maxY = Math.max(0, ((scale - 1) * (stageRef.current?.clientHeight ?? window.innerHeight)) / 2);
             setPan({
@@ -1212,7 +1215,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             });
           }}
           onPointerUp={endPanDrag}
-          onPointerCancel={endPanDrag}
+          onPointerCancel={endPanDrag} onLostPointerCapture={endPanDrag}
         >
           {!shareToken && !infoOpen && !cropModeOpen && dismissDragY < -14 && (
             <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-25 px-3.5 py-1.5 rounded-full bg-zinc-900/90 border border-white/15 text-xs font-medium text-white shadow-xl flex items-center gap-1.5 backdrop-blur-md">

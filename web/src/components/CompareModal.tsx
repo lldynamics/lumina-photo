@@ -145,7 +145,8 @@ export const CompareModal: React.FC<{
   };
 
   const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current.pointerId !== null) e.currentTarget.releasePointerCapture?.(dragRef.current.pointerId);
+    if (dragRef.current.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     dragRef.current.dragging = false; dragRef.current.pointerId = null; dragRef.current.itemId = null;
   };
 
@@ -251,12 +252,12 @@ export const CompareModal: React.FC<{
                   }
                 }}
                 onPointerDown={(e) => {
-                  if (paneState.scale <= 1 || e.button !== 0 || pinchRef.current || (e.target as HTMLElement | null)?.closest('button, a')) return;
+                  if (dragRef.current.dragging || paneState.scale <= 1 || e.button !== 0 || pinchRef.current || (e.target as HTMLElement | null)?.closest('button, a')) return;
                   e.currentTarget.setPointerCapture?.(e.pointerId);
                   dragRef.current = { dragging: true, pointerId: e.pointerId, itemId: item.id, startX: e.clientX, startY: e.clientY, origX: paneState.pan.x, origY: paneState.pan.y };
                 }}
                 onPointerMove={(e) => {
-                  if (!dragRef.current.dragging || pinchRef.current) return;
+                  if (!dragRef.current.dragging || e.pointerId !== dragRef.current.pointerId || pinchRef.current) return;
                   const bounds = getPaneBounds(item.id);
                   const rawPan = { x: dragRef.current.origX + (e.clientX - dragRef.current.startX), y: dragRef.current.origY + (e.clientY - dragRef.current.startY) };
                   if (syncPanZoom) setPan(clampPanOffset(rawPan, scale, bounds.width, bounds.height));
@@ -265,7 +266,7 @@ export const CompareModal: React.FC<{
                   }
                 }}
                 onPointerUp={endDrag}
-                onPointerCancel={endDrag}
+                onPointerCancel={endDrag} onLostPointerCapture={endDrag}
               >
                 <img
                   src={mediaThumbLgUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} draggable={false}

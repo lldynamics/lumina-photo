@@ -1,3 +1,4 @@
+import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera, ChartColumn, ChevronDown, ChevronRight, Clock, CopyCheck, Download, Film, Heart, HeartHandshake,
@@ -36,6 +37,7 @@ export const Sidebar: React.FC = () => {
     setDrawerOffsetX(0);
     nav.setMobileMenuOpen(false);
   };
+  const drawerRef = useModalFocus(nav.mobileMenuOpen, onCloseMobile);
   const [drawerOffsetX, setDrawerOffsetX] = useState(0);
   const drawerSwipeRef = useRef<{ x: number; y: number; axis: 'none' | 'horizontal' | 'vertical' } | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(() => TOOL_SECTIONS.includes(nav.section));
@@ -65,14 +67,11 @@ export const Sidebar: React.FC = () => {
       if (docked.matches) nav.setMobileMenuOpen(false);
     };
     syncDrawer();
-    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); nav.setMobileMenuOpen(false); } };
     docked.addEventListener('change', syncDrawer);
     const stopObserving = observeViewportChanges(syncDrawer);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
       docked.removeEventListener('change', syncDrawer);
       stopObserving();
-      window.removeEventListener('keydown', onKeyDown);
     };
   }, [nav.mobileMenuOpen, nav.setMobileMenuOpen]);
 
@@ -245,7 +244,7 @@ export const Sidebar: React.FC = () => {
       {nav.mobileMenuOpen && (
         <div className="md:hidden fixed inset-0 bg-black/50 backdrop-blur-xs" onClick={onCloseMobile} />
       )}
-      <div
+      <div ref={drawerRef} tabIndex={-1}
         className={`relative h-full max-w-full ${drawerOffsetX < 0 ? '' : 'transition-transform duration-150'}`}
         style={drawerOffsetX < 0 ? { transform: `translateX(${drawerOffsetX}px)` } : undefined}
         onTouchStart={(e) => {

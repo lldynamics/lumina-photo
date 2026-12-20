@@ -365,6 +365,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   }, [open, moveSheetOpen, handleClose, handleOrganizeKeep, handleSkip, handleTrash, handleFavoriteKeep, handleUndo]);
 
   const modalRef = useModalFocus(open);
+  const moveRef = useModalFocus(open && moveSheetOpen && Boolean(currentItem), () => setMoveSheetOpen(false));
   if (!open) return null;
 
   const swipeIntent = isDragging ? resolveTriageSwipe(dragOffset.x, dragOffset.y, 44, 52) : null;
@@ -605,7 +606,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
 
       {moveSheetOpen && currentItem && (
         <div className="fixed inset-0 z-55 safe-dialog bg-black/60 backdrop-blur-xs flex flex-col items-center justify-end sm:justify-center" onClick={() => setMoveSheetOpen(false)}>
-          <div
+          <div ref={moveRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="移入相册目录"
             onClick={(e) => e.stopPropagation()}
             style={moveSheetDragY > 0 ? { transform: `translateY(${moveSheetDragY}px)` } : undefined}
             className={`w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-zinc-900 border-t border-zinc-800 max-h-[min(85dvh,100%)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 ${moveSheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
@@ -619,7 +620,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               </div>
               <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-800">
                 <span className="text-sm font-semibold">移入相册目录并标记已整理</span>
-                <button type="button" onClick={() => setMoveSheetOpen(false)} className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-400">
+                <button type="button" aria-label="关闭移动面板" onClick={() => setMoveSheetOpen(false)} className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-400">
                   <X className="w-4 h-4" />
                 </button>
               </div>
