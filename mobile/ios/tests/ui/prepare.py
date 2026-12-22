@@ -28,6 +28,12 @@ for path in (dst / "ios").rglob("*"):
     if original != updated:
         path.write_text(updated)
 
+# Intercept the fixture-only synthetic.invalid origin inside this build.
+# Real cross-language traffic is covered separately by gallery-http.mjs.
+api = dst / "ios/GalleryAPI.swift"
+configuration = "let config = URLSessionConfiguration.ephemeral"
+assert api.read_text().count(configuration) == 1
+api.write_text(api.read_text().replace(configuration, configuration + "\n        config.protocolClasses = [FixtureRequests.self]"))
 app = dst / "ios/TransferView.swift"
 entry = "WindowGroup { GalleryRoot() }"
 assert app.read_text().count(entry) == 1

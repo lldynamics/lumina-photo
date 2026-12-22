@@ -15,6 +15,10 @@ enum GalleryHTTPFixture {
             return
         }
         let api = GalleryAPI(session: session)
+        if args[3] == "handoff" {
+            try await webHandoff(api)
+            return
+        }
         if let size = Int(args[3]) {
             try await timeline(api, size: size)
             return
@@ -47,7 +51,10 @@ enum GalleryHTTPFixture {
             precondition(favorites.count == 510 && favorites.allSatisfy { $0.id % 3 == 0 && $0.isFavorite })
             print("HTTP \(order.rawValue), legacy=\(legacy): both directions, first 256 and all 510 favorites passed")
         }
-        if !legacy { try await familyAndEdits(api) }
+        if !legacy {
+            try await familyAndEdits(api)
+            try await tripAndPicking(api)
+        }
         else {
             var admin = session
             admin.role = "admin"
@@ -56,6 +63,69 @@ enum GalleryHTTPFixture {
                 preconditionFailure("legacy server cannot preview trash")
             } catch RemovalFailure.incompatible {}
         }
+    }
+
+    static func webHandoff(_ api: GalleryAPI) async throws {
+        let exchange = try await api.readTriage()
+        guard let draft = exchange.draft, let revision = exchange.revision else { throw GalleryError.invalid }
+        precondition(exchange.removed == 2 && draft.ids.count == 598 && draft.marks == "kt")
+        let items = try await api.draftItems(draft.ids) { _, _ in }
+        var state = try draft.restore(items)
+        precondition(state.deck.current?.remote?.id == 598 && state.preferred == 0 && state.batchStart == 1)
+        precondition(state.deck.trashItems.compactMap { $0.remote?.id } == [599] && !state.deck.canUndo)
+        state.deck.decide(.favorite)
+        let position = TriagePosition(id: UUID(), title: "接续", deck: state.deck, excluded: state.excluded,
+                                      preferred: state.preferred, batchSize: state.batchSize, batchStart: state.batchStart,
+                                      review: state.review)
+        let edited = try TriageSnapshot(deck: state.deck, position: position)
+        let write = try await api.saveTriage(edited, replacing: revision)
+        precondition(write.summary?.count == 598 && write.summary?.viewed == 3)
+    }
+
+    static func tripAndPicking(_ api: GalleryAPI) async throws {
+        let catalog = try await api.wallCatalog(order: .capture, anchor: nil)
+        var trip = TripCriteria(seed: [])
+        trip.start = WallDate.date("2026-01-01")
+        trip.end = WallDate.date("2026-01-31")
+        trip.places = "西湖"
+        let media = try await api.complete(catalog, span: trip.span) { _, _ in }
+        precondition(media.count == 1529)
+        let preview = try trip.combine(local: [], remote: media)
+        precondition(preview.items.compactMap { $0.remote?.id } == [1,2])
+        let album = try TripDraft.FamilyRequest(name: "补全西湖", items: preview.items)
+        _ = try await api.mutate("family/from-trip", album)
+        let list = try await FamilyCatalog.list(api)
+        precondition(list.albums.contains { $0.name == "补全西湖" && $0.count == 2 })
+
+        let initial = try await api.readTriage()
+        precondition(initial.revision == nil && initial.draft == nil)
+        var deck = TriageDeck(items: media.prefix(600).map { GalleryItem(local: nil, remote: $0) })
+        deck.decide(.skip)
+        deck.decide(.trash)
+        deck.decide(.favorite)
+        let position = TriagePosition(id: UUID(), title: "仅本机", deck: deck, excluded: [], preferred: 2,
+                                      batchSize: 20, batchStart: 0, review: false)
+        let remote = try TriageSnapshot(deck: deck, position: position)
+        let written = try await api.saveTriage(remote, replacing: nil)
+        precondition(written.draft == nil && written.summary?.count == 600 && written.summary?.viewed == 3)
+        let summary = try await api.readTriage(summaryOnly: true)
+        precondition(summary.revision == written.revision && summary.draft == nil &&
+                     summary.summary?.count == 600 && summary.summary?.viewed == 3)
+        let next = try await api.readTriage()
+        guard let draft = next.draft, let revision = next.revision, revision == written.revision else {
+            throw GalleryError.invalid
+        }
+        let all = try await api.draftItems(draft.ids) { _, _ in }
+        let state = try draft.restore(all)
+        precondition(state.deck.items.count == 600 && state.deck.cursor == 3 && state.preferred == 2)
+        precondition(state.deck.trashItems.count == 1 && state.deck.favoriteItems.count == 1)
+        do {
+            _ = try await api.saveTriage(remote, replacing: nil)
+            preconditionFailure("stale handoff accepted")
+        } catch { precondition((error as NSError).code == 409) }
+        let deleted = try await api.saveTriage(nil, replacing: revision)
+        precondition(deleted.revision == nil)
+        print("HTTP trip: 1,529 dated originals, guarded family draft and 600-card NAS handoff, revision conflict and removal passed")
     }
 
     static func purge(_ api: GalleryAPI) async throws {

@@ -8,6 +8,7 @@ enum GalleryFixtures {
             try await GalleryHTTPFixture.run()
             return
         }
+        try await DraftFixtures.run()
         try await FourthRound.run()
         let a = String(repeating: "a", count: 64)
         let b = String(repeating: "b", count: 64)
@@ -563,6 +564,16 @@ enum GalleryFixtures {
         precondition(deck.finished && deck.trashItems.count == 1 && deck.favoriteItems.count == 1 && deck.keptCount == 2)
         precondition(deck.undo() == .keep && deck.remaining == 1 && deck.keptCount == 1)
         precondition(deck.undo() == .favorite && deck.favoriteItems.isEmpty)
+        deck.decide(.skip)
+        precondition(deck.skippedCount == 1 && deck.keptCount == 0 && deck.trashItems.count == 1)
+        precondition(deck.undo() == .skip && deck.skippedCount == 0)
+        deck.decide(.favorite)
+        deck.finishFavorites()
+        precondition(deck.favoriteItems.isEmpty && deck.trashItems.count == 1 && deck.undo() == nil)
+        deck.decide(.skip)
+        precondition(deck.finished && deck.undo() == .skip && !deck.canUndo)
+        deck.finishTrashReview()
+        precondition(deck.trashItems.isEmpty && !deck.canUndo)
         print("Phase upgrades passed: sm-batch codec, folder privacy unlock, QR origin parser, metadata/date/share payloads, extended adjustments and triage deck")
     }
 

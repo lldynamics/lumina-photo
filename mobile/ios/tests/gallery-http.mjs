@@ -17,10 +17,12 @@ const { ScanManager } = await import('../../../server/src/media/scanner.ts');
 const { rootIdentity } = await import('../../../server/src/media/libraryRoots.ts');
 const { exiftool } = await import('../../../server/src/media/metadata.ts');
 const { setRequestAuth } = await import('../../../server/src/routes/auth.ts');
+const { registerMobileLibrary } = await import('../../../server/src/routes/mobileLibrary.ts');
 const { registerFamilyAlbums } = await import('../../../server/src/routes/familyAlbums.ts');
 const { registerSearchConditions } = await import('../../../server/src/routes/searchConditions.ts');
 const { registerTimelineRoutes } = await import('../../../server/src/routes/timeline.ts');
 const { registerMediaRoutes } = await import('../../../server/src/routes/media.ts');
+const { newTriage, resolvePicks, pickAdvance, pickPending } = await import('../../../web/src/lib/triageDraft.ts');
 
 const root = await mkdtemp(join(tmpdir(), 'lumina-mobile-http-'));
 const cfg = createConfig({ dataDir: join(root, 'data'), adminPasscodeEnv: null });
@@ -29,6 +31,76 @@ const db = openDatabase(':memory:');
 initSchema(db);
 const scanner = new ScanManager(db, cfg);
 
+// Exercise both shipping codecs against the same temporary album. The web
+// picker only loads a small window. The other IDs are bound on the server.
+async function startWebHandoff(app) {
+  const url = '/api/mobile/pick-draft';
+  const selection = (await app.inject('/api/timeline/selection?picking=1')).json();
+  const {selectionRevision} = selection;
+  assert.ok(Number.isSafeInteger(selectionRevision));
+  const load = async ids => {
+    const response = await app.inject('/api/timeline/items?contentKey=1&selectionRevision=' + selectionRevision + '&ids=' + ids.join(','));
+    assert.equal(response.statusCode, 200);
+    return response.json().items;
+  };
+  const ids = selection.buckets.flatMap(b => b.ids).filter(id => id >= 2 && id <= 601).sort((a,b) => b-a);
+  const source = newTriage(ids, selectionRevision);
+  assert.deepEqual(source.ids, Array.from({ length: 600 }, (_,i) => 601 - i));
+  const { board } = await resolvePicks(source, load);
+  assert.equal(board.rows.size, 64);
+  // No row for #119 was loaded in the browser. Its replacement must be
+  // excluded before any NAS draft has been written. Roll back the fixture.
+  assert.equal(board.draft.versions[119], undefined);
+  db.exec("SAVEPOINT local_resume; UPDATE media SET indexed_file_revision='before-handoff' WHERE id=119");
+  try {
+    const local = await resolvePicks(board.draft, load, undefined, async (ids,versions) => {
+      const checked = await app.inject({method:'POST',url:'/api/timeline/check-items',payload:{ids,versions,selectionRevision}});
+      assert.equal(checked.statusCode, 200, checked.body);
+      return checked.json().removed;
+    });
+    assert.deepEqual(local.board.draft.ids, ids.filter(id => id !== 119));
+    assert.equal(local.removed, 1);
+    assert.equal((await load([119])).length, 0);
+    assert.equal((await app.inject(url)).json().revision, null);
+    console.log('Local draft: unseen replacement rejected before first handoff without saving any device progress');
+  } finally {
+    db.exec('ROLLBACK TO local_resume; RELEASE local_resume');
+  }
+  let draft = board.draft;
+  for (const mark of ['k','s','t']) draft = pickAdvance(draft, board.rows.get(draft.ids[draft.marks.length]), mark);
+  draft.preferred = 601;
+  draft.batchStart = 1;
+  const write = await app.inject({method: 'POST', url, payload: {revision:null, draft, summary:true}});
+  assert.equal(write.statusCode, 200, write.body);
+  const saved = write.json();
+  assert.deepEqual(saved.summary, {count:600, viewed:3});
+  // Replace a seen and an unseen original before the phone resumes.
+  db.exec("UPDATE media SET indexed_file_revision='replacement' WHERE id IN (600,119)");
+  return async () => {
+    const response = await app.inject(url);
+    assert.equal(response.statusCode, 200);
+    const latest = response.json();
+    assert.notEqual(latest.revision, saved.revision);
+    const restored = await resolvePicks(latest.draft, load, undefined, undefined, true);
+    assert.equal(restored.removed, 0);
+    const back = restored.board.draft;
+    assert.deepEqual(back.ids, source.ids.filter(id => id !== 600 && id !== 119));
+    assert.equal(back.marks, 'ktf');
+    assert.equal(back.ids[back.marks.length], 597);
+    assert.equal(back.preferred, 601);
+    assert.equal(back.batchStart, 1);
+    assert.equal(back.batchSize, 20);
+    assert.deepEqual(pickPending(restored.board,'t').map(row => row.id), [599]);
+    assert.deepEqual(pickPending(restored.board,'f').map(row => row.id), [598]);
+    const stale = await app.inject({method:'POST', url, payload:{revision:saved.revision, draft:null}});
+    assert.equal(stale.statusCode, 409);
+    const clear = await app.inject({method:'POST', url, payload:{revision:latest.revision, draft:null}});
+    assert.equal(clear.statusCode, 200);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media WHERE id IN (598,599) AND (deleted_at IS NOT NULL OR is_favorite)').get().n, 0);
+    console.log('Web → Swift → Web: 600 originals, seen and unseen replacements, position, preference, pending edits, conflict and cleanup passed');
+  };
+}
+
 async function run(mode, timeline = db) {
   const app = require('fastify')();
   app.addHook('onRequest', async (req, reply) => {
@@ -36,7 +108,7 @@ async function run(mode, timeline = db) {
     if (mode === 'legacy' && path === '/api/timeline/wall') return reply.code(404).send({});
     const purge = mode === 'purge' && ['/api/media/purge/preview', '/api/media/purge'].includes(path);
     if (!purge && !path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
-        !['/api/mobile/search-conditions', '/api/media/batch', '/api/media/batch-date'].includes(path)) {
+        !['/api/mobile/search-conditions', '/api/mobile/pick-draft', '/api/media/batch', '/api/media/batch-date'].includes(path)) {
       return reply.code(404).send({});
     }
     setRequestAuth(req, {
@@ -45,8 +117,9 @@ async function run(mode, timeline = db) {
     });
   });
   registerTimelineRoutes(app, timeline);
-  if (mode === 'current' || mode === 'purge') {
+  if (mode === 'current' || mode === 'purge' || mode === 'handoff') {
     registerSearchConditions(app, db);
+    registerMobileLibrary(app, db, cfg.dataDir);
     registerFamilyAlbums(app, db);
     registerMediaRoutes(app, cfg, db, scanner);
   }
@@ -59,10 +132,12 @@ async function run(mode, timeline = db) {
       await post('/api/family', { name: '旅行' });
       await post('/api/family/1/items', { ids: [1, 2, 3] });
     }
+    const verify = mode === 'handoff' ? await startWebHandoff(app) : null;
     const origin = await app.listen({ host: '127.0.0.1', port: 0 });
     const client = spawn(process.argv[2], ['--loopback-fixture', origin, mode], { stdio: 'inherit' });
     const [code] = await once(client, 'exit');
     assert.equal(code, 0, 'Swift client failed in ' + mode + ' mode');
+    if (verify) await verify();
   } finally {
     await app.close();
   }
@@ -89,6 +164,9 @@ try {
   for (const n of [1, 1, 2, 2, 3]) face.run(n);
   await run('legacy');
   await run('current');
+  await run('handoff');
+  assert.equal(db.prepare('SELECT count(*) n FROM pick_drafts').get().n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM family_albums WHERE name='补全西湖'").get().n, 1);
   assert.equal(db.prepare('SELECT count(*) n FROM media WHERE rating=4').get().n, 513);
   assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL').get().n, 1530);
   assert.equal(db.prepare('SELECT count(*) n FROM album_media').get().n, 0);

@@ -9,10 +9,20 @@ final class GalleryUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN",argument]
+        app.launchEnvironment["LUMINA_FIXTURE_SCOPE"] = UUID().uuidString
         app.launch()
         defer { app.terminate() }
         try verifyIsolated(app)
         try perform(app)
+    }
+
+    // Only use this in the synthetic gallery. Keep the app content in the
+    // test bundle for visual review on a phone and at large Dynamic Type.
+    @MainActor private func captureFixture(_ title: String, in app: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = title
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     @MainActor private func tap(_ item: XCUIElement, _ app: XCUIApplication) {
@@ -21,6 +31,42 @@ final class GalleryUITests: XCTestCase {
             return XCTFail("Missing \(item)")
         }
         item.tap()
+    }
+
+    // A SwiftUI List only exposes its loaded rows to XCTest. On an iPad at
+    // the largest accessibility size the footer may also cover the next row.
+    @MainActor private func reveal(_ item: XCUIElement, _ app: XCUIApplication, towardTop: Bool = false,
+                                   above footer: XCUIElement? = nil) {
+        for _ in 0..<5 {
+            if item.exists && (item.isHittable || !item.isEnabled) {
+                if let footer {
+                    if item.frame.midY < footer.frame.minY { return }
+                } else { return }
+            }
+            if towardTop { app.swipeDown(velocity: .slow) }
+            else { app.swipeUp(velocity: .slow) }
+        }
+        XCTAssertTrue(item.waitForExistence(timeout: 3), String(app.debugDescription.prefix(6000)))
+        if let footer { XCTAssertLessThan(item.frame.midY, footer.frame.minY) }
+    }
+
+    // SwiftUI exposes the entire labeled row as a switch. In a List its
+    // center is the label, while the actual switch is at the trailing edge.
+    @MainActor private func enableSync(_ app: XCUIApplication) {
+        let toggle = app.switches["triage.sync"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 7))
+        XCTAssertEqual(toggle.value as? String, "0")
+        XCTAssertFalse(app.buttons["triage.pull"].exists)
+        let control = toggle.switches.firstMatch
+        if control.exists {
+            control.tap()
+        } else {
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
+                .withOffset(CGVector(dx: -min(36, toggle.frame.width / 2), dy: 0)).tap()
+        }
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1'"), object: toggle)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
+        XCTAssertEqual(toggle.value as? String, "1")
     }
 
     @MainActor private func expect(_ item: XCUIElement, label: String) {
@@ -117,8 +163,212 @@ final class GalleryUITests: XCTestCase {
             let selected = app.buttons["gallery.selectionMenu"].firstMatch
             XCTAssertTrue(selected.waitForExistence(timeout: 7))
             XCTAssertEqual(selected.label.replacingOccurrences(of: ",", with: ""), "已选 1480")
+            tap(selected, app)
+            tap(app.buttons["bulk.triage"], app)
+            let countInDeck = app.staticTexts["triage.counter"]
+            XCTAssertTrue(countInDeck.waitForExistence(timeout: 7))
+            XCTAssertEqual(countInDeck.label.replacingOccurrences(of: ",", with: ""), "1 / 1480")
+            tap(app.buttons["关闭"].firstMatch, app)
             tap(app.buttons["gallery.select"].firstMatch, app)
             XCTAssertFalse(accept.exists)
+        }
+    }
+
+    @MainActor func testTriageSkipSwipesAndFinalReview() throws {
+        try run("-Triage") { app in
+            let card = app.descendants(matching: .any)["triage.card"].firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 7))
+            tap(app.buttons["跳过"], app)
+            expect(card, label: "第 2 项，照片")
+            tap(app.buttons["撤销"], app)
+            expect(card, label: "第 1 项，照片")
+            card.swipeLeft()
+            expect(card, label: "第 2 项，照片")
+            card.swipeUp()
+            expect(card, label: "第 3 项，照片")
+            card.swipeRight()
+            expect(card, label: "第 4 项，照片")
+            tap(app.buttons["跳过"], app)
+            XCTAssertTrue(app.buttons["应用 1 项收藏"].waitForExistence(timeout: 6))
+            tap(app.buttons["撤销上一步"], app)
+            expect(card, label: "第 4 项，照片")
+            tap(app.buttons["待删"], app)
+            let scope = app.buttons["triage.reviewScope"]
+            expect(scope, label: "复核删除范围（2 项）")
+            tap(app.buttons["triage.review.n:1"], app)
+            expect(scope, label: "复核删除范围（1 项）")
+            tap(app.buttons["triage.review.n:4"], app)
+            XCTAssertFalse(scope.isEnabled)
+            tap(app.buttons["关闭"], app)
+            XCTAssertTrue(app.buttons["放弃并关闭"].waitForExistence(timeout: 5))
+        }
+    }
+
+    @MainActor func testTriageResumeWithPreferredAndBatchBoundary() throws {
+        try run("-TriageResume") { app in
+            tap(app.buttons["进入挑片"], app)
+            let card = app.descendants(matching: .any)["triage.card"].firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 7))
+            tap(app.buttons["triage.preferred"], app)
+            expect(app.buttons["triage.preferred"], label: "取消首选")
+            tap(app.buttons["跳过"], app)
+            tap(app.buttons["待删"], app)
+            tap(app.buttons["关闭"], app)
+            tap(app.buttons["保存进度并关闭"], app)
+            XCTAssertTrue(app.buttons["进入挑片"].waitForExistence(timeout: 7))
+            app.terminate()
+            app.launch()
+            tap(app.buttons["进入挑片"], app)
+            tap(app.buttons["triage.resume"], app)
+            expect(card, label: "第 3 项，照片")
+            for _ in 3...20 { tap(app.buttons["跳过"], app) }
+            XCTAssertTrue(app.buttons["triage.nextBatch"].waitForExistence(timeout: 7))
+            XCTAssertTrue(app.staticTexts["sample-1.jpg"].exists)
+            captureFixture("picks-batch", in: app)
+            reveal(app.buttons["triage.reviewScope"], app)
+            expect(app.buttons["triage.reviewScope"], label: "复核删除范围（1 项）")
+            reveal(app.buttons["triage.nextBatch"], app, towardTop: true)
+            tap(app.buttons["triage.nextBatch"], app)
+            expect(card, label: "第 21 项，照片")
+        }
+    }
+
+    @MainActor func testTriageHandoffRequiresOptIn() throws {
+        try run("-TriageResume") { app in
+            tap(app.buttons["进入挑片"], app)
+            tap(app.buttons["triage.options"], app)
+            tap(app.buttons["跨设备接续"], app)
+            enableSync(app)
+            let pull = app.buttons["triage.pull"]
+            reveal(pull, app)
+            captureFixture("picks-sync", in: app)
+            tap(pull, app)
+            tap(app.buttons["确认接续"], app)
+            let card = app.descendants(matching: .any)["triage.card"].firstMatch
+            expect(card, label: "第 4 项，照片")
+            tap(app.buttons["triage.options"], app)
+            tap(app.buttons["查看结果"], app)
+            XCTAssertTrue(app.staticTexts["sample-1.jpg"].waitForExistence(timeout: 7))
+            reveal(app.buttons["应用 1 项收藏"], app)
+            XCTAssertTrue(app.buttons["应用 1 项收藏"].exists)
+            reveal(app.buttons["triage.reviewScope"], app)
+            expect(app.buttons["triage.reviewScope"], label: "复核删除范围（1 项）")
+        }
+    }
+
+    @MainActor func testCancelPickChecksPreservesLocalProgress() throws {
+        try run("-SlowDraft") { app in
+            tap(app.buttons["进入挑片"], app)
+            tap(app.buttons["跳过"], app)
+            tap(app.buttons["关闭"], app)
+            tap(app.buttons["进入挑片"], app)
+            tap(app.buttons["triage.resume"], app)
+            tap(app.buttons["triage.stopResume"], app)
+            XCTAssertTrue(app.buttons["triage.resume"].waitForExistence(timeout: 7))
+            tap(app.buttons["triage.options"], app)
+            tap(app.buttons["跨设备接续"], app)
+            enableSync(app)
+            let pull = app.buttons["triage.pull"]
+            reveal(pull, app)
+            tap(pull, app)
+            tap(app.buttons["确认接续"], app)
+            tap(app.buttons["triage.stopRead"], app)
+            XCTAssertTrue(app.staticTexts["已停止读取，保留本机进度。"].waitForExistence(timeout: 7))
+            tap(app.buttons["完成"], app)
+            XCTAssertTrue(app.buttons["triage.resume"].waitForExistence(timeout: 7))
+            expect(app.descendants(matching: .any)["triage.resumeProgress"].firstMatch, label: "已浏览 1 / 24")
+        }
+    }
+
+    @MainActor func testEmptyFilterStillOffersHandoff() throws {
+        try run("-EmptyHandoff") { app in
+            tap(app.buttons["gallery.pickProgress"], app)
+            tap(app.buttons["跨设备接续"], app)
+            let toggle = app.switches["triage.sync"].firstMatch
+            XCTAssertTrue(toggle.waitForExistence(timeout: 7))
+            XCTAssertEqual(toggle.value as? String, "0")
+            XCTAssertFalse(app.buttons["triage.pull"].exists)
+        }
+    }
+
+    @MainActor func testTripExcerpt() throws {
+        try run("-TripExcerpt") { app in
+            tap(app.buttons["trip.excerpt"], app)
+            let places = app.textFields["trip.places"]
+            XCTAssertTrue(places.waitForExistence(timeout: 7))
+            XCTAssertEqual(places.value as? String, "北京")
+            captureFixture("trip-range", in: app)
+            reveal(app.buttons["trip.search"], app)
+            tap(app.buttons["trip.search"], app)
+            let save = app.buttons["trip.save"].firstMatch
+            XCTAssertTrue(save.waitForExistence(timeout: 7))
+            reveal(save, app)
+            tap(save, app)
+            expect(save, label: "草稿已保存在本机")
+        }
+    }
+
+    @MainActor func testTripDraftSearchSaveAndReopen() throws {
+        try run("-Trip") { app in
+            tap(app.buttons["trip.new"], app)
+            XCTAssertTrue(app.textFields["trip.places"].waitForExistence(timeout: 7))
+            reveal(app.buttons["trip.search"], app)
+            tap(app.buttons["trip.search"], app)
+            let save = app.buttons["trip.save"].firstMatch
+            XCTAssertTrue(save.waitForExistence(timeout: 7))
+            reveal(save, app)
+            tap(save, app)
+            expect(save, label: "草稿已保存在本机")
+            tap(app.buttons["关闭"], app)
+            tap(app.buttons["trip.resume"], app)
+            XCTAssertTrue(save.waitForExistence(timeout: 7))
+            expect(save, label: "草稿已保存在本机")
+            captureFixture("trip-review", in: app)
+            reveal(app.buttons["创建家庭相册…"], app)
+            tap(app.buttons["创建家庭相册…"], app)
+            tap(app.buttons["创建相册（2 项）"], app)
+            XCTAssertTrue(app.buttons["邀请家人并共同选片"].waitForExistence(timeout: 7))
+        }
+    }
+
+    @MainActor func testSampleRestoreLimitReportAndFailures() throws {
+        try run("-SampleRestore") { app in
+            let start = app.buttons["sample.start"]
+            XCTAssertTrue(start.waitForExistence(timeout: 7))
+            XCTAssertFalse(start.isEnabled)
+            let footer = app.staticTexts["sample.chosen"]
+            XCTAssertTrue(footer.waitForExistence(timeout: 5))
+            for i in 1...5 {
+                let row = app.buttons["sample.row.r\(i)"]
+                reveal(row, app, above: footer)
+                tap(row, app)
+                XCTAssertTrue(row.isSelected)
+                XCTAssertTrue(footer.label.contains("已选 \(i) / 5"))
+            }
+            let sixth = app.buttons["sample.row.r6"]
+            reveal(sixth, app, above: footer)
+            XCTAssertTrue(sixth.waitForExistence(timeout: 7))
+            XCTAssertFalse(sixth.isEnabled)
+            tap(start,app)
+            let report = app.staticTexts["sample.summary"]
+            XCTAssertTrue(report.waitForExistence(timeout: 7))
+            expect(report, label: "通过 4 项 · 失败 1 项 · 未完成 0 项")
+            captureFixture("sample-readback", in: app)
+            let reason = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '独立副本缺失'")).firstMatch
+            reveal(reason, app)
+            XCTAssertTrue(reason.exists)
+        }
+    }
+
+    @MainActor func testSampleCancellationNamesIncompleteItems() throws {
+        try run("-SampleCancel") { app in
+            let row = app.buttons["sample.row.r1"]
+            reveal(row, app)
+            tap(row, app)
+            tap(app.buttons["sample.start"], app)
+            tap(app.buttons["停止抽样"], app)
+            expect(app.staticTexts["sample.summary"], label: "通过 0 项 · 失败 0 项 · 未完成 1 项")
+            XCTAssertTrue(app.staticTexts["未完成 · 测试 · 合成样本 1 · 已停止抽样"].waitForExistence(timeout: 7))
         }
     }
 
