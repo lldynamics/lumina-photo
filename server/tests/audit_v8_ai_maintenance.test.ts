@@ -168,8 +168,8 @@ test('semantic queries do not cancel a scheduled quiet-hours run', async t => {
 });
 
 async function waitForTask(ai: AiManager, key: 'face' | 'ocr' | 'clip') {
-  const end = Date.now() + 8000;
-  while (ai.getStatus().tasks[key].running && Date.now()<end) {
+  const end = performance.now() + 8000;
+  while (ai.getStatus().tasks[key].running && performance.now()<end) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(ai.getStatus().tasks[key].running,false);
@@ -207,7 +207,13 @@ for (const batchSize of [1, 40]) test('resuming a paused face batch groups persi
     assert.equal(status.pendingClustering,1);
     assert.equal(next.getStatus([]).tasks.face.pendingClustering,0);
     if (batchSize === 1) await next.startTask('face');
-    else assert.ok((await next.queueAutoIndexForNewMedia(new Date(2026,1,2,1))).includes('face'));
+    else {
+      // Both the scheduler and the worker check quiet hours, including mid-batch.
+      // Keep Date in that window without freezing the real timeout above.
+      const resumeTime = new Date(2026,1,2,1);
+      t.mock.timers.enable({ apis: ['Date'], now: resumeTime.getTime() });
+      assert.ok((await next.queueAutoIndexForNewMedia(resumeTime)).includes('face'));
+    }
     await waitForTask(next,'face');
     assert.equal(calls,1);
     assert.equal(next.getStatus().tasks.face.pending,0);
