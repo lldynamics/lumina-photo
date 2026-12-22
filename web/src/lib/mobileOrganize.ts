@@ -66,7 +66,21 @@ export function resolveRecentFolders(
   return out;
 }
 
-export type TriageSwipeIntent = 'organize' | 'skip' | 'trash' | null;
+// The first request can move an original on disk. A lost response to the
+// second must never invite a retry of that move or count an unconfirmed mark.
+export async function moveAndMarkOrganized(
+  move: () => Promise<void>,
+  mark: () => Promise<{ affected: number }>,
+): Promise<'organized' | 'unconfirmed'> {
+  await move();
+  try {
+    return (await mark()).affected === 1 ? 'organized' : 'unconfirmed';
+  } catch {
+    return 'unconfirmed';
+  }
+}
+
+export type TriageSwipeIntent = 'organize' | 'favorite' | 'pending' | null;
 
 export function resolveTriageSwipe(
   dx: number,
@@ -77,15 +91,26 @@ export function resolveTriageSwipe(
   const absX = Math.abs(dx);
   const absY = Math.abs(dy);
   if (dy <= -thresholdY && absY > absX * 1.15) {
-    return 'trash';
+    return 'favorite';
   }
   if (dx >= thresholdX && absX > absY * 1.15) {
     return 'organize';
   }
   if (dx <= -thresholdX && absX > absY * 1.15) {
-    return 'skip';
+    return 'pending';
   }
   return null;
+}
+
+export function triageKeyIntent(key: string): TriageSwipeIntent | 'skip' | 'undo' {
+  switch (key.toLowerCase()) {
+    case 'arrowright': return 'organize';
+    case 'arrowup': case 'f': return 'favorite';
+    case 'arrowleft': case 'x': case 'delete': return 'pending';
+    case 's': return 'skip';
+    case 'z': return 'undo';
+    default: return null;
+  }
 }
 
 export function isDoubleTap(

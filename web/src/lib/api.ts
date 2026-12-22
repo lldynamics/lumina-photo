@@ -1,7 +1,8 @@
+import type { ReviewedVersion } from './trashReview';
 import { galleryFetch, sessionProof, transferDevice } from './gallerySession';
 import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary } from '../../../shared/timelineBinary';
 import type {
-  AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
+  TriageExchange, TriageSnapshot, AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
   BackupSummaryResponse, BatchActionRequest, BatchActionResult, BatchDateRequest, ChunkedUploadInitResponse,
   ClearCacheResult, ClearCacheTarget, ClientDuplicateCheckRequest, ClientDuplicateCheckResponse,
   DirBrowseResponse, DuplicateGroup, DuplicateReview, ExportRequest, FamilyUser, FolderPrivacyListResponse, FolderPrivacyRuleItem,
@@ -158,12 +159,26 @@ export const api = {
   scanLibrary: (id: number, forcePrune = false) => apiPost<{ ok: boolean }>(`/api/libraries/${id}/scan${forcePrune ? '?forcePrune=1' : ''}`),
   scanAll: () => apiPost<{ ok: boolean }>('/api/libraries/scan-all'),
 
+  getTriageProgress: (signal?: AbortSignal, summary = false) =>
+    apiGet<TriageExchange>('/api/mobile/pick-draft' + (summary ? '?summary=1' : ''), signal),
+  saveTriageProgress: (draft: TriageSnapshot | null, revision: string | null, signal?: AbortSignal) =>
+    apiPost<TriageExchange>('/api/mobile/pick-draft', { revision, draft, summary:true }, signal),
   getTimelineBuckets: (filter: MediaFilterParams, signal?: AbortSignal) =>
     apiGet<TimelineBucketsResponse>(`/api/timeline/buckets${buildFilterQuery(filter)}`, signal),
   getTimelineSkeleton: async (filter: MediaFilterParams, signal?: AbortSignal, groupBy: 'month' | 'day' = 'month'): Promise<TimelineSkeletonData> =>
     decodeTimelineSkeletonBinary(await apiGetBinary(`/api/timeline/skeleton${appendQuery(filter, { groupBy: groupBy === 'day' ? 'day' : undefined })}`, signal)),
-  getTimelineItemsByIds: (ids: number[], filter: MediaFilterParams, signal?: AbortSignal) =>
-    apiGet<TimelineItemsResponse>(`/api/timeline/items${appendQuery(filter, { ids: ids.join(',') })}`, signal),
+  checkTimelineItems: async (ids: number[], versions: Record<string,string>, signal?: AbortSignal, selectionRevision?: number) => {
+    try {
+      const result = await apiPost<{removed:number[]}>('/api/timeline/check-items', { ids, versions, selectionRevision }, signal);
+      if (!Array.isArray(result?.removed)) throw new Error('无法核对挑片范围，请重试');
+      return result.removed;
+    } catch (error) {
+      if (error instanceof ApiHttpError && error.status === 404) return undefined;
+      throw error;
+    }
+  },
+  getTimelineItemsByIds: (ids: number[], filter: MediaFilterParams, signal?: AbortSignal, contentKey?: '1' | 'verify', selectionRevision?: number) =>
+    apiGet<TimelineItemsResponse>(`/api/timeline/items${appendQuery(filter, { ids: ids.join(','), contentKey, selectionRevision })}`, signal),
   getSmallThumbBatch: async (ids: number[], signal?: AbortSignal) => {
     const res = await galleryFetch(`/api/media/thumbs/sm-batch?ids=${ids.join(',')}`, { signal, credentials: 'same-origin' });
     await ensureResponseOk(res);
@@ -172,6 +187,9 @@ export const api = {
   },
   getBucketMedia: (bucket: string, filter: MediaFilterParams, signal?: AbortSignal, page: { offset?: number; cursor?: string; direction?: 'prev' | 'next' } = {}) =>
     apiGet<{ bucket: string; items: MediaItem[]; nextCursor: string | null }>(`/api/timeline/bucket/${encodeURIComponent(bucket)}${appendQuery(filter, page)}`, signal),
+  getPickSelection: (filter: MediaFilterParams, signal?: AbortSignal) =>
+    apiGet<{ buckets: Array<{ bucket: string; ids: number[] }>; selectionRevision?: number }>(
+      `/api/timeline/selection${appendQuery(filter, { picking: 1 })}`, signal),
   getTimelineSelection: (filter: MediaFilterParams, range?: [string, string], signal?: AbortSignal, groupBy: 'month' | 'day' = 'month') =>
     apiGet<{ buckets: Array<{ bucket: string; ids: number[] }> }>(`/api/timeline/selection${appendQuery(filter, { groupBy, firstBucket: range?.[0], lastBucket: range?.[1] })}`, signal),
   getDuplicates: (signal?: AbortSignal) => apiGet<{ groups: DuplicateGroup[] }>('/api/timeline/duplicates', signal),
@@ -196,6 +214,10 @@ export const api = {
   updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}`, patch),
   batchMedia: (req: BatchActionRequest) => apiPost<BatchActionResult>('/api/media/batch',
     req.action === 'restore' || req.action === 'trash' ? req : { requireAll: true, ...req }),
+  trashChecked: (expected: ReviewedVersion[], keeper?: ReviewedVersion) =>
+    apiPost<BatchActionResult>('/api/media/batch', {
+      action: keeper ? 'trashCompared' : 'trashChecked', mediaIds: expected.map(item => item.id), expected, keeper,
+    }),
   trashDuplicates: (mediaIds: number[], groups: DuplicateReview[]) =>
     apiPost<BatchActionResult>('/api/media/batch', { action:'trashDuplicates', mediaIds, groups }),
   undoTrash: (receipt: NonNullable<BatchActionResult['trashUndo']>) =>
@@ -221,6 +243,8 @@ export const api = {
   getAlbums: (signal?: AbortSignal) => apiGet<{ albums: AlbumNode[] }>('/api/albums', signal),
   createAlbum: (name: string, parentId?: number | null, description?: string) =>
     apiPost<{ id: number; albums: AlbumNode[] }>('/api/albums', { name, parentId, description }),
+  createAlbumFromSelection: (name: string, mediaIds: number[]) =>
+    apiPost<{ id: number; addedCount: number; albums: AlbumNode[] }>('/api/albums', { name, mediaIds }),
   updateAlbum: (id: number, patch: { name?: string; parentId?: number | null; coverMediaId?: number | null }) =>
     apiPatch<{ albums: AlbumNode[] }>(`/api/albums/${id}`, patch),
   deleteAlbum: (id: number) => apiDelete<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${id}`),

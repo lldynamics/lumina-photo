@@ -11,12 +11,13 @@ import {
   expandSelectionRange,
   isDoubleTap,
   loadRecentFolderKeys,
+  moveAndMarkOrganized,
   parsePwaLaunchAction,
   recordRecentFolderKey,
   resizePanOffset,
   resolveRecentFolders,
   resolveSelectionFavoriteAction,
-  resolveTriageSwipe,
+  resolveTriageSwipe, triageKeyIntent,
   shouldShowTriageGestureHint,
   supportsWebFileShare,
 } from '../src/lib/mobileOrganize';
@@ -44,6 +45,18 @@ function createMemoryStorage(): Pick<Storage, 'getItem' | 'setItem'> {
 }
 
 describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
+  it('never counts an unconfirmed mark or repeats a successful original move', async () => {
+    const steps: string[] = [];
+    const move = async () => { steps.push('move'); };
+    const mark = async () => { steps.push('mark'); return { affected: 1 }; };
+    await assert.rejects(moveAndMarkOrganized(async () => { throw new Error('move failed'); }, mark), /move failed/);
+    assert.deepEqual(steps.slice(), []);
+    assert.equal(await moveAndMarkOrganized(move, async () => { steps.push('mark'); throw new Error('offline'); }), 'unconfirmed');
+    assert.deepEqual(steps, ['move', 'mark']);
+    assert.equal(await moveAndMarkOrganized(move, async () => ({ affected: 0 })), 'unconfirmed');
+    assert.equal(await moveAndMarkOrganized(move, mark), 'organized');
+  });
+
   it('tracks up to 5 recent folders in recency order and skips locked or missing folders', () => {
     const store = createMemoryStorage();
     recordRecentFolderKey(1, 'A', store);
@@ -79,8 +92,14 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
 
   it('resolves card triage swipe directions cleanly without false triggers', () => {
     assert.equal(resolveTriageSwipe(90, 10), 'organize');
-    assert.equal(resolveTriageSwipe(-90, -15), 'skip');
-    assert.equal(resolveTriageSwipe(12, -100), 'trash');
+    assert.equal(resolveTriageSwipe(-90, -15), 'pending');
+    assert.equal(resolveTriageSwipe(12, -100), 'favorite');
+    for (const key of ['ArrowLeft', 'Delete', 'X']) assert.equal(triageKeyIntent(key), 'pending');
+    assert.equal(triageKeyIntent('ArrowUp'), 'favorite');
+    assert.equal(triageKeyIntent('ArrowRight'), 'organize');
+    assert.equal(triageKeyIntent('s'), 'skip');
+    assert.equal(triageKeyIntent('z'), 'undo');
+    assert.equal(triageKeyIntent('Enter'), null);
     assert.equal(resolveTriageSwipe(30, 10), null);
     assert.equal(resolveTriageSwipe(80, -80), null); // ambiguous diagonal
     assert.equal(resolveTriageSwipe(10, 120), null); // swipe down is ignored in triage
