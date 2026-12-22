@@ -1,0 +1,86 @@
+// Exercise the production receiver and Swift download, readback and decoding
+// on loopback. All inputs are generated test files in a disposable directory.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { receiver } from '../../nas/server.mjs';
+
+const [program, scratch, heic] = process.argv.slice(2);
+const root = await mkdtemp(join(tmpdir(), 'lumina-sample-receiver-'));
+const primary = join(root, 'primary'), backup = join(root, 'backup');
+const token = randomUUID(), deviceId = 'sample-device';
+let server, redirect;
+try {
+  await mkdir(primary);
+  await mkdir(join(backup,'objects'), {recursive:true});
+  server = await receiver({primary,backup,token,syntheticOnly:true});
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const port = server.address().port;
+  const base = 'http://127.0.0.1:' + port + '/v1/';
+  const call = async (path, body) => {
+    const response = await fetch(base + path, {method:body ? 'POST' : 'GET',
+      headers:{Authorization:'Bearer ' + token}, body:body ? JSON.stringify(body) : undefined,
+      signal:AbortSignal.timeout(10000)});
+    assert.ok(response.ok, path + ' HTTP ' + response.status);
+    return response.json();
+  };
+  const {serverId,targetId,restoreSampleSupported,syntheticOnly} = await call('status');
+  assert.ok(restoreSampleSupported && syntheticOnly);
+  const samples = [];
+  const video = await readFile(join(scratch,'test.mov'));
+  async function sample(files, missing = false) {
+    const parts = [];
+    for (const [role,filename,body] of files) {
+      const sha256 = createHash('sha256').update(body).digest('hex');
+      parts.push({sha256,bytes:body.length,role,filename});
+      await writeFile(join(primary,'objects',sha256),body);
+      if (!missing) await writeFile(join(backup,'objects',sha256),body);
+    }
+    const label = files[0][1];
+    const {receiptId} = await call('items/commit',{filename:label,deviceId,resources:parts});
+    assert.equal(receiptId.length,64);
+    samples.push({id:label,label,parts,receiptId,resourceCount:parts.length,
+      totalBytes:parts.reduce((sum,p)=>sum+p.bytes,0),reused:false,fromLocalCache:false,
+      cleanupAllowedByAsset:false,backupVerified:false,serverEligible:false,syntheticOnly:true,
+      ingestStatus:'pending',isVideo:parts[0].role==='video',scope:'fixture'});
+  }
+  await sample([['photo','fixture.heic',await readFile(heic)]]);
+  await sample([['video','fixture.mov',video]]);
+  await sample([['live-photo','still.jpg',await readFile(join(scratch,'paired.jpg'))],['live-video','motion.mov',video]]);
+  await sample([['photo','missing.jpg',Buffer.from('primary without a copy')]],true);
+  const before = await call('verify',{resources:samples[2].parts});
+  assert.equal(before.cleanupEligible,false);
+
+  let redirected = false;
+  redirect = createServer((req,res) => {
+    if (req.url === '/v1/restore/sample') res.writeHead(307,{Location:'/must-not-follow'});
+    else { redirected = true; res.writeHead(403); }
+    res.end();
+  });
+  redirect.listen(0,'127.0.0.1');
+  await once(redirect,'listening');
+  const temporary = join(root,'client');
+  await mkdir(temporary);
+  const child = spawn(program, ['--receiver'], {stdio:['pipe','inherit','inherit'],
+    env:{...process.env,TMPDIR:temporary+'/'},timeout:60000});
+  const result = once(child,'close');
+  child.stdin.end(JSON.stringify({port,redirectPort:redirect.address().port,token,serverId,targetId,deviceId,samples}));
+  const [code,signal] = await result;
+  assert.equal(code,0,signal ?? 'Swift sample client failed');
+  assert.equal(redirected,false);
+  assert.deepEqual((await readdir(temporary)).filter(name => name.startsWith('LuminaSample-')),[]);
+  assert.deepEqual(await call('verify',{resources:samples[2].parts}),before);
+  console.log('PASS sample loopback: receiver status and cleanup eligibility unchanged, temporary samples removed');
+} finally {
+  for (const srv of [redirect,server]) {
+    srv?.closeAllConnections();
+    srv?.close();
+  }
+  await rm(root, {recursive:true, force:true});
+}

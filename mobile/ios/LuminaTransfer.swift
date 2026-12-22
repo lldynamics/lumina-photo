@@ -573,6 +573,16 @@ struct NASClient: Sendable {
         return receipt
     }
 
+    func restoreSample(_ receipt: Receipt) async throws -> String {
+        let status = try await fetchStatus()
+        let scope = scope(for: status)
+        guard scope.stable, scope.key == receipt.scope, status.syntheticOnly == receipt.syntheticOnly,
+              let serverId = status.serverId, let targetId = status.targetId else { throw TransferError.changedTarget }
+        guard status.restoreSampleSupported == true else { throw BackupSample.Issue.receiver }
+        return try await BackupSample.restore(receipt, serverId: serverId, targetId: targetId, deviceId: Self.deviceId,
+            request: request("v1/restore/sample", method: "POST", timeout: 1800), session: GalleryTransport.shared)
+    }
+
     func fetchReceipt(_ id: String) async throws -> CommitReceipt {
         let r = request("v1/receipts/" + id, method: "GET", timeout: 30)
         let receipt = try JSONDecoder().decode(CommitReceipt.self, from: await send(r))
@@ -581,7 +591,7 @@ struct NASClient: Sendable {
     }
 
     nonisolated static func isHexSHA256(_ value: String) -> Bool {
-        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+        AssetPart.hasDigestFormat(value)
     }
 
     func fetchReceiptsBatch(_ ids: [String], supported: Bool) async throws -> [String: CommitReceipt] {
@@ -1279,16 +1289,7 @@ final class UploadModel: ObservableObject {
     }
 
     nonisolated static func hash(_ file: URL, role: String, filename: String) throws -> AssetPart {
-        let h = try FileHandle(forReadingFrom: file)
-        defer { try? h.close() }
-        var sha = SHA256()
-        var n = 0
-        while let bytes = try h.read(upToCount: 1024 * 1024), !bytes.isEmpty {
-            try Task.checkCancellation()
-            sha.update(data: bytes)
-            n += bytes.count
-        }
-        return AssetPart(sha256: sha.finalize().map { String(format: "%02x", $0) }.joined(), bytes: n, role: role, filename: filename)
+        try AssetPart.hash(file, role: role, filename: filename)
     }
 }
 

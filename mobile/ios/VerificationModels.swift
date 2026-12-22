@@ -48,4 +48,5 @@ struct ServerStatus: Codable, Sendable {
     var receiptBatchSupported: Bool?
     var chunkHashSupported: Bool?
     var devicesSupported: Bool?
+    var restoreSampleSupported: Bool?
 }

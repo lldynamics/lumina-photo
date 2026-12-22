@@ -81,6 +81,12 @@ struct QueueFixtures {
         precondition(receipt.verifiedBackup && !receipt.cachedCopy().verifiedBackup)
         precondition(!receipt.cachedCopy().backupVerified)
         let cutoff = Date(timeIntervalSince1970: 100)
+        precondition(receipt.releaseStatus(retainingSince: nil) == "可申请释放，仍需复核")
+        precondition(receipt.releaseStatus(retainingSince: cutoff) == "按保留规则跳过")
+        precondition(receipt.cachedCopy().releaseStatus(retainingSince: nil) == "先复核本机原件")
+        for row in [waitingForIngest, waiting, ingestFailure] {
+            precondition(row.releaseStatus(retainingSince: nil) == "保留本机原件")
+        }
         var test = receipt
         for time in [nil, cutoff, cutoff.addingTimeInterval(1)] {
             test.createdAt = time
@@ -99,6 +105,7 @@ struct QueueFixtures {
         }
         receipt.ingestStatus = "disabled"
         receipt.syntheticOnly = true
+        precondition(receipt.releaseStatus(retainingSince: nil) == "测试回执，不可清理")
         precondition(!receipt.verifiedBackup)
         receipt.syntheticOnly = false
         receipt.cleanupAllowedByAsset = false

@@ -397,6 +397,7 @@ struct TransferView: View {
     @State private var visibleLimit = 80
     @State private var selectedCleanupIDs: Set<String> = []
     @State private var receiptInfo: Receipt?
+    @State private var showBackupSample = false
     @State private var confirm: Receipt?
     @State private var confirmBatchCleanup = false
     @State private var openReceiptPage = false
@@ -1627,6 +1628,12 @@ struct TransferView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            Section {
+                Button("抽样恢复备份", systemImage: "arrow.down.doc") { showBackupSample = true }
+                    .disabled(busy || scopedReceipts.isEmpty).accessibilityIdentifier("backup.sample")
+                Text(scopedReceipts.isEmpty ? "备份照片或读取历史回执后，可从独立副本抽样恢复。" : "使用临时目录核对独立副本，不影响照片和清理资格。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Section("释放设备空间") {
                 if reviewIDs == nil && !endpoint.isEmpty { releasePhotosLink }
                 Toggle("保留最近 30 天", isOn: $keepRecent).accessibilityIdentifier("backup.keepRecent")
@@ -1700,11 +1707,24 @@ struct TransferView: View {
                 }
             }
         }
+        .sheet(isPresented: $showBackupSample) {
+            let endpoint = self.endpoint, token = self.token
+            BackupSampleView(receipts: scopedReceipts) { receipt in
+                try await NASClient(endpoint: endpoint, token: token).restoreSample(receipt)
+            }
+        }
         .sheet(item: $receiptInfo) { receipt in
             NavigationStack {
                 List {
                     let state = LibrarySignal.receipt(receipt)
-                    Label(state.rawValue, systemImage: state.icon).foregroundStyle(state.tint)
+                    Section("这项原件的备份进度") {
+                        let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
+                        let historical = receipt.fromLocalCache && receipt.remoteChecked != true
+                        LabeledContent("1  上传接收", value: historical ? "仅有历史记录" : receipt.reused ? "NAS 已有原件" : "已上传")
+                        LabeledContent("2  正式图库", value: historical ? "请重新核验" : ingestLabel(receipt.ingestStatus))
+                        LabeledContent("3  独立备份", value: receipt.independentlyBacked ? "已核验" : "尚未核验")
+                        LabeledContent("4  释放空间", value: receipt.releaseStatus(retainingSince: keepRecent ? cutoff : nil))
+                    }
                     LabeledContent("上次远端核验", value: receipt.lastVerified?.formatted() ?? "无准确时间记录")
                     LabeledContent("NAS 原件", value: receipt.originalStatus)
                     Text(receipt.resourceSummary)
@@ -1868,7 +1888,11 @@ struct TransferView: View {
                             } else {
                                 let state = LibrarySignal.receipt(r)
                                 Button { receiptInfo = r } label: {
-                                    Label(state.rawValue, systemImage: state.icon).font(.caption).foregroundStyle(state.tint)
+                                    HStack(spacing: 4) {
+                                        Label(r.fromLocalCache && r.remoteChecked != true ? "历史回执" : state.rawValue, systemImage: state.icon)
+                                        Text("查看进度")
+                                        Image(systemName: "chevron.right")
+                                    }.font(.caption).foregroundStyle(state.tint)
                                 }.buttonStyle(.borderless)
                             }
                             if r.fromLocalCache {

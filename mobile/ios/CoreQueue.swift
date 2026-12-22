@@ -7,6 +7,23 @@ struct AssetPart: Codable, Equatable, Sendable {
     var bytes: Int
     var role: String
     var filename: String?
+
+    nonisolated static func hasDigestFormat(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    nonisolated static func hash(_ file: URL, role: String, filename: String) throws -> AssetPart {
+        let h = try FileHandle(forReadingFrom: file)
+        defer { try? h.close() }
+        var sha = SHA256()
+        var n = 0
+        while let bytes = try h.read(upToCount: 1024 * 1024), !bytes.isEmpty {
+            try Task.checkCancellation()
+            sha.update(data: bytes)
+            n += bytes.count
+        }
+        return AssetPart(sha256: sha.finalize().map { String(format: "%02x", $0) }.joined(), bytes: n, role: role, filename: filename)
+    }
 }
 
 struct AssetUploadTarget: Codable, Sendable {
@@ -100,6 +117,14 @@ struct Receipt: Identifiable, Codable, Sendable {
     var verifiedBackup: Bool {
         hasCompleteInventory && !fromLocalCache && !syntheticOnly && cleanupAllowedByAsset && backupVerified && serverEligible &&
             ["disabled", "imported", "duplicate"].contains(ingestStatus)
+    }
+
+    func releaseStatus(retainingSince cutoff: Date?) -> String {
+        if syntheticOnly { return "测试回执，不可清理" }
+        if fromLocalCache { return "先复核本机原件" }
+        guard verifiedBackup else { return "保留本机原件" }
+        if let cutoff, retainedForSafety(since: cutoff) { return "按保留规则跳过" }
+        return "可申请释放，仍需复核"
     }
 
     func cachedCopy() -> Receipt {
