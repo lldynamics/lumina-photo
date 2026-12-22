@@ -192,7 +192,7 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     };
   }
 
-  async function commit(body, sources, cleanupEligibleRoleSet, backupVerified) {
+  async function commit(body, sources, cleanupEligibleRoleSet, backupVerified, authorizedDevice) {
     const paths = albumPaths(body);
     const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0,128) : '';
     const deviceName = typeof body.deviceName === 'string' ? body.deviceName.trim().slice(0,120) : '';
@@ -235,7 +235,11 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
         }
         await atomicJSON(queue, requestFile, manifest);
       }
-      await atomicJSON(manifestsRoot, receiptId + '.json', manifest);
+      // The authenticated pairing (never a client-provided device label) owns read-back.
+      // Keep this identifier out of the export queue. A retry or metadata change cannot
+      // transfer a previous receipt to a different device, including legacy receipts.
+      const restoreOwner = prev ? prev.restoreOwner ?? null : authorizedDevice ?? null;
+      await atomicJSON(manifestsRoot, receiptId + '.json', {...manifest, restoreOwner});
       return summary(manifest);
     } finally {
       if (marker) await unlink(marker).catch(() => {});
@@ -266,6 +270,19 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     serverId, targetId,
     get,
     getBatch,
+    async sample(body, master, device) {
+      if (body.targetId !== targetId || body.serverId !== serverId ||
+          typeof body.deviceId !== 'string' || !body.deviceId) return null;
+      const manifest = await read(body.receiptId);
+      if (manifest?.targetId !== targetId || manifest.receiptId !== body.receiptId ||
+          manifest.syntheticOnly !== syntheticOnly || manifest.deviceId !== body.deviceId ||
+          (!master && (!device || manifest.restoreOwner !== device)) ||
+          manifest.resources?.length !== body.resources.length) return null;
+      const key = r => JSON.stringify([r.role, r.sha256, r.bytes]);
+      const expected = manifest.resources.map(key).sort();
+      if (body.resources.map(key).sort().some((part,i) => part !== expected[i])) return null;
+      return body.resources[body.index];
+    },
     commit(...args) {
       const result = publishing.then(() => commit(...args));
       publishing = result.catch(() => {});

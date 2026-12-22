@@ -44,6 +44,12 @@ test('upload history groups by device, pages, filters, isolates members and repl
   assert.equal(filtered.json().devices[0].errors, 0);
   assert.ok(filtered.json().devices[0].lastBackup);
   assert.ok(!filtered.body.includes('private-id'));
+  recordTransfer(db, { ...phone, status: 'failed', errorCount: 1 });
+  const failed = (await get('device=p1')).json();
+  assert.equal(failed.entries[0].status, 'failed');
+  assert.equal(failed.devices[0].verifiedCount, 0);
+  assert.equal(failed.devices[0].lastBackup, null);
+  assert.equal((await get('backup=verified')).json().entries.length, 0);
   assert.equal((await get('user=lee')).json().entries.length, 1);
   assert.equal((await get('until=100')).json().entries.length, 0);
   assert.equal((await get('from=350&until=100')).statusCode, 400);

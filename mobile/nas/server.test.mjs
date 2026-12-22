@@ -85,6 +85,93 @@ test('old iPhone copies skip transfer only for byte-matching originals, require 
   assert.equal((await verify([photo,motion])).complete,false,'stale catalog and equal length are insufficient');
 });
 
+test('sample restore reads only the matching independent parts of a device receipt, without changing cleanup', async t=>{
+  const {createHmac}=await import('node:crypto');
+  const root=await mkdtemp(join(tmpdir(),'lumina-readback-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const primary=join(root,'primary'),backup=join(root,'backup'),pairingKey='i'.repeat(48);
+  await mkdir(primary); await mkdir(join(backup,'objects'),{recursive:true});
+  const srv=await receiver({primary,backup,token,pairingKey,syntheticOnly:true});
+  srv.listen(0,'127.0.0.1'); await once(srv,'listening');
+  t.after(()=>{srv.closeAllConnections();srv.close();});
+  const base='http://127.0.0.1:'+srv.address().port+'/v1/';
+  const credential = letter => {
+    const identity='lb1.'+letter.repeat(32)+'.iPhone';
+    return identity+'.'+createHmac('sha256',pairingKey).update(identity).digest('hex');
+  };
+  const a=credential('a'), other=credential('b');
+  const call=(path,auth=a,payload)=>fetch(base+path,{method:payload?'POST':'GET',headers:{Authorization:'Bearer '+auth},
+    body:payload?JSON.stringify(payload):undefined, signal:AbortSignal.timeout(8000)});
+  const {serverId,targetId,restoreSampleSupported}=await (await call('status')).json();
+  assert.equal(restoreSampleSupported,true);
+  const resources=[resource(data,'live-photo'),resource(video,'live-video')];
+  for(const [index,part] of resources.entries()) await writeFile(join(primary,'objects',part.sha256),[data,video][index]);
+  const commit={deviceId:'uploading phone',filename:'fixture.heic',resources};
+  const {receiptId}=await (await call('items/commit',a,commit)).json();
+  const body={...commit,serverId,targetId,receiptId,index:0};
+  const sample=(changes,auth=a)=>call('restore/sample',auth,{...body,...changes});
+  assert.equal((await sample({})).status,409);
+  assert.equal((await sample({index:2})).status,400);
+  assert.equal((await sample({targetId:'changed'})).status,403);
+  assert.equal((await sample({serverId:'wrong'})).status,403);
+  assert.equal((await sample({deviceId:'different'})).status,403);
+  assert.equal((await sample({resources:[resource(data)]})).status,403);
+  const photo=join(backup,'objects',resources[0].sha256);
+  await writeFile(photo,Buffer.alloc(data.length,0));
+  assert.equal((await sample({})).status,409);
+  await unlink(photo); await symlink(join(primary,'objects',resources[0].sha256),photo);
+  assert.equal((await sample({})).status,409);
+  await unlink(photo); await writeFile(photo,data);
+  const motion=join(backup,'objects',resources[1].sha256);
+  await writeFile(motion,video);
+  const retry=await (await call('items/commit',other,{...commit,favorite:true})).json();
+  assert.equal(retry.receiptId,receiptId);
+  assert.equal((await sample({},other)).status,403);
+  assert.equal((await sample({},'unpaired')).status,401);
+  const verdict=await (await call('verify',a,{resources})).json();
+  assert.equal(verdict.cleanupEligible,false);
+  const restore=async(index,expected)=>{
+    const res=await sample({index});
+    assert.equal(res.status,200);
+    assert.equal(res.headers.get('x-lumina-sample'),'backup');
+    assert.equal(res.headers.get('x-lumina-sha256'),resources[index].sha256);
+    assert.match(res.headers.get('cache-control'),/no-store/);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()),expected);
+  };
+  await restore(1,video);
+  assert.deepEqual(await (await call('verify',a,{resources})).json(),verdict);
+  await unlink(join(primary,'objects',resources[0].sha256));
+  await restore(0,data);
+  await unlink(motion);
+  assert.equal((await sample({index:1})).status,409);
+  assert.deepEqual(await readFile(photo),data);
+  await call('devices/revoke',token,{id:'a'.repeat(32)});
+  assert.equal((await sample({})).status,401);
+});
+
+test('sample restore uses an indexed backup after the source is offline, and rejects redirected paths', async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lumina-index-readback-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const [primary,backup,index,originals,backups]=['inbox','backup','index','originals','copies'].map(dir=>join(root,dir));
+  for(const p of [primary,join(backup,'objects'),index,originals,backups]) await mkdir(p,{recursive:true});
+  const srv=await receiver({primary,backup,token,syntheticOnly:true,existing:{index,originals,backups}});
+  srv.listen(0,'127.0.0.1'); await once(srv,'listening');
+  t.after(()=>{srv.closeAllConnections();srv.close();});
+  const body=Buffer.alloc(256*1024+19,0x54),part=resource(body,'video');
+  const call=(p,b)=>fetch('http://127.0.0.1:'+srv.address().port+'/v1/'+p,{
+    method:b?'POST':'GET',headers:{Authorization:'Bearer '+token},body:b?JSON.stringify(b):undefined,signal:AbortSignal.timeout(8000)});
+  const {targetId,serverId}=await (await call('status')).json();
+  await writeFile(join(originals,'a.mov'),body); await writeFile(join(backups,'b.mov'),body);
+  const point=path=>writeFile(join(index,part.sha256+'.json'),JSON.stringify({original:'a.mov',backup:path}));
+  await point('b.mov');
+  const entry={deviceId:'fixture',resources:[part]};
+  const {receiptId}=await (await call('items/commit',entry)).json();
+  const read=()=>call('restore/sample',{targetId,serverId,receiptId,index:0,...entry});
+  await point('../originals/a.mov'); assert.equal((await read()).status,409);
+  await unlink(join(originals,'a.mov')); await point('b.mov');
+  assert.deepEqual(Buffer.from(await (await read()).arrayBuffer()),body);
+});
+
 test('an interrupted whole-file transfer is not verified; a full retry stores one object',async(t)=>{
   const root=await mkdtemp(join(tmpdir(),'lumina-retry-test-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

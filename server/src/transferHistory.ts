@@ -102,7 +102,7 @@ export function registerTransferHistory(app: FastifyInstance, db: DatabaseSync):
     }
     if (q.backup) {
       if (q.backup === 'verified') {
-        clauses.push('backup_verified = 1');
+        clauses.push("source = 'iphone' AND status = 'success' AND backup_verified = 1");
       } else if (q.backup === 'unverified') {
         clauses.push("source = 'iphone' AND status = 'success' AND COALESCE(backup_verified, 0) = 0");
       } else {
@@ -116,12 +116,12 @@ export function registerTransferHistory(app: FastifyInstance, db: DatabaseSync):
       summary.verifiedCount, summary.unverifiedCount FROM (
         SELECT MAX(id) AS latestId, MAX(recorded_at) AS lastSeen,
           MAX(CASE WHEN status='success' THEN recorded_at END) AS lastSuccess,
-          MAX(CASE WHEN backup_verified=1 THEN recorded_at END) AS lastBackup,
+          MAX(CASE WHEN source='iphone' AND status='success' AND backup_verified=1 THEN recorded_at END) AS lastBackup,
           SUM(errors) AS errors,
           SUM(imported) AS imported,
           SUM(duplicates) AS duplicates,
           SUM(bytes) AS bytes,
-          SUM(CASE WHEN backup_verified=1 THEN 1 ELSE 0 END) AS verifiedCount,
+          SUM(CASE WHEN source='iphone' AND status='success' AND backup_verified=1 THEN 1 ELSE 0 END) AS verifiedCount,
           SUM(CASE WHEN source='iphone' AND status='success' AND COALESCE(backup_verified,0)=0 THEN 1 ELSE 0 END) AS unverifiedCount
         FROM transfer_history WHERE ${where}
         GROUP BY device_id ORDER BY lastSeen DESC, latestId DESC LIMIT 100

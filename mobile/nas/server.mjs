@@ -128,6 +128,33 @@ async function indexedPair(index, hash) {
   } finally {await handle?.close();}
 }
 
+// Verify and stream the same open backup file. A read-back must never fall
+// through to the receiver's copy, even when the original is still accessible.
+async function sendBackupSample(res, file, dev, part) {
+  let handle;
+  try {
+    if (await realpath(file) !== file) return false;
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const before = await handle.stat({bigint:true});
+    if (!before.isFile() || before.dev !== BigInt(dev) || before.size !== BigInt(part.bytes)) return false;
+    const hash = createHash('sha256');
+    for await (const chunk of handle.createReadStream({autoClose:false, start:0, end:part.bytes-1})) {
+      if (res.destroyed) return false;
+      hash.update(chunk);
+    }
+    const after = await lstat(file, {bigint:true});
+    if (before.ino !== after.ino || before.dev !== after.dev || before.ctimeNs !== after.ctimeNs ||
+        before.size !== after.size || await realpath(file) !== file || hash.digest('hex') !== part.sha256) return false;
+    res.writeHead(200, {'Content-Type':'application/octet-stream', 'Content-Length':part.bytes,
+      'Cache-Control':'private, no-store', 'X-Lumina-Sample':'backup', 'X-Lumina-SHA256':part.sha256});
+    await pipeline(handle.createReadStream({autoClose:false, start:0, end:part.bytes-1}), res);
+    return true;
+  } catch (err) {
+    if (!res.headersSent && ['ENOENT','EACCES','ELOOP','ENOTDIR','ESTALE','EIO'].includes(err.code)) return false;
+    throw err;
+  } finally { await handle?.close(); }
+}
+
 async function verifyIndexedResource(root, expectedDev, rel, resource) {
   if (typeof rel!=='string' || isAbsolute(rel) ||
       rel.split('/').some(part=>!part || part==='.' || part==='..')) return false;
@@ -512,6 +539,7 @@ export async function receiver({
           receiptBatchSupported:true,
           chunkHashSupported:true,
           receiptSupported:true,
+          restoreSampleSupported:true,
           maxResourceBytes:MAX,
           exportFreeBytes:exportRoot ? await getFreeBytes(exportRoot.dir) : null,
           chunkedUploadSupported: true,
@@ -519,6 +547,24 @@ export async function receiver({
           catalogConnected: Boolean(catalog),
           exportEnabled: Boolean(exportRoot),
         });
+      }
+
+      if (req.method==='POST' && url.pathname==='/v1/restore/sample') {
+        const body = await readJSON(req);
+        if (typeof body?.receiptId !== 'string' || !HASH.test(body.receiptId) ||
+            !validate(body.resources) || !Number.isInteger(body.index) || body.index < 0 || body.index >= body.resources.length)
+          return json(res,400,{error:'invalid_sample'});
+        const part = await receipts.sample(body, master, device);
+        if (!part) return json(res,403,{error:'receipt_unavailable'});
+        if (await sendBackupSample(res, join(backupObjects, part.sha256), bs.dev, part)) return;
+        if (catalog && !res.destroyed) {
+          const pair = await indexedPair(catalog.index, part.sha256);
+          const rel = pair?.backup;
+          if (typeof rel==='string' && !isAbsolute(rel) && !rel.split(/[\\/]/).some(piece => !piece || piece==='.' || piece==='..') &&
+              await sendBackupSample(res, join(catalog.copies, rel), catalog.backupDev, part)) return;
+        }
+        if (!res.destroyed) return json(res,409,{error:'backup_unreadable'});
+        return;
       }
 
       if (req.method==='POST' && url.pathname==='/v1/diagnostics/speed') {
@@ -808,7 +854,7 @@ export async function receiver({
           backupVerified &&= current.backed;
           resolved.push({...resource,sourcePath:current.sourcePath});
         }
-        const receipt = await receipts.commit(body, resolved, isCleanupEligibleRoleSet(body.resources), backupVerified);
+        const receipt = await receipts.commit(body, resolved, isCleanupEligibleRoleSet(body.resources), backupVerified, device);
         if (device) devices.committed(device);
         return json(res,200,receipt);
       }
