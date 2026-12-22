@@ -286,7 +286,9 @@ struct GalleryItem: Identifiable, Sendable {
 }
 
 struct TriageDeck: Sendable {
-    enum Decision: Equatable, Sendable { case keep, favorite, trash }
+    enum Decision: String, Equatable, Sendable {
+        case keep = "k", favorite = "f", trash = "t", skip = "s"
+    }
 
     let items: [GalleryItem]
     private(set) var cursor = 0
@@ -295,28 +297,60 @@ struct TriageDeck: Sendable {
     var current: GalleryItem? { items.indices.contains(cursor) ? items[cursor] : nil }
     var remaining: Int { max(0, items.count - cursor) }
     var finished: Bool { cursor >= items.count }
-    var canUndo: Bool { !decisions.isEmpty }
+    private(set) var keptCount = 0
+    private(set) var skippedCount = 0
+    private(set) var trashItems = [GalleryItem]()
+    private(set) var favoriteItems = [GalleryItem]()
+    private(set) var appliedThrough = 0
+    private var favoritesThrough = 0
+    private var trashThrough = 0
 
-    var trashItems: [GalleryItem] {
-        zip(items, decisions).compactMap { $0.1 == .trash ? $0.0 : nil }
+    mutating func freezePreviousActions() { appliedThrough = cursor }
+
+    func savedDecision(at index: Int) -> Decision {
+        switch decisions[index] {
+        case .favorite where index < favoritesThrough: return .keep
+        case .trash where index < trashThrough: return .skip
+        default: return decisions[index]
+        }
     }
-    var favoriteItems: [GalleryItem] {
-        zip(items, decisions).compactMap { $0.1 == .favorite ? $0.0 : nil }
-    }
-    var keptCount: Int {
-        decisions.filter { $0 == .keep || $0 == .favorite }.count
-    }
+    var canUndo: Bool { cursor > appliedThrough }
 
     mutating func decide(_ action: Decision) {
-        guard cursor < items.count else { return }
+        guard let item = current else { return }
+        switch action {
+        case .keep: keptCount += 1
+        case .favorite: keptCount += 1; favoriteItems.append(item)
+        case .trash: trashItems.append(item)
+        case .skip: skippedCount += 1
+        }
         decisions.append(action)
         cursor += 1
     }
 
+    // An undo can only change marks. Never imply it reversed an external edit.
+    mutating func finishFavorites() {
+        appliedThrough = cursor
+        favoritesThrough = cursor
+        favoriteItems.removeAll()
+    }
+
+    mutating func finishTrashReview() {
+        appliedThrough = cursor
+        trashThrough = cursor
+        trashItems.removeAll()
+    }
+
     @discardableResult
     mutating func undo() -> Decision? {
-        guard let last = decisions.popLast(), cursor > 0 else { return nil }
+        guard canUndo, let last = decisions.popLast() else { return nil }
         cursor -= 1
+        switch last {
+        case .keep: keptCount -= 1
+        case .favorite: keptCount -= 1; favoriteItems.removeLast()
+        case .trash: trashItems.removeLast()
+        case .skip: skippedCount -= 1
+        }
         return last
     }
 }

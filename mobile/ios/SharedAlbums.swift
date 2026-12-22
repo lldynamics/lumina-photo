@@ -8,6 +8,7 @@ struct FamilyPage: View {
   @State private var error: String?
   var body: some View {
     List {
+      TripDraftSection { await load() }
       if store.api == nil {
         ConnectPrompt()
       } else {
@@ -85,7 +86,7 @@ struct FamilyPage: View {
   }
 }
 
-private struct FamilyDetail: View {
+struct FamilyDetail: View {
   @Environment(GalleryStore.self) var store
   @State var album: FamilyCatalog.Album
   @State private var account = ""

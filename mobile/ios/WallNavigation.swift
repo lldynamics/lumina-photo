@@ -338,14 +338,24 @@ struct WallExcerpt: Identifiable {
     let id = UUID()
     let title: String
     let grid: GridSnapshot
+    var isTrip = false
 }
 
 struct ExcerptSheet: View {
+    @State private var completing = false
     let excerpt: WallExcerpt
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
-            GalleryWall(grid:excerpt.grid) { EmptyView() } footer: { EmptyView() }
+            GalleryWall(grid: excerpt.grid) {
+                if excerpt.isTrip {
+                    Button { completing = true } label: {
+                        Label("补全这次旅行", systemImage: "map").frame(maxWidth: .infinity)
+                    }.buttonStyle(.bordered).padding(.horizontal)
+                        .accessibilityIdentifier("trip.excerpt")
+                }
+            } footer: { EmptyView() }
+                .fullScreenCover(isPresented: $completing) { TripCompletionView(criteria: TripCriteria(seed: excerpt.grid.items)) }
                 .navigationTitle(excerpt.title).navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("完成") { dismiss() } }
         }

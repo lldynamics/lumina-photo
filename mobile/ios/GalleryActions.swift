@@ -279,7 +279,8 @@ final class GalleryActions {
         }
     }
 
-    func favorite(_ items: [GalleryItem], value: Bool, store: GalleryStore, work: UploadModel, nas: Bool = false, both: Bool = false) {
+    func favorite(_ items: [GalleryItem], value: Bool, store: GalleryStore, work: UploadModel, nas: Bool = false,
+                  both: Bool = false, onRecorded: (() -> Void)? = nil) {
         guard !busy, !items.isEmpty else { return }
         let api = store.api
         busy = true
@@ -313,6 +314,7 @@ final class GalleryActions {
                     }
                     if items.count > 1 { toast = "本机 \(completed) 项 · NAS \(targets.count - pending) 项已同步" }
                 } else if items.count > 1 { toast = "本机已更新 \(completed) 项收藏" }
+                if !Task.isCancelled && completed + targets.count > 0 { onRecorded?() }
             } catch {
                 if !Task.isCancelled { message = "本机已更新 \(completed) 项。\n" + error.localizedDescription }
                 if let api { await store.handle(error, scope: api.session.scope) }

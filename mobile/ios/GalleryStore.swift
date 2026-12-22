@@ -799,6 +799,8 @@ final class GalleryStore {
             message = expired ? GalleryError.expired.localizedDescription : nil
         }
         SearchJournal.erase(scope)
+        do { try await PickShelf.shared.erase(scope) }
+        catch { message = "该账号的挑片和旅行草稿清除失败，请检查设备存储。" }
         do { try RuleBook.erase(scope) }
         catch { message = "当前账号的动态搜索清除失败，请检查本机存储。" }
         favorites.forget(scope)
@@ -809,7 +811,7 @@ final class GalleryStore {
         catch { message = "该账号的创作记录清除失败，请检查设备存储。" }
         let prefs = UserDefaults.standard
         if prefs.string(forKey: "gallery.offline") == scope.uuidString { prefs.removeObject(forKey: "gallery.offline") }
-        for prefix in ["gallery.offline.", "gallery.pins.", "library.update.", "sync.enabled.", "sync.last.", "sync.edited.", "sync.wall."] {
+        for prefix in ["gallery.offline.", "gallery.pins.", "library.update.", "sync.enabled.", "sync.picks.", "sync.last.", "sync.edited.", "sync.wall."] {
             prefs.removeObject(forKey: prefix + scope.uuidString)
         }
         for key in prefs.dictionaryRepresentation().keys

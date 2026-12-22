@@ -13,11 +13,31 @@ struct PhotoTriageSheet: View {
     @State private var removal: RemovalPlan?
     @State private var actions = GalleryActions()
     @State private var reviewMode = false
-    @State private var favoritesApplied = false
+    @State private var excluded = Set<GalleryItem.ID>()
     @State private var feedbackCount = 0
     @State private var confirmClose = false
 
-    init(items: [GalleryItem], title: String = "快速整理") {
+    @State private var rangeTitle: String
+    @State private var preferred: Int?
+    @State private var batchSize = 20
+    @State private var batchStart = 0
+    @State private var draftID = UUID()
+    @State private var previous: TriagePosition?
+    @State private var replacing: UUID?
+    @State private var scope: UUID?
+    @State private var checking = true
+    @State private var loaded = false
+    @State private var progress = "正在读取挑片进度…"
+    @State private var problem: String?
+    @State private var saving: Task<Void, Never>?
+    @State private var resuming: Task<Void, Never>?
+    @State private var started = false
+    @State private var cloudOpen = false
+    @State private var confirmDiscard = false
+    @State private var confirmReplace = false
+
+    init(items: [GalleryItem], title: String = "快速整理", rangeTitle: String? = nil) {
+        _rangeTitle = State(initialValue: rangeTitle ?? title)
         self.title = title
         _deck = State(initialValue: TriageDeck(items: items))
     }
@@ -43,58 +63,271 @@ struct PhotoTriageSheet: View {
         case .keep: .green
         case .trash: .red
         case .favorite: .pink
-        case nil: .clear
+        case .skip, nil: .clear
         }
     }
 
-    private var hasPendingChanges: Bool {
-        !deck.finished && !reviewMode && (!deck.trashItems.isEmpty || !deck.favoriteItems.isEmpty)
+    private var pendingTrash: [GalleryItem] { deck.trashItems.filter { !excluded.contains($0.id) } }
+    private var pendingCount: Int { deck.trashItems.count - excluded.count + deck.favoriteItems.count }
+    private var hasPendingChanges: Bool { pendingCount > 0 }
+
+    private func undo() {
+        withAnimation(reduced ? nil : .snappy(duration: 0.2)) {
+            if deck.undo() == .trash, let item = deck.current { excluded.remove(item.id) }
+            reviewMode = false
+            feedbackCount += 1
+        }
+        checkpoint()
+    }
+
+    private var batchReached: Bool { batchSize > 0 && deck.cursor - batchStart >= batchSize }
+    private var position: TriagePosition {
+        TriagePosition(id: draftID, title: rangeTitle, deck: deck, excluded: excluded, preferred: preferred,
+                       batchSize: batchSize, batchStart: batchStart, review: reviewMode || batchReached || deck.finished)
+    }
+
+    private func checkpoint() {
+        guard scope == store.visibleScope, previous == nil, !deck.items.isEmpty else { return }
+        started = true
+        let current = position, items = deck.items, before = saving, account = scope, old = replacing
+        saving = Task {
+            await before?.value
+            guard store.visibleScope == account else { return }
+            do {
+                try await PickShelf.shared.savePosition(current, items: items, scope: account, replacing: old)
+                problem = nil
+            } catch { problem = "未能保存进度。\(error.localizedDescription)" }
+        }
+    }
+
+    private func leave(discard: Bool = false, saveCurrent: Bool = false) {
+        guard !checking else { return }
+        if !discard && (started || saveCurrent) { checkpoint() }
+        checking = true
+        progress = "正在更新草稿…"
+        let discardID = previous?.id ?? draftID
+        Task {
+            await saving?.value
+            do {
+                if discard { try await PickShelf.shared.discardPosition(scope, id: discardID) }
+                else if started && problem != nil { checking = false; return }
+                dismiss()
+            } catch {
+                problem = error.localizedDescription
+                checking = false
+            }
+        }
+    }
+
+    private func resume(_ old: TriagePosition) {
+        checking = true
+        progress = "正在核对之前的挑片范围…"
+        problem = nil
+        resuming = Task {
+            defer { checking = false; resuming = nil }
+            do {
+                let refs = try await PickShelf.shared.selection(old, scope: scope)
+                try Task.checkCancellation()
+                guard scope == store.visibleScope else { throw GalleryError.differentAccount }
+                let rows = try await store.resolveDraft(refs, work: work) { done, total in
+                    progress = "正在核对原件 · \(done) / \(total)"
+                }
+                let state = try old.restore(rows)
+                try Task.checkCancellation()
+                guard !state.deck.items.isEmpty else {
+                    problem = "之前的项目均已失效或无法访问。可稍后重试或清除这份草稿。"
+                    return
+                }
+                adopt(state, title: old.title)
+            } catch {
+                guard !Task.isCancelled else { return }
+                problem = error.localizedDescription
+                if let scope { await store.handle(error, scope: scope) }
+            }
+        }
+    }
+
+    private func adopt(_ state: ResumedTriage, title: String, removed: Int = 0) {
+        guard scope == store.visibleScope else { return }
+        replacing = previous?.id ?? (started ? draftID : replacing)
+        previous = nil
+        draftID = UUID()
+        rangeTitle = title
+        deck = state.deck
+        excluded = state.excluded
+        preferred = state.preferred
+        batchSize = state.batchSize
+        batchStart = state.batchStart
+        reviewMode = state.review
+        drag = .zero
+        checkpoint()
+        let skipped = state.removed + removed
+        actions.toast = skipped > 0 ? "已排除 \(skipped) 项失效、已更改或无权访问的原件" : "已回到上次挑片位置"
+    }
+
+    private func beginCurrent() {
+        replacing = previous?.id
+        previous = nil
+        problem = nil
+        checkpoint()
     }
 
     var body: some View {
         NavigationStack {
-            Group {
-                if deck.items.isEmpty {
-                    ContentUnavailableView("暂无可整理的照片", systemImage: "rectangle.stack",
-                        description: Text("请先载入照片后再使用滑卡整理。"))
-                } else if reviewMode || deck.finished {
+            VStack(spacing: 0) {
+                if let problem {
+                    Text(problem).font(.footnote).foregroundStyle(.orange).padding(.horizontal)
+                }
+                if checking {
+                    VStack(spacing: 20) {
+                        ProgressView(progress)
+                        if let resuming {
+                            Button("停止核对") { resuming.cancel() }.accessibilityIdentifier("triage.stopResume")
+                        }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let previous { resumeOptions(previous) }
+                else if deck.items.isEmpty {
+                    ContentUnavailableView {
+                        Label("当前范围没有照片", systemImage: "rectangle.stack")
+                    } description: {
+                        Text("可以返回照片墙调整筛选范围。")
+                    } actions: {
+                        if store.api != nil && store.api?.session.role != "viewer" && !store.offline {
+                            Button("跨设备接续") { cloudOpen = true }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                } else if reviewMode || batchReached || deck.finished {
                     summaryView
                 } else {
                     cardStage
                 }
             }
-            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(previous == nil ? title : "继续上次挑片").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
                         if hasPendingChanges { confirmClose = true }
-                        else { dismiss() }
+                        else { leave() }
                     }
+                    .disabled(actions.busy || checking)
                 }
-                if hasPendingChanges {
+                ToolbarItem(placement: .topBarTrailing) {
+                    options.disabled(checking || actions.busy)
+                }
+                if hasPendingChanges && !reviewMode && !batchReached && !deck.finished {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("结算 (\(deck.trashItems.count + deck.favoriteItems.count))") {
+                        Button("复核 (\(pendingCount))") {
                             reviewMode = true
+                            checkpoint()
                         }
                     }
                 }
             }
             .confirmationDialog("尚未应用本轮整理结果", isPresented: $confirmClose, titleVisibility: .visible) {
-                Button("去结算（\(deck.trashItems.count + deck.favoriteItems.count) 项）") {
+                Button("复核结果（\(pendingCount) 项）") {
                     reviewMode = true
                 }
-                Button("放弃并关闭", role: .destructive) { dismiss() }
+                Button("保存进度并关闭") { leave() }
+                Button("放弃并关闭", role: .destructive) { leave(discard: true) }
                 Button("继续整理", role: .cancel) {}
             } message: {
-                Text("已标记 \(deck.favoriteItems.count) 项收藏、\(deck.trashItems.count) 项待删。直接关闭将不会保存本轮标记。")
+                Text("已标记 \(deck.favoriteItems.count) 项收藏、\(deck.trashItems.count - excluded.count) 项待删。放弃会清除本机挑片进度和未应用的标记，原件不受影响。")
+            }
+            .confirmationDialog("清除本机挑片草稿？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("清除草稿并关闭", role: .destructive) { leave(discard: true) }
+            } message: { Text("仅清除进度和未应用的标记，不会更改原件或 NAS 进度。") }
+            .confirmationDialog("从当前范围重新开始？", isPresented: $confirmReplace, titleVisibility: .visible) {
+                Button("替换本机草稿", role: .destructive) { beginCurrent() }
+            } message: { Text("本机会改为记录这 \(deck.items.count) 项。上次的进度和未应用的标记将被替换。") }
+            .sheet(isPresented: $cloudOpen) {
+                if let api = store.api {
+                    TriageSyncSheet(api: api, deck: deck, position: previous == nil && !deck.items.isEmpty ? position : nil) { state, removed in
+                        adopt(state, title: "从 NAS 接续", removed: removed)
+                    }
+                }
             }
             .sheet(item: $addToAlbumItem) { AlbumStudio(items: [$0]) }
             .removalSheet($removal, onChange: {
-                if deck.favoriteItems.isEmpty || favoritesApplied { dismiss() }
+                deck.finishTrashReview()
+                excluded.removeAll()
+                checkpoint()
+                if deck.favoriteItems.isEmpty && deck.finished { leave() }
             })
             .galleryPresentation(actions)
+            .interactiveDismissDisabled(hasPendingChanges || actions.busy || checking)
+            .task {
+                guard !loaded else { return }
+                loaded = true
+                scope = store.visibleScope
+                do { previous = try await PickShelf.shared.position(scope) }
+                catch { problem = error.localizedDescription }
+                checking = false
+            }
+            .onDisappear { resuming?.cancel() }
+            .onChange(of: store.visibleScope) { dismiss() }
+            .onChange(of: store.api?.unlockCookie) { dismiss() }
+            .onChange(of: store.status) { if deck.items.contains(where: { $0.local != nil }) { dismiss() } }
+            .onChange(of: store.localGeneration) {
+                if !checking && previous == nil && PickReference.lostAccess(to: deck.items, in: store.local) { dismiss() }
+            }
             .sensoryFeedback(.impact(weight: .light), trigger: feedbackCount)
             .sensoryFeedback(.selection, trigger: crossedCommitThreshold)
+        }
+    }
+
+    private func continuePicking() {
+        if batchReached { batchStart = deck.cursor }
+        reviewMode = false
+        checkpoint()
+    }
+
+    private var options: some View {
+        Menu {
+            if previous == nil && !deck.items.isEmpty {
+                Section("每批浏览") {
+                    Picker("每批浏览", selection: Binding(get: { batchSize }, set: { value in
+                        batchSize = value
+                        batchStart = deck.cursor
+                        checkpoint()
+                    })) {
+                        Text("20 张").tag(20)
+                        Text("连续浏览").tag(0)
+                    }.pickerStyle(.inline)
+                }
+                Button("查看结果") { reviewMode = true; checkpoint() }
+                Button("保存进度并关闭") { leave(saveCurrent: true) }
+            }
+            if store.api != nil && store.api?.session.role != "viewer" {
+                Button("跨设备接续", systemImage: "arrow.triangle.2.circlepath") { cloudOpen = true }
+                    .disabled(store.offline)
+            }
+            if previous != nil || started {
+                Button("清除本机草稿", systemImage: "trash", role: .destructive) { confirmDiscard = true }
+            }
+        } label: { Label("挑片选项", systemImage: "ellipsis.circle") }
+        .accessibilityIdentifier("triage.options")
+    }
+
+    private func resumeOptions(_ draft: TriagePosition) -> some View {
+        List {
+            Section {
+                Label(draft.title, systemImage: "rectangle.stack")
+                LabeledContent("已浏览", value: "\(draft.marks.count) / \(draft.count)")
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("已浏览 \(draft.marks.count) / \(draft.count)")
+                    .accessibilityIdentifier("triage.resumeProgress")
+                LabeledContent("上次挑片", value: draft.changed.formatted())
+                let pending = draft.marks.filter { $0 == "f" || $0 == "t" }.count - draft.excluded.count
+                if pending > 0 { LabeledContent("待复核", value: "\(pending) 项") }
+                Button("继续上次挑片") { resume(draft) }.accessibilityIdentifier("triage.resume")
+            } footer: {
+                Text("按上次筛选出的顺序接续，自动排除失效或无法访问的原件。待复核标记不会自动应用。")
+            }
+            if !deck.items.isEmpty {
+                Section {
+                    Button("从当前范围开始（\(deck.items.count) 项）") { confirmReplace = true }
+                }
+            }
         }
     }
 
@@ -105,8 +338,9 @@ struct PhotoTriageSheet: View {
                     .tint(GalleryPalette.actionFill)
                 HStack {
                     Text("\(deck.cursor + 1) / \(deck.items.count)").monospacedDigit()
+                        .accessibilityIdentifier("triage.counter")
                     Spacer()
-                    Text("保留 \(deck.keptCount) · 收藏 \(deck.favoriteItems.count) · 待删 \(deck.trashItems.count)")
+                    Text("已跳过 \(deck.skippedCount) · 待收藏 \(deck.favoriteItems.count) · 待删 \(deck.trashItems.count - excluded.count)")
                         .monospacedDigit()
                 }
                 .font(.caption).foregroundStyle(.secondary)
@@ -143,6 +377,9 @@ struct PhotoTriageSheet: View {
                                         .opacity(max(0.35, dragProgress))
                                 }
                             }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("第 \(deck.cursor + 1) 项，\(current.wallMediaLabel)")
+                            .accessibilityIdentifier("triage.card")
                             .offset(drag)
                             .rotationEffect(.degrees(Double(drag.width / 22)))
                             .gesture(
@@ -170,25 +407,36 @@ struct PhotoTriageSheet: View {
             }
             .padding(.horizontal, 14)
 
-            if deck.cursor < 2 {
-                Text("左滑待删 · 上滑收藏 · 右滑保留")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .transition(.opacity)
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if deck.cursor < 2 {
+                        Text("左滑待删 · 上滑收藏 · 右滑保留")
+                            .font(.caption).foregroundStyle(.secondary).transition(.opacity)
+                    }
+                    if let current = deck.current {
+                        Text(current.date == .distantPast ? "日期未知" : current.date.formatted(date: .abbreviated, time: .shortened))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    preferred = preferred == deck.cursor ? nil : deck.cursor
+                    checkpoint()
+                } label: {
+                    Image(systemName: preferred == deck.cursor ? "star.fill" : "star")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(preferred == deck.cursor ? "取消首选" : "选为首选")
+                .accessibilityIdentifier("triage.preferred")
+                Button("跳过", systemImage: "forward.end") { commit(.skip) }
+                    .font(.subheadline).frame(minHeight: 44)
+                    .accessibilityHint("不作标记，查看下一项")
             }
-
-            if let current = deck.current {
-                Text(current.date == .distantPast ? "日期未知" : current.date.formatted(date: .abbreviated, time: .shortened))
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
+            .padding(.horizontal)
 
             HStack(spacing: 8) {
-                triageButton("撤销", symbol: "arrow.uturn.backward", color: .secondary, highlighted: false) {
-                    withAnimation(reduced ? nil : .snappy(duration: 0.2)) {
-                        _ = deck.undo()
-                        feedbackCount += 1
-                    }
-                }.disabled(!deck.canUndo)
+                triageButton("撤销", symbol: "arrow.uturn.backward", color: .secondary, highlighted: false, action: undo)
+                    .disabled(!deck.canUndo)
 
                 triageButton("待删", symbol: "trash.fill", color: .red, highlighted: dragPreviewDirection == .trash) { commit(.trash) }
 
@@ -207,7 +455,7 @@ struct PhotoTriageSheet: View {
 
     private func card(_ item: GalleryItem, size: CGSize) -> some View {
         let width = max(200, min(size.width, 460))
-        let height = max(240, size.height - 8)
+        let height = max(1, size.height - 8)
         return ZStack(alignment: .bottomLeading) {
             GalleryImage(item: item, cover: true)
                 .frame(width: width, height: height)
@@ -260,41 +508,97 @@ struct PhotoTriageSheet: View {
         feedbackCount += 1
         withAnimation(reduced ? nil : .easeOut(duration: 0.16)) {
             drag = .zero
+            if decision == .trash && preferred == deck.cursor { preferred = nil }
             deck.decide(decision)
         }
+        checkpoint()
     }
 
     private var summaryView: some View {
-        List {
+        let selected = pendingTrash
+        return List {
+            if batchReached && !deck.finished {
+                Section {
+                    Label("这一批已看完", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                    Button("继续下一批（\(min(batchSize, deck.remaining)) 项）") { continuePicking() }
+                        .accessibilityIdentifier("triage.nextBatch")
+                    Button("保存进度并关闭") { leave() }
+                }
+            }
+            if let preferred, deck.items.indices.contains(preferred) {
+                let item = deck.items[preferred]
+                Section("首选") {
+                    HStack {
+                        GalleryImage(item: item, cover: true).frame(width: 60, height: 60).clipShape(.rect(cornerRadius: 8))
+                        Text(item.remote?.filename ?? item.date.formatted()).lineLimit(2)
+                        Spacer()
+                        Button("取消首选") { self.preferred = nil; checkpoint() }.buttonStyle(.borderless)
+                    }
+                }
+            }
             Section("本轮整理结果") {
                 LabeledContent("已浏览", value: "\(deck.cursor) / \(deck.items.count) 项")
-                LabeledContent("保留", value: "\(deck.keptCount) 项")
-                LabeledContent("标记收藏", value: "\(deck.favoriteItems.count) 项")
-                LabeledContent("标记待删", value: "\(deck.trashItems.count) 项")
+                LabeledContent("保留（含收藏）", value: "\(deck.keptCount) 项")
+                LabeledContent("跳过", value: "\(deck.skippedCount) 项")
+                if deck.canUndo {
+                    Button("撤销上一步", systemImage: "arrow.uturn.backward", action: undo)
+                        .disabled(actions.busy)
+                }
+                if !deck.finished && !batchReached {
+                    Button("继续整理剩余 \(deck.remaining) 项") { continuePicking() }
+                        .disabled(actions.busy)
+                }
             }
             if !deck.favoriteItems.isEmpty {
                 Section {
-                    Button(favoritesApplied ? "已完成收藏" : "应用 \(deck.favoriteItems.count) 项收藏",
-                           systemImage: favoritesApplied ? "checkmark.circle.fill" : "heart.fill") {
-                        actions.favorite(deck.favoriteItems, value: true, store: store, work: work, both: true)
-                        favoritesApplied = true
+                    Button("应用 \(deck.favoriteItems.count) 项收藏", systemImage: "heart.fill") {
+                        actions.favorite(deck.favoriteItems, value: true, store: store, work: work, both: true) {
+                            deck.finishFavorites()
+                            checkpoint()
+                        }
                     }
-                    .disabled(favoritesApplied || actions.busy)
+                    .disabled(actions.busy)
+                }
+            }
+            if deck.finished && !hasPendingChanges {
+                Section {
+                    Button("完成并清除本机进度") { confirmDiscard = true }
+                } footer: {
+                    Text("关闭会保留这份进度，方便回来查看首选。")
                 }
             }
             if !deck.trashItems.isEmpty {
                 Section {
-                    Button("复核并删除 \(deck.trashItems.count) 项待删照片", systemImage: "trash", role: .destructive) {
-                        removal = RemovalPlan(deck.trashItems, session: store.api?.session, queue: work.libraryQueue)
+                    ForEach(deck.trashItems) { item in
+                        let checked = !excluded.contains(item.id)
+                        Button {
+                            if checked { excluded.insert(item.id) } else { excluded.remove(item.id) }
+                            checkpoint()
+                        } label: {
+                            HStack {
+                                GalleryImage(item: item, cover: true)
+                                    .frame(width: 54, height: 54).clipped().clipShape(.rect(cornerRadius: 7))
+                                    .accessibilityHidden(true)
+                                Text(item.remote?.filename ?? (item.date == .distantPast ? item.wallMediaLabel : item.date.formatted()))
+                                    .lineLimit(2).foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                    .imageScale(.large)
+                            }
+                        }
+                        .accessibilityValue(checked ? "已选待删" : "保留")
+                        .accessibilityIdentifier("triage.review.\(item.id)")
+                        .disabled(actions.busy)
                     }
-                    .disabled(store.changingPhotos || actions.busy)
+                    Button("复核删除范围（\(selected.count) 项）", systemImage: "trash", role: .destructive) {
+                        removal = RemovalPlan(selected, session: store.api?.session, queue: work.libraryQueue)
+                    }
+                    .accessibilityIdentifier("triage.reviewScope")
+                    .disabled(selected.isEmpty || store.changingPhotos || actions.busy)
+                } header: {
+                    Text("待删 · 已选 \(selected.count) / \(deck.trashItems.count) 项")
                 } footer: {
-                    Text("将进入安全删除复核页，确认原件位置、独立备份与删除范围后才会执行。")
-                }
-            }
-            if !deck.finished {
-                Section {
-                    Button("继续整理剩余 \(deck.remaining) 项") { reviewMode = false }
+                    Text("可取消勾选要保留的照片。下一步核对原件位置和独立备份，确认删除范围后才会执行。")
                 }
             }
         }

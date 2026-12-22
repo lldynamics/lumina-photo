@@ -250,6 +250,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var moveToFolderOpen = false
     @State private var confirmRemoveFromAlbum = false
     @State private var triageOpen = false
+    @State private var hasPickDraft = false
     @State private var inspectorEditing: GalleryItem?
     @State private var vaultItems: [GalleryItem] = []
     @State private var vaultOpen = false
@@ -266,6 +267,13 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @ViewBuilder let footer: () -> Footer
 
     private var rows: [GalleryItem] { grid.items }
+    private var emptyPickScope: String? {
+        guard home && rows.isEmpty && !triageOpen && !selecting else { return nil }
+        return store.visibleScope?.uuidString ?? "device"
+    }
+    private var canResumePicks: Bool {
+        hasPickDraft || (store.api != nil && store.api?.session.role != "viewer" && !store.offline)
+    }
     private var topDate: Date? {
         guard let top, let i = grid.index[top] else { return rows.first?.date }
         return rows[i].date
@@ -280,12 +288,21 @@ struct GalleryWall<Header: View, Footer: View>: View {
 
     var body: some View {
         wallWithSheets
+            .task(id: emptyPickScope) {
+                hasPickDraft = false
+                guard emptyPickScope != nil else { return }
+                let draft = try? await PickShelf.shared.position(store.visibleScope)
+                if !Task.isCancelled { hasPickDraft = draft != nil }
+            }
             .fullScreenCover(isPresented: $triageOpen) {
-                PhotoTriageSheet(items: rows, title: album?.title ?? "快速滑卡整理")
+                let selection = selecting && !chosen.isEmpty
+                let scope = album?.title ?? bulk?.title ?? (home ? store.source.title : "当前筛选")
+                PhotoTriageSheet(items: selection ? selectedItems : rows, title: album?.title ?? "快速滑卡整理",
+                                 rangeTitle: scope + (selection ? " · 已选项目" : " · 已载入项目"))
             }
             .fullScreenCover(item: $inspectorEditing) { PhotoStudio(item: $0) }
             .onChange(of: store.commandTriageTick) { _, _ in
-                if home && !rows.isEmpty && viewer == nil { triageOpen = true }
+                if home && viewer == nil { triageOpen = true }
             }
             .sheet(isPresented: $vaultOpen, onDismiss: { vaultItems = [] }) {
                 QuickVaultImportSheet(items: vaultItems) { message in
@@ -442,7 +459,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 else if configuredInspector { inspect = preferInspector }
             }
             .toolbar { controls }
-            .toolbar(compact && !selecting && home && !inspect && scale == .all && !type.isAccessibilitySize ? .hidden : .automatic, for:.navigationBar)
+            .toolbar(compact && !rows.isEmpty && !selecting && home && !inspect && scale == .all && !type.isAccessibilitySize ? .hidden : .automatic, for:.navigationBar)
             .galleryLegacyBarBackground(.ultraThinMaterial)
             .toolbar(selecting ? .hidden : .automatic, for: .tabBar)
             .sensoryFeedback(.selection, trigger: chosen.count)
@@ -1365,9 +1382,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
         }
     }
 
-    private func excerpt(_ range: Range<Int>, _ title: String) {
+    private func excerpt(_ range: Range<Int>, _ title: String, trip: Bool = false) {
         guard range.lowerBound >= 0, range.upperBound <= rows.count else { return }
-        excerptSheet = WallExcerpt(title:title,grid:GridSnapshot(Array(rows[range])))
+        excerptSheet = WallExcerpt(title: title, grid: GridSnapshot(Array(rows[range])), isTrip: trip)
     }
 
     private func dayHeader(_ day: TimelineDay) -> some View {
@@ -1389,7 +1406,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                                  if day.date != .distantPast { beginRange(.range, day.date) }
                                  else { rangeStart = day.id; chooseDay = true }
                              },showTrip:{
-                                 if let trip { excerpt(trip,"旅行片段") }
+                                 if let trip { excerpt(trip, "旅行片段", trip: true) }
                              },event:{ excerpt($0,WallDate.title(day.id)) })
     }
 
@@ -1548,6 +1565,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
     }
 
     @ToolbarContentBuilder private var controls: some ToolbarContent {
+        if home && rows.isEmpty && !selecting && canResumePicks {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("挑片进度", systemImage: "rectangle.stack") { triageOpen = true }
+                    .accessibilityIdentifier("gallery.pickProgress")
+            }
+        }
         if !rows.isEmpty || selecting {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(selecting ? "取消" : "选择") {
@@ -1581,7 +1604,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                         }
                         Button("滑卡快速整理", systemImage: "rectangle.portrait.on.rectangle.portrait.angled") {
                             triageOpen = true
-                        }.disabled(rows.isEmpty)
+                        }
                         Button("照片访问与匹配", systemImage: "photo.stack") { store.tab = .account }
                     } label: { Label("显示选项", systemImage: "ellipsis") }
                 }
@@ -1642,6 +1665,11 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 Button("跨页选择日期或范围", systemImage: "calendar") { beginRange(.day) }
                 Button("选择全部结果", systemImage: "checkmark.rectangle.stack") { beginRange(.all) }.keyboardShortcut("a")
                     .accessibilityIdentifier("bulk.all")
+                if !chosen.isEmpty {
+                    Button("从所选项目开始挑片", systemImage: "rectangle.portrait.on.rectangle.portrait.angled") {
+                        triageOpen = true
+                    }.accessibilityIdentifier("bulk.triage")
+                }
                 Button("全选已加载项目") { acrossPages = []; chosen = Set(grid.index.keys) }
                 Button("按已加载日期选择") { chooseDay = true }
                 if sizeClass == .regular { Toggle("显示相册拖放栏", isOn: $dropShelf) }

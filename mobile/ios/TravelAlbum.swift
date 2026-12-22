@@ -18,6 +18,7 @@ struct TravelAlbum: View {
 
     var body: some View {
         List {
+            TripDraftSection(preset: .footprint(year: year, region: region, visits: stops))
             if store.api != nil && store.canRead {
                 Picker("来源", selection: $nas) {
                     Text("本机").tag(false)
