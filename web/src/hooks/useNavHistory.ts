@@ -24,6 +24,7 @@ interface UseNavHistoryParams {
   activeTagPath: string | null;
   overlayOpen: boolean;
   onEntryChange?: (entryId: number, isPopRestore: boolean) => void;
+  onOverlayBack?: () => boolean;
   onRestoreState: (state: {
     entryId?: number;
     section?: NavSection;
@@ -46,6 +47,7 @@ export function useNavHistory({
   activeTagPath,
   overlayOpen,
   onEntryChange,
+  onOverlayBack,
   onRestoreState,
 }: UseNavHistoryParams): void {
   const suppressPushRef = useRef(false);
@@ -60,6 +62,8 @@ export function useNavHistory({
   const nextEntryIdRef = useRef(Math.max(1, initialEntryId + 1));
   const currentEntryIdRef = useRef(Math.max(1, initialEntryId));
   const lastStateRef = useRef<NavHistoryState | null>(null);
+  const onOverlayBackRef = useRef(onOverlayBack);
+  onOverlayBackRef.current = onOverlayBack;
   const onRestoreRef = useRef(onRestoreState);
   onRestoreRef.current = onRestoreState;
   const onEntryChangeRef = useRef(onEntryChange);
@@ -256,6 +260,13 @@ export function useNavHistory({
         return;
       }
       const prev = lastStateRef.current;
+      // A nested review or pending triage gets first refusal on the back gesture.
+      // Restore the consumed sentinel until the user explicitly exits.
+      if (prev?.overlayOpen && !st.overlayOpen && st.entryId === prev.entryId && onOverlayBackRef.current?.()) {
+        window.history.pushState(prev, '');
+        pushedOverlaySentinelRef.current = true;
+        return;
+      }
       const targetSection = st.section ?? prev?.section ?? 'all';
       const targetFolder = st.activeFolder ?? null;
       const targetAlbumId = st.activeAlbumId ?? null;

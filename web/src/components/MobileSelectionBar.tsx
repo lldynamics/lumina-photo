@@ -3,6 +3,7 @@ import {
   Album, CalendarClock, CheckCircle2, Columns2, Download, FolderInput,
   Heart, HeartHandshake, HeartOff, Loader2, MoreHorizontal, RotateCcw, Share, Share2, Sparkles, Star, Tag, Trash2, X,
 } from 'lucide-react';
+import { useAsyncAction } from '../hooks/useAsync';
 import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useCatalog } from '../context/CatalogContext';
 import { useNavigation } from '../context/NavigationContext';
@@ -20,6 +21,69 @@ const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-zinc-200 dark:bord
 const MAX_NATIVE_SHARE_ITEMS = 10;
 const MAX_NATIVE_SHARE_BYTES = 150 * 1024 * 1024;
 
+// The same actions and permission checks drive the desktop header and the
+// mobile bottom bar. Pickers live outside the sticky header for viewport sizing.
+export const SelectionActions: React.FC = () => {
+  const nav = useNavigation();
+  const ov = useOverlay();
+  const sel = useSelectionActions();
+  const { selectedIds, batchBusy } = useSelection();
+  const favorite = resolveSelectionFavoriteAction(selectedIds, sel.loadedItemMapRef.current, nav.section);
+  const canCompare = selectedIds.size >= 2 && selectedIds.size <= 4;
+  const button = `${BAR_BTN} lg:flex-none lg:flex-row lg:gap-1.5 lg:text-[13px] lg:px-2.5 lg:min-h-9 lg:rounded-xl lg:hover:bg-zinc-100 dark:lg:hover:bg-zinc-800 disabled:opacity-50 [&_svg]:size-5 lg:[&_svg]:size-4`;
+  return <>
+    <button type="button" disabled={batchBusy} onClick={() => ov.setMobileSelectionSheet('album')} title="加入精选集，原件位置不变" aria-label="加入精选集"
+      className={`${button} text-blue-700 dark:text-blue-300 lg:bg-blue-50 dark:lg:bg-blue-900/25`}>
+      <Album /><span><span className="hidden lg:inline">加入</span>精选集</span>
+    </button>
+    <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction(favorite)} className={button}>
+      {favorite === 'unfavorite' ? <HeartOff /> : <Heart />}<span>{favorite === 'unfavorite' ? '取消收藏' : '收藏'}</span>
+    </button>
+    {canCompare && <button type="button" disabled={batchBusy} onClick={ov.openCompareSelection} title="并排对比 2–4 张照片" className={button}>
+      <Columns2 /><span>对比</span>
+    </button>}
+    {!nav.isViewingLockedFolder && <button type="button" disabled={batchBusy} onClick={ov.openShareSelection} className={button}>
+      <Share2 /><span>分享</span>
+    </button>}
+    <button type="button" disabled={batchBusy} onClick={() => ov.setMobileSelectionSheet('more')} className={button}>
+      <MoreHorizontal /><span>更多</span>
+    </button>
+    <span aria-hidden="true" className="w-px self-center h-6 bg-zinc-200 dark:bg-zinc-700 mx-0.5 shrink-0" />
+    <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('trash')} title="移入相册回收站，可撤销"
+      className={`${button} text-rose-700 dark:text-rose-300`}>
+      <Trash2 /><span>删除</span>
+    </button>
+  </>;
+};
+
+const CollectionPicker: React.FC<{ close: () => void }> = ({ close }) => {
+  const { albums } = useCatalog();
+  const { batchBusy } = useSelection();
+  const nav = useNavigation();
+  const sel = useSelectionActions();
+  const flat = useMemo(() => flattenAlbumOptions(albums), [albums]);
+  const [name, setName] = useState('');
+  const act = useAsyncAction('未能新建并加入精选集');
+  return <div className="space-y-4 text-sm">
+    <p className="text-zinc-600 dark:text-zinc-300">精选集只记录照片的归属，不移动或复制磁盘原件。</p>
+    <form className="flex flex-wrap gap-2" onSubmit={async e => {
+      e.preventDefault();
+      if (name.trim() && await act.run(() => sel.createAlbumFromSelection(name))) close();
+    }}>
+      <input type="text" aria-label="新精选集名称" placeholder="新精选集名称" value={name} disabled={batchBusy}
+        onChange={e => { setName(e.target.value); act.clearError(); }} className="min-w-0 basis-36 flex-1 border border-zinc-300 dark:border-zinc-700 px-3 rounded-xl min-h-11 bg-transparent" />
+      <button type="submit" disabled={!name.trim() || batchBusy || act.busy} className="px-3 min-h-11 bg-blue-600 text-white rounded-xl disabled:opacity-50">{act.busy ? '正在加入…' : '新建并加入'}</button>
+    </form>
+    {act.error && <p role="alert" className="text-rose-600 dark:text-rose-300">{act.error}</p>}
+    {flat.length > 0 && <fieldset disabled={batchBusy} className="space-y-2">
+      <legend className="text-xs font-medium text-zinc-600 dark:text-zinc-400">加入已有精选集</legend>
+      <AlbumPickerList variant="chips" albums={flat} onSelectAlbum={albumId => { close(); void sel.handleBatchAction('addToAlbum', { albumId }); }} />
+    </fieldset>}
+    {nav.section === 'album' && nav.activeAlbumId !== null && <button type="button" disabled={batchBusy}
+      className="text-rose-700 dark:text-rose-300 py-2" onClick={() => { close(); void sel.handleBatchAction('removeFromAlbum', { albumId: nav.activeAlbumId! }); }}>从当前精选集移除，保留原件</button>}
+  </div>;
+};
+
 export const MobileSelectionBar: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
@@ -31,12 +95,11 @@ export const MobileSelectionBar: React.FC = () => {
   const sheet = ov.mobileSelectionSheet;
   const setSheet = ov.setMobileSelectionSheet;
   const [sharingNative, setSharingNative] = useState(false);
-  const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(Boolean(sheet), () => setSheet(null));
-  const canNativeShare = useMemo(() => supportsWebFileShare(), []);
-  const sheetModalRef = useModalFocus(Boolean(sheet));
+  const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(Boolean(sheet && !batchBusy), () => setSheet(null));
+  const canNativeShare = useMemo(() => supportsWebFileShare(), []) && !nav.isViewingLockedFolder;
+  const sheetModalRef = useModalFocus(Boolean(sheet), () => { if (!batchBusy) setSheet(null); });
 
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
-  const flatAlbums = useMemo(() => flattenAlbumOptions(catalog.albums), [catalog.albums]);
   const defaultCreateLib = useMemo(
     () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? null,
     [catalog.folderTrees],
@@ -50,18 +113,6 @@ export const MobileSelectionBar: React.FC = () => {
   useEffect(() => {
     if (selectedCount <= 0 && sheet !== null) setSheet(null);
   }, [selectedCount, sheet, setSheet]);
-
-  useEffect(() => {
-    if (!sheet) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setSheet(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [sheet, setSheet]);
 
   if (selectedCount <= 0) return null;
 
@@ -109,8 +160,6 @@ export const MobileSelectionBar: React.FC = () => {
     }
   };
 
-  const sheetBtn = (active: boolean) =>
-    `${BAR_BTN} ${active ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-700 dark:text-zinc-200'}`;
   const favAction = resolveSelectionFavoriteAction(selectedIds, sel.loadedItemMapRef.current, nav.section);
 
   return (
@@ -145,41 +194,18 @@ export const MobileSelectionBar: React.FC = () => {
             )}
           </>
         ) : (
-          <>
-            <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'move' ? null : 'move')} className={`${sheetBtn(sheet === 'move')} disabled:opacity-50`}>
-              <FolderInput className="w-5 h-5" /><span>移到目录</span>
-            </button>
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => void sel.handleBatchAction(favAction)}
-              className={`${BAR_BTN} ${favAction === 'unfavorite' ? 'text-zinc-600 dark:text-zinc-300' : 'text-rose-600 dark:text-rose-400'} disabled:opacity-50`}
-            >
-              {batchBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : favAction === 'unfavorite' ? <HeartOff className="w-5 h-5" /> : <Heart className="w-5 h-5" />}
-              <span>{favAction === 'unfavorite' ? '取消收藏' : '收藏'}</span>
-            </button>
-            <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'organize' ? null : 'organize')} className={`${sheetBtn(sheet === 'organize')} disabled:opacity-50`}>
-              <Sparkles className="w-5 h-5" /><span>整理</span>
-            </button>
-            <button type="button" disabled={batchBusy} onClick={() => setSheet(sheet === 'more' ? null : 'more')} className={`${sheetBtn(sheet === 'more')} disabled:opacity-50`}>
-              <MoreHorizontal className="w-5 h-5" /><span>更多</span>
-            </button>
-            <span aria-hidden="true" className="w-px self-center h-6 bg-zinc-200 dark:bg-zinc-800 mx-0.5 shrink-0" />
-            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('trash')} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
-              <Trash2 className="w-5 h-5" /><span>回收站</span>
-            </button>
-          </>
+          <SelectionActions />
         )}
       </div>
 
       {sheet && (
-        <div className="fixed inset-0 z-45 safe-dialog bg-black/50 backdrop-blur-xs flex flex-col items-center justify-end sm:justify-center" onClick={() => setSheet(null)}>
+        <div className="fixed inset-0 z-45 safe-dialog bg-black/50 backdrop-blur-xs flex flex-col items-center justify-end sm:justify-center" onClick={() => { if (!batchBusy) setSheet(null); }}>
           <div
             ref={sheetModalRef}
             tabIndex={-1}
             role="dialog"
             aria-modal="true"
-            aria-label="移动端批量操作面板"
+            aria-label="批量操作面板"
             onClick={(e) => e.stopPropagation()}
             style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
             className={`w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 max-h-[min(85dvh,100%)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 shadow-2xl ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
@@ -194,16 +220,18 @@ export const MobileSelectionBar: React.FC = () => {
               <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-200 dark:border-zinc-800">
                 <div className="text-sm font-semibold">
                   {sheet === 'move' ? `移动 / 复制 ${selectedCount} 项到相册目录`
+                    : sheet === 'album' ? `加入精选集 · ${selectedCount} 项`
                     : sheet === 'organize' ? `整理已选 ${selectedCount} 项`
                     : `更多操作（已选 ${selectedCount} 项）`}
                 </div>
-                <button type="button" onClick={() => setSheet(null)} aria-label="关闭操作面板" className="size-10 grid place-items-center rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
+                <button type="button" disabled={batchBusy} onClick={() => setSheet(null)} aria-label="关闭操作面板" className="size-10 grid place-items-center rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
             <div className="overflow-y-auto p-4 space-y-4 text-xs">
+              {sheet === 'album' && <CollectionPicker close={() => setSheet(null)} />}
               {sheet === 'move' && (
                 <FolderTargetPickerContent
                   variant="sheet"
@@ -253,13 +281,6 @@ export const MobileSelectionBar: React.FC = () => {
                     </button>
                   )}
 
-                  {flatAlbums.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Album className="w-3.5 h-3.5 text-indigo-500" />加入虚拟精选集</div>
-                      <AlbumPickerList variant="chips" albums={flatAlbums} onSelectAlbum={(albumId) => { setSheet(null); void sel.handleBatchAction('addToAlbum', { albumId }); }} />
-                    </div>
-                  )}
-
                   <div className="space-y-2">
                     <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Tag className="w-3.5 h-3.5 text-emerald-500" />批量标签</div>
                     <TagPickerContent variant="sheet" tags={catalog.tags} onApplyTag={(action, tagPath) => { setSheet(null); void sel.handleBatchAction(action, { tagPath }); }} />
@@ -268,7 +289,9 @@ export const MobileSelectionBar: React.FC = () => {
               )}
 
               {sheet === 'more' && (
-                <div className="grid grid-cols-1 gap-2">
+                <div className="grid grid-cols-1 gap-2 text-sm">
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">相册整理</p>
+                  <button type="button" className={MORE_BTN} onClick={() => setSheet('organize')}><Sparkles className="size-4" />评分、标签、整理状态{nav.isViewingLockedFolder ? '' : '与家庭相册'}</button>
                   {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
                     <button
                       type="button"
@@ -282,8 +305,6 @@ export const MobileSelectionBar: React.FC = () => {
                   )}
                   {[
                     { show: true, label: '导出选中照片 / ZIP 打包下载', icon: <Download className="w-4 h-4 text-indigo-500" />, onClick: ov.openExportSelection },
-                    { show: !nav.isViewingLockedFolder, label: '创建分享外链', icon: <Share2 className="w-4 h-4 text-blue-500" />, onClick: ov.openShareSelection },
-                    { show: selectedCount >= 2 && selectedCount <= 4, label: '并排放大对比（2–4 张）', icon: <Columns2 className="w-4 h-4 text-sky-500" />, onClick: ov.openCompareSelection },
                     { show: true, label: '批量修正拍摄时间 / 地点', icon: <CalendarClock className="w-4 h-4 text-teal-500" />, onClick: ov.openBatchDateSelection },
                     {
                       show: true,
@@ -299,6 +320,8 @@ export const MobileSelectionBar: React.FC = () => {
                         {item.icon}{item.label}
                       </button>
                     ))}
+                  <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">磁盘原件</p>
+                  <button type="button" className={MORE_BTN} onClick={() => setSheet('move')}><FolderInput className="size-4" />移动或复制原件到目录</button>
                 </div>
               )}
             </div>

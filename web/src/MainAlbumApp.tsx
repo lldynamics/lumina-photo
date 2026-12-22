@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { Minimize2 } from 'lucide-react';
 import { AdminLoginGate } from './components/AdminAuthModal';
 import { AppMainContent } from './components/app/AppMainContent';
 import { AlbumFileDrop } from './components/app/AlbumFileDrop';
@@ -10,7 +11,7 @@ import { TopBar } from './components/TopBar';
 import { UploadFloatingBar } from './components/UploadFloatingBar';
 import { CatalogProvider, useCatalog } from './context/CatalogContext';
 import { NavigationProvider, useNavigation } from './context/NavigationContext';
-import { OverlayProvider } from './context/OverlayContext';
+import { OverlayProvider, useOverlay } from './context/OverlayContext';
 import { SelectionProvider, useSelection } from './context/SelectionContext';
 import { UploadQueueProvider } from './context/UploadQueueContext';
 import { sharedSmallThumbCache } from './lib/thumbCache';
@@ -33,10 +34,20 @@ const DiskWarning = () => {
 };
 
 const AppShell = () => {
-  const { selectedIds } = useSelection();
-  const { scrollToTopToken } = useNavigation();
+  const { selectedIds, mobileSelectMode } = useSelection();
+  const { scrollToTopToken, immersive, setImmersive, showOnboarding, activeFolderLockState } = useNavigation();
+  const { anyOverlayOpen } = useOverlay();
   const mainRef = useRef<HTMLElement>(null);
   const hasSelection = selectedIds.size > 0;
+  const wallOnly = immersive && !hasSelection && !mobileSelectMode && !showOnboarding && !activeFolderLockState;
+  useEffect(() => {
+    if (!wallOnly || anyOverlayOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) setImmersive(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [wallOnly, anyOverlayOpen, setImmersive]);
 
   useEffect(() => {
     if (scrollToTopToken <= 0 || !mainRef.current) return;
@@ -55,15 +66,20 @@ const AppShell = () => {
 
   return (
     <div className="album-shell h-dvh safe-inline flex bg-white dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100 overflow-hidden">
-      <Sidebar />
+      {!wallOnly && <Sidebar />}
       <main
         ref={mainRef}
         className={`flex-1 flex flex-col min-w-0 h-full ${hasSelection ? 'lg:pb-[env(safe-area-inset-bottom)]' : 'md:pb-[env(safe-area-inset-bottom)]'}`}
       >
-        <TopBar />
+        {wallOnly ? (
+          <button type="button" onClick={() => setImmersive(false)} title="退出沉浸浏览 (Esc)" aria-label="退出沉浸浏览"
+            className="group fixed z-30 top-[max(0.75rem,env(safe-area-inset-top))] right-[max(1.25rem,env(safe-area-inset-right))] min-h-11 min-w-11 px-3 flex items-center justify-center gap-2 rounded-full shadow-md text-white bg-zinc-900/70 hover:bg-zinc-900 focus-visible:ring-2 focus-visible:ring-blue-500">
+            <Minimize2 className="size-4" /><span className="text-xs hidden group-hover:inline group-focus-visible:inline">退出沉浸</span>
+          </button>
+        ) : <TopBar />}
         <DiskWarning />
         <AppMainContent />
-        {hasSelection ? <MobileSelectionBar /> : <MobileNav />}
+        {hasSelection ? <MobileSelectionBar /> : !wallOnly && <MobileNav />}
       </main>
       <AlbumFileDrop />
       <UploadFloatingBar />

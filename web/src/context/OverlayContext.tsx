@@ -49,6 +49,9 @@ function useOverlayController() {
   const [importModal, setImportModal] = useState<{
     defaultTarget: ActiveFolderSelection | null; drop?: FileDrop; files?: File[];
   } | null>(null);
+  const triageBackHandler = useRef<(() => boolean) | null>(null);
+  const reviewBackHandler = useRef<(() => boolean) | null>(null);
+  const [launchTriage, setLaunchTriage] = useState(false);
   const [triageOpen, setTriageOpen] = useState(false);
   const [toolDialog, setToolDialog] = useState<ToolDialog | null>(null);
   const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
@@ -60,7 +63,7 @@ function useOverlayController() {
     editing: SmartAlbum | null; initialFilter?: MediaFilterParams;
   } | null>(null);
   const [folderPickerState, setFolderPickerState] = useState<AppFolderPickerState | null>(null);
-  const [mobileSelectionSheet, setMobileSelectionSheet] = useState<'move' | 'organize' | 'more' | null>(null);
+  const [mobileSelectionSheet, setMobileSelectionSheet] = useState<'move' | 'organize' | 'album' | 'more' | null>(null);
   const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
   const [sidebarCreateTrigger, setSidebarCreateTrigger] = useState<{
     libraryId: number; parentPath: string; nonce: number;
@@ -209,7 +212,7 @@ function useOverlayController() {
       },
       openSettings: (tab?: SettingsTab) => {
         setSettingsStartOnIndex(tab === undefined);
-        setSettingsTab(tab ?? (latestRef.current.catalog.isAdmin ? 'ai' : 'appearance'));
+        setSettingsTab(tab ?? 'appearance');
       },
       openFolderPrivacy,
       openImport: (target?: ActiveFolderSelection) => setImportModal({ defaultTarget: target ?? null }),
@@ -327,7 +330,23 @@ function useOverlayController() {
 
   // Never carry photos or pending choices between accounts or privacy scopes.
   const toolScope = JSON.stringify([catalog.authStatus?.currentUser, catalog.privacyRefreshNonce]);
-  useEffect(() => { setToolDialog(null); }, [toolScope]);
+  useEffect(() => {
+    setToolDialog(null);
+    setCompareItems(null);
+    setTriageOpen(false);
+    setLaunchTriage(false);
+  }, [toolScope]);
+
+  useEffect(() => {
+    if (!launchTriage) return;
+    if (!catalog.canEdit || nav.section !== 'inbox' || anyOverlayOpen) {
+      setLaunchTriage(false);
+      return;
+    }
+    if (!nav.countReady) return;
+    setLaunchTriage(false);
+    setTriageOpen(true);
+  }, [launchTriage, nav.section, nav.totalCount, nav.countReady, anyOverlayOpen, catalog.canEdit]);
 
   const launchHandledRef = useRef(false);
   useEffect(() => {
@@ -360,7 +379,7 @@ function useOverlayController() {
     }
     if (launch.action === 'triage') {
       nav.selectMobileSection('inbox');
-      if (catalog.canEdit) setTriageOpen(true);
+      if (catalog.canEdit) setLaunchTriage(true);
       return;
     }
     if (hasTarget) {
@@ -394,6 +413,7 @@ function useOverlayController() {
     section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,
     activeSmartAlbumId: nav.activeSmartAlbumId, activePersonId: nav.activePersonId,
     activeTagPath: nav.activeTagPath, overlayOpen: anyOverlayOpen || nav.mobileMenuOpen,
+    onOverlayBack: () => reviewBackHandler.current?.() || triageBackHandler.current?.() || false,
     onEntryChange: (entryId, isPopRestore) => {
       nav.activeNavEntryIdRef.current = entryId;
       nav.setRestoredAnchor(isPopRestore ? (nav.savedAnchorsByEntryRef.current.get(entryId) ?? null) : null);
@@ -464,7 +484,7 @@ function useOverlayController() {
     lightboxId, setLightboxId, lightboxItems, setLightboxItems,
     lightboxBoundaryEnabled, lightboxInitialCrop, setLightboxInitialCrop, revealMedia,
     settingsTab, setSettingsTab, settingsStartOnIndex, folderPrivacyTarget, setFolderPrivacyTarget,
-    importModal, setImportModal, triageOpen, setTriageOpen,
+    importModal, setImportModal, triageOpen, setTriageOpen, triageBackHandler, reviewBackHandler,
     exportTarget, setExportTarget, shareTarget, setShareTarget,
     purgeTarget, setPurgeTarget, compareItems, setCompareItems,
     batchDateState, setBatchDateState, smartAlbumModalState, setSmartAlbumModalState,

@@ -38,13 +38,20 @@ export const AppOverlays: React.FC = () => {
             <AddSelectionModal />
           </ErrorBoundary>
         )}
-        {ov.triageOpen && (
+        {ov.triageOpen && catalog.canEdit && (
           <ErrorBoundary title="快速挑片遇到异常" onReset={() => ov.setTriageOpen(false)}>
             <MobileTriageModal
+              key={catalog.authScope}
+              account={JSON.stringify([catalog.authStatus?.currentUser?.id ?? 0, catalog.authStatus?.currentUser?.username])}
               open filter={nav.baseFilter} folderTrees={catalog.folderTrees}
               defaultVideoQuality={catalog.preferences.defaultVideoQuality}
               onClose={() => ov.setTriageOpen(false)}
-              onOpenTrash={() => { ov.setTriageOpen(false); nav.selectSection('trash'); }}
+              onClearFilters={nav.clearFilters}
+              backHandler={ov.triageBackHandler} reviewBackHandler={ov.reviewBackHandler}
+              onTrashed={(result) => {
+                catalog.setStats(result.stats);
+                sel.showTrashUndo(result, `已将 ${result.affected} 项移入回收站`);
+              }}
               onChanged={() => catalog.refreshCatalog('all')}
               onMoveToFolder={sel.moveMediaToFolder}
               onCreateFolderAlbum={catalog.createFolderAlbum}
@@ -136,7 +143,7 @@ export const AppOverlays: React.FC = () => {
             privacyRefreshNonce={catalog.privacyRefreshNonce}
             onUpdatePreferences={catalog.updatePreferences} onDensityChange={nav.setDensity}
             onAiStatusUpdated={catalog.setAiStatus} onLibrariesChanged={() => catalog.refreshCatalog('all')}
-            onOpenFolderPrivacy={ov.openFolderPrivacy} onJumpToFolder={nav.selectFolderAlbum}
+            onOpenFolderPrivacy={ov.openFolderPrivacy} onJumpToFolder={(id, path) => { nav.clearFilters(); nav.selectFolderAlbum(id, path); }}
             onOpenInbox={() => nav.selectSection('inbox')}
             onFolderTreesUpdated={ov.refreshAfterPrivacyChange}
             onAuthUpdated={(st) => { catalog.setAuthStatus(st); catalog.showToast('安全与成员配置已更新'); }}
@@ -211,39 +218,19 @@ export const AppOverlays: React.FC = () => {
         {ov.compareItems && (
           <CompareModal
             open items={ov.compareItems} onClose={() => ov.setCompareItems(null)} readOnly={!catalog.canEdit}
-            onKeepOnly={async (_keepId, trashIds) => {
-              try {
-                if (trashIds.length > 0) {
-                  const res = await api.batchMedia({ mediaIds: trashIds, action: 'trash' });
-                  catalog.setStats(res.stats);
-                  catalog.refreshCatalog('all', { updated: ['stats'] });
-                  sel.showTrashUndo(res, `已保留所选照片，并将 ${res.affected} 张移入回收站`);
-                }
-                ov.setCompareItems(null);
-                sel.handleClearSelection();
-              } catch (err) {
-                catalog.showToast((err as Error).message || '移入回收站失败');
-              }
+            filter={nav.section === 'folderAlbum' ? nav.baseFilter : {}}
+            reviewBackHandler={ov.reviewBackHandler}
+            onChoose={(preferred) => {
+              sel.setSelectedIds(new Set([preferred.id]));
+              ov.setCompareItems(null);
             }}
-            onTrashSingle={async (id) => {
-              try {
-                const res = await api.batchMedia({ mediaIds: [id], action: 'trash' });
-                catalog.setStats(res.stats);
-                catalog.refreshCatalog('all', { updated: ['stats'] });
-                sel.setSelectedIds((prev) => {
-                  if (!prev.has(id)) return prev;
-                  const next = new Set(prev);
-                  next.delete(id);
-                  return next;
-                });
-                ov.setCompareItems((prev) => {
-                  const next = prev?.filter((x) => x.id !== id) ?? [];
-                  return next.length > 0 ? next : null;
-                });
-                sel.showTrashUndo(res, '已移入回收站');
-              } catch (err) {
-                catalog.showToast((err as Error).message || '移入回收站失败');
-              }
+            onTrashed={(result) => {
+              const removed = new Set(result.trashUndo?.mediaIds ?? []);
+              catalog.setStats(result.stats);
+              catalog.refreshCatalog('all', { updated: ['stats'] });
+              sel.setSelectedIds(prev => new Set(Array.from(prev).filter(id => !removed.has(id))));
+              ov.setCompareItems(null);
+              sel.showTrashUndo(result, `已将 ${result.affected} 张移入回收站`);
             }}
             onToggleFavorite={async (item) => {
               try {

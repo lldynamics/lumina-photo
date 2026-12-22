@@ -5,7 +5,8 @@ import {
 import { useModalFocus } from '../hooks/useModalFocus';
 import { formatBytes, formatCaptureDate, mediaThumbLgUrl } from '../lib/format';
 import { clampPanOffset, resizePanOffset } from '../lib/mobileOrganize';
-import type { MediaItem } from '../lib/types';
+import { TrashReview } from './shared/TrashReview';
+import type { BatchActionResult, MediaFilterParams, MediaItem } from '../lib/types';
 import { observeViewportChanges } from '../lib/viewport';
 
 interface PaneTransform { scale: number; pan: { x: number; y: number } }
@@ -15,16 +16,20 @@ export const CompareModal: React.FC<{
   open: boolean;
   items: MediaItem[];
   onClose: () => void;
-  onKeepOnly: (keepId: number, trashIds: number[]) => Promise<void>;
-  onTrashSingle: (id: number) => Promise<void>;
+  onChoose: (item: MediaItem) => void;
+  onTrashed: (result: BatchActionResult) => void;
+  filter: MediaFilterParams;
+  reviewBackHandler: React.MutableRefObject<(() => boolean) | null>;
   onToggleFavorite?: (item: MediaItem) => Promise<void>;
   readOnly?: boolean;
-}> = ({ open, items, onClose, onKeepOnly, onTrashSingle, onToggleFavorite, readOnly = false }) => {
+}> = ({ open, items, onClose, onChoose, onTrashed, filter, reviewBackHandler, onToggleFavorite, readOnly = false }) => {
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [paneTransforms, setPaneTransforms] = useState<Record<number, PaneTransform>>({});
   const [syncPanZoom, setSyncPanZoom] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [preferredId, setPreferredId] = useState<number | null>(null);
+  const [excluded, setExcluded] = useState<ReadonlySet<number>>(new Set());
+  const [review, setReview] = useState<MediaItem[] | null>(null);
 
   const dragRef = useRef({ dragging: false, pointerId: null as number | null, itemId: null as number | null, startX: 0, startY: 0, origX: 0, origY: 0 });
   const pinchRef = useRef<{ itemId: number; startDist: number; startScale: number } | null>(null);
@@ -36,6 +41,7 @@ export const CompareModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
+    setPreferredId(null); setReview(null); setExcluded(new Set());
     setScale(1); setPan({ x: 0, y: 0 }); setPaneTransforms({}); setSyncPanZoom(true);
   }, [open]);
 
@@ -119,10 +125,14 @@ export const CompareModal: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, visibleIdsKey]);
 
-  const modalRef = useModalFocus(open && items.length > 0, () => { if (!busy) onClose(); });
+  const modalRef = useModalFocus(open && items.length > 0, onClose);
   if (!open || items.length === 0) return null;
 
-  const bestPixelArea = Math.max(...visibleItems.map((it) => it.width * it.height));
+  const preferred = visibleItems.find(item => item.id === preferredId);
+  const others = visibleItems.filter(item => item.id !== preferredId);
+  const areas = visibleItems.map(it => it.width * it.height);
+  const bestPixelArea = Math.max(...areas);
+  const uniqueBest = areas.filter(area => area === bestPixelArea).length === 1 && areas.length > 1;
 
   const patchPane = (id: number, fn: (cur: PaneTransform) => PaneTransform) =>
     setPaneTransforms((prev) => ({ ...prev, [id]: fn(prev[id] ?? DEFAULT_PANE) }));
@@ -148,12 +158,6 @@ export const CompareModal: React.FC<{
     if (dragRef.current.pointerId !== e.pointerId) return;
     if (e.currentTarget.hasPointerCapture?.(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     dragRef.current.dragging = false; dragRef.current.pointerId = null; dragRef.current.itemId = null;
-  };
-
-  const withBusy = async (fn: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(true);
-    try { await fn(); } finally { setBusy(false); }
   };
 
   const anyPaneZoomed = scale > 1 || (!syncPanZoom && visibleItems.some((it) => (paneTransforms[it.id]?.scale ?? 1) > 1));
@@ -207,11 +211,11 @@ export const CompareModal: React.FC<{
 
       <div className={`compare-panes flex-1 grid auto-rows-[minmax(9rem,1fr)] grid-cols-1 ${columns} gap-2 p-2 lg:p-3 min-h-0 overflow-y-auto`}>
         {visibleItems.map((item, idx) => {
-          const isHighestRes = bestPixelArea > 0 && item.width * item.height === bestPixelArea;
+          const isHighestRes = uniqueBest && bestPixelArea > 0 && item.width * item.height === bestPixelArea;
           const paneState = syncPanZoom ? { scale, pan } : (paneTransforms[item.id] ?? DEFAULT_PANE);
 
           return (
-            <div key={item.id} className="@container flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/70 overflow-hidden">
+            <div key={item.id} className={`@container flex flex-col rounded-2xl border bg-zinc-900/70 overflow-hidden ${item.id === preferredId ? 'border-emerald-400 ring-1 ring-emerald-400' : 'border-zinc-800'}`}>
               <div
                 ref={(el) => {
                   if (el) paneElRefs.current.set(item.id, el);
@@ -294,20 +298,19 @@ export const CompareModal: React.FC<{
                   <div className="flex items-center gap-1.5 shrink-0 @max-[13rem]:[&_svg]:hidden">
                     {visibleItems.length > 1 && (
                       <button
-                        type="button" disabled={busy}
-                        onClick={() => void withBusy(() => onKeepOnly(item.id, visibleItems.filter((x) => x.id !== item.id).map((x) => x.id)))}
-                        className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 flex items-center gap-1"
+                        type="button" aria-pressed={preferredId === item.id}
+                        onClick={() => setPreferredId(preferredId === item.id ? null : item.id)}
+                        className={`px-2.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1 ${preferredId === item.id ? 'bg-emerald-700 text-white' : 'bg-white/10 hover:bg-white/20'}`}
                       >
-                        <CheckCircle2 className="w-3.5 h-3.5" />仅保留这张
+                        <CheckCircle2 className="w-3.5 h-3.5" />{preferredId === item.id ? '已选首选' : '选为首选'}
                       </button>
                     )}
-                    <button
-                      type="button" disabled={busy} title="将该张移入回收站"
-                      onClick={() => void withBusy(() => onTrashSingle(item.id))}
-                      className="px-2 py-1.5 rounded-lg text-[11px] bg-rose-600/20 text-rose-300 hover:bg-rose-600 hover:text-white disabled:opacity-50 flex items-center gap-1"
+                    {preferredId !== item.id && <button
+                      type="button" title="复核这张照片" onClick={() => setReview([item])}
+                      className="px-2 py-2 rounded-lg text-xs text-rose-300 hover:bg-rose-900/40 flex items-center gap-1"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />淘汰
-                    </button>
+                      <Trash2 className="w-3.5 h-3.5" />待删
+                    </button>}
                   </div>
                 )}
               </div>
@@ -315,6 +318,25 @@ export const CompareModal: React.FC<{
           );
         })}
       </div>
+      {!readOnly && preferred && (
+        <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-4 p-2 border-t border-zinc-800 text-sm">
+          <span className="hidden sm:block max-w-xs truncate">首选 · {preferred.filename}</span>
+          <button type="button" onClick={() => onChoose(preferred)} className="rounded-xl px-3 min-h-11 bg-emerald-700 hover:bg-emerald-600">选中首选并返回</button>
+          <button type="button" onClick={() => setReview(others)} className="rounded-xl px-3 min-h-11 text-rose-300 hover:bg-rose-900/40">复核其余 {others.length} 张待删照片</button>
+        </div>
+      )}
+      {!readOnly && review && <TrashReview items={review} filter={filter} keeper={preferred} initialExclusions={excluded}
+        onCancel={unchecked => {
+          setExcluded(prev => {
+            const next = new Set(prev);
+            for (const item of review) {
+              if (unchecked.has(item.id)) next.add(item.id); else next.delete(item.id);
+            }
+            return next;
+          });
+          setReview(null);
+        }}
+        backHandler={reviewBackHandler} onApplied={onTrashed} />}
     </div>
   );
 };

@@ -148,6 +148,9 @@ function useSelectionActionsController(deps: {
           }
         }
         const verb = mode === 'move' ? '移动到' : '复制到';
+        if (rethrowOnError && !okCount && !res.skippedCount && !res.errors?.length) {
+          throw new Error('未找到可操作的原件，请刷新后重试');
+        }
         if (res.errors?.length) {
           const moreErrors = res.errors.length > 1 ? `（另有 ${res.errors.length - 1} 项失败）` : '';
           if (okCount === 0) {
@@ -162,7 +165,9 @@ function useSelectionActionsController(deps: {
         }
         clearIfUnchanged(selection);
         cat.showToast(
-          mode === 'move' ? `已将 ${res.movedCount} 项移动到「${destLabel}」` : `已复制 ${res.copiedCount} 项到「${destLabel}」`,
+          mode === 'copy' ? `已复制 ${res.copiedCount} 项到「${destLabel}」`
+            : !res.movedCount && res.skippedCount ? `${res.skippedCount} 项已在「${destLabel}」`
+            : `已将 ${res.movedCount} 项移动到「${destLabel}」${res.skippedCount ? `，另有 ${res.skippedCount} 项已在此目录` : ''}`,
         );
       } catch (err) {
         cat.showToast((err as Error).message);
@@ -287,7 +292,7 @@ function useSelectionActionsController(deps: {
           cat.showToast('已删除空相册文件夹');
         } catch (err) {
           const msg = (err as Error).message;
-          if (msg.includes('非相册文件') || msg.includes('已加密')) return cat.showToast(msg);
+          if (msg.includes('非相册文件') || msg.includes('已上锁') || msg.includes('已加密')) return cat.showToast(msg);
           if (confirm(`${msg}\n\n确认将该相册文件夹里的照片移入软件回收站吗？（原文件可在回收站恢复）`)) {
             try {
               const res = await api.deleteFolderAlbum(libraryId, folderPath, 'trash_contents');
@@ -301,6 +306,21 @@ function useSelectionActionsController(deps: {
           }
         }
       },
+      createAlbumFromSelection: (name: string) => withBatchLock(async () => {
+        const { catalog: cat } = latestRef.current;
+        const selection = deps.selectedIdsRef.current;
+        if (!selection.size || !cat.canEdit || !name.trim()) return false;
+        const res = await api.createAlbumFromSelection(name.trim(), Array.from(selection));
+        if (!mounted.current) return false;
+        cat.setAlbums(res.albums);
+        cat.refreshCatalog('albums', { updated: ['albums'] });
+        if (res.addedCount !== selection.size) {
+          throw new Error('服务端已创建精选集，但没有确认加入结果。请从现有精选集选择刚创建的项目重试。');
+        }
+        clearIfUnchanged(selection);
+        cat.showToast(`已创建「${name.trim()}」并加入 ${selection.size} 项，原件位置未变`);
+        return true;
+      }),
       addMediaToAlbum: async (albumId: number, mediaIds: number[]) => {
         await withBatchLock(async () => {
           const { catalog: cat } = latestRef.current;

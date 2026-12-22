@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check, CheckCircle2, FolderInput, Heart, Loader2, Play,
+  Check, Bookmark, FolderInput, Heart, Loader2, Play,
   SkipForward, Sparkles, Star, Trash2, Undo2, X,
 } from 'lucide-react';
+import { usePickDraft } from '../hooks/usePickDraft';
+import { PickProgress } from './PickProgress';
 import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
@@ -12,19 +14,25 @@ import {
   mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl, type VideoQualityTier,
 } from '../lib/format';
 import {
-  loadRecentFolderKeys, resolveRecentFolders, resolveTriageSwipe, shouldShowTriageGestureHint,
+  loadRecentFolderKeys, moveAndMarkOrganized, resolveRecentFolders, resolveTriageSwipe, shouldShowTriageGestureHint, triageKeyIntent,
 } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { observeViewportChanges } from '../lib/viewport';
-import type { BatchActionType, LibraryFolderTree, MediaFilterParams, MediaItem, TimelineBucket, TrashUndo } from '../lib/types';
+import { TrashReview } from './shared/TrashReview';
+import { REVIEW_LIMIT } from '../lib/trashReview';
+import type { BatchActionType, BatchActionResult, LibraryFolderTree, MediaFilterParams, MediaItem } from '../lib/types';
 import { FolderTargetPickerContent } from './shared/SelectionPickers';
 
 interface MobileTriageModalProps {
   open: boolean;
+  account: string;
   filter: MediaFilterParams;
   folderTrees: LibraryFolderTree[];
   onClose: () => void;
-  onOpenTrash?: () => void;
+  onTrashed: (result: BatchActionResult) => void;
+  onClearFilters: () => void;
+  backHandler: React.MutableRefObject<(() => boolean) | null>;
+  reviewBackHandler: React.MutableRefObject<(() => boolean) | null>;
   onChanged: () => void;
   onMoveToFolder: (
     mediaIds: number[], targetLibraryId: number, targetFolderPath: string,
@@ -38,19 +46,27 @@ interface MobileTriageModalProps {
 type UndoEntry =
   | { kind: 'organize'; item: MediaItem }
   | { kind: 'favorite'; item: MediaItem; prevFavorite: boolean }
-  | { kind: 'trash'; item: MediaItem; receipt?: TrashUndo }
+  | { kind: 'pending'; item: MediaItem }
   | { kind: 'rate'; item: MediaItem; prevRating: number }
   | { kind: 'skip'; item: MediaItem };
 
+function cardSelection(item: MediaItem) {
+  return { mediaIds: [item.id], requireAll: true,
+    expectedSourceVersions: item.sourceVersion ? { [item.id]: item.sourceVersion } : undefined };
+}
+
 export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
-  open, filter, folderTrees, onClose, onOpenTrash, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify, defaultVideoQuality = 'original',
+  open, account, filter, folderTrees, onClose, onTrashed, onClearFilters, backHandler, reviewBackHandler, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify, defaultVideoQuality = 'original',
 }) => {
-  const [queue, setQueue] = useState<MediaItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [processedCount, setProcessedCount] = useState(0);
-  const [trashedCount, setTrashedCount] = useState(0);
-  const [totalInitial, setTotalInitial] = useState(0);
+  const picks = usePickDraft(open,account,filter);
+  const { draft, pending, next1, next2, mark, undo, loading, error } = picks;
+  const [unconfirmedMoves, setUnconfirmedMoves] = useState(0);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [manage, setManage] = useState(false);
+  const seenCount = draft.marks.length;
+  const totalInitial = draft.ids.length;
+  const shown = picks.saved?.draft ?? draft;
+  const showProgress = !!picks.saved || manage || draft.review || (totalInitial > 0 && seenCount === totalInitial);
   const [busy, setBusy] = useState(false);
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [ratingOpen, setRatingOpen] = useState(false);
@@ -64,19 +80,13 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
 
-  const bucketsRef = useRef<TimelineBucket[]>([]);
-  const bucketIdxRef = useRef(0);
-  const nextCursorRef = useRef<string | null>(null);
-  const seenIdsRef = useRef<Set<number>>(new Set());
-  const fetchingMoreRef = useRef(false);
-  const sessionRef = useRef<AbortController | null>(null);
   const mutatedRef = useRef(false);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
-  const sessionFilterRef = useRef(filter);
-  const latestFilterRef = useRef(filter);
-  latestFilterRef.current = filter;
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const touchStartRef = useRef<{ id: number; itemId: number; x: number; y: number } | null>(null);
+  const [showUpgradeHint] = useState(() => {
+    try { return localStorage.getItem('lumina.triage.swipes.v2') !== '1'; } catch { return true; }
+  });
   const liveHoldTimerRef = useRef<number | null>(null);
 
   const clearLiveHold = useCallback(() => {
@@ -109,87 +119,16 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     [flatFolders, moveSheetOpen],
   );
 
-  const fetchMoreItems = useCallback(async () => {
-    const signal = sessionRef.current?.signal;
-    if (!signal || signal.aborted || fetchingMoreRef.current) return;
-    fetchingMoreRef.current = true;
-    try {
-      const added: MediaItem[] = [];
-      const activeFilter = sessionFilterRef.current;
-      while (added.length < 24 && bucketIdxRef.current < bucketsRef.current.length) {
-        const b = bucketsRef.current[bucketIdxRef.current];
-        const page = await api.getBucketMedia(
-          b.bucket, activeFilter, signal,
-          nextCursorRef.current ? { cursor: nextCursorRef.current, direction: 'next' } : {},
-        );
-        if (signal.aborted) return;
-        for (const item of page.items) {
-          if (!seenIdsRef.current.has(item.id)) {
-            seenIdsRef.current.add(item.id);
-            added.push(item);
-          }
-        }
-        if (page.nextCursor) nextCursorRef.current = page.nextCursor;
-        else { bucketIdxRef.current += 1; nextCursorRef.current = null; }
-      }
-      if (added.length > 0) setQueue((prev) => [...prev, ...added]);
-    } catch (err) {
-      if (!signal.aborted) setError((err as Error).message || '加载待整理照片失败');
-    } finally {
-      if (!signal.aborted) fetchingMoreRef.current = false;
-    }
-  }, []);
-
   useEffect(() => {
-    if (!open) return;
-    const snapshotFilter = latestFilterRef.current;
-    sessionFilterRef.current = snapshotFilter;
-    const controller = new AbortController();
-    const { signal } = controller;
-    sessionRef.current = controller;
-    fetchingMoreRef.current = false;
-    setLoading(true);
-    setPreview(null);
-    setBusy(false);
-    setTotalInitial(0);
-    setError(null);
-    setQueue([]);
-    setProcessedCount(0);
-    setTrashedCount(0);
+    setManage(false);
     setUndoStack([]);
-    setRatingOpen(false);
+    setReviewOpen(false);
+    setUnconfirmedMoves(0);
     setMoveSheetOpen(false);
-    setPlayingLive(false);
-    setLiveTranscode(false);
-    setVideoTranscode(defaultVideoQuality !== 'original');
-    setDragOffset({ x: 0, y: 0 });
-    mutatedRef.current = false;
-    bucketsRef.current = [];
-    bucketIdxRef.current = 0;
-    nextCursorRef.current = null;
-    seenIdsRef.current = new Set();
+    setPreview(null);
+    cancelSwipe();
+  }, [picks.generation, cancelSwipe]);
 
-    api.getTimelineBuckets(snapshotFilter, signal)
-      .then(async (res) => {
-        if (signal.aborted) return;
-        bucketsRef.current = res.buckets;
-        setTotalInitial(res.totalCount);
-        await fetchMoreItems();
-      })
-      .catch((err) => { if (!signal.aborted) setError((err as Error).message || '加载收件箱失败'); })
-      .finally(() => { if (!signal.aborted) setLoading(false); });
-    return () => { controller.abort(); sessionRef.current = null; };
-  }, [open, fetchMoreItems]);
-
-  useEffect(() => {
-    if (!open || loading) return;
-    if (queue.length < 10 && bucketIdxRef.current < bucketsRef.current.length && !fetchingMoreRef.current) {
-      void fetchMoreItems();
-    }
-  }, [open, loading, queue.length, fetchMoreItems]);
-
-  const next1 = queue[1];
-  const next2 = queue[2];
   useEffect(() => {
     if (!open) return;
     for (const item of [next1, next2]) {
@@ -200,7 +139,8 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     }
   }, [open, next1?.id, next1?.mtimeMs, next2?.id, next2?.mtimeMs]);
 
-  const currentItem = queue[0] ?? null;
+  const currentItem = !showProgress && !loading && !error ? picks.current : null;
+  const caption = currentItem ? [formatCaptureDate(currentItem),currentItem.locationName,currentItem.filename].filter(Boolean).join(' · ') : '';
   const lgSrc = currentItem?.mediaType === 'photo' ? mediaThumbLgUrl(currentItem.id, undefined, currentItem.mtimeMs) : '';
   const lgLoaded = preview?.src === lgSrc && preview.loaded;
   const lgFailed = preview?.src === lgSrc && !preview.loaded;
@@ -216,7 +156,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setRatingOpen(false);
   }, [currentItem?.id]);
 
-  const handleClose = useCallback(() => {
+  const finish = useCallback(() => {
     if (mutatedRef.current) {
       mutatedRef.current = false;
       onChangedRef.current();
@@ -224,13 +164,23 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     onClose();
   }, [onClose]);
 
-  const handleOpenTrash = useCallback(() => {
-    if (mutatedRef.current) {
-      mutatedRef.current = false;
-      onChangedRef.current();
-    }
-    onOpenTrash?.();
-  }, [onOpenTrash]);
+  const handleClose = useCallback(() => {
+    if (busy) return;
+    if (pending.length && !showProgress) setReviewOpen(true);
+    else finish();
+  }, [busy, pending.length, showProgress, finish]);
+
+  useEffect(() => {
+    backHandler.current = () => {
+      if (moveSheetOpen) { setMoveSheetOpen(false); return true; }
+      if (busy) return true;
+      if (manage && !draft.review) { setManage(false); return true; }
+      if (!pending.length || showProgress) return false;
+      setReviewOpen(true);
+      return true;
+    };
+    return () => { backHandler.current = null; };
+  }, [backHandler, busy, pending.length, moveSheetOpen, manage, draft.review, showProgress]);
 
   useEffect(() => {
     if (!open && mutatedRef.current) {
@@ -246,34 +196,32 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     }
   }, []);
 
-  const pushUndo = (entry: UndoEntry) => setUndoStack((prev) => [...prev.slice(-29), entry]);
-  const advanceQueue = () => setQueue((prev) => prev.slice(1));
+  const pushUndo = (entry: UndoEntry) => {
+    try { localStorage.setItem('lumina.triage.swipes.v2', '1'); } catch { /* optional */ }
+    setUndoStack((prev) => [...prev.slice(-29), entry]);
+  };
 
   const applyCardAction = useCallback(async (
     action: BatchActionType,
     undoEntry: UndoEntry,
     failMsg: string,
-    extra?: { rating?: number; isTrash?: boolean },
+    extra?: { rating?: number },
   ) => {
     if (!currentItem || busy) return;
     setBusy(true);
     if (action === 'rate') setRatingOpen(false);
     try {
-      const result = await api.batchMedia({ mediaIds: [currentItem.id], action, rating: extra?.rating });
+      await api.batchMedia({ ...cardSelection(currentItem), action, rating: extra?.rating });
       mutatedRef.current = true;
-      if (undoEntry.kind === 'trash') {
-        if (result.trashUndo) pushUndo({...undoEntry,receipt:result.trashUndo});
-        else if (!result.affected) onNotify('这张照片已经移入回收站');
-      } else pushUndo(undoEntry);
-      setProcessedCount((c) => c + 1);
-      if (extra?.isTrash) setTrashedCount((c) => c + result.affected);
-      advanceQueue();
+      pushUndo(undoEntry);
+      cancelSwipe();
+      mark(currentItem,'k');
     } catch (err) {
       onNotify((err as Error).message || failMsg);
     } finally {
       setBusy(false);
     }
-  }, [currentItem, busy, onNotify]);
+  }, [currentItem, busy, onNotify, cancelSwipe, mark]);
 
   const handleOrganizeKeep = useCallback(() =>
     currentItem ? applyCardAction('markOrganized', { kind: 'organize', item: currentItem }, '标记已整理失败') : Promise.resolve(),
@@ -287,92 +235,94 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     currentItem ? applyCardAction('rate', { kind: 'rate', item: currentItem, prevRating: currentItem.rating }, '评分失败', { rating: stars }) : Promise.resolve(),
     [currentItem, applyCardAction],
   );
-  const handleTrash = useCallback(() =>
-    currentItem ? applyCardAction('trash', { kind: 'trash', item: currentItem }, '移入回收站失败', { isTrash: true }) : Promise.resolve(),
-    [currentItem, applyCardAction],
-  );
+  const markPending = useCallback(() => {
+    if (!currentItem || busy) return;
+    if (pending.length >= REVIEW_LIMIT) { setReviewOpen(true); return; }
+    pushUndo({ kind: 'pending', item: currentItem });
+    cancelSwipe();
+    mark(currentItem,'t');
+    if (pending.length + 1 === REVIEW_LIMIT) setReviewOpen(true);
+  }, [currentItem, busy, pending.length, cancelSwipe, mark]);
   const handleSkip = useCallback(() => {
     if (!currentItem || busy) return;
     pushUndo({ kind: 'skip', item: currentItem });
-    advanceQueue();
-  }, [currentItem, busy]);
+    cancelSwipe();
+    mark(currentItem,'s');
+  }, [currentItem, busy, cancelSwipe, mark]);
 
   const handleUndo = useCallback(async () => {
     if (undoStack.length === 0 || busy) return;
     const last = undoStack[undoStack.length - 1];
     setBusy(true);
     try {
-      const undoMap: Record<Exclude<UndoEntry['kind'], 'skip'>, () => Promise<unknown>> = {
-        trash: async () => {
-          if (last.kind !== 'trash' || !last.receipt) throw new Error('缺少本次删除记录，请在回收站确认');
-          await api.undoTrash(last.receipt);
-          setTrashedCount((c) => Math.max(0, c - 1));
-        },
-        organize: () => api.batchMedia({ mediaIds: [last.item.id], action: 'unmarkOrganized' }),
-        favorite: () => api.batchMedia({ mediaIds: [last.item.id], action: (last as Extract<UndoEntry, { kind: 'favorite' }>).prevFavorite ? 'favorite' : 'unfavorite' }),
-        rate: () => api.batchMedia({ mediaIds: [last.item.id], action: 'rate', rating: (last as Extract<UndoEntry, { kind: 'rate' }>).prevRating }),
+      const undoMap: Record<Exclude<UndoEntry['kind'], 'skip' | 'pending'>, () => Promise<unknown>> = {
+        organize: () => api.batchMedia({ ...cardSelection(last.item), action: 'unmarkOrganized' }),
+        favorite: () => api.batchMedia({ ...cardSelection(last.item), action: (last as Extract<UndoEntry, { kind: 'favorite' }>).prevFavorite ? 'favorite' : 'unfavorite' }),
+        rate: () => api.batchMedia({ ...cardSelection(last.item), action: 'rate', rating: (last as Extract<UndoEntry, { kind: 'rate' }>).prevRating }),
       };
-      if (last.kind !== 'skip') {
+      if (last.kind !== 'skip' && last.kind !== 'pending') {
         await undoMap[last.kind]();
-        setProcessedCount((c) => Math.max(0, c - 1));
+        mutatedRef.current = true;
       }
-      mutatedRef.current = true;
       setUndoStack((prev) => prev.slice(0, -1));
-      setQueue((prev) => [last.item, ...prev]);
+      undo();
       onNotify('已撤销上一步操作');
     } catch (err) {
       onNotify((err as Error).message || '撤销失败');
     } finally {
       setBusy(false);
     }
-  }, [undoStack, busy, onNotify]);
+  }, [undoStack, busy, onNotify, undo]);
 
   const handleMoveAndOrganize = async (targetLibraryId: number, targetFolderPath: string) => {
     if (!currentItem || busy) return;
     setBusy(true);
     setMoveSheetOpen(false);
     try {
-      await onMoveToFolder([currentItem.id], targetLibraryId, targetFolderPath, 'move', true);
-      await api.batchMedia({ mediaIds: [currentItem.id], action: 'markOrganized' }).catch(() => {});
+      const status = await moveAndMarkOrganized(
+        () => onMoveToFolder([currentItem.id], targetLibraryId, targetFolderPath, 'move', true),
+        () => api.batchMedia({ mediaIds: [currentItem.id], action: 'markOrganized' }),
+      );
       mutatedRef.current = true;
-      setProcessedCount((c) => c + 1);
-      advanceQueue();
+      if (status !== 'organized') {
+        setUnconfirmedMoves(c => c + 1);
+        onNotify(`「${currentItem.filename}」已在目标目录，请核对整理状态，无需重复移动`);
+      }
+      cancelSwipe();
+      mark(currentItem, status === 'organized' ? 'k' : 's');
+      setUndoStack([]);
     } catch { /* onMoveToFolder already showed toast */ }
     finally { setBusy(false); }
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || reviewOpen || moveSheetOpen || showProgress || loading) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (moveSheetOpen) {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setMoveSheetOpen(false);
-        }
-        return;
-      }
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
-      if (e.key === 'Escape') { e.preventDefault(); handleClose(); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); void handleOrganizeKeep(); }
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); handleSkip(); }
-      else if (e.key === 'ArrowUp' || e.key === 'x' || e.key === 'X' || e.key === 'Delete') { e.preventDefault(); void handleTrash(); }
-      else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); void handleFavoriteKeep(); }
-      else if (e.key === 'z' || e.key === 'Z') { e.preventDefault(); void handleUndo(); }
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey ||
+          (e.target as HTMLElement)?.closest?.('input, textarea, select, video, [contenteditable]')) return;
+      const intent = triageKeyIntent(e.key);
+      if (!intent) return;
+      e.preventDefault();
+      if (intent === 'undo') void handleUndo();
+      else if (!error && intent === 'organize') void handleOrganizeKeep();
+      else if (!error && intent === 'favorite') void handleFavoriteKeep();
+      else if (!error && intent === 'pending') markPending();
+      else if (!error && intent === 'skip') handleSkip();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, moveSheetOpen, handleClose, handleOrganizeKeep, handleSkip, handleTrash, handleFavoriteKeep, handleUndo]);
+  }, [open, reviewOpen, moveSheetOpen, showProgress, loading, error, handleOrganizeKeep, handleSkip, markPending, handleFavoriteKeep, handleUndo]);
 
-  const modalRef = useModalFocus(open);
+  const modalRef = useModalFocus(open, handleClose);
   const moveRef = useModalFocus(open && moveSheetOpen && Boolean(currentItem), () => setMoveSheetOpen(false));
   if (!open) return null;
 
-  const swipeIntent = isDragging ? resolveTriageSwipe(dragOffset.x, dragOffset.y, 44, 52) : null;
+  const swipeIntent = isDragging ? resolveTriageSwipe(dragOffset.x, dragOffset.y) : null;
   const createLib = folderTrees.find((t) => !t.isLocked || t.isUnlocked);
 
+  const hasFilters = Boolean(filter.search || filter.mediaType || filter.minRating || filter.screenshotsOnly);
   const actionButtons = [
-    { label: '回收站', icon: <Trash2 className="w-5 h-5" />, cls: 'bg-rose-600/20 hover:bg-rose-600/35 text-rose-400', onClick: () => void handleTrash() },
+    { label: '待删', icon: <Trash2 className="w-5 h-5" />, cls: 'bg-rose-600/20 hover:bg-rose-600/35 text-rose-400', onClick: markPending },
     { label: '跳过', icon: <SkipForward className="w-5 h-5" />, cls: 'bg-white/10 hover:bg-white/20 text-zinc-200', onClick: handleSkip },
     { label: '移目录', icon: <FolderInput className="w-5 h-5" />, cls: 'bg-blue-600/25 hover:bg-blue-600/40 text-blue-300', onClick: () => setMoveSheetOpen(true) },
     { label: '收藏', icon: <Heart className="w-5 h-5" />, cls: 'bg-pink-600/20 hover:bg-pink-600/35 text-pink-400', onClick: () => void handleFavoriteKeep() },
@@ -381,32 +331,33 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
 
   return (
     <div ref={modalRef} role="dialog" aria-modal="true" aria-label="单手快速挑片整理" tabIndex={-1} className="fixed inset-0 z-50 safe-inline bg-zinc-950 text-white flex flex-col select-none">
-      <div className="flex items-center justify-between px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 bg-gradient-to-b from-black/80 to-transparent z-20 shrink-0">
+      <div className="flex items-center justify-between px-2 min-[430px]:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 bg-gradient-to-b from-black/80 to-transparent z-20 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <button type="button" onClick={handleClose} aria-label="退出快速挑片" className="size-11 grid place-items-center rounded-full bg-white/10 hover:bg-white/20 shrink-0">
+          <button type="button" disabled={busy} onClick={handleClose} aria-label="退出快速挑片" className="size-11 grid place-items-center rounded-full bg-white/10 hover:bg-white/20 shrink-0">
             <X className="w-5 h-5" />
           </button>
           <div className="min-w-0">
-            <div className="text-sm font-semibold flex items-center gap-2">
-              <span>快速挑片整理</span>
-              <span className="text-xs font-normal text-zinc-400 tabular-nums">已整理 {processedCount}{totalInitial > 0 ? ` / ${totalInitial}` : ''}</span>
+            <div className="text-sm font-semibold flex flex-wrap items-center gap-x-2 whitespace-nowrap">
+              <span>快速挑片</span>
+              <span className="text-xs font-normal text-zinc-300 tabular-nums">
+                已看 {shown.marks.length}{shown.ids.length > 0 ? ` / ${shown.ids.length}` : ''}
+              </span>
             </div>
-            {currentItem && (
-              <div className="text-[11px] text-zinc-400 truncate">
-                {formatCaptureDate(currentItem)}{currentItem.locationName ? ` · ${currentItem.locationName}` : ''}{` · ${currentItem.filename}`}
-              </div>
-            )}
+            {currentItem && <div className="hidden sm:block text-[11px] text-zinc-400 truncate">{caption}</div>}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
+          {!showProgress && !loading && <button type="button" disabled={busy}
+            onClick={() => setManage(true)} className="min-h-10 px-3 rounded-full text-xs bg-white/10 hover:bg-white/20"
+            aria-label="挑片进度与跨设备接续">进度</button>}
           {currentItem && (
             <button
               type="button"
               disabled={busy}
               onClick={() => setRatingOpen((v) => !v)}
-              aria-expanded={ratingOpen}
-              className={`min-h-9 px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors ${
+              aria-expanded={ratingOpen} aria-label={currentItem.rating ? `评分 ${currentItem.rating} 星` : '评分'}
+              className={`min-h-10 min-w-10 justify-center px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors ${
                 ratingOpen || currentItem.rating > 0
                   ? 'bg-amber-500/25 text-amber-300 border border-amber-400/30'
                   : 'bg-white/10 hover:bg-white/20 text-zinc-200'
@@ -414,98 +365,113 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               title="设置星级评分"
             >
               <Star className={`w-3.5 h-3.5 ${currentItem.rating > 0 ? 'fill-current' : ''}`} />
-              <span>{currentItem.rating > 0 ? `${currentItem.rating}★` : '评分'}</span>
+              <span className="hidden min-[430px]:inline">{currentItem.rating > 0 ? `${currentItem.rating}★` : '评分'}</span>
             </button>
           )}
           {currentItem?.hasLivePhoto && (
             <button
               type="button"
+              aria-label="实况" aria-pressed={playingLive}
               onClick={() => setPlayingLive((v) => { if (!v) setLiveTranscode(false); return !v; })}
-              className={`min-h-9 px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 ${playingLive ? 'bg-amber-400 text-black' : 'bg-white/15 hover:bg-white/25 text-white'}`}
+              className={`min-h-10 min-w-10 justify-center px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 ${playingLive ? 'bg-amber-400 text-black' : 'bg-white/15 hover:bg-white/25 text-white'}`}
             >
-              <Sparkles className="w-3.5 h-3.5" />实况
+              <Sparkles className="w-3.5 h-3.5" /><span className="hidden min-[430px]:inline">实况</span>
             </button>
           )}
-          <button
-            type="button" disabled={undoStack.length === 0 || busy} onClick={() => void handleUndo()}
-            className="min-h-9 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 text-xs flex items-center gap-1" title="撤销上一步 (Z)"
+          {currentItem && <button
+            type="button" aria-label="撤销" disabled={undoStack.length === 0 || busy} onClick={() => void handleUndo()}
+            className="min-h-10 min-w-10 justify-center px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 text-xs flex items-center gap-1" title="撤销上一次挑片标记 (Z)，不撤销原件移动"
           >
-            <Undo2 className="w-3.5 h-3.5" />撤销
-          </button>
+            <Undo2 className="w-3.5 h-3.5" /><span className="hidden min-[430px]:inline">撤销</span>
+          </button>}
         </div>
       </div>
 
+      {currentItem && <div className="sm:hidden text-center text-xs text-zinc-400 truncate px-3 pb-1.5">{caption}</div>}
+      {picks.problem && <p role="alert" className="px-4 py-2 text-center text-xs text-rose-200">{picks.problem}</p>}
+      {picks.removed > 0 && <p role="status" className="text-center text-xs text-amber-200">已排除 {picks.removed} 项失效、已变化或无权查看的原件</p>}
+      {unconfirmedMoves > 0 && <p role="alert" className="px-4 py-2 text-center text-xs text-amber-200">
+        {unconfirmedMoves} 项已在目标目录，整理标记尚未确认。请返回待整理核对，避免重复移动。
+      </p>}
       <div className="flex-1 relative flex items-center justify-center overflow-hidden px-3 py-2">
-        {loading ? (
+        {loading || (!error && !showProgress && !currentItem && seenCount < totalInitial) ? (
           <div className="flex flex-col items-center gap-2 text-zinc-400 text-xs">
             <Loader2 className="w-6 h-6 animate-spin text-blue-400" /><span>正在加载待整理照片...</span>
+          </div>
+        ) : showProgress ? (
+          <div className="w-full h-full flex flex-col items-center justify-center min-h-0">
+            {error && <p role="alert" className="text-sm text-rose-300 px-4">{error}</p>}
+            <PickProgress session={picks} busy={busy} setBusy={setBusy} onExit={finish}
+              onReview={() => setReviewOpen(true)} onChanged={() => { mutatedRef.current = true; }}
+              onContinue={() => {
+                if (draft.review) picks.update(d => ({...d,review:false,batchStart:d.marks.length}));
+                setManage(false);
+              }} />
           </div>
         ) : error ? (
           <div className="text-center space-y-3 max-w-xs">
             <div className="text-sm text-rose-400">{error}</div>
-            <button type="button" onClick={handleClose} className="px-4 py-2 rounded-xl bg-white/15 text-xs">返回收件箱</button>
+            <button type="button" onClick={() => void picks.retry()} className="px-4 min-h-11 rounded-xl bg-white/15">重试</button>
+            <button type="button" onClick={handleClose} className="px-4 min-h-11 rounded-xl bg-white/15 text-xs">返回收件箱</button>
           </div>
         ) : !currentItem ? (
-          <div className="text-center space-y-3 px-6 max-w-sm">
-            <div className="w-16 h-16 rounded-3xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto"><CheckCircle2 className="w-8 h-8" /></div>
-            <div className="text-lg font-semibold">太棒了，这批照片已挑完！</div>
-            <p className="text-xs text-zinc-400 leading-relaxed">本次共处理 {processedCount} 项{trashedCount > 0 ? `（其中 ${trashedCount} 项已移入软件回收站）` : ''}。</p>
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-1">
-              <button type="button" onClick={handleClose} className="w-full sm:w-auto min-h-11 px-5 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-sm font-medium">
-                完成并返回
-              </button>
-              {trashedCount > 0 && onOpenTrash && (
-                <button
-                  type="button"
-                  onClick={handleOpenTrash}
-                  className="w-full sm:w-auto min-h-11 px-5 py-2.5 rounded-2xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/35 text-rose-300 text-sm font-medium inline-flex items-center justify-center gap-1.5"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  前往回收站确认清理（{trashedCount} 项）
-                </button>
-              )}
+          <div className="text-center space-y-4 px-6 max-w-sm">
+            <p className="text-lg font-semibold">当前条件下没有可挑选的照片</p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {hasFilters && <button type="button" className="min-h-11 px-4 rounded-xl bg-blue-600" onClick={() => { onClearFilters(); finish(); }}>清除条件</button>}
+              <button type="button" onClick={finish} className="min-h-11 px-4 rounded-xl bg-white/15">返回待整理</button>
             </div>
           </div>
         ) : (
           <div
             className="relative w-full h-full max-w-2xl flex items-center justify-center touch-none"
-            onTouchStart={(e) => {
-              if (e.touches.length !== 1 || busy) return cancelSwipe();
-              if ((e.target as HTMLElement | null)?.closest('video, button, input')) return;
-              touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+            onPointerDown={e => {
+              if (!e.isPrimary || e.button !== 0 || busy) return cancelSwipe();
+              if ((e.target as HTMLElement).closest('video, button, input')) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              touchStartRef.current = { id: e.pointerId, itemId: currentItem.id, x: e.clientX, y: e.clientY };
               setIsDragging(true);
               if (currentItem.hasLivePhoto && !playingLive) {
                 clearLiveHold();
                 liveHoldTimerRef.current = window.setTimeout(() => {
-                  liveHoldTimerRef.current = null; setLiveTranscode(false); setPlayingLive(true);
+                  cancelSwipe();
+                  setLiveTranscode(false);
+                  setPlayingLive(true);
                 }, 380);
               }
             }}
-            onTouchMove={(e) => {
-              if (!touchStartRef.current || e.touches.length !== 1) return;
-              const dx = e.touches[0].clientX - touchStartRef.current.x;
-              const dy = e.touches[0].clientY - touchStartRef.current.y;
+            onPointerMove={e => {
+              const start = touchStartRef.current;
+              if (!start || start.id !== e.pointerId) return;
+              const dx = e.clientX - start.x;
+              const dy = e.clientY - start.y;
               if (Math.hypot(dx, dy) > 12) clearLiveHold();
               setDragOffset({ x: dx, y: dy });
             }}
-            onTouchEnd={(e) => {
-              clearLiveHold();
+            onPointerUp={e => {
               const start = touchStartRef.current;
-              if (!start) return;
-              const endTouch = e.changedTouches[0];
-              const intent = resolveTriageSwipe(endTouch ? endTouch.clientX - start.x : dragOffset.x, endTouch ? endTouch.clientY - start.y : dragOffset.y);
+              if (!start || start.id !== e.pointerId) return;
               cancelSwipe();
+              if (start.itemId !== currentItem.id || busy || reviewOpen || moveSheetOpen) return;
+              const intent = resolveTriageSwipe(e.clientX - start.x, e.clientY - start.y);
               if (intent === 'organize') void handleOrganizeKeep();
-              else if (intent === 'trash') void handleTrash();
-              else if (intent === 'skip') handleSkip();
+              else if (intent === 'pending') markPending();
+              else if (intent === 'favorite') void handleFavoriteKeep();
             }}
-            onTouchCancel={cancelSwipe}
+            onPointerCancel={cancelSwipe}
+            onLostPointerCapture={e => { if (touchStartRef.current?.id === e.pointerId) cancelSwipe(); }}
           >
+            <button type="button" aria-pressed={draft.preferred === currentItem.id} disabled={busy}
+              className="absolute top-3 left-3 z-20 flex items-center gap-1 min-h-11 px-3 rounded-full bg-black/70 text-xs text-white aria-pressed:text-amber-300"
+              onClick={() => picks.update(d => ({ ...d, preferred:d.preferred === currentItem.id ? undefined : currentItem.id }))}>
+              <Bookmark className={'size-4 ' + (draft.preferred === currentItem.id ? 'fill-current' : '')} />
+              {draft.preferred === currentItem.id ? '已选首选' : '选为首选'}
+            </button>
             {swipeIntent && (
               <div className={`absolute top-5 z-30 px-4 py-1.5 rounded-full text-xs font-bold tracking-wide shadow-xl pointer-events-none ${
-                swipeIntent === 'organize' ? 'bg-emerald-500 text-white' : swipeIntent === 'trash' ? 'bg-rose-600 text-white' : 'bg-zinc-700 text-zinc-100'
+                swipeIntent === 'organize' ? 'bg-emerald-500 text-white' : swipeIntent === 'pending' ? 'bg-rose-600 text-white' : 'bg-zinc-700 text-zinc-100'
               }`}>
-                {swipeIntent === 'organize' ? '松手：保留并标记已整理' : swipeIntent === 'trash' ? '松手：移入回收站' : '松手：暂跳过'}
+                {swipeIntent === 'organize' ? '松手：保留并标记已整理' : swipeIntent === 'pending' ? '松手标记待删，复核后处理' : '松手收藏'}
               </div>
             )}
 
@@ -513,9 +479,9 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               className={`relative w-full h-full flex items-center justify-center rounded-2xl overflow-hidden bg-black/50 transition-shadow ${
                 swipeIntent === 'organize'
                   ? 'ring-2 ring-emerald-400/80'
-                  : swipeIntent === 'trash'
+                  : swipeIntent === 'pending'
                     ? 'ring-2 ring-rose-500/80'
-                    : swipeIntent === 'skip'
+                    : swipeIntent === 'favorite'
                       ? 'ring-2 ring-zinc-400/70'
                       : ''
               }`}
@@ -567,7 +533,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               )}
 
               {currentItem.mediaType === 'video' && currentItem.durationMs && (
-                <div className="absolute top-3 left-3 px-2 py-0.5 rounded-full bg-black/65 text-[11px] flex items-center gap-1 pointer-events-none">
+                <div className="absolute top-3 right-3 px-2 py-0.5 rounded-full bg-black/65 text-[11px] flex items-center gap-1 pointer-events-none">
                   <Play className="w-3 h-3 fill-current" />{formatDuration(currentItem.durationMs)}
                 </div>
               )}
@@ -576,7 +542,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
         )}
       </div>
 
-      {currentItem && (
+      {currentItem && !error && (
         <div className="px-4 pt-1 pb-[max(0.9rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black via-black/90 to-transparent z-20 shrink-0 space-y-2.5">
           {ratingOpen && (
             <div className="flex items-center justify-center gap-2 py-1.5">
@@ -588,11 +554,14 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
             </div>
           )}
 
-          {shouldShowTriageGestureHint(processedCount) && (
-            <div className="text-center text-[11px] text-zinc-500">
-              左滑跳过 · 上滑回收站 · 右滑保留{currentItem.hasLivePhoto ? ' · 长按播实况' : ''}
-            </div>
-          )}
+          {pending.length > 0 && <div className="text-center">
+            <button type="button" disabled={busy} className="text-xs text-rose-200 bg-rose-900/40 px-4 rounded-full min-h-10"
+              onClick={() => setReviewOpen(true)}>复核待删 {picks.counts.t} 项 · {picks.counts.t > REVIEW_LIMIT ? '分批核对' : '尚未移入回收站'}</button>
+          </div>}
+          <div className="text-center text-xs text-zinc-300">
+            {showUpgradeHint && shouldShowTriageGestureHint(seenCount) && <p className="text-amber-200 mb-1">手势已更新 · 待删只做标记，退出前可撤销</p>}
+            左滑待删 · 上滑收藏 · 右滑保留{currentItem.hasLivePhoto ? ' · 长按播实况' : ''}
+          </div>
 
           <div className="max-w-md mx-auto grid grid-cols-5 gap-2 items-stretch">
             {actionButtons.map((b) => (
@@ -603,6 +572,27 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
           </div>
         </div>
       )}
+
+      {reviewOpen && pending.length > 0 && <TrashReview items={pending} filter={{}} morePending={picks.counts.t > pending.length}
+        backHandler={reviewBackHandler} onCancel={excluded => {
+          // An unchecked original stays untouched, including when the user
+          // goes back, continues swiping and then opens the review again.
+          if (excluded.size) {
+            picks.revise(excluded,'s');
+            setUndoStack(prev => prev.map(entry =>
+              entry.kind === 'pending' && excluded.has(entry.item.id) ? { kind: 'skip', item: entry.item } : entry));
+          }
+          setReviewOpen(false);
+        }} onDiscard={() => {
+          picks.revise(new Set(pending.map(item=>item.id)), 's');
+          finish();
+        }}
+        onApplied={result => {
+          picks.finishReview(pending, result.trashUndo?.mediaIds ?? []);
+          mutatedRef.current = true;
+          finish();
+          onTrashed(result);
+        }} />}
 
       {moveSheetOpen && currentItem && (
         <div className="fixed inset-0 z-55 safe-dialog bg-black/60 backdrop-blur-xs flex flex-col items-center justify-end sm:justify-center" onClick={() => setMoveSheetOpen(false)}>
@@ -626,6 +616,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               </div>
             </div>
             <div className="overflow-y-auto p-4 text-xs">
+              <p className="mb-3 text-amber-200">选择目录后会移动磁盘原件。挑片的撤销按钮只撤销标记，无法撤销移动。</p>
               <FolderTargetPickerContent
                 variant="sheet"
                 theme="dark"
