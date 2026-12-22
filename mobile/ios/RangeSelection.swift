@@ -56,10 +56,6 @@ struct RangeSelectionSheet: View {
                         LabeledContent("照片 / 视频", value: "\(preview.items.count - preview.videos) / \(preview.videos)")
                         LabeledContent("本机 / NAS", value: "\(preview.local) / \(preview.nas)")
                         LabeledContent("两端共有（已合并）", value: "\(preview.shared) 项")
-                        Button("选择这 \(preview.items.count) 项") {
-                            select(preview.items)
-                            dismiss()
-                        }.disabled(preview.items.isEmpty).accessibilityIdentifier("bulk.confirm")
                     }
                 } else if request != nil {
                     Section {
@@ -67,11 +63,29 @@ struct RangeSelectionSheet: View {
                         else { ProgressView("正在核对范围…") }
                         Button("停止核对") { request = nil }
                     }
-                } else {
-                    if let issue { Text(issue).foregroundStyle(.red) }
-                    Button("预览选择范围") {
-                        done = 0; total = 0; issue = nil; request = UUID()
-                    }.accessibilityIdentifier("bulk.preview")
+                } else if let issue {
+                    Text(issue).foregroundStyle(.red)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if request == nil {
+                    Group {
+                        if let preview {
+                            Button("选择这 \(preview.items.count) 项") {
+                                select(preview.items)
+                                dismiss()
+                            }.disabled(preview.items.isEmpty).accessibilityIdentifier("bulk.confirm")
+                        } else {
+                            Button("预览选择范围") {
+                                done = 0; total = 0; issue = nil; request = UUID()
+                            }
+                            .accessibilityIdentifier("bulk.preview")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(.regularMaterial)
                 }
             }
             .navigationTitle("跨页选择").navigationBarTitleDisplayMode(.inline)

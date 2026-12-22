@@ -1486,6 +1486,32 @@ struct PhotoDetails: View {
 
     var body: some View {
         List {
+            Section {
+                if let name = name ?? item.remote?.filename {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(name)
+                            .font(.headline)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        if (item.rawBadge ?? detail.formatLabel) != nil || item.isHDR || detail.hasGainMap == true {
+                            HStack(spacing: 6) {
+                                if let badge = item.rawBadge ?? detail.formatLabel {
+                                    Text(badge).font(.caption2.bold())
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(.secondary.opacity(0.16), in: Capsule())
+                                }
+                                if item.isHDR || detail.hasGainMap == true {
+                                    Text("HDR").font(.caption2.bold())
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(.yellow.opacity(0.22), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
             if let lat = item.local?.latitude ?? detail.gpsLat, let lng = item.local?.longitude ?? detail.gpsLng {
                 Section("拍摄地点") {
                     PlacePreview(lat:lat,lng:lng,title:item.remote?.locationName)
@@ -1552,30 +1578,6 @@ struct PhotoDetails: View {
                 }
             }
             Section("详细信息") {
-                if let name = name ?? item.remote?.filename {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(name)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                        if (item.rawBadge ?? detail.formatLabel) != nil || item.isHDR || detail.hasGainMap == true {
-                            HStack(spacing: 6) {
-                                if let badge = item.rawBadge ?? detail.formatLabel {
-                                    Text(badge).font(.caption2.bold())
-                                        .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(.secondary.opacity(0.16), in: Capsule())
-                                }
-                                if item.isHDR || detail.hasGainMap == true {
-                                    Text("HDR").font(.caption2.bold())
-                                        .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(.yellow.opacity(0.22), in: Capsule())
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("拍摄时间")

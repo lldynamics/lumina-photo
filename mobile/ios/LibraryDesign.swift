@@ -138,9 +138,10 @@ struct StatusSheet: View {
                     Text(state.advice).font(.callout)
                     action
                 }
-                Section("原件位置") {
-                    LabeledContent("系统相册", value: facts.original)
+                Section("照片来源") {
+                    LabeledContent("本机相册", value: facts.original)
                     LabeledContent("NAS 图库", value: facts.nas)
+                    LabeledContent("离线副本", value: facts.offline)
                     if let api = store.api {
                         LabeledContent("正在浏览", value: ConnectionSummary.destination(api.session.origin.absoluteString))
                     }
@@ -152,7 +153,8 @@ struct StatusSheet: View {
                     LabeledContent("上次回执核验", value: current.local?.checkedAt?.formatted() ?? "暂无可用记录")
                 }
                 Section("离线查看") {
-                    LabeledContent("离线原件", value: facts.offline)
+                    Text("离线副本用于在 App 内查看，退出账号或登录到期后会清除，不能用于核验独立备份。")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if store.hasOfflineCopy(current.remote), let expires = store.api?.session.expires {
                         LabeledContent("保留至", value: expires.formatted())
                     }

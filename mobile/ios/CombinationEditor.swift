@@ -61,31 +61,43 @@ struct ConditionEditor: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("当前条件") {
-                    Text(token.value).font(.headline)
-                    Button("移除这个条件", systemImage: "minus.circle") { apply(nil, nil); dismiss() }
-                }
+            Group {
                 if let facet = token.facet {
-                    Section("选择替换项") {
-                        TextField("查找名称", text: $word)
-                        ForEach(links) { link in
-                            Button(link.title) {
-                                if let id = link.filter[facet.name] {
-                                    apply(nil, .init(label: link.title, name: facet.name, value: id))
-                                    dismiss()
+                    Form {
+                        Section("当前条件") {
+                            Text(token.value).font(.headline)
+                            removeCondition
+                        }
+                        Section("选择替换项") {
+                            TextField("查找名称", text: $word)
+                            ForEach(links) { link in
+                                Button(link.title) {
+                                    if let id = link.filter[facet.name] {
+                                        apply(nil, .init(label: link.title, name: facet.name, value: id))
+                                        dismiss()
+                                    }
                                 }
                             }
                         }
                     }
                 } else {
-                    Section {
-                        TextField("筛选条件或关键词", text: $word).accessibilityIdentifier("condition.field")
-                    } footer: { Text("可填日期、城市或识别词，也可以用空格组合多个条件。") }
-                    quick("时间", ["昨天","上个月","去年","今年","最近7天","最近3个月","最近半年"])
-                    quick("内容", ["照片","视频","实况","截图","收藏","家人","合照"])
-                    quick("进阶", ["2020年以前","未收藏","晚上","有人物","1GB以上","截图或微信图片"])
-                    quick("整理与备份", ["未加入相册","已加入相册","未独立备份","已独立备份"])
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            TextField("筛选条件或关键词", text: $word)
+                                .textFieldStyle(.roundedBorder).accessibilityIdentifier("condition.field")
+                            Text("可填日期、城市或识别词，也可以用空格组合多个条件。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            quick("时间", ["昨天","上个月","去年","今年","最近7天","最近3个月","最近半年"])
+                            quick("内容", ["照片","视频","实况","截图","收藏","家人","合照"])
+                            quick("进阶", ["2020年以前","未收藏","晚上","有人物","1GB以上","截图或微信图片"])
+                            quick("整理与备份", ["未加入相册","已加入相册","未独立备份","已独立备份"])
+                            Divider()
+                            removeCondition
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                    }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             .navigationTitle("修改筛选条件").navigationBarTitleDisplayMode(.inline)
@@ -103,12 +115,29 @@ struct ConditionEditor: View {
         }
     }
 
+    private var removeCondition: some View {
+        Button("移除这个条件", systemImage: "minus.circle") { apply(nil, nil); dismiss() }
+    }
+
     private func quick(_ title: String, _ words: [String]) -> some View {
-        Section(title) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 6)], alignment: .leading) {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            ConditionRows {
                 ForEach(words, id: \.self) { value in
-                    Button { word = value } label: { Chip(title: value, selected: word == value) }
-                        .buttonStyle(.plain).accessibilityIdentifier("condition.quick." + value)
+                    Button { word = value } label: {
+                        HStack(spacing: 5) {
+                            if word == value { Image(systemName: "checkmark") }
+                            Text(value).multilineTextAlignment(.leading)
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(word == value ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.1),
+                                    in: RoundedRectangle(cornerRadius: 16))
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(word == value ? .isSelected : [])
+                    .accessibilityIdentifier("condition.quick." + value)
                 }
             }
         }
