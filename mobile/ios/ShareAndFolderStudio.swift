@@ -260,17 +260,18 @@ struct FolderUnlockSheet: View {
             Form {
                 Section {
                     Label(folder.title, systemImage: "lock.fill").font(.headline)
-                    SecureField("输入文件夹密码", text: $passcode)
+                    SecureField("输入访问口令", text: $passcode)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onSubmit { Task { await unlock() } }
                 } header: {
-                    Text("解锁 NAS 隐私文件夹")
+                    Text("NAS 相册访问锁")
                 } footer: {
-                    Text(promptHint ?? "解锁状态仅保存在当前内存会话中，退到后台或退出账号会自动重新锁定，且缩略图不会写入本机缓存。")
+                    Text("访问锁限制相册内的访问。NAS 磁盘原文件保持原样。")
+                    Text(promptHint ?? "解锁仅在当前会话生效。退到后台或退出账号后自动上锁，缩略图不会写入本机缓存。")
                 }
                 if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
-                if busy { ProgressView("正在验证密码…") }
+                if busy { ProgressView("正在验证口令…") }
             }
             .navigationTitle("解锁目录").navigationBarTitleDisplayMode(.inline)
             .toolbar {

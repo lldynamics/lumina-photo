@@ -417,7 +417,7 @@ export class AutoIngestManager extends EventEmitter {
       : '';
     if (getBlockingLockForFolder(this.db, targetLibraryId, canonicalFolder)) {
       throw new FolderOperationError(
-        '目标文件夹已加密，自动收件箱不支持投递到加密目录',
+        '目标文件夹已上锁，自动收件箱不支持投递到上锁目录',
         403,
       );
     }
@@ -1078,7 +1078,7 @@ export class AutoIngestManager extends EventEmitter {
 
         if (getBlockingLockForFolder(this.db, targetLibraryId, targetFolderPath)) {
           throw new FolderOperationError(
-            '目标文件夹已加密，自动收件箱无法写入加密目录',
+            '目标文件夹已上锁，自动收件箱无法写入上锁目录',
             403,
           );
         }

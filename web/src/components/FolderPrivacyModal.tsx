@@ -71,12 +71,12 @@ export const FolderPrivacyModal: React.FC<{
   const handleSetLock = (e: React.FormEvent) => {
     e.preventDefault();
     const pw = newPasscode.trim();
-    if (pw.length < 4) return act.setError('加密密码至少需要 4 位字符');
+    if (pw.length < 4) return act.setError('访问口令至少需要 4 位字符');
     if (pw !== confirmPasscode.trim()) return act.setError('两次输入的密码不一致');
     void applyRule(
       { libraryId: target.libraryId, folderPath: target.folderPath, lockAction: 'set', newPasscode: pw },
-      '设置文件夹加密失败',
-      () => { setIsLocked(true); setIsUnlocked(false); setNewPasscode(''); setConfirmPasscode(''); return '已启用文件夹加密并立即上锁'; },
+      '设置相册访问锁失败',
+      () => { setIsLocked(true); setIsUnlocked(false); setNewPasscode(''); setConfirmPasscode(''); return '已启用相册访问锁，当前会话需重新解锁'; },
     );
   };
 
@@ -99,7 +99,7 @@ export const FolderPrivacyModal: React.FC<{
       () => {
         if (lockMode === 'remove') setIsLocked(false);
         setIsUnlocked(false); setCurrentPasscode(''); setNewPasscode(''); setConfirmPasscode(''); setForceAdminReset(false);
-        return lockMode === 'remove' ? '已解除该文件夹的加密锁' : '已更新文件夹密码并重新上锁';
+        return lockMode === 'remove' ? '已移除此目录的相册访问锁' : '已更新文件夹密码并重新上锁';
       },
     );
   };
@@ -109,7 +109,7 @@ export const FolderPrivacyModal: React.FC<{
   return (
     <ModalShell
       open={open && Boolean(target)} onClose={onClose} disableClose={act.busy} onEscape={onClose}
-      ariaLabel="文件夹隐私与加密设置" title="文件夹隐私与加密设置"
+      ariaLabel="相册访问锁与显示范围" title="相册访问锁与显示范围"
       subtitle={<span className="block truncate font-mono" title={displayPath}>{displayPath}</span>}
       icon={<div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0"><Lock className="w-4 h-4" /></div>}
       maxWidthClass="max-w-lg"
@@ -119,7 +119,7 @@ export const FolderPrivacyModal: React.FC<{
           <legend className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
             <EyeOff className="w-4 h-4 text-zinc-500" />文件夹显示范围
           </legend>
-          <p className="text-zinc-500 dark:text-zinc-400">对所有成员生效，包含子文件夹。上级目录的隐藏规则仍然有效。</p>
+          <p className="text-zinc-500 dark:text-zinc-400">切换后立即生效，适用于所有成员和子目录。隐藏只影响显示范围。上级目录的规则仍然有效。</p>
           {displayOptions.map(({ value, label, detail }) => (
             <label key={value} className={`flex gap-2.5 items-start p-3 rounded-xl border cursor-pointer ${scope === value
               ? 'border-blue-500 bg-blue-50 dark:bg-blue-500/10'
@@ -140,7 +140,7 @@ export const FolderPrivacyModal: React.FC<{
             </label>
           ))}
           {isLocked && (
-            <Notice tone="warn" className="text-[11px]">此文件夹已加密，仍会从全部照片和全局搜索中隐藏。解除加密后将按所选范围显示。</Notice>
+            <Notice tone="warn" className="text-[11px]">已启用访问锁，此目录仍会从全部照片和全局搜索中隐藏。移除访问锁后按所选范围显示。</Notice>
           )}
         </fieldset>
 
@@ -149,15 +149,15 @@ export const FolderPrivacyModal: React.FC<{
             <div className="space-y-0.5">
               <div className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
                 {isLocked ? <ShieldCheck className="w-4 h-4 text-amber-500" /> : <KeyRound className="w-4 h-4 text-amber-500" />}
-                独立密码加密锁（隐私保险箱）
+                相册访问锁
                 {isLocked && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 font-medium">
-                    {isUnlocked ? '已加密 · 当前会话已解锁' : '已加密锁定'}
+                    {isUnlocked ? '当前会话已解锁' : '已上锁'}
                   </span>
                 )}
               </div>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                不改动磁盘原文件。未解锁时从所有视图、缩略图、原图、AI、分享与导出链路完全拦截，仅输入独立密码后在本次会话内可见。
+                在相册内打开此目录需输入独立口令，解锁只对当前会话有效。磁盘原文件保持原样，不会被加密。
               </p>
             </div>
 
@@ -184,7 +184,7 @@ export const FolderPrivacyModal: React.FC<{
                 <input type="password" value={confirmPasscode} onChange={(e) => setConfirmPasscode(e.target.value)} placeholder="再次确认密码" autoComplete="new-password" className={pwInputCls} />
               </div>
               <button type="submit" disabled={act.busy || newPasscode.trim().length < 4} className="w-full py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
-                <Lock className="w-3.5 h-3.5" />{act.busy ? '处理中...' : '启用文件夹加密并立即上锁'}
+                <Lock className="w-3.5 h-3.5" />{act.busy ? '处理中...' : '启用访问锁并立即上锁'}
               </button>
             </form>
           ) : (
@@ -195,7 +195,7 @@ export const FolderPrivacyModal: React.FC<{
                 className="border border-zinc-200 dark:border-zinc-700"
                 options={[
                   { id: 'change', label: '修改密码', activeClassName: 'bg-amber-600 text-white font-medium' },
-                  { id: 'remove', label: '解除加密', activeClassName: 'bg-rose-600 text-white font-medium' },
+                  { id: 'remove', label: '移除访问锁', activeClassName: 'bg-rose-600 text-white font-medium' },
                 ]}
               />
               {!forceAdminReset && (
@@ -215,7 +215,7 @@ export const FolderPrivacyModal: React.FC<{
                 type="submit" disabled={act.busy}
                 className={`w-full py-2 rounded-xl text-white font-medium flex items-center justify-center gap-1.5 disabled:opacity-50 ${lockMode === 'remove' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-600 hover:bg-amber-700'}`}
               >
-                {lockMode === 'remove' ? <><Unlock className="w-3.5 h-3.5" />{act.busy ? '解除中...' : '确认解除文件夹加密'}</> : <><KeyRound className="w-3.5 h-3.5" />{act.busy ? '保存中...' : '保存新密码并重新上锁'}</>}
+                {lockMode === 'remove' ? <><Unlock className="w-3.5 h-3.5" />{act.busy ? '解除中...' : '确认移除相册访问锁'}</> : <><KeyRound className="w-3.5 h-3.5" />{act.busy ? '保存中...' : '保存新密码并重新上锁'}</>}
               </button>
             </form>
           )}

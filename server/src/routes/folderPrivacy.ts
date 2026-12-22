@@ -122,7 +122,7 @@ export function registerFolderPrivacyRoutes(
       forceAdminReset?: boolean;
     };
   }>('/api/folder-privacy/rule', { bodyLimit: 8 * 1024 }, async (req, reply) => {
-    if (!requireGlobalAdmin(req, reply, '仅管理员可设置文件夹加密或排除显示')) return;
+    if (!requireGlobalAdmin(req, reply, '仅管理员可设置相册访问锁或排除显示')) return;
     const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的图库 ID');
     if (!libraryId) return;
     const libRow = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(libraryId) as { id: number | bigint; root_path: string } | undefined;
@@ -183,15 +183,15 @@ export function registerFolderPrivacyRoutes(
 
     if (lockAction === 'set') {
       if (existing?.isLocked && !req.body?.forceAdminReset) {
-        return reply.code(409).send({ error: '该文件夹已设置加密，请使用修改密码或取消加密' });
+        return reply.code(409).send({ error: '该文件夹已设置访问锁，请使用修改密码或移除访问锁' });
       }
-      const hashed = await validateAndHashNewPasscode('文件夹加密密码至少需要 4 位字符');
+      const hashed = await validateAndHashNewPasscode('相册访问口令至少需要 4 位字符');
       if (!hashed) return;
       nextLockHash = hashed;
       nextLockUpdatedAt = nowIso;
       unlocked.delete(key);
     } else if (lockAction === 'change') {
-      if (!existing?.isLocked || !existing.lockPasscodeHash) return reply.code(400).send({ error: '该文件夹尚未启用加密' });
+      if (!existing?.isLocked || !existing.lockPasscodeHash) return reply.code(400).send({ error: '该文件夹尚未启用访问锁' });
       if (!(await verifyCurrentPasscodeIfRequired('原文件夹密码不正确'))) return;
       const hashed = await validateAndHashNewPasscode('新密码至少需要 4 位字符');
       if (!hashed) return;
@@ -199,7 +199,7 @@ export function registerFolderPrivacyRoutes(
       nextLockUpdatedAt = nowIso;
       unlocked.delete(key);
     } else if (lockAction === 'remove') {
-      if (!(await verifyCurrentPasscodeIfRequired('原文件夹密码不正确，无法解除加密'))) return;
+      if (!(await verifyCurrentPasscodeIfRequired('原文件夹密码不正确，无法移除访问锁'))) return;
       nextLockHash = null;
       nextLockUpdatedAt = null;
       unlocked.delete(key);

@@ -327,7 +327,7 @@ export function resolveImportTargetLibrary(db: DatabaseSync, libraryId: number, 
   if (!rootAvailable(libRow.root_path, libRow.root_identity)) throw new FolderOperationError('图库原磁盘未连接', 409);
   const baseTargetFolder = targetFolderPath ? canonicalizeLibraryFolderPath(libRow.root_path, targetFolderPath) : '';
   if (getBlockingLockForFolder(db, libraryId, baseTargetFolder, unlockedKeys)) {
-    throw new FolderOperationError('目标文件夹已加密，请先解锁后再导入照片', 403);
+    throw new FolderOperationError('目标文件夹已上锁，请先解锁后再导入照片', 403);
   }
   return { libRow, baseTargetFolder };
 }
@@ -365,7 +365,7 @@ function resolveArchiveDestFolder(
     destFolder = canonicalizeLibraryFolderPath(rootPath, destFolder ? `${destFolder}/${sub}` : sub);
   }
   if (getBlockingLockForFolder(db, libraryId, destFolder, unlockedKeys)) {
-    throw new Error(`目标归档子目录「${destFolder}」已加密，请先解锁`);
+    throw new Error(`目标归档子目录「${destFolder}」已上锁，请先解锁`);
   }
   return destFolder;
 }

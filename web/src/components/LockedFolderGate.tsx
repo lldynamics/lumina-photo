@@ -37,9 +37,9 @@ export const LockedFolderGate: React.FC<{
           <Lock className="w-7 h-7" />
         </div>
         <div className="space-y-1">
-          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">加密隐私文件夹</h2>
+          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">相册访问锁</h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono break-all">{displayLabel}</p>
-          <p className="text-[11px] text-zinc-400 pt-0.5">请输入此文件夹的独立解锁密码；解锁状态仅在当前会话有效，随时可一键重新上锁。</p>
+          <p className="text-[11px] text-zinc-400 pt-0.5">请输入独立口令以查看此目录。解锁仅在当前会话有效，磁盘原文件保持原样。</p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3 text-left">
@@ -60,7 +60,7 @@ export const LockedFolderGate: React.FC<{
         {isAdmin && onOpenManagePrivacy && (
           <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800">
             <button type="button" onClick={onOpenManagePrivacy} className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 transition-colors">
-              <Settings className="w-3 h-3" />管理此文件夹的加密或重置密码
+              <Settings className="w-3 h-3" />管理相册访问锁或重置口令
             </button>
           </div>
         )}

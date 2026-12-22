@@ -54,7 +54,7 @@ export function registerFolderAlbumRoutes(
     const unlocked = readCurrentUnlocks(req);
     const locked = wholeTree ? isFolderTreeLockedForMutation(db, libraryId, folderPath, unlocked) : getBlockingLockForFolder(db, libraryId, folderPath, unlocked);
     if (locked || (importTargetStillCurrent && !importTargetStillCurrent(req, libraryId, folderPath))) {
-      throw new FolderOperationError('目标文件夹已加密或访问权限已变化', 403);
+      throw new FolderOperationError('目标文件夹已上锁或访问权限已变化', 403);
     }
   };
 
@@ -148,7 +148,7 @@ export function registerFolderAlbumRoutes(
     async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
         libError: '无权操作该图库目录',
-        lockError: '该文件夹（或其子目录）已加密，请先解锁后再重命名',
+        lockError: '该文件夹（或其子目录）已上锁，请先解锁后再重命名',
         wholeTree: true,
       });
       if (!auth) return;
@@ -181,7 +181,7 @@ export function registerFolderAlbumRoutes(
       const sourceFolderPath = req.body?.folderPath ? canonicalizeLibraryFolderPathById(db, libraryId, req.body.folderPath) : '';
       const targetParentPath = req.body?.targetParentPath ? canonicalizeLibraryFolderPathById(db, targetLibraryId, req.body.targetParentPath) : '';
       if (isFolderTreeLockedForMutation(db, libraryId, sourceFolderPath, unlocked) || getBlockingLockForFolder(db, targetLibraryId, targetParentPath, unlocked)) {
-        return reply.code(403).send({ error: '源目录或目标目录已加密，请先解锁后再移动', folderLocked: true });
+        return reply.code(403).send({ error: '源目录或目标目录已上锁，请先解锁后再移动', folderLocked: true });
       }
       let movedFolderMediaIds: number[] = [];
       const res = await moveFolderAlbum(
@@ -205,7 +205,7 @@ export function registerFolderAlbumRoutes(
     async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
         libError: '无权操作该图库目录',
-        lockError: '该文件夹已加密，请先解锁后再设置封面',
+        lockError: '该文件夹已上锁，请先解锁后再设置封面',
       });
       if (!auth) return;
       let coverMediaId: number | null = null;
@@ -231,7 +231,7 @@ export function registerFolderAlbumRoutes(
     async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
         libError: '无权操作该图库目录',
-        lockError: '该文件夹（或其子目录）已加密，请先解锁后再删除',
+        lockError: '该文件夹（或其子目录）已上锁，请先解锁后再删除',
         wholeTree: true,
       });
       if (!auth) return;
@@ -250,12 +250,12 @@ export function registerFolderAlbumRoutes(
     async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.targetLibraryId, req.body?.targetFolderPath, {
         libError: '无权移动到目标图库目录',
-        lockError: '目标文件夹已加密，请先解锁后再移动或复制文件进去',
+        lockError: '目标文件夹已上锁，请先解锁后再移动或复制文件进去',
       });
       if (!auth) return;
       const allowed = getAllowedLibraryIds(req);
       const mediaIds = resolveScopedMediaIds(db, req.body?.mediaIds, allowed, auth.unlocked, reply, {
-        lockedError: '所选照片位于已加密文件夹中，请先解锁',
+        lockedError: '所选照片位于已上锁的文件夹中，请先解锁',
         forbiddenError: '无权操作所选照片',
       });
       if (!mediaIds) return;

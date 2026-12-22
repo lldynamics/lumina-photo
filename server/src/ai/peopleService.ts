@@ -111,8 +111,8 @@ export function assertPersonMutable(
       hasUnauthorizedLinkedMedia(db, 'edit_face_origins', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys)) {
     throw new AiPermissionError(
       allowedLibraryIds == null
-        ? '该人物关联了已加密文件夹中的照片，请先解锁对应文件夹后再修改或合并'
-        : '该人物关联了无权访问图库或已加密文件夹中的照片，仅管理员解锁后可修改或合并',
+        ? '该人物关联了已上锁的文件夹中的照片，请先解锁对应文件夹后再修改或合并'
+        : '该人物关联了无权访问图库或已上锁的文件夹中的照片，仅管理员解锁后可修改或合并',
       403,
     );
   }

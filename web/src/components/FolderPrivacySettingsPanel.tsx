@@ -58,10 +58,10 @@ export const FolderPrivacySettingsPanel: React.FC<{
       <div className="rounded-xl border border-amber-200/80 dark:border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-0.5">
           <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-amber-500" />加密隐私文件夹与排除显示管理
+            <ShieldCheck className="w-4 h-4 text-amber-500" />相册访问锁与显示范围
           </div>
           <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-            加密 {lockedCount} · 仅在「全部照片」隐藏 {allPhotosOnlyCount} · 全局排除 {excludedCount}
+            访问锁 {lockedCount} · 仅在「全部照片」隐藏 {allPhotosOnlyCount} · 全局排除 {excludedCount}
             {unlockedCount > 0 ? ` · 当前会话已解锁 ${unlockedCount} 个` : ''}
           </p>
         </div>
@@ -81,9 +81,9 @@ export const FolderPrivacySettingsPanel: React.FC<{
       </div>
 
       <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
-        <div className="font-semibold text-zinc-800 dark:text-zinc-100">为文件夹配置加密密码或排除显示</div>
+        <div className="font-semibold text-zinc-800 dark:text-zinc-100">设置目录访问口令或隐藏范围</div>
         <p className="text-[11px] text-zinc-500">
-          除了在这里选择，也可以在左侧「相册目录树」右键任意文件夹，或进入文件夹后点击顶部「隐私 / 加密」按钮快速配置。
+          也可在侧栏点目录旁的「更多操作」。访问锁要求在相册内输入口令，磁盘原文件保持原样。
         </p>
 
         {flatFolders.length === 0 ? (
@@ -114,7 +114,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
         ) : rules.length === 0 ? (
           <EmptyState
             compact className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800"
-            title="暂未设置任何加密文件夹或排除显示目录"
+            title="尚未设置访问锁或隐藏目录"
             subtitle="可仅在「全部照片」隐藏工作截图，保留搜索结果，也可设置全局排除或独立密码。"
           />
         ) : (
@@ -137,7 +137,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
                         <span className={`px-2 py-0.5 rounded-full font-medium ${
                           rule.isUnlocked ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
                         }`}>
-                          {rule.isUnlocked ? '已加密 · 本次会话已解锁' : '已加密锁定'}
+                          {rule.isUnlocked ? '本次会话已解锁' : '已上锁'}
                         </span>
                       )}
                       {rule.isExcluded && <span className="px-2 py-0.5 rounded-full bg-zinc-200/80 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 font-medium">从全部相册与搜索排除</span>}

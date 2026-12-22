@@ -108,7 +108,7 @@ function buildFolderMenu(
 ): { header: string; entries: ContextMenuEntry[] } | null {
   const header = ctx.isRoot ? `图库：${ctx.name}` : `相册：${ctx.name}`;
   const privacyEntry = args.isAdmin && args.onOpenFolderPrivacy
-    ? itemEntry('隐私加密 / 排除显示设置...', <Lock className="w-3.5 h-3.5 text-amber-500" />, () => args.onOpenFolderPrivacy!(ctx.libraryId, ctx.folderPath))
+    ? itemEntry('相册访问锁与显示范围…', <Lock className="w-3.5 h-3.5 text-amber-500" />, () => args.onOpenFolderPrivacy!(ctx.libraryId, ctx.folderPath))
     : null;
 
   if (ctx.isEffectiveLocked && !ctx.isUnlocked) {

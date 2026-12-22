@@ -136,7 +136,7 @@ export const FolderTargetPickerContent: React.FC<{
           >
             <span className={isSheet ? 'whitespace-pre truncate' : 'truncate'}>
               {f.label}
-              {f.isLockedSealed ? (dark ? '（🔒 加密目录）' : '（🔒 需先解锁）') : ''}
+              {f.isLockedSealed ? (dark ? '（🔒 上锁目录）' : '（🔒 需先解锁）') : ''}
             </span>
             {!f.isLockedSealed && (
               <span className={`${isSheet ? 'text-[11px]' : 'text-[10px]'} text-zinc-400 tabular-nums shrink-0`}>

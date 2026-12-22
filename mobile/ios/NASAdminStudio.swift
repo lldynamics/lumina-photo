@@ -391,7 +391,7 @@ struct NASControlCenterView: View {
                 Label("仅全局管理员可管理隐私与隐藏文件夹规则。", systemImage: "lock.shield")
                     .font(.subheadline).foregroundStyle(.secondary)
             } else if privacyRules.isEmpty {
-                Text("当前尚未配置任何加密或隐藏文件夹规则。在「相册 → NAS 文件夹」长按任意目录即可添加。")
+                Text("当前尚未设置相册访问锁或隐藏目录。在「相册 → NAS 文件夹」长按任意目录即可添加。")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 ForEach(privacyRules) { rule in
@@ -418,7 +418,7 @@ struct NASControlCenterView: View {
                                             .background(Color.secondary.opacity(0.16), in: Capsule())
                                     }
                                     if rule.isLocked {
-                                        Text(rule.isUnlocked ? "已解锁" : "已加密")
+                                        Text(rule.isUnlocked ? "已解锁" : "已上锁")
                                             .font(.caption2)
                                             .foregroundStyle(rule.isUnlocked ? .orange : .red)
                                     }
@@ -838,7 +838,7 @@ struct FolderDeleteSheet: View {
     }
 }
 
-// MARK: - 管理员配置文件夹隐私加密与显示范围（PUT /api/folder-privacy/rule）
+// MARK: - 管理员配置相册访问锁与显示范围（PUT /api/folder-privacy/rule）
 
 struct FolderPrivacyRuleSheet: View {
     @Environment(GalleryStore.self) private var store
@@ -852,9 +852,9 @@ struct FolderPrivacyRuleSheet: View {
 
     private enum LockChoice: String, CaseIterable, Identifiable {
         case keep = "保持现状"
-        case set = "启用加密"
+        case set = "启用访问锁"
         case change = "修改密码"
-        case remove = "解除加密"
+        case remove = "移除访问锁"
         var id: String { rawValue }
     }
 
@@ -903,7 +903,7 @@ struct FolderPrivacyRuleSheet: View {
                     if loadingRule {
                         ProgressView("正在读取当前隐私规则…")
                     } else {
-                        LabeledContent("加密状态", value: currentlyLocked ? (activeRule?.isUnlocked == true ? "已加密（当前会话已解锁）" : "已加密") : "未加密")
+                        LabeledContent("相册访问锁", value: currentlyLocked ? (activeRule?.isUnlocked == true ? "当前会话已解锁" : "已上锁") : "未启用")
                     }
                 }
 
@@ -947,7 +947,7 @@ struct FolderPrivacyRuleSheet: View {
                 } header: {
                     Text("文件夹访问密码")
                 } footer: {
-                    Text("修改或解除加密后会立即重置当前解锁状态。请妥善保管文件夹密码。")
+                    Text("启用后，在相册内打开此目录需输入口令。NAS 磁盘原文件保持原样，不会被加密。修改或移除访问锁会立即重置解锁状态。")
                 }
 
                 if let errorMsg {

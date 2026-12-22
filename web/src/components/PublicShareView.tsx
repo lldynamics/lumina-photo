@@ -143,7 +143,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
             <div>
               <h1 className="text-base font-semibold wrap-anywhere">{data.title}</h1>
               <p className="text-xs text-zinc-500">
-                {data.itemCount > 0 ? `共 ${data.itemCount} 张照片/视频 · 请输入访问口令` : '加密分享相册 · 请输入访问口令'}
+                {data.itemCount > 0 ? `共 ${data.itemCount} 张照片/视频 · 请输入访问口令` : '分享相册 · 请输入访问口令'}
               </p>
             </div>
           </div>

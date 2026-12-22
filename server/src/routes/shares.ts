@@ -396,7 +396,7 @@ export function registerShareRoutes(
         return reply.code(404).send({ error: '相册不存在' });
       }
       if (!hasAlbumInTree(getAlbumTree(db, allowed, new Set()), albumId)) {
-        return reply.code(403).send({ error: '已加密文件夹中的相册不支持创建公开分享链接，请先取消加密', folderLocked: true });
+        return reply.code(403).send({ error: '已上锁的文件夹中的相册不支持创建公开分享链接，请先移除访问锁', folderLocked: true });
       }
     } else if (body.shareType === 'folder') {
       const parsedLibId = requirePositiveId(body.libraryId, reply, '无效的图库 ID');
@@ -415,11 +415,11 @@ export function registerShareRoutes(
         return reply.code(400).send({ error: (err as Error).message || '无效的文件夹路径' });
       }
       if (isFolderTreeLockedForMutation(db, libraryId, normalizedFolderPath, new Set())) {
-        return reply.code(403).send({ error: '已加密的隐私文件夹不能创建公开分享链接，请先取消加密', folderLocked: true });
+        return reply.code(403).send({ error: '启用访问锁的文件夹不能创建公开分享链接，请先移除访问锁', folderLocked: true });
       }
       folderPath = normalizedFolderPath ? canonicalizeLibraryFolderPathById(db, libraryId, normalizedFolderPath) : '';
       if (folderPath !== normalizedFolderPath && isFolderTreeLockedForMutation(db, libraryId, folderPath, new Set())) {
-        return reply.code(403).send({ error: '已加密的隐私文件夹不能创建公开分享链接，请先取消加密', folderLocked: true });
+        return reply.code(403).send({ error: '启用访问锁的文件夹不能创建公开分享链接，请先移除访问锁', folderLocked: true });
       }
       folderIdentity = sharedFolderIdentity(String(lib.root_path), folderPath);
       if (!folderIdentity) return reply.code(404).send({ error: '分享文件夹不存在或不可用' });
@@ -429,7 +429,7 @@ export function registerShareRoutes(
       selectionIds = filterUnlockedMediaIds(db, scoped, new Set());
       if (scoped.length > 0 && selectionIds.length === 0) {
         if (filterUnlockedMediaIds(db, scoped, getUnlockedFolderKeys(req)).length > 0) {
-          return reply.code(403).send({ error: '已加密文件夹中的照片不支持创建公开分享链接', folderLocked: true });
+          return reply.code(403).send({ error: '已上锁的文件夹中的照片不支持创建公开分享链接', folderLocked: true });
         }
         return reply.code(400).send({ error: '请至少选择一张允许访问的照片或视频进行分享' });
       }

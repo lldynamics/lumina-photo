@@ -49,7 +49,7 @@ import { normalizeTagPath } from './media.js';
 import { parsePositiveId, sendRouteError } from './routeUtils.js';
 
 const sendTargetAuthError = (reply: FastifyReply, err: unknown, fallback?: string) => {
-  if (err instanceof FolderOperationError && err.statusCode === 403 && err.message.includes('加密')) {
+  if (err instanceof FolderOperationError && err.statusCode === 403 && err.message.includes('已上锁')) {
     return reply.code(403).send({ error: err.message, folderLocked: true });
   }
   return sendRouteError(reply, err, fallback);
@@ -187,7 +187,7 @@ export function registerImportRoutes(
     }
     const folderPath = targetFolderPath ? canonicalizeLibraryFolderPathById(db, resolvedLibId, targetFolderPath) : '';
     if (getBlockingLockForFolder(db, resolvedLibId, folderPath, getUnlockedFolderKeys(req))) {
-      throw new FolderOperationError(opts?.lockedMsg ?? '目标文件夹已加密，请先解锁后再导入照片', 403);
+      throw new FolderOperationError(opts?.lockedMsg ?? '目标文件夹已上锁，请先解锁后再导入照片', 403);
     }
     return { libraryId: resolvedLibId, folderPath };
   };
@@ -994,7 +994,7 @@ export function registerImportRoutes(
     try {
       ({ libraryId, folderPath: targetFolderPath } = resolveAndAuthorizeTarget(req, body.libraryId ?? null, String(body.targetFolderPath ?? '').trim(), {
         checkExists: true,
-        lockedMsg: '目标文件夹已加密，请先解锁后再上传导入',
+        lockedMsg: '目标文件夹已上锁，请先解锁后再上传导入',
       }));
     } catch (err) {
       return sendTargetAuthError(reply, err);
@@ -1266,7 +1266,7 @@ export function registerImportRoutes(
       const unlocked = getUnlockedFolderKeys(req);
       const canonicalTargetFolder = meta.targetFolderPath ? canonicalizeLibraryFolderPathById(db, meta.libraryId, meta.targetFolderPath) : '';
       if (getBlockingLockForFolder(db, meta.libraryId, canonicalTargetFolder, unlocked)) {
-        return reply.code(403).send({ error: '目标文件夹已加密，请先解锁后再完成合并导入', folderLocked: true });
+        return reply.code(403).send({ error: '目标文件夹已上锁，请先解锁后再完成合并导入', folderLocked: true });
       }
       const sessions = [meta];
       if (req.body?.companionId) {

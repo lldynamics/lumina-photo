@@ -62,6 +62,7 @@ struct AlbumCard: View {
     @State private var covers: [GalleryItem] = []
     @AppStorage("albums.collage") private var collage = true
     private var cover: GalleryItem? { covers.first }
+    private var subtitle: String { link.locked ? "已上锁 · 点击解锁" : "\(count ?? link.count) 项" }
     @State private var count: Int?
     @State private var unlocking = false
     @AppStorage private var preferred: String
@@ -82,7 +83,7 @@ struct AlbumCard: View {
                 }.frame(width:62,height:62).clipShape(.rect(cornerRadius:12))
                 VStack(alignment:.leading) {
                     Text(link.title).font(.headline)
-                    Text(link.locked ? "已加密 · 点击解锁" : "\(count ?? link.count) 项").foregroundStyle(.secondary).font(.subheadline)
+                    Text(subtitle).foregroundStyle(.secondary).font(.subheadline)
                 }
                 Spacer()
                 Image(systemName: link.locked ? "lock.fill" : "chevron.right").foregroundStyle(link.locked ? AnyShapeStyle(.orange) : AnyShapeStyle(.tertiary))
@@ -98,7 +99,7 @@ struct AlbumCard: View {
             }.frame(minWidth: 98)
         } else {
             CoverArt(item: link.locked ? nil : cover, title: link.title,
-                     subtitle: link.locked ? "已加密 · 点击解锁" : "\(count ?? link.count) 项",
+                     subtitle: subtitle,
                      symbol: link.symbol, ratio: ratio, mosaic: link.locked ? [] : covers)
         }
     }
@@ -561,7 +562,7 @@ struct AlbumsHome: View {
                                                     Image(systemName: "lock.fill").foregroundStyle(.orange)
                                                     Text(link.title).foregroundStyle(.primary).lineLimit(1)
                                                     Spacer()
-                                                    Text("已加密 · 解锁").font(.caption).foregroundStyle(.orange)
+                                                    Text("已上锁 · 解锁").font(.caption).foregroundStyle(.orange)
                                                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                                                 }
                                                 .padding(.leading, CGFloat(min(link.depth, 6)) * 16 + 12)
