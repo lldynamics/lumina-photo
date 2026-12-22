@@ -69,9 +69,11 @@ export function catalogRevision(db: DatabaseSync, keys: readonly CatalogDomain[]
 
 // Resolve access before lookup and use the complete SQL scope, including bound
 // values. Rolled-back revisions can be reused, so never cache a transaction.
-export function catalogSummaryCache<T>(domains: readonly CatalogDomain[], maxScopes = 16) {
+export function catalogSummaryCache<T>(
+  domains: readonly CatalogDomain[], maxScopes = 16, admit: (value: T) => boolean = () => true,
+) {
   const entries = new WeakMap<DatabaseSync, { revision: string; scopes: Map<string, T> }>();
-  return (db: DatabaseSync, scope: string, read: () => T): T => {
+  const lookup = (db: DatabaseSync, scope: string, read: () => T): T => {
     if (db.isTransaction || scope.length > 64 * 1024) return read();
     const revision = catalogRevision(db, domains);
     let cache = entries.get(db);
@@ -82,6 +84,7 @@ export function catalogSummaryCache<T>(domains: readonly CatalogDomain[], maxSco
     const hit = cache.scopes.get(scope);
     if (hit !== undefined) return hit;
     const value = read();
+    if (!admit(value)) return value;
     if (cache.scopes.size >= maxScopes) {
       const oldest = cache.scopes.keys().next().value;
       if (oldest !== undefined) cache.scopes.delete(oldest);
@@ -89,4 +92,5 @@ export function catalogSummaryCache<T>(domains: readonly CatalogDomain[], maxSco
     cache.scopes.set(scope, value);
     return value;
   };
+  return Object.assign(lookup, { clear: (db: DatabaseSync) => entries.delete(db) });
 }

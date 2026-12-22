@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { editPageVersion } from '../db/timelineQueries.js';
+import { clearMonthlySummaries, editPageVersion } from '../db/timelineQueries.js';
 import { compareDuplicateCandidates } from '../duplicateOrder.js';
 import { wallWindow } from '../db/wallWindow.js';
 import { parsePeriodKey } from '../dateEstimate.js';
@@ -168,6 +168,7 @@ export function registerTimelineRoutes(
     cacheIdle = undefined;
     skeletonCache.clear();
     clearTimelineMatches(db);
+    clearMonthlySummaries(db);
   }
   function touchCaches() {
     if (cacheIdle) cacheIdle.refresh();
@@ -264,6 +265,13 @@ export function registerTimelineRoutes(
   });
 
   app.get<{ Querystring: TimelineQuery & { maxItems?: string; groupBy?: string } }>('/api/timeline/skeleton', async (req, reply) => {
+    const pending = scanner?.pendingTimelineCommit;
+    if (pending) {
+      await pending;
+      if (sessionStillCurrent && !sessionStillCurrent(req, getUnlockedFolderKeyList(req))) {
+        return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+      }
+    }
     const { filter, lock } = scopedFilter(req);
     reply.header('Cache-Control', 'private, no-cache');
     const rawGroupBy = req.query.groupBy ?? 'month';

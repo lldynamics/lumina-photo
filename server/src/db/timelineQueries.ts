@@ -18,6 +18,7 @@ import type {
   TimelineGroupBy,
   TimelineSkeletonData,
 } from '../types.js';
+import { catalogSummaryCache } from './catalogRevisions.js';
 import { timed } from '../services/performanceMonitor.js';
 import { timelineMatches, type TimelineMatchData } from './timelineMatches.js';
 import { toNumber } from './connection.js';
@@ -80,9 +81,19 @@ function readTimelineBuckets(db: DatabaseSync, where: WhereSpec, groupBy: Timeli
   return { totalCount, buckets };
 }
 
+// Cache only the small monthly summary, never media or an unscoped membership list.
+// Resolve permissions again on every call, before the MATCH optimizer introduces BLOB parameters.
+const monthlySummaries = catalogSummaryCache<TimelineBucketsResponse>(
+  ['media', 'privacy', 'libraries', 'albums', 'tags', 'people', 'search'], 8, result => result.buckets.length <= 2400,
+);
+export const clearMonthlySummaries = monthlySummaries.clear;
+
 export function getTimelineBuckets(db: DatabaseSync, filter: MediaFilterParams = {}): TimelineBucketsResponse {
   const scoped = buildWhereClause(db, filter);
-  return readTimelineBuckets(db, timelineMatches(db, scoped)?.where ?? scoped, 'month');
+  const read = () => readTimelineBuckets(db, timelineMatches(db, scoped)?.where ?? scoped, 'month');
+  if (db.isTransaction !== false || filter.recentDays) return read();
+  const summary = monthlySummaries(db, JSON.stringify([scoped.sql, scoped.params]), read);
+  return { totalCount: summary.totalCount, buckets: summary.buckets.map(bucket => ({ ...bucket })) };
 }
 
 export function getTimelineSkeleton(

@@ -48,7 +48,7 @@ function refreshMacNonBlockAsync(root: string, device: bigint): void {
   );
 }
 
-function macVolume(root: string, device: bigint): string {
+function cachedMacVolume(root: string, device: bigint): string | undefined {
   const cached = macDevices.get(device);
   if (cached && fs.statSync(cached.path, { bigint: true, throwIfNoEntry: false })?.ino === cached.inode) {
     return cached.volume;
@@ -62,8 +62,11 @@ function macVolume(root: string, device: bigint): string {
       return nonBlock.volume;
     }
   }
-  const name = execFileSync('/usr/bin/stat', ['-f', '%Sd', root], { encoding: 'utf8', timeout: 2000 }).trim();
+}
+
+function macVolumeTarget(device: bigint, name: string) {
   if (!/^disk\d+(?:s\d+)*$/.test(name)) {
+    const now = Date.now();
     const volume = String(device);
     macNonBlockDevices.set(device, {
       volume,
@@ -76,16 +79,67 @@ function macVolume(root: string, device: bigint): string {
   const node = path.join('/dev', name);
   const entry = fs.statSync(node, { bigint: true });
   if (entry.rdev !== device) throw new Error('挂载设备已改变');
-  let volume = `mount-${device}-${entry.ino}`;
-  try {
-    const info = execFileSync('/usr/sbin/diskutil', ['info', '-plist', node],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
-    const uuid = /<key>VolumeUUID<\/key>\s*<string>([0-9a-f-]+)<\/string>/i.exec(info)?.[1];
-    if (uuid) volume = 'uuid-' + uuid.toLowerCase();
-  } catch { /* A device without an available UUID can still be identified for this attachment. */ }
-  if (fs.statSync(node, { bigint: true }).ino !== entry.ino) throw new Error('挂载设备已改变');
-  macDevices.set(device, { path: node, inode: entry.ino, volume });
+  return { node, inode: entry.ino };
+}
+
+function rememberMacVolume(device: bigint, { node, inode }: { node: string; inode: bigint }, info: string) {
+  const entry = fs.statSync(node, { bigint: true });
+  if (entry.ino !== inode || entry.rdev !== device) throw new Error('挂载设备已改变');
+  // A second caller may have resolved this attachment while diskutil was running.
+  const cached = macDevices.get(device);
+  if (cached?.path === node && cached.inode === inode) return cached.volume;
+  const uuid = /<key>VolumeUUID<\/key>\s*<string>([0-9a-f-]+)<\/string>/i.exec(info)?.[1];
+  const volume = uuid ? 'uuid-' + uuid.toLowerCase() : 'mount-' + device + '-' + inode;
+  macDevices.set(device, { path: node, inode, volume });
   return volume;
+}
+
+function macVolume(root: string, device: bigint): string {
+  const cached = cachedMacVolume(root, device);
+  if (cached) return cached;
+  const name = execFileSync('/usr/bin/stat', ['-f', '%Sd', root], { encoding: 'utf8', timeout: 2000 }).trim();
+  const target = macVolumeTarget(device, name);
+  if (typeof target === 'string') return target;
+  let info = '';
+  try {
+    info = execFileSync('/usr/sbin/diskutil', ['info', '-plist', target.node],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
+  } catch { /* A device without a UUID can still be identified for this attachment. */ }
+  return rememberMacVolume(device, target, info);
+}
+
+function macProbe(command: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { encoding: 'utf8', timeout: 2000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+  });
+}
+
+// A first scan may take hundreds of milliseconds to get a volume UUID. Let
+// request handlers run meanwhile, then revalidate both the directory and devfs
+// node before publishing the identity. Synchronous write guards stay synchronous.
+export async function scanRootIdentity(root: string): Promise<string | null> {
+  if (process.platform !== 'darwin') return rootIdentity(root);
+  try {
+    const original = await fsPromises.stat(root, { bigint: true });
+    if (!original.isDirectory()) return null;
+    const { dev, ino } = original;
+    const unchanged = () => {
+      const current = fs.statSync(root, { bigint: true });
+      return current.isDirectory() && current.dev === dev && current.ino === ino;
+    };
+    const cached = cachedMacVolume(root, dev);
+    if (cached) return unchanged() ? cached + ':' + ino : null;
+    const name = (await macProbe('/usr/bin/stat', ['-f', '%Sd', root])).trim();
+    if (!unchanged()) return null;
+    const target = macVolumeTarget(dev, name);
+    if (typeof target === 'string') return target + ':' + ino;
+    const info = await macProbe('/usr/sbin/diskutil', ['info', '-plist', target.node]).catch(() => '');
+    if (!unchanged()) return null;
+    return rememberMacVolume(dev, target, info) + ':' + ino;
+  } catch { return null; }
 }
 
 const linuxDevices = new Map<

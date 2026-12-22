@@ -889,6 +889,29 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
     }
   });
 
+  it('takes the snapshot after a scanner batch already in its final file check', async t => {
+    const clear = () => db.prepare('UPDATE media SET is_favorite=0 WHERE id=?').run(publicId);
+    clear();
+    t.after(() => { clear(); Reflect.deleteProperty(scanner, 'pendingTimelineCommit'); });
+    let waits = 0;
+    Object.defineProperty(scanner, 'pendingTimelineCommit', {
+      configurable: true,
+      get() {
+        waits++;
+        return Promise.resolve().then(() => {
+          db.prepare('UPDATE media SET is_favorite=1 WHERE id=?').run(publicId);
+        });
+      },
+    });
+    const read = t.mock.method(SkeletonReader.prototype, 'read');
+    const result = await app.inject({ url: '/api/timeline/skeleton?favorite=1&minFileSizeBytes=1',
+      headers: {cookie:viewerCookie} });
+    assert.equal(result.statusCode, 200);
+    assert.equal(waits, 1);
+    assert.equal(read.mock.callCount(), 1);
+    assert.deepEqual([...decodeTimelineSkeletonBinary(rawToArrayBuffer(result.rawPayload)).ids], [publicId]);
+  });
+
   it('coalesces large-catalog reads, isolates viewers and drops stale results during a write', async t => {
     // A sparse ID crosses the reader threshold without another 100k-row fixture.
     db.prepare(`INSERT INTO media (id, library_id, rel_path, folder_path, filename, ext, media_type, mime_type,

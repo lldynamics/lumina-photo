@@ -14,6 +14,7 @@ import {
   getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
 } from '../src/db/queries.js';
 import { buildWhereClause } from '../src/db/queryFilters.js';
+import { clearMonthlySummaries } from '../src/db/timelineQueries.js';
 import { decodeTimelineSkeletonBinary } from '../src/timelineBinary.js';
 import { SkeletonReader } from '../src/db/skeletonReader.js';
 import { initSchema } from '../src/db/schema.js';
@@ -40,6 +41,80 @@ function fixture(t: TestContext, file = ':memory:') {
   }
   return { db, add };
 }
+
+test('monthly timeline shares only unchanged, equally scoped reads and returns independent buckets', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'lumina-bucket-cache-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'photos.db');
+  const { db, add } = fixture(t, file);
+  add(1, 'a.jpg', 'visible');
+  add(2, 'b.jpg', 'other', 2);
+  add(3, 'c.jpg', 'private');
+  db.exec('UPDATE media SET width=1,height=1');
+  const prepare = db.prepare.bind(db);
+  let summaries = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('AS sum_ar')) summaries++;
+    return prepare(sql);
+  });
+  const first = getTimelineBuckets(db);
+  first.buckets[0].count = -1;
+  first.totalCount = 0;
+  assert.equal(getTimelineBuckets(db).buckets[0].count, 3);
+  assert.equal(summaries, 1);
+  assert.equal(getTimelineBuckets(db, { allowedLibraryIds: [1] }).totalCount, 2);
+  assert.equal(getTimelineBuckets(db, { allowedLibraryIds: [2] }).totalCount, 1);
+  assert.equal(getTimelineBuckets(db, { allowedLibraryIds: [] }).totalCount, 0);
+  db.exec("INSERT INTO folder_privacy VALUES (1, 'private', 0, 'hash', NULL, 'now')");
+  assert.equal(getTimelineBuckets(db).totalCount, 2);
+  const folder = { libraryId: 1, folderPath: 'private' };
+  assert.equal(getTimelineBuckets(db, { ...folder, unlockedFolderKeys: [folderPrivacyKey(1, 'private')] }).totalCount, 1);
+  assert.equal(getTimelineBuckets(db, folder).totalCount, 0);
+  db.exec('BEGIN');
+  db.exec("UPDATE media SET deleted_at='now' WHERE id=1");
+  assert.equal(getTimelineBuckets(db).totalCount, 1);
+  db.exec('ROLLBACK');
+  db.exec("UPDATE media SET width=2, height=1 WHERE id=2");
+  assert.equal(getTimelineBuckets(db).totalCount, 2);
+  assert.equal(getTimelineBuckets(db).buckets[0].sumAspectRatio, 3);
+  const other = openDatabase(file);
+  t.after(() => other.close());
+  other.exec("UPDATE media SET month_bucket='2025-07' WHERE id=2");
+  assert.deepEqual(getTimelineBuckets(db).buckets.map(row => row.bucket), ['2025-07', '2025-06']);
+  assert.equal(getTimelineBuckets(db, { favoriteOnly: true }).totalCount, 0);
+  db.exec('UPDATE media SET is_favorite=1 WHERE id=2');
+  assert.equal(getTimelineBuckets(db, { favoriteOnly: true }).totalCount, 1);
+});
+
+test('monthly cache bounds the number of scopes, skips moving dates and releases summaries on shutdown', async t => {
+  const { db, add } = fixture(t);
+  add(1,'test.jpg','visible');
+  const prepare = db.prepare.bind(db);
+  let scans = 0;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('AS sum_ar')) scans++;
+    return prepare(sql);
+  });
+  for (let i = 0; i < 9; i++) getTimelineBuckets(db,{location:'zone-'+i});
+  assert.equal(scans,9);
+  getTimelineBuckets(db,{location:'zone-8'});
+  assert.equal(scans,9);
+  getTimelineBuckets(db,{location:'zone-0'});
+  assert.equal(scans,10);
+  getTimelineBuckets(db,{recentDays:3});
+  getTimelineBuckets(db,{recentDays:3});
+  assert.equal(scans,12);
+  getTimelineBuckets(db,{location:'zone-8'});
+  assert.equal(scans,12);
+  clearMonthlySummaries(db);
+  getTimelineBuckets(db,{location:'zone-8'});
+  assert.equal(scans,13);
+  const app = Fastify();
+  registerTimelineRoutes(app,db);
+  await app.close();
+  getTimelineBuckets(db,{location:'zone-8'});
+  assert.equal(scans,14);
+});
 
 test('All Photos follows folder boundaries without changing search, collections or global exclusions', t => {
   const { db, add } = fixture(t);

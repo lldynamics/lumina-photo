@@ -13,10 +13,12 @@ import {
   syncMediaFts,
 } from '../src/db/queries.js';
 import { initSchema } from '../src/db/schema.js';
+import { clearMonthlySummaries } from '../src/db/timelineQueries.js';
 import type { DatabaseSync } from 'node:sqlite';
 
-function benchmarkQuery<T>(query: () => T) {
+function benchmarkQuery<T>(query: () => T, prepare?: () => void) {
   const samples = Array.from({ length: 3 }, () => {
+    prepare?.();
     const started = performance.now();
     const result = query();
     return { result, elapsedMs: performance.now() - started };
@@ -120,12 +122,19 @@ describe('SQLite 100k Scale Benchmark & Organization Queries', () => {
   });
 
   it('queries 100,000 timeline buckets in under 50ms', () => {
-    const { result: res, elapsedMs } = benchmarkQuery(() => getTimelineBuckets(db, {}));
+    // The 50 ms budget still applies to three independent SQL scans. Cache
+    // hits are reported separately so they cannot mask a slow first load.
+    const query = () => getTimelineBuckets(db, {});
+    const { result: res, elapsedMs } = benchmarkQuery(query, () => clearMonthlySummaries(db));
     console.log(`  [benchmark] getTimelineBuckets(100k rows) median: ${elapsedMs.toFixed(2)} ms`);
 
     assert.equal(res.totalCount, 100_000);
     assert.equal(res.buckets.length, 120);
     assert.ok(elapsedMs < 50, `Expected < 50ms, got ${elapsedMs.toFixed(2)}ms`);
+    const repeated = benchmarkQuery(query);
+    assert.deepEqual(repeated.result, res);
+    console.log(`  [benchmark] repeated monthly summary median: ${repeated.elapsedMs.toFixed(3)} ms`);
+    assert.ok(repeated.elapsedMs < 50, `Repeated lookup took ${repeated.elapsedMs.toFixed(2)}ms`);
   });
 
   it('queries a single month bucket (~833 rows) from 100k rows in under 30ms', () => {

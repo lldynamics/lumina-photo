@@ -21,7 +21,7 @@ import { FolderPrivacyUnavailableError, isPathCoveredByRule, listFolderPrivacyRu
 import { type DiscoveredFile, type WatchScope, isConfirmedAbsentAsync, mapWithConcurrency,
   toPosixRel, watchScope, walkLibrary } from './libraryWalk.js';
 import { livePairCandidates, isIgnoredEntryName } from './formats.js';
-import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
+import { rootAttachment, rootAvailable, scanRootIdentity } from './libraryRoots.js';
 import { appStorageExclusion, resolveSafeMediaPath } from './osTrash.js';
 import {
   type DigestMismatch,
@@ -111,7 +111,8 @@ export class ScanManager extends EventEmitter {
   private scanQueue: Promise<void> = Promise.resolve();
   private storageReady?: Promise<void>;
   private thumbnailJob?: Promise<void>;
-  private timelineRead?: Promise<unknown>;
+  private timelineRead?: Promise<void>;
+  private finalCheckWindow?: Promise<void>;
   private thumbRequested = false;
   private lastEmitTs = 0;
   private phashBackfillCursor = 0;
@@ -298,21 +299,30 @@ export class ScanManager extends EventEmitter {
     }
   }
 
-  prioritizeTimelineRead(read: Promise<unknown>): void {
-    if (this.timelineRead) return;
-    this.timelineRead = read;
+  // Measure from dispatch, not from each batch's commit. Give a busy
+  // worker a quarter second in total. Keep the settled window until the
+  // original job finishes so a stalled reader cannot rearm the timeout.
+  prioritizeTimelineRead(read: Promise<unknown>): Promise<void> {
+    if (this.timelineRead) return this.timelineRead;
+    this.timelineRead = this.waitBriefly(read, 250);
     const clear = () => { this.timelineRead = undefined; };
     void read.then(clear, clear);
+    return this.timelineRead;
   }
 
-  private async yieldToTimelineRead(read: Promise<unknown>): Promise<void> {
-    // Give one in-flight snapshot time to finish before invalidating it. Never
-    // hold a transaction while waiting or let queued searches starve the scan.
+  // Once a batch is doing its last file checks, its synchronous commit
+  // normally follows within a millisecond. Avoid dispatching a new reader on
+  // the outgoing revision. Slow storage must not hold up interactive requests.
+  get pendingTimelineCommit(): Promise<void> | undefined {
+    return this.finalCheckWindow;
+  }
+
+  private async waitBriefly(task: Promise<unknown>, limitMs: number): Promise<void> {
     let timeout: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        read.catch(() => undefined),
-        new Promise<void>(done => { timeout = setTimeout(done, 200); }),
+        task.catch(() => undefined),
+        new Promise<void>(done => { timeout = setTimeout(done, limitMs); }),
       ]);
     } finally {
       clearTimeout(timeout);
@@ -795,8 +805,8 @@ export class ScanManager extends EventEmitter {
       return;
     }
 
-    const identity = rootIdentity(rootPath);
-    if (!identity) return;
+    const identity = await scanRootIdentity(rootPath);
+    if (!identity || this.stopping) return;
     const stillMounted = () => {
       if (diskSpace(this.cfg).blocked) {
         this.deferredScans.add(libraryId);
@@ -809,7 +819,8 @@ export class ScanManager extends EventEmitter {
       this.emitProgress(true);
       return false;
     };
-    const known = this.db.prepare('SELECT root_identity FROM libraries WHERE id = ?').get(libraryId);
+    const known = this.db.prepare('SELECT root_path, root_identity FROM libraries WHERE id = ?').get(libraryId);
+    if (known?.root_path !== rootPath) return;
     const catalogued = Boolean(
       this.db.prepare('SELECT 1 FROM media WHERE library_id = ? AND missing_since IS NULL LIMIT 1').get(libraryId),
     );
@@ -1538,17 +1549,26 @@ export class ScanManager extends EventEmitter {
         },
       );
 
-      if (this.timelineRead) await this.yieldToTimelineRead(this.timelineRead);
+      // Give an existing snapshot time to finish. Never wait in a transaction
+      // or keep a read and a write waiting on one another.
+      if (this.timelineRead) await this.timelineRead;
       if (this.stopping) return;
-      // Stat files asynchronously outside the SQLite write transaction so slow NAS/SMB mounts never lock the DB.
-      const verifiedExtracted = (
-        await mapWithConcurrency(extracted, 16, async (entry) => {
-          const f = entry.item.file;
-          const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
-          const revision = fileRevision(f.stat);
-          return current?.isFile() && fileRevision(current) === revision ? { ...entry, revision } : null;
-        })
-      ).filter((e): e is NonNullable<typeof e> => e !== null);
+      const verification = mapWithConcurrency(extracted, 16, async (entry) => {
+        const f = entry.item.file;
+        const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
+        const revision = fileRevision(f.stat);
+        return current?.isFile() && fileRevision(current) === revision ? { ...entry, revision } : null;
+      });
+      // Share one deadline across all new requests. A stalled NAS cannot
+      // keep starting fresh timeouts for each arriving search.
+      const window = this.waitBriefly(verification, 8);
+      this.finalCheckWindow = window;
+      void window.then(() => {
+        if (this.finalCheckWindow === window) this.finalCheckWindow = undefined;
+      });
+      const verifiedExtracted = (await verification).filter((e): e is NonNullable<typeof e> => e !== null);
+      // Do not yield between the final check and the SQLite commit.
+      if (this.stopping) return;
 
       const nowIso = new Date().toISOString();
       const updatedExistingIds: number[] = [];
