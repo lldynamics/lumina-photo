@@ -54,7 +54,7 @@ export function SegmentedControl<T extends string>({
         const active = value === opt.id;
         return (
           <button
-            key={opt.id} type="button" title={opt.title} disabled={disabled} onClick={() => onChange(opt.id)}
+            key={opt.id} type="button" title={opt.title} aria-pressed={active} disabled={disabled} onClick={() => onChange(opt.id)}
             className={`${fullWidth ? 'flex-1' : ''} ${size === 'sm' ? 'px-3 py-1.5 text-xs' : 'px-2.5 py-1 text-[11px]'} rounded-lg transition-colors flex items-center justify-center gap-1 disabled:opacity-60 ${
               active ? (opt.activeClassName ?? 'bg-white dark:bg-zinc-700 text-zinc-900 dark:text-white font-medium shadow-2xs') : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}

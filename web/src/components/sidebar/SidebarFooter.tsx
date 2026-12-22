@@ -77,7 +77,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
           </button>
           {isAdmin && (
             <button
-              type="button" onClick={() => ov.openSettings('mobileBackup')} title="手机备份与自动收件箱入库"
+              type="button" onClick={() => ov.openSettings('mobileBackup')} title="设置 iPhone 备份" aria-label="设置 iPhone 备份"
               className={`${FOOTER_ICON} ${FOOTER_IDLE} text-cyan-600 dark:text-cyan-400`}
             >
               <FolderSync className="w-3.5 h-3.5" />
@@ -85,7 +85,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
           )}
           {isAdmin && (
             <button
-              type="button" onClick={() => ov.openSettings('lan')} title="局域网扫码访问 / 远程 Tailscale 访问向导"
+              type="button" onClick={() => ov.openSettings('lan')} title="手机浏览相册" aria-label="手机浏览相册"
               className={`${FOOTER_ICON} ${FOOTER_IDLE} text-zinc-600 dark:text-zinc-300`}
             >
               <QrCode className="w-3.5 h-3.5" />

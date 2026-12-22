@@ -6,6 +6,30 @@ import type {
   SourceCleanupResult,
 } from './types';
 
+// Warn as soon as the two visible paths clearly overlap. The server still
+// resolves symlinks and checks filesystem-specific case and alias rules.
+export function inboxPathConflict(
+  source: string,
+  libraries: { rootPath: string; libraryName: string }[],
+  watchers: { sourcePath: string; name: string }[],
+): string | null {
+  function visiblePath(raw: string) {
+    const path = /^(?:[a-z]:[\\/]|\\\\)/i.test(raw) ? raw.replaceAll('\\', '/') : raw;
+    if (!/^(?:[a-z]:)?\//i.test(path) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path)) return '';
+    return path.replace(/\/+$/, '') + '/';
+  }
+  const candidate = visiblePath(source.trim());
+  if (!candidate) return null;
+  const overlaps = (path: string) => {
+    const root = visiblePath(path);
+    return root && (root.startsWith(candidate) || candidate.startsWith(root));
+  };
+  const library = libraries.find(lib => overlaps(lib.rootPath));
+  if (library) return `当前目录与图库「${library.libraryName}」重叠，请在图库之外选择独立的收件箱。`;
+  const watcher = watchers.find(w => overlaps(w.sourcePath));
+  return watcher ? `当前目录与已有收件箱「${watcher.name}」重叠，请选择其他目录。` : null;
+}
+
 export function formatIngestResult(result: Omit<IngestRunResult,'watcher'> & {watcher?: Pick<IngestRunResult['watcher'],'lastStatus'>}): string {
   const parts: string[] = [];
   if (result.cancelled) parts.push('已停止入库');
@@ -105,12 +129,25 @@ export function describeIngestPhase(phase: IngestWatcherProgress['phase']): stri
   }
 }
 
+// A receipt describes a single import. Neither an uploaded file nor a verified
+// server copy authorizes removal of the original on the phone.
+export function receiptProgress(row: { source: string; status: string; backupVerified?: number | boolean | null }) {
+  if (row.source !== 'iphone') return null;
+  const ingested = row.status === 'success';
+  const verified = ingested && describeBackupVerification(row) === 'verified';
+  return [
+    { title: '上传接收', status: ingested ? '已接收' : '需核对', done: ingested },
+    { title: '正式图库', status: ingested ? '已入库' : '未确认入库', done: ingested },
+    { title: '独立备份', status: verified ? '已核验' : '待核验', done: verified },
+    { title: '释放空间', status: verified ? '回手机复核' : '保留原件', done: false },
+  ];
+}
+
 export function describeBackupVerification(row: {
   source: string;
   status: string;
   backupVerified?: number | boolean | null;
 }): 'verified' | 'unverified' | 'none' {
-  if (row.backupVerified === 1 || row.backupVerified === true) return 'verified';
-  if (row.source === 'iphone' && row.status === 'success') return 'unverified';
-  return 'none';
+  if (row.source !== 'iphone' || row.status !== 'success') return 'none';
+  return row.backupVerified === 1 || row.backupVerified === true ? 'verified' : 'unverified';
 }

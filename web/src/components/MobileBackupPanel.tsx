@@ -5,17 +5,25 @@ import {
 } from 'lucide-react';
 import { useAsyncAction, useCopyText, useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
-import { describeIngestPhase, formatCleanupResult, formatIngestResult, type CleanupSelection } from '../lib/backupCleanup';
+import { describeIngestPhase, formatCleanupResult, formatIngestResult, inboxPathConflict, type CleanupSelection } from '../lib/backupCleanup';
 import { flattenFolderTrees, formatFolderKey, parseFolderKey } from '../lib/folderTree';
 import { formatBytes, svgToDataUrl } from '../lib/format';
 import type {
   IngestDuplicateAction, IngestStructureMode, IngestWatcher, LibraryFolderTree,
   SourceCleanupPreview, SourceCleanupResult, TransferPairingResponse,
 } from '../lib/types';
+import { EmbeddedCloseContext } from './shared/ModalShell';
 import { SourceCleanupPanel } from './SourceCleanupPanel';
 import TransferHistoryPanel from './TransferHistoryPanel';
 import { HostDirBrowser } from './shared/HostDirBrowser';
 import { EmptyState, Field, FolderSelect, Notice, SegmentedControl } from './shared/ui';
+
+const SETUP_STEPS = [
+  { id: 'inbox', label: '1 选择收件箱', short: '1 收件箱' },
+  { id: 'pair', label: '2 配对手机', short: '2 配对' },
+  { id: 'verify', label: '3 验证样本', short: '3 验证' },
+] as const;
+type SetupStep = typeof SETUP_STEPS[number]['id'] | 'summary';
 
 const STRUCTURE_LABELS: Record<IngestStructureMode, string> = {
   by_month: '按拍摄年月归档 (YYYY/YYYY-MM)',
@@ -55,6 +63,10 @@ export const MobileBackupPanel: React.FC<{
   onJumpToFolder?: (libraryId: number, folderPath: string) => void;
   onOpenInbox?: () => void;
 }> = ({ folderTrees, onIngested, onNotify, onOpenLan, onOpenLibraries, onJumpToFolder, onOpenInbox }) => {
+  const [step, setStep] = useState<SetupStep>('summary');
+  const [receiveOnly, setReceiveOnly] = useState(false);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const setPanelBusy = React.useContext(EmbeddedCloseContext);
   const [watchers, setWatchers] = useState<IngestWatcher[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -65,6 +77,7 @@ export const MobileBackupPanel: React.FC<{
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
 
   // Automatic receiver discovery status (GET /api/ingest/backup-service)
+  const [discoveryFailed, setDiscoveryFailed] = useState(false);
   const [backupServiceEndpoint, setBackupServiceEndpoint] = useState<string | null | undefined>(undefined);
 
   // Inline watcher rule editor
@@ -86,9 +99,7 @@ export const MobileBackupPanel: React.FC<{
   const cleanupAbortRef = useRef<AbortController | null>(null);
 
   // Lumina Transfer (iOS native uploader) pairing generator state (ephemeral, never persisted)
-  const [pairEndpoint, setPairEndpoint] = useState(() =>
-    typeof window !== 'undefined' && window.location.protocol === 'https:' ? window.location.origin : '',
-  );
+  const [pairEndpoint, setPairEndpoint] = useState('');
   const [pairToken, setPairToken] = useState('');
   const [pairWatcherId, setPairWatcherId] = useState<string | null>(null);
   const [pairing, setPairing] = useState<TransferPairingResponse | null>(null);
@@ -106,6 +117,22 @@ export const MobileBackupPanel: React.FC<{
   const { copiedKey, copy } = useCopyText();
   const { browse, browsing, path: sourcePath, setPath: setSourcePath, loadDir } = useHostDirBrowser((m) => act.setError(m));
   const flatFolders = useMemo(() => flattenFolderTrees(folderTrees), [folderTrees]);
+
+  const sourceConflict = showCreateForm ? inboxPathConflict(sourcePath, folderTrees, watchers) : null;
+  const selectedWatcher = watchers.find(w => String(w.id) === pairWatcherId);
+  const targetReady = Boolean(selectedWatcher?.enabled && selectedWatcher.isSourceOnline && selectedWatcher.isTargetOnline);
+  const stepBusy = cleanupExecuting || pairingBusy || (act.busy && !loading);
+  useEffect(() => {
+    setPanelBusy?.(stepBusy);
+    return () => setPanelBusy?.(false);
+  }, [setPanelBusy, stepBusy]);
+  const goTo = (next: SetupStep) => {
+    if (stepBusy) return;
+    setStep(next);
+    if (next !== 'pair') { setPairing(null); setPairToken(''); setPairingError(null); }
+    if (next === 'verify') setHistoryRefreshKey(value => value + 1);
+    scrollArea.current?.scrollTo({ top: 0 });
+  };
 
   const watcherRequest = useRef<AbortController | null>(null);
   useEffect(() => () => { cleanupAbortRef.current?.abort(); watcherRequest.current?.abort(); }, []);
@@ -129,7 +156,7 @@ export const MobileBackupPanel: React.FC<{
   }, [act.run]);
 
   useEffect(() => { void loadWatchers(); }, [loadWatchers]);
-  useEffect(() => { if (showCreateForm && !browse) void loadDir(); }, [showCreateForm, browse, loadDir]);
+  useEffect(() => { if (step === 'inbox' && showCreateForm && !browse) void loadDir(); }, [step, showCreateForm, browse, loadDir]);
 
   useEffect(() => {
     let alive = true;
@@ -138,10 +165,10 @@ export const MobileBackupPanel: React.FC<{
         if (!alive) return;
         setBackupServiceEndpoint(res.endpoint);
         if (res.endpoint) {
-          setPairEndpoint((prev) => prev.trim() ? prev : res.endpoint!);
+          setPairEndpoint(prev => prev.trim() ? prev : res.endpoint!);
         }
       })
-      .catch(() => { if (alive) setBackupServiceEndpoint(null); });
+      .catch(() => { if (alive) setDiscoveryFailed(true); });
     return () => { alive = false; };
   }, []);
 
@@ -164,13 +191,18 @@ export const MobileBackupPanel: React.FC<{
   }, [flatFolders, targetKey]);
 
   useEffect(() => {
-    if (pairWatcherId === null && watchers.length > 0) {
+    if (pairWatcherId === null && watchers.length === 1) {
       setPairWatcherId(String(watchers[0].id));
     } else if (pairWatcherId && !watchers.some((w) => String(w.id) === pairWatcherId)) {
       setPairWatcherId('');
       setPairing(null);
     }
   }, [watchers, pairWatcherId]);
+
+  useEffect(() => {
+    setPairing(null);
+    setPairingError(null);
+  }, [pairWatcherId, selectedWatcher?.targetLibraryId, selectedWatcher?.targetFolderPath, selectedWatcher?.sourcePath, targetReady, receiveOnly]);
 
   const closeCleanupPanel = useCallback(() => {
     cleanupAbortRef.current?.abort();
@@ -289,6 +321,7 @@ export const MobileBackupPanel: React.FC<{
 
   const handleGeneratePairing = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pairingBusy || (!receiveOnly && !targetReady)) return;
     setPairingError(null);
     setPairingBusy(true);
     try {
@@ -297,7 +330,7 @@ export const MobileBackupPanel: React.FC<{
         ...(window.location.protocol === 'https:' ? { galleryOrigin: window.location.origin } : {}),
         token: pairToken.trim() || undefined,
         generateToken: pairToken.trim().length === 0,
-        watcherId: pairWatcherId ? Number(pairWatcherId) : null,
+        watcherId: receiveOnly ? null : selectedWatcher!.id,
       });
       setPairing(res);
       onNotify('已生成 Lumina 上传助手配对二维码（令牌仅临时展示，不写入数据库）');
@@ -312,7 +345,7 @@ export const MobileBackupPanel: React.FC<{
     e.preventDefault();
     const trimmed = sourcePath.trim();
     const target = parseFolderKey(targetKey);
-    if (act.busy || browsing || !trimmed || !target) return;
+    if (act.busy || browsing || sourceConflict || !trimmed || !target) return;
     const res = await act.run(() => api.createIngestWatcher({
       name: name.trim() || undefined,
       sourcePath: trimmed,
@@ -326,6 +359,9 @@ export const MobileBackupPanel: React.FC<{
     }), '添加自动收件箱失败');
     if (res) {
       setWatchers(res.watchers); setName(''); setShowCreateForm(false);
+      setPairWatcherId(String(res.watcher.id));
+      setReceiveOnly(false);
+      scrollArea.current?.scrollTo({ top: 0 });
       onNotify(`已添加自动收件箱「${res.watcher.name}」，新照片落盘后将自动去重入库`);
     }
   };
@@ -375,45 +411,66 @@ export const MobileBackupPanel: React.FC<{
   const totalPendingTransfers = watchers.reduce((sum, w) => sum + (w.pendingTransferCount ?? 0), 0);
 
   return (
-    <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
-      <div className="rounded-2xl border border-blue-200/80 dark:border-blue-500/30 bg-blue-50/70 dark:bg-blue-950/25 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0"><FolderSync className="w-5 h-5" /></div>
-          <div className="space-y-1">
-            <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">自动收件箱入库与安全清理（Lumina 上传助手 / PhotoSync / Mac 图像捕捉）</div>
-            <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
-              普通同步文件自动查重、复制入库，原件留在收件箱。上传助手提交完整清单并通过原片和实况视频核验后才会自动移动。确认同步结束后可用「核验并清理」释放收件箱空间。
-            </p>
-            {(totalKeptDuplicates > 0 || totalPendingTransfers > 0) && (
-              <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
-                {totalPendingTransfers > 0 && (
-                  <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 font-medium">
-                    待处理手机回执 {totalPendingTransfers} 项
-                  </span>
-                )}
-                {totalKeptDuplicates > 0 && (
-                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 font-medium">
-                    收件箱留存重复 {totalKeptDuplicates} 项可核验清理
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
-          {onOpenInbox && (
-            <button type="button" onClick={onOpenInbox} className="px-3 py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5">
-              <Inbox className="w-3.5 h-3.5 text-emerald-500" />待整理挑片
-            </button>
-          )}
-          <button type="button" onClick={onOpenLan} className="px-3 py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-900 border border-blue-200 dark:border-blue-700 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 flex items-center gap-1.5">
-            <Wifi className="w-3.5 h-3.5" />手机扫码访问
-          </button>
-        </div>
+    <div ref={scrollArea} className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-4 text-xs">
+      <div className="grid grid-cols-2 gap-2 max-sm:[&>button]:p-2 max-sm:[&>button>span]:text-xs max-sm:[&>button>span]:gap-1">
+        <button type="button" onClick={onOpenLan} disabled={stepBusy} className="p-3 rounded-2xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-left">
+          <span className="flex items-center gap-2 text-sm font-semibold"><Wifi className="size-4" />手机浏览相册</span>
+          <span className="block mt-1 text-zinc-600 dark:text-zinc-300">扫码打开网页版，查看这台主机的图库。</span>
+        </button>
+        <button type="button" disabled={stepBusy} onClick={() => { setReceiveOnly(false); goTo(watchers.length === 1 && targetReady ? 'pair' : 'inbox'); }}
+          className="p-3 rounded-2xl border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/25 hover:bg-blue-100 dark:hover:bg-blue-950 text-left">
+          <span className="flex items-center gap-2 text-sm font-semibold text-blue-800 dark:text-blue-200"><Smartphone className="size-4" />设置 iPhone 备份</span>
+          <span className="block mt-1 text-zinc-600 dark:text-zinc-300">用上传助手配对，把原件传到 NAS。</span>
+        </button>
       </div>
+
+      <div className="grid grid-cols-[auto_auto_auto_auto] items-center gap-1 sm:flex sm:flex-wrap sm:gap-2">
+        <button type="button" disabled={stepBusy} onClick={() => goTo('summary')} aria-pressed={step === 'summary'}
+          className="min-h-9 px-2 rounded-lg text-zinc-600 dark:text-zinc-300 aria-pressed:bg-zinc-100 dark:aria-pressed:bg-zinc-800 font-medium">概览</button>
+        {SETUP_STEPS.map(s => <button key={s.id} type="button" aria-label={s.label} disabled={stepBusy} onClick={() => goTo(s.id)} aria-pressed={step === s.id}
+          className="min-h-9 px-2 rounded-lg text-zinc-700 dark:text-zinc-200 aria-pressed:bg-blue-500/10 aria-pressed:text-blue-700 dark:aria-pressed:text-blue-300 font-medium">
+          <span className="sm:hidden">{s.short}</span><span className="hidden sm:inline">{s.label}</span>
+        </button>)}
+      </div>
+
+      {step === 'summary' && <section className="space-y-2">
+        <h3 className="text-sm font-semibold flex flex-wrap gap-x-2 items-center"><FolderSync className="size-4 max-sm:hidden" />自动收件箱 · {loading ? '正在读取' : watchers.length + ' 个'}
+          <button type="button" onClick={() => goTo('inbox')} className="text-xs font-medium text-blue-700 dark:text-blue-300 min-h-8">{watchers.length ? '管理收件箱' : '新建收件箱'}</button>
+          {onOpenInbox && <button type="button" onClick={onOpenInbox} className="ml-auto text-xs inline-flex items-center gap-1 min-h-8"><Inbox className="size-4" />待整理<span className="hidden sm:inline">挑片</span></button>}
+        </h3>
+        {!loading && !watchers.length && !act.error && <p className="leading-relaxed text-zinc-600 dark:text-zinc-300">
+          要自动入库，请先选择与正式图库分开的收件箱，再配对并上传一张样本。
+          <button type="button" className="underline min-h-8" onClick={() => { setReceiveOnly(true); goTo('pair'); }}>仅设置接收，暂不自动入库</button>
+        </p>}
+        {watchers.map(w => <button type="button" key={w.id} className="block text-left w-full p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/70 break-all"
+          onClick={() => { setReceiveOnly(false); setPairWatcherId(String(w.id)); goTo('inbox'); }}>
+          <strong>{w.name}</strong> → {w.targetLibraryName} / {w.targetFolderPath || '根目录'}
+          <span className="block mt-1 text-zinc-600 dark:text-zinc-300">
+            {!w.enabled ? '已暂停' : !w.isSourceOnline || !w.isTargetOnline ? '目录离线' : w.isRunning ? '正在入库' : '已启用'}
+            {w.lastRunAt && ` · 最近运行 ${fmtShortTime(w.lastRunAt)}`}{w.lastError && ` · ${w.lastError}`}
+          </span>
+        </button>)}
+        {(totalKeptDuplicates > 0 || totalPendingTransfers > 0) && <p className="text-amber-800 dark:text-amber-300">
+          待处理手机回执 {totalPendingTransfers} 项 · 收件箱留存重复 {totalKeptDuplicates} 项
+        </p>}
+      </section>}
 
       <Notice tone="error" icon={<AlertTriangle className="w-4 h-4" />}>{act.error}</Notice>
 
+      {step === 'inbox' && <>
+        <p className="text-sm leading-relaxed">普通同步文件查重后复制入库，原件留在收件箱。上传助手提交完整清单并通过原件与实况核验后才会自动移动。</p>
+        {watchers.length > 0 && <div className="space-y-2 border border-zinc-200 dark:border-zinc-700 rounded-xl p-3">
+          <Field label="选择本次配对的收件箱">
+            <select value={pairWatcherId ?? ''} onChange={e => { setReceiveOnly(false); setPairWatcherId(e.target.value); }}
+              className="w-full min-h-10 rounded-xl bg-zinc-100 dark:bg-zinc-800 p-2">
+              <option value="">请选择收件箱</option>
+              {watchers.map(w => <option key={w.id} value={String(w.id)}>{w.name} → {w.targetLibraryName} / {w.targetFolderPath || '根目录'}</option>)}
+            </select>
+          </Field>
+          {selectedWatcher && !targetReady && <p className="text-amber-800 dark:text-amber-300">请先启用规则并检查收件箱和目标图库是否在线。</p>}
+          <button type="button" className="rounded-xl bg-blue-600 min-h-10 px-4 text-white font-medium disabled:opacity-50" disabled={stepBusy || !targetReady}
+            onClick={() => { setReceiveOnly(false); goTo('pair'); }}>下一步 · 配对 iPhone</button>
+        </div>}
       {folderTrees.length === 0 ? (
         <EmptyState
           className="rounded-2xl border border-zinc-200 dark:border-zinc-800"
@@ -630,7 +687,7 @@ export const MobileBackupPanel: React.FC<{
                               <input value={editName} onChange={(e) => setEditName(e.target.value)} className="w-full px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500" />
                             </Field>
                             <Field label="投递到目标相册">
-                              <FolderSelect options={flatFolders} value={editTargetKey} onChange={setEditTargetKey} lockedSuffix="（🔒 加密目录不可用）" />
+                              <FolderSelect options={flatFolders} value={editTargetKey} onChange={setEditTargetKey} lockedSuffix="（🔒 上锁目录不可用）" />
                             </Field>
                             <Field label="目录归档方式">
                               <select value={editStructureMode} onChange={(e) => setEditStructureMode(e.target.value as IngestStructureMode)} className="w-full px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
@@ -727,20 +784,14 @@ export const MobileBackupPanel: React.FC<{
                 listMaxHeightClass="max-h-40" emptyMessage="此目录下没有子文件夹，可直接选择当前目录作为收件箱"
               />
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} placeholder="收件箱目录路径（不能与已有图库重叠）" className="sm:col-span-2 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 font-mono outline-none focus:border-blue-500" />
-                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="规则名称，如 iPhone 同步" className="px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500" />
+                <input aria-label="收件箱目录路径" value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} placeholder="收件箱目录路径（不能与已有图库重叠）" className="sm:col-span-2 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 font-mono outline-none focus:border-blue-500" />
+                <input aria-label="规则名称" value={name} onChange={(e) => setName(e.target.value)} placeholder="规则名称，如 iPhone 同步" className="px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500" />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {sourceConflict && <p role="status" className="text-amber-800 dark:text-amber-300 break-words">{sourceConflict}</p>}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <Field label="投递到目标相册">
-                  <FolderSelect options={flatFolders} value={targetKey} onChange={setTargetKey} lockedSuffix="（🔒 加密目录不可用）" />
-                </Field>
-                <Field label="目录归档方式">
-                  <select value={structureMode} onChange={(e) => setStructureMode(e.target.value as IngestStructureMode)} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
-                    <option value="by_month">按拍摄年月自动建目录（推荐）</option>
-                    <option value="preserve">保留收件箱子目录层级</option>
-                    <option value="flat">全部直接平铺入库</option>
-                  </select>
+                  <FolderSelect options={flatFolders} value={targetKey} onChange={setTargetKey} lockedSuffix="（🔒 上锁目录不可用）" />
                 </Field>
                 <Field label="检测到重复照片时">
                   <select value={duplicateAction} onChange={(e) => setDuplicateAction(e.target.value as IngestDuplicateAction)} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
@@ -748,23 +799,41 @@ export const MobileBackupPanel: React.FC<{
                     <option value="keep">跳过并保留在收件箱</option>
                   </select>
                 </Field>
-                <Field label="NAS / SMB 定时补扫">
-                  <select value={pollIntervalSec} onChange={(e) => setPollIntervalSec(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
-                    {POLL_OPTIONS.map((opt) => (
-                      <option key={opt.sec} value={opt.sec}>{opt.label}</option>
-                    ))}
-                  </select>
-                </Field>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
-                <input type="checkbox" checked={autoIndexAi} onChange={(e) => setAutoIndexAi(e.target.checked)} className="w-4 h-4 accent-indigo-600 rounded" />
-                <span>新照片入库后自动触发离线 AI 索引（OCR / 人脸识别；语义搜图仅在模型已离线缓存时自动运行）</span>
-              </label>
+              <details className="rounded-xl bg-zinc-50 dark:bg-zinc-800/60 px-3 text-xs">
+                <summary className="py-3 cursor-pointer leading-5">
+                  <span className="font-medium">高级设置</span>
+                  <span className="ml-2 text-zinc-600 dark:text-zinc-300">
+                    {structureMode === 'by_month' ? '按月归档' : structureMode === 'preserve' ? '保留目录' : '平铺入库'}
+                    {' · '}{pollLabel(pollIntervalSec)} · 离线 AI 索引{autoIndexAi ? '已开启' : '已关闭'}
+                  </span>
+                </summary>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mb-2">
+                  <Field label="目录归档方式">
+                    <select value={structureMode} onChange={(e) => setStructureMode(e.target.value as IngestStructureMode)} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
+                      <option value="by_month">按拍摄年月自动建目录（推荐）</option>
+                      <option value="preserve">保留收件箱子目录层级</option>
+                      <option value="flat">全部直接平铺入库</option>
+                    </select>
+                  </Field>
+                  <Field label="NAS / SMB 定时补扫">
+                    <select value={pollIntervalSec} onChange={(e) => setPollIntervalSec(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none">
+                      {POLL_OPTIONS.map((opt) => (
+                        <option key={opt.sec} value={opt.sec}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </Field>
+                </div>
+                <label className="flex items-center gap-2 pb-3 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
+                  <input type="checkbox" checked={autoIndexAi} onChange={(e) => setAutoIndexAi(e.target.checked)} className="w-4 h-4 shrink-0 accent-blue-600 rounded" />
+                  <span>新照片入库后自动建立文字和人脸索引。已缓存语义模型时也会索引画面内容。</span>
+                </label>
+              </details>
 
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[11px] text-zinc-500">创建后仅监听新落盘文件；如需处理目录里已有照片，创建后点「立即入库」。</span>
-                <button type="submit" disabled={act.busy || browsing || !sourcePath.trim() || !targetKey} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium shrink-0">
+              <div className="flex flex-wrap gap-2 items-center justify-between pt-1">
+                <span className="text-xs text-zinc-500">创建后仅监听新落盘文件；如需处理目录里已有照片，创建后点「立即入库」。</span>
+                <button type="submit" disabled={act.busy || browsing || !!sourceConflict || !sourcePath.trim() || !targetKey} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium shrink-0">
                   {act.busy ? '保存中...' : '创建并开启监听'}
                 </button>
               </div>
@@ -773,7 +842,24 @@ export const MobileBackupPanel: React.FC<{
         </>
       )}
 
-      <TransferHistoryPanel isAdmin refreshKey={historyRefreshKey} />
+      </>}
+
+      {step === 'verify' && <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 space-y-2">
+        <h3 className="text-sm font-semibold">先用一张照片验证</h3>
+        <ol className="list-decimal pl-5 leading-relaxed space-y-1">
+          <li>{!receiveOnly && '点击下方“开始核对新回执”，再'}在 iPhone 上传助手中测试连接，手动选择一张容易识别的样本上传。</li>
+          <li>{receiveOnly ? '仅接收模式下，请在接收端检查收到的原件和实况配对。' : '刷新后核对设备名、时间和入库回执。到目标目录打开原图，实况照片还需播放视频。'}</li>
+          <li>检查独立备份核验状态，返回手机重新核验原件。任何一步不确定时都请保留手机原件。</li>
+        </ol>
+        {!receiveOnly && selectedWatcher && onJumpToFolder && <button type="button" className="text-blue-700 dark:text-blue-300 min-h-9"
+          onClick={() => onJumpToFolder(selectedWatcher.targetLibraryId, selectedWatcher.targetFolderPath)}>打开目标目录 · {selectedWatcher.targetLibraryName} / {selectedWatcher.targetFolderPath || '根目录'}</button>}
+      </div>}
+      {(step === 'summary' || (step === 'verify' && !receiveOnly)) && <TransferHistoryPanel
+        key={step} phoneGuide verifySample={step === 'verify'} isAdmin refreshKey={historyRefreshKey}
+        onRefreshWatchers={() => { void loadWatchers(); }}
+      />}
+
+      {step === 'pair' && <>
 
       <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-950/20 overflow-hidden">
         <div className="px-4 py-3 border-b border-indigo-200/70 dark:border-indigo-500/25 flex flex-wrap items-center justify-between gap-2">
@@ -787,32 +873,33 @@ export const MobileBackupPanel: React.FC<{
         </div>
 
         <form onSubmit={handleGeneratePairing} className="p-4 space-y-3">
-          {backupServiceEndpoint !== undefined && (
-            <div className={`rounded-xl px-3 py-2 text-[11px] border flex flex-wrap items-center justify-between gap-2 ${
-              backupServiceEndpoint
-                ? 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
-                : 'border-zinc-200/80 dark:border-zinc-700/80 bg-white/70 dark:bg-zinc-900/50 text-zinc-600 dark:text-zinc-300'
-            }`}>
-              <div className="flex items-center gap-1.5 min-w-0">
-                <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${backupServiceEndpoint ? 'text-emerald-600 dark:text-emerald-400' : 'text-zinc-400'}`} />
-                {backupServiceEndpoint ? (
-                  <span className="truncate">
-                    已启用接收端自动发现：<code className="font-mono">{backupServiceEndpoint}</code>（iOS 登录管理员后可免扫码直接授权本机）
-                  </span>
-                ) : (
-                  <span>
-                    未配置接收端自动发现（可配置 <code>LUMINA_TRANSFER_ENDPOINT</code> + <code>LUMINA_TRANSFER_PAIRING_KEY</code> 或 <code>.phone-pairing.json</code>，或直接使用下方扫码配对）
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
-            生成 <code>lumina://transfer</code> 配对二维码，供 iOS <strong>Lumina 上传助手 → 扫码配对</strong>（或模拟器「从剪贴板导入」）一键填入 HTTPS 接收地址与 48 位令牌；若绑定下方自动收件箱，可一键复制带 <code>LUMINA_TRANSFER_EXPORT_DIR</code> 的接收端启动配置实现全自动入库。
+          {backupServiceEndpoint ? <div className="rounded-xl p-3 bg-emerald-50 dark:bg-emerald-950/40 space-y-1">
+            <p className="font-medium">已配置自动发现，可在 iPhone 登录管理员账号后授权本机</p>
+            <p className="font-mono break-all">{backupServiceEndpoint}</p>
+            <p>请核对接收端的实际投递目录。下方设置仅用于手动扫码配对。</p>
+          </div> : <p className="text-zinc-600 dark:text-zinc-300">{discoveryFailed ? '未能读取自动发现配置。' : backupServiceEndpoint === null ? '未配置自动发现。' : '正在读取接收端信息…'}可以手动设置上传助手的接收地址并扫码。</p>}
+          <SegmentedControl fullWidth size="sm" options={[{ id: 'ingest', label: '自动入库' }, { id: 'receive', label: '仅接收' }]}
+            disabled={pairingBusy} value={receiveOnly ? 'receive' : 'ingest'} onChange={v => setReceiveOnly(v === 'receive')} />
+          {receiveOnly
+            ? <Notice tone="warn">不绑定收件箱。照片保存在接收端，不会自动加入正式图库或产生入库回执。</Notice>
+            : <>
+              <Field label="自动收件箱">
+                <select value={pairWatcherId ?? ''} disabled={pairingBusy} onChange={e => setPairWatcherId(e.target.value)}
+                  className="w-full p-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900">
+                  <option value="">请选择收件箱</option>
+                  {watchers.map(w => <option key={w.id} value={String(w.id)}>{w.name} ({w.sourcePath})</option>)}
+                </select>
+              </Field>
+              {selectedWatcher && <p className="break-all">投递到 {selectedWatcher.targetLibraryName} / {selectedWatcher.targetFolderPath || '根目录'}</p>}
+              {!targetReady && <p className="text-amber-800 dark:text-amber-300">
+                {selectedWatcher ? '请先启用规则并检查源目录和目标图库是否在线。' : '请先选择或新建一个自动收件箱。'}
+                <button type="button" className="ml-2 underline" onClick={() => goTo('inbox')}>管理收件箱</button>
+              </p>}
+            </>}
+          <p className="text-zinc-600 dark:text-zinc-300 leading-relaxed">
+            在 iPhone 上传助手中选择「扫码配对」。生成的令牌需要在接收端配置后才能使用。配对码包含访问凭据，请勿转发或截图分享。
           </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="space-y-3">
             <Field label="接收端受信任 HTTPS 地址">
               <input
                 value={pairEndpoint}
@@ -822,6 +909,9 @@ export const MobileBackupPanel: React.FC<{
                 className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
               />
             </Field>
+            <details className="space-y-2">
+              <summary className="cursor-pointer py-1.5">高级设置 · 已有令牌与自动发现</summary>
+              <p className="text-zinc-600 dark:text-zinc-400 break-words">自动发现由接收端配置 <code>LUMINA_TRANSFER_ENDPOINT</code> 和 <code>LUMINA_TRANSFER_PAIRING_KEY</code>，也可使用 <code>.phone-pairing.json</code>。</p>
             <Field label="访问令牌（留空自动生成 48 位）">
               <input
                 type="password"
@@ -832,19 +922,7 @@ export const MobileBackupPanel: React.FC<{
                 className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
               />
             </Field>
-            <Field label="联动自动收件箱（可选）">
-              <select
-                value={pairWatcherId ?? ''}
-                disabled={pairingBusy}
-                onChange={(e) => { setPairing(null); setPairWatcherId(e.target.value); }}
-                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 outline-none"
-              >
-                <option value="">不绑定导出目录</option>
-                {watchers.map((w) => (
-                  <option key={w.id} value={String(w.id)}>{w.name} ({w.sourcePath})</option>
-                ))}
-              </select>
-            </Field>
+            </details>
           </div>
 
           {pairingError && <Notice tone="error" icon={<AlertTriangle className="w-4 h-4" />}>{pairingError}</Notice>}
@@ -855,7 +933,7 @@ export const MobileBackupPanel: React.FC<{
               {pairing && (
                 <button
                   type="button"
-                  onClick={() => setPairing(null)}
+                  onClick={() => { setPairing(null); setPairToken(''); }}
                   className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-medium"
                 >
                   清除配对码
@@ -863,7 +941,7 @@ export const MobileBackupPanel: React.FC<{
               )}
               <button
                 type="submit"
-                disabled={pairingBusy || !pairEndpoint.trim()}
+                disabled={pairingBusy || !pairEndpoint.trim() || (!receiveOnly && !targetReady)}
                 className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium flex items-center gap-1.5"
               >
                 {pairingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
@@ -901,8 +979,9 @@ export const MobileBackupPanel: React.FC<{
                     {copiedKey === 'pair-env' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}复制 NAS 启动命令
                   </button>
                 </div>
-                <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-zinc-500">NAS 接收端环境变量（{pairing.exportDir ? `已绑定导出目录：${pairing.exportDir}` : '未绑定自动收件箱导出目录'}）</div>
+                <details className="space-y-1">
+                  <summary className="cursor-pointer font-medium py-1.5">高级配置 · 查看接收端环境变量（含口令）</summary>
+                  <div className="text-xs font-medium text-zinc-500">NAS 接收端环境变量（{pairing.exportDir ? `已绑定导出目录：${pairing.exportDir}` : '未绑定自动收件箱导出目录'}）</div>
                   {pairing.exportDir && (
                     <div className="text-[11px] text-zinc-500">
                       改绑目标图库或文件夹后，请重新生成配对码，并用新的 <code>LUMINA_TRANSFER_TARGET_ID</code> 更新接收端配置。
@@ -911,14 +990,18 @@ export const MobileBackupPanel: React.FC<{
                   <pre className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto whitespace-pre-wrap break-all">
                     {pairing.envSnippet}
                   </pre>
-                </div>
+                </details>
               </div>
             </div>
           )}
         </form>
       </div>
 
-      <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+      <button type="button" disabled={stepBusy} onClick={() => goTo('verify')} className="px-4 min-h-10 rounded-xl bg-blue-600 text-white">已在手机配对，验证样本</button>
+      </>}
+
+      <details className="rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+        <summary className="p-4 cursor-pointer font-medium text-sm">其他同步方式和详细指南</summary>
         <div className="px-4 py-3 bg-zinc-50 dark:bg-zinc-800/60 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
           <div className="font-semibold text-sm flex items-center gap-2"><Smartphone className="w-4 h-4 text-blue-500" />手机 / NAS 自动备份与清理指南</div>
           <SegmentedControl
@@ -955,7 +1038,7 @@ export const MobileBackupPanel: React.FC<{
               <li>在 Android 手机安装 <strong>FolderSync</strong> 或 <strong>Syncthing</strong>，将手机的 <code>DCIM/Camera</code>（及截图、微信相册等目录）设置为单向同步到 NAS 或电脑上的收件箱共享目录（SMB / SFTP / WebDAV）。</li>
               <li>若是 <strong>NAS 容器部署</strong>，请挂载独立的收件箱和图库目录，在 <code>LUMINA_ALLOWED_ROOTS</code> 中放行，并为两份文件预留空间。</li>
               <li>服务会自动忽略 <code>.syncthing.*</code> / <code>.part</code> 等传输中临时文件，写完后自动查重并按拍摄年月归档到正式图库。</li>
-              <li>若手机仅偶尔传少量照片，也可直接在移动浏览器点顶部「上传」按钮导入，支持大视频 4MB 分片断点续传与上传防息屏。</li>
+              <li>若手机仅偶尔传少量照片，也可直接在移动浏览器点「更多操作 → 复制新照片到图库」导入，支持大视频 4MB 分片断点续传与上传防息屏。</li>
             </ol>
           ) : (
             <ol className="list-decimal list-inside space-y-2">
@@ -968,7 +1051,7 @@ export const MobileBackupPanel: React.FC<{
             防丢提示：若手机开启了云相册同步（如 iCloud 照片），在手机删除可能会同步删云端；清理手机原片前请确保正式图库所在硬盘或 NAS 存储池本身有独立备份。
           </Notice>
         </div>
-      </div>
+      </details>
     </div>
   );
 };

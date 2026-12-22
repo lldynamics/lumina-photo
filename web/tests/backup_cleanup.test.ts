@@ -6,9 +6,21 @@ import {
   formatCleanupResult,
   formatIngestResult,
   hasSelectedCleanupWork,
+  inboxPathConflict,
   summarizeCleanupPreview,
 } from '../src/lib/backupCleanup';
 import type { SourceCleanupPreview } from '../src/lib/types';
+
+test('inbox selection reports overlapping absolute directories without prefix false positives', () => {
+  const libraries = [{ rootPath: '/mount/photos', libraryName: '旅行' }];
+  const watchers = [{ sourcePath: '/mount/inbox', name: '手机' }];
+  const conflict = (path: string) => inboxPathConflict(path, libraries, watchers);
+  for (const path of ['/mount/photos/', '/mount/photos/2020', '/mount', '/']) assert.match(conflict(path)!, /旅行/);
+  assert.match(conflict('/mount/inbox/sub')!, /手机/);
+  for (const path of ['/mount/photos-2', '/mount/inbox2', '', '/mount/photos/../legal']) assert.equal(conflict(path), null);
+  assert.match(inboxPathConflict('C:\\photos\\inbox', [{rootPath:'C:/photos', libraryName:'测试'}], [])!, /测试/);
+  assert.equal(inboxPathConflict('/any', [{rootPath:'', libraryName:'隐藏'}], []), null);
+});
 
 test('immediate ingest distinguishes failures, partial work, cancellation and actual duplicate disposal', () => {
   const base = {totalScanned:2,importedCount:0,duplicateCount:0,trashedDuplicateCount:0,skippedUnsupported:0,errorCount:0,importedBytes:0,errors:[]};
@@ -118,4 +130,6 @@ test('describeIngestPhase and describeBackupVerification map states accurately',
   assert.equal(describeBackupVerification({ source: 'iphone', status: 'success', backupVerified: 0 }), 'unverified');
   assert.equal(describeBackupVerification({ source: 'iphone', status: 'failed', backupVerified: 0 }), 'none');
   assert.equal(describeBackupVerification({ source: 'web', status: 'success', backupVerified: null }), 'none');
+  assert.equal(describeBackupVerification({ source: 'iphone', status: 'failed', backupVerified: 1 }), 'none');
+  assert.equal(describeBackupVerification({ source: 'web', status: 'success', backupVerified: true }), 'none');
 });

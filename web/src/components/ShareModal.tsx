@@ -19,17 +19,19 @@ type ShareTarget =
 
 export const ShareModal: React.FC<{
   open: boolean;
+  embedded?: boolean;
   target: ShareTarget;
   authStatus: AuthStatusResponse | null;
   onOpenSecurity: () => void;
   onClose: () => void;
-}> = ({ open, target, authStatus, onOpenSecurity, onClose }) => {
+}> = ({ open, embedded, target, authStatus, onOpenSecurity, onClose }) => {
   const [title, setTitle] = useState('');
   const [passcode, setPasscode] = useState('');
   const [allowDownload, setAllowDownload] = useState(true);
   const [stripExif, setStripExif] = useState(true);
   const [expiresInHours, setExpiresInHours] = useState('168');
   const [createdShare, setCreatedShare] = useState<ShareItem | null>(null);
+  const [listing, setListing] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [shares, setShares] = useState<ShareItem[]>([]);
   const [lanBaseUrl, setLanBaseUrl] = useState<string | null>(null);
   const [publicOrigin, setPublicOrigin] = useState<string | null>(null);
@@ -39,11 +41,13 @@ export const ShareModal: React.FC<{
 
   const { isGlobalAdmin } = getUserPermissions(authStatus);
   const loadExisting = useCallback(async () => {
+    setListing('loading');
     const [sharesRes, netRes] = await Promise.all([
-      api.getShares().catch(() => ({ shares: [] })),
+      api.getShares().catch(() => null),
       isGlobalAdmin ? api.getNetworkInfo().catch(() => null) : null,
     ]);
-    setShares(sharesRes.shares);
+    setListing(sharesRes ? 'ready' : 'failed');
+    setShares(sharesRes?.shares ?? []);
     setLanBaseUrl(netRes?.lanAddresses[0]?.url ?? netRes?.localUrl ?? null);
     setPublicOrigin(netRes?.publicUrl ?? null);
   }, [isGlobalAdmin]);
@@ -86,7 +90,7 @@ export const ShareModal: React.FC<{
 
   return (
     <ModalShell
-      open={open} onClose={onClose} disableClose={act.busy} onEscape={onClose}
+      open={open} embedded={embedded} onClose={onClose} disableClose={act.busy} onEscape={onClose}
       ariaLabel="分享相册" title="分享链接与二维码" icon={<Share2 className="w-5 h-5 text-indigo-500" />} maxWidthClass="max-w-lg"
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-5">
@@ -104,14 +108,14 @@ export const ShareModal: React.FC<{
 
         <Notice tone="error">{act.error}</Notice>
 
-        {isUnencryptedRemoteUrl(shareBaseUrl) && (
+        {(target || shares.length > 0) && isUnencryptedRemoteUrl(shareBaseUrl) && (
           <Notice tone="warn" role="note" className="p-3">
             分享地址使用 HTTP，本身不加密口令和照片；请使用可信 HTTPS，或确认双方通过 Tailscale 等加密网络连接。
           </Notice>
         )}
-        {isLoopbackHost(new URL(shareBaseUrl).hostname) && (
+        {(target || shares.length > 0) && isLoopbackHost(new URL(shareBaseUrl).hostname) && (
           <p className="text-xs text-zinc-500">
-            此链接仅在本机可用。供其他设备访问时，请在「设置中心 → 局域网与远程」按向导配置 HTTPS（或内网显式启用 LUMINA_ALLOW_INSECURE_LAN=1）并以 HOST=0.0.0.0 启动。
+            此链接仅在本机可用。供其他设备访问时，请在「家庭与共享 → 手机浏览相册」按向导配置 HTTPS（或内网显式启用 LUMINA_ALLOW_INSECURE_LAN=1）并以 HOST=0.0.0.0 启动。
           </p>
         )}
 
@@ -174,6 +178,9 @@ export const ShareModal: React.FC<{
           </form>
         ) : null}
 
+        {listing === 'loading' && <p role="status" className="text-sm">正在读取分享链接…</p>}
+        {listing === 'failed' && <p className="text-sm" role="alert">分享链接读取失败。<button type="button" className="underline" onClick={() => void loadExisting()}>重试</button></p>}
+        {embedded && listing === 'ready' && !shares.length && <p className="text-sm">暂无分享链接。请在照片墙选中照片，点击「分享」创建链接。</p>}
         {shares.length > 0 && (
           <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
             <div className="text-xs font-semibold text-zinc-500">已创建的分享 ({shares.length})</div>

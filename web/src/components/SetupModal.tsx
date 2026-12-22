@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { FolderPlus, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
+import { useCatalog } from '../context/CatalogContext';
 import { useAsyncAction, useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
@@ -14,7 +15,17 @@ export const SetupModal: React.FC<{
   onClose: () => void;
   onChanged: () => void;
   embedded?: boolean;
-}> = ({ open, libraries, onClose, onChanged, embedded = false }) => {
+  onView?: (libraryId: number) => void;
+}> = ({ open, libraries, onClose, onChanged, embedded = false, onView }) => {
+  const { scan } = useCatalog();
+  const [added, setAdded] = useState<Library | null>(null);
+  const heading = React.useRef<HTMLHeadingElement>(null);
+  const current = libraries.find(lib => lib.id === added?.id) ?? added;
+  const scanning = current && scan.libraryId === current.id && scan.status !== 'idle';
+  const ready = Boolean(current && (current.itemCount > 0 || current.lastScanAt));
+  useEffect(() => {
+    if (onView && open) heading.current?.focus();
+  }, [open, added?.id]);
   const [aliasName, setAliasName] = useState('');
   const act = useAsyncAction('操作失败');
   const { browse, browsing, path: selectedPath, setPath: setSelectedPath, loadDir } = useHostDirBrowser((m) => act.setError(m));
@@ -31,7 +42,8 @@ export const SetupModal: React.FC<{
     const target = selectedPath.trim();
     if (act.busy || browsing || !target) return;
     void act.run(async () => {
-      await api.addLibrary(target, aliasName.trim() || undefined);
+      const res = await api.addLibrary(target, aliasName.trim() || undefined);
+      if (onView && res.library) setAdded(res.library);
       setAliasName('');
       onChanged();
     });
@@ -40,12 +52,32 @@ export const SetupModal: React.FC<{
   return (
     <ModalShell
       open={open} embedded={embedded} onClose={onClose} disableClose={act.busy} onEscape={onClose}
-      ariaLabel="管理本地照片目录" title="管理本地照片目录"
-      subtitle="仅建立只读索引与缩略图缓存，绝不擅自改动您的原有文件夹"
+      ariaLabel={onView ? '添加已有照片目录' : '管理本地照片目录'}
+      title={onView ? '添加已有照片目录' : '管理本地照片目录'}
+      subtitle="扫描原位置，建立索引和缩略图，不复制或移动照片。"
       icon={<HardDrive className="w-5 h-5 text-blue-500" />}
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-5">
-        {libraries.length > 0 && (
+        {onView && current ? <div role="status" className="space-y-4 text-sm">
+          <h3 ref={heading} tabIndex={-1} className="text-lg font-medium break-words outline-none">已添加「{current.name}」</h3>
+          <p className="break-all text-xs text-zinc-600 dark:text-zinc-300">{current.rootPath}</p>
+          {scanning ? <div className="space-y-2">
+            <p>{scan.status === 'scanning' ? `正在扫描，已检查 ${scan.scannedFiles.toLocaleString()} 个文件` : `正在生成缩略图 · ${scan.thumbnailsDone} / ${scan.thumbnailsTotal}`}</p>
+            <progress aria-label="扫描进度" className="w-full" {...(scan.status === 'thumbnails' && scan.thumbnailsTotal ? { value: scan.thumbnailsDone, max: scan.thumbnailsTotal } : {})} />
+          </div> : current.isOnline === false ? <Notice tone="warn">目录当前离线，请检查挂载状态。</Notice>
+            : ready ? <p>{current.itemCount ? `已索引 ${current.itemCount.toLocaleString()} 项` : '扫描完成，这个目录暂时没有可显示的照片或视频。'}</p>
+            : <p>正在等待扫描结果，可以关闭窗口，扫描会在后台继续。</p>}
+          {scan.watchWarnings?.filter(w => w.libraryId === current.id).map(w => <Notice key={w.message} tone="warn">{w.message}</Notice>)}
+          <Notice tone="error">{act.error}</Notice>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" className={BTN_SECONDARY} onClick={onClose}>关闭</button>
+            {!scanning && !current.itemCount && <button type="button" disabled={act.busy} className={BTN_SECONDARY}
+              onClick={() => void act.run(async () => { await api.scanLibrary(current.id); onChanged(); })}>重新扫描</button>}
+            {(ready || (scanning && scan.scannedFiles > 0)) && <button type="button" className={BTN_PRIMARY}
+              onClick={() => onView(current.id)}>{ready && current.itemCount === 0 ? '查看目录' : '查看照片'}</button>}
+          </div>
+        </div> : <>
+        {!onView && libraries.length > 0 && (
           <div className="space-y-2">
             <div className="text-xs font-semibold text-zinc-500">已挂载的图库目录</div>
             <div className="space-y-2">
@@ -105,7 +137,8 @@ export const SetupModal: React.FC<{
         )}
 
         <div className="space-y-3">
-          <div className="text-xs font-semibold text-zinc-500">选择新的照片文件夹</div>
+          <h3 ref={heading} tabIndex={-1} className="text-sm font-semibold outline-none">{onView ? '选择照片所在目录' : '添加已有照片目录'}</h3>
+          {!onView && <p className="text-xs text-zinc-600 dark:text-zinc-400">扫描原位置，不复制照片。</p>}
           <HostDirBrowser
             browse={browse} onNavigate={(dirPath) => { act.clearError(); void loadDir(dirPath); }}
             highlightActiveRoot listMaxHeightClass="max-h-52"
@@ -113,18 +146,19 @@ export const SetupModal: React.FC<{
           />
           <form onSubmit={handleAdd} className="space-y-2.5 pt-1">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <input value={selectedPath} onChange={(e) => setSelectedPath(e.target.value)} placeholder="文件夹完整路径..." className={`${INPUT_CLS} sm:col-span-2 font-mono`} />
+              <input aria-label="照片目录路径" value={selectedPath} onChange={(e) => setSelectedPath(e.target.value)} placeholder="文件夹完整路径..." className={`${INPUT_CLS} sm:col-span-2 font-mono`} />
               <input value={aliasName} onChange={(e) => setAliasName(e.target.value)} placeholder="显示名称（可选）" className={INPUT_CLS} />
             </div>
             <Notice tone="error">{act.error}</Notice>
             <div className="flex items-center justify-end gap-2">
-              {!embedded && <button type="button" disabled={act.busy} onClick={onClose} className={BTN_SECONDARY}>完成</button>}
+              {!embedded && <button type="button" disabled={act.busy} onClick={onClose} className={BTN_SECONDARY}>取消</button>}
               <button type="submit" disabled={act.busy || browsing || !selectedPath.trim()} className={`${BTN_PRIMARY} flex items-center gap-1.5`}>
                 {act.busy ? '添加中...' : <><FolderPlus className="w-3.5 h-3.5" />添加此目录并开始扫描</>}
               </button>
             </div>
           </form>
         </div>
+        </>}
       </div>
     </ModalShell>
   );

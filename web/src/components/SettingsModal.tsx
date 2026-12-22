@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownCircle, CheckCircle2, ChevronLeft, ChevronRight, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
-  Monitor, Moon, Palette, Play, RefreshCw, ScanFace, Settings, ShieldCheck, Sun, Trash2, Wifi, X, XCircle,
+  Monitor, Moon, Palette, Play, RefreshCw, ScanFace, Search, Settings, Share2, ShieldCheck, Sun, Trash2, Wifi, X, XCircle,
 } from 'lucide-react';
+import { settingsGroups, type SettingsTab } from '../lib/settingsGroups';
 import { EmbeddedCloseContext } from './shared/ModalShell';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
@@ -26,9 +27,8 @@ const MobileBackupPanel = React.lazy(() => import('./MobileBackupPanel').then(m 
 const SetupModal = React.lazy(() => import('./SetupModal').then(m => ({ default: m.SetupModal })));
 const SoftwareUpdatePanel = React.lazy(() => import('./SoftwareUpdatePanel').then(m => ({ default: m.SoftwareUpdatePanel })));
 
-export type SettingsTab =
-  | 'ai' | 'libraries' | 'mobileBackup' | 'privacy'
-  | 'security' | 'lan' | 'backup' | 'diagnostics' | 'updates' | 'appearance';
+const ShareModal = React.lazy(() => import('./ShareModal').then(m => ({ default: m.ShareModal })));
+export type { SettingsTab };
 
 interface SettingsModalProps {
   open: boolean;
@@ -90,6 +90,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenFolderPrivacy, onJumpToFolder, onOpenInbox, onFolderTreesUpdated, onAuthUpdated,
   onLogout, onRestored, onNotify,
 }) => {
+  const [firstRun] = useState(() => initialTab === 'libraries' && isAdmin && libraries.length === 0);
+  const [query, setQuery] = useState('');
   const selectedTab = React.useRef<HTMLButtonElement>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [mobileShowIndex, setMobileShowIndex] = useState(Boolean(startOnMobileIndex));
@@ -130,9 +132,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const adminRestricted =
       initialTab === 'libraries' || initialTab === 'mobileBackup' || initialTab === 'backup' ||
       initialTab === 'privacy' || initialTab === 'diagnostics' || initialTab === 'updates' || initialTab === 'lan';
-    setActiveTab(!isAdmin && adminRestricted ? 'appearance' : initialTab);
+    setActiveTab((!isAdmin && adminRestricted) || (initialTab === 'shares' && userRole === 'viewer') ? 'appearance' : initialTab);
+    setQuery('');
     setMobileShowIndex(Boolean(startOnMobileIndex));
-  }, [open, initialTab, isAdmin, startOnMobileIndex]);
+  }, [open, initialTab, isAdmin, userRole, startOnMobileIndex]);
 
   useEffect(() => {
     if (!open) return;
@@ -141,8 +144,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [open, preferences.mapCustomTileUrl]);
 
   const [panelBusy, setPanelBusy] = useState(false);
-  const modalRef = useModalFocus(open, panelBusy ? () => {} : onClose);
+  const modalRef = useModalFocus(open && !firstRun, panelBusy ? () => {} : query ? () => setQuery('') : onClose);
   if (!open) return null;
+
+  if (firstRun && isAdmin) return <SetupModal open libraries={libraries} onChanged={onLibrariesChanged} onClose={onClose}
+    onView={libraryId => { onClose(); onJumpToFolder(libraryId, ''); }} />;
 
   const aiBusy = Boolean(aiStatus && (aiStatus.tasks.clip.running || aiStatus.tasks.face.running || aiStatus.tasks.ocr.running || aiStatus.clipModel?.downloading));
 
@@ -158,32 +164,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       id: 'libraries', label: '图库与目录', subtitle: '挂载硬盘与扫描目录', icon: <HardDrive className="w-4 h-4 text-blue-500" />, adminOnly: true,
       badge: <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 tabular-nums">{libraries.length}</span>,
     },
-    { id: 'mobileBackup', label: '手机备份与入库', subtitle: '自动收件箱 / PhotoSync 指南', icon: <FolderSync className="w-4 h-4 text-cyan-500" />, adminOnly: true },
-    { id: 'privacy', label: '隐私与排除', subtitle: '文件夹加密与隐藏排除', icon: <Lock className="w-4 h-4 text-amber-500" />, adminOnly: true },
+    { id: 'mobileBackup', label: '手机备份与入库', subtitle: 'iPhone 配对、收件箱与独立备份核验', icon: <FolderSync className="w-4 h-4 text-cyan-500" />, adminOnly: true },
+    { id: 'privacy', label: '隐私与排除', subtitle: '相册访问锁与显示范围', icon: <Lock className="w-4 h-4 text-amber-500" />, adminOnly: true },
     {
       id: 'security', label: '安全与成员', subtitle: '口令与家庭多账号权限', icon: <ShieldCheck className="w-4 h-4 text-emerald-500" />,
       badge: authStatus?.hasPasscode || authStatus?.hasUsers ? <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" /> : null,
     },
-    { id: 'lan', label: '局域网与扫码', subtitle: '手机直连与远程访问', icon: <Wifi className="w-4 h-4 text-sky-500" />, adminOnly: true },
+    { id: 'shares', label: '分享链接', subtitle: '查看、复制或撤销已有分享', icon: <Share2 className="size-4 text-indigo-500" /> },
+    { id: 'lan', label: '手机浏览相册', subtitle: '手机直连与远程访问', icon: <Wifi className="w-4 h-4 text-sky-500" />, adminOnly: true },
     { id: 'backup', label: '备份与合并', subtitle: '整理数据快照与合并', icon: <DatabaseBackup className="w-4 h-4 text-teal-500" />, adminOnly: true },
     { id: 'diagnostics', label: '运行与诊断', subtitle: '硬件转码 / 媒体工具 / 容器状态', icon: <Activity className="w-4 h-4 text-rose-500" />, adminOnly: true },
     { id: 'updates', label: '软件更新', subtitle: '稳定版与安装说明', icon: <ArrowDownCircle className="w-4 h-4 text-blue-500" />, adminOnly: true },
     { id: 'appearance', label: '外观与偏好', subtitle: '主题 / 地图底图 / 幻灯片', icon: <Palette className="w-4 h-4 text-purple-500" /> },
   ];
-  const navItems = allNavItems.filter((item) => !item.adminOnly || isAdmin);
-  const navById = new Map(navItems.map((item) => [item.id, item]));
-  const mobileGroups = [
-    { title: '媒体与同步', ids: ['libraries', 'mobileBackup', 'ai'] as SettingsTab[] },
-    { title: '访问与安全', ids: ['security', 'privacy', 'lan'] as SettingsTab[] },
-    { title: '系统与维护', ids: ['backup', 'diagnostics', 'updates', 'appearance'] as SettingsTab[] },
-  ]
-    .map((group) => ({
-      title: group.title,
-      items: group.ids.map((id) => navById.get(id)).filter((item): item is (typeof navItems)[number] => Boolean(item)),
-    }))
-    .filter((group) => group.items.length > 0);
+  const navItems = allNavItems.filter(item => (!item.adminOnly || isAdmin) && (item.id !== 'shares' || userRole !== 'viewer'));
+  const groups = settingsGroups(navItems);
+  const activeGroup = groups.find(group => group.items.some(item => item.id === activeTab));
+  const searching = Boolean(query.trim());
+  const results = searching ? settingsGroups(navItems, query) : groups;
 
   const navigateToTab = (tab: SettingsTab) => {
+    setQuery('');
     setActiveTab(tab);
     setMobileShowIndex(false);
   };
@@ -222,63 +223,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
 
-          <nav aria-label="设置分组列表" className="sm:hidden flex-1 overflow-y-auto p-3 space-y-4">
-            {mobileGroups.map((group) => (
-              <div key={group.title} className="space-y-1.5">
-                <div className="px-2 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                  {group.title}
-                </div>
-                <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800/80 overflow-hidden shadow-2xs">
-                  {group.items.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      disabled={panelBusy}
-                      aria-current={activeTab === item.id ? 'page' : undefined}
-                      onClick={() => navigateToTab(item.id)}
-                      className="w-full min-h-13 px-3.5 py-2.5 flex items-center justify-between gap-3 text-left active:bg-zinc-100 dark:active:bg-zinc-800/80 transition-colors disabled:opacity-50"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="size-8 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 grid place-items-center shrink-0">
-                          {item.icon}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">{item.label}</div>
-                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">{item.subtitle}</div>
-                        </div>
+          <label className="flex mx-3 mt-3 mb-1 gap-2 items-center rounded-xl border border-zinc-200 dark:border-zinc-700 px-2 py-2 bg-white dark:bg-zinc-900 focus-within:border-blue-500">
+            <Search className="size-4 shrink-0 text-zinc-500" />
+            <input type="search" aria-label="搜索设置" placeholder="搜索设置" disabled={panelBusy}
+              value={query} onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && searching && results.length) {
+                  e.preventDefault(); navigateToTab(results[0].items[0].id);
+                }
+              }} className="min-w-0 flex-1 bg-transparent outline-none text-sm" />
+          </label>
+          <nav aria-label="设置分组列表" className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
+            {!results.length && <p role="status" className="px-3 py-4 text-sm text-zinc-600 dark:text-zinc-300">没有匹配的设置</p>}
+            {results.map(group => {
+              const active = group.title === activeGroup?.title;
+              const rows = searching ? group.items : [group.items[0]];
+              return <div key={group.title}>
+                {searching && <p className="px-3 pt-3 pb-1 text-xs text-zinc-600 dark:text-zinc-400">{group.title}</p>}
+                {rows.map(item => {
+                  const current = searching ? item.id === activeTab : active;
+                  return <button key={item.id} ref={current ? selectedTab : undefined} type="button" disabled={panelBusy}
+                    aria-current={current ? 'page' : undefined} onClick={() => navigateToTab(item.id)}
+                    className="flex items-center w-full text-left gap-2.5 p-3 sm:px-2.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-[current=page]:bg-blue-500/10 disabled:opacity-60">
+                    <span className="shrink-0">{item.icon}</span>
+                    <div className="flex-1 min-w-0 space-y-0.5">
+                      <div className="text-sm font-medium">{searching ? item.label : group.title}</div>
+                      <div className="text-xs leading-5 text-balance text-zinc-600 dark:text-zinc-400">
+                        {searching || group.items.length === 1 ? item.subtitle : group.items.map(n => n.label).join(' · ')}
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {item.badge}
-                        <ChevronRight className="w-4 h-4 text-zinc-400" />
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </nav>
-
-          <nav aria-label="设置导航" className="hidden sm:flex flex-col gap-1 p-2 overflow-y-auto">
-            {navItems.map((item) => (
-              <button
-                key={item.id} ref={activeTab === item.id ? selectedTab : undefined}
-                aria-current={activeTab === item.id ? 'page' : undefined} type="button" disabled={panelBusy} onClick={() => navigateToTab(item.id)}
-                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left transition-colors w-full ${
-                  activeTab === item.id
-                    ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-2xs border border-zinc-200/80 dark:border-zinc-700/80'
-                    : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/60 border border-transparent'
-                }`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="shrink-0">{item.icon}</span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium truncate">{item.label}</div>
-                    <div className="text-[10px] text-zinc-400 truncate">{item.subtitle}</div>
-                  </div>
-                </div>
-                {item.badge}
-              </button>
-            ))}
+                    </div>
+                    {item.badge}<ChevronRight className="sm:hidden size-4 text-zinc-400" />
+                  </button>;
+                })}
+              </div>;
+            })}
           </nav>
         </aside>
 
@@ -320,6 +298,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
 
+          {activeGroup && activeGroup.items.length > 1 && <nav aria-label={activeGroup.title}
+            className="flex gap-1 overflow-x-auto shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800">
+            {activeGroup.items.map(item => <button type="button" key={item.id} disabled={panelBusy}
+              onClick={() => navigateToTab(item.id)} aria-current={activeTab === item.id ? 'page' : undefined}
+              className="shrink-0 flex items-center gap-1.5 text-[13px] px-3 py-2 rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-[current=page]:bg-blue-500/10 aria-[current=page]:text-blue-700 dark:aria-[current=page]:text-blue-300">
+              {item.label}{item.badge}
+            </button>)}
+          </nav>}
+
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
             <React.Suspense fallback={<p role="status" className="p-4 text-sm">正在加载设置…</p>}>
             <EmbeddedCloseContext.Provider value={setPanelBusy}>
@@ -345,6 +332,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
             {activeTab === 'security' && (
               <AdminSecurityModal open embedded authStatus={authStatus} libraries={libraries} onLogout={onLogout} onClose={onClose} onUpdated={onAuthUpdated} />
+            )}
+            {activeTab === 'shares' && userRole !== 'viewer' && (
+              <ShareModal open embedded target={null} authStatus={authStatus} onOpenSecurity={() => navigateToTab('security')} onClose={onClose} />
             )}
             {activeTab === 'lan' && isAdmin && (
               <LanAccessModal open embedded authStatus={authStatus} onOpenSecurity={() => navigateToTab('security')} onClose={onClose} />
