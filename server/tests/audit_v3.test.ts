@@ -774,6 +774,14 @@ describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Reg
     assert.equal(readyInfo.cached, false);
     assert.equal(readyInfo.sizeBytes, 8192);
 
+    // Appending to an existing download changes neither the directory entries
+    // nor the verification stamps for the two truncated model files.
+    const partialPath = path.join(onnxDir, 'text_model_uint8.onnx.tmp.1234');
+    await fsPromises.appendFile(partialPath, Buffer.alloc(2048, 4));
+    assert.deepEqual(engine.getCacheInfo(), { ...readyInfo, sizeBytes: 10240 });
+    await fsPromises.truncate(path.join(onnxDir, 'text_model_uint8.onnx'), 512);
+    assert.deepEqual(engine.getCacheInfo(), { ...readyInfo, sizeBytes: 8704 });
+
     await engine.clearCache();
     const clearedInfo = engine.getCacheInfo();
     assert.equal(clearedInfo.cached, false);

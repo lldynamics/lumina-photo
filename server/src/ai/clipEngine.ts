@@ -83,7 +83,8 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
   getCacheInfo(): ClipModelDiskInfo {
     const modelDir = this.getModelCachePath();
     const visionStamp = cacheStamp(modelDir, 'vision'), textStamp = cacheStamp(modelDir, 'text');
-    const stamp = [this.getModelDirStamp(modelDir), visionStamp, textStamp].join('|');
+    const dirStamp = this.getModelDirStamp(modelDir);
+    const stamp = [dirStamp, visionStamp, textStamp].join('|');
     if (this.cachedDiskInfo?.stamp === stamp) {
       return this.cachedDiskInfo.info;
     }
@@ -114,7 +115,9 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     walk(modelDir);
 
     const info: ClipModelDiskInfo = { cacheDir: modelDir, visionCached, textCached, cached: visionCached && textCached, sizeBytes };
-    this.cachedDiskInfo = { stamp, info };
+    // Partial weights share the same invalid stamp as missing files. Directory
+    // timestamps can also coincide on NAS volumes or stay fixed as a download grows.
+    this.cachedDiskInfo = info.cached || dirStamp === 'missing' ? { stamp, info } : null;
     return info;
   }
 
