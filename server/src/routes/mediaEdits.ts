@@ -10,13 +10,14 @@ import type { BatchActionRequest, DuplicateReview, HistoricalDatePatch, TrashRes
 
 export type SelectionVersion = {
   id: number; libraryId: number; filename: string; mediaType: string; fileSize: number; mtimeMs: number;
-  contentKey: string; sourceVersion?: string; deletedAt?: string | null;
+  contentKey: string; sourceVersion?: string; deletedAt?: string | null; expectedFavorite?: boolean;
 };
 export type MediaBatch = Omit<BatchActionRequest, 'action'> & {
-  action: BatchActionRequest['action'] | 'trashChecked' | 'restoreChecked' | 'undoTrash' | 'trashDuplicates';
+  action: BatchActionRequest['action'] | 'trashChecked' | 'trashCompared' | 'restoreChecked' | 'undoTrash' | 'trashDuplicates';
   groups?: DuplicateReview[];
   operationId?: string;
   expected?: SelectionVersion[];
+  keeper?: SelectionVersion;
 };
 
 export function validSelection(ids: number[] | 'all_trashed', versions: SelectionVersion[] | undefined, restore: boolean): versions is SelectionVersion[] {
@@ -27,6 +28,7 @@ export function validSelection(ids: number[] | 'all_trashed', versions: Selectio
     Number.isFinite(row.mtimeMs) && typeof row.filename === 'string' && typeof row.mediaType === 'string' &&
     typeof row.contentKey === 'string' && /^[a-f0-9]{64}(:[a-f0-9]{64})?$/.test(row.contentKey) &&
     (row.sourceVersion === undefined || (typeof row.sourceVersion === 'string' && /^[a-f0-9]{64}$/.test(row.sourceVersion))) &&
+    (row.expectedFavorite === undefined || typeof row.expectedFavorite === 'boolean') &&
     (restore ? typeof row.deletedAt === 'string' && !!row.deletedAt : row.deletedAt == null));
 }
 
@@ -116,7 +118,8 @@ export function assertEditSelection(db: DatabaseSync, ids: number[], scoped: num
       (pages !== undefined && (!Array.isArray(pages) || pages.length !== Math.ceil(ids.length / 256) ||
         pages.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))) ||
       (sources !== undefined && (!sources || typeof sources !== 'object' || Array.isArray(sources) ||
-        (body.action !== 'favorite' && body.action !== 'unfavorite') || Object.keys(sources).length !== ids.length))) {
+        !['favorite','unfavorite','markOrganized','unmarkOrganized','rate'].includes(body.action ?? '') ||
+        Object.keys(sources).length !== ids.length))) {
     throw Object.assign(new Error('请核对全部所选项目的版本'), { statusCode: 400 });
   }
   if (ids.length !== scoped.length) throw editSelectionChanged();

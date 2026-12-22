@@ -7,6 +7,7 @@ import { withTransaction } from '../db/connection.js';
 import { SlidingWindowRateLimiter } from '../services/cryptoAuth.js';
 import { adminSummary, getAllowedLibraryIds, getRequestAuth } from './auth.js';
 import { registerFamilyPicks } from './familyPicks.js';
+import { editPages, editSelectionChanged } from './mediaEdits.js';
 import { parsePositiveIdArray } from './routeUtils.js';
 
 // Family membership grants access to the collection only. Library and folder
@@ -146,16 +147,30 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     const add = db.prepare('INSERT OR IGNORE INTO family_items(album,media_id) VALUES(?,?)');
     for (const id of ids) if (add.run(album, id).changes) record(album,id,actor,'add');
   }
-  app.post<{Body: {name?: string; ids?:number[]}}>('/api/family', async (req, reply) => {
+  // A distinct path prevents older NAS versions silently ignoring a draft's preconditions.
+  type CreateAlbum = { Body: { name?: string; ids?: number[]; expectedSourceVersions?: Record<string, string> } };
+  for (const path of ['/api/family', '/api/family/from-trip']) app.post<CreateAlbum>(path, async (req, reply) => {
     const user = account(req);
     if (user.readonly) return reply.code(403).send({error:'账号只读'});
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > 100) return reply.code(400).send({error:'请填写相册名'});
     const ids = req.body.ids === undefined ? null : itemIds(req.body.ids);
     if (ids && !ids.length) return reply.code(400).send({error:'每次可添加 1 至 1000 项'});
+    const versions = req.body.expectedSourceVersions;
+    if ((path.endsWith('/from-trip') || versions !== undefined) &&
+        (!ids || !versions || typeof versions !== 'object' || Array.isArray(versions) ||
+          Object.keys(versions).length !== ids.length || ids.some(id => typeof versions[id] !== 'string' ||
+            !/^[a-f0-9]{64}$/.test(versions[id])))) {
+      return reply.code(400).send({error:'请核对每一项原件版本'});
+    }
     if (!creationLimit.reserve(String(user.id))) return reply.code(429).send({error:'创建相册过于频繁，请稍后再试'});
     const id = withTransaction(db, () => {
       if (ids && visible(req,ids).length !== ids.length) return null;
+      if (ids && versions) {
+        for (const { rows } of editPages(db, ids, getAllowedLibraryIds(req), new Set())) {
+          if (rows.some(item => item.sourceVersion !== versions[item.id])) throw editSelectionChanged();
+        }
+      }
       const row = db.prepare('INSERT INTO family_albums(name,owner) VALUES(?,?)').run(name,user.id);
       const album = Number(row.lastInsertRowid);
       if (ids) addItems(album, user.id, ids);

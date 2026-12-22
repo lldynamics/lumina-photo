@@ -15,6 +15,11 @@ function wouldCreateCycle(db: DatabaseSync, albumId: number, targetParentId: num
 export const albumHasUnauthorizedMedia = albumScopeDenied;
 
 export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): void {
+  function addAlbumItems(albumId: number, mediaIds: number[], nowIso: string) {
+    const stmt = db.prepare('INSERT OR IGNORE INTO album_media (album_id, media_id, added_at) VALUES (?, ?, ?)');
+    for (const mid of mediaIds) stmt.run(albumId, mid, nowIso);
+  }
+
   function mutateAlbumMedia(req: FastifyRequest<{ Params: { id: string }; Body: { mediaIds: number[] } }>, reply: FastifyReply, mode: 'add' | 'remove') {
     const albumId = requirePositiveId(req.params.id, reply, '无效的相册 ID');
     if (!albumId) return;
@@ -28,7 +33,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     }
     const mediaIds = resolveScopedMediaIds(db, req.body?.mediaIds, allowed, unlocked, reply, {
       emptyError: '请提供有效的照片列表',
-      lockedError: '所选照片位于已加密文件夹中，请先解锁',
+      lockedError: '所选照片位于已上锁的文件夹中，请先解锁',
       forbiddenError: '无权操作所选照片',
     });
     if (!mediaIds) return;
@@ -36,8 +41,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     const nowIso = new Date().toISOString();
     withTransaction(db, () => {
       if (mode === 'add') {
-        const stmt = db.prepare('INSERT OR IGNORE INTO album_media (album_id, media_id, added_at) VALUES (?, ?, ?)');
-        for (const mid of mediaIds) stmt.run(albumId, mid, nowIso);
+        addAlbumItems(albumId, mediaIds, nowIso);
         db.prepare('UPDATE albums SET updated_at = ? WHERE id = ?').run(nowIso, albumId);
       } else {
         const stmt = db.prepare('DELETE FROM album_media WHERE album_id = ? AND media_id = ?');
@@ -52,7 +56,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     albums: getAlbumTree(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
   }));
 
-  app.post<{ Body: { name: string; description?: string; parentId?: number | null } }>('/api/albums', async (req, reply) => {
+  app.post<{ Body: { name: string; description?: string; parentId?: number | null; mediaIds?: number[] } }>('/api/albums', async (req, reply) => {
     if (typeof req.body?.name !== 'string' || (req.body.description != null && typeof req.body.description !== 'string')) {
       return reply.code(400).send({ error: '相册名称和说明必须为文本' });
     }
@@ -75,11 +79,39 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     }
 
     const nowIso = new Date().toISOString();
-    const res = db
-      .prepare('INSERT INTO albums (name, description, parent_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(name, req.body.description?.trim() || null, parentId, nowIso, nowIso);
-
-    return reply.code(201).send({ id: toNumber(res.lastInsertRowid), albums: getAlbumTree(db, allowed, unlocked) });
+    const requested = req.body.mediaIds;
+    const id = withTransaction(db, () => {
+      let items: number[] = [];
+      if (requested !== undefined) {
+        if (!Array.isArray(requested) || !requested.length || requested.some(i => !Number.isSafeInteger(i) || i < 1)
+            || new Set(requested).size !== requested.length) {
+          reply.code(400).send({ error: '请选择有效的照片' });
+          return null;
+        }
+        const scoped = resolveScopedMediaIds(db, requested, allowed, unlocked, reply, {
+          lockedError: '所选照片位于已上锁的文件夹中，请先解锁',
+          forbiddenError: '无权操作所选照片',
+        });
+        if (!scoped) return null;
+        const active = db.prepare('SELECT COUNT(*) AS n FROM media WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))')
+          .get(JSON.stringify(scoped)) as { n: number };
+        if (scoped.length !== requested.length || toNumber(active.n) !== requested.length) {
+          reply.code(409).send({ error: '所选照片或访问权限已变化，未创建精选集，请刷新后重试' });
+          return null;
+        }
+        items = scoped;
+      }
+      const res = db.prepare('INSERT INTO albums (name, description, parent_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+        .run(name, req.body.description?.trim() || null, parentId, nowIso, nowIso);
+      const albumId = toNumber(res.lastInsertRowid);
+      if (items.length) {
+        addAlbumItems(albumId, items, nowIso);
+        recomputeOrganizedFlag(db, items);
+      }
+      return albumId;
+    });
+    if (id === null) return;
+    return reply.code(201).send({ id, addedCount: requested?.length, albums: getAlbumTree(db, allowed, unlocked) });
   });
 
   app.patch<{

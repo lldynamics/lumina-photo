@@ -265,6 +265,48 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     assert.equal(prefixTagBuckets.json().totalCount, 1);
   });
 
+  it('creates a collection with the full selection atomically and leaves originals in place', async () => {
+    const create = (mediaIds: unknown) => app.inject({
+      method: 'POST', url: '/api/albums', payload: { name: '双人旅行', mediaIds },
+    });
+    const original = (await app.inject('/api/albums')).json().albums;
+    for (const ids of [[], [photoId1, photoId1], [photoId1, -2], [photoId1, 'bad'], [photoId1, 99999999]]) {
+      const failed = await create(ids);
+      assert.ok([400, 403, 409].includes(failed.statusCode), failed.body);
+      assert.deepEqual((await app.inject('/api/albums')).json().albums, original);
+    }
+    const valid = await create([photoId1, photoId2]);
+    assert.equal(valid.statusCode, 201, valid.body);
+    const { id, addedCount } = valid.json();
+    assert.equal(addedCount, 2);
+    assert.equal((await app.inject(`/api/timeline/buckets?albumId=${id}`)).json().totalCount, 2);
+    for (const name of ['photo1.jpg', 'photo2.jpg']) assert.ok(fs.existsSync(path.join(photosDir, name)));
+    assert.equal((await app.inject({ method: 'DELETE', url: `/api/albums/${id}` })).statusCode, 200);
+    assert.deepEqual((await app.inject('/api/albums')).json().albums, original);
+  });
+
+  it('verifies the selected keeper and only trashes the reviewed alternatives', async () => {
+    const read = async (id: number) => (await app.inject(`/api/timeline/items?ids=${id}&contentKey=verify`)).json().items[0];
+    const saved = await read(photoId1), alternative = await read(photoId2);
+    const post = (payload: object) => app.inject({ method: 'POST', url: '/api/media/batch', payload });
+    const review = { action: 'trashCompared', mediaIds: [photoId2], expected: [alternative] };
+    assert.equal((await post(review)).statusCode, 400);
+    assert.equal((await post({ ...review, keeper: alternative })).statusCode, 400);
+    assert.equal((await post({ ...review, keeper: { ...saved, filename: 'changed.jpg' } })).statusCode, 409);
+    const changed = { ...alternative, expectedFavorite: !alternative.isFavorite };
+    assert.equal((await post({ ...review, keeper: saved, expected: [changed] })).statusCode, 409);
+    assert.equal((await read(photoId2)).id, photoId2);
+    const result = await post({ ...review, keeper: saved });
+    assert.equal(result.statusCode, 200, result.body);
+    const { mediaIds, operationId } = result.json().trashUndo;
+    assert.deepEqual(mediaIds, [photoId2]);
+    assert.equal((await read(photoId1)).id, photoId1);
+    assert.equal((await read(photoId2)), undefined);
+    const restore = await post({ action: 'undoTrash', mediaIds, operationId });
+    assert.equal(restore.statusCode, 200, restore.body);
+    assert.equal((await read(photoId2)).id, photoId2);
+  });
+
   it('enforces passcode protection, strict membership, and ZIP download on LAN shares', async () => {
     const createRes = await app.inject({
       method: 'POST',

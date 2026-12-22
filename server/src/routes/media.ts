@@ -115,7 +115,7 @@ export function registerMediaRoutes(
       return null;
     }
     if (isMediaIdLockedForRequest(db, id, getUnlockedFolderKeys(req))) {
-      reply.code(403).send({ error: '该文件位于已加密文件夹中，请先解锁', folderLocked: true });
+      reply.code(403).send({ error: '该文件位于已上锁的文件夹中，请先解锁', folderLocked: true });
       return null;
     }
     return { id, allowed, check };
@@ -478,7 +478,9 @@ export function registerMediaRoutes(
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
     // Distinct actions make older servers reject a checked write instead of ignoring preconditions.
-    const checked = input.action === 'trashChecked' || input.action === 'restoreChecked';
+    const compared = input.action === 'trashCompared';
+    const checked = input.action === 'trashChecked' || input.action === 'restoreChecked' || compared;
+    if (!compared && input.keeper !== undefined) return reply.code(400).send({ error: '请在对比复核中确认首选照片' });
     const restoreChecked = input.action === 'restoreChecked';
     const undo = input.action === 'undoTrash';
     const duplicates = input.action === 'trashDuplicates';
@@ -535,7 +537,18 @@ export function registerMediaRoutes(
       if (!validSelection(input.mediaIds, expected, restoreChecked)) {
         return reply.code(400).send({ error: '缺少完整的原件版本，请刷新后重新选择' });
       }
-      const ids = expected.map(item => item.id);
+      const keeper = input.keeper;
+      if (compared) {
+        if (!keeper || !validSelection([keeper.id], [keeper], false) || expected.length > 3 ||
+            expected.some(item => item.id === keeper.id)) {
+          return reply.code(400).send({ error: '首选照片缺失或与待删范围冲突，请重新对比' });
+        }
+        keepers = new Set([keeper.id]);
+      }
+      // Recheck the retained photo in the same transaction and on disk.
+      // The undo ticket only includes originals actually put in the trash.
+      const reviewed = keeper ? [...expected, keeper] : expected;
+      const ids = reviewed.map(item => item.id);
       verifySelection = () => {
         const rows = getMediaItemsByIds(db, ids, {
           allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
@@ -543,8 +556,9 @@ export function registerMediaRoutes(
         }, true);
         if (rows.length !== ids.length) changedTrashVersion();
         for (const [i, row] of rows.entries()) {
-          const saved = expected[i];
-          if (row.id !== saved.id || row.libraryId !== saved.libraryId || row.filename !== saved.filename ||
+          const saved = reviewed[i];
+          if ((saved.expectedFavorite !== undefined && saved.expectedFavorite !== row.isFavorite) ||
+              row.id !== saved.id || row.libraryId !== saved.libraryId || row.filename !== saved.filename ||
               row.mediaType !== saved.mediaType || row.fileSize !== saved.fileSize || row.mtimeMs !== saved.mtimeMs ||
               row.contentKey !== saved.contentKey || (row.deletedAt ?? null) !== (saved.deletedAt ?? null) ||
               (saved.sourceVersion !== undefined && row.sourceVersion !== saved.sourceVersion)) changedTrashVersion();
@@ -570,7 +584,7 @@ export function registerMediaRoutes(
       const requested = parsePositiveIdArray(body.mediaIds);
       if (!all && !requested.length) return reply.code(400).send({ error: '没有可还原的项目' });
       const selected = filterUnlockedMediaIds(db, filterIdsToAllowedLibraries(db, requested, allowed), unlocked);
-      if (!all && !selected.length) return reply.code(403).send({ error: '所选项目不在您允许操作的图库范围内或位于已加密文件夹中' });
+      if (!all && !selected.length) return reply.code(403).send({ error: '所选项目不在您允许操作的图库范围内或位于已上锁的文件夹中' });
       const filter = all ? '' : ' AND m.id IN (SELECT value FROM json_each(?))';
       const rows = db
         .prepare(
@@ -683,7 +697,7 @@ export function registerMediaRoutes(
     }
     const mediaIds = resolveScopedMediaIds(db, body.mediaIds, allowed, unlocked, reply, {
       emptyForbiddenIfArrayNonEmpty: true,
-      forbiddenError: '所选项目不在您允许操作的图库范围内或位于已加密文件夹中',
+      forbiddenError: '所选项目不在您允许操作的图库范围内或位于已上锁的文件夹中',
     });
     if (!mediaIds) return;
 
@@ -815,7 +829,7 @@ export function registerMediaRoutes(
     } else if (Array.isArray(target) && target.length) {
       const ids = filterUnlockedMediaIds(db, parsePositiveIdArray(target), unlocked);
       if (!ids.length) {
-        reply.code(403).send({ error: '所选文件位于已加密文件夹中或无效，请先解锁' });
+        reply.code(403).send({ error: '所选文件位于已上锁的文件夹中或无效，请先解锁' });
         return;
       }
       rows = db.prepare(`${select} WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`).all(JSON.stringify(ids));
@@ -1002,7 +1016,7 @@ export function registerMediaRoutes(
     const unlocked = readCurrentUnlocks(req);
     const scoped = resolveScopedMediaIds(db, ids, allowed, unlocked, reply, {
       emptyForbiddenIfArrayNonEmpty: true,
-      forbiddenError: '所选项目不在允许操作的图库范围内或位于已加密文件夹中',
+      forbiddenError: '所选项目不在允许操作的图库范围内或位于已上锁的文件夹中',
     });
     if (!scoped) return;
     if (scoped.length !== ids.length) throw editSelectionChanged();
@@ -1025,7 +1039,7 @@ export function registerMediaRoutes(
     }
     const mediaIds = resolveScopedMediaIds(db, body.mediaIds, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), reply, {
       emptyForbiddenIfArrayNonEmpty: true,
-      forbiddenError: '所选项目不在允许操作的图库范围内或位于已加密文件夹中',
+      forbiddenError: '所选项目不在允许操作的图库范围内或位于已上锁的文件夹中',
     });
     if (!mediaIds) return;
 
@@ -1244,7 +1258,7 @@ export function registerMediaRoutes(
       const rowFull = db.prepare('SELECT * FROM media WHERE id = ?').get(id) as Record<string, unknown>;
       const folderPath = String(rowFull.folder_path ?? '');
       if (getBlockingLockForFolder(db, info.libraryId, folderPath, getUnlockedFolderKeys(req))) {
-        return reply.code(403).send({ error: '所在文件夹已加密锁定，请先解锁后再另存副本', folderLocked: true });
+        return reply.code(403).send({ error: '所在文件夹已上锁，请先解锁后再另存副本', folderLocked: true });
       }
 
       const rendered = await renderTransformedPhotoCopyBuffer(cfg, absPath, info.ext, transformOpts, {

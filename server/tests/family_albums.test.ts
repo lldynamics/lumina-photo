@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import Fastify from 'fastify';
+import {getMediaItemsByIds} from '../src/db/timelineQueries.js';
 import {initSchema} from '../src/db/schema.js';
 import {setRequestAuth} from '../src/routes/auth.js';
 import {registerFamilyAlbums} from '../src/routes/familyAlbums.js';
@@ -48,4 +49,17 @@ test('family album roles, gallery scope, deduplication and revocation', async t 
   id=2;
   assert.deepEqual(await list(),[]);
   assert.equal((await post('/1/items',{ids:[1]})).statusCode,403);
+
+  db.exec("UPDATE media SET indexed_file_revision = 'initial'");
+  const versions = Object.fromEntries(getMediaItemsByIds(db, [1,2], {}, true).map(item => [item.id,item.sourceVersion]));
+  const trip = { name: 'Trip', ids: [1,2], expectedSourceVersions: versions };
+  assert.equal((await post('/from-trip',trip)).statusCode,403);
+  id=1;
+  assert.equal((await post('/from-trip',{name:'Trip',ids:[1]})).statusCode,400);
+  assert.equal((await post('/from-trip',trip)).statusCode,200);
+  db.exec("UPDATE media SET indexed_file_revision = 'new' WHERE id = 2");
+  assert.equal((await post('/from-trip',trip)).statusCode,409);
+  assert.equal(db.prepare('SELECT count(*) n FROM family_albums').get()?.n,2);
+  id=3;
+  assert.equal((await post('/from-trip',trip)).statusCode,403);
 });

@@ -185,6 +185,17 @@ test('iOS batch scope rejects stale pages before updates and preserves dates, fa
   const markMany = (versions: Record<string,string>, action = 'favorite') =>
     query({action,expectedSourceVersions:versions},'batch');
   assert.equal((await markMany({1:current.sourceVersion})).statusCode,400);
+  for (const action of ['markOrganized','unmarkOrganized','rate']) {
+    const checked = (versions:Record<string,string>) => query({ action, rating:3, expectedSourceVersions:versions },'batch');
+    const beforeMarks = () => db.prepare('SELECT manual_organized,rating FROM media ORDER BY id').all();
+    const prior = beforeMarks();
+    assert.equal((await checked({...expectedSourceVersions,2:'replaced'})).statusCode,409);
+    assert.deepEqual(beforeMarks(),prior);
+    assert.equal((await checked(expectedSourceVersions)).json().affected,2);
+  }
+  assert.equal(db.prepare('SELECT sum(rating) n FROM media').get()?.n,6);
+  assert.equal((await query({action:'rate',rating:0,expectedSourceVersions},'batch')).json().affected,2);
+  assert.equal((await markMany(expectedSourceVersions,'addTag')).statusCode,400);
   assert.equal((await markMany({...expectedSourceVersions, 2:'stale'})).statusCode,409);
   assert.equal(db.prepare('SELECT is_favorite FROM media WHERE id=1').get()?.is_favorite,0);
   assert.equal((await markMany(expectedSourceVersions)).json().affected,2);
