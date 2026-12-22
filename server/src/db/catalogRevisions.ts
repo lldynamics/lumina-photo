@@ -23,7 +23,46 @@ const domains = {
 
 export type CatalogDomain = keyof typeof domains;
 
+// A web picker only loads the first few cards. Track the last replacement
+// of each indexed source so the rest can be checked with one watermark,
+// without sending every file digest or retaining a user's selection here.
+// media.id is AUTOINCREMENT. New, unrelated files need no tracking row.
+function initSourceChanges(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS catalog_source_changes (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL UNIQUE REFERENCES media(id) ON DELETE CASCADE
+  )`);
+  const record = (id: string) => `INSERT INTO catalog_source_changes(media_id)
+    SELECT ${id} WHERE EXISTS (SELECT 1 FROM media WHERE id=${id})
+    ON CONFLICT(media_id) DO UPDATE SET revision=excluded.revision;`;
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_source_update
+      AFTER UPDATE OF library_id, indexed_file_revision, source_epoch, live_photo_rel_path ON media
+      WHEN OLD.library_id IS NOT NEW.library_id OR OLD.indexed_file_revision IS NOT NEW.indexed_file_revision
+        OR OLD.source_epoch IS NOT NEW.source_epoch
+        OR (NULLIF(OLD.live_photo_rel_path,'') IS NULL) != (NULLIF(NEW.live_photo_rel_path,'') IS NULL)
+      BEGIN ${record('NEW.id')} END;
+    -- The scanner uses INSERT OR REPLACE even for an unchanged companion.
+    -- Compare before replacement so lazy hashing cannot invalidate a card.
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_motion_insert BEFORE INSERT ON live_fingerprints
+      WHEN (SELECT file_revision FROM live_fingerprints WHERE media_id=NEW.media_id) IS NOT NEW.file_revision
+      BEGIN ${record('NEW.media_id')} END;
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_motion_update AFTER UPDATE OF file_revision ON live_fingerprints
+      WHEN OLD.file_revision IS NOT NEW.file_revision
+      BEGIN ${record('NEW.media_id')} END;
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_motion_delete AFTER DELETE ON live_fingerprints
+      WHEN OLD.file_revision IS NOT NULL
+      BEGIN ${record('OLD.media_id')} END;
+  `);
+}
+
+export function selectionRevision(db: DatabaseSync): number {
+  // Deleting a changed photo must never move the watermark backwards.
+  return Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='catalog_source_changes'").get()?.seq ?? 0);
+}
+
 export function initCatalogRevisions(db: DatabaseSync): void {
+  initSourceChanges(db);
   db.exec(`CREATE TABLE IF NOT EXISTS catalog_revisions (
     domain TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;`);

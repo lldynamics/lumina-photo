@@ -22,7 +22,7 @@ import { catalogSummaryCache } from './catalogRevisions.js';
 import { timed } from '../services/performanceMonitor.js';
 import { timelineMatches, type TimelineMatchData } from './timelineMatches.js';
 import { toNumber } from './connection.js';
-import { buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
+import { buildScopedMediaFilter, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
 
 const timelineBucketSql = (groupBy: TimelineGroupBy) => `COALESCE(m.estimated_period, m.${groupBy === 'day' ? 'day_bucket' : 'month_bucket'})`;
 
@@ -261,9 +261,51 @@ export function editPageVersion(rows: TimelineItem[]): string {
     item.isFavorite, item.rating, item.isOrganized, item.deletedAt, item.isMissing,
   ]))).digest('hex');
 }
+export function mediaSourceVersion(library: number, id: number, revision: unknown, motion: unknown): string {
+  return createHash('sha256').update(JSON.stringify([library, id, revision, motion])).digest('hex');
+}
+
+export function validMediaVersions(ids: number[], versions: Record<string, string>, limit: number) {
+  if (!Array.isArray(ids) || !ids.length || ids.length > limit ||
+      !versions || typeof versions !== 'object' || Array.isArray(versions)) return false;
+  const unique = new Set(ids);
+  return unique.size === ids.length && ids.every(id => Number.isSafeInteger(id) && id > 0) &&
+    Object.entries(versions).every(([id,version]) => unique.has(Number(id)) && String(Number(id)) === id &&
+      typeof version === 'string' && /^[a-f0-9]{64}$/.test(version));
+}
+
+const unchangedSource = `AND NOT EXISTS (
+  SELECT 1 FROM catalog_source_changes c WHERE c.media_id=m.id AND c.revision>?
+)`;
+
+// Check a frozen selection against global visibility, without treating a
+// temporary personal folder unlock as portable. A local draft can also ask
+// about unvisited IDs that don't have a version yet. Never bind a decision
+// or a cloud snapshot to an unindexed original.
+export function visibleMediaVersions(db: DatabaseSync, ids: number[], allowed: number[] | null,
+  expected: Record<string, string>, allowUnbound = false, since?: number) {
+  const scope = buildScopedMediaFilter(db, 'm', allowed);
+  const rows = db.prepare(`SELECT m.id, m.library_id, m.indexed_file_revision || coalesce(m.source_epoch, '') AS revision,
+      CASE WHEN m.live_photo_rel_path IS NOT NULL AND m.live_photo_rel_path != '' THEN NULLIF(lf.file_revision, '') ELSE '' END AS motion
+    FROM media m LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+    WHERE m.id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL AND m.missing_since IS NULL
+      AND (m.source_epoch IS NULL OR m.indexed_file_revision IS NOT NULL) ${scope.andSql}
+      ${since === undefined ? '' : unchangedSource}
+  `).iterate(JSON.stringify(ids), ...scope.params, ...(since === undefined ? [] : [since]));
+  const versions: Record<string,string> = {};
+  for (const row of rows) {
+    const id = Number(row.id);
+    if (allowUnbound && !expected[id]) { versions[id] = ''; continue; }
+    if (!row.revision || row.motion === null) continue;
+    const version = mediaSourceVersion(Number(row.library_id), id, row.revision, row.motion || null);
+    if (!expected[id] || expected[id] === version) versions[id] = version;
+  }
+  return versions;
+}
+
 const contentDigest = /^[a-f0-9]{64}$/i;
 
-export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}, includeContentKey = false, includeVersion = includeContentKey): TimelineItem[] {
+export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: MediaFilterParams = {}, includeContentKey = false, includeVersion = includeContentKey, since?: number): TimelineItem[] {
   const uniqueIds = Array.from(new Set(ids.filter((id) => Number.isInteger(id) && id > 0)));
   if (uniqueIds.length === 0) return [];
   const where = buildWhereClause(db, filter, ['m.id IN (SELECT value FROM json_each(?))'], [JSON.stringify(uniqueIds)]);
@@ -277,7 +319,9 @@ export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: Medi
                  (SELECT motion_hash FROM live_fingerprints WHERE media_id=m.id)) AS motion_hash`
       : ', m.full_hash, (SELECT motion_hash FROM live_fingerprints WHERE media_id=m.id) AS motion_hash'
       : '');
-  const rows = db.prepare(`SELECT ${MEDIA_ITEM_SELECT}${extra} FROM media m ${where.sql}`).all(...where.params) as Array<Record<string, unknown>>;
+  const condition = since === undefined ? '' : unchangedSource;
+  const rows = db.prepare(`SELECT ${MEDIA_ITEM_SELECT}${extra} FROM media m ${where.sql} ${condition}`)
+    .all(...where.params, ...(since === undefined ? [] : [since])) as Array<Record<string, unknown>>;
   const byId = new Map<number, TimelineItem>();
   for (const row of rows) {
     const item: TimelineItem = mapMediaRow(row);
@@ -289,9 +333,8 @@ export function getMediaItemsByIds(db: DatabaseSync, ids: number[], filter: Medi
     // A scan revision is available before lazy hashing. Never expose device/inode information,
     // or claim a stable revision for a pair if the companion has no recorded revision.
     if (includeVersion && !item.isMissing && row.indexed_file_revision && (!item.hasLivePhoto || row.motion_revision)) {
-      item.sourceVersion = createHash('sha256').update(JSON.stringify([
-        item.libraryId, item.id, row.indexed_file_revision, item.hasLivePhoto ? row.motion_revision : null,
-      ])).digest('hex');
+      item.sourceVersion = mediaSourceVersion(item.libraryId, item.id, row.indexed_file_revision,
+        item.hasLivePhoto ? row.motion_revision : null);
     }
     if (includeContentKey && !item.isMissing && typeof row.full_hash === 'string' && contentDigest.test(row.full_hash) &&
         (!item.hasLivePhoto || (typeof row.motion_hash === 'string' && contentDigest.test(row.motion_hash)))) {

@@ -207,6 +207,30 @@ export interface TimelineSkeletonData {
   ratios: Uint16Array;
 }
 
+// An ordered NAS-only selection. Each prefix character is one reviewed
+// card (k = kept, s = skipped, f = favorite pending, t = trash pending).
+// An unmarked suffix has not been browsed yet.
+export interface TriageSnapshot {
+  ids: number[];
+  versions: Record<string, string>;
+  /** Local web selection only. NAS snapshots carry complete versions. */
+  selectionRevision?: number;
+  marks: string;
+  preferred?: number;
+  batchSize: 0 | 20;
+  batchStart: number;
+  review: boolean;
+}
+
+export interface TriageExchange {
+  revision: string | null;
+  savedAt?: number;
+  removed: number;
+  draft?: TriageSnapshot;
+  /** Counts when the draft was saved. Resume rechecks current visibility. */
+  summary?: { count: number; viewed: number };
+}
+
 export interface TimelineItemsResponse {
   items: MediaItem[];
 }

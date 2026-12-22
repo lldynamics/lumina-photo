@@ -575,6 +575,8 @@ test('both backup formats keep the same snapshot when live metadata changes duri
   const { db, cfg, root, add } = await fixture(t, { memory: true });
   add(1);
   db.exec("UPDATE media SET notes='before'");
+  db.prepare('INSERT INTO pick_drafts(account, revision, saved_ms, payload) VALUES(0,?,?,?)')
+    .run('private-progress',1,JSON.stringify({fixture:'private-pick-draft'}));
   recordTransfer(db, {
     source: 'iphone', status: 'success', deviceId: 'fixture-phone', deviceName: 'Fixture phone',
     receiptId: 'fixture-receipt', importedCount: 1, duplicateCount: 0, errorCount: 0,
@@ -590,10 +592,15 @@ test('both backup formats keep the same snapshot when live metadata changes duri
   try {
     assert.equal(snapshot.prepare('SELECT notes FROM media').get()?.notes, 'before');
     assert.equal(snapshot.prepare('SELECT count(*) AS n FROM transfer_history').get()?.n, 0);
+    assert.equal(snapshot.prepare('SELECT count(*) AS n FROM pick_drafts').get()?.n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM pick_drafts').get()?.n, 1);
+    assert.ok(!(await fs.readFile(copy)).includes('private-pick-draft'));
+    assert.ok(!(await fs.readFile(json)).includes('private-pick-draft'));
     assert.equal(db.prepare('SELECT count(*) AS n FROM transfer_history').get()?.n, 1);
-    const derived = "SELECT name FROM sqlite_schema WHERE name = 'catalog_revisions' OR name GLOB 'media_fts_short*'";
+    const derived = "SELECT name FROM sqlite_schema WHERE name IN ('catalog_revisions','catalog_source_changes') OR name GLOB 'media_fts_short*'";
     assert.deepEqual(snapshot.prepare(derived).all(), []);
     assert.ok(db.prepare(derived).all().some(row => row.name === 'media_fts_short'));
+    assert.ok(db.prepare(derived).all().some(row => row.name === 'catalog_source_changes'));
     assert.equal(JSON.parse(await fs.readFile(json, 'utf8')).curatedMedia[0].notes, 'before');
     assert.equal(db.prepare('SELECT notes FROM media').get()?.notes, 'after');
   } finally { snapshot.close(); }

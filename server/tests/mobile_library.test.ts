@@ -2,13 +2,14 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import Fastify from 'fastify';
+import { getMediaItemsByIds } from '../src/db/timelineQueries.js';
 import { initSchema } from '../src/db/schema.js';
 import { setRequestUnlockedFolders, folderPrivacyKey } from '../src/media/folderPrivacy.js';
 import { setRequestAuth } from '../src/routes/auth.js';
 import { registerMobileLibrary } from '../src/routes/mobileLibrary.js';
 import { registerFamilyAlbums } from '../src/routes/familyAlbums.js';
 import { registerSearchConditions } from '../src/routes/searchConditions.js';
-import { withSearchTags } from '../src/routes/timeline.js';
+import { registerTimelineRoutes, withSearchTags } from '../src/routes/timeline.js';
 import { registerSmartAlbumRoutes } from '../src/routes/smartAlbums.js';
 import { registerAiRoutes } from '../src/routes/ai.js';
 import { getPeople, listPersonFaces, movePersonFaces, updatePerson } from '../src/ai/peopleService.js';
@@ -48,6 +49,7 @@ function setup(t: TestContext) {
   } as unknown as AiManager;
   registerAiRoutes(app,ai,()=>true,()=>true);
   registerMobileLibrary(app,db,'.');
+  registerTimelineRoutes(app,db);
   registerFamilyAlbums(app,db);
   registerSearchConditions(app, db);
   registerSmartAlbumRoutes(app,db);
@@ -57,6 +59,131 @@ function setup(t: TestContext) {
   const data = async (url:string) => {const r=await get(url);assert.equal(r.statusCode,200,r.body);return r.json();};
   return {db,send,get,data,add,lock,unlocked,as:(value:number)=>{id=value;}};
 }
+
+test('checking a local pick scope is bounded, read-only and includes both Live Photo parts', async t => {
+  const { db, send, as, lock, unlocked } = setup(t);
+  const check = (ids: number[], versions: Record<string, string> = {}) =>
+    send('timeline/check-items', { ids, versions });
+  db.exec("UPDATE media SET indexed_file_revision='v1', live_photo_rel_path='companion.mov' WHERE id=1");
+  db.prepare("INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(1,?,123,'motion-A')")
+    .run('b'.repeat(64));
+  const version = getMediaItemsByIds(db, [1], {}, true)[0].sourceVersion!;
+  const full = await check([4,2,3,1,5], {1:version});
+  assert.equal(full.statusCode,200);
+  assert.match(String(full.headers['cache-control']), /no-store/);
+  assert.deepEqual(full.json(), {removed: [5]});
+  db.exec("UPDATE live_fingerprints SET file_revision='motion-B' WHERE media_id=1");
+  db.exec("UPDATE media SET missing_since='now' WHERE id=2");
+  lock();
+  unlocked.add(folderPrivacyKey(1,'private'));
+  as(2);
+  assert.deepEqual((await check([4,2,3,1,5], {1:version})).json(), {removed:[4,2,3,1,5]});
+  for (const ids of [[], [0], [1,1], Array.from({length:4097},(_,i)=>i+1)]) {
+    assert.equal((await check(ids)).statusCode,400);
+  }
+  assert.equal((await check([1],{1:'invalid'})).statusCode,400);
+  assert.equal((await check([1],{2:version})).statusCode,400);
+  assert.equal((await send('timeline/check-items',{ids:[1],versions:{},marks:'t'})).statusCode,400);
+  assert.equal(db.prepare('SELECT count(*) n FROM pick_drafts').get()?.n,0);
+});
+
+test('a web selection rejects replacements beyond the first loaded page before resume, paging and handoff', async t => {
+  const { db, data, send, get } = setup(t);
+  db.exec("UPDATE media SET indexed_file_revision='v1'");
+  db.exec("UPDATE media SET live_photo_rel_path='companion.mov' WHERE id=1");
+  const motion = (revision: string) => db.prepare(
+    "INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(1,?,123,?)"
+  ).run('a'.repeat(64),revision);
+  motion('motion-A');
+  const selection = await data('timeline/selection?picking=1');
+  const ids = selection.buckets.flatMap((b: {ids:number[]}) => b.ids);
+  assert.deepEqual(ids,[4,3,2,1]);
+  const { selectionRevision } = selection;
+  const versions = Object.fromEntries(getMediaItemsByIds(db,[4,3],{},true).map(p=>[p.id,p.sourceVersion]));
+  const check = async () => (await send('timeline/check-items',{ids,versions,selectionRevision})).json();
+  const items = async () => (await data('timeline/items?contentKey=1&ids=4,3,2,1&selectionRevision=' + selectionRevision))
+    .items.map((p:{ id:number }) => p.id);
+  assert.deepEqual(await check(),{removed:[]});
+  db.exec("UPDATE media SET is_favorite=1, rating=4, notes='keep', full_hash='lazy' WHERE id IN (1,2)");
+  motion('motion-A');
+  db.exec("BEGIN; UPDATE media SET indexed_file_revision='rolled back' WHERE id=2; ROLLBACK");
+  assert.deepEqual(await check(),{removed:[]});
+  db.exec("UPDATE media SET indexed_file_revision='replacement' WHERE id=2");
+  motion('motion-B');
+  assert.deepEqual(await check(),{removed:[2,1]});
+  assert.deepEqual(await items(),[4,3]);
+  assert.equal((await data('timeline/selection')).selectionRevision,undefined);
+  const draft = {ids,versions,selectionRevision,marks:'s',batchSize:20,batchStart:0,review:false};
+  const put = (payload: unknown) => send('mobile/pick-draft', { revision:null, draft:payload });
+  assert.equal((await put(draft)).statusCode,409);
+  assert.equal((await data('mobile/pick-draft')).revision,null);
+  const newer = (await data('timeline/selection?picking=1')).selectionRevision;
+  const accepted = (await put({...draft, selectionRevision:newer})).json().draft;
+  assert.deepEqual(accepted.ids,ids);
+  assert.equal(accepted.selectionRevision,undefined);
+  assert.equal(Object.keys(accepted.versions).length,4);
+  db.exec("UPDATE media SET source_epoch='changed' WHERE id=2");
+  assert.deepEqual((await send('timeline/check-items',{ids,versions,selectionRevision:newer})).json(),{removed:[2]});
+  for (const invalid of [-1,0.8,null,'bad']) {
+    assert.equal((await send('timeline/check-items',{ids,versions,selectionRevision:invalid})).statusCode,400);
+    assert.equal((await put({...draft,selectionRevision:invalid})).statusCode,400);
+    assert.equal((await get('timeline/items?ids=1&selectionRevision='+invalid)).statusCode,400);
+  }
+});
+
+test('pick drafts require opt-in writes, preserve position and remove stale or private originals on resume', async t => {
+  const { db, data, send, get, lock, as, unlocked } = setup(t);
+  db.exec("UPDATE media SET indexed_file_revision='v1'");
+  const path = 'mobile/pick-draft';
+  const versions = Object.fromEntries(getMediaItemsByIds(db,[1,2,3,4],{},true).map(p=>[p.id,p.sourceVersion]));
+  const draft = {ids:[2,3,1,4],marks:'fk',preferred:3,versions,batchSize:20,batchStart:1,review:true};
+  const put = (value:unknown, revision:string|null = null) => send(path, { revision, draft:value });
+  assert.deepEqual(await data(path), {revision:null,removed:0});
+  for (const invalid of [
+    {ids:[1,2,3,1]}, {marks:'x'}, {marks:'sssss'}, {marks:'ft'}, {preferred:10}, {batchSize:10},
+    {batchStart:3}, {versions:{1:versions[1]}}, {filename:'name'}, {versions:{...versions, 2:'bad'}},
+  ]) assert.equal((await put({...draft,...invalid})).statusCode,400);
+  const result = await put({...draft,versions:{1:versions[1],2:versions[2],3:versions[3]}});
+  assert.equal(result.statusCode,200,result.body);
+  assert.deepEqual(result.json().draft,draft);
+  const previous = result.json().revision;
+  const header = await data(path + '?summary=1');
+  assert.deepEqual(header,{revision:previous, savedAt:result.json().savedAt,removed:0,summary:{count:4,viewed:2}});
+  assert.deepEqual((await data(path)).draft, draft);
+  assert.equal((await put(draft)).statusCode,409);
+  const next = await send(path,{draft,revision:previous,summary:true});
+  assert.equal(next.statusCode,200);
+  assert.deepEqual(next.json().summary,header.summary);
+  assert.equal(next.json().draft,undefined);
+  assert.notEqual(next.json().revision,previous);
+  assert.equal((await put(null,previous)).statusCode,409);
+  as(2);
+  assert.deepEqual(await data(path),{revision:null,removed:0});
+  assert.equal((await put(draft)).statusCode,409);
+  as(3);
+  assert.equal((await get(path)).statusCode,403);
+  assert.equal((await put(draft)).statusCode,403);
+  as(-1);
+  assert.equal((await get(path)).statusCode,401);
+  as(1);
+  lock();
+  unlocked.add(folderPrivacyKey(1,'private'));
+  db.exec("UPDATE media SET indexed_file_revision='v2' WHERE id=3");
+  assert.equal((await put(draft,next.json().revision)).statusCode,409);
+  const checked = await get(path);
+  assert.match(checked.headers['cache-control'] as string, /no-store/);
+  assert.deepEqual(checked.json().draft,{ids:[2,1],marks:'f',batchSize:20,batchStart:1,review:true,
+    versions:{1:versions[1],2:versions[2]}});
+  assert.equal(checked.json().removed,2);
+  db.exec("UPDATE media SET missing_since='now' WHERE id=2");
+  assert.equal((await data(path)).draft.batchStart,0);
+  assert.equal((await data(path)).draft.marks,'');
+  assert.equal((await put(null,next.json().revision)).statusCode,200);
+  assert.deepEqual(await data(path),{revision:null,removed:0});
+  assert.equal((await put({ids:[1],marks:'t',versions:{1:versions[1]},batchStart:0,batchSize:0,review:false})).statusCode,200);
+  db.exec('DELETE FROM users WHERE id=1');
+  assert.equal(db.prepare('SELECT count(*) n FROM pick_drafts').get()?.n,0);
+});
 
 test('family updates, authorized cover, reactions, pagination, removal and revocation', async t=>{
   const {send,get,data,as,db,lock}=setup(t);
@@ -171,7 +298,8 @@ test('mobile sync round-trips the full iOS adjustment payload and rejects out-of
 test('upgrading a populated mobile catalog keeps edits, playback positions, layout and Live Photo revisions', async t => {
   const {db, data} = setup(t);
   // Recreate the previous mobile_state shape in this test's in-memory catalog.
-  db.exec(`ALTER TABLE mobile_state DROP COLUMN source_revision;
+  db.exec(`DROP TRIGGER lumina_catalog_source_update;
+    ALTER TABLE mobile_state DROP COLUMN source_revision;
     ALTER TABLE mobile_state DROP COLUMN content_key;
     ALTER TABLE media DROP COLUMN source_epoch;
     UPDATE media SET indexed_file_revision='original-' || id;
@@ -188,6 +316,7 @@ test('upgrading a populated mobile catalog keeps edits, playback positions, layo
     .map(row => ({...row}));
   initSchema(db);
   initSchema(db);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='lumina_catalog_source_update'").get());
   const initial = await data('mobile/sync');
   assert.deepEqual(initial.changes, expected);
   assert.equal(initial.photos[0].contentKey, photo + ':' + motion);

@@ -324,6 +324,11 @@ export function initSchema(db: DatabaseSync): void {
         BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=OLD.user_id; END;
       CREATE TRIGGER IF NOT EXISTS family_vote_readonly AFTER UPDATE OF role ON family_roles WHEN NEW.role='read'
         BEGIN DELETE FROM family_votes WHERE album=OLD.album AND actor=OLD.user_id; END;
+      CREATE TABLE IF NOT EXISTS pick_drafts (
+        account INTEGER PRIMARY KEY, revision TEXT NOT NULL, saved_ms INTEGER NOT NULL, payload TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS pick_draft_account_removed AFTER DELETE ON users
+        BEGIN DELETE FROM pick_drafts WHERE account=OLD.id; END;
       CREATE TABLE IF NOT EXISTS mobile_state (
         revision INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL, kind TEXT NOT NULL,
         item INTEGER NOT NULL, payload TEXT NOT NULL, changed_ms INTEGER NOT NULL, UNIQUE(account,kind,item)
@@ -453,6 +458,8 @@ export function initSchema(db: DatabaseSync): void {
     db.exec('CREATE INDEX IF NOT EXISTS idx_ingest_copied_media ON ingest_copied_sources(media_id)');
     addColumn('folder_unlock_generations', 'epoch', 'TEXT');
     addColumn('users', 'session_epoch', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('pick_drafts', 'item_count', 'INTEGER');
+    addColumn('pick_drafts', 'seen_count', 'INTEGER');
     initCatalogRevisions(db);
     initShortSearchIndex(db);
   });

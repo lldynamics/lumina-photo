@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { clearMonthlySummaries, editPageVersion } from '../db/timelineQueries.js';
+import { clearMonthlySummaries, editPageVersion, validMediaVersions, visibleMediaVersions } from '../db/timelineQueries.js';
 import { compareDuplicateCandidates } from '../duplicateOrder.js';
 import { wallWindow } from '../db/wallWindow.js';
 import { parsePeriodKey } from '../dateEstimate.js';
@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { SkeletonReader } from '../db/skeletonReader.js';
 import { clearTimelineMatches } from '../db/timelineMatches.js';
-import { catalogRevision, type CatalogDomain } from '../db/catalogRevisions.js';
+import { catalogRevision, selectionRevision, type CatalogDomain } from '../db/catalogRevisions.js';
 import {
   buildScopedMediaFilter,
   getBucketPage,
@@ -114,7 +114,7 @@ export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
 
 const sendLockedFolderReply = (reply: FastifyReply, lock: { libraryId: number; folderPath: string }) =>
   reply.code(403).send({
-    error: '该文件夹已加密，请先输入密码解锁',
+    error: '该文件夹已上锁，请先输入密码解锁',
     folderLocked: true,
     lockedBy: { libraryId: lock.libraryId, folderPath: lock.folderPath },
   });
@@ -239,16 +239,24 @@ export function registerTimelineRoutes(
     },
   );
 
-  app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string; groupBy?: string } }>(
+  app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string; groupBy?: string; picking?: string } }>(
     '/api/timeline/selection',
     async (req, reply) => {
       const { filter, lock } = scopedFilter(req);
-      if (lock) return reply.code(403).send({ error: '该文件夹已加密，请先输入密码解锁', folderLocked: true });
+      if (lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
       const { firstBucket, lastBucket, groupBy } = req.query;
       const resolvedGroupBy = groupBy === 'day' ? 'day' : 'month';
       const valid = (value?: string): value is string =>
         typeof value === 'string' && (/^\d{4}-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?$/.test(value) || Boolean(parsePeriodKey(value)));
-      if (firstBucket === undefined && lastBucket === undefined) return getTimelineSelection(db, filter, undefined, resolvedGroupBy);
+      if (firstBucket === undefined && lastBucket === undefined) {
+        if (req.query.picking === '1') {
+          reply.header('Cache-Control', 'private, no-store');
+          // Read the watermark first so a concurrent replacement can only
+          // exclude an item, never bind the new original to the old scope.
+          return { selectionRevision: selectionRevision(db), ...getTimelineSelection(db, filter, undefined, resolvedGroupBy) };
+        }
+        return getTimelineSelection(db, filter, undefined, resolvedGroupBy);
+      }
       if (!valid(firstBucket) || !valid(lastBucket)) return reply.code(400).send({ error: '无效的时间线选择范围' });
       const range: [string, string] = [firstBucket, lastBucket];
       range.sort();
@@ -332,7 +340,7 @@ export function registerTimelineRoutes(
         payloadBuf = result ?? undefined;
         break;
       }
-      if (scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已加密，请先输入密码解锁', folderLocked: true });
+      if (scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
       etag = latest;
       payloadBuf = skeletonCache.get(etag);
     }
@@ -354,7 +362,22 @@ export function registerTimelineRoutes(
   });
 
   let identityReads = 0;
-  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string; editCheck?: string } }>('/api/timeline/items', async (req, reply) => {
+  // Stateless local-draft check. Only accept IDs and source revisions,
+  // never an account's decisions, progress, preferred item or search string.
+  app.post<{ Body: { ids: number[]; versions: Record<string, string>; selectionRevision?: number } }>(
+    '/api/timeline/check-items', { bodyLimit: 512 * 1024 }, async (req, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      const { ids, versions, selectionRevision: since } = req.body ?? {};
+      if (!validMediaVersions(ids, versions, 4096) || (since !== undefined && (!Number.isSafeInteger(since) || since < 0)) ||
+          Object.keys(req.body).some(k => !['ids','versions','selectionRevision'].includes(k))) {
+        return reply.code(400).send({ error: '请核对媒体编号和原件版本，每次最多核对 4096 项' });
+      }
+      const active = visibleMediaVersions(db, ids, getAllowedLibraryIds(req), versions, true, since);
+      return { removed: ids.filter(id => active[id] === undefined) };
+    },
+  );
+
+  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string; editCheck?: string; selectionRevision?: string } }>('/api/timeline/items', async (req, reply) => {
     const { filter, lock } = scopedFilter(req);
     reply.header('Cache-Control', 'private, no-cache');
     if (lock) return sendLockedFolderReply(reply, lock);
@@ -370,7 +393,12 @@ export function registerTimelineRoutes(
     if (verify && parsedIds.length !== 1) return reply.code(400).send({ error: '每次仅可核验一项原件' });
     // Only the inexpensive index lookup may return a cached key. An explicit
     // verification must read both originals and omit the key on any mismatch.
-    let items = getMediaItemsByIds(db, parsedIds, filter, req.query.contentKey === '1');
+    const stamp = req.query.selectionRevision;
+    if (stamp !== undefined && (typeof stamp !== 'string' || !/^\d+$/.test(stamp) || !Number.isSafeInteger(Number(stamp)))) {
+      return reply.code(400).send({ error: '请核对挑片范围' });
+    }
+    const includeKey = req.query.contentKey === '1';
+    let items = getMediaItemsByIds(db, parsedIds, filter, includeKey, includeKey, stamp === undefined ? undefined : Number(stamp));
     if (verify && items.length && !items[0].isMissing && !items[0].deletedAt) {
       if (identityReads >= 2) return reply.code(429).send({ error: '原件核验繁忙，请稍后重试' });
       const ctrl = new AbortController();

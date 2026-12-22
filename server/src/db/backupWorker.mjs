@@ -23,6 +23,7 @@ try {
     DELETE FROM import_receipts;
     DELETE FROM transfer_history;
     DELETE FROM mobile_state;
+    DELETE FROM pick_drafts;
     DELETE FROM family_albums;
     DELETE FROM folder_move_journal;
     DELETE FROM superseded_edits;

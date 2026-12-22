@@ -1,3 +1,4 @@
+import { registerPickDrafts } from './pickDrafts.js';
 import { statfs } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -61,6 +62,7 @@ function validate(change: Change): boolean {
 }
 
 export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, dataDir: string) {
+  registerPickDrafts(app, db, account);
   const scope = (req:FastifyRequest) => buildScopedMediaFilter(db,'m',getAllowedLibraryIds(req),
     {kind:'global', unlockedKeys:getUnlockedFolderKeys(req)});
   const items = (req:FastifyRequest, ids:number[]) => getMediaItemsByIds(db,ids,{
