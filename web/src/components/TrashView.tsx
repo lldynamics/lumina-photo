@@ -1,3 +1,4 @@
+import { TimelineEmptyState } from './TimelineEmptyState';
 import React from 'react';
 import { AlertTriangle, RotateCcw, Trash2 } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
@@ -66,7 +67,7 @@ export const TrashView: React.FC<{
         onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
         onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded}
         onContextMenuTile={onContextMenuTile} onTotalCountChange={onTotalCountChange}
-        emptyTitle="回收站是空的" emptySubtitle="误删的照片可以先在此处一键恢复"
+        emptyState={<TimelineEmptyState />}
         headerSlot={
           <div className="pt-4 pb-2">
             <div className="rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">

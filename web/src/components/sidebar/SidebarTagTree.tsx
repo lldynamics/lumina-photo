@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Pencil, Plus, Tag, Trash2 } from 'lucide-rea
 import { useCatalog } from '../../context/CatalogContext';
 import { useNavigation } from '../../context/NavigationContext';
 import type { TagItem } from '../../lib/types';
-import { SIDEBAR_ROW_ACTIONS_CLS, SidebarActionButton, SidebarInlineForm } from './SidebarInlineForm';
+import { SidebarMenu, SidebarActionButton, SidebarInlineForm } from './SidebarInlineForm';
 
 interface TagTreeNode {
   segment: string;
@@ -75,7 +75,7 @@ export const SidebarTagTree: React.FC = React.memo(() => {
           <div
             style={{ paddingLeft: `${8 + depth * 14}px` }}
             onClick={() => { nav.selectTag(node.fullPath); nav.setMobileMenuOpen(false); }}
-            className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs cursor-pointer transition-colors ${
+            className={`flex items-center gap-1 rounded-lg pl-2 pr-1 py-0.5 text-[13px] cursor-pointer transition-colors ${
               isSelected
                 ? 'bg-emerald-50 text-emerald-700 font-medium dark:bg-emerald-500/15 dark:text-emerald-300'
                 : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
@@ -92,17 +92,17 @@ export const SidebarTagTree: React.FC = React.memo(() => {
             <Tag className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
             <button type="button" className="truncate flex-1 text-left" aria-current={isSelected ? 'page' : undefined}>{node.segment}</button>
             {node.tag && node.tag.itemCount > 0 && (
-              <span className="text-[11px] text-zinc-400 tabular-nums mr-1">{node.tag.itemCount}</span>
+              <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums mr-1">{node.tag.itemCount}</span>
             )}
             {node.tag && canEdit && (
-              <div className={SIDEBAR_ROW_ACTIONS_CLS}>
+              <SidebarMenu name={node.fullPath}>
                 <SidebarActionButton title="编辑标签路径" onClick={() => { setRenamingTagId(node.tag!.id); setTagRenameDraft(node.tag!.path); }}>
                   <Pencil className="w-3 h-3" />
                 </SidebarActionButton>
                 <SidebarActionButton title="删除标签" tone="danger" onClick={() => void nav.deleteTag(node.tag!.id)}>
                   <Trash2 className="w-3 h-3" />
                 </SidebarActionButton>
-              </div>
+              </SidebarMenu>
             )}
           </div>
         )}

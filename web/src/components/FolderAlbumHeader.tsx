@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronRight, Download, EyeOff, Folder, FolderPlus, Layers, Lock, Share2, ShieldCheck, Unlock,
 } from 'lucide-react';
@@ -18,6 +18,18 @@ export const FolderAlbumHeader: React.FC = () => {
   const sel = useSelectionActions();
   const ov = useOverlay();
 
+  const inboxCard = useRef<HTMLDivElement>(null);
+  const showTriage = nav.section === 'inbox' && catalog.canEdit;
+  useEffect(() => {
+    const card = inboxCard.current;
+    if (!showTriage || !card || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(([entry]) => {
+      nav.setInboxHeaderHidden(!entry.isIntersecting && entry.boundingClientRect.bottom <= (entry.rootBounds?.top ?? 0));
+    }, { root: card.closest('[data-scroll-container]') });
+    observer.observe(card);
+    return () => { observer.disconnect(); nav.setInboxHeaderHidden(false); };
+  }, [showTriage, nav.setInboxHeaderHidden]);
+
   const [dropChildKey, setDropChildKey] = useState<string | null>(null);
   const [creatingChildInline, setCreatingChildInline] = useState(false);
   const [childInlineName, setChildInlineName] = useState('');
@@ -32,7 +44,7 @@ export const FolderAlbumHeader: React.FC = () => {
     setCreatingChildBusy(false);
   }, [activeFolderKey]);
 
-  if (nav.section === 'all' && !nav.debouncedSearch && catalog.memories.length > 0) {
+  if (nav.section === 'all' && !nav.hasFilters && catalog.memories.length > 0) {
     return (
       <MemoriesStrip
         memories={catalog.memories}
@@ -42,25 +54,17 @@ export const FolderAlbumHeader: React.FC = () => {
     );
   }
 
-  const inboxCount = catalog.stats?.inboxCount ?? 0;
-  if (nav.section === 'inbox' && catalog.canEdit && inboxCount > 0) {
+  if (showTriage) {
     return (
-      <div className="pt-4 pb-2">
-        <div className="rounded-2xl border border-blue-200/80 dark:border-blue-500/30 bg-gradient-to-r from-blue-50/90 to-indigo-50/70 dark:from-blue-950/35 dark:to-indigo-950/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0 space-y-0.5">
-            <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
-              <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span>还有 {inboxCount.toLocaleString()} 项新照片待整理</span>
-            </div>
-            <div className="text-[11px] text-zinc-600 dark:text-zinc-300">
-              开启单手卡片模式：右滑保留、上滑回收站、一键收藏或移入常用相册，支持随时撤销
-            </div>
+      <div ref={inboxCard} className="pt-3 pb-2">
+        <div className="rounded-2xl bg-zinc-100 dark:bg-zinc-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-sm font-medium flex items-center gap-1.5"><Layers className="size-4" />左滑待删 · 上滑收藏 · 右滑保留</div>
+            <p className="text-xs text-zinc-600 dark:text-zinc-300">待删只做标记，复核后才会移入回收站。</p>
           </div>
-          <button
-            type="button" onClick={() => ov.setTriageOpen(true)}
-            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-95 transition-all text-white text-xs font-semibold shadow-sm shrink-0"
-          >
-            开始快速挑片
+          <button type="button" onClick={() => ov.setTriageOpen(true)}
+            className="max-sm:w-full px-4 min-h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium">
+            {nav.totalCount ? '开始快速挑片（' + nav.totalCount.toLocaleString() + ' 项）' : '查看挑片进度'}
           </button>
         </div>
       </div>
@@ -119,7 +123,7 @@ export const FolderAlbumHeader: React.FC = () => {
                 type="button" onClick={() => ov.openFolderPrivacy(af.libraryId, af.folderPath)}
                 className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-600/50 text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 font-medium"
               >
-                加密设置
+                访问锁设置
               </button>
             )}
           </div>
@@ -168,7 +172,7 @@ export const FolderAlbumHeader: React.FC = () => {
           {catalog.isAdmin && (
             <button
               type="button" onClick={() => ov.openFolderPrivacy(af.libraryId, af.folderPath)}
-              title="设置此文件夹的独立加密密码，或将其从全部相册与搜索中排除"
+              title="管理相册访问锁与显示范围"
               className={`px-2.5 py-1.5 rounded-xl border flex items-center gap-1 transition-colors ${
                 activeLocked ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-300'
                   : activeExcluded ? 'border-zinc-300 bg-zinc-100 text-zinc-700 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-200'
@@ -178,7 +182,7 @@ export const FolderAlbumHeader: React.FC = () => {
               {activeLocked ? <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
                 : activeExcluded ? <EyeOff className="w-3.5 h-3.5 text-zinc-500" />
                 : <Lock className="w-3.5 h-3.5 text-amber-500" />}
-              隐私 / 加密
+              访问锁与显示范围
             </button>
           )}
           {catalog.canEdit && (
@@ -279,7 +283,7 @@ export const FolderAlbumHeader: React.FC = () => {
                   {sealed ? (
                     <div className="w-full h-full flex flex-col items-center justify-center gap-1 bg-zinc-900/90 text-amber-400">
                       <Lock className="w-7 h-7" />
-                      <span className="text-[10px] text-amber-300/90 font-medium">已加密</span>
+                      <span className="text-[10px] text-amber-300/90 font-medium">已上锁</span>
                     </div>
                   ) : c.coverMediaId ? (
                     <img src={mediaThumbSmUrl(c.coverMediaId)} alt={c.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />

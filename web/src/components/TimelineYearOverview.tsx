@@ -131,7 +131,7 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
                     title={`跳转到 ${m.label}（${m.count} 项）`}
                   >
                     <span>{m.shortLabel}</span>
-                    <span className="text-[10px] text-zinc-400 dark:text-zinc-500">{m.count}</span>
+                    <span className="text-xs text-zinc-600 dark:text-zinc-300">{m.count}</span>
                   </button>
                 ))}
               </div>

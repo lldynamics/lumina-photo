@@ -51,10 +51,10 @@ export const TimelineBucketHeader: React.FC<TimelineBucketHeaderProps> = React.m
         }
       >
         <div className="flex items-center gap-2.5">
-          <h2 className="text-sm sm:text-base font-semibold tracking-tight">
+          <h2 className="text-[15px] sm:text-[17px] font-semibold tracking-tight">
             {formatMonthLabel(bucket)}
           </h2>
-          <span className="text-xs text-zinc-400 tabular-nums">{count} 项</span>
+          <span className="text-[13px] text-zinc-600 dark:text-zinc-300 tabular-nums">{count} 项</span>
         </div>
 
         {showSelectButton && (
@@ -66,7 +66,7 @@ export const TimelineBucketHeader: React.FC<TimelineBucketHeaderProps> = React.m
                 ? 'opacity-100 bg-blue-50 text-blue-600 dark:bg-blue-500/20 dark:text-blue-300'
                 : selectionMode
                   ? 'opacity-100 bg-zinc-100/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-300'
-                  : 'opacity-0 group-hover:opacity-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
+                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
             }`}
           >
             {label}

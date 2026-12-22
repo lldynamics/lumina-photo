@@ -77,7 +77,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
         >
           <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
           <span className="whitespace-nowrap">{formatMonthLabel(activeBucket)}</span>
-          <span className="text-[11px] font-normal text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap">
+          <span className="text-xs font-normal text-zinc-600 dark:text-zinc-300 tabular-nums whitespace-nowrap">
             {activeCount} 项
           </span>
           <ChevronDown className={`w-3.5 h-3.5 text-zinc-400 transition-transform ${popoverOpen ? 'rotate-180' : ''}`} />
@@ -108,7 +108,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
         >
           <div className="flex items-center justify-between px-1">
             <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">快速跳转年月</span>
-            <span className="text-[11px] text-zinc-400 tabular-nums">{quickJumpYears.length} 个年份分组</span>
+            <span className="text-xs text-zinc-600 dark:text-zinc-300 tabular-nums">{quickJumpYears.length} 个年份分组</span>
           </div>
 
           <div className="space-y-2.5">
@@ -122,7 +122,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
                   >
                     {yg.label}
                   </button>
-                  <span className="text-[10px] text-zinc-400 tabular-nums">{yg.totalCount.toLocaleString()} 项</span>
+                  <span className="text-xs text-zinc-600 dark:text-zinc-300 tabular-nums">{yg.totalCount.toLocaleString()} 项</span>
                 </div>
                 <div className="grid grid-cols-4 gap-1">
                   {yg.months.map((m) => {
@@ -139,7 +139,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
                         }`}
                       >
                         <span className="truncate max-w-full">{m.shortLabel}</span>
-                        <span className={`text-[10px] tabular-nums ${isCurrent ? 'text-blue-100' : 'text-zinc-400 dark:text-zinc-500'}`}>
+                        <span className={`text-xs tabular-nums ${isCurrent ? 'text-white' : 'text-zinc-600 dark:text-zinc-300'}`}>
                           {m.count}
                         </span>
                       </button>

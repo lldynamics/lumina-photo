@@ -5,7 +5,8 @@ import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelectionActions } from '../../context/SelectionContext';
 import type { AlbumNode } from '../../lib/types';
-import { SIDEBAR_ROW_ACTIONS_CLS, SidebarActionButton, SidebarInlineForm } from './SidebarInlineForm';
+import { PinAction } from './SidebarPins';
+import { SidebarMenu, SidebarActionButton, SidebarInlineForm } from './SidebarInlineForm';
 
 export const SidebarVirtualAlbums: React.FC = React.memo(() => {
   const { albums, canEdit, canShareAlbum, createAlbum, renameAlbum } = useCatalog();
@@ -80,7 +81,7 @@ export const SidebarVirtualAlbums: React.FC = React.memo(() => {
             onDrop={(e) => void handleDrop(e, node.id)}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
             onClick={() => { nav.selectAlbum(node.id); nav.setMobileMenuOpen(false); }}
-            className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs cursor-pointer transition-colors ${
+            className={`flex items-center gap-1 rounded-lg pl-2 pr-1 py-0.5 text-[13px] cursor-pointer transition-colors ${
               dragOverKey === dropKey
                 ? 'bg-indigo-100 ring-2 ring-indigo-500 text-indigo-800 dark:bg-indigo-500/30 dark:text-indigo-200'
                 : isSelected
@@ -98,9 +99,10 @@ export const SidebarVirtualAlbums: React.FC = React.memo(() => {
             </button>
             <Album className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
             <button type="button" className="truncate flex-1 text-left" aria-current={isSelected ? 'page' : undefined}>{node.name}</button>
-            <span className="text-[11px] text-zinc-400 tabular-nums mr-0.5">{node.itemCount}</span>
-            {canEdit && (
-              <div className={SIDEBAR_ROW_ACTIONS_CLS}>
+            <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums mr-0.5">{node.itemCount}</span>
+            <SidebarMenu name={node.name}>
+              <PinAction identity={`album:${node.id}`} />
+              {canEdit && (<>
                 <SidebarActionButton title="新建子精选集" onClick={() => { setCreatingParent(node.id); setNewName(''); }}>
                   <Plus className="w-3 h-3" />
                 </SidebarActionButton>
@@ -115,8 +117,8 @@ export const SidebarVirtualAlbums: React.FC = React.memo(() => {
                 <SidebarActionButton title="删除精选集（不删任何照片）" tone="danger" onClick={() => void nav.deleteAlbum(node.id)}>
                   <Trash2 className="w-3 h-3" />
                 </SidebarActionButton>
-              </div>
-            )}
+              </>)}
+            </SidebarMenu>
           </div>
         )}
         {creatingParent === node.id && (

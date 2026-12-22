@@ -1,5 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Sparkles } from 'lucide-react';
+import { useCatalog } from '../context/CatalogContext';
+import { useResource } from '../hooks/useResource';
+import { findAlbumById, flattenFolderTrees, formatFolderKey } from '../lib/folderTree';
+import { inheritedScope, ruleLabels, ruleScope } from '../lib/smartRules';
 import { useAsyncAction } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import type { MediaFilterParams, MediaType, SmartAlbum, TagItem } from '../lib/types';
@@ -21,6 +25,16 @@ export const SmartAlbumModal: React.FC<{
   onClose: () => void;
   onSaved: (smartAlbums: SmartAlbum[], createdId?: number) => void;
 }> = ({ open, editing, initialFilter, tags, onClose, onSaved }) => {
+  const catalog = useCatalog();
+  const seed = editing?.filter ?? initialFilter;
+  const originalScope = inheritedScope(seed);
+  const hasScope = Object.keys(originalScope).length > 0;
+  const restricted = catalog.authStatus?.currentUser?.allowedLibraryIds;
+  const initialScope = hasScope ? 'current' : restricted ? (restricted.length === 1 ? `library:${restricted[0]}` : '') : 'all';
+  const [scope, setScope] = useState(initialScope);
+  const [includeSubfolders, setIncludeSubfolders] = useState(seed?.includeSubfolders ?? true);
+  const [maxSizeMb, setMaxSizeMb] = useState('');
+  const folders = useMemo(() => flattenFolderTrees(catalog.folderTrees).filter(f => !f.isLockedSealed), [catalog.folderTrees]);
   const [name, setName] = useState('');
   const [icon, setIcon] = useState('sparkles');
   const [mediaType, setMediaType] = useState<MediaType | ''>('');
@@ -41,6 +55,9 @@ export const SmartAlbumModal: React.FC<{
   useEffect(() => {
     if (!open) return;
     const f = editing?.filter ?? initialFilter ?? {};
+    setScope(initialScope);
+    setIncludeSubfolders(f.folderPath !== undefined ? Boolean(f.includeSubfolders) : true);
+    setMaxSizeMb(f.maxFileSizeBytes ? String(f.maxFileSizeBytes / 1048576) : '');
     setName(editing?.name ?? ''); setIcon(editing?.icon ?? 'sparkles');
     setMediaType(f.mediaType ?? ''); setFavoriteOnly(Boolean(f.favoriteOnly));
     setMinRating(f.minRating ?? 0); setScreenshotsOnly(Boolean(f.screenshotsOnly));
@@ -53,29 +70,10 @@ export const SmartAlbumModal: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editing, initialFilter]);
 
-  if (!open) return null;
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanName = name.trim();
-    if (!cleanName) return act.setError('请输入智能相册名称');
-    if (dateFrom.trim() && dateTo.trim() && dateFrom.trim() > dateTo.trim()) return act.setError('起始日期不能晚于结束日期');
-
-    const seed = editing?.filter ?? initialFilter;
-    const filter: MediaFilterParams = {};
-    if (seed?.matchNone) filter.matchNone = true;
-    if (seed?.personId) filter.personId = seed.personId;
-    if (seed?.inboxOnly) filter.inboxOnly = true;
-    if (seed?.maxFileSizeBytes) filter.maxFileSizeBytes = seed.maxFileSizeBytes;
-    if (seed?.libraryId !== undefined) filter.libraryId = seed.libraryId;
-    if (seed?.folderPath !== undefined) {
-      filter.folderPath = seed.folderPath;
-      if (seed.includeSubfolders !== undefined) filter.includeSubfolders = seed.includeSubfolders;
-    }
-    if (seed?.albumId !== undefined) {
-      filter.albumId = seed.albumId;
-      if (seed.includeSubAlbums !== undefined) filter.includeSubAlbums = seed.includeSubAlbums;
-    }
+  const buildRule = () => {
+    const filter = ruleScope(scope, seed, includeSubfolders);
+    const max = Number(maxSizeMb);
+    if (Number.isFinite(max) && max > 0) filter.maxFileSizeBytes = Math.round(max * 1048576);
     if (mediaType === 'photo' || mediaType === 'video') filter.mediaType = mediaType;
     if (favoriteOnly) filter.favoriteOnly = true;
     if (minRating > 0) filter.minRating = minRating;
@@ -92,7 +90,35 @@ export const SmartAlbumModal: React.FC<{
     if (location.trim()) filter.location = location.trim();
     if (search.trim()) filter.search = search.trim();
 
-    if (Object.keys(filter).length === 0) return act.setError('请至少设置一项筛选条件（如星级、类型、时间窗口、标签或关键词）');
+    return filter;
+  };
+
+  const filter = buildRule();
+  const libraryName = catalog.libraries.find(lib => lib.id === filter.libraryId)?.name;
+  const albumName = filter.albumId && findAlbumById(catalog.albums, filter.albumId)?.name;
+  const summary = ruleLabels(filter, libraryName, albumName || undefined);
+  if (scope === 'all') summary.unshift('全部可访问图库');
+  const missingLibrary = filter.libraryId !== undefined && (!libraryName || (restricted && !restricted.includes(filter.libraryId)));
+  const invalid = !scope || (restricted && filter.libraryId === undefined) ? '请指定已授权的图库'
+    : filter.matchNone || missingLibrary ? '当前范围不可用或条件冲突，请明确选择新的查找范围'
+    : dateFrom && dateTo && dateFrom > dateTo ? '起始日期不能晚于结束日期'
+    : Number(maxSizeMb) > 0 && Number(minSizeMb) > Number(maxSizeMb) ? '最小体积不能超过最大体积'
+    : !Object.keys(filter).length ? '请至少选择一个范围或筛选条件' : '';
+  const key = open && !invalid ? JSON.stringify([filter, catalog.privacyRefreshNonce, catalog.authScope]) : null;
+  const preview = useResource(key, async signal => {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(resolve, 280);
+      signal.addEventListener('abort', () => { window.clearTimeout(timer); reject(signal.reason); }, { once: true });
+    });
+    return (await api.getTimelineBuckets(filter, signal)).totalCount;
+  });
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = name.trim();
+    if (!cleanName) return act.setError('请输入智能相册名称');
+    if (invalid || preview.loading || preview.error || preview.data === undefined) return;
 
     const ok = await act.run(async () => {
       if (editing) {
@@ -120,10 +146,39 @@ export const SmartAlbumModal: React.FC<{
       subtitle="设定筛选条件后，新导入的照片符合规则会自动归入其中"
       icon={<Sparkles className="w-5 h-5 text-indigo-500" />} maxWidthClass="max-w-lg"
     >
-      <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs max-h-[78vh] overflow-y-auto">
+      <form onSubmit={handleSubmit} className="px-5 pb-5 space-y-4 text-sm min-h-0 overflow-y-auto">
+        <div aria-live="polite" className="sticky top-0 z-10 bg-white dark:bg-zinc-900 py-3 border-b border-zinc-200 dark:border-zinc-800 space-y-1">
+          <p className="text-sm font-medium break-words max-h-24 overflow-y-auto">
+            {summary.join(' · ')}
+          </p>
+          {preview.error
+            ? <div className="text-rose-600 dark:text-rose-300 text-xs">{preview.error} <button type="button" onClick={preview.reload} className="underline">重试</button></div>
+            : <p className="text-xs text-zinc-600 dark:text-zinc-300">{invalid || (preview.loading ? '正在计算匹配数…' : `当前匹配 ${preview.data?.toLocaleString()} 项`)}</p>}
+        </div>
+        <Field label="查找范围">
+          <select value={scope} onChange={e => {
+            const next = e.target.value;
+            setScope(next);
+            setIncludeSubfolders(next === 'current' ? Boolean(seed?.includeSubfolders) : true);
+          }} className={INPUT_CLS}>
+            {!scope && <option value="" disabled>请选择图库</option>}
+            {hasScope && <option value="current">沿用当前范围 · {ruleLabels(scope === 'current' ? ruleScope('current', seed, includeSubfolders) : originalScope, catalog.libraries.find(lib => lib.id === seed?.libraryId)?.name).join(' · ')}</option>}
+            {!restricted && <option value="all">全部可访问图库</option>}
+            {catalog.libraries.map(lib => <option key={lib.id} value={`library:${lib.id}`}>图库 · {lib.name}</option>)}
+            <optgroup label="指定照片目录">
+              {folders.map(f => <option key={formatFolderKey(f.libraryId, f.folderPath)} value={formatFolderKey(f.libraryId, f.folderPath)}>{f.libraryName} / {f.folderPath || '根目录'}</option>)}
+            </optgroup>
+          </select>
+        </Field>
+        {filter.folderPath !== undefined && <label className="flex items-center gap-2">
+          <input type="checkbox" checked={includeSubfolders} onChange={e => setIncludeSubfolders(e.target.checked)} />包含子相册
+        </label>}
+        <Field label="关键词（可选）">
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="文件名、目录、备注或识别出的文字" className={INPUT_CLS} />
+        </Field>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <Field label="智能相册名称" className="sm:col-span-2">
-            <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="如：近一年 5 星精选、待修 RAW..." className={INPUT_CLS} />
+            <input autoFocus maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="如：近一年 5 星精选、待修 RAW..." className={INPUT_CLS} />
           </Field>
           <Field label="图标分类">
             <select value={icon} onChange={(e) => setIcon(e.target.value)} className={INPUT_CLS}>
@@ -143,6 +198,8 @@ export const SmartAlbumModal: React.FC<{
           <Field label="最低评分">
             <select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} className={INPUT_CLS}>
               <option value={0}>不限星级</option>
+              <option value={1}>1 星及以上</option>
+              <option value={2}>2 星及以上</option>
               <option value={3}>3 星及以上</option>
               <option value={4}>4 星及以上</option>
               <option value={5}>仅 5 星</option>
@@ -159,13 +216,19 @@ export const SmartAlbumModal: React.FC<{
           ))}
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
+        <details className="space-y-3">
+          <summary className="cursor-pointer py-2 font-medium">更多条件 · 体积、日期、标签和地点</summary>
+          <div className="grid grid-cols-2 gap-3">
           <Field label="最小文件体积 (MB，可选)">
             <input type="number" min={0} step="any" value={minSizeMb} onChange={(e) => setMinSizeMb(e.target.value)} placeholder="例如 100 表示 ≥100MB" className={INPUT_CLS} />
           </Field>
-          <Field label="最近天数窗口">
+          <Field label="最大文件体积 (MB，可选)">
+            <input type="number" min={0} step="any" value={maxSizeMb} onChange={e => setMaxSizeMb(e.target.value)} placeholder="不限" className={INPUT_CLS} />
+          </Field>
+          <Field label="最近天数窗口" className="col-span-2">
             <select value={recentDays} onChange={(e) => setRecentDays(e.target.value)} className={INPUT_CLS}>
               <option value="">不限时间</option>
+              {recentDays && ![7, 30, 90, 365].includes(Number(recentDays)) && <option value={recentDays}>近 {recentDays} 天</option>}
               <option value="7">近 7 天</option>
               <option value="30">近 30 天</option>
               <option value="90">近 90 天</option>
@@ -187,6 +250,7 @@ export const SmartAlbumModal: React.FC<{
           <Field label="包含标签 (可选)">
             <select value={tagPath} onChange={(e) => setTagPath(e.target.value)} className={INPUT_CLS}>
               <option value="">不限标签</option>
+              {tagPath && !tags.some(t => t.path === tagPath) && <option value={tagPath}>#{tagPath}（原规则）</option>}
               {tags.map((t) => <option key={t.id} value={t.path}>#{t.path}</option>)}
             </select>
           </Field>
@@ -195,15 +259,13 @@ export const SmartAlbumModal: React.FC<{
           </Field>
         </div>
 
-        <Field label="关键词 (可选)">
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="匹配文件名、相机型号、目录或备注..." className={INPUT_CLS} />
-        </Field>
+        </details>
 
         <Notice tone="error">{act.error}</Notice>
 
         <div className="flex items-center justify-end gap-2 pt-2">
           <button type="button" disabled={act.busy} onClick={onClose} className={BTN_SECONDARY}>取消</button>
-          <button type="submit" disabled={act.busy} className="px-4 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+          <button type="submit" disabled={act.busy || !!invalid || preview.loading || !!preview.error || preview.data === undefined} className="px-4 py-2 rounded-xl font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
             {act.busy ? '保存中...' : editing ? '保存规则' : '创建智能相册'}
           </button>
         </div>

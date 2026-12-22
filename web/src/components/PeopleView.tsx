@@ -9,6 +9,7 @@ import { FaceCorrectionModal } from './FaceCorrectionModal';
 import { faceThumbUrl } from '../lib/format';
 import type { AiStatusResponse, GridDensity, MediaFilterParams, MediaItem, PersonSummary } from '../lib/types';
 import { EmptyState, Notice } from './shared/ui';
+import { TimelineEmptyState } from './TimelineEmptyState';
 import { VirtualTimeline, type TimelineInlineMutation, type VirtualTimelineProps } from './VirtualTimeline';
 
 export const PeopleView: React.FC<{
@@ -180,6 +181,7 @@ export const PeopleView: React.FC<{
         )}
 
         <VirtualTimeline
+          emptyState={<TimelineEmptyState />}
           filter={{ ...baseFilter, personId: activePersonId }} density={density} reloadToken={reloadToken}
           inlineMutation={inlineMutation} selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}

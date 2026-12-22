@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ExportTarget } from '../components/ExportModal';
 import { useSemanticSearch, type SemanticSearchTarget } from '../hooks/useSemanticSearch';
 import { api } from '../lib/api';
@@ -83,6 +83,10 @@ function remapCurrentFolder(cur: NavDestination, fromId: number, from: string, t
 
 function useNavigationController() {
   const catalog = useCatalog();
+  const [sidebarCompact, setSidebarCompact] = useState(() => {
+    try { return localStorage.getItem('lumina.sidebar.compact') === '1'; } catch { return false; }
+  });
+  const [immersive, setImmersive] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [nav, setNav] = useState<NavDestination>(() => readInitialNavFromHistory(catalog.authScope));
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
@@ -93,7 +97,8 @@ function useNavigationController() {
   const [minRating, setMinRating] = useState(0);
   const [screenshotsOnly, setScreenshotsOnly] = useState(false);
   const [density, setDensity] = useState<GridDensity>('standard');
-  const [totalCount, setTotalCount] = useState(0);
+  const [result, setResult] = useState({ key: '', count: 0 });
+  const [inboxHeaderHidden, setInboxHeaderHidden] = useState(false);
   const [mapPhotosVisible, setMapPhotosVisible] = useState(false);
   const [scrollToTopToken, setScrollToTopToken] = useState(0);
 
@@ -103,6 +108,13 @@ function useNavigationController() {
   }, [searchInput]);
 
   const semantic = useSemanticSearch();
+  useEffect(() => {
+    try { localStorage.setItem('lumina.sidebar.compact', sidebarCompact ? '1' : '0'); } catch { /* optional */ }
+  }, [sidebarCompact]);
+  useEffect(() => {
+    setImmersive(false);
+    if (nav.section !== 'semantic') setSearchMode('keyword');
+  }, [nav.section]);
 
   const activeNavEntryIdRef = useRef(1);
   const savedAnchorsByEntryRef = useRef<Map<number, ViewportAnchor>>(new Map());
@@ -121,16 +133,31 @@ function useNavigationController() {
       setNav({ ...INITIAL_NAV, section, ...patch });
     };
 
+    const clearFilters = () => {
+      setSearchInput('');
+      setDebouncedSearch('');
+      setMediaTypeFilter(undefined);
+      setMinRating(0);
+      setScreenshotsOnly(false);
+    };
+
     const runSemanticSearch = (target: SemanticSearchTarget) => {
       setNav((prev) => ({ ...prev, section: 'semantic' }));
       setSearchMode('semantic');
-      setTotalCount(0);
+      setResult({ key: '', count: 0 });
       return latestRef.current.semantic.run(target);
     };
 
     const selectSmartAlbum = (id: number) => navigate('smartAlbum', { activeSmartAlbumId: id });
 
     return {
+      clearFilters,
+      searchAll: (query: string) => {
+        setSearchMode('keyword');
+        setSearchInput(query);
+        setDebouncedSearch(query.trim());
+        navigate('all');
+      },
       setSection: (section: NavSection) => {
         if (section !== 'semantic') latestRef.current.semantic.reset();
         setNav((prev) => ({ ...prev, section }));
@@ -216,8 +243,7 @@ function useNavigationController() {
         latestRef.current.semantic.reset();
         if (fullReset) {
           setNav(INITIAL_NAV);
-          setSearchInput('');
-          setDebouncedSearch('');
+          clearFilters();
           setSearchMode('keyword');
         }
       },
@@ -293,7 +319,11 @@ function useNavigationController() {
       saveSmartAlbumResult: (list: SmartAlbum[], createdId?: number) => {
         const { catalog: cat } = latestRef.current;
         cat.setSmartAlbums(list);
-        if (createdId) selectSmartAlbum(createdId);
+        if (createdId) {
+          // The new rule already contains the search and toolbar conditions.
+          if (latestRef.current.nav.activeSmartAlbumId !== createdId) clearFilters();
+          selectSmartAlbum(createdId);
+        }
         cat.refreshCatalog('timeline', { timeline: !createdId, updated: ['smartAlbums'] });
         cat.showToast('已保存智能相册规则');
       },
@@ -336,6 +366,19 @@ function useNavigationController() {
     return f;
   }, [mediaTypeFilter, minRating, screenshotsOnly, debouncedSearch, searchMode, nav, includeSubfolders, activeSmartAlbum]);
 
+  // Do not expose a previous view's count during a filter change or reload.
+  const countKey = JSON.stringify([nav.section, baseFilter, catalog.reloadToken, catalog.privacyRefreshNonce]);
+  const setTotalCount = useCallback((next: React.SetStateAction<number>) => {
+    setResult(prev => {
+      if (typeof next === 'function' && prev.key !== countKey) return prev;
+      const count = typeof next === 'function' ? next(prev.count) : next;
+      return prev.key === countKey && prev.count === count ? prev : { key: countKey, count };
+    });
+  }, [countKey]);
+  const countReady = result.key === countKey && (searchMode !== 'keyword' || searchInput.trim() === debouncedSearch);
+  const totalCount = countReady ? result.count : 0;
+  const hasFilters = Boolean(mediaTypeFilter || minRating || screenshotsOnly || (searchMode === 'keyword' && debouncedSearch));
+
   const currentFolderInfo = useMemo(
     () => nav.section === 'folderAlbum' && nav.activeFolder
       ? findFolderNode(catalog.folderTrees, nav.activeFolder.libraryId, nav.activeFolder.folderPath)
@@ -350,7 +393,7 @@ function useNavigationController() {
 
   const sectionTitle = useMemo(() => {
     switch (nav.section) {
-      case 'inbox': return '待整理收件箱';
+      case 'inbox': return '待整理';
       case 'favorites': return '我的收藏';
       case 'folderAlbum':
         if (!nav.activeFolder) return '相册目录';
@@ -406,8 +449,8 @@ function useNavigationController() {
     !['trash', 'duplicates', 'map', 'storage', 'people', 'semantic', 'family', 'insights'].includes(nav.section);
 
   return useMemo(() => ({
-    ...nav, ...actions,
-    mobileMenuOpen, setMobileMenuOpen, includeSubfolders,
+    ...nav, ...actions, countReady, hasFilters, inboxHeaderHidden, setInboxHeaderHidden,
+    mobileMenuOpen, setMobileMenuOpen, includeSubfolders, sidebarCompact, setSidebarCompact, immersive, setImmersive,
     searchInput, setSearchInput, debouncedSearch, searchMode, setSearchMode,
     mediaTypeFilter, setMediaTypeFilter, minRating, setMinRating,
     screenshotsOnly, setScreenshotsOnly, density, setDensity, setTotalCount, mapPhotosVisible, scrollToTopToken,
@@ -421,7 +464,7 @@ function useNavigationController() {
     currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   }), [
-    nav, actions, mobileMenuOpen, includeSubfolders, searchInput, debouncedSearch, searchMode,
+    nav, actions, setTotalCount, countReady, hasFilters, inboxHeaderHidden, mobileMenuOpen, sidebarCompact, immersive, includeSubfolders, searchInput, debouncedSearch, searchMode,
     mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, scrollToTopToken, semantic, restoredAnchor,
     activeSmartAlbum, baseFilter, currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,

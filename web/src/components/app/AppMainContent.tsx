@@ -9,6 +9,7 @@ import type { MediaItem } from '../../lib/types';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { FolderAlbumHeader } from '../FolderAlbumHeader';
 import { LockedFolderGate } from '../LockedFolderGate';
+import { TimelineEmptyState } from '../TimelineEmptyState';
 import { VirtualTimeline } from '../VirtualTimeline';
 
 export type { ActiveFolderLockState } from '../../context/NavigationContext';
@@ -32,6 +33,7 @@ export const AppMainContent: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
   const { selectedIds, mobileSelectMode, inlineMutation } = useSelection();
+  const selectingInbox = nav.section === 'inbox' && (mobileSelectMode || selectedIds.size > 0);
   const sel = useSelectionActions();
   const ov = useOverlay();
   const scope = JSON.stringify([catalog.authStatus?.currentUser, catalog.privacyRefreshNonce]);
@@ -79,7 +81,7 @@ export const AppMainContent: React.FC = () => {
             <>
               <h2 className="text-xl font-bold">欢迎使用「自己用的一个相册」</h2>
               <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-2 max-w-md leading-relaxed">
-                选择电脑或外接硬盘里的照片文件夹后，左侧会自动按真实文件夹建立树状相册；导入自动查重、拖拽或按钮移动照片直接同步硬盘目录，也支持跨目录虚拟精选集与一键打包导出。
+                选择电脑、外接硬盘或 NAS 上已有的照片目录。相册会扫描原位置，建立索引和缩略图，不复制照片。
               </p>
               <button
                 type="button"
@@ -87,8 +89,9 @@ export const AppMainContent: React.FC = () => {
                 className="mt-6 px-6 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium shadow-md flex items-center gap-2 transition-colors"
               >
                 <FolderPlus className="w-4 h-4" />
-                添加第一个本地照片文件夹
+                添加已有照片目录
               </button>
+              <p className="mt-4 text-xs text-zinc-600 dark:text-zinc-400">添加目录后，就能把手机或电脑上的新照片复制到图库。</p>
             </>
           ) : (
             <>
@@ -187,14 +190,8 @@ export const AppMainContent: React.FC = () => {
           onAnchorChange={nav.handleTimelineAnchorChange} revealMedia={ov.revealMedia}
           granularity={catalog.preferences.timelineGranularity} onGranularityChange={nav.handleGranularityChange}
           onFolderLocked={handleFolderLocked}
-          headerSlot={<FolderAlbumHeader />}
-          emptyTitle={nav.section === 'inbox' ? '太棒了！待整理收件箱已清空'
-            : nav.section === 'folderAlbum' ? '此相册文件夹暂无直属照片'
-            : nav.section === 'album' ? '此虚拟精选集暂无照片' : '当前视图暂无照片或视频'}
-          emptySubtitle={nav.section === 'inbox' ? '所有照片均已归入精选集、贴标签或打分收藏'
-            : nav.section === 'folderAlbum' ? '可直接把照片拖拽到左侧此文件夹，或点击「导入照片(查重)」导入到这里'
-            : nav.section === 'album' ? '可在浏览照片时直接拖拽照片到左侧此精选集，或选中后点击顶部「精选集」'
-            : '尝试清空搜索框或切换筛选条件'}
+          headerSlot={nav.immersive || selectingInbox ? null : <FolderAlbumHeader />}
+          emptyState={<TimelineEmptyState />}
         />
       )}
     </ErrorBoundary>

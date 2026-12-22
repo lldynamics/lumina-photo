@@ -1,5 +1,6 @@
-import React from 'react';
-import { X } from 'lucide-react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { Ellipsis, X } from 'lucide-react';
+import { useModalFocus } from '../../hooks/useModalFocus';
 
 const ACCENT_BORDER_CLASS: Record<'blue' | 'indigo' | 'emerald', string> = {
   blue: 'border-blue-400',
@@ -19,13 +20,67 @@ interface SidebarInlineFormProps {
   style?: React.CSSProperties;
 }
 
-export const SIDEBAR_ROW_ACTIONS_CLS =
-  'flex items-center gap-0.5 shrink-0 w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100';
+const CloseMenu = React.createContext<() => void>(() => {});
+
+export const SidebarMenu: React.FC<{ name: string; children: React.ReactNode }> = ({ name, children }) => {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = () => setOpen(false);
+  const panel = useModalFocus(open, close);
+  useLayoutEffect(() => {
+    const target = trigger.current;
+    const menu = panel.current;
+    if (!open || !target || !menu) return;
+    const bounds = target.getBoundingClientRect();
+    const padding = 8;
+    const left = Math.min(bounds.right, window.innerWidth - menu.offsetWidth - padding);
+    const top = bounds.bottom + menu.offsetHeight + padding <= window.innerHeight
+      ? bounds.bottom : Math.max(padding, bounds.top - menu.offsetHeight);
+    menu.style.top = `${top}px`;
+    menu.style.left = `${Math.max(padding, left)}px`;
+    const outside = (e: Event) => {
+      if (e.target instanceof Node && (menu.contains(e.target) || target.contains(e.target))) return;
+      setOpen(false);
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('scroll', outside, true);
+    window.addEventListener('resize', outside);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('scroll', outside, true);
+      window.removeEventListener('resize', outside);
+    };
+  }, [open, panel]);
+  return (
+    <div className="shrink-0" onClick={e => e.stopPropagation()} onContextMenu={e => e.stopPropagation()}>
+      <button ref={trigger} type="button" title={`${name} · 更多操作`} aria-label={`${name} · 更多操作`}
+        aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}
+        className="size-8 [@media(hover:none)]:size-10 grid place-items-center rounded-lg text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700 focus-visible:ring-2 focus-visible:ring-blue-500">
+        <Ellipsis className="size-4" />
+      </button>
+      {open && <div ref={panel} role="dialog" tabIndex={-1} aria-label={`${name}的操作`}
+        className="fixed z-[65] max-h-[calc(100dvh-1rem)] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain p-1.5 rounded-2xl bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100 font-normal shadow-xl border border-zinc-200 dark:border-zinc-700"
+        onKeyDown={e => {
+          if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const buttons = Array.from(e.currentTarget.querySelectorAll('button:not([disabled])')) as HTMLButtonElement[];
+          const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+          const next = e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1
+            : (index + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+          buttons[next]?.focus();
+        }}>
+        <div className="text-xs px-3 py-2 truncate text-zinc-600 dark:text-zinc-400" title={name}>{name}</div>
+        <CloseMenu.Provider value={close}>{children}</CloseMenu.Provider>
+      </div>}
+    </div>
+  );
+};
 
 const ACTION_TONE_CLS = {
-  default: 'hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500',
-  danger: 'hover:bg-red-100 dark:hover:bg-red-900/40 text-zinc-400 hover:text-red-500',
-  amber: 'hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-600 dark:text-amber-400',
+  default: 'hover:bg-zinc-100 dark:hover:bg-zinc-800',
+  danger: 'mt-1 border-t border-zinc-200 dark:border-zinc-700 hover:bg-rose-50 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300',
+  amber: 'hover:bg-amber-50 dark:hover:bg-amber-900/40 text-amber-800 dark:text-amber-300',
 } as const;
 
 export const SidebarActionButton: React.FC<{
@@ -33,19 +88,15 @@ export const SidebarActionButton: React.FC<{
   onClick: () => void;
   tone?: keyof typeof ACTION_TONE_CLS;
   children: React.ReactNode;
-}> = ({ title, onClick, tone = 'default', children }) => (
-  <button
-    type="button"
-    title={title}
-    onClick={(e) => {
-      e.stopPropagation();
-      onClick();
-    }}
-    className={`p-0.5 rounded ${ACTION_TONE_CLS[tone]}`}
-  >
-    {children}
-  </button>
-);
+}> = ({ title, onClick, tone = 'default', children }) => {
+  const close = React.useContext(CloseMenu);
+  return (
+    <button type="button" onClick={() => { close(); onClick(); }}
+      className={`w-full min-h-10 [@media(hover:none)]:min-h-11 rounded-lg px-3 flex items-center gap-2.5 text-left text-sm [&_svg]:size-4 [&_svg]:shrink-0 ${ACTION_TONE_CLS[tone]}`}>
+      {children}{title}
+    </button>
+  );
+};
 
 export const SidebarInlineForm: React.FC<SidebarInlineFormProps> = ({
   value,

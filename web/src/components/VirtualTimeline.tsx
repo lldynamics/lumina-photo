@@ -103,6 +103,7 @@ export interface VirtualTimelineProps {
   revealMedia?: TimelineRevealRequest | null;
   granularity?: TimelineGranularity;
   onGranularityChange?: (granularity: TimelineGranularity) => void;
+  emptyState?: React.ReactNode;
   emptyTitle?: string;
   emptySubtitle?: string;
   headerSlot?: React.ReactNode;
@@ -196,6 +197,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   revealMedia,
   granularity: granularityProp,
   onGranularityChange,
+  emptyState,
   emptyTitle = '暂无照片或视频',
   emptySubtitle = '请添加本地照片目录，或尝试更换筛选条件',
   headerSlot,
@@ -1461,8 +1463,10 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             <div className="w-16 h-16 rounded-2xl bg-zinc-100 dark:bg-zinc-800/80 flex items-center justify-center mb-4">
               <Film className="w-7 h-7 text-zinc-400" />
             </div>
-            <div className="text-base font-medium text-zinc-700 dark:text-zinc-200">{emptyTitle}</div>
-            <div className="text-xs mt-1.5 max-w-sm">{emptySubtitle}</div>
+            {emptyState ?? <>
+              <div className="text-base font-medium text-zinc-700 dark:text-zinc-200">{emptyTitle}</div>
+              <div className="text-sm mt-1.5 max-w-sm">{emptySubtitle}</div>
+            </>}
           </div>
         ) : isYearView ? (
           <TimelineYearOverview

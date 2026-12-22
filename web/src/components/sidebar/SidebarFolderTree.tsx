@@ -8,13 +8,14 @@ import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelectionActions } from '../../context/SelectionContext';
 import type { FolderAlbumNode } from '../../lib/types';
-import { SIDEBAR_ROW_ACTIONS_CLS, SidebarActionButton, SidebarInlineForm } from './SidebarInlineForm';
+import { PinAction } from './SidebarPins';
+import { SidebarMenu, SidebarActionButton, SidebarInlineForm } from './SidebarInlineForm';
 
 function renderFolderIcon(isLocked?: boolean, isUnlocked?: boolean, isRoot?: boolean, isOpen?: boolean) {
   if (isLocked) {
     return isUnlocked
       ? <Unlock className="w-3.5 h-3.5 text-emerald-500 shrink-0" aria-label={isRoot ? undefined : '已解锁隐私文件夹'} />
-      : <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" aria-label={isRoot ? undefined : '已加密文件夹'} />;
+      : <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" aria-label={isRoot ? undefined : '已启用相册访问锁'} />;
   }
   if (isRoot) return <HardDrive className="w-3.5 h-3.5 text-zinc-500 shrink-0" />;
   return isOpen
@@ -162,8 +163,8 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
             ov.handleContextMenuFolder(e, { libraryId: opts.libraryId, folderPath: opts.folderPath, name: opts.name, isRoot: opts.isRoot });
           }}
           onClick={() => { nav.selectFolderAlbum(opts.libraryId, opts.folderPath); nav.setMobileMenuOpen(false); }}
-          style={opts.isRoot ? undefined : { paddingLeft: `${6 + depth * 14}px` }}
-          className={`group flex items-center [@media(hover:none)]:flex-wrap ${opts.isRoot ? 'gap-1.5 font-medium' : 'gap-1'} rounded-lg px-2 py-1.5 text-xs cursor-pointer transition-colors ${
+          style={opts.isRoot ? undefined : { paddingLeft: `${6 + Math.min(depth, 5) * 12}px` }}
+          className={`flex items-center min-w-0 ${opts.isRoot ? 'gap-1.5 font-medium' : 'gap-1'} rounded-lg pl-2 pr-1 py-0.5 text-[13px] cursor-pointer transition-colors ${
             dragOverKey === key
               ? 'bg-blue-100 ring-2 ring-blue-500 text-blue-800 dark:bg-blue-500/30 dark:text-blue-200'
               : isSelected
@@ -184,16 +185,17 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
             </button>
           )}
           {renderFolderIcon(opts.isLocked, opts.isUnlocked, opts.isRoot, isSelected || opts.isExpanded)}
-          <button type="button" className="truncate flex-1 text-left [@media(hover:none)]:basis-14" aria-current={isSelected ? 'page' : undefined}>{opts.name}</button>
+          <button type="button" className="truncate min-h-8 min-w-0 flex-1 text-left" title={opts.name} aria-current={isSelected ? 'page' : undefined}>{opts.name}</button>
           {(opts.isExcluded || opts.allPhotosOnly) && !opts.isLocked && (
             <span title={opts.isExcluded ? '已从全部相册与搜索排除' : '仅在「全部照片」中隐藏'} className="shrink-0 text-zinc-400"><EyeOff className="w-3 h-3" /></span>
           )}
           {!sealed && (
-            <span className={`text-[11px] text-zinc-400 tabular-nums ${opts.isRoot ? '' : 'mr-0.5'}`}>{opts.totalCount}</span>
+            <span className={`text-xs text-zinc-500 dark:text-zinc-400 tabular-nums ${opts.isRoot ? '' : 'mr-0.5'}`}>{opts.totalCount}</span>
           )}
-          <div className={`${SIDEBAR_ROW_ACTIONS_CLS} [@media(hover:none)]:ml-auto [@media(hover:none)]:max-w-full [@media(hover:none)]:flex-wrap [@media(hover:none)]:[&>button]:p-1.5`}>
+          {(!sealed || isAdmin) && <SidebarMenu name={opts.name}>
+            {!opts.isLocked && <PinAction identity={`folder:${key}`} />}
             {isAdmin && (
-              <SidebarActionButton title="隐私加密 / 排除显示设置" tone="amber" onClick={() => ov.openFolderPrivacy(opts.libraryId, opts.folderPath)}>
+              <SidebarActionButton title="相册访问锁与显示范围" tone="amber" onClick={() => ov.openFolderPrivacy(opts.libraryId, opts.folderPath)}>
                 <Lock className="w-3 h-3" />
               </SidebarActionButton>
             )}
@@ -228,7 +230,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
                 )}
               </>
             )}
-          </div>
+          </SidebarMenu>}
         </div>
         {creatingTarget === key && (
           <SidebarInlineForm
@@ -264,7 +266,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
   return (
     <div>
       <div className="flex items-center justify-between px-2 mb-1.5">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">相册目录树（同步硬盘文件夹）</span>
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">照片目录 · 同步硬盘</span>
         {canEdit && createRoot && (
           <button
             type="button" title="新建相册文件夹"
@@ -293,7 +295,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
         </div>
       )}
       {canEdit && (
-        <div className="px-2 pt-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+        <div className="px-2 pt-1.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           从电脑拖入可复制导入。拖动相册内的照片会移动原文件。
         </div>
       )}
