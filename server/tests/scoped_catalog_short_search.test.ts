@@ -7,16 +7,18 @@ import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
-import { openDatabase, withTransaction } from '../src/db/connection.js';
+import { openCatalogReader, openDatabase, withTransaction } from '../src/db/connection.js';
 import { backfillShortSearchIndex, shortSearchReady } from '../src/db/mediaFts.js';
 import {
   getBucketMedia, getBucketPage, getLibraryStats, getMediaItemsByIds, getOnThisDayMemoriesWithFallback, getSmartAlbumsWithCounts, getTimelineBuckets,
   getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
 } from '../src/db/queries.js';
 import { buildWhereClause } from '../src/db/queryFilters.js';
-import { clearMonthlySummaries } from '../src/db/timelineQueries.js';
+import { applyTimelineSizeBounds, clearMonthlySummaries } from '../src/db/timelineQueries.js';
+import { timelineMatches } from '../src/db/timelineMatches.js';
 import { decodeTimelineSkeletonBinary } from '../src/timelineBinary.js';
-import { SkeletonReader } from '../src/db/skeletonReader.js';
+import { SkeletonReader, timelineReaderTimings } from '../src/db/skeletonReader.js';
+import type { Timings } from '../src/services/performanceMonitor.js';
 import { initSchema } from '../src/db/schema.js';
 import { folderPrivacyKey } from '../src/media/folderPrivacy.js';
 import { registerTimelineRoutes } from '../src/routes/timeline.js';
@@ -728,6 +730,200 @@ test('dense matches use compact bounds across the worker, including a single gap
   }
   assert(rangeQueries >= 12);
   assert.equal(rebuilt, 0);
+});
+
+test('broad size filters keep timeline order beyond 64 exclusions and bound the work for narrow ranges', t => {
+  const { db } = fixture(t);
+  db.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<16384)
+    INSERT INTO media (id,library_id,rel_path,folder_path,filename,ext,media_type,mime_type,
+      file_size,mtime_ms,taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at)
+    SELECT n,1,n||'.jpg','','trip.jpg','jpg','photo','image/jpeg',n,1,'2025-06-12',n,
+      '2025-06','2025-06-12','now','now' FROM seq`);
+  withTransaction(db, () => {
+    function check(n: number, excluded: number, useExclusion: boolean) {
+      for (const size of [{ minFileSizeBytes: excluded + 1 }, { maxFileSizeBytes: n - excluded }]) {
+        const where = buildWhereClause(db);
+        applyTimelineSizeBounds(db, where, size);
+        assert.equal(where.sql.includes('NOT IN'), useExclusion, JSON.stringify(size));
+        const actual = db.prepare('SELECT id FROM media m ' + where.sql + ' ORDER BY id').all(...where.params);
+        assert.equal(actual.length, n - excluded);
+        assert.equal(actual[0]?.id, size.minFileSizeBytes ?? 1);
+        assert.equal(actual.at(-1)?.id, size.maxFileSizeBytes ?? n);
+      }
+    }
+    check(16384, 65, true);
+    check(16384, 4096, true);
+    check(16384, 4097, false);
+    db.exec("UPDATE media SET deleted_at='now' WHERE id>1000");
+    check(1000, 250, true);
+    check(1000, 251, false);
+    check(1000, 999, false);
+    // Do not round the effective bound through a JS Number.
+    db.exec('UPDATE media SET file_size=9007199254740993 WHERE id=1000');
+    const large = buildWhereClause(db);
+    applyTimelineSizeBounds(db, large, { minFileSizeBytes: 9007199254740992 });
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media m ' + large.sql).get(...large.params)?.n, 1);
+  });
+});
+
+test('full timeline reads reuse only equivalent filters in the same snapshot', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'lumina-full-'));
+  const file = path.join(dir, 'catalog.db');
+  const { db, add } = fixture(t, file);
+  const ids = Array.from({ length: 15_000 }, (_, i) => i + 20001);
+  withTransaction(db, () => {
+    for (const id of ids) add(id, '旅行.jpg', id === 20003 ? 'private' : '', id === 20002 ? 2 : 1);
+    syncMediaFtsBatch(db, ids);
+  });
+  await backfillShortSearchIndex(db);
+  const worker = new Worker(new URL('../src/db/skeletonWorker.mjs', import.meta.url), {
+    workerData: { path: file, source: true },
+    env: { ...process.env, LUMINA_PERF_INTERVAL_MS: '1000' },
+  });
+  t.after(async () => {
+    await worker.terminate();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const check = async (filter: MediaFilterParams, hit = false, groupBy: 'month' | 'day' = 'month', maxItems = 300_000) => {
+    const { minFileSizeBytes, maxFileSizeBytes, ...scope } = filter;
+    const size = minFileSizeBytes || maxFileSizeBytes ? { minFileSizeBytes, maxFileSizeBytes } : undefined;
+    const where = buildWhereClause(db, scope);
+    worker.postMessage({ key: 'test', where, size, maxItems, groupBy, wantMatches: true });
+    const [{ bytes, timings, matches }] = await once(worker, 'message');
+    assert.equal(timings.workerRead?.count ?? 0, Number(!hit), 'avoid rebuilding an equivalent full response');
+    assert.equal(timings.fullHit?.count ?? 0, Number(hit));
+    assert.equal(timings.summaryHit, undefined);
+    assert.equal(matches, undefined);
+    const expected = getTimelineSkeleton(db, filter, maxItems, groupBy);
+    assert.equal(expected.header.mode, 'full');
+    assert.deepEqual(decodeTimelineSkeletonBinary(bytes.buffer), expected);
+    if (expected.header.buckets.length > 14_000) assert(bytes.byteLength > 2 * 1024 * 1024);
+    bytes.fill(0); // callers must not own the retained bytes
+    return expected.header.totalCount;
+  };
+  const filter = { search: '旅行', minFileSizeBytes: 1 };
+  assert.equal(await check(filter), ids.length);
+  await check({ ...filter, minFileSizeBytes: 2 }, true);
+  await check({ ...filter, minFileSizeBytes: 50, maxFileSizeBytes: 50 }, true);
+  await check({ search: '旅行' }, true);
+  await check(filter, false, 'day');
+  await check(filter, true, 'day');
+  await check(filter); // switching from day evicted the sole full entry
+  await check(filter, false, 'day', ids.length);
+  assert.equal(await check({ ...filter, allowedLibraryIds: [2] }), 1);
+  assert.equal(await check({ ...filter, allowedLibraryIds: [1] }), ids.length - 1);
+  assert.equal(await check({ ...filter, search: '京都' }), 0);
+  assert.equal(await check({ ...filter, maxFileSizeBytes: 49 }), 0);
+  await check(filter);
+  db.exec('UPDATE media SET file_size=1 WHERE id=20001');
+  await check(filter);
+  assert.equal(await check({ ...filter, minFileSizeBytes: 2 }), ids.length - 1);
+  await check({ ...filter, minFileSizeBytes: 49.5 }, true);
+  await check({ ...filter, minFileSizeBytes: 50 }, true);
+  assert.equal(await check({ ...filter, maxFileSizeBytes: 49 }), 1);
+  await check({ ...filter, maxFileSizeBytes: 1 }, true);
+  assert.equal(await check({ ...filter, maxFileSizeBytes: 0.5 }), 0);
+  await check({ ...filter, minFileSizeBytes: 2 });
+  db.prepare('INSERT INTO folder_privacy (library_id, folder_path, is_excluded, updated_at) VALUES (1, ?, 1, ?)')
+    .run('private', date);
+  assert.equal(await check({ ...filter, minFileSizeBytes: 2 }), ids.length - 2);
+  db.exec("UPDATE media SET filename='京都.jpg' WHERE id=20004");
+  syncMediaFtsBatch(db, [20004]);
+  assert.equal(await check({ ...filter, minFileSizeBytes: 2 }), ids.length - 3);
+  db.exec('UPDATE media SET width=100, height=200 WHERE id=20005');
+  await check({ ...filter, minFileSizeBytes: 2 });
+  db.exec('UPDATE media SET live_photo_size=50 WHERE id=20001');
+  assert.equal(await check({ ...filter, minFileSizeBytes: 2 }), ids.length - 2);
+
+  // One bucket per day pushes the header past the worker's retention budget.
+  db.exec(`UPDATE media SET day_bucket=date('1940-01-01','+' || id || ' days'),
+    month_bucket=strftime('%Y-%m','1940-01-01','+' || id || ' days')`);
+  await check(filter, false, 'day');
+  await check(filter, false, 'day');
+});
+
+test('concurrent equivalent searches share work while retaining separate HTTP validators and numeric diagnostics', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'lumina-reader-'));
+  const { db, add } = fixture(t, path.join(dir, 'catalog.db'));
+  add(20001, '旅行.jpg');
+  syncMediaFtsBatch(db, [20001]);
+  await backfillShortSearchIndex(db);
+  const app = Fastify();
+  registerTimelineRoutes(app, db);
+  const jobs: Timings[] = [];
+  const observe = (value: unknown) => { jobs.push(value as Timings); };
+  timelineReaderTimings.subscribe(observe);
+  t.after(async () => {
+    timelineReaderTimings.unsubscribe(observe);
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const url = (n: number) => '/api/timeline/skeleton?search=' + encodeURIComponent('旅行') + '&minFileSizeBytes=' + n;
+  const responses = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+    Promise.all([app.inject(url(i + 1)), app.inject(url(i + 1))])));
+  assert.equal(new Set(responses.map(([a]) => a.headers.etag)).size, responses.length);
+  for (const [a, b] of responses) {
+    assert.equal(a.statusCode, 200);
+    assert.equal(b.statusCode, 200);
+    assert.equal(a.headers.etag, b.headers.etag);
+    assert.deepEqual(a.rawPayload, responses[0][0].rawPayload);
+    assert.deepEqual(b.rawPayload, a.rawPayload);
+  }
+  assert.equal(jobs.length, responses.length);
+  assert.equal(jobs[0].workerRead?.count, 1);
+  assert.equal(jobs[0].workerEncode?.count, 1);
+  for (const job of jobs.slice(1)) {
+    assert.equal(job.workerRead, undefined);
+    assert.equal(job.fullHit?.count, 1);
+  }
+  for (const job of jobs) {
+    assert.equal(job.workerQueue?.count, 1);
+    assert.equal(job.workerReturn?.count, 1);
+    for (const timing of Object.values(job)) {
+      assert.deepEqual(Object.keys(timing).sort(), ['count', 'cpuMs', 'maxMs', 'ms']);
+      for (const n of Object.values(timing)) assert(n === null || Number.isFinite(n));
+    }
+  }
+});
+
+test('a full-size reader proves dense matches and leaves sparse searches on FTS', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'lumina-dense-'));
+  const file = path.join(dir, 'catalog.db');
+  const { db, add } = fixture(t, file);
+  const ids = Array.from({ length: 5000 }, (_, i) => 20001 + i);
+  withTransaction(db, () => {
+    for (const id of ids) add(id, '旅行-trip.jpg', '', id % 13 ? 1 : 2);
+    syncMediaFtsBatch(db, ids);
+  });
+  await backfillShortSearchIndex(db);
+  const reader = openCatalogReader(file);
+  t.after(async () => {
+    reader.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const filter = { search: '旅行', allowedLibraryIds: [1] };
+  const where = buildWhereClause(db, filter);
+  assert.equal(buildWhereClause(db, { ...filter, matchNone: true }).match, undefined);
+  assert.equal(buildWhereClause(db, { ...filter, allowedLibraryIds: [] }).match, undefined);
+  for (const removed of [0, 1, 2]) {
+    if (removed) {
+      const id = 22500 + removed;
+      db.prepare("UPDATE media SET filename='other.jpg' WHERE id=?").run(id);
+      syncMediaFtsBatch(db, [id]);
+    }
+    reader.exec('BEGIN');
+    try {
+      const match = timelineMatches(reader, where);
+      if (removed === 0) assert.deepEqual(match?.data, { lo: 20001, hi: 25000, count: 5000 });
+      if (removed === 1) assert.deepEqual(match?.data, { lo: 20001, hi: 25000, missing: 22501, count: 4999 });
+      if (removed === 2) assert.equal(match, undefined);
+      assert.deepEqual(getTimelineSkeleton(reader, filter), getTimelineSkeleton(db, filter));
+      assert.deepEqual(getTimelineSkeleton(reader, filter, 10), getTimelineSkeleton(db, filter, 10));
+      assert.equal(timelineMatches(reader, buildWhereClause(db, { search: 'other' })), undefined);
+    } finally {
+      reader.exec('ROLLBACK');
+    }
+  }
 });
 
 test('worker reuses only equivalent paged summaries within a read-only catalog revision', async t => {

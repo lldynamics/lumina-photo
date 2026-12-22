@@ -2,13 +2,15 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { readFile, stat, statfs } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { cpus, loadavg } from 'node:os';
+import { workerData } from 'node:worker_threads';
 
-type Phase = 'matchBuild' | 'summarySql' | 'summaryHit' | 'pageSql' | 'transaction' | 'workerRead' | 'workerQueue' | 'sizeProbe';
+type Phase = 'matchBuild' | 'summarySql' | 'summaryHit' | 'fullHit' | 'pageSql' | 'transaction' | 'workerRead' | 'workerQueue' | 'workerEncode' | 'workerReturn' | 'sizeProbe';
 type Timing = { count: number; ms: number; maxMs: number; cpuMs: number | null };
 export type Timings = Partial<Record<Phase, Timing>>;
 
 const interval = Number(process.env.LUMINA_PERF_INTERVAL_MS);
-export const profiling = Number.isInteger(interval) && interval >= 1000 && interval <= 60_000;
+const periodic = Number.isInteger(interval) && interval >= 1000 && interval <= 60_000;
+export const profiling = periodic || workerData?.profileTimeline === true;
 let windowTimings: Timings = {};
 
 export function drainTimings(): Timings {
@@ -18,12 +20,12 @@ export function drainTimings(): Timings {
 }
 
 // Only fixed labels and aggregate numbers cross the worker boundary.
-export function mergeTimings(incoming: Timings) {
+export function mergeTimings(incoming: Timings, target = windowTimings) {
   for (const phase of Object.keys(incoming) as Phase[]) {
     const next = incoming[phase]!;
-    const current = windowTimings[phase];
+    const current = target[phase];
     if (!current) {
-      windowTimings[phase] = { ...next };
+      target[phase] = { ...next };
       continue;
     }
     current.count += next.count;
@@ -34,7 +36,7 @@ export function mergeTimings(incoming: Timings) {
   }
 }
 
-function threadCpu(previous?: NodeJS.CpuUsage) {
+export function threadCpu(previous?: NodeJS.CpuUsage) {
   // Older Node releases and some platforms lack per-thread accounting.
   try { return process.threadCpuUsage?.(previous); } catch { return undefined; }
 }
@@ -72,7 +74,7 @@ function hostUsage() {
 
 // One server per process. Never log SQL, search text, filesystem paths or access context.
 export function startPerformanceMonitor(dbPath: string) {
-  if (!profiling) return () => {};
+  if (!periodic) return () => {};
   const delay = monitorEventLoopDelay({ resolution: 10 });
   delay.enable();
   let previous = process.resourceUsage(), host = hostUsage(), last = performance.now();

@@ -871,8 +871,8 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
       const large = await compare({ minFileSizeBytes: 1, maxFileSizeBytes: 2100 });
       const saved = Buffer.from(large);
       const scoped = { allowedLibraryIds: [1], search: '旅行' };
-      // Exercise both sides of the 64-row exclusion threshold, inclusivity and an empty intersection.
-      for (const excluded of [0, 1, 64, 65]) {
+      // Check the small exclusion set, the quarter-catalog boundary and empty intersections.
+      for (const excluded of [0, 1, 64, 65, 525, 526]) {
         await compare({ ...scoped, minFileSizeBytes: 1 + excluded, maxFileSizeBytes: 2100 - excluded });
       }
       await compare({ ...scoped, minFileSizeBytes: 100, maxFileSizeBytes: 100 }, 1, 'day');

@@ -106,9 +106,12 @@ export function getTimelineSkeleton(
 }
 
 // For a broad size range SQLite otherwise walks the file-size index and sorts
-// the entire result. Probe at most 65 entries in idx_media_storage_bytes, then let
-// the timeline index supply the order when few live rows fall outside the range.
-// The probe and read must share a snapshot. Trashed items use the normal filter.
+// the entire result. Keep the timeline order for a small exclusion set.
+// Beyond 64 rows, check that at most a quarter of live rows are excluded
+// per bound. All probes are bounded index reads in the same snapshot.
+// Trashed items use the normal filter.
+const MAX_SIZE_EXCLUSIONS = 4096;
+const storageBytes = '(file_size + COALESCE(live_photo_size, 0))';
 export function applyTimelineSizeBounds(
   db: DatabaseSync, where: WhereSpec, size: Pick<MediaFilterParams, 'minFileSizeBytes' | 'maxFileSizeBytes'>,
 ): void {
@@ -116,11 +119,25 @@ export function applyTimelineSizeBounds(
     [size.minFileSizeBytes, '>=', '<'], [size.maxFileSizeBytes, '<=', '>'],
   ] as const) {
     if (!bound || bound <= 0) continue;
-    const outside = `SELECT id FROM media WHERE deleted_at IS NULL AND (file_size + COALESCE(live_photo_size, 0)) ${exclude} ?`;
-    const count = toNumber(db.prepare(`SELECT COUNT(*) AS n FROM (${outside} LIMIT 65)`).get(bound)!.n);
+    const outside = `SELECT id FROM media WHERE deleted_at IS NULL AND ${storageBytes} ${exclude} ?`;
+    const count = toNumber(db.prepare(`SELECT COUNT(*) AS n FROM (${outside} LIMIT ${MAX_SIZE_EXCLUSIONS + 1})`).get(bound)!.n);
     if (count === 0) continue;
-    where.sql += count <= 64 ? ` AND m.id NOT IN (${outside})` : ` AND (m.file_size + COALESCE(m.live_photo_size, 0)) ${include} ?`;
-    where.params.push(bound);
+    // Thresholds between the same two sizes select exactly the same rows.
+    // Bind the nearest included size, not a rounded or sampled boundary.
+    const edge = db.prepare(`SELECT ${storageBytes} AS bytes FROM media
+      WHERE deleted_at IS NULL AND ${storageBytes} ${include} ?
+      ORDER BY ${storageBytes} ${include === '>=' ? 'ASC' : 'DESC'} LIMIT 1`);
+    edge.setReadBigInts(true);
+    const first = edge.get(bound);
+    if (!first) {
+      where.sql += ' AND 0';
+      where.match = undefined;
+      return;
+    }
+    const broad = count <= 64 || (count <= MAX_SIZE_EXCLUSIONS &&
+      !!db.prepare('SELECT 1 FROM media WHERE deleted_at IS NULL LIMIT 1 OFFSET ?').get(4 * count - 1));
+    where.sql += broad ? ` AND m.id NOT IN (${outside})` : ` AND (m.file_size + COALESCE(m.live_photo_size, 0)) ${include} ?`;
+    where.params.push(first.bytes);
   }
 }
 

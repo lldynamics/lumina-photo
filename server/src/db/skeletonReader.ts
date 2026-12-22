@@ -1,9 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
+import { channel } from 'node:diagnostics_channel';
 import type { MediaFilterParams, TimelineGroupBy } from '../types.js';
 import { mergeTimings, profiling, type Timings } from '../services/performanceMonitor.js';
 import { prepareMatchReceiver, type TimelineMatchData } from './timelineMatches.js';
 import { buildWhereClause } from './queryFilters.js';
+
+// Per-job diagnostics contain only phase counters. A benchmark can observe
+// them without draining, resetting or enabling the server's periodic monitor.
+export const timelineReaderTimings = channel('lumina.timeline.reader');
 
 // A single reader per app bounds CPU and SQLite page-cache use. Small galleries
 // and non-shareable databases keep the synchronous path without starting a thread.
@@ -48,13 +53,22 @@ export class SkeletonReader {
     const receive = prepareMatchReceiver(this.db, where);
     if (!this.worker) {
       const worker = new Worker(new URL('./skeletonWorker.mjs', import.meta.url), {
-        workerData: { path: dbPath, source: import.meta.url.endsWith('.ts') },
+        workerData: { path: dbPath, source: import.meta.url.endsWith('.ts'), profileTimeline: timelineReaderTimings.hasSubscribers },
       });
       this.worker = worker;
-      worker.on('message', ({ key, bytes, matches, timings }: { key: string; bytes: Uint8Array | null; matches?: TimelineMatchData; timings?: Timings }) => {
+      worker.on('message', ({ key, bytes, matches, timings, sentAt }: {
+        key: string; bytes: Uint8Array | null; matches?: TimelineMatchData; timings?: Timings; sentAt?: number;
+      }) => {
         if (worker !== this.worker) return;
         this.retryDelay = 1000;
-        if (timings) mergeTimings(timings);
+        if (timings) {
+          if (sentAt !== undefined) {
+            const ms = performance.now() - sentAt;
+            timings.workerReturn = { count: 1, ms, maxMs: ms, cpuMs: null };
+          }
+          if (profiling) mergeTimings(timings);
+          if (timelineReaderTimings.hasSubscribers) timelineReaderTimings.publish(timings);
+        }
         const job = this.pending.get(key);
         if (matches && !this.closed) {
           // A stale or busy revision read must not strand a completed request.
@@ -83,7 +97,8 @@ export class SkeletonReader {
     const promise = new Promise<Buffer | null>(done => { resolve = done; });
     clearTimeout(this.idle);
     this.worker.ref();
-    this.worker.postMessage({ key, where, size, maxItems, groupBy, queuedAt: profiling ? performance.now() : undefined, wantMatches: !!receive });
+    const queuedAt = profiling || timelineReaderTimings.hasSubscribers ? performance.now() : undefined;
+    this.worker.postMessage({ key, where, size, maxItems, groupBy, queuedAt, wantMatches: !!receive });
     this.pending.set(key, { promise, resolve, receive });
     return promise;
   }

@@ -18,11 +18,16 @@ const db = openCatalogReader(workerData.path);
 // read-only, so every committed write comes from another connection and
 // changes data_version. Check it inside the same snapshot as the size probe.
 const summaries = new Map();
+// One binary response covers the common case of adjusting a size filter
+// without changing any rows. Never retain an unbounded day header.
+const MAX_FULL_BYTES = 2 * 1024 * 1024;
+let lastFull;
 let version;
-function summaryKey(where, maxItems, groupBy) {
+function responseKey(where, maxItems, groupBy) {
   const current = db.prepare('PRAGMA data_version').get().data_version;
   if (current !== version) {
     summaries.clear();
+    lastFull = undefined;
     version = current;
   }
   // Include all resolved scope and privacy bindings, preserving their types.
@@ -39,26 +44,30 @@ function read({ key, where, size, maxItems, groupBy, wantMatches, queuedAt }) {
   db.exec('BEGIN');
   try {
     if (size) timed('sizeProbe', () => applyTimelineSizeBounds(db, where, size));
-    const id = size && summaryKey(where, maxItems, groupBy);
-    const cached = id && summaries.get(id);
+    const id = (size || where.match) && responseKey(where, maxItems, groupBy);
+    const summary = id && summaries.get(id);
     let bytes, matches;
-    if (cached) {
-      // A transfer detaches its buffer. Never transfer the retained copy,
-      // or reuse scratch.matches from a different search.
-      bytes = timed('summaryHit', () => cached.slice());
+    // A transfer detaches its buffer. Keep the retained copy independent.
+    if (id && lastFull?.id === id) {
+      bytes = timed('fullHit', () => lastFull.bytes.slice());
+    } else if (summary) {
+      bytes = timed('summaryHit', () => summary.slice());
       if (wantMatches) matches = timelineMatches(db, where)?.data;
     } else {
       const result = timed('workerRead', () => readTimelineSkeleton(db, where, maxItems, groupBy, scratch));
-      bytes = encodeTimelineSkeletonBinary(result.header, result.ids, result.ratios);
+      bytes = timed('workerEncode', () => encodeTimelineSkeletonBinary(result.header, result.ids, result.ratios));
       if (result.header.mode === 'fallback') {
         if (wantMatches) matches = scratch.matches;
         if (id && bytes.byteLength <= 64 * 1024) {
           if (summaries.size >= 8) summaries.delete(summaries.keys().next().value);
           summaries.set(id, bytes.slice());
         }
+      } else if (id && bytes.byteLength <= MAX_FULL_BYTES) {
+        lastFull = { id, bytes: bytes.slice() };
       }
     }
-    parentPort.postMessage({ key, bytes, matches, timings: profiling ? drainTimings() : undefined }, [bytes.buffer]);
+    const timings = profiling ? drainTimings() : undefined;
+    parentPort.postMessage({ key, bytes, matches, timings, sentAt: profiling ? performance.now() : undefined }, [bytes.buffer]);
   } finally {
     db.exec('ROLLBACK');
   }
@@ -71,6 +80,7 @@ parentPort.on('message', job => {
   try {
     read(job);
   } catch (err) {
+    if (profiling) drainTimings(); // failed work must not inflate the next job
     // A failed query should only fall back for this key. If rollback itself
     // failed, discard the connection instead of reusing a stale snapshot.
     if (db.isTransaction) throw err;

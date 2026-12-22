@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { drainTimings, mergeTimings } from '../src/services/performanceMonitor.js';
+import { drainTimings, mergeTimings, type Timings } from '../src/services/performanceMonitor.js';
 
 test('worker timings are combined by phase, including unavailable CPU time, then reset', () => {
   const first = { count: 2, ms: 10, maxMs: 7, cpuMs: 6 };
@@ -11,6 +11,19 @@ test('worker timings are combined by phase, including unavailable CPU time, then
     pageSql: { count: 3, ms: 19, maxMs: 9, cpuMs: null },
     workerRead: { count: 4, ms: 20, maxMs: 7, cpuMs: 12 },
   });
+  assert.deepEqual(drainTimings(), {});
+});
+
+test('per-request timing can span periodic samples without draining or mixing their values', () => {
+  const timing = { count: 1, ms: 2, maxMs: 2, cpuMs: 1 };
+  const job = { fullHit: timing, workerReturn: { ...timing, cpuMs: null } };
+  const pair: Timings = {};
+  mergeTimings(job);
+  mergeTimings(job, pair);
+  assert.deepEqual(drainTimings(), job);
+  mergeTimings(job, pair);
+  assert.deepEqual(pair.fullHit, { count: 2, ms: 4, maxMs: 2, cpuMs: 2 });
+  assert.deepEqual(pair.workerReturn, { count: 2, ms: 4, maxMs: 2, cpuMs: null });
   assert.deepEqual(drainTimings(), {});
 });
 

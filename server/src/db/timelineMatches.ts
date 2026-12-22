@@ -51,12 +51,15 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
   const source = indexedSearchSource[table];
   const clause = `m.id IN (SELECT rowid ${source})`;
   if (!where.sql.includes(clause)) return;
-  // Smaller catalogs already fit the full skeleton; keep their original query.
-  if (!db.prepare('SELECT 1 FROM media WHERE id > ? LIMIT 1').get(SKELETON_MAX_ITEMS)) return;
+  // A broad search can cost more to materialize as an IN list than to
+  // stream the timeline itself. The worker can prove a compact range inside
+  // its read snapshot even when the entire catalog fits the full response.
+  const allowBitmap = !!db.prepare('SELECT 1 FROM media WHERE id > ? LIMIT 1').get(SKELETON_MAX_ITEMS);
+  const snapshot = db.isTransaction && db.prepare('PRAGMA query_only').get()?.query_only === 1;
+  if (!allowBitmap && !snapshot) return;
 
-  // Do not publish uncommitted changes or reuse a result inside a write
-  // transaction. The read-only worker checks the revision in its WAL snapshot.
-  const reusable = !db.isTransaction || db.prepare('PRAGMA query_only').get()?.query_only === 1;
+  // Do not reuse or publish uncommitted matches from a write transaction.
+  const reusable = !db.isTransaction || snapshot;
   const key = cacheKey(db, where)!;
   const entries = reusable ? recent.get(db) : undefined;
   if (entries?.[1]?.key === key) entries.reverse();
@@ -67,7 +70,7 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
     const ownSnapshot = !db.isTransaction;
     if (ownSnapshot) db.exec('BEGIN');
     try {
-      data = timed('matchBuild', () => readMatches(db, source, query));
+      data = timed('matchBuild', () => readMatches(db, source, query, allowBitmap));
     } finally {
       if (ownSnapshot) db.exec('ROLLBACK');
     }
@@ -94,13 +97,14 @@ export function timelineMatches(db: DatabaseSync, where: WhereSpec) {
 
 // Ordered samples give exact outer bounds. Only use the dense fast path
 // after proving the exact number of hits, including gaps between samples.
-function readMatches(db: DatabaseSync, source: string, query: string): TimelineMatchData | undefined {
+function readMatches(db: DatabaseSync, source: string, query: string, allowBitmap: boolean): TimelineMatchData | undefined {
   const sample = (order: 'ASC' | 'DESC') => db.prepare(`
     SELECT COUNT(*) AS n, CAST(MIN(rowid) AS REAL) AS lo, CAST(MAX(rowid) AS REAL) AS hi
     FROM (SELECT rowid ${source} ORDER BY rowid ${order} LIMIT 2048)
   `).get(query)!;
   const head = sample('ASC');
   if (head.n !== 2048) return;
+  if (!allowBitmap && Number(head.hi) - Number(head.lo) > 2048) return;
   const tail = sample('DESC');
   const lo = Number(head.lo), hi = Number(tail.hi);
   if (lo < 1 || hi > MAX_BYTES) return;
@@ -118,6 +122,9 @@ function readMatches(db: DatabaseSync, source: string, query: string): TimelineM
       return { lo, hi, missing, count: length - 1 };
     }
   }
+
+  // A sparse result in a smaller catalog is cheaper to leave on FTS.
+  if (!allowBitmap) return;
 
   // Batch the SQLite/JS boundary instead of calling a JS aggregate for every
   // hit. Unique positive rowids use at most 7 digits and one separator, so

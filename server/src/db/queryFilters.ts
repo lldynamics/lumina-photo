@@ -316,6 +316,9 @@ export function buildWhereClause(
 
   clauses.push(...extraClauses);
   params.push(...extraParams);
+  // SQLite can short-circuit an empty scope. Don't build a large candidate
+  // range in advance when no row can pass the other predicates.
+  if (match && (clauses.includes('0') || clauses.includes('1 = 0'))) match = undefined;
   return { sql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params, match };
 }
 
