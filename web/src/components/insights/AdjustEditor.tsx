@@ -8,6 +8,8 @@ import type { MediaItem } from '../../lib/types';
 const controls = [
   ['exposure', '曝光', -2, 2], ['brightness', '亮度', -1, 1], ['contrast', '对比度', 0, 2],
   ['saturation', '饱和度', 0, 2], ['warmth', '色温', -1, 1],
+  ['angle', '拉直', -45, 45], ['highlights', '高光', -1, 1], ['shadows', '阴影', -1, 1],
+  ['sharpness', '锐化', 0, 1], ['vignette', '暗角', 0, 1], ['cropHeight', '裁剪高度', 0.25, 1],
   ['crop', '裁剪范围', 0.25, 1], ['x', '水平位置', 0, 1], ['y', '垂直位置', 0, 1],
   ['vertical', '垂直校正', -1, 1], ['horizontal', '水平校正', -1, 1],
 ] as const;
@@ -15,6 +17,7 @@ const controls = [
 export function AdjustPreview({ item, value }: { item: MediaItem; value: Adjustments }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [photo, setPhoto] = useState<HTMLImageElement>();
+  const [original, setOriginal] = useState(false);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     setFailed(false);
@@ -29,14 +32,17 @@ export function AdjustPreview({ item, value }: { item: MediaItem; value: Adjustm
     if (!photo) return;
     const frame = requestAnimationFrame(() => {
       if (canvas.current) {
-        try { drawPreview(canvas.current, photo, value); }
+        try { drawPreview(canvas.current, photo, original ? initialAdjustments : value); }
         catch { setFailed(true); }
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [photo, value]);
+  }, [photo, value, original]);
   return failed ? <span className="text-white text-xs">暂时无法显示预览</span> :
-    <canvas ref={canvas} aria-label="调整效果预览" className="max-h-full max-w-full object-contain" />;
+    <canvas ref={canvas} aria-label="调整效果预览" className="max-h-full max-w-full object-contain touch-none"
+      onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); setOriginal(true); }}
+      onPointerUp={() => setOriginal(false)} onPointerCancel={() => setOriginal(false)}
+      onLostPointerCapture={() => setOriginal(false)} />;
 }
 
 export function AdjustEditor({ value, onChange }: { value: Adjustments; onChange: (next: Adjustments) => void }) {
@@ -59,12 +65,12 @@ export function AdjustEditor({ value, onChange }: { value: Adjustments; onChange
         </button>
       </div>
       <div>
-        {controls.map(([key, label, min, max]) => (
+        {controls.map(([key, label, min, max]) => key === 'cropHeight' && value.ratio !== '自由' ? null : (
           <label key={key} className="flex gap-2 items-center min-h-11">
             <span className="w-16 shrink-0">{label}</span>
-            <input className="min-w-0 flex-1 h-11 accent-blue-600" type="range" min={min} max={max} step={0.01} aria-label={label}
-              value={value[key]} onChange={e => onChange({ ...value, [key]: Number(e.target.value) })} />
-            <span className="tabular-nums w-12 text-right text-xs">{value[key].toFixed(2)}</span>
+            <input className="min-w-0 flex-1 h-11 accent-blue-600" type="range" min={min} max={max} step={key === 'angle' ? 0.1 : 0.01} aria-label={label}
+              value={value[key] ?? (key === 'cropHeight' ? value.crop : 0)} onChange={e => onChange({ ...value, [key]: Number(e.target.value) })} />
+            <span className="tabular-nums w-12 text-right text-xs">{(value[key] ?? (key === 'cropHeight' ? value.crop : 0)).toFixed(key === 'angle' ? 1 : 2)}</span>
           </label>
         ))}
       </div>

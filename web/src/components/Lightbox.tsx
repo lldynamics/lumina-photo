@@ -31,6 +31,8 @@ import {
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
+import { LightboxAdjust, usePhotoAdjustments } from './lightbox/LightboxAdjust';
+import { AdjustPreview } from './insights/AdjustEditor';
 import { batchCatalogChange, type CatalogChange } from '../lib/catalogRefresh';
 import {
   formatCaptureDate,
@@ -164,6 +166,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [showOriginal, setShowOriginal] = useState(false);
   const [imgRetryKey, setImgRetryKey] = useState(0);
   const effectiveMtime = detail?.mtimeMs ?? currentItem?.mtimeMs;
+  const adjustments = usePhotoAdjustments(shareToken ? undefined : detail ?? currentItem);
   const canViewOriginal = !shareToken || allowDownload;
   const imgSrc = showOriginal && canViewOriginal
     ? mediaOriginalUrl(currentId, false, shareToken, effectiveMtime)
@@ -218,11 +221,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const canWebShare = useMemo(() => supportsWebFileShare(), []);
 
   const [cropModeOpen, setCropModeOpen] = useState(false);
-  const [imageEdits, setImageEdits] = useState(new Map<number, 'rotate' | 'transform'>());
+  const [imageEdits, setImageEdits] = useState(new Map<number, 'rotate' | 'transform' | 'adjust'>());
   const rotating = imageEdits.get(currentId) === 'rotate';
-  const transformBusy = imageEdits.get(currentId) === 'transform';
+  const adjusting = imageEdits.get(currentId) === 'adjust';
+  const transformBusy = imageEdits.get(currentId) === 'transform' || adjusting;
   const editBusy = rotating || transformBusy;
-  const setImageEdit = useCallback((id: number, op: 'rotate' | 'transform' | null) => {
+  const setImageEdit = useCallback((id: number, op: 'rotate' | 'transform' | 'adjust' | null) => {
     setImageEdits((prev) => {
       const next = new Map(prev);
       if (op) next.set(id, op);
@@ -816,7 +820,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
       onVideoQualityChange?.(nextQuality);
     }
   };
-
+  const adjusted = !shareToken && !showOriginal && !infoOpen && !playingLive && !showFaceBoxes && adjustments.data?.entry;
   return (
     <div
       ref={modalRef}
@@ -1443,10 +1447,16 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       if (mainImgRef.current === e.currentTarget) setImageResult({ key: imgKey, status: 'error' });
                     }}
                     className={`relative max-w-full max-h-full object-contain transition-opacity duration-150 ${
-                      mainImgLoaded ? 'opacity-100' : 'opacity-0'
+                      mainImgLoaded && !adjusted ? 'opacity-100' : 'opacity-0'
                     } ${scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'}`}
                   />
 
+                  {mainImgLoaded && adjusted && adjustments.data && (
+                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                      <AdjustPreview key={currentId} item={adjustments.data.photo} value={adjustments.data.value} />
+                      <span className="absolute left-3 top-3 px-2 py-1 rounded-md text-xs bg-black/60 text-white">已同步调色</span>
+                    </div>
+                  )}
                   {playingLive && currentItem.hasLivePhoto && (
                     <video
                       key={`live-${currentItem.id}-${liveTranscode}`}
@@ -1463,7 +1473,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                     />
                   )}
 
-                  {!shareToken && mainImgLoaded && (
+                  {!shareToken && mainImgLoaded && !adjusted && (
                     <LightboxFaceOverlay
                       imgBox={imgBox}
                       faces={detail?.faces}
@@ -1605,6 +1615,17 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
       {cropModeOpen && currentItem.mediaType === 'photo' && (
         <LightboxCropOverlay
+          key={currentId}
+          adjustmentBusy={adjusting}
+          adjustments={!shareToken && !readOnly ? <LightboxAdjust resource={adjustments} busy={adjusting}
+            setBusy={saving => setImageEdit(currentId, saving ? 'adjust' : null)}
+            cancel={() => setCropModeOpen(false)} saved={() => {
+              if (activeDetailId.current !== currentId) return;
+              adjustments.reload();
+              setShowOriginal(false);
+              setCropModeOpen(false);
+              onNotify?.('已保存无损调整，原件未改动');
+            }} /> : undefined}
           imgSrc={mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime)}
           filename={currentItem.filename}
           naturalWidth={detail?.width ?? currentItem.width}

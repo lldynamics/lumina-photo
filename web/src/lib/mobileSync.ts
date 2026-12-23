@@ -3,13 +3,16 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import type { MediaItem } from './types';
 
 export const sections = ['最近项目', '置顶相册', '我的相册', '人物、宠物与地点', 'NAS 与家庭共享', '实用工具', '媒体类型与系统相册'];
-export const ratios = ['原比例', '方形', '横幅', '竖幅'];
+export const ratios = ['原比例', '自由', '方形', '横幅', '竖幅'];
 export const filters = ['原色', '黑白', '鲜明', '怀旧', '冷调'];
 export const initialAdjustments = {
   turn: 0, exposure: 0, crop: 1, x: 0.5, y: 0.5, ratio: '原比例', filter: '原色',
   brightness: 0, contrast: 1, saturation: 1, warmth: 0, vertical: 0, horizontal: 0,
 };
-export type Adjustments = typeof initialAdjustments;
+export type Adjustments = typeof initialAdjustments & {
+  angle?: number; flipH?: boolean; flipV?: boolean; cropHeight?: number;
+  shadows?: number; highlights?: number; sharpness?: number; vignette?: number;
+};
 export interface Layout { order: string; hidden: string; pins: string[] }
 export interface Settings {
   layout: Layout;

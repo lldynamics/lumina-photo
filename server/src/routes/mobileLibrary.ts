@@ -47,10 +47,11 @@ function validate(change: Change): boolean {
         [data.kept,data.ignored].every(arr=> Array.isArray(arr) && arr.every(s=>typeof s==='string' && /^[0-9a-f]{64}$/.test(s)));
     case 'adjust':
       return keys('turn','exposure','crop','x','y','ratio','filter','brightness','contrast','saturation','warmth','vertical','horizontal',
-        'flipH','flipV','angle','highlights','shadows','sharpness','vignette') &&
+        'cropHeight','flipH','flipV','angle','highlights','shadows','sharpness','vignette') &&
         Number.isInteger(data.turn) && number(data.turn,0,3) && number(data.exposure,-2,2) && number(data.crop,0.25,1) &&
         number(data.x,0,1) && number(data.y,0,1) && typeof data.ratio === 'string' &&
-        ['原比例','方形','横幅','竖幅'].includes(data.ratio) && typeof data.filter === 'string' &&
+        (data.cropHeight === undefined || number(data.cropHeight,0.25,1)) &&
+        ['原比例','自由','方形','横幅','竖幅'].includes(data.ratio) && typeof data.filter === 'string' &&
         ['原色','黑白','鲜明','怀旧','冷调'].includes(data.filter) &&
         ['flipH','flipV'].every(k=>data[k] === undefined || typeof data[k] === 'boolean') &&
         (data.angle === undefined || number(data.angle,-45,45)) &&
@@ -108,6 +109,21 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
 
   // One current version per account and key. Never send credentials, vault material,
   // local asset identifiers or a user's data to a different account.
+  // A lightbox needs one account-scoped revision, never the entire sync log.
+  app.get<{Params:{id:string}}>('/api/mobile/adjust/:id', async (req, reply) => {
+    const user = account(req);
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) return reply.code(400).send({error:'照片编号无效'});
+    const photo = items(req, [id])[0];
+    if (!photo || photo.isMissing || photo.mediaType !== 'photo') return reply.code(404).send({error:'照片不可用'});
+    const allowed = scope(req);
+    const entry = db.prepare(`SELECT s.revision,s.item,s.kind,s.payload FROM ${joined}
+      WHERE s.account=? AND s.kind='adjust' AND s.item=? AND m.deleted_at IS NULL
+      AND ${currentVersion} ${allowed.andSql}`).get(user.id, id, ...allowed.params);
+    reply.header('Cache-Control', 'no-store');
+    return { photo, entry, readonly: user.readonly };
+  });
+
   app.get<{Querystring:{after?:string}}>('/api/mobile/sync',async (req,reply) => {
     const user = account(req);
     const after = Number(req.query.after ?? 0);

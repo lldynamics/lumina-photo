@@ -548,3 +548,26 @@ test('offline search tags are scoped to the requested visible page and keep its 
   assert.deepEqual(withSearchTags(db,[{id:2},{id:1}]), [{id:2,searchTags:[]},{id:1,searchTags:['家庭','旅行/杭州']}]);
   assert.deepEqual(withSearchTags(db,[]),[]);
 });
+
+test('lightbox reads only a current visible adjustment and checks the editor revision', async t => {
+  const {db, as, lock, send, get, data} = setup(t);
+  const base = await data('mobile/adjust/1');
+  assert.equal(base.entry, undefined);
+  const edit = {turn: 1, exposure: 1, crop: 0.7, cropHeight: 0.4, x: 0, y: 1, ratio: '自由', filter: '原色', angle: -4};
+  const change = {item: 1, kind: 'adjust', revision: 0, sourceVersion: base.photo.sourceVersion,
+    mtime: 123, bytes: 8, payload: JSON.stringify(edit)};
+  const update = (cropHeight: number) => send('mobile/sync', {changes: [{...change, payload: JSON.stringify({...edit, cropHeight})}]});
+  assert.equal((await update(0.1)).statusCode, 400);
+  assert.equal((await update(0.4)).statusCode, 200);
+  assert.equal((await data('mobile/adjust/1')).entry.payload, change.payload);
+  assert.equal((await update(0.5)).json().result[0].conflict, true);
+  as(2);
+  assert.equal((await data('mobile/adjust/1')).entry, undefined);
+  assert.equal((await get('mobile/adjust/3')).statusCode, 404);
+  lock();
+  assert.equal((await get('mobile/adjust/4')).statusCode, 404);
+  as(1);
+  db.exec('UPDATE media SET mtime_ms=900 WHERE id=1');
+  assert.equal((await data('mobile/adjust/1')).entry, undefined);
+  assert.equal((await update(0.4)).statusCode, 409);
+});

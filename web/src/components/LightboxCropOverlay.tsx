@@ -43,6 +43,8 @@ const RESIZE_HANDLES: Array<{ handle: DragHandle; hitCls: string; visCls: string
 const FULL_CROP: PhotoCropRect = { x: 0, y: 0, width: 1, height: 1 };
 
 export interface LightboxCropOverlayProps {
+  adjustments?: React.ReactNode;
+  adjustmentBusy?: boolean;
   imgSrc: string;
   filename: string;
   naturalWidth: number;
@@ -79,6 +81,8 @@ function isFullFrameCrop(c: PhotoCropRect): boolean {
 }
 
 export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
+  adjustments,
+  adjustmentBusy,
   imgSrc,
   filename,
   naturalWidth,
@@ -89,6 +93,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   onApply,
 }) => {
   const modalRef = useModalFocus(true);
+  const [color, setColor] = useState(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
@@ -308,10 +313,10 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   const hasChanges = rotate !== 0 || flipH || flipV || !fullCrop;
   const outPxW = Math.max(1, Math.round(crop.width * postW));
   const outPxH = Math.max(1, Math.round(crop.height * postH));
-  const busy = Boolean(savingMode);
+  const busy = Boolean(savingMode || adjustmentBusy);
 
   const submitTransform = async (saveMode: 'replace' | 'copy') => {
-    if (!hasChanges || savingMode) return;
+    if (!hasChanges || busy) return;
     setSavingMode(saveMode);
     try {
       await onApply({ rotate, flipH, flipV, crop: fullCrop ? null : crop, saveMode });
@@ -342,8 +347,15 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
   ];
 
   return (
-    <div ref={modalRef} role="dialog" aria-modal="true" aria-label="裁剪与翻转" tabIndex={-1}
+    <div ref={modalRef} role="dialog" aria-modal="true" aria-label={color ? "调色与增强" : "裁剪与翻转"} tabIndex={-1}
       className="absolute inset-0 z-50 safe-inline bg-zinc-950 flex flex-col select-none overflow-y-auto">
+      {adjustments && <div className="shrink-0 flex justify-center gap-2 p-2 text-sm bg-zinc-900 text-white">
+        {['裁剪与翻转', '调色与增强'].map((label, i) =>
+          <button key={label} type="button" disabled={busy} aria-pressed={color === Boolean(i)}
+            className="min-h-10 rounded-lg px-4 aria-pressed:bg-sky-700" onClick={() => setColor(Boolean(i))}>{label}</button>)}
+      </div>}
+      {adjustments && <div className={color ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>{adjustments}</div>}
+      <div className={color ? 'hidden' : 'flex flex-col flex-1 min-h-0'}>
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 border-b border-white/10 bg-zinc-900/90">
         <div className="flex items-center gap-3 min-w-0">
           <button
@@ -505,6 +517,7 @@ export const LightboxCropOverlay: React.FC<LightboxCropOverlayProps> = ({
             </button>
           ))}
         </div>
+      </div>
       </div>
     </div>
   );

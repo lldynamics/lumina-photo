@@ -224,6 +224,11 @@ test('sync stops on a stuck cursor and rejects malformed or unrelated confirmati
   assert.throws(() => validateReceipt(entry, [{ ...ack, revision: -1 }]), /未确认/);
 });
 
+test('free crop preserves independent height at the bottom right corner', () => {
+  assert.deepEqual(cropArea(800, 600, { ...initialAdjustments, ratio: '自由', crop: 0.5, cropHeight: 0.75, x: 1, y: 1 }),
+    { width: 400, height: 450, left: 400, top: 150, fullWidth: 800, fullHeight: 600 });
+});
+
 test('preview crops in rotated coordinates and uses a top-origin offset at every aspect ratio', () => {
   assert.deepEqual(cropArea(400, 300, { ...initialAdjustments, turn: 1, ratio: '方形', crop: 0.5, x: 1, y: 0 }),
     { width: 150, height: 150, left: 150, top: 0, fullWidth: 300, fullHeight: 400 });
