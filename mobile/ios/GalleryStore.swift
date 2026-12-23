@@ -206,6 +206,18 @@ final class GalleryStore {
     var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     var canRead: Bool { status == .authorized || status == .limited }
     var local = [LocalPhoto]()
+    // Share completed PhotoKit changes between the viewer and wall until the next snapshot.
+    var recentLocalFavorites = [String: Bool]()
+    func favoriteState(for item: GalleryItem) -> PhotoFavoriteState {
+        let phone = item.local.map { photo in
+            if let value = recentLocalFavorites[photo.id] { return value }
+            if let index = localOffsets?[photo.id], local.indices.contains(index), local[index].id == photo.id {
+                return local[index].favorite
+            }
+            return photo.favorite
+        }
+        return PhotoFavoriteState(phone: phone, nas: item.remote.map { favorites.value($0, sync: sync) })
+    }
     var remote = [RemotePhoto]()
     var localAlbums = [AlbumLink]()
     var folders = [AlbumLink]()
@@ -529,6 +541,7 @@ final class GalleryStore {
             matchTask?.cancel()
             observer = nil
             events.removeAll(); snapshotBase = nil; snapshotScope = nil; receiptsChanged = false
+            recentLocalFavorites.removeAll()
             local = []; localAlbums = []; keys = [:]; loadingLocal = false
             alerts.ingest = []
             work.albums = []; work.allLibraryCount = 0
@@ -567,6 +580,7 @@ final class GalleryStore {
         localReady = true
         localGeneration += 1
         local = snapshot.photos
+        recentLocalFavorites.removeAll()
         localAlbums = snapshot.albums
         review.updateAccess(snapshot.photos, limited: status == .limited)
         let generation = localGeneration

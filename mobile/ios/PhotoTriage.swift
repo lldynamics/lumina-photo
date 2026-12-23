@@ -162,7 +162,7 @@ struct PhotoTriageSheet: View {
         drag = .zero
         checkpoint()
         let skipped = state.removed + removed
-        actions.toast = skipped > 0 ? "已排除 \(skipped) 项失效、已更改或无权访问的原件" : "已回到上次挑片位置"
+        actions.toast = GalleryToast(skipped > 0 ? "已排除 \(skipped) 项失效、已更改或无权访问的原件" : "已回到上次挑片位置", skipped > 0 ? .warning : .info)
     }
 
     private func beginCurrent() {

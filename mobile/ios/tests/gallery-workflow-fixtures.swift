@@ -34,6 +34,14 @@ enum GalleryWorkflowFixtures {
         let a = photo("a"), b = photo("b")
         let nas = GalleryItem(local: nil, remote: remote(1))
         let both = GalleryItem(local: a.local, remote: remote(1))
+        let remoteDay = WallFeed.build([nas], order: .capture, phone: false, records: [:], catalog: nil).days[0]
+        precondition(remoteDay.mapTarget(source: .nas) == .nas(1))
+        precondition(remoteDay.mapTarget(source: .all) == .nas(1) && remoteDay.mapTarget(source: .phone) == nil)
+        var mixedDay = remoteDay
+        mixedDay.latitude = 31.1
+        mixedDay.longitude = 121.4
+        precondition(mixedDay.mapTarget(source: .all) == .phone(31.1,121.4) && mixedDay.mapTarget(source: .nas) == .nas(1))
+        precondition(mixedDay.mapTarget(source: .phone) == .phone(31.1,121.4))
         let lost = GalleryItem(local: nil, remote: remote(2, missing: true))
         let clip = LocalPhoto(id: "short", date: first, modified: 1, video: true, live: false, duration: 63.9, favorite: false)
         precondition(GalleryItem(local: clip).wallDuration == "1:03")
@@ -65,6 +73,12 @@ enum GalleryWorkflowFixtures {
         var changedPhoto = remote(7)
         changedPhoto.sourceVersion = "changed"
         precondition(restoredMarks.desired(remote(7)) == false && restoredMarks.desired(changedPhoto) == nil)
+        let half = PhotoFavoriteState(phone: true, nas: restoredMarks.desired(remote(7)))
+        precondition(!half.liked && half.partial && half.symbol == "heart.lefthalf.filled")
+        precondition(PhotoFavoriteState(phone: false, nas: true).description == "仅 NAS 已收藏")
+        precondition(PhotoFavoriteState(phone: true, nas: true).liked)
+        precondition(PhotoFavoriteState(phone: nil, nas: true).liked)
+        precondition(!PhotoFavoriteState(phone: false, nas: nil).partial)
         precondition(restoredMarks.desired(remote(7, missing: true)) == nil)
         restoredMarks.acknowledge(restoredMarks.pending[7]!)
         precondition(restoredMarks.pending.isEmpty)

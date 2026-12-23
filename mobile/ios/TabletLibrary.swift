@@ -411,7 +411,7 @@ struct TabletImport: ViewModifier {
                         if let photo = request.placeholderForCreatedAsset { album?.addAssets([photo] as NSArray) }
                     }
                 }
-                actions.toast = "已导入 \(files.count) 项"
+                actions.toast = GalleryToast("已导入 \(files.count) 项")
                 store.scheduleRefresh(work: work)
             } catch { actions.message = "导入失败，\(error.localizedDescription)" }
         }

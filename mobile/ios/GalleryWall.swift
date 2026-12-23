@@ -306,7 +306,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             }
             .sheet(isPresented: $vaultOpen, onDismiss: { vaultItems = [] }) {
                 QuickVaultImportSheet(items: vaultItems) { message in
-                    actions.toast = message
+                    actions.toast = GalleryToast(message, .info)
                     finishSelection()
                 }
             }
@@ -318,7 +318,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     Task {
                         do {
                             try await AlbumMembershipActions.remove(targets, from: album, store: store)
-                            actions.toast = "已移出 \(targets.count) 项"
+                            actions.toast = GalleryToast("已移出 \(targets.count) 项")
                             finishSelection()
                         } catch { actions.message = error.localizedDescription }
                     }
@@ -398,7 +398,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 if rangeRequest != nil || !acrossPages.isEmpty {
                     rangeRequest = nil
                     finishSelection()
-                    actions.toast = "照片列表已更新，请重新核对选择范围"
+                    actions.toast = GalleryToast("照片列表已更新，请重新核对选择范围", .info)
                 }
             }
             .onChange(of: rows.isEmpty) { _, empty in if empty { finishSelection() } }
@@ -504,7 +504,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             .sheet(item: $dropTarget, onDismiss: { dropped = [] }) { target in
                 if target.folderDestination {
                     MoveToFolderSheet(items: dropped, onDone: { text in
-                        actions.toast = text; finishSelection()
+                        actions.toast = GalleryToast(text, .info); finishSelection()
                     }, initialFolder: target)
                 } else {
                     AlbumStudio(items: dropped, destination: target)
@@ -527,25 +527,25 @@ struct GalleryWall<Header: View, Footer: View>: View {
             .sheet(isPresented:$showAdd) { AlbumStudio(items:selectedItems) }
             .sheet(isPresented: $batchDateOpen) {
                 BatchDateSheet(items: selectedItems) { message in
-                    actions.toast = message
+                    actions.toast = GalleryToast(message, .info)
                     finishSelection()
                 }
             }
             .sheet(isPresented: $batchLocationOpen) {
                 BatchLocationSheet(items: selectedItems) { message in
-                    actions.toast = message
+                    actions.toast = GalleryToast(message, .info)
                     finishSelection()
                 }
             }
             .sheet(isPresented: $batchTagsOpen) {
                 BatchTagAndRateSheet(items: selectedItems) { message in
-                    actions.toast = message
+                    actions.toast = GalleryToast(message, .info)
                 }
             }
             .sheet(item: $shareLinkTarget) { CreateShareLinkSheet(target: $0) }
             .sheet(isPresented: $moveToFolderOpen) {
                 MoveToFolderSheet(items: selectedItems) { message in
-                    actions.toast = message
+                    actions.toast = GalleryToast(message, .info)
                     finishSelection()
                 }
             }
@@ -744,11 +744,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
     }
 
     @ViewBuilder private func inspectorPane(for focused: GalleryItem) -> some View {
-        let localLiked = focused.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
-        let nasLiked = focused.remote.map {
-            store.favorites.value($0, sync: store.sync)
-        } ?? false
-        let isLiked = focused.local != nil && focused.remote != nil ? localLiked && nasLiked : localLiked || nasLiked
+        let favorite = store.favoriteState(for: focused)
+        let isLiked = favorite.liked
         VStack(spacing: 0) {
             HStack {
                 Text(selecting ? "已选 \(chosen.count) 项" : "照片信息").font(.headline)
@@ -766,31 +763,31 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     actions.favorite([focused], value: !isLiked, store: store, work: work,
                                      both: focused.local != nil && focused.remote != nil)
                 } label: {
-                    Image(systemName: isLiked ? "heart.fill" : "heart")
+                    Image(systemName: favorite.symbol)
                         .foregroundStyle(isLiked ? Color.pink : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .tint(isLiked ? .pink : nil)
                 .accessibilityLabel(isLiked ? "取消收藏" : "收藏")
                 if !focused.video {
                     Button { inspectorEditing = focused } label: {
-                        Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 32)
+                        Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 44)
                     }.accessibilityLabel("编辑照片")
                 }
                 if multiwindow {
                     Button { separate(focused) } label: {
-                        Image(systemName: "macwindow.badge.plus").frame(maxWidth: .infinity, minHeight: 32)
+                        Image(systemName: "macwindow.badge.plus").frame(maxWidth: .infinity, minHeight: 44)
                     }.accessibilityLabel("在新窗口打开")
                 }
                 if let remote = focused.remote, store.api != nil, !store.offline {
                     Button {
                         shareLinkTarget = .selection([remote.id], title: remote.filename)
                     } label: {
-                        Image(systemName: "link").frame(maxWidth: .infinity, minHeight: 32)
+                        Image(systemName: "link").frame(maxWidth: .infinity, minHeight: 44)
                     }.accessibilityLabel("生成分享外链")
                 }
                 Button(role: .destructive) { requestRemoval([focused]) } label: {
-                    Image(systemName: "trash").frame(maxWidth: .infinity, minHeight: 32)
+                    Image(systemName: "trash").frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .tint(.red)
                 .disabled(store.changingPhotos || actions.busy)
@@ -870,7 +867,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                         .font(.subheadline.weight(active ? .semibold : .regular))
                         .foregroundStyle(active ? .white : .primary)
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .background {
                             if active {
                                 Capsule()
@@ -907,13 +904,13 @@ struct GalleryWall<Header: View, Footer: View>: View {
                                 if lane == 0 {
                                     // Read only the leading column at the pinned date. Never drive scrolling from this value.
                                     let first = item.id == lanes[lane].first?.id
-                                    tile(item).onGeometryChange(for: Bool.self) { geo in
+                                    tile(item, count: count).onGeometryChange(for: Bool.self) { geo in
                                         let rect = geo.frame(in: .named("photoWall"))
                                         return (first || rect.minY <= edge + 1) && rect.maxY > edge - 1
                                     } action: { visible in
                                         if visible && viewer == nil && laneJump == nil { top = item.id }
                                     }
-                                } else { tile(item) }
+                                } else { tile(item, count: count) }
                             }
                         }.frame(width: laneWidth)
                     }
@@ -923,7 +920,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                           spacing: gap, pinnedViews: [.sectionHeaders]) {
                     ForEach(grid.timeline) { day in
                         Section {
-                            grouped(day)
+                            grouped(day, count: count)
                         } header: {
                             dayHeader(day).background {
                                 if pending != nil && landingID != nil {
@@ -938,7 +935,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                 }.scrollTargetLayout()
             } else {
                 LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:gap),count:count),spacing:gap) {
-                    ForEach(rows) { item in tile(item) }
+                    ForEach(rows) { item in tile(item, count: count) }
                 }.scrollTargetLayout()
             }
         }
@@ -1035,16 +1032,13 @@ struct GalleryWall<Header: View, Footer: View>: View {
               let focusID, let index = grid.index[focusID] else { return .ignored }
         let item = rows[index]
         if key == "f" {
-            let local = item.local.map { actions.favorites["p:" + $0.id] ?? $0.favorite } ?? false
-            let nas = item.remote.map { store.favorites.value($0, sync: store.sync) } ?? false
-            let paired = item.local != nil && item.remote != nil
-            let value = !(paired ? local && nas : local || nas)
-            actions.favorite([item], value: value, store: store, work: work, both: paired)
+            let favorite = store.favoriteState(for: item)
+            actions.favorite([item], value: !favorite.liked, store: store, work: work, both: favorite.paired)
             return .handled
         }
         guard let rating = Int(key), (0...5).contains(rating) else { return .ignored }
         guard let remote = item.remote, let api = store.api, !store.offline else {
-            actions.toast = "评分需要连接已入库的 NAS 项目"
+            actions.toast = GalleryToast("评分需要连接已入库的 NAS 项目", .info)
             return .handled
         }
         guard !ratingBusy else { return .handled }
@@ -1054,7 +1048,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             do {
                 try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(rating: rating, expectedSourceVersion: remote.sourceVersion))
                 guard store.api?.session == api.session else { return }
-                actions.toast = rating == 0 ? "已清除评分" : "已评 \(rating) 星"
+                actions.toast = GalleryToast(rating == 0 ? "已清除评分" : "已评 \(rating) 星")
                 ratingRevision += 1
             } catch {
                 if store.api?.session == api.session { actions.message = error.localizedDescription }
@@ -1124,7 +1118,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     ForEach(Array(LibraryScale.allCases.prefix(3).enumerated()),id:\.offset) { offset, level in
                         Button(level.rawValue + "封面") {
                             UserDefaults.standard.set(item.id,forKey:PeriodArt.preference(grid,keys[offset]))
-                            actions.toast = "已设为" + level.rawValue + "封面"
+                            actions.toast = GalleryToast("已设为" + level.rawValue + "封面")
                         }
                     }
                 }
@@ -1141,13 +1135,13 @@ struct GalleryWall<Header: View, Footer: View>: View {
                             do {
                                 try await api.setFolderCover(libraryId: lid, folderPath: path, coverMediaId: remote.id)
                                 await store.refreshRemote()
-                                actions.toast = "已同步设为「\(album.title)」的服务端封面"
+                                actions.toast = GalleryToast("已同步设为「\(album.title)」的服务端封面")
                             } catch {
-                                actions.toast = "已设为本机封面（服务端同步失败：\(error.localizedDescription)）"
+                                actions.toast = GalleryToast("已设为本机封面（服务端同步失败：\(error.localizedDescription)）", .warning)
                             }
                         }
                     } else {
-                        actions.toast = "已设为「\(album.title)」的封面"
+                        actions.toast = GalleryToast("已设为「\(album.title)」的封面")
                     }
                 }
             }
@@ -1156,7 +1150,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     Task {
                         do {
                             try await AlbumMembershipActions.remove([item], from: album, store: store)
-                            actions.toast = "已从「\(album.title)」移出"
+                            actions.toast = GalleryToast("已从「\(album.title)」移出")
                         } catch { actions.message = error.localizedDescription }
                     }
                 }
@@ -1167,15 +1161,19 @@ struct GalleryWall<Header: View, Footer: View>: View {
         }
     }
 
-    @ViewBuilder private func tileStatus(_ item: GalleryItem) -> some View {
+    @ViewBuilder private func tileStatus(_ item: GalleryItem, count: Int) -> some View {
         let state = store.signal(item, work: work)
         if !selecting && marker.shows(state) {
-            Button { statusItem = item } label: {
-                StatusGlyph(state: state).font(.caption.bold()).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                    .frame(width: 23, height: 23)
-                    .background(.regularMaterial, in: Circle()).padding(4)
-                    .frame(width: 44, height: 44, alignment: .topTrailing).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("查看照片状态，" + state.rawValue)
+            let glyph = StatusGlyph(state: state).font(.caption.bold()).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .frame(width: 23, height: 23)
+                .background(.regularMaterial, in: Circle()).padding(4)
+            if count >= 4 {
+                glyph.allowsHitTesting(false).accessibilityHidden(true)
+            } else {
+                Button { statusItem = item } label: {
+                    glyph.frame(width: 44, height: 44, alignment: .topTrailing).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel("查看照片状态，" + state.rawValue)
+            }
         }
     }
 
@@ -1191,7 +1189,8 @@ struct GalleryWall<Header: View, Footer: View>: View {
 
     private func accessibleState(_ item: GalleryItem) -> String {
         let text = item.remote.flatMap { availability[$0.id]?.rawValue } ?? store.signal(item, work: work).rawValue
-        return text + (item.favorite ? "，已收藏" : "")
+        let favorite = store.favoriteState(for: item).description
+        return favorite.isEmpty ? text : text + "，" + favorite
     }
 
     private func tilePreview(_ item: GalleryItem) -> some View {
@@ -1211,7 +1210,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         .clipped().accessibilityHidden(true)
     }
 
-    private func tile(_ item: GalleryItem) -> some View {
+    private func tile(_ item: GalleryItem, count: Int) -> some View {
                 Button { tap(item) } label: {
                     Color.clear.aspectRatio(masonry ? item.aspect : 1, contentMode: .fit)
                         .overlay { Tile(item: item, selected: selecting ? chosen.contains(item.id) : nil) }
@@ -1229,7 +1228,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    tileStatus(item)
+                    tileStatus(item, count: count)
                 }
                 .background {
                     if selecting || initialColumns != nil || (pending != nil && landingID != nil && top == item.id) {
@@ -1319,7 +1318,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
             ?? jump.remoteID.flatMap { id in rows.firstIndex { $0.remote?.id == id } }
             ?? grid.byStamp[jump.stamp]?.first
         guard let index, rows.indices.contains(index) else {
-            pending = nil; actions.toast = "此日期暂不可用，请刷新后重试"; return
+            pending = nil; actions.toast = GalleryToast("此日期暂不可用，请刷新后重试", .warning); return
         }
         let target = rows[index].id
         if let day = grid.day(at:index), day.stacks.contains(where: { $0.contains(index-day.range.lowerBound) }) {
@@ -1392,7 +1391,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         let month = grid.byMonth[WallDate.month(day.id)]
         // A month holding only this day would repeat the day's own count.
         let soleDay = month.map { $0.missing == 0 && $0.loaded == day.range.count } ?? true
-        return WallDayHeader(day:day,month:soleDay ? "" : month?.caption(mixed:mixed) ?? "",
+        return WallDayHeader(day:day,source:store.source,month:soleDay ? "" : month?.caption(mixed:mixed) ?? "",
                              partial:(grid.byStamp[day.id]?.missing ?? 0) > 0,
                              compact:compact && currentStamp == day.id,trip:trip?.count,showEvents:showEvents,
                              calendar:{ calendarOpen = true },select:{
@@ -1410,9 +1409,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
                              },event:{ excerpt($0,WallDate.title(day.id)) })
     }
 
-    @ViewBuilder private func grouped(_ day: TimelineDay) -> some View {
+    @ViewBuilder private func grouped(_ day: TimelineDay, count: Int) -> some View {
         if !fold || selecting || day.stacks.isEmpty || expanded.contains(day.id) || keyboard {
-            ForEach(rows[day.range]) { item in tile(item) }
+            ForEach(rows[day.range]) { item in tile(item, count: count) }
         } else {
             ForEach(rows[day.range]) { item in
                 let offset = (grid.index[item.id] ?? 0) - day.range.lowerBound
@@ -1429,7 +1428,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                                 .galleryZoomSource(item.id, namespace: zoom, radius: cornerStyle.radius)
                         }.buttonStyle(.plain).accessibilityLabel("展开连拍或相似照片，\(range.count) 项")
                     }
-                } else { tile(item) }
+                } else { tile(item, count: count) }
             }
         }
     }

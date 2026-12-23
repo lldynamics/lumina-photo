@@ -1,6 +1,68 @@
 import SwiftUI
 import MapKit
 
+/// NAS wall rows carry a place name only. Fetch coordinates just for the
+/// selected day's first located photo, never for all visible headers.
+struct DayPhotoMap: View {
+    let target: TimelineDay.MapTarget
+    @Environment(GalleryStore.self) private var store
+    @State private var requestedAccess: GalleryAPI?
+    @State private var point: CLLocationCoordinate2D?
+    @State private var issue: String?
+    @State private var retry = 0
+
+    private struct Location: Decodable {
+        let gpsLat: Double?
+        let gpsLng: Double?
+    }
+
+    var body: some View {
+        switch target {
+        case .phone(let lat, let lng):
+            PhotoMap(center: .init(latitude: lat, longitude: lng))
+        case .nas(let id):
+            Group {
+                if let requestedAccess, !requestedAccess.matchesAccess(store.api) {
+                    ContentUnavailableView("访问权限已改变", systemImage: "lock", description: Text("请返回照片墙重新选择地点。"))
+                } else if let point {
+                    PhotoMap(center: point, nas: true)
+                } else if let issue {
+                    ContentUnavailableView {
+                        Label("无法定位拍摄地点", systemImage: "mappin.slash")
+                    } description: { Text(issue) } actions: {
+                        Button("重试") { retry += 1 }
+                    }
+                } else {
+                    ProgressView("正在读取拍摄位置…")
+                }
+            }
+            .task(id: retry) {
+                if let requestedAccess, !requestedAccess.matchesAccess(store.api) { return }
+                issue = nil
+                guard let api = store.api, !store.offline else {
+                    issue = "请连接 NAS 后重试。"
+                    return
+                }
+                requestedAccess = api
+                do {
+                    let value: Location = try await api.get("media/\(id)")
+                    guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
+                    guard let lat = value.gpsLat, let lng = value.gpsLng,
+                          MapBounds.world.contains(lat, lng) else {
+                        issue = "这张照片没有可用的坐标。"
+                        return
+                    }
+                    point = .init(latitude: lat, longitude: lng)
+                } catch {
+                    guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
+                    issue = error.localizedDescription
+                    await store.handle(error, scope: api.session.scope)
+                }
+            }
+        }
+    }
+}
+
 struct PhotoMap: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.horizontalSizeClass) private var size
@@ -17,6 +79,17 @@ struct PhotoMap: View {
     @State private var loading = true
     @State private var error: String?
     @State private var retry = 0
+
+    init(center: CLLocationCoordinate2D? = nil, nas: Bool = false) {
+        _nas = State(initialValue: nas)
+        if let center {
+            let span = 0.08
+            _position = State(initialValue: .region(.init(center: center, span: .init(latitudeDelta: span, longitudeDelta: span))))
+            _bounds = State(initialValue: .viewport(lat: center.latitude, lng: center.longitude, height: span, width: span))
+            _zoom = State(initialValue: 13)
+            _fitted = State(initialValue: true)
+        }
+    }
 
     private struct Query: Equatable {
         let nas: Bool
@@ -134,11 +207,15 @@ struct PhotoMap: View {
                                     Text("\(pin.album.count) 项").font(.caption)
                                 }.contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            Button("放大此处", systemImage: "plus.magnifyingglass") {
+                            Button {
                                 let span = max(0.005, 24 / pow(2.0, Double(zoom)))
                                 position = .region(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: pin.lat, longitude: pin.lng),
                                                                       span: MKCoordinateSpan(latitudeDelta: span, longitudeDelta: span)))
-                            }.labelStyle(.iconOnly).buttonStyle(.borderless).frame(minWidth: 38, minHeight: 44)
+                            } label: {
+                                Image(systemName: "plus.magnifyingglass")
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.borderless).accessibilityLabel("放大此处")
                         }
                     }
                 } header: { Text("当前区域 · \(result.total) 项") }

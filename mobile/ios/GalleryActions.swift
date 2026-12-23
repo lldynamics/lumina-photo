@@ -166,10 +166,9 @@ final class FavoriteOutbox {
 
 @MainActor @Observable
 final class GalleryActions {
-    var toast: String?
+    var toast: GalleryToast?
     var message: String?
     var busy = false
-    var favorites = [String: Bool]()
     fileprivate var batch: ShareBatch?
     fileprivate var dragging: ShareBatch?
     func dragCopies(_ items: [GalleryItem], store: GalleryStore) {
@@ -274,7 +273,7 @@ final class GalleryActions {
         Task {
             do {
                 try await store.downloads.add(photos)
-                toast = "已加入下载任务 \(photos.count) 项"
+                toast = GalleryToast("已加入下载任务 \(photos.count) 项", .info)
             } catch { message = error.localizedDescription }
         }
     }
@@ -301,7 +300,7 @@ final class GalleryActions {
                         assets.enumerateObjects { asset, _, _ in PHAssetChangeRequest(for: asset).isFavorite = value }
                     }
                     completed = localIDs.count
-                    for id in localIDs { favorites["p:" + id] = value }
+                    for id in localIDs { store.recentLocalFavorites[id] = value }
                     store.scheduleRefresh(work: work)
                 }
                 if let api, !targets.isEmpty {
@@ -313,8 +312,8 @@ final class GalleryActions {
                     if pending > 0 {
                         message = store.favorites.issue ?? "已记录 \(pending) 项 NAS 收藏更改，联网后自动重试。可在待处理中心查看。"
                     }
-                    if items.count > 1 { toast = "本机 \(completed) 项 · NAS \(targets.count - pending) 项已同步" }
-                } else if items.count > 1 { toast = "本机已更新 \(completed) 项收藏" }
+                    if items.count > 1 { toast = GalleryToast("本机 \(completed) 项 · NAS \(targets.count - pending) 项已同步", pending > 0 ? .warning : .success) }
+                } else if items.count > 1 { toast = GalleryToast("本机已更新 \(completed) 项收藏") }
                 if !Task.isCancelled && completed + targets.count > 0 { onRecorded?() }
             } catch {
                 if !Task.isCancelled { message = "本机已更新 \(completed) 项。\n" + error.localizedDescription }

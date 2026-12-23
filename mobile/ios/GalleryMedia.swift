@@ -640,7 +640,7 @@ struct GalleryViewer: View {
     @State private var removal: RemovalPlan?
     @State private var confirm = false
     @State private var notice: String?
-    @State private var queued: String?
+    @State private var queued: GalleryToast?
     @EnvironmentObject private var work: UploadModel
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var chrome = true
@@ -917,12 +917,8 @@ struct GalleryViewer: View {
                 let ch = press.characters.lowercased()
                 switch ch {
                 case "f":
-                    let local = current.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
-                    let nas = current.remote.map {
-                        store.favorites.value($0, sync: store.sync)
-                    } ?? false
-                    actions.favorite([current], value: !(current.local != nil && current.remote != nil ? local && nas : local || nas), store: store, work: work,
-                                     both: current.local != nil && current.remote != nil)
+                    let favorite = store.favoriteState(for: current)
+                    actions.favorite([current], value: !favorite.liked, store: store, work: work, both: favorite.paired)
                     return .handled
                 case "i":
                     showInfo.toggle()
@@ -1021,11 +1017,11 @@ struct GalleryViewer: View {
                 } else if visible { bottom.transition(.opacity) }
             }
             .sheet(isPresented: $addToAlbum) { AlbumStudio(items: [current]) }
-            .sheet(isPresented: $chooseCover) { CoverPicker(item: current) { queued = $0 } }
+            .sheet(isPresented: $chooseCover) { CoverPicker(item: current) { queued = GalleryToast($0, .info) } }
             .sheet(isPresented: $showStatus) { StatusSheet(item: current) }
             .sheet(item: $shareLinkTarget) { CreateShareLinkSheet(target: $0) }
             .sheet(isPresented: $showVaultImport) {
-                QuickVaultImportSheet(items: [current]) { queued = $0 }
+                QuickVaultImportSheet(items: [current]) { queued = GalleryToast($0, .info) }
             }
             .fullScreenCover(isPresented:$editing) { PhotoStudio(item:current) }
             .fullScreenCover(isPresented:$original) { PhotoStudio(item:current,original:true) }
@@ -1200,15 +1196,15 @@ struct GalleryViewer: View {
                         do {
                             try await api.setFolderCover(libraryId: lid, folderPath: path, coverMediaId: remote.id)
                             await store.refreshRemote()
-                            queued = "已同步设为「\(album.title)」的服务端封面"
+                            queued = GalleryToast("已同步设为「\(album.title)」的服务端封面")
                         } catch {
-                            queued = "已设为本机封面（服务端同步失败：\(error.localizedDescription)）"
+                            queued = GalleryToast("已设为本机封面（服务端同步失败：\(error.localizedDescription)）", .warning)
                         }
                     }
                 } else if let album, !album.locked, album.members == nil,
                           album.localID != nil || album.subset != nil || album.filter["albumId"] != nil {
                     AlbumPreferences.cover(current, for: album, scope: store.visibleScope)
-                    queued = "已设为「\(album.title)」的封面"
+                    queued = GalleryToast("已设为「\(album.title)」的封面")
                 } else { chooseCover = true }
             }.disabled(current.video && current.local == nil && store.offline)
         } label: { Label("照片工具", systemImage: "ellipsis.circle") }
@@ -1267,15 +1263,13 @@ struct GalleryViewer: View {
     }
 
     @ViewBuilder private var favoriteControl: some View {
-        let local = current.local.map { actions.favorites["p:\($0.id)"] ?? $0.favorite } ?? false
-        let nas = current.remote.map {
-            store.favorites.value($0, sync: store.sync)
-        } ?? false
-        let hasBoth = current.local != nil && current.remote != nil
-        let liked = hasBoth ? local && nas : local || nas
-        Button(liked ? "取消收藏" : "收藏", systemImage: liked ? "heart.fill" : hasBoth && local != nas ? "heart.lefthalf.filled" : "heart") {
+        let favorite = store.favoriteState(for: current)
+        let local = favorite.phone == true, nas = favorite.nas == true
+        let hasBoth = favorite.paired, liked = favorite.liked
+        Button(liked ? "取消收藏" : "收藏", systemImage: favorite.symbol) {
             actions.favorite([current], value: !liked, store: store, work: work, both: hasBoth)
         }
+        .accessibilityValue(favorite.description)
         .foregroundStyle(liked ? Color.pink : .white)
         .symbolEffect(.bounce, value: liked)
         .contextMenu {
@@ -1305,7 +1299,7 @@ struct GalleryViewer: View {
                 let output = try await PictureRenderer.shared.render(input, edit: edit)
                 guard store.visibleScope == scope, access?.matchesAccess(store.api) != false, item.id == current.id else { return }
                 UIPasteboard.general.image = output
-                queued = "已复制当前图片"
+                queued = GalleryToast("已复制当前图片")
             } catch { notice = error.localizedDescription }
         }
     }
@@ -1316,7 +1310,7 @@ struct GalleryViewer: View {
             guard let remote = current.remote, remote.id == mediaID else { return }
             try await api.updateMetadata(mediaID, patch: MediaMetadataPatch(rating: value, expectedSourceVersion: remote.sourceVersion))
             guard api.matchesAccess(store.api) else { return }
-            queued = value == 0 ? "已清除评分" : "已评 \(value) 星"
+            queued = GalleryToast(value == 0 ? "已清除评分" : "已评 \(value) 星")
         } catch {
             notice = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
@@ -1329,7 +1323,7 @@ struct GalleryViewer: View {
         defer { restoring = false }
         do {
             try await store.downloads.add([photo])
-            queued = "已加入下载任务，可在相册页查看"
+            queued = GalleryToast("已加入下载任务，可在相册页查看", .info)
         } catch {
             notice = error.localizedDescription
             await store.handle(error, scope: api.session.scope)

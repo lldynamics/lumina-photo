@@ -476,7 +476,10 @@ struct WallFeed: Sendable {
             let item = items[i]
             if item.remote != nil { day.remoteCount += 1 }
             if item.video { day.videos += 1 }
-            if let name = item.remote?.locationName, !name.isEmpty { place = place == nil || place == name ? name : "多个地点" }
+            if let remote = item.remote, let name = remote.locationName, !name.isEmpty {
+                if day.locatedRemoteID == nil { day.locatedRemoteID = remote.id }
+                place = place == nil || place == name ? name : "多个地点"
+            }
             if let x = item.local?.latitude, let y = item.local?.longitude {
                 if let lat, let lng {
                     if abs(x-lat) + abs(y-lng) > 0.06 { place = "多个地点" }

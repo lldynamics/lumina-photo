@@ -373,13 +373,32 @@ struct GridLoading: View {
     }
 }
 
+struct GalleryToast: Equatable {
+    enum Tone { case success, info, warning }
+    let message: String
+    let tone: Tone
+
+    init(_ message: String, _ tone: Tone = .success) {
+        self.message = message
+        self.tone = tone
+    }
+
+    @ViewBuilder var icon: some View {
+        switch tone {
+        case .success: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .info: Image(systemName: "info.circle.fill").foregroundStyle(.blue)
+        case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        }
+    }
+}
+
 private struct ToastOverlay: ViewModifier {
-    @Binding var message: String?
+    @Binding var toast: GalleryToast?
     @Environment(\.accessibilityReduceMotion) private var reduced
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
-            if let message {
-                Label(message, systemImage: "checkmark.circle.fill")
+            if let toast {
+                Label { Text(toast.message) } icon: { toast.icon }
                     .font(.callout.weight(.medium))
                     .multilineTextAlignment(.leading)
                     .lineLimit(3)
@@ -395,13 +414,13 @@ private struct ToastOverlay: ViewModifier {
                     .padding(.top, 10)
                     .allowsHitTesting(false)
                     .transition(reduced ? .opacity : .move(edge: .top).combined(with: .opacity))
-                    .task(id: message) {
-                        UIAccessibility.post(notification: .announcement, argument: message)
-                        do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
-                        if self.message == message { self.message = nil }
+                    .task(id: toast) {
+                        UIAccessibility.post(notification: .announcement, argument: toast.message)
+                        do { try await Task.sleep(for: .seconds(toast.tone == .warning ? 5 : 2.5)) } catch { return }
+                        if self.toast == toast { self.toast = nil }
                     }
             }
-        }.animation(reduced ? nil : .snappy(duration: 0.22), value: message)
+        }.animation(reduced ? nil : .snappy(duration: 0.22), value: toast)
     }
 }
 
@@ -418,7 +437,11 @@ extension View {
     func galleryHeading() -> some View {
         font(.title2.bold()).accessibilityAddTraits(.isHeader)
     }
-    func galleryToast(_ message: Binding<String?>) -> some View { modifier(ToastOverlay(message: message)) }
+    func galleryToast(_ message: Binding<String?>) -> some View {
+        modifier(ToastOverlay(toast: Binding(get: { message.wrappedValue.map { GalleryToast($0) } },
+                                             set: { message.wrappedValue = $0?.message })))
+    }
+    func galleryToast(_ toast: Binding<GalleryToast?>) -> some View { modifier(ToastOverlay(toast: toast)) }
     func galleryOLEDBackground() -> some View { modifier(OLEDListBackground()) }
 
     /// iOS 26 draws Liquid Glass bars with a scroll edge effect. A forced bar material would
@@ -466,6 +489,7 @@ enum WallBookmark {
 
 struct WallDayHeader: View {
     let day: TimelineDay
+    let source: PhotoSource
     let month: String
     let partial: Bool
     let compact: Bool
@@ -519,7 +543,7 @@ struct WallDayHeader: View {
     private var date: some View {
         Button(action:calendar) {
             HStack(spacing:4) { Text(title).fontWeight(.semibold); Image(systemName:"chevron.down").font(.caption2) }
-                .frame(minHeight:30).contentShape(Rectangle())
+                .frame(minHeight:44).contentShape(Rectangle())
         }.accessibilityAddTraits(.isHeader).accessibilityHint("跳转到日期")
             .contextMenu { Button("从此日期开始选择", action: range) }
     }
@@ -539,9 +563,9 @@ struct WallDayHeader: View {
         Button(count,action:select).font(.caption).foregroundStyle(.secondary).accessibilityHint("选择当天已加载项目")
     }
     @ViewBuilder private var location: some View {
-        if day.place != nil || (resolve && day.latitude != nil) {
+        if let target = day.mapTarget(source: source), day.place != nil || resolve {
             NavigationLink {
-                PhotoMap()
+                DayPhotoMap(target: target)
             } label: {
                 if let name = day.place { Text(name) }
                 else if let lat = day.latitude, let lng = day.longitude { PlaceLabel(lat:lat,lng:lng,title:nil) }

@@ -1,5 +1,18 @@
 import Foundation
 
+struct PhotoFavoriteState: Equatable, Sendable {
+    let phone: Bool?
+    let nas: Bool?
+    var paired: Bool { phone != nil && nas != nil }
+    var partial: Bool { paired && phone != nas }
+    var liked: Bool { !partial && (phone == true || nas == true) }
+    var symbol: String { partial ? "heart.lefthalf.filled" : liked ? "heart.fill" : "heart" }
+    var description: String {
+        if partial { return phone == true ? "仅本机已收藏" : "仅 NAS 已收藏" }
+        return liked ? "已收藏" : ""
+    }
+}
+
 enum PhotoSource: String, CaseIterable, Sendable {
     case all = "全部", phone = "本机", nas = "NAS"
     var title: String { self == .all ? "全部来源" : rawValue }
@@ -98,6 +111,20 @@ struct TimelineDay: Identifiable, Sendable {
     var place: String?
     var latitude: Double?
     var longitude: Double?
+    var locatedRemoteID: Int?
+
+    enum MapTarget: Equatable {
+        case phone(Double, Double)
+        case nas(Int)
+    }
+
+    func mapTarget(source: PhotoSource) -> MapTarget? {
+        if source != .nas, let latitude, let longitude, MapBounds.world.contains(latitude, longitude) {
+            return .phone(latitude, longitude)
+        }
+        if source != .phone, let locatedRemoteID { return .nas(locatedRemoteID) }
+        return nil
+    }
 
     // Vertical keyboard navigation respects partially filled rows at a day boundary.
     static func step(from index: Int, by distance: Int, in days: [Self], total: Int) -> Int {

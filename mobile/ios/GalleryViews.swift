@@ -763,10 +763,12 @@ struct ConnectPrompt: View {
 struct Tile: View {
     let item: GalleryItem
     let selected: Bool?
+    @Environment(GalleryStore.self) private var store
 
     private var markers: some View {
-        HStack(spacing: 4) {
-            if item.favorite { Image(systemName: "heart.fill") }
+        let favorite = store.favoriteState(for: item)
+        return HStack(spacing: 4) {
+            if favorite.liked || favorite.partial { Image(systemName: favorite.symbol) }
             if item.live { Image(systemName: "livephoto") }
             if let badge = item.rawBadge, !item.video {
                 ViewThatFits(in: .horizontal) {
