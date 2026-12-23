@@ -251,6 +251,9 @@ export interface ThumbBatchHeader {
 }
 
 export interface MediaFilterParams {
+  groupPhotosOnly?: boolean;
+  outsideAlbumsOnly?: boolean;
+  city?: string;
   /** Browsing All Photos only. Never saved as a smart album condition. */
   allPhotosView?: boolean;
   /** Internal mobile sync scope. Never parsed from a query or a saved rule. */

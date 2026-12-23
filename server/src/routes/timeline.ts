@@ -62,6 +62,7 @@ export interface TimelineQuery {
   type?: string; favorite?: string; inbox?: string; minRating?: string; albumId?: string; includeSubAlbums?: string;
   tagPath?: string; libraryId?: string; folderPath?: string; includeSubfolders?: string; search?: string;
   trashed?: string; screenshots?: string; minFileSizeBytes?: string; maxFileSizeBytes?: string; rawOnly?: string;
+  groupPhotosOnly?: string; outsideAlbumsOnly?: string; city?: string;
   hasLivePhotoOnly?: string; location?: string; minLat?: string; maxLat?: string; minLng?: string; maxLng?: string;
   overviewBucket?: string; dateFrom?: string; dateTo?: string; recentDays?: string; personId?: string;
 }
@@ -80,6 +81,7 @@ export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
     ['favorite', 'favoriteOnly'], ['inbox', 'inboxOnly'], ['trashed', 'trashedOnly'],
     ['screenshots', 'screenshotsOnly'], ['rawOnly', 'rawOnly'],
     ['namedLocationOnly', 'namedLocationOnly'],
+    ['groupPhotosOnly', 'groupPhotosOnly'], ['outsideAlbumsOnly', 'outsideAlbumsOnly'],
     ['hasLivePhotoOnly', 'hasLivePhotoOnly'], ['includeSubfolders', 'includeSubfolders'],
   ] as const) {
     if (isTruthyQueryFlag(q[query])) filter[field] = true;
@@ -92,7 +94,7 @@ export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
     const value = Number(q[field]);
     if (Number.isInteger(value) && value > 0) filter[field] = value;
   }
-  for (const field of ['tagPath', 'location', 'overviewBucket', 'dateFrom', 'dateTo', 'search'] as const) {
+  for (const field of ['tagPath', 'location', 'city', 'overviewBucket', 'dateFrom', 'dateTo', 'search'] as const) {
     const value = q[field]?.trim();
     if (value) filter[field] = value;
   }

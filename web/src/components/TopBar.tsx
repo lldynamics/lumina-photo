@@ -11,6 +11,10 @@ import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { aiProgress, scanProgress } from '../lib/backgroundTasks';
 import { findAlbumById } from '../lib/folderTree';
 import { ruleLabels } from '../lib/smartRules';
+import { api } from '../lib/api';
+import { faceThumbUrl } from '../lib/format';
+import { useResource } from '../hooks/useResource';
+import type { AdvancedFilter } from '../lib/timelineFilter';
 import type { MediaType } from '../lib/types';
 import { DensitySelector } from './shared/DensitySelector';
 import { SelectionActions } from './MobileSelectionBar';
@@ -30,6 +34,75 @@ const toolButton = 'shrink-0 min-h-11 lg:min-h-9 min-w-10 inline-flex items-cent
 const menuButton = 'w-full flex items-center gap-2.5 rounded-xl min-h-11 text-left px-3 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 [&_svg]:size-4';
 const supportsWall = (section: string) => ['all', 'inbox', 'favorites', 'folderAlbum', 'album', 'smartAlbum', 'tag'].includes(section);
 
+function AdvancedControls() {
+  const { advanced: f, setAdvanced } = useNavigation();
+  const field = 'w-full min-w-0 min-h-10 px-2 mt-1 rounded-lg bg-zinc-100 dark:bg-zinc-800';
+  return <>
+    <div className="grid grid-cols-2 gap-2 px-2">
+      {(['rawOnly', 'hasLivePhotoOnly', 'groupPhotosOnly', 'outsideAlbumsOnly'] as const).map(key =>
+        <label key={key} className="flex gap-2 items-center min-h-10">
+          <input type="checkbox" className="size-4" checked={!!f[key]}
+            onChange={e => setAdvanced({ ...f, [key]: e.target.checked })} />{ruleLabels({ [key]: true })[0]}
+        </label>)}
+    </div>
+    <label className="block px-2">城市<input type="search" className={field} maxLength={100}
+      value={f.city ?? ''} onChange={e => setAdvanced({ ...f, city: e.target.value })} placeholder="如北京" /></label>
+    <div className="grid grid-cols-2 gap-2 px-2">
+      <label>开始日期<input className={field} type="date" value={f.dateFrom ?? ''}
+        onChange={e => setAdvanced({ ...f, dateFrom: e.target.value })} /></label>
+      <label>结束日期<input className={field} type="date" value={f.dateTo ?? ''}
+        onChange={e => setAdvanced({ ...f, dateTo: e.target.value })} /></label>
+    </div>
+    {f.dateFrom && f.dateTo && f.dateFrom > f.dateTo && <p className="px-2 text-red-600">开始日期不能晚于结束日期</p>}
+  </>;
+}
+
+function SearchSuggestions({ history, clear, close, remember }: {
+  history: string[]; clear: () => void; close: () => void; remember: () => void;
+}) {
+  const nav = useNavigation();
+  const catalog = useCatalog();
+  const key = JSON.stringify([catalog.authScope, catalog.privacyRefreshNonce]);
+  const people = useResource(key, signal => api.getPeople(false, signal));
+  const places = useResource(key, signal => api.getLocations(signal));
+  const term = nav.searchInput.trim().toLowerCase();
+  const matches = (text: string) => text.toLowerCase().includes(term);
+  const choose = (patch: AdvancedFilter) => {
+    nav.setAdvanced(current => ({ ...current, ...patch }));
+    nav.setSearchInput('');
+    close();
+  };
+  const recent = history.filter(matches);
+  return <div aria-label="搜索建议" role="group"
+    onMouseDown={e => { if (e.button === 0) e.preventDefault(); }}
+    className="absolute top-full left-0 right-0 mt-2 z-40 p-2 max-h-[min(60dvh,28rem)] overflow-y-auto bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-xl rounded-2xl text-sm">
+    {recent.length > 0 && <>
+      <div className="flex items-center justify-between px-3 text-xs text-zinc-500">
+        最近搜索<button type="button" className="min-h-9" onClick={clear}>清除历史</button>
+      </div>
+      {recent.map(text => <button type="button" key={text} className={menuButton}
+        onClick={() => { nav.setSearchInput(text); close(); }}><Search /><span className="truncate">{text}</span></button>)}
+    </>}
+    {people.data?.people.filter(p => !p.isHidden && matches(p.displayName)).slice(0, 3).map(person =>
+      <button type="button" className={menuButton} key={person.id} onClick={() => choose({ personId: person.id })}>
+        {person.coverFaceId && <img alt="" src={faceThumbUrl(person.coverFaceId)} className="size-7 object-cover rounded-full" />}
+        <span className="truncate">人物 · {person.displayName}</span>
+      </button>)}
+    {places.data?.cities.filter(p => matches(p.locationName)).slice(0, 3).map(place =>
+      <button type="button" className={menuButton} key={place.locationName} onClick={() => choose({ location: place.locationName })}>
+        <span className="truncate">城市 · {place.locationName}</span>
+      </button>)}
+    {catalog.tags.filter(tag => matches(tag.path)).slice(0, 3).map(tag =>
+      <button type="button" className={menuButton} key={tag.path} onClick={() => choose({ tagPath: tag.path })}>
+        <span className="truncate">标签 · {tag.path}</span>
+      </button>)}
+    <button type="button" className={menuButton + ' border-t border-zinc-500/20 text-violet-700 dark:text-violet-300'}
+      onClick={() => { remember(); close(); nav.changeSearchMode('semantic'); }}>
+      <Sparkles /><span className="truncate">用 AI 语义搜{term ? '「' + nav.searchInput.trim() + '」' : '…'}</span>
+    </button>
+  </div>;
+}
+
 const ActiveFilters: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
@@ -38,6 +111,10 @@ const ActiveFilters: React.FC = () => {
   const savedText = saved ? ruleLabels(saved, catalog.libraries.find(l => l.id === saved.libraryId)?.name,
     saved.albumId ? findAlbumById(catalog.albums, saved.albumId)?.name : undefined).join(' · ') : '';
   const chips = [
+    ...(Object.keys(nav.advanced) as (keyof AdvancedFilter)[]).filter(key => nav.advanced[key]).map(key => ({
+      label: ruleLabels({ [key]: nav.advanced[key] })[0],
+      remove: () => nav.setAdvanced(current => ({ ...current, [key]: undefined })),
+    })),
     { label: nav.searchInput.trim() && `“${nav.searchInput.trim()}”`, remove: () => nav.setSearchInput('') },
     { label: nav.mediaTypeFilter && (nav.mediaTypeFilter === 'photo' ? '照片' : '视频'), remove: () => nav.setMediaTypeFilter(undefined) },
     { label: nav.screenshotsOnly && '截屏', remove: () => nav.setScreenshotsOnly(false) },
@@ -94,6 +171,7 @@ const ToolPanel: React.FC<{ tool: Tool; close: () => void }> = ({ tool, close })
         </label>
         <label className="flex items-center justify-between px-2 min-h-10">仅看截屏<input type="checkbox" className="size-4" checked={nav.screenshotsOnly} onChange={e => nav.setScreenshotsOnly(e.target.checked)} /></label>
         {nav.section === 'folderAlbum' && <label className="flex items-center justify-between px-2 min-h-10">含子相册<input type="checkbox" className="size-4" checked={nav.includeSubfolders} onChange={nav.toggleIncludeSubfolders} /></label>}
+        <AdvancedControls />
         <div className="flex justify-between items-center pt-2 border-t border-zinc-200 dark:border-zinc-700">
           <button type="button" className="min-h-10 px-2" onClick={nav.clearFilters}>{nav.activeSmartAlbum ? '清除临时筛选' : '清除条件'}</button>
           <button type="button" onClick={close} className="min-h-10 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white">{nav.countReady ? `查看 ${nav.totalCount.toLocaleString()} 项` : '完成'}</button>
@@ -149,10 +227,31 @@ export const TopBar: React.FC = () => {
   const [tool, setTool] = useState<Tool | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const [suggest, setSuggest] = useState(false);
+  const [history, setHistory] = useState<string[]>([]);
+  const remember = () => {
+    const q = nav.searchInput.trim();
+    if (q) setHistory(prev => [q, ...prev.filter(t => t !== q)].slice(0, 5));
+  };
+  useEffect(() => { setHistory([]); setSuggest(false); }, [catalog.authScope, catalog.privacyRefreshNonce]);
   useEffect(() => {
     setTool(null);
+    setSuggest(false);
     setSearchOpen(false);
   }, [nav.section, mobileSelectMode, selectedCount, ov.anyOverlayOpen]);
+  useEffect(() => {
+    const focusSearch = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (e.key !== '/' || e.isComposing || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey ||
+          target?.isContentEditable || target?.closest('input, textarea, select, [role="textbox"]') ||
+          ov.anyOverlayOpen || document.querySelector('[role="dialog"], [role="menu"]') || !input.current) return;
+      e.preventDefault();
+      setSearchOpen(true);
+      requestAnimationFrame(() => input.current?.focus());
+    };
+    window.addEventListener('keydown', focusSearch);
+    return () => window.removeEventListener('keydown', focusSearch);
+  }, [ov.anyOverlayOpen]);
   // Collection tools provide their own heading, filters and actions.
   if (nav.section === 'family' || nav.section === 'insights' || nav.showOnboarding) return <BackgroundTasks />;
 
@@ -222,6 +321,8 @@ export const TopBar: React.FC = () => {
   const supportsGrid = !['duplicates', 'storage', 'semantic'].includes(nav.section) && !nav.activeFolderLockState &&
     (nav.section !== 'people' || nav.activePersonId !== null);
   const searchable = supportsGrid || semantic;
+  const filterCount = [...Object.values(nav.advanced), nav.mediaTypeFilter, nav.minRating, nav.screenshotsOnly,
+    nav.section === 'folderAlbum' && !nav.includeSubfolders].filter(Boolean).length;
   const toolTrigger = (label: Tool, icon: React.ReactNode) => (
     <button type="button" data-browse-tool aria-expanded={tool === label} aria-label={label} title={label} aria-haspopup="dialog"
       className={toolButton} onClick={() => setTool(tool === label ? null : label)}>
@@ -248,13 +349,31 @@ export const TopBar: React.FC = () => {
         {searchable && <>
           <button type="button" onClick={() => { setSearchOpen(!searchOpen); if (!searchOpen) requestAnimationFrame(() => input.current?.focus()); }}
             aria-expanded={searchOpen || semantic} aria-label="搜索照片" className={`${toolButton} @min-[39rem]:hidden`}><Search /></button>
-          <form role="search" onSubmit={e => { e.preventDefault(); if (semantic) void nav.runSemanticSearch({ query: nav.searchInput }); }}
-            className={`${searchOpen || semantic ? 'flex' : 'hidden'} @min-[39rem]:flex order-last @min-[39rem]:order-none items-center gap-1.5 w-full @min-[39rem]:w-[clamp(15rem,32cqw,26rem)] min-h-10 rounded-xl px-2 bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus-within:border-blue-500`}>
+          <form role="search" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setSuggest(false); }}
+            onKeyDown={e => {
+              if (!suggest || e.nativeEvent.isComposing) return;
+              if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); input.current?.focus(); setSuggest(false); }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                const options = [input.current, ...Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="group"] button'))];
+                const index = options.indexOf(e.target as HTMLInputElement);
+                e.preventDefault();
+                options[(index + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length]?.focus();
+              }
+            }}
+            onSubmit={e => { e.preventDefault(); remember(); setSuggest(false); if (semantic) void nav.runSemanticSearch({ query: nav.searchInput }); }}
+            className={`relative ${searchOpen || semantic ? 'flex' : 'hidden'} @min-[39rem]:flex order-last @min-[39rem]:order-none items-center gap-1.5 w-full @min-[39rem]:w-[clamp(15rem,32cqw,26rem)] min-h-10 rounded-xl px-2 bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus-within:border-blue-500`}>
             <Search className="size-4 shrink-0 text-zinc-500" />
-            <input ref={input} type="search" aria-label="搜索照片或文字" value={nav.searchInput} onChange={e => nav.setSearchInput(e.target.value)}
+            {semantic && nav.activeFolder &&
+              <span className="max-w-24 truncate text-xs text-violet-600" title={nav.activeFolder.folderPath}>
+                {nav.activeFolder.folderPath.split('/').pop() || catalog.libraries.find(l => l.id === nav.activeFolder?.libraryId)?.name}
+                {nav.includeSubfolders ? '及子目录' : '内'}
+              </span>}
+            <input ref={input} type="search" aria-keyshortcuts="/" aria-label="搜索照片或文字" value={nav.searchInput} autoComplete="off"
+              onFocus={() => setSuggest(!semantic)} onClick={() => setSuggest(!semantic)}
+              onChange={e => { nav.setSearchInput(e.target.value); setSuggest(!semantic); }}
               placeholder={semantic ? '描述画面，如海边日落' : '搜索照片、地点、文字'} className="flex-1 min-w-0 text-base lg:text-sm bg-transparent outline-none [&::-webkit-search-cancel-button]:hidden" />
             {(nav.searchInput || searchOpen) && <button type="button" onClick={() => {
-              nav.setSearchInput(''); setSearchOpen(false);
+              nav.setSearchInput(''); setSearchOpen(false); setSuggest(false);
               if (semantic) nav.resetSemanticSearch();
             }} aria-label="清空搜索" className="size-8 grid place-items-center"><X className="size-4" /></button>}
             <button type="button" onClick={() => nav.changeSearchMode(semantic ? 'keyword' : 'semantic')} aria-pressed={semantic}
@@ -262,10 +381,12 @@ export const TopBar: React.FC = () => {
               className="flex items-center justify-center gap-1 text-xs rounded-lg min-h-8 px-2 text-zinc-600 dark:text-zinc-300 aria-pressed:bg-violet-600 aria-pressed:text-white hover:bg-zinc-200 dark:hover:bg-zinc-700">
               <Sparkles className="size-3.5" />AI
             </button>
+            {!semantic && suggest && <SearchSuggestions history={history} clear={() => setHistory([])}
+              close={() => setSuggest(false)} remember={remember} />}
             {semantic && <button type="submit" className="min-h-8 px-2 rounded-lg text-sm font-medium">搜图</button>}
           </form>
         </>}
-        {supportsGrid && toolTrigger('筛选', <SlidersHorizontal />)}
+        {supportsGrid && toolTrigger('筛选', <><SlidersHorizontal />{filterCount > 0 && <span className="rounded-full bg-blue-600 text-white px-1.5 text-xs">{filterCount}</span>}</>)}
         {supportsGrid && toolTrigger('显示', <Grid2X2 />)}
         {toolTrigger('更多操作', <Ellipsis />)}
       </div>

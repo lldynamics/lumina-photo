@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Minimize2 } from 'lucide-react';
+import { QuickJump } from './components/QuickJump';
 import { ConfirmationProvider } from './components/shared/Confirmation';
 import { AdminLoginGate } from './components/AdminAuthModal';
 import { AppMainContent } from './components/app/AppMainContent';
@@ -67,6 +68,7 @@ const AppShell = () => {
 
   return (
     <div className="album-shell h-dvh safe-inline flex bg-white dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100 overflow-hidden">
+      <QuickJump />
       {!wallOnly && <Sidebar />}
       <main
         ref={mainRef}

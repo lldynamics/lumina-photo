@@ -412,7 +412,7 @@ export const SelectionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     scope,
     nav.section, nav.activeFolder?.libraryId, nav.activeFolder?.folderPath, nav.includeSubfolders,
     nav.activeAlbumId, nav.activePersonId, nav.activeSmartAlbumId, nav.activeTagPath,
-    nav.mediaTypeFilter, nav.minRating, nav.screenshotsOnly, nav.debouncedSearch, nav.searchMode,
+    nav.advanced, nav.mediaTypeFilter, nav.minRating, nav.screenshotsOnly, nav.debouncedSearch, nav.searchMode,
   ]);
 
   useEffect(() => {

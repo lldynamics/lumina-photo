@@ -157,6 +157,17 @@ export function buildWhereClause(
   if (filter.mediaType) { clauses.push('m.media_type = ?'); params.push(filter.mediaType); }
   if (filter.favoriteOnly) clauses.push('m.is_favorite = 1');
   if (filter.inboxOnly) clauses.push('m.is_organized = 0');
+  if (filter.groupPhotosOnly) {
+    clauses.push("m.media_type='photo' AND EXISTS (SELECT 1 FROM media_faces f LEFT JOIN people p ON p.id=f.person_id " +
+      "WHERE f.media_id=m.id AND COALESCE(p.is_hidden,0)=0 LIMIT 1 OFFSET 1)");
+  }
+  if (filter.outsideAlbumsOnly) clauses.push('NOT EXISTS (SELECT 1 FROM album_media am WHERE am.media_id=m.id)');
+  if (filter.city?.trim()) {
+    const city = filter.city.trim().replaceAll(' ', '').replace(/市$/, '');
+    const place = "('·' || replace(m.location_name, ' ', '') || '·')";
+    clauses.push(`(instr(${place},?) > 0 OR instr(${place},?) > 0)`);
+    params.push(`·${city}·`, `·${city}市·`);
+  }
   if (filter.screenshotsOnly) clauses.push('m.is_screenshot = 1');
   if (filter.minRating && filter.minRating > 0) { clauses.push('m.rating >= ?'); params.push(filter.minRating); }
   if (filter.minFileSizeBytes && filter.minFileSizeBytes > 0) { clauses.push('(m.file_size + COALESCE(m.live_photo_size, 0)) >= ?'); params.push(filter.minFileSizeBytes); }
@@ -355,9 +366,9 @@ export function mapMediaRow(row: Record<string, unknown>): MediaItem {
 export const MEDIA_ITEM_SELECT =
   'm.id, m.library_id, m.filename, m.media_type, m.width, m.height, m.duration_ms, m.taken_at, m.taken_at_ts, m.month_bucket, m.estimated_period, m.day_bucket, m.thumbhash, m.thumb_ready, m.missing_since, m.live_photo_rel_path, m.is_favorite, m.rating, m.is_organized, m.is_screenshot, m.is_hdr, m.file_size, m.mtime_ms, m.location_name, m.deleted_at';
 
-const TRUE_FLAG_KEYS = ['matchNone', 'favoriteOnly', 'inboxOnly', 'screenshotsOnly', 'rawOnly', 'hasLivePhotoOnly', 'namedLocationOnly'] as const;
+const TRUE_FLAG_KEYS = ['matchNone', 'groupPhotosOnly', 'outsideAlbumsOnly', 'favoriteOnly', 'inboxOnly', 'screenshotsOnly', 'rawOnly', 'hasLivePhotoOnly', 'namedLocationOnly'] as const;
 const BOOL_KEYS = ['includeSubAlbums', 'includeSubfolders'] as const;
-const TRIM_STR_KEYS = ['tagPath', 'location', 'search', 'overviewBucket', 'dateFrom', 'dateTo'] as const;
+const TRIM_STR_KEYS = ['tagPath', 'location', 'city', 'search', 'overviewBucket', 'dateFrom', 'dateTo'] as const;
 const POS_INT_KEYS = ['personId', 'libraryId', 'albumId'] as const;
 
 export function invalidSavedFilter(raw: unknown): boolean {

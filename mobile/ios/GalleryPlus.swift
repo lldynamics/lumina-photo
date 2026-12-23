@@ -61,7 +61,7 @@ struct RemoteRules: Decodable, Sendable {
             let supported: Set<String> = ["matchNone", "mediaType", "favoriteOnly", "inboxOnly", "minRating", "albumId",
                 "includeSubAlbums", "tagPath", "libraryId", "folderPath", "includeSubfolders", "search", "trashedOnly",
                 "screenshotsOnly", "minFileSizeBytes", "maxFileSizeBytes", "rawOnly", "hasLivePhotoOnly", "location",
-                "dateFrom", "dateTo", "recentDays", "personId"]
+                "dateFrom", "dateTo", "recentDays", "personId", "groupPhotosOnly", "outsideAlbumsOnly", "city"]
             var result = [String: String]()
             for (key, value) in filter {
                 guard supported.contains(key) else { return ["matchNone": "1"] }

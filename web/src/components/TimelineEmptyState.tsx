@@ -17,7 +17,7 @@ export const TimelineEmptyState: React.FC = () => {
   const canImport = !hasFilters && section === 'folderAlbum' && nav.activeFolder && folder && catalog.canEdit;
   const state = emptyResults({
     section, sectionTitle: nav.sectionTitle, hasFilters, search: debouncedSearch, includeSubfolders,
-    videoOnly: nav.mediaTypeFilter === 'video' && !debouncedSearch && !nav.screenshotsOnly && !nav.minRating,
+    videoOnly: nav.mediaTypeFilter === 'video' && !debouncedSearch && !nav.screenshotsOnly && !nav.minRating && !Object.values(nav.advanced).some(Boolean),
     missingRule: section === 'smartAlbum' && !activeSmartAlbum, savedQuery: activeSmartAlbum?.filter.search,
     folderCount: includeSubfolders ? folder?.totalCount : folder?.directCount,
     inboxCount: catalog.stats?.inboxCount, trashCount: catalog.stats?.trashCount,

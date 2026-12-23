@@ -122,7 +122,7 @@ export const AppOverlays: React.FC = () => {
               onFindVisualSimilar={(source) => void nav.runSemanticSearch({ source })}
               onMutated={({ change, structural, stats: updatedStats }) => {
                 const filterMayExclude = STRUCTURAL_SECTIONS.has(nav.section) ||
-                  nav.minRating > 0 || Boolean(nav.debouncedSearch) || Boolean(structural);
+                  nav.hasFilters || Boolean(nav.debouncedSearch) || Boolean(structural);
                 if (updatedStats) catalog.setStats(updatedStats);
                 catalog.refreshCatalog(change, {
                   timeline: filterMayExclude,

@@ -53,6 +53,9 @@ export function ruleLabels(f: MediaFilterParams, libraryName?: string, albumName
   if (f.minRating) parts.push(`${f.minRating} 星及以上`);
   if (f.favoriteOnly) parts.push('已收藏');
   if (f.screenshotsOnly) parts.push('截屏');
+  if (f.groupPhotosOnly) parts.push('合照');
+  if (f.outsideAlbumsOnly) parts.push('未入精选集');
+  if (f.city) parts.push(`城市 · ${f.city}`);
   if (f.rawOnly) parts.push('RAW');
   if (f.hasLivePhotoOnly) parts.push('实况照片');
   if (f.minFileSizeBytes) parts.push(`≥ ${Number((f.minFileSizeBytes / 1048576).toPrecision(4))} MB`);

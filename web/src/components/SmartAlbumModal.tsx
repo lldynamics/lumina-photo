@@ -41,6 +41,9 @@ export const SmartAlbumModal: React.FC<{
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [minRating, setMinRating] = useState(0);
   const [screenshotsOnly, setScreenshotsOnly] = useState(false);
+  const [group, setGroup] = useState(false);
+  const [outside, setOutside] = useState(false);
+  const [city, setCity] = useState('');
   const [rawOnly, setRawOnly] = useState(false);
   const [hasLivePhotoOnly, setHasLivePhotoOnly] = useState(false);
   const [minSizeMb, setMinSizeMb] = useState('');
@@ -61,6 +64,7 @@ export const SmartAlbumModal: React.FC<{
     setName(editing?.name ?? ''); setIcon(editing?.icon ?? 'sparkles');
     setMediaType(f.mediaType ?? ''); setFavoriteOnly(Boolean(f.favoriteOnly));
     setMinRating(f.minRating ?? 0); setScreenshotsOnly(Boolean(f.screenshotsOnly));
+    setGroup(!!f.groupPhotosOnly); setOutside(!!f.outsideAlbumsOnly); setCity(f.city ?? '');
     setRawOnly(Boolean(f.rawOnly)); setHasLivePhotoOnly(Boolean(f.hasLivePhotoOnly));
     setMinSizeMb(f.minFileSizeBytes ? String(f.minFileSizeBytes / (1024 * 1024)) : '');
     setRecentDays(f.recentDays ? String(f.recentDays) : '');
@@ -78,6 +82,9 @@ export const SmartAlbumModal: React.FC<{
     if (favoriteOnly) filter.favoriteOnly = true;
     if (minRating > 0) filter.minRating = minRating;
     if (screenshotsOnly) filter.screenshotsOnly = true;
+    if (group) filter.groupPhotosOnly = true;
+    if (outside) filter.outsideAlbumsOnly = true;
+    if (city.trim()) filter.city = city.trim();
     if (rawOnly) filter.rawOnly = true;
     if (hasLivePhotoOnly) filter.hasLivePhotoOnly = true;
     const mb = Number(minSizeMb);
@@ -135,6 +142,8 @@ export const SmartAlbumModal: React.FC<{
   const toggles = [
     { checked: favoriteOnly, set: setFavoriteOnly, label: '仅已收藏' },
     { checked: screenshotsOnly, set: setScreenshotsOnly, label: '仅手机截屏' },
+    { checked: group, set: setGroup, label: '合照（至少两张人脸）' },
+    { checked: outside, set: setOutside, label: '未入精选集' },
     { checked: rawOnly, set: setRawOnly, label: '仅 RAW 原图' },
     { checked: hasLivePhotoOnly, set: setHasLivePhotoOnly, label: '仅实况照片' },
   ];
@@ -253,6 +262,9 @@ export const SmartAlbumModal: React.FC<{
               {tagPath && !tags.some(t => t.path === tagPath) && <option value={tagPath}>#{tagPath}（原规则）</option>}
               {tags.map((t) => <option key={t.id} value={t.path}>#{t.path}</option>)}
             </select>
+          </Field>
+          <Field label="城市 (可选)">
+            <input aria-label="城市" value={city} maxLength={100} onChange={e => setCity(e.target.value)} placeholder="城市，如北京" className={INPUT_CLS} />
           </Field>
           <Field label="地点名称 (可选)">
             <input value={location} onChange={(e) => setLocation(e.target.value)} placeholder="如 中国 · 北京" className={INPUT_CLS} />

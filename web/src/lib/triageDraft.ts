@@ -23,6 +23,7 @@ export function scopeLabel(filter: MediaFilterParams) {
   return [filter.inboxOnly ? '待整理' : '图库', filter.mediaType === 'video' ? '视频' : filter.mediaType === 'photo' ? '照片' : '',
     filter.search && '关键词', filter.minRating && '星级', filter.screenshotsOnly && '截图',
     (filter.dateFrom || filter.dateTo) && '日期', filter.location && '地点', filter.favoriteOnly && '收藏',
+    filter.groupPhotosOnly && '合照', filter.outsideAlbumsOnly && '未入精选集', filter.city && '城市',
     filter.hasLivePhotoOnly && '实况', filter.rawOnly && 'RAW'].filter(Boolean).join(' · ');
 }
 

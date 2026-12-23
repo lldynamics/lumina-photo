@@ -321,7 +321,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const swipeIntent = isDragging ? resolveTriageSwipe(dragOffset.x, dragOffset.y) : null;
   const createLib = folderTrees.find((t) => !t.isLocked || t.isUnlocked);
 
-  const hasFilters = Boolean(filter.search || filter.mediaType || filter.minRating || filter.screenshotsOnly);
+  const hasFilters = Boolean(filter.search || filter.mediaType || filter.minRating || filter.screenshotsOnly || filter.groupPhotosOnly || filter.outsideAlbumsOnly || filter.hasLivePhotoOnly || filter.rawOnly || filter.dateFrom || filter.dateTo || filter.city || filter.location || filter.personId || filter.tagPath);
   const actionButtons = [
     { label: '待删', icon: <Trash2 className="w-5 h-5" />, cls: 'bg-rose-600/20 hover:bg-rose-600/35 text-rose-400', onClick: markPending },
     { label: '跳过', icon: <SkipForward className="w-5 h-5" />, cls: 'bg-white/10 hover:bg-white/20 text-zinc-200', onClick: handleSkip },

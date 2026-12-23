@@ -5,7 +5,7 @@ import { useSemanticSearch, type SemanticSearchTarget } from '../hooks/useSemant
 import { api } from '../lib/api';
 import { findAlbumById, findFolderNode } from '../lib/folderTree';
 import type { TimelineGranularity } from '../lib/preferences';
-import { intersectToolbarFilter } from '../lib/timelineFilter';
+import { intersectToolbarFilter, type AdvancedFilter } from '../lib/timelineFilter';
 import type { ViewportAnchor } from '../lib/timelineLayoutEngine';
 import type {
   ActiveFolderSelection, GridDensity, MediaFilterParams,
@@ -97,6 +97,7 @@ function useNavigationController() {
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword');
   const [mediaTypeFilter, setMediaTypeFilter] = useState<'photo' | 'video' | undefined>(undefined);
   const [minRating, setMinRating] = useState(0);
+  const [advanced, setAdvanced] = useState<AdvancedFilter>({});
   const [screenshotsOnly, setScreenshotsOnly] = useState(false);
   const [density, setDensity] = useState<GridDensity>('standard');
   const [result, setResult] = useState({ key: '', count: 0 });
@@ -141,6 +142,7 @@ function useNavigationController() {
       setMediaTypeFilter(undefined);
       setMinRating(0);
       setScreenshotsOnly(false);
+      setAdvanced({});
     };
 
     const runSemanticSearch = (target: SemanticSearchTarget) => {
@@ -337,7 +339,7 @@ function useNavigationController() {
   const baseFilter = useMemo<MediaFilterParams>(() => {
     const f = intersectToolbarFilter(
       nav.section === 'smartAlbum' ? activeSmartAlbum?.filter : undefined,
-      { mediaType: mediaTypeFilter || undefined, minRating, screenshotsOnly, search: searchMode === 'keyword' ? debouncedSearch : '' },
+      { ...advanced, mediaType: mediaTypeFilter || undefined, minRating, screenshotsOnly, search: searchMode === 'keyword' ? debouncedSearch : '' },
       nav.section,
     );
     if (nav.section === 'inbox') f.inboxOnly = true;
@@ -357,13 +359,16 @@ function useNavigationController() {
       } else {
         f.matchNone = true;
       }
-    } else if (nav.section === 'people' && nav.activePersonId !== null) f.personId = nav.activePersonId;
+    } else if (nav.section === 'people' && nav.activePersonId !== null) {
+      if (f.personId && nav.activePersonId !== f.personId) f.matchNone = true;
+      f.personId = nav.activePersonId;
+    }
     else if (nav.section === 'tag') {
-      if (nav.activeTagPath !== null) f.tagPath = nav.activeTagPath;
+      if (nav.activeTagPath !== null && (!f.tagPath || f.tagPath === nav.activeTagPath)) f.tagPath = nav.activeTagPath;
       else f.matchNone = true;
     } else if (nav.section === 'trash') f.trashedOnly = true;
     return f;
-  }, [mediaTypeFilter, minRating, screenshotsOnly, debouncedSearch, searchMode, nav, includeSubfolders, activeSmartAlbum]);
+  }, [advanced, mediaTypeFilter, minRating, screenshotsOnly, debouncedSearch, searchMode, nav, includeSubfolders, activeSmartAlbum]);
 
   // Do not expose a previous view's count during a filter change or reload.
   const countKey = JSON.stringify([nav.section, baseFilter, catalog.reloadToken, catalog.privacyRefreshNonce]);
@@ -376,7 +381,7 @@ function useNavigationController() {
   }, [countKey]);
   const countReady = result.key === countKey && (searchMode !== 'keyword' || searchInput.trim() === debouncedSearch);
   const totalCount = countReady ? result.count : 0;
-  const hasFilters = Boolean(mediaTypeFilter || minRating || screenshotsOnly || (searchMode === 'keyword' && debouncedSearch));
+  const hasFilters = Boolean(Object.values(advanced).some(Boolean) || mediaTypeFilter || minRating || screenshotsOnly || (searchMode === 'keyword' && debouncedSearch));
 
   const currentFolderInfo = useMemo(
     () => nav.section === 'folderAlbum' && nav.activeFolder
@@ -452,7 +457,7 @@ function useNavigationController() {
     mobileMenuOpen, setMobileMenuOpen, includeSubfolders, sidebarCompact, setSidebarCompact, immersive, setImmersive,
     searchInput, setSearchInput, debouncedSearch, searchMode, setSearchMode,
     mediaTypeFilter, setMediaTypeFilter, minRating, setMinRating,
-    screenshotsOnly, setScreenshotsOnly, density, setDensity, setTotalCount, mapPhotosVisible, scrollToTopToken,
+    advanced, setAdvanced, screenshotsOnly, setScreenshotsOnly, density, setDensity, setTotalCount, mapPhotosVisible, scrollToTopToken,
     totalCount: nav.section === 'semantic' ? semantic.search.result?.items.length ?? 0 : totalCount,
     semanticQuery: semantic.search.query, semanticSourceItem: semantic.search.source,
     semanticResult: semantic.search.result, semanticLoading: semantic.search.loading,
@@ -464,7 +469,7 @@ function useNavigationController() {
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   }), [
     nav, actions, setTotalCount, countReady, hasFilters, inboxHeaderHidden, mobileMenuOpen, sidebarCompact, immersive, includeSubfolders, searchInput, debouncedSearch, searchMode,
-    mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, scrollToTopToken, semantic, restoredAnchor,
+    advanced, mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, scrollToTopToken, semantic, restoredAnchor,
     activeSmartAlbum, baseFilter, currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   ]);

@@ -503,6 +503,15 @@ test('组合搜索按当前图库、相册、有效人脸、夜间时区、大�
   }
   lock();
   assert.deepEqual(await find('city=杭州&group=1&family=1'), [1,3]);
+  const grouped = 'timeline/selection?city=杭州&groupPhotosOnly=1&outsideAlbumsOnly=1';
+  const ids = async () => (await data(grouped)).buckets.flatMap((b: {ids:number[]}) => b.ids);
+  assert.deepEqual(await ids(), [3]);
+  as(2);
+  assert.deepEqual(await ids(), []);
+  as(1);
+  db.exec('UPDATE people SET is_hidden=1 WHERE id=1');
+  assert.deepEqual(await ids(), []);
+  db.exec('UPDATE people SET is_hidden=0 WHERE id=1');
   // Batch location accepts city followed by a landmark. Search on the city
   // component must agree with offline search and avoid similarly named places.
   db.exec("UPDATE media SET location_name='杭州 · 西湖' WHERE id=1");
