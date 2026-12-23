@@ -2,7 +2,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { toNumber } from './connection.js';
 import { syncMediaFts } from './mediaFts.js';
 
-export interface MediaInsertRecord {
+interface MediaInsertRecord {
   libraryId: number;
   relPath: string;
   folderPath: string;

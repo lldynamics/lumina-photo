@@ -1,27 +1,19 @@
 export { syncMediaFts, syncMediaFtsBatch } from './mediaFts.js';
-export {
-  cloneMediaRow,
-  insertMediaRecord,
-  type MediaInsertRecord,
-} from './mediaWrite.js';
+export { cloneMediaRow, insertMediaRecord } from './mediaWrite.js';
 export {
   buildAllowedLibraryCondition,
   buildScopedMediaFilter,
   buildWhereClause,
-  escapeLike,
   getDescendantAlbumIds,
   hasUnauthorizedLinkedMedia,
   isSmartAlbumFilterVisible,
   mapMediaRow,
   MEDIA_ITEM_SELECT,
   sanitizeMediaFilterParams,
-  type WhereSpec,
 } from './queryFilters.js';
 export {
-  getBucketMedia,
   getBucketPage,
   getMediaItemsByIds,
-  getOnThisDayMemories,
   getOnThisDayMemoriesWithFallback,
   getTimelineBuckets,
   getTimelineSelection,

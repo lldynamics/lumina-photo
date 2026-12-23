@@ -21,7 +21,7 @@ import {
   getTimelineSkeleton,
 } from '../src/db/queries.js';
 import { initSchema } from '../src/db/schema.js';
-import { findSimilarGroupsInLibrary } from '../src/media/dedup.js';
+import { findSimilarGroupsInLibraryAsync } from '../src/media/dedup.js';
 import { FolderOperationError, setFolderAlbumCover } from '../src/media/folderAlbums.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
 import {
@@ -164,7 +164,7 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
     }
   });
 
-  it('finds distant visually similar photos globally across boundaries via Multi-Index Hashing', () => {
+  it('finds distant visually similar photos globally across boundaries via Multi-Index Hashing', async () => {
     const db = openDatabase(':memory:');
     try {
       seedMediaDb(db, '/mem');
@@ -201,12 +201,12 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
         updHash.run(mateHex, distantIdx);
 
         if (distance > 0) {
-          const tooStrict = findSimilarGroupsInLibrary(db, distance - 1, 50);
+          const tooStrict = await findSimilarGroupsInLibraryAsync(db, distance - 1, 50);
           const hitStrict = tooStrict.find((g) => g.items.some((it) => it.id === anchorIdx));
           assert.equal(hitStrict, undefined, `Should not match at maxDistance=${distance - 1} for d=${distance}`);
         }
 
-        const groups = findSimilarGroupsInLibrary(db, distance, 50);
+        const groups = await findSimilarGroupsInLibraryAsync(db, distance, 50);
         const match = groups.find(
           (g) => g.items.some((it) => it.id === anchorIdx) && g.items.some((it) => it.id === distantIdx),
         );
@@ -217,7 +217,7 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
       // Exact duplicates (same quick_hash and size <= 128KB) must still be skipped
       db.prepare('UPDATE media SET quick_hash = ? WHERE id IN (?, ?)').run('same-qh', anchorIdx, distantIdx);
       updHash.run(baseHash.toString(16).padStart(16, '0'), distantIdx);
-      const dupSkipped = findSimilarGroupsInLibrary(db, 8, 50).find((g) =>
+      const dupSkipped = (await findSimilarGroupsInLibraryAsync(db, 8, 50)).find((g) =>
         g.items.some((it) => it.id === anchorIdx),
       );
       assert.equal(dupSkipped, undefined);
@@ -509,7 +509,7 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
     }
   });
 
-  it('skips non-hex 16-char phashes in JS and lazily verifies live_fingerprints motion_hash in findSimilarGroupsInLibrary', () => {
+  it('skips non-hex 16-char phashes in JS and lazily verifies live_fingerprints motion_hash', async () => {
     const db = openDatabase(':memory:');
     try {
       seedMediaDb(db, '/mem');
@@ -531,7 +531,7 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
         ins.run(6, 'live2.jpg', 'live2.jpg', 'f0000000f0000000', 'same-live-qh', 'live2.mov', NOW, 2006, NOW, NOW);
       });
 
-      const groupsInitial = findSimilarGroupsInLibrary(db, 4, 50);
+      const groupsInitial = await findSimilarGroupsInLibraryAsync(db, 4, 50);
       assert.equal(groupsInitial.length, 2);
       const allIdsInitial = groupsInitial.flatMap((g) => g.items.map((it) => it.id)).sort((a, b) => a - b);
       assert.deepEqual(allIdsInitial, [1, 2, 5, 6]);
@@ -540,10 +540,10 @@ describe('Phase 1A Engine Optimizations (Zero-UDF Privacy, Short/Multi-Term FTS,
         'motion-a',
         'motion-b',
       );
-      assert.equal(findSimilarGroupsInLibrary(db, 4, 50).length, 2);
+      assert.equal((await findSimilarGroupsInLibraryAsync(db, 4, 50)).length, 2);
 
       db.prepare('UPDATE live_fingerprints SET motion_hash = ? WHERE media_id = 6').run('motion-a');
-      const groupsAfter = findSimilarGroupsInLibrary(db, 4, 50);
+      const groupsAfter = await findSimilarGroupsInLibraryAsync(db, 4, 50);
       assert.equal(groupsAfter.length, 1);
       assert.deepEqual(
         groupsAfter[0].items.map((it) => it.id).sort((a, b) => a - b),

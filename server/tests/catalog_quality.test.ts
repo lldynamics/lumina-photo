@@ -11,7 +11,7 @@ import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { getAlbumTree, getLibraries, getSmartAlbumsWithCounts, getStorageBreakdown, getTagsWithCounts, getTimelineSelection, syncMediaFts } from '../src/db/queries.js';
 import { initSchema } from '../src/db/schema.js';
-import { findSimilarGroupsInLibrary } from '../src/media/dedup.js';
+import { findSimilarGroupsInLibraryAsync } from '../src/media/dedup.js';
 import { buildPrivacySqlCondition, FolderPrivacyUnavailableError, getFolderPrivacyRule, listFolderPrivacyRules } from '../src/media/folderPrivacy.js';
 import { getSmallThumbPath } from '../src/media/imagePipeline.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
@@ -366,8 +366,8 @@ test('64-bit perceptual distance respects thresholds in both halves of the hash'
     const low = (1n << BigInt(Math.floor(distance / 2))) - 1n;
     const high = (1n << BigInt(Math.ceil(distance / 2))) - 1n;
     update.run((0x8000000080000000n ^ (high << 32n) ^ low).toString(16).padStart(16,'0'), 1);
-    assert.equal(findSimilarGroupsInLibrary(db, distance - 1).length, 0);
-    assert.equal(findSimilarGroupsInLibrary(db, distance)[0].maxDistance, distance);
+    assert.equal((await findSimilarGroupsInLibraryAsync(db, distance - 1)).length, 0);
+    assert.equal((await findSimilarGroupsInLibraryAsync(db, distance))[0].maxDistance, distance);
   }
 });
 
@@ -375,20 +375,20 @@ test('near-duplicate groups keep sampled-hash matches and motion pairs', async t
   const { db, add } = await fixture(t);
   add(1); add(2);
   db.exec(`UPDATE media SET phash='8000000080000000', quick_hash='same-edges', file_size=200000`);
-  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db))[0].count, 2);
   db.exec("UPDATE media SET full_hash='matching-complete-digest'");
-  assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db)).length, 0);
   db.exec("UPDATE media SET live_photo_rel_path=id || '.mov'");
-  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db))[0].count, 2);
   db.exec("INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms) VALUES (1,'motion-first',0), (2,'motion-second',0)");
-  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db))[0].count, 2);
   db.exec("UPDATE live_fingerprints SET motion_hash='motion-first'");
-  assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db)).length, 0);
   // Equal bytes may belong to separate on-disk revisions after a rescan.
   db.exec("UPDATE live_fingerprints SET file_revision='scan-' || media_id");
-  assert.equal(findSimilarGroupsInLibrary(db).length, 0);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db)).length, 0);
   db.exec("UPDATE live_fingerprints SET motion_hash='motion-second' WHERE media_id=2");
-  assert.equal(findSimilarGroupsInLibrary(db)[0].count, 2);
+  assert.equal((await findSimilarGroupsInLibraryAsync(db))[0].count, 2);
 });
 
 test('cancelling and restarting a queued AI task invokes only the new job', { timeout: 5000 }, async t => {

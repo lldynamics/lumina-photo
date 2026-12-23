@@ -10,7 +10,7 @@ import Fastify from 'fastify';
 import { openCatalogReader, openDatabase, withTransaction } from '../src/db/connection.js';
 import { backfillShortSearchIndex, shortSearchReady } from '../src/db/mediaFts.js';
 import {
-  getBucketMedia, getBucketPage, getLibraryStats, getMediaItemsByIds, getOnThisDayMemoriesWithFallback, getSmartAlbumsWithCounts, getTimelineBuckets,
+  getBucketPage, getLibraryStats, getMediaItemsByIds, getOnThisDayMemoriesWithFallback, getSmartAlbumsWithCounts, getTimelineBuckets,
   getTimelineSelection, getTimelineSkeleton, syncMediaFtsBatch,
 } from '../src/db/queries.js';
 import { buildWhereClause } from '../src/db/queryFilters.js';
@@ -414,8 +414,10 @@ test('bucket pages and monthly counts preserve mixed media fields with and witho
   assert.deepEqual(counts({ allowedLibraryIds: [2] }), [1, 0, 1]);
   assert.deepEqual(counts({ mediaType: 'photo' }), [1, 1, 0]);
   const check = () => {
-    assert.deepEqual(getBucketMedia(db, '2025-06'), expected);
     const opts = { limit: 1, offset: 0, previous: false, idsOnly: false };
+    const full = getBucketPage(db, '2025-06', {}, { ...opts, limit: expected.length });
+    assert.deepEqual(full.items, expected);
+    assert.equal(full.nextCursor, null);
     const page = getBucketPage(db, '2025-06', {}, opts);
     assert.deepEqual(page.items, expected.slice(0, 1));
     assert.equal(page.nextCursor, getBucketPage(db, '2025-06', {}, { ...opts, idsOnly: true }).nextCursor);

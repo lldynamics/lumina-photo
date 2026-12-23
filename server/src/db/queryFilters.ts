@@ -10,7 +10,7 @@ import { isFtsTrigramEnabled } from './schema.js';
 
 const searchLikePredicates = searchColumns.map((column) => `f.${column} LIKE ? ESCAPE '\\'`).join(' OR ');
 
-export function escapeLike(input: string): string {
+function escapeLike(input: string): string {
   return input.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 

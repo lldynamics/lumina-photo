@@ -16,28 +16,13 @@ import {
 } from '../src/ai/vectorMath.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
-import { getOnThisDayMemories } from '../src/db/queries.js';
+import { getOnThisDayMemoriesWithFallback } from '../src/db/queries.js';
 import { initSchema } from '../src/db/schema.js';
 import { AutoIngestManager } from '../src/media/autoIngest.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
-import { buildApp } from './fixtures/ownerApp.js';
-
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | number | undefined>,
-  cookieName: string,
-): string | null {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(`${cookieName}=`)) {
-      return first;
-    }
-  }
-  return null;
-}
+import { buildApp, findCookieHeader } from './fixtures/ownerApp.js';
 
 async function createJpeg(
   filePath: string,
@@ -78,7 +63,6 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
   let lan: LanDiscoveryService;
   let app: FastifyInstance;
   let libAId = 0;
-  let libBId = 0;
   let photoAId = 0;
   let photoBId = 0;
 
@@ -124,7 +108,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
       payload: { name: 'Library B', rootPath: libBDir },
     });
     assert.equal(resB.statusCode, 201);
-    libBId = resB.json().library.id;
+    assert.ok(resB.json().library.id);
 
     for (let i = 0; i < 80; i++) {
       const info = (await app.inject({ method: 'GET', url: '/api/system/info' })).json();
@@ -257,7 +241,8 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
       "UPDATE media SET day_bucket = ?, month_bucket = '2024-05', taken_at = '2024-05-01T12:00:00.000Z', taken_at_ts = ? WHERE id = ?",
     ).run(targetDay, Date.parse('2024-05-01T12:00:00.000Z'), photoAId);
 
-    const memories = getOnThisDayMemories(db, new Date(2026, 4, 1));
+    const { memories, isNearbyFallback } = getOnThisDayMemoriesWithFallback(db, new Date(2026, 4, 1));
+    assert.equal(isNearbyFallback, false);
     assert.equal(memories.length, 1);
     assert.equal(memories[0].year, 2024);
     assert.equal(memories[0].items[0].id, photoAId);
@@ -282,7 +267,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
       payload: { newPasscode: 'phase0-pass-1234', requireOnLoopback: true },
     });
     assert.equal(setPass.statusCode, 200);
-    const adminCookie = extractCookieHeader(setPass.headers, 'lumina_admin_session');
+    const adminCookie = findCookieHeader(setPass.headers, 'lumina_admin_session');
     assert.ok(adminCookie);
 
     try {
@@ -336,7 +321,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
       payload: { newPasscode: 'root-pass-phase0', requireOnLoopback: true },
     });
     assert.equal(setPass.statusCode, 200);
-    const rootCookie = extractCookieHeader(setPass.headers, 'lumina_admin_session')!;
+    const rootCookie = findCookieHeader(setPass.headers, 'lumina_admin_session')!;
 
     try {
       const createAdmin = await app.inject({
@@ -360,7 +345,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
         payload: { username: 'self_guard_admin', passcode: 'admin-pass-1234' },
       });
       assert.equal(loginAdmin.statusCode, 200);
-      const adminCookie = extractCookieHeader(loginAdmin.headers, 'lumina_user_session')!;
+      const adminCookie = findCookieHeader(loginAdmin.headers, 'lumina_user_session')!;
 
       const selfRestrict = await app.inject({
         method: 'PATCH',
@@ -418,7 +403,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
         payload: { username: 'liba_member', passcode: 'member-pass-1234' },
       });
       assert.equal(loginMember.statusCode, 200);
-      const memberCookie = extractCookieHeader(loginMember.headers, 'lumina_user_session')!;
+      const memberCookie = findCookieHeader(loginMember.headers, 'lumina_user_session')!;
 
       const leakSmartAlbum = await app.inject({
         method: 'POST',

@@ -6,7 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { openDatabase, withTransaction } from '../src/db/connection.js';
 import {
   getAlbumTree,
-  getBucketMedia,
+  getBucketPage,
   getLibraryStats,
   getTimelineBuckets,
   recomputeOrganizedFlag,
@@ -138,10 +138,21 @@ describe('SQLite 100k Scale Benchmark & Organization Queries', () => {
   });
 
   it('queries a single month bucket (~833 rows) from 100k rows in under 30ms', () => {
-    const { result: items, elapsedMs } = benchmarkQuery(() => getBucketMedia(db, '2025-06', {}));
-    console.log(`  [benchmark] getBucketMedia('2025-06', ${items.length} rows) median: ${elapsedMs.toFixed(2)} ms`);
-
-    assert.ok(items.length > 800);
+    const options = { limit: 512, offset: 0, previous: false, idsOnly: false };
+    const { result: [first, last], elapsedMs } = benchmarkQuery(() => {
+      const first = getBucketPage(db, '2025-06', {}, options);
+      assert.ok(first.nextCursor);
+      const cursor = first.nextCursor.split(':').map(Number) as [number, number];
+      return [first, getBucketPage(db, '2025-06', {}, { ...options, cursor })];
+    });
+    assert.ok(first.items && last.items);
+    assert.equal(first.items.length, options.limit);
+    assert.equal(last.nextCursor, null);
+    const ids = [...first.items, ...last.items].map(item => item.id);
+    assert.equal(ids.length, 833);
+    const expected = db.prepare("SELECT id FROM media WHERE month_bucket = '2025-06' ORDER BY taken_at_ts DESC, id DESC").all();
+    assert.deepEqual(ids, expected.map(row => Number(row.id)));
+    console.log(`  [benchmark] getBucketPage('2025-06', ${ids.length} rows in 2 pages) median: ${elapsedMs.toFixed(2)} ms`);
     assert.ok(elapsedMs < 30, `Expected < 30ms, got ${elapsedMs.toFixed(2)}ms`);
   });
 

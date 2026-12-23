@@ -3,7 +3,6 @@ import type { MediaFilterParams } from '../types.js';
 import { buildWhereClause } from './queryFilters.js';
 import { getMediaItemsByIds } from './timelineQueries.js';
 import { wallOrderSql, type WallOrder } from './wallOrder.js';
-export type { WallOrder } from './wallOrder.js';
 
 // The phone keeps a day index, never a list of all media IDs. An offset is
 // relative to the first requested day, even for a seek deep into the library.

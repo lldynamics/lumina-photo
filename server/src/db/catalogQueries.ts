@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { buildPrivacySqlCondition, getBlockingLockForFolder, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
-import type { AlbumNode, Library, MediaDetail, MediaFilterParams, MediaType, SmartAlbum, TagItem } from '../types.js';
+import type { AlbumNode, Library, MediaDetail, MediaType, SmartAlbum, TagItem } from '../types.js';
 import { catalogRevision, catalogSummaryCache } from './catalogRevisions.js';
 import { toNumber, withTransaction } from './connection.js';
 import { buildScopedMediaFilter, buildWhereClause, isSmartAlbumFilterVisible, mapMediaRow, parseStoredMediaFilter } from './queryFilters.js';

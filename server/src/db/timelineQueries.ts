@@ -405,15 +405,6 @@ function readMediaItems(stmt: StatementSync, params: SQLInputValue[]): MediaItem
   }));
 }
 
-export function getBucketMedia(db: DatabaseSync, bucket: string, filter: MediaFilterParams = {}): MediaItem[] {
-  const period = timelineBucketSql(DAY_BUCKET_KEY_RE.test(bucket) ? 'day' : 'month');
-  const where = buildWhereClause(db, filter, [`${period} = ?`], [bucket]);
-  using query = timelineStatement(db,
-    `SELECT ${MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts DESC, m.id DESC`,
-  );
-  return readMediaItems(query.stmt, where.params);
-}
-
 // A sequential offset request can seek from the previous page's last row.
 // Keep just one boundary per revision-bound match set, never the page itself.
 const pageBoundaries = new WeakMap<TimelineMatchData, {
@@ -498,9 +489,6 @@ function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], scop
 }
 
 const monthDayPattern = (date: Date) => `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-
-export const getOnThisDayMemories = (db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null): MemoryYearGroup[] =>
-  getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], buildWhereClause(db, { allowedLibraryIds: allowedLibraryIds ?? undefined }));
 
 export function getOnThisDayMemoriesWithFallback(
   db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null, allPhotosView = false,
