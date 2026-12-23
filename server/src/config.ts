@@ -1,3 +1,4 @@
+import { parseAllowedRoots } from './services/allowedRoots.mjs';
 import { assertPrivateWindowsDataDirectory } from './services/windowsDataDirectory.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -52,15 +53,6 @@ export interface AppConfig {
   adminPasscodeEnv: string | null;
   storeAdminPasscode: boolean;
   version: string;
-}
-
-function parsePathList(raw: string | undefined): string[] {
-  if (!raw || !raw.trim()) return [];
-  return raw
-    .split(new RegExp(`[${path.delimiter},]`))
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((p) => path.resolve(p));
 }
 
 function parseOriginList(raw: string | undefined): string[] {
@@ -210,7 +202,7 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     webDistDir:
       overrides.webDistDir ?? path.resolve(__dirname, '../../web/dist'),
     allowedRoots:
-      overrides.allowedRoots ?? parsePathList(process.env.LUMINA_ALLOWED_ROOTS),
+      overrides.allowedRoots ?? parseAllowedRoots(process.env.LUMINA_ALLOWED_ROOTS),
     corsOrigins:
       overrides.corsOrigins ?? parseOriginList(process.env.LUMINA_CORS_ORIGINS),
     proxyIpHeader: proxyIpHeader || undefined,

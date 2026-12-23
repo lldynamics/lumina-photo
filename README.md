@@ -238,6 +238,8 @@ npm run install:all    # 安装前后端依赖
 npm run typecheck      # 运行服务端与前端 TypeScript 静态类型检查
 npm run build          # 原子化编译服务端与按需拆包前端静态资源
 npm run build:desktop  # 生成 dist/desktop-dev 下的 macOS 开发版或 Linux 桌面启动器与图标资源
+# 打包前从独立核验过的发行材料取得 bin/node 和 ffmpeg-static/ffmpeg 两个可执行文件的 SHA-256。
+# 分别通过 LUMINA_RELEASE_NODE_SHA256、LUMINA_RELEASE_FFMPEG_SHA256 提供，不能使用压缩包的摘要。
 npm run package:macos -- /path/to/node-distribution  # 从干净提交生成 Apple Silicon 下载包
 npm run desktop:install # 将桌面应用快捷方式安装到 ~/Applications 或 ~/.local/share/applications
 npm test               # 运行全部服务端与前端自动化测试（在本机回归通过后才推送，保持 GitHub Actions 禁用）
@@ -321,7 +323,7 @@ LUMINA_PERF_INTERVAL_MS=3000 BENCH_ROUNDS=100 node --import ./benchmarks/macos-i
 | `LUMINA_LG_CACHE_MB` | `4096` | 1800px 高清预览图 LRU 磁盘缓存上限（MB） |
 | `LUMINA_ADMIN_PASSCODE` | 空（可在网页「安全与成员」设置） | 通过环境变量托管管理员口令时，本机也需要登录。托管图库缺少该变量时会拒绝启动 |
 | `LUMINA_STORE_ADMIN_PASSCODE` | 空 | 仅在需要切回数据库托管时使用。将它设为 `1`，并在一次正常启动中通过 `LUMINA_ADMIN_PASSCODE` 提供新口令。成功启动后移除这两个变量 |
-| `LUMINA_ALLOWED_ROOTS` | 不限制 | 可选限制允许浏览/导入/导出的宿主机根目录白名单（逗号或系统路径分隔符分隔） |
+| `LUMINA_ALLOWED_ROOTS` | 不限制 | 可选限制允许浏览/导入/导出的宿主机根目录白名单（可用逗号或系统路径分隔符分隔。目录名含分隔符时请使用 JSON 数组，例如 `["/photos/家人,朋友","/backup"]`） |
 | `LUMINA_CORS_ORIGINS` | 空 | 明确允许跨域访问的前端源地址；本机开发服务器需自行配置，例如 `http://localhost:5173` |
 | `LUMINA_PROXY_IP_HEADER` | 空 | 仅信任反代时有效。默认核对各来源头，地址不一致会拒绝需要限流的请求。多层反代可指定由可信代理强制覆盖的 `X-Real-IP`、`CF-Connecting-IP` 或 `X-Forwarded-For`（最右地址）。首次初始化仍要求所有来源均为内网或本机地址。 |
 | `LUMINA_TRUST_PROXY` | `false` | 后端仅可由可信反向代理访问时，设为 `true` 或 `1` 以信任回环地址及下列白名单内的直属代理。代理必须覆盖转发头。HTTPS 响应启用一年 HSTS，切换前请确认域名可持续使用 HTTPS |

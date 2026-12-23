@@ -163,36 +163,21 @@ function spawnDetached(cmd, args, options = {}) {
 }
 
 function openExternalTarget(target) {
-  if (!target) return;
-  if (process.platform === 'darwin') {
-    spawnDetached('/usr/bin/open', [target]);
-  } else if (process.platform === 'linux') {
-    spawnDetached('xdg-open', [target]);
-  } else if (process.platform === 'win32') {
-    if (/^https?:\/\//i.test(target)) {
-      let parsed;
-      try {
-        parsed = new URL(target);
-      } catch {
-        return;
-      }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
-      spawnDetached(
-        windowsSystem('WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-WindowStyle',
-          'Hidden',
-          '-Command',
-          'Start-Process -FilePath $env:LUMINA_OPEN_TARGET',
-        ],
-        { env: { ...process.env, LUMINA_OPEN_TARGET: parsed.href } },
-      );
-    } else {
-      spawnDetached(path.join(windowsRoot, 'explorer.exe'), [path.resolve(target)]);
-    }
-  }
+  let url;
+  try { url = new URL(target); } catch { return; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
+  if (process.platform === 'win32') {
+    spawnDetached(windowsSystem('WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command',
+      'Start-Process -FilePath $env:LUMINA_OPEN_TARGET',
+    ], { env: { ...process.env, LUMINA_OPEN_TARGET: url.href } });
+  } else openDesktopItem(url.href);
+}
+
+function openDesktopItem(target) {
+  if (process.platform === 'darwin') spawnDetached('/usr/bin/open', ['--', target]);
+  else if (process.platform === 'linux') spawnDetached('xdg-open', [target]);
+  else if (process.platform === 'win32') spawnDetached(path.join(windowsRoot, 'explorer.exe'), [target]);
 }
 
 function copyTextToClipboard(text) {
@@ -623,7 +608,7 @@ async function main() {
     if (action === 'openDataDir') {
       try {
         fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-        openExternalTarget(dataDir);
+        openDesktopItem(path.resolve(dataDir));
       } catch (err) {
         logSupervisor(
           `打开数据目录失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -635,7 +620,7 @@ async function main() {
     if (action === 'openLogs') {
       try {
         fs.closeSync(fs.openSync(logFile, 'a', 0o600));
-        openExternalTarget(logFile);
+        openDesktopItem(path.resolve(logFile));
       } catch (err) {
         logSupervisor(
           `打开运行日志失败: ${err instanceof Error ? err.message : String(err)}`,

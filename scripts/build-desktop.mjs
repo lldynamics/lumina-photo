@@ -92,6 +92,7 @@ function computeDesktopFingerprint(projectDir, platform) {
     'scripts/build-desktop.mjs',
     'scripts/desktop-paths.mjs',
     'scripts/autostart.mjs',
+    'server/src/services/allowedRoots.mjs',
   ];
 
   for (const rel of inputs) {

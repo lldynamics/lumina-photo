@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseAllowedRoots } from '../src/services/allowedRoots.mjs';
 import { runChild } from '../../scripts/run-child.mjs';
 import { prepareBundledRuntime } from '../../scripts/bundled-runtime.mjs';
 import os from 'node:os';
@@ -27,6 +28,26 @@ test('desktop keys reject line breaks and NUL instead of modifying paths', () =>
     }
     assert.throws(()=>desktopExecEscape('abc'+bad+'def'));
   }
+});
+
+test('launcher preserves directory boundaries in comma-containing paths and existing path lists', t => {
+  const base = sandbox(t);
+  const roots = ['family,friends', 'trip 2026'];
+  const resolved = roots.map(root => path.join(base,root));
+  const previous = process.env.LUMINA_ALLOWED_ROOTS;
+  try {
+    process.env.LUMINA_ALLOWED_ROOTS = JSON.stringify(roots);
+    const desktop = buildLinuxAutostartDesktop({projectDir:base});
+    const command = /^Exec=(.+)$/m.exec(desktop)![1].replace(/\\\\/g,'\\');
+    const value = /"LUMINA_ALLOWED_ROOTS=((?:\\.|[^"\\])*)"/.exec(command)![1].replace(/\\(.)/g,'$1');
+    assert.deepEqual(parseAllowedRoots(value),resolved);
+  } finally {
+    if (previous === undefined) delete process.env.LUMINA_ALLOWED_ROOTS;
+    else process.env.LUMINA_ALLOWED_ROOTS = previous;
+  }
+  assert.deepEqual(parseAllowedRoots('one,two'+path.delimiter+'three',base),['one','two','three'].map(s=>path.join(base,s)));
+  assert.throws(()=>parseAllowedRoots('[""]'));
+  assert.throws(()=>parseAllowedRoots('[]'));
 });
 
 test('key file decoding precedes launcher quoting and refresh keeps environment arguments',{skip:process.platform==='win32'}, t => {
@@ -84,6 +105,58 @@ test('NAS archive and every regular file are readable by a different container u
   execFileSync('python3',['-c',check,archive]);
 });
 
+test('bundled runtime rejects linked resources before publishing', {skip:process.platform==='win32'}, async t => {
+  const root = sandbox(t);
+  const project = path.join(root, 'app');
+  fs.mkdirSync(path.join(project,'server'),{recursive:true});
+  fs.mkdirSync(path.join(project,'web'));
+  fs.writeFileSync(path.join(project,'BUILD_COMMIT'),'c'.repeat(40));
+  fs.symlinkSync(path.join(project,'BUILD_COMMIT'),path.join(project,'web','link'));
+  const data = path.join(root,'data');
+  await assert.rejects(prepareBundledRuntime(project,data,{
+    signal:new AbortController().signal,onOutput:()=>{},
+  }),/链接或特殊文件/);
+  assert.deepEqual(fs.readdirSync(path.join(data,'runtime')),[]);
+});
+
+test('bundled runtime installs without lifecycle scripts or inherited npm options and stages media helpers', async t => {
+  const root = sandbox(t);
+  const project = path.join(root,'Resources','app');
+  for (const [name,text] of [
+    ['Resources/app/BUILD_COMMIT','b'.repeat(40)],
+    ['Resources/app/server/dist/index.js','export {};'],
+    ['Resources/app/web/dist/index.html','ok'],
+    ['Helpers/ffmpeg','fixture'],
+    ['Resources/npm/bin/npm-cli.js', [
+      "const fs=require('node:fs'),assert=require('node:assert/strict');",
+      "assert.equal(process.argv[2],'ci');assert.ok(process.argv.includes('--ignore-scripts'));",
+      "assert.equal(process.env.npm_config_script_shell,undefined);",
+      "for(const dir of ['fastify','ffmpeg-static','@ffprobe-installer/darwin-arm64'])fs.mkdirSync('node_modules/'+dir,{recursive:true});",
+      "fs.writeFileSync('node_modules/fastify/package.json','{}');",
+      "fs.writeFileSync('node_modules/@ffprobe-installer/darwin-arm64/ffprobe','probe',{mode:0o600});",
+    ].join('\n')],
+  ]) {
+    const file = path.join(root,name);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,text);
+  }
+  const previous = process.env.npm_config_script_shell;
+  try {
+    process.env.npm_config_script_shell = 'test-unused';
+    const install = await prepareBundledRuntime(project,path.join(root,'data'),{
+      signal:new AbortController().signal,onOutput:()=>{},
+    });
+    const modules = path.join(install,'server','node_modules');
+    assert.equal(fs.readFileSync(path.join(modules,'ffmpeg-static','ffmpeg'),'utf8'),'fixture');
+    for (const tool of ['ffmpeg-static/ffmpeg','@ffprobe-installer/darwin-arm64/ffprobe']) {
+      fs.accessSync(path.join(modules,tool),fs.constants.X_OK);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.npm_config_script_shell;
+    else process.env.npm_config_script_shell = previous;
+  }
+});
+
 test('a partial bundled runtime can be repaired without discarding unexpected files',async t => {
   const root = sandbox(t);
   const project = path.join(root,'app'), data = path.join(root,'data');
@@ -113,7 +186,7 @@ test('restart waits for a slow write and a concurrent tray launch cannot start a
   fs.cpSync(new URL('../../scripts/',import.meta.url),scripts,{recursive:true});
   const services = path.join(root,'server','src','services');
   fs.mkdirSync(services,{recursive:true});
-  for (const name of ['listenerAddress.mjs','windowsDataDirectory.mjs']) {
+  for (const name of ['listenerAddress.mjs','windowsDataDirectory.mjs','allowedRoots.mjs']) {
     fs.copyFileSync(new URL('../src/services/'+name,import.meta.url),path.join(services,name));
   }
   fs.mkdirSync(path.join(root,'server','dist'),{recursive:true});

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -23,6 +24,23 @@ if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('发布版本号无效。'
 
 const node = path.resolve(nodeDistribution, 'bin', 'node');
 const npm = path.resolve(nodeDistribution, 'lib', 'node_modules', 'npm');
+const ffmpeg = path.join(project, 'server', 'node_modules', 'ffmpeg-static', 'ffmpeg');
+function verifyBinary(file, variable) {
+  const expected = process.env[variable]?.trim().toLowerCase();
+  if (!fs.lstatSync(file).isFile() || !expected || !/^[0-9a-f]{64}$/.test(expected) ||
+      createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== expected) {
+    throw new Error('发布二进制文件未通过 SHA-256 校验，请核对 ' + variable);
+  }
+}
+verifyBinary(node, 'LUMINA_RELEASE_NODE_SHA256');
+verifyBinary(ffmpeg, 'LUMINA_RELEASE_FFMPEG_SHA256');
+
+function regularEntry(file) {
+  const st = fs.lstatSync(file);
+  if (!st.isDirectory() && !st.isFile()) throw new Error('拒绝打包链接或特殊文件 ' + file);
+  return true;
+}
+
 const nodeVersion = execFileSync(node, ['--version'], { encoding: 'utf8' }).trim();
 const nodeArch = execFileSync(node, ['-p', 'process.arch'], { encoding: 'utf8' }).trim();
 if (!/^v24\.\d+\.\d+$/.test(nodeVersion) || nodeArch !== 'arm64') {
@@ -69,11 +87,13 @@ try {
   fs.copyFileSync(node, path.join(helpers, 'node'));
   fs.chmodSync(path.join(helpers, 'node'), 0o755);
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', path.join(helpers, 'node')]);
+  fs.copyFileSync(ffmpeg, path.join(helpers, 'ffmpeg'));
+  fs.chmodSync(path.join(helpers, 'ffmpeg'), 0o755);
+  execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', path.join(helpers, 'ffmpeg')]);
   const npmExamples = new Set(['.npmrc', 'docs', 'man', 'node_modules/qrcode-terminal/example']);
   fs.cpSync(npm, path.join(resources, 'npm'), {
     recursive: true,
-    verbatimSymlinks: true,
-    filter: (name) => !npmExamples.has(path.relative(npm, name)),
+    filter: (name) => !npmExamples.has(path.relative(npm, name)) && !name.split(path.sep).includes('.bin') && regularEntry(name),
   });
 
   const app = path.join(resources, 'app');
@@ -81,17 +101,36 @@ try {
     'server/package.json', 'server/package-lock.json', 'scripts/start.mjs',
     'scripts/autostart.mjs', 'scripts/build-desktop.mjs', 'scripts/bundled-runtime.mjs',
     'scripts/check-runtime.mjs', 'scripts/run-child.mjs', 'scripts/desktop-paths.mjs', 'server/src/services/windowsDataDirectory.mjs',
-    'server/src/services/listenerAddress.mjs',
+    'server/src/services/listenerAddress.mjs', 'server/src/services/allowedRoots.mjs',
   ], project, app);
   fs.writeFileSync(path.join(app, 'BUILD_COMMIT'), `${commit}\n`);
   fs.cpSync(path.join(project, 'server', 'dist'), path.join(app, 'server', 'dist'), {
     recursive: true,
-    filter: (name) => !name.endsWith('.map') && path.basename(name) !== '.lumina-build.json',
+    filter: (name) => regularEntry(name) && !name.endsWith('.map') && path.basename(name) !== '.lumina-build.json',
   });
-  fs.cpSync(path.join(project, 'web', 'dist'), path.join(app, 'web', 'dist'), { recursive: true });
+  fs.cpSync(path.join(project, 'web', 'dist'), path.join(app, 'web', 'dist'), { recursive: true, filter: regularEntry });
 
   const licenses = path.join(resources, 'Licenses');
   fs.mkdirSync(licenses);
+  const serverModules = path.join(project, 'server', 'node_modules');
+  for (const file of ['LICENSE', 'ffmpeg.LICENSE', 'ffmpeg.README']) {
+    fs.copyFileSync(path.join(serverModules, 'ffmpeg-static', file), path.join(licenses, 'ffmpeg-static-' + file));
+  }
+  const lock = JSON.parse(fs.readFileSync(path.join(project, 'server', 'package-lock.json'), 'utf8'));
+  const notices = [];
+  for (const [relative, pkg] of Object.entries(lock.packages)) {
+    if (!relative.startsWith('node_modules/') || pkg.dev || relative.split('/').includes('..')) continue;
+    const dir = path.join(project, 'server', relative);
+    if (!fs.existsSync(dir)) continue;
+    regularEntry(dir);
+    notices.push([relative, pkg.version, pkg.license ?? ''].join(' '));
+    for (const file of fs.readdirSync(dir).filter(name => /^(licen[sc]e|notice|copying)([.-]|$)/i.test(name))) {
+      const source = path.join(dir, file);
+      if (!fs.lstatSync(source).isFile()) continue;
+      fs.copyFileSync(source, path.join(licenses, relative.replaceAll('/', '-') + '-' + file));
+    }
+  }
+  fs.writeFileSync(path.join(licenses, 'Server-dependencies.txt'), notices.join('\n') + '\n');
   fs.copyFileSync(path.join(project, 'LICENSE'), path.join(licenses, 'LuminaPhoto.txt'));
   fs.copyFileSync(path.resolve(nodeDistribution, 'LICENSE'), path.join(licenses, 'Node.js.txt'));
   fs.copyFileSync(path.join(project, 'desktop', 'macos', 'licenses', 'ThumbHash.txt'), path.join(licenses, 'ThumbHash.txt'));

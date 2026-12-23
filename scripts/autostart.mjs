@@ -1,3 +1,5 @@
+import { parseAllowedRoots } from '../server/src/services/allowedRoots.mjs';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -110,8 +112,8 @@ function serviceEnvironment(projectDir) {
   return keys.filter(key => process.env[key]).map(key => {
     const value = process.env[key];
     if (key === 'LUMINA_ALLOWED_ROOTS') {
-      return [key, value.split(new RegExp(`[${path.delimiter},]`)).map(p => p.trim()).filter(Boolean)
-        .map(p => path.resolve(projectDir, p)).join(path.delimiter)];
+      const roots = parseAllowedRoots(value, projectDir);
+      return [key, roots.length ? JSON.stringify(roots) : ''];
     }
     const isPath = ['LUMINA_TLS_CERT', 'LUMINA_TLS_KEY', 'LUMINA_TRASH_DIR', 'LUMINA_VAAPI_DEVICE'].includes(key);
     return [key, isPath ? path.resolve(projectDir, value) : value];
@@ -247,12 +249,21 @@ export function buildLinuxAutostartDesktop({
   ].join('\n');
 }
 
-function writeAtomic(filePath, content, mode = 0o644) {
+function writeAtomic(filePath, content, mode = 0o600) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
-  fs.renameSync(tmpPath, filePath);
+  const tmpPath = filePath + '.' + randomUUID() + '.tmp';
+  const fd = fs.openSync(tmpPath, 'wx', mode);
+  try {
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    fs.rmSync(tmpPath, {force: true});
+    throw error;
+  }
 }
 
 function refreshMacosLauncher(content, projectDir, nodePath, appBundlePath) {
@@ -327,7 +338,7 @@ export function refreshAutostartLauncher(options = {}) {
   const refreshed = platform === 'darwin'
     ? refreshMacosLauncher(content, projectDir, nodePath, resolveMacosTrayBundle({ projectDir, homeDir, appBundlePath: options.appBundlePath }))
     : refreshLinuxLauncher(content, projectDir, nodePath, options.iconPath);
-  if (refreshed !== content) writeAtomic(targetPath, refreshed, fs.statSync(targetPath).mode & 0o777);
+  if (refreshed !== content || (fs.lstatSync(targetPath).mode & 0o777) !== 0o600) writeAtomic(targetPath, refreshed);
   return true;
 }
 

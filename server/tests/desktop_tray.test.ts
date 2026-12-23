@@ -780,7 +780,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       'scripts/build-desktop.mjs',
       'scripts/desktop-paths.mjs',
       'scripts/bundled-runtime.mjs',
-      'server/src/services/listenerAddress.mjs',
+      'server/src/services/listenerAddress.mjs', 'server/src/services/allowedRoots.mjs',
       'server/src/services/windowsDataDirectory.mjs',
     ]) {
       const dst = path.join(miniProj, rel);

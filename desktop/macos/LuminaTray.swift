@@ -142,7 +142,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       if let raw = currentOpenUrl, let url = safeHttpUrl(raw), NSWorkspace.shared.open(url) {
         return true
       }
-      sendAction(["action": "open"])
+      NSSound.beep()
     }
     return true
   }
@@ -460,7 +460,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
          NSWorkspace.shared.open(url) {
         return
       }
-      self.sendAction(["action": "open"])
+      NSSound.beep()
     }
 
     addActionItem(
