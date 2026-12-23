@@ -1,11 +1,11 @@
 import {openDevices,pairingKeyFromFile} from './devices.mjs';
-import {createReceiptStore} from './receipts.mjs';
+import {createReceiptStore, syncPath} from './receipts.mjs';
 import {isIP} from 'node:net';
 import {createServer} from 'node:http';
 import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
-import {createReadStream, createWriteStream, constants} from 'node:fs';
+import {createWriteStream, constants} from 'node:fs';
 import {
-  mkdir, stat, lstat, statfs, realpath, link, unlink, rename, open, readdir, rm, writeFile, readFile,
+  mkdir, stat, lstat, statfs, realpath, link, unlink, rename, open, readdir, rm, writeFile,
 } from 'node:fs/promises';
 import {join, resolve, isAbsolute} from 'node:path';
 import {Transform} from 'node:stream';
@@ -54,7 +54,21 @@ async function finishUpload(res, paths, store) {
   return json(res, ...result);
 }
 
-async function digestFile(filePath, bytes, dev, recent, forMetadataOnly = false) {
+// Share the I/O budget across simultaneous batches and direct uploads.
+let activeHashes = 0;
+const hashQueue = [];
+async function digestFile(...args) {
+  if (activeHashes >= 4) await new Promise(resolve => hashQueue.push(resolve));
+  else activeHashes++;
+  try { return await readDigest(...args); }
+  finally {
+    const next = hashQueue.shift();
+    if (next) next();
+    else activeHashes--;
+  }
+}
+
+async function readDigest(filePath, bytes, dev, recent, forMetadataOnly = false) {
   let handle;
   try {
     if (await realpath(filePath)!==filePath) return null;
@@ -171,8 +185,12 @@ function validate(resources) {
   if (!Array.isArray(resources) || resources.length < 1 || resources.length > 8) return false;
   if (!resources.every(x => x && typeof x.sha256 === 'string' && HASH.test(x.sha256) &&
       Number.isSafeInteger(x.bytes) && x.bytes > 0 && x.bytes <= MAX && BACKUP_ROLES.has(x.role))) return false;
-  const hasPrimary = resources.some(x => ['photo', 'video', 'live-photo'].includes(x.role));
-  if (!hasPrimary) return false;
+  const roles = new Set(resources.map(r => r.role));
+  if (roles.size !== resources.length || ['photo','video','live-photo'].filter(r => roles.has(r)).length !== 1) return false;
+  if (roles.has('video') && ['raw-photo','adjusted-photo','adjustment-base-photo'].some(r => roles.has(r))) return false;
+  if (roles.has('photo') && roles.has('adjusted-video')) return false;
+  if (!roles.has('video') && roles.has('adjustment-base-video')) return false;
+  if (!roles.has('live-photo') && roles.has('adjustment-base-paired-video')) return false;
   const hasLivePhoto = resources.some(x => x.role === 'live-photo');
   const hasLiveVideo = resources.some(x => x.role === 'live-video');
   if (hasLivePhoto !== hasLiveVideo) return false;
@@ -261,6 +279,7 @@ export async function receiver({
   for (const dir of [objects, chunksRoot, manifestsRoot]) {
     if (await realpath(dir)!==dir) throw new Error('Unexpected storage redirect');
   }
+  await syncPath(p, true);
   const backupObjects=join(b,'objects');
   if (await realpath(backupObjects)!==backupObjects) throw new Error('Unexpected backup redirect');
 
@@ -306,11 +325,63 @@ export async function receiver({
     return {present,backed};
   }
 
-  async function checkSpace(dir, neededBytes = 0) {
-    if (!Number.isFinite(minFreeBytes) || minFreeBytes <= 0) return true;
+  // Sessions hold the still missing parts plus one assembly. A completed part
+  // moves from the reservation to actual disk use, which statfs already sees.
+  const sessions = new Map();
+  const pending = new Map();
+  async function reserveSpace(dir, needed, session) {
+    const dev = dir === p ? ps.dev : exportRoot.dev;
     const free = await getFreeBytes(dir);
-    if (free === null) return true;
-    return free >= minFreeBytes + Math.max(0, neededBytes);
+    let reserved = pending.get(dev) ?? 0;
+    if (dev === ps.dev) {
+      for (const [id, hold] of sessions) if (id !== session?.id) reserved += hold.remaining + hold.bytes;
+    }
+    if (free === null || free < Math.max(0, minFreeBytes) + reserved + needed) return null;
+    // No await between checking the budget and publishing the reservation.
+    if (session) {
+      if (!sessions.has(session.id) && (sessions.size >= MAX_CHUNK_SESSIONS ||
+          [...sessions.values()].filter(x => x.owner === session.owner).length >= 16)) {
+        throw Object.assign(new Error('Too many uploads'), {status:429});
+      }
+      sessions.set(session.id, session);
+      return () => sessions.delete(session.id);
+    }
+    pending.set(dev, (pending.get(dev) ?? 0) + needed);
+    return () => pending.set(dev, pending.get(dev) - needed);
+  }
+
+  async function openPart(file, maxBytes) {
+    if (await realpath(file) !== file) throw new Error('Unexpected upload redirect');
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.dev !== ps.dev || info.size > maxBytes || info.nlink !== 1) throw new Error('Invalid part');
+      return handle;
+    } catch (err) { await handle.close(); throw err; }
+  }
+  async function readText(file, maxBytes) {
+    const handle = await openPart(file, maxBytes);
+    try { return await handle.readFile('utf8'); } finally { await handle.close(); }
+  }
+  async function readMeta(id) {
+    const meta = JSON.parse(await readText(join(chunksRoot, id, 'meta.json'), 4096));
+    if (!HASH.test(meta.sha256) || meta.sha256 + '-' + meta.bytes !== id ||
+        !Number.isSafeInteger(meta.bytes) || meta.bytes < 1 || meta.bytes > MAX ||
+        !Number.isSafeInteger(meta.chunkSize) || meta.chunkSize < MIN_CHUNK_SIZE || meta.chunkSize > MAX_CHUNK_SIZE ||
+        meta.totalChunks !== Math.ceil(meta.bytes / meta.chunkSize) || meta.totalChunks > MAX_CHUNKS) {
+      throw new Error('Invalid upload metadata');
+    }
+    meta.owner ??= 'master';
+    return meta;
+  }
+  function reservation(id, meta, uploaded) {
+    const remaining = meta.bytes - uploaded.reduce((sum, i) => sum + expectedChunkBytes(meta, i), 0);
+    return {id, owner:meta.owner, bytes:meta.bytes, remaining, uploaded:new Set(uploaded)};
+  }
+  async function retire(id) {
+    await rm(join(chunksRoot, id), {recursive:true, force:true});
+    sessions.delete(id);
+    await syncPath(chunksRoot, true);
   }
 
   async function pruneStaleChunkSessions() {
@@ -318,14 +389,15 @@ export async function receiver({
       const entries = await readdir(chunksRoot, {withFileTypes: true});
       const now = Date.now();
       for (const entry of entries) {
-        if (!entry.isDirectory() || changing.has(entry.name) || writers.has(entry.name)) continue;
+        if (!entry.isDirectory() || (!UPLOAD_ID_RE.test(entry.name) && !/^\.init-[0-9a-f-]{36}$/.test(entry.name))) continue;
+        const unlock = reserve(entry.name);
+        if (!unlock) continue;
         const dir = join(chunksRoot, entry.name);
         try {
-          const st = await stat(dir);
-          if (now - st.mtimeMs > CHUNK_SESSION_TTL_MS) {
-            await rm(dir, {recursive: true, force: true});
-          }
-        } catch { /* ignore */ }
+          const st = await lstat(dir);
+          if (!st.isDirectory() || st.dev !== ps.dev || await realpath(dir) !== dir) continue;
+          if (now - st.mtimeMs > CHUNK_SESSION_TTL_MS) await retire(entry.name);
+        } catch { /* retry stale cleanup later */ } finally { unlock(); }
       }
     } catch { /* ignore */ }
   }
@@ -347,10 +419,10 @@ export async function receiver({
       if (expected <= 0) continue;
       try {
         const st = await lstat(join(sessionDir, name));
-        if (!st.isFile() || st.size !== expected) continue;
+        if (!st.isFile() || st.dev !== ps.dev || st.nlink !== 1 || st.size !== expected) continue;
         if (rehash) {
           // Pre-v2 sessions have no digest; ask the device to resend those parts.
-          const hash = await readFile(join(sessionDir, name + '.sha256'), 'utf8');
+          const hash = await readText(join(sessionDir, name + '.sha256'), 64);
           if (!HASH.test(hash) || await digestFile(join(sessionDir, name), expected, ps.dev) !== hash) continue;
         }
         found.push(idx);
@@ -360,7 +432,7 @@ export async function receiver({
   }
 
   const receipts = await createReceiptStore({
-    primary:p, manifestsRoot, exportRoot, digestFile, checkSpace, syntheticOnly, targetLabel,
+    primary:p, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel,
   });
 
   const recentChecks = new Map();
@@ -462,14 +534,23 @@ export async function receiver({
     };
   }
 
+  await pruneStaleChunkSessions();
+  for (const id of await readdir(chunksRoot)) {
+    if (!UPLOAD_ID_RE.test(id)) continue;
+    try {
+      const meta = await readMeta(id);
+      sessions.set(id, reservation(id, meta, await listValidChunks(join(chunksRoot, id), meta)));
+    } catch { /* Incomplete metadata is never resumed. */ }
+  }
   const key=Buffer.from('Bearer '+token);
   const limiter = createAuthRateLimiter(authMaxFailures, authWindowMs);
-  let jobs=0;
+  let jobs=0, controlJobs=0;
 
   const secret=pairingKey ?? await pairingKeyFromFile(p);
   if (secret===token) throw new Error('Receiver and pairing credentials must be independent');
   const devices=await openDevices(p,secret);
   const server=createServer(async (req,res)=>{
+    req.setTimeout(60_000, () => { if (!req.complete) req.destroy(); });
     const peer = req.socket?.remoteAddress || 'unknown';
     const forwarded = trustLoopbackProxy && ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer)
       ? String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim() : '';
@@ -495,9 +576,11 @@ export async function receiver({
       return json(res,401,{error:'unauthorized'});
     }
 
-    if (jobs>=8) {req.resume(); return json(res,503,{error:'busy'});}
-    jobs++;
-    let release;
+    const owner = device ?? 'master';
+    const control = ['/v1/status','/v1/devices','/v1/devices/revoke'].includes(req.url.split('?')[0]);
+    if (control ? controlJobs >= 3 : jobs >= 8) { req.resume(); return json(res,503,{error:'busy'}); }
+    if (control) controlJobs++; else jobs++;
+    let release, releaseSpace;
     try {
       const url=new URL(req.url,'http://localhost');
 
@@ -618,42 +701,43 @@ export async function receiver({
         }
         const dest = join(objects, sha256);
         if (await digestFile(dest, bytes, ps.dev) === sha256 || (await existingStatus({sha256, bytes})).present) {
+          await syncPath(objects, true);
           return json(res, 200, {stored: true, alreadyPresent: true});
-        }
-        if (!(await checkSpace(p, bytes))) {
-          return json(res, 507, {error: 'insufficient_storage'});
         }
         await pruneStaleChunkSessions();
         const uploadId = `${sha256}-${bytes}`;
         release = reserve(uploadId);
         if (!release) return json(res,503,{error:'session_busy'});
         const sessionDir = join(chunksRoot, uploadId);
-        const metaPath = join(sessionDir, 'meta.json');
-        let existingMeta = null;
-        try {
-          existingMeta = JSON.parse(await readFile(metaPath, 'utf8'));
-        } catch { /* fresh session */ }
-        if (existingMeta && existingMeta.sha256 === sha256 && existingMeta.bytes === bytes &&
-            Number.isSafeInteger(existingMeta.chunkSize) && existingMeta.chunkSize >= MIN_CHUNK_SIZE &&
-            existingMeta.chunkSize <= MAX_CHUNK_SIZE && existingMeta.totalChunks <= MAX_CHUNKS &&
-            existingMeta.totalChunks === Math.ceil(bytes / existingMeta.chunkSize)) {
-          // Preserve the original layout even if a retry advertises a new preferred size.
+        let existingMeta;
+        try { existingMeta = await readMeta(uploadId); }
+        catch (err) { if (err.code !== 'ENOENT') throw err; }
+        if (existingMeta) {
+          if (existingMeta.owner !== owner) return json(res,403,{error:'upload_owner_mismatch'});
+          await syncPath(chunksRoot, true);
           const uploadedChunks = await listValidChunks(sessionDir, existingMeta, true);
-          const remaining = bytes - uploadedChunks.reduce((sum, i) => sum + expectedChunkBytes(existingMeta, i), 0);
-          if (!(await checkSpace(p, bytes + remaining))) return json(res,507,{error:'insufficient_storage'});
+          const hold = reservation(uploadId, existingMeta, uploadedChunks);
+          if (!await reserveSpace(p, bytes + hold.remaining, hold)) return json(res,507,{error:'insufficient_storage'});
           return json(res, 200, {uploadId, chunkSize:existingMeta.chunkSize, totalChunks:existingMeta.totalChunks, uploadedChunks, resumed:true});
         }
-        // The parts coexist with the assembled file until its final digest is verified.
-        if (!(await checkSpace(p, bytes * 2))) return json(res,507,{error:'insufficient_storage'});
-        const activeDirs = (await readdir(chunksRoot, {withFileTypes: true}).catch(() => []))
-          .filter(d => d.isDirectory()).length;
-        if (!existingMeta && activeDirs >= MAX_CHUNK_SESSIONS) {
-          return json(res, 429, {error: 'too_many_upload_sessions'});
+        const meta = {owner, sha256, bytes, chunkSize, totalChunks, createdAt: Date.now()};
+        const cancel = await reserveSpace(p, bytes * 2, reservation(uploadId, meta, []));
+        if (!cancel) return json(res,507,{error:'insufficient_storage'});
+        const stage = join(chunksRoot, '.init-' + randomUUID());
+        let created = false;
+        try {
+          await mkdir(stage, {mode: 0o700});
+          created = true;
+          await writeFile(join(stage, 'meta.json'), JSON.stringify(meta), {flag:'wx', mode:0o600, flush:true});
+          await syncPath(stage, true);
+          await rename(stage, sessionDir);
+          created = false;
+          await syncPath(chunksRoot, true);
+        } catch (err) {
+          if (created) await rm(stage, {recursive:true,force:true}).catch(() => {});
+          if (!await readMeta(uploadId).catch(() => null)) cancel();
+          throw err;
         }
-        await rm(sessionDir, {recursive: true, force: true});
-        await mkdir(sessionDir, {recursive: true, mode: 0o700});
-        const meta = {sha256, bytes, chunkSize, totalChunks, createdAt: Date.now()};
-        await writeFile(metaPath, JSON.stringify(meta), {mode: 0o600});
         return json(res, 201, {uploadId, chunkSize, totalChunks, uploadedChunks: [], resumed: false});
       }
 
@@ -671,17 +755,21 @@ export async function receiver({
         let meta;
         try {
           if (await realpath(sessionDir) !== sessionDir) {req.resume(); return json(res, 404, {error: 'upload_not_found'});}
-          meta = JSON.parse(await readFile(join(sessionDir, 'meta.json'), 'utf8'));
+          meta = await readMeta(uploadId);
         } catch {
           req.resume(); return json(res, 404, {error: 'upload_not_found'});
         }
+        if (meta.owner !== owner) { req.resume(); return json(res,403,{error:'upload_owner_mismatch'}); }
         const expected = expectedChunkBytes(meta, index);
         if (expected <= 0) {req.resume(); return json(res, 400, {error: 'invalid_chunk_index'});}
         const length = Number(req.headers['content-length']);
         if (!Number.isSafeInteger(length) || length !== expected) {
           req.resume(); return json(res, 411, {error: 'invalid_chunk_length'});
         }
-        if (!(await checkSpace(p, expected))) {
+        const hold = sessions.get(uploadId);
+        if (!hold) { req.resume(); return json(res,409,{error:'resume_required'}); }
+        releaseSpace = await reserveSpace(p, hold.uploaded.has(index) ? expected : 0);
+        if (!releaseSpace) {
           req.resume(); return json(res, 507, {error: 'insufficient_storage'});
         }
         const tmpPart = join(sessionDir, `.part-${index}-${randomUUID()}`);
@@ -701,13 +789,18 @@ export async function receiver({
           },
         });
         return await finishUpload(res, [tmpPart, tmpPart + '.sha256'], async () => {
-          await pipeline(req, counter, createWriteStream(tmpPart, {flags: 'wx', mode: 0o600}));
+          await pipeline(req, counter, createWriteStream(tmpPart, {flush:true, flags: 'wx', mode: 0o600}));
           if (received !== expected) return [422, {error: 'chunk_length_mismatch'}];
           const sha256 = chunkHasher.digest('hex');
           if (clientHash && clientHash !== sha256) return [422, {error:'chunk_hash_mismatch'}];
-          await writeFile(tmpPart + '.sha256', sha256, {flag:'wx', mode:0o600});
+          await writeFile(tmpPart + '.sha256', sha256, {flag:'wx', mode:0o600, flush:true});
           await rename(tmpPart, finalPart);
           await rename(tmpPart + '.sha256', finalPart + '.sha256');
+          await syncPath(sessionDir, true);
+          if (!hold.uploaded.has(index)) {
+            hold.uploaded.add(index);
+            hold.remaining -= expected;
+          }
           return [200, {ok: true, index, receivedBytes: received, sha256}];
         });
       }
@@ -722,26 +815,29 @@ export async function receiver({
         let meta;
         try {
           if (await realpath(sessionDir) !== sessionDir) return json(res, 404, {error: 'upload_not_found'});
-          meta = JSON.parse(await readFile(join(sessionDir, 'meta.json'), 'utf8'));
+          meta = await readMeta(uploadId);
         } catch {
           // A success response may have been lost after the session was retired.
           const [, hash, size] = UPLOAD_ID_RE.exec(uploadId);
           if (Number.isSafeInteger(Number(size)) && Number(size) <= MAX &&
               await digestFile(join(objects, hash), Number(size), ps.dev) === hash) {
+            await syncPath(objects, true);
             return json(res,200,{stored:true,alreadyPresent:true});
           }
           return json(res, 404, {error: 'upload_not_found'});
         }
+        if (meta.owner !== owner) return json(res,403,{error:'upload_owner_mismatch'});
         const dest = join(objects, meta.sha256);
         if (await digestFile(dest, meta.bytes, ps.dev) === meta.sha256) {
-          await rm(sessionDir, {recursive: true, force: true});
+          await syncPath(objects, true);
+          await retire(uploadId);
           return json(res, 200, {stored: true, alreadyPresent: true});
         }
         const uploaded = await listValidChunks(sessionDir, meta);
         if (uploaded.length !== meta.totalChunks) {
           return json(res, 409, {error: 'missing_chunks', uploadedChunks: uploaded, totalChunks: meta.totalChunks});
         }
-        if (!(await checkSpace(p, meta.bytes))) {
+        if (!sessions.has(uploadId) || !await reserveSpace(p, meta.bytes, reservation(uploadId, meta, uploaded))) {
           return json(res, 507, {error: 'insufficient_storage'});
         }
         const temp = join(objects, '.incoming-' + randomUUID());
@@ -749,21 +845,24 @@ export async function receiver({
         let totalWritten = 0;
         async function* chunks() {
           for (let i = 0; i < meta.totalChunks; i++) {
-            for await (const buf of createReadStream(join(sessionDir, 'part-' + i))) {
-              hasher.update(buf);
-              totalWritten += buf.length;
-              yield buf;
-            }
+            const part = await openPart(join(sessionDir, 'part-' + i), expectedChunkBytes(meta, i));
+            try {
+              for await (const buf of part.createReadStream({autoClose:false})) {
+                hasher.update(buf);
+                totalWritten += buf.length;
+                yield buf;
+              }
+            } finally { await part.close(); }
           }
         }
         return await finishUpload(res, [temp], async () => {
-          await pipeline(chunks(), createWriteStream(temp, {flags:'wx',mode:0o600}));
+          await pipeline(chunks(), createWriteStream(temp, {flush:true, flags:'wx',mode:0o600}));
           if (totalWritten !== meta.bytes || hasher.digest('hex') !== meta.sha256) {
             const valid = await listValidChunks(sessionDir, meta, true);
             if (valid.length === meta.totalChunks) {
               // The part digests match each part but the client's full hash
               // disagrees. Do not resume an unrecoverable set indefinitely.
-              await rm(sessionDir, {recursive:true, force:true});
+              await retire(uploadId);
             }
             return [422, {error: 'content_mismatch'}];
           }
@@ -775,7 +874,8 @@ export async function receiver({
               return [409, {error: 'existing_object_needs_review'}];
             }
           }
-          await rm(sessionDir, {recursive: true, force: true});
+          await syncPath(objects, true);
+          await retire(uploadId);
           return [201, {stored: true, alreadyPresent: false}];
         });
       }
@@ -786,8 +886,11 @@ export async function receiver({
         const uploadId = cancelMatch[1];
         release = reserve(uploadId);
         if (!release) return json(res,503,{error:'session_busy'});
-        const sessionDir = join(chunksRoot, uploadId);
-        await rm(sessionDir, {recursive: true, force: true});
+        try {
+          const meta = await readMeta(uploadId);
+          if (meta.owner !== owner && !master) return json(res,403,{error:'upload_owner_mismatch'});
+          await retire(uploadId);
+        } catch (err) { if (err.code !== 'ENOENT') throw err; }
         return json(res, 200, {ok: true, uploadId});
       }
 
@@ -803,9 +906,11 @@ export async function receiver({
           req.resume(); return json(res,503,{error:'storage_unavailable'});
         }
         if (await digestFile(dest,length,ps.dev)===hash || (await existingStatus({sha256:hash,bytes:length})).present) {
-          req.resume(); return json(res,200,{stored:true,alreadyPresent:true});
+          req.resume(); await syncPath(objects, true);
+          return json(res,200,{stored:true,alreadyPresent:true});
         }
-        if (!(await checkSpace(p, length))) {
+        releaseSpace = await reserveSpace(p, length);
+        if (!releaseSpace) {
           req.resume(); return json(res,507,{error:'insufficient_storage'});
         }
         const h=createHash('sha256'); let bytes=0;
@@ -814,13 +919,14 @@ export async function receiver({
           h.update(chunk); callback(null,chunk);
         }});
         return await finishUpload(res, [temp], async () => {
-          await pipeline(req,t,createWriteStream(temp,{flags:'wx',mode:0o600}));
+          await pipeline(req,t,createWriteStream(temp,{flush:true,flags:'wx',mode:0o600}));
           if (bytes!==length || h.digest('hex')!==hash) return [422, {error:'content_mismatch'}];
           try { await link(temp,dest); }
           catch (err) {
             if (err.code!=='EEXIST') throw err;
             if (await digestFile(dest,length,ps.dev)!==hash) return [409, {error:'existing_object_needs_review'}];
           }
+          await syncPath(objects, true);
           return [201, {stored:true,alreadyPresent:false}];
         });
       }
@@ -841,6 +947,9 @@ export async function receiver({
       }
       if (req.method==='POST' && url.pathname==='/v1/items/commit') {
         const body = await readJSON(req);
+        if (device && (typeof body?.deviceId !== 'string' || !body.deviceId.trim() || body.deviceId.length > 128)) {
+          return json(res,400,{error:'invalid_device_id'});
+        }
         if (!validate(body?.resources) ||
             body.resources.filter(r => ['photo', 'video', 'live-photo'].includes(r.role)).length !== 1 ||
             body.resources.filter(r => r.role === 'live-video').length > 1) {
@@ -862,7 +971,7 @@ export async function receiver({
       req.resume(); return json(res,404,{error:'not_found'});
     } catch (err) {
       if (!res.headersSent && !res.destroyed) json(res,err.status??500,{error:err.status===400?'bad_request':'not_verified'});
-    } finally {release?.(); jobs--;}
+    } finally { release?.(); releaseSpace?.(); if (control) controlJobs--; else jobs--; }
   });
   server.once('close',()=>devices?.close());
   return server;

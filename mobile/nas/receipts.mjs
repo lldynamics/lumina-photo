@@ -3,13 +3,24 @@ import {constants} from 'node:fs';
 import {mkdir, lstat, realpath, link, unlink, rename, open, writeFile, copyFile, utimes} from 'node:fs/promises';
 import {basename, extname, join} from 'node:path';
 
+export async function syncPath(path, directory = false) {
+  if (directory && process.platform === 'win32') return;
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (directory ? !info.isDirectory() : !info.isFile()) throw failed(503, 'Storage unavailable');
+    await handle.sync();
+  } finally { await handle.close(); }
+}
+
 function sanitizeSegment(raw, fallback) {
   if (typeof raw !== 'string') return fallback;
   const cleaned = raw
     .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, '_')
-    .replace(/^\.+/, '')
+    .replace(/^[.\s]+/, '')
     .trim()
-    .slice(0, 120);
+    .slice(0, 120).replace(/[.\s]+$/, '');
+  if (/^(?:acks|lumina-transfer|lumina-export-.*)$/i.test(cleaned)) return fallback;
   if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
   return cleaned;
 }
@@ -55,14 +66,16 @@ async function directory(parent, name, expectedDev) {
   if (!info.isDirectory() || info.dev !== expectedDev || await realpath(dir) !== dir) {
     throw failed(503, 'Export directory unavailable');
   }
+  await syncPath(parent, true);
   return dir;
 }
 
 async function atomicJSON(dir, name, value) {
   const temp = join(dir, '.' + randomUUID() + '.tmp');
   try {
-    await writeFile(temp, JSON.stringify(value), {flag:'wx', mode:0o600});
+    await writeFile(temp, JSON.stringify(value), {flag:'wx', mode:0o600, flush:true});
     await rename(temp, join(dir, name));
+    await syncPath(dir, true);
   } finally {
     await unlink(temp).catch(() => {});
   }
@@ -88,7 +101,12 @@ async function stableId(root) {
   if (current && uuid.test(current.id)) return current.id;
   if (current) throw new Error('Invalid transfer server identity');
   const id = randomUUID();
-  await writeFile(file, JSON.stringify({id}), {flag:'wx', mode:0o600});
+  const temp = join(root, '.identity-' + randomUUID());
+  try {
+    await writeFile(temp, JSON.stringify({id}), {flag:'wx', mode:0o600, flush:true});
+    await link(temp, file);
+    await syncPath(root, true);
+  } finally { await unlink(temp).catch(() => {}); }
   return id;
 }
 
@@ -116,7 +134,7 @@ function fileName(r, primary, base, stem, index, all) {
 
 // Publish each original from a temporary name without overwriting unrelated files.
 // The queue request is visible only after the complete set (including motion) is ready.
-async function publish(resources, manifest, root, digestFile, checkSpace) {
+async function publish(resources, manifest, root, digestFile, reserveSpace) {
   const primary = resources.find(r => ['photo', 'video', 'live-photo'].includes(r.role));
   const base = splitNameAndExt(manifest.filename || primary.filename, defaultExtForRole(primary.role));
   const when = manifest.createdAt && new Date(manifest.createdAt);
@@ -143,35 +161,42 @@ async function publish(resources, manifest, root, digestFile, checkSpace) {
       }
     }
     if (collision) continue;
-    if (!(await checkSpace(root.dir, missing.reduce((acc, i) => acc + resources[i].bytes, 0)))) {
-      throw failed(507, 'Insufficient export storage');
-    }
-    for (const i of missing) {
-      const tmp = join(dir, '.lumina-export-' + randomUUID());
-      const r = resources[i];
-      try {
-        await copyFile(r.sourcePath, tmp, constants.COPYFILE_EXCL);
-        if (when) await utimes(tmp, when, when);
-        const dest = join(dir, names[i]);
+    const needed = missing.reduce((acc, i) => acc + resources[i].bytes, 0);
+    const release = await reserveSpace(root.dir, needed + Math.max(0, ...missing.map(i => resources[i].bytes)));
+    if (!release) throw failed(507, 'Insufficient export storage');
+    try {
+      for (const i of missing) {
+        const tmp = join(dir, '.lumina-export-' + randomUUID());
+        const r = resources[i];
         try {
-          await link(tmp, dest);
-        } catch (err) {
-          if (err.code === 'EEXIST') {
-            if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export filename taken');
-          } else if (['EPERM','ENOTSUP','EOPNOTSUPP','ENOSYS'].includes(err.code)) {
-            // SMB shares may disallow hard links. The top-level export marker blocks scans.
-            await copyFile(tmp, dest, constants.COPYFILE_EXCL);
-            if (when) await utimes(dest, when, when);
-          } else throw err;
-        }
-      } finally { await unlink(tmp).catch(() => {}); }
-    }
-    return names.map(name => [...folder, name].join('/'));
+          await copyFile(r.sourcePath, tmp, constants.COPYFILE_EXCL);
+          if (when) await utimes(tmp, when, when);
+          await syncPath(tmp);
+          if (await digestFile(tmp, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Source changed');
+          const dest = join(dir, names[i]);
+          try {
+            await link(tmp, dest);
+          } catch (err) {
+            if (err.code === 'EEXIST') {
+              if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export filename taken');
+            } else if (['EPERM','ENOTSUP','EOPNOTSUPP','ENOSYS'].includes(err.code)) {
+              // SMB shares may disallow hard links. The top-level export marker blocks scans.
+              await copyFile(tmp, dest, constants.COPYFILE_EXCL);
+              if (when) await utimes(dest, when, when);
+              await syncPath(dest);
+              if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export changed');
+            } else throw err;
+          }
+        } finally { await unlink(tmp).catch(() => {}); }
+      }
+      await syncPath(dir, true);
+      return names.map(name => [...folder, name].join('/'));
+    } finally { release(); }
   }
   throw failed(409, 'No free export name');
 }
 
-export async function createReceiptStore({primary, manifestsRoot, exportRoot, digestFile, checkSpace, syntheticOnly, targetLabel}) {
+export async function createReceiptStore({primary, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel}) {
   const serverId = await stableId(primary);
   const targetId = digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
   const queue = exportRoot && await directory(exportRoot.dir, '.lumina-transfer', exportRoot.dev);
@@ -203,6 +228,12 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     }));
     const receiptId = digest([targetId, deviceId, resources.map(r => r.role + ':' + r.sha256).sort()]);
     const prev = await read(receiptId);
+    // Preserve the deterministic receipt on retries without publishing a metadata
+    // update for an asset whose original pairing is different or unknown.
+    if (prev) {
+      await syncPath(manifestsRoot, true);
+      if (authorizedDevice && prev.restoreOwner !== authorizedDevice) return summary(prev);
+    }
     const attrs = {
       receiptId, targetId, deviceId, deviceName, albumPaths:paths, favorite:body.favorite === true,
       filename:typeof body.filename === 'string' ? body.filename.slice(0,255) : null,
@@ -222,7 +253,10 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     const requestFile = receiptId + '-' + requestId + '.json';
     const manifest = {...attrs, fingerprint, requestId, requestFile, committedAt:new Date().toISOString(), exportedPaths:[]};
     const marker = exportRoot && join(exportRoot.dir, '.lumina-export-' + requestId);
-    if (marker) await writeFile(marker, receiptId, {flag:'wx',mode:0o600});
+    if (marker) {
+      await writeFile(marker, receiptId, {flag:'wx',mode:0o600, flush:true});
+      await syncPath(exportRoot.dir, true);
+    }
     try {
       if (queue) {
         // Metadata-only updates target the already linked receipt. Never copy a
@@ -231,7 +265,7 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
           const oldByKey = new Map(prev.resources.map((r,i) => [r.role + r.sha256, prev.exportedPaths[i]]));
           manifest.exportedPaths = resources.map(r => oldByKey.get(r.role + r.sha256));
         } else {
-          manifest.exportedPaths = await publish(sources, manifest, exportRoot, digestFile, checkSpace);
+          manifest.exportedPaths = await publish(sources, manifest, exportRoot, digestFile, reserveSpace);
         }
         await atomicJSON(queue, requestFile, manifest);
       }
@@ -242,7 +276,10 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
       await atomicJSON(manifestsRoot, receiptId + '.json', {...manifest, restoreOwner});
       return summary(manifest);
     } finally {
-      if (marker) await unlink(marker).catch(() => {});
+      if (marker) {
+        await unlink(marker);
+        await syncPath(exportRoot.dir, true);
+      }
     }
   }
 

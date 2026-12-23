@@ -107,7 +107,8 @@ test('sample restore reads only the matching independent parts of a device recei
   const resources=[resource(data,'live-photo'),resource(video,'live-video')];
   for(const [index,part] of resources.entries()) await writeFile(join(primary,'objects',part.sha256),[data,video][index]);
   const commit={deviceId:'uploading phone',filename:'fixture.heic',resources};
-  const {receiptId}=await (await call('items/commit',a,commit)).json();
+  assert.equal((await call('items/commit',a,{...commit,deviceId:'  '})).status,400);
+  const {receiptId,committedAt}=await (await call('items/commit',a,commit)).json();
   const body={...commit,serverId,targetId,receiptId,index:0};
   const sample=(changes,auth=a)=>call('restore/sample',auth,{...body,...changes});
   assert.equal((await sample({})).status,409);
@@ -126,6 +127,7 @@ test('sample restore reads only the matching independent parts of a device recei
   await writeFile(motion,video);
   const retry=await (await call('items/commit',other,{...commit,favorite:true})).json();
   assert.equal(retry.receiptId,receiptId);
+  assert.equal(retry.committedAt,committedAt);
   assert.equal((await sample({},other)).status,403);
   assert.equal((await sample({},'unpaired')).status,401);
   const verdict=await (await call('verify',a,{resources})).json();
@@ -580,6 +582,22 @@ test('paired devices use independent credentials, persistent revocation and no s
   assert.equal((await send(phone.replace('iPhone','iPad'))).status,401);
   assert.equal((await send(phone)).status,200);
   assert.equal((await send(pad)).status,200);
+  const upload = (auth, path, method, body) => fetch('http://127.0.0.1:'+s.address().port+'/v1/uploads'+path, {
+    method, headers:{Authorization:'Bearer '+auth}, body,
+  });
+  const entry = JSON.stringify(resource(data));
+  const {uploadId} = await (await upload(phone, '', 'POST', entry)).json();
+  assert.ok(uploadId);
+  await new Promise(resolve=>s.close(resolve));
+  s=await start();
+  const resumed = await (await upload(phone, '', 'POST', entry)).json();
+  assert.equal(resumed.uploadId,uploadId);
+  assert.equal(resumed.resumed,true);
+  assert.equal((await upload(pad, '', 'POST', entry)).status,403);
+  assert.equal((await upload(pad, '/'+uploadId+'/0', 'PUT', data)).status,403);
+  assert.equal((await upload(pad, '/'+uploadId+'/complete','POST')).status,403);
+  assert.equal((await upload(pad, '/'+uploadId, 'DELETE')).status,403);
+  assert.equal((await upload(phone, '/'+uploadId, 'DELETE')).status,200);
   assert.equal((await send(phone,'devices')).status,403);
   assert.equal((await (await send(phone)).json()).devicesSupported,false);
   const devices=await (await send(token,'devices')).json();
