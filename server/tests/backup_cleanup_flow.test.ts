@@ -649,32 +649,51 @@ test('shutdown waits for the active import to release its source and prevents a 
   assert.equal(await fsPromises.readFile(path.join(sdDir,'keep.jpg'),'utf8'),'synthetic');
 });
 
-test('unreadable transfer queue stops cleanup and replacing a source at the same path invalidates its plan', async t => {
-  const {app, sdDir} = await createFixture(t);
-  const url='/api/import/local/cleanup';
-  const preview = async () => (await app.inject({method:'POST',url:url+'/preview',payload:{sourcePath:sdDir}})).json();
-  const execute = (planId:string) => app.inject({method:'POST',url,payload:{sourcePath:sdDir,confirm:true,planId}});
-  await fsPromises.mkdir(path.join(sdDir,'empty'));
-  const first = await preview();
-  assert.ok(first.planId);
-  await fsPromises.rename(sdDir,sdDir+'-old');
-  await fsPromises.mkdir(path.join(sdDir,'empty'),{recursive:true});
-  assert.equal((await execute(first.planId)).statusCode,409);
-  assert.ok(fs.existsSync(path.join(sdDir,'empty')));
-  await fsPromises.mkdir(path.join(sdDir,TRANSFER_QUEUE));
-  const second = await preview();
-  assert.ok(second.planId);
-  const readdir = fsPromises.readdir;
-  const mock = t.mock.method(fsPromises,'readdir',async (p:string, ...args:[])=>{
-    if (fs.statSync(p).ino === fs.statSync(path.join(sdDir,TRANSFER_QUEUE)).ino) {
-      throw Object.assign(new Error('I/O error'),{code:'EIO'});
+for (const source of ['watcher', 'local']) {
+  test(`${source} cleanup rejects replaced sources and unreadable transfer queues`, async t => {
+    const { app, inboxDir, sdDir, watcherId } = await createFixture(t);
+    const watcher = source === 'watcher';
+    const dir = watcher ? inboxDir : sdDir;
+    const url = watcher ? `/api/ingest/watchers/${watcherId}/cleanup` : '/api/import/local/cleanup';
+    const payload = watcher ? undefined : { sourcePath: dir };
+    const preview = () => app.inject({ method: 'POST', url: url + '/preview', payload });
+    const execute = (planId: string) => app.inject({
+      method: 'POST', url, payload: { ...payload, confirm: true, planId },
+    });
+
+    const empty = path.join(dir, 'empty');
+    await fsPromises.mkdir(empty);
+    const first = (await preview()).json();
+    assert.ok(first.planId);
+    await fsPromises.rename(dir, dir + '-old');
+    await fsPromises.mkdir(empty, { recursive: true });
+    assert.equal((await execute(first.planId)).statusCode, 409);
+    assert.ok(fs.existsSync(empty));
+    if (watcher) {
+      // The watcher remains bound to the original directory, even at the same path.
+      assert.equal((await preview()).statusCode, 409);
+      await fsPromises.rename(dir, dir + '-replacement');
+      await fsPromises.rename(dir + '-old', dir);
     }
-    return readdir(p,...args);
+
+    const queue = path.join(dir, TRANSFER_QUEUE);
+    await fsPromises.mkdir(queue);
+    const second = (await preview()).json();
+    assert.ok(second.planId);
+    const readdir = fsPromises.readdir;
+    const mock = t.mock.method(fsPromises, 'readdir', async (p: string, ...args: []) => {
+      if (fs.statSync(p).ino === fs.statSync(queue).ino) {
+        throw Object.assign(new Error('I/O error'), { code: 'EIO' });
+      }
+      return readdir(p, ...args);
+    });
+    try {
+      const response = await execute(second.planId);
+      assert.equal(response.statusCode, 409, response.body);
+      assert.match(response.json().error, /回执/);
+      assert.ok(fs.existsSync(empty));
+    } finally {
+      mock.mock.restore();
+    }
   });
-  try {
-    const response = await execute(second.planId);
-    assert.equal(response.statusCode,409,response.body);
-    assert.match(response.json().error,/回执/);
-    assert.ok(fs.existsSync(path.join(sdDir,'empty')));
-  } finally { mock.mock.restore(); }
-});
+}
