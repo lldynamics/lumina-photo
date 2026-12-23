@@ -95,6 +95,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [query, setQuery] = useState('');
   const selectedTab = React.useRef<HTMLButtonElement>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [wide, setWide] = useState(() => window.matchMedia('(min-width: 64rem)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 64rem)');
+    const update = () => setWide(media.matches);
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
   const [mobileShowIndex, setMobileShowIndex] = useState(Boolean(startOnMobileIndex));
   useEffect(() => {
     if (!open) return;
@@ -102,7 +109,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     reveal();
     window.addEventListener('resize', reveal);
     return () => window.removeEventListener('resize', reveal);
-  }, [activeTab, open]);
+  }, [activeTab, open, wide]);
   const [customTileDraft, setCustomTileDraft] = useState(preferences.mapCustomTileUrl);
   const [customTileError, setCustomTileError] = useState<string | null>(null);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
@@ -182,6 +189,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const groups = settingsGroups(navItems);
   const activeGroup = groups.find(group => group.items.some(item => item.id === activeTab));
   const searching = Boolean(query.trim());
+  const flat = wide || searching;
   const results = searching ? settingsGroups(navItems, query) : groups;
 
   const navigateToTab = (tab: SettingsTab) => {
@@ -238,19 +246,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {!results.length && <p role="status" className="px-3 py-4 text-sm text-zinc-600 dark:text-zinc-300">没有匹配的设置</p>}
             {results.map(group => {
               const active = group.title === activeGroup?.title;
-              const rows = searching ? group.items : [group.items[0]];
+              const rows = flat ? group.items : [group.items[0]];
               return <div key={group.title}>
-                {searching && <p className="px-3 pt-3 pb-1 text-xs text-zinc-600 dark:text-zinc-400">{group.title}</p>}
+                {flat && <p className="px-3 pt-3 pb-1 text-xs text-zinc-600 dark:text-zinc-400">{group.title}</p>}
                 {rows.map(item => {
-                  const current = searching ? item.id === activeTab : active;
+                  const current = flat ? item.id === activeTab : active;
                   return <button key={item.id} ref={current ? selectedTab : undefined} type="button" disabled={panelBusy}
                     aria-current={current ? 'page' : undefined} onClick={() => navigateToTab(item.id)}
                     className="flex items-center w-full text-left gap-2.5 p-3 sm:px-2.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-[current=page]:bg-blue-500/10 disabled:opacity-60">
                     <span className="shrink-0">{item.icon}</span>
                     <div className="flex-1 min-w-0 space-y-0.5">
-                      <div className="text-sm font-medium">{searching ? item.label : group.title}</div>
+                      <div className="text-sm font-medium">{flat ? item.label : group.title}</div>
                       <div className="text-xs leading-5 text-balance text-zinc-600 dark:text-zinc-400">
-                        {searching || group.items.length === 1 ? item.subtitle : group.items.map(n => n.label).join(' · ')}
+                        {flat || group.items.length === 1 ? item.subtitle : group.items.map(n => n.label).join(' · ')}
                       </div>
                     </div>
                     {item.badge}<ChevronRight className="sm:hidden size-4 text-zinc-400" />
@@ -299,7 +307,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
 
-          {activeGroup && activeGroup.items.length > 1 && <nav aria-label={activeGroup.title}
+          {!wide && activeGroup && activeGroup.items.length > 1 && <nav aria-label={activeGroup.title}
             className="flex gap-1 overflow-x-auto shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800">
             {activeGroup.items.map(item => <button type="button" key={item.id} disabled={panelBusy}
               onClick={() => navigateToTab(item.id)} aria-current={activeTab === item.id ? 'page' : undefined}

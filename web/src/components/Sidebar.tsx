@@ -1,9 +1,10 @@
+import { aiProgress } from '../lib/backgroundTasks';
 import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera, ChartColumn, ChevronDown, ChevronRight, Clock, CopyCheck, Download, Film, Heart, HeartHandshake,
   Image as ImageIcon, Inbox, MapPin, PanelLeftClose, PanelLeftOpen, Pencil, PieChart, Plus, Settings, Smartphone,
-  Sparkles, Star, Trash2, Upload, Users, X,
+  Moon, Sun, Sparkles, Star, Trash2, Upload, Users, X,
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
 import { useNavigation } from '../context/NavigationContext';
@@ -111,6 +112,9 @@ export const Sidebar: React.FC = () => {
   };
 
   const { stats, aiStatus } = catalog;
+  const aiTask = aiProgress(aiStatus);
+  const railButton = 'relative size-11 shrink-0 rounded-xl grid place-items-center hover:bg-zinc-200 dark:hover:bg-zinc-800';
+  const themeLabel = catalog.darkMode ? '切换浅色主题' : '切换深色主题';
   const rail = [
     { id: 'all', icon: ImageIcon, label: '全部照片' },
     { id: 'inbox', icon: Inbox, label: '待整理' },
@@ -199,7 +203,7 @@ export const Sidebar: React.FC = () => {
             {catalog.canEdit && (
               <button
                 type="button" onClick={() => ov.setSmartAlbumModalState({ editing: null })}
-                className="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500" title="新建智能相册规则"
+                className="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500" aria-label="新建智能相册规则" title="新建智能相册规则"
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -266,11 +270,20 @@ export const Sidebar: React.FC = () => {
           onClick={() => nav.setSidebarCompact(false)}><PanelLeftOpen className="size-5" /></button>
         {rail.map(({ id, icon: Icon, label }) => (
           <button key={id} type="button" title={label} aria-label={label} aria-current={id === nav.section ? 'page' : undefined}
-            className="size-11 shrink-0 rounded-xl grid place-items-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 aria-[current=page]:text-blue-700 dark:aria-[current=page]:text-blue-300 aria-[current=page]:bg-blue-500/10"
-            onClick={() => nav.selectSection(id)}><Icon className="size-5" /></button>
+            className="relative size-11 shrink-0 rounded-xl grid place-items-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 aria-[current=page]:text-blue-700 dark:aria-[current=page]:text-blue-300 aria-[current=page]:bg-blue-500/10"
+            onClick={() => nav.selectSection(id)}><Icon className="size-5" />
+            {id === 'inbox' && !!stats?.inboxCount && <span className="absolute top-0 right-0 rounded-full bg-rose-600 text-white px-1 text-[10px]">{stats.inboxCount > 99 ? '99+' : stats.inboxCount}</span>}
+          </button>
         ))}
-        <button type="button" title="设置" aria-label="设置" onClick={() => ov.openSettings()}
-          className="mt-auto size-11 shrink-0 rounded-xl grid place-items-center hover:bg-zinc-200 dark:hover:bg-zinc-800"><Settings className="size-5" /></button>
+        {catalog.canEdit && !nav.showOnboarding && catalog.libraries.length > 0 &&
+          <button type="button" title="导入照片" aria-label="导入照片" onClick={() => ov.openImport()} className={railButton}><Upload className="size-5" /></button>}
+        <button type="button" title={themeLabel} aria-label={themeLabel} onClick={catalog.toggleDarkMode} className={`mt-auto ${railButton}`}>
+          {catalog.darkMode ? <Sun className="size-5" /> : <Moon className="size-5" />}
+        </button>
+        <button type="button" title={aiTask || '设置'} aria-label="设置" onClick={() => ov.openSettings()} className={railButton}>
+          <Settings className="size-5" />
+          {aiTask && <span className="absolute top-1 right-1 size-2 rounded-full bg-indigo-500 motion-safe:animate-pulse" title={aiTask} />}
+        </button>
       </div>}
       <div ref={drawerRef} tabIndex={-1}
         className={`relative h-full max-w-full ${nav.sidebarCompact ? 'md:hidden' : ''} ${drawerOffsetX < 0 ? '' : 'transition-transform duration-150'}`}

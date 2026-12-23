@@ -2,6 +2,8 @@ import React from 'react';
 import {
   AlertTriangle, Cpu, FolderSync, LogOut, Moon, QrCode, Settings, ShieldCheck, Sun,
 } from 'lucide-react';
+import { aiProgress } from '../../lib/backgroundTasks';
+import { ScanProgress } from '../shared/ScanProgress';
 import { useCatalog } from '../../context/CatalogContext';
 import { useOverlay } from '../../context/OverlayContext';
 
@@ -12,9 +14,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
   const { scan, aiStatus, authStatus, isAdmin, darkMode, toggleDarkMode } = useCatalog();
   const ov = useOverlay();
 
-  const aiBusy = Boolean(
-    aiStatus && (aiStatus.tasks.clip.running || aiStatus.tasks.face.running || aiStatus.tasks.ocr.running || aiStatus.clipModel?.downloading),
-  );
+  const aiBusy = aiProgress(aiStatus);
 
   return (
     <div className="max-h-[42dvh] overflow-y-auto p-3 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
@@ -24,23 +24,10 @@ export const SidebarFooter: React.FC = React.memo(() => {
         </div>
       ))}
       {scan.status !== 'idle' && (
-        <div className="rounded-xl bg-blue-50 dark:bg-blue-500/10 px-3 py-2 text-xs">
-          <div className="flex items-center justify-between font-medium text-blue-700 dark:text-blue-300">
-            <span>{scan.status === 'scanning' ? '正在扫描照片...' : '生成缩略图...'}</span>
-            {scan.status === 'thumbnails' && scan.thumbnailsTotal > 0 && (
-              <span className="tabular-nums">{scan.thumbnailsDone}/{scan.thumbnailsTotal}</span>
-            )}
-          </div>
+        <div role="status" className="rounded-xl bg-blue-50 dark:bg-blue-500/10 px-3 py-2 text-xs text-blue-700 dark:text-blue-300">
+          <ScanProgress scan={scan} />
           {scan.currentFile && (
-            <div className="truncate text-[11px] text-blue-600/80 dark:text-blue-300/70 mt-0.5">{scan.currentFile}</div>
-          )}
-          {scan.status === 'thumbnails' && scan.thumbnailsTotal > 0 && (
-            <div className="mt-1.5 h-1.5 w-full rounded-full bg-blue-200/70 dark:bg-blue-900/60 overflow-hidden">
-              <div
-                className="h-full bg-blue-600 transition-all duration-300"
-                style={{ width: `${Math.min(100, Math.round((scan.thumbnailsDone / scan.thumbnailsTotal) * 100))}%` }}
-              />
-            </div>
+            <div className="truncate text-[11px] text-blue-600/80 dark:text-blue-300/70 mt-1">{scan.currentFile}</div>
           )}
         </div>
       )}
@@ -65,10 +52,10 @@ export const SidebarFooter: React.FC = React.memo(() => {
           >
             <Settings className="w-3.5 h-3.5 shrink-0" />
             <span>设置中心</span>
-            {aiBusy && <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-ping" title="AI 任务或模型下载进行中" />}
+            {aiBusy && <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-ping" title={aiBusy} />}
           </button>
           <button
-            type="button" onClick={() => ov.openSettings('ai')} title="本地离线 AI 与 SigLIP2 模型下载"
+            type="button" onClick={() => ov.openSettings('ai')} aria-label="本地离线 AI 与模型下载" title="本地离线 AI 与 SigLIP2 模型下载"
             className={`${FOOTER_ICON} ${aiBusy
               ? 'bg-indigo-50 border-indigo-300 text-indigo-600 dark:bg-indigo-500/20 dark:border-indigo-500/40 dark:text-indigo-300'
               : `${FOOTER_IDLE} text-indigo-500`}`}
@@ -111,14 +98,14 @@ export const SidebarFooter: React.FC = React.memo(() => {
           </button>
           {authStatus?.authRequired && (
             <button
-              type="button" onClick={() => void ov.handleLogout()} title="退出当前账号"
+              type="button" onClick={() => void ov.handleLogout()} aria-label="退出当前账号" title="退出当前账号"
               className={`${FOOTER_ICON} bg-white dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/30 text-zinc-500`}
             >
               <LogOut className="w-3.5 h-3.5" />
             </button>
           )}
           <button
-            type="button" onClick={toggleDarkMode} title={darkMode ? '切换浅色主题' : '切换深色主题'}
+            type="button" onClick={toggleDarkMode} aria-label={darkMode ? '切换浅色主题' : '切换深色主题'} title={darkMode ? '切换浅色主题' : '切换深色主题'}
             className={`${FOOTER_ICON} ${FOOTER_IDLE}`}
           >
             {darkMode ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5 text-zinc-600" />}

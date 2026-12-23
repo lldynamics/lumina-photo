@@ -8,6 +8,7 @@ import { useCatalog } from '../context/CatalogContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useOverlay } from '../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../context/SelectionContext';
+import { aiProgress, scanProgress } from '../lib/backgroundTasks';
 import { findAlbumById } from '../lib/folderTree';
 import { ruleLabels } from '../lib/smartRules';
 import type { MediaType } from '../lib/types';
@@ -119,6 +120,20 @@ const ToolPanel: React.FC<{ tool: Tool; close: () => void }> = ({ tool, close })
   );
 };
 
+function BackgroundTasks() {
+  const { scan, aiStatus } = useCatalog();
+  const { sidebarCompact } = useNavigation();
+  const scanning = scanProgress(scan);
+  const ai = aiProgress(aiStatus);
+  if (!scanning && !ai) return null;
+  return (
+    <div role="status" className={`${sidebarCompact ? '' : 'md:hidden'} flex items-center gap-1.5 w-fit max-w-full mx-2 my-1 rounded-full px-2.5 py-1 bg-blue-50 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300 text-xs tabular-nums`}>
+      <RefreshCw aria-hidden className="size-3.5 shrink-0 motion-safe:animate-spin" />
+      <span>{[scanning?.label, ai].filter(Boolean).join(' · ')}</span>
+    </div>
+  );
+}
+
 export const TopBar: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
@@ -139,7 +154,7 @@ export const TopBar: React.FC = () => {
     setSearchOpen(false);
   }, [nav.section, mobileSelectMode, selectedCount, ov.anyOverlayOpen]);
   // Collection tools provide their own heading, filters and actions.
-  if (nav.section === 'family' || nav.section === 'insights' || nav.showOnboarding) return null;
+  if (nav.section === 'family' || nav.section === 'insights' || nav.showOnboarding) return <BackgroundTasks />;
 
   if (selectedCount > 0 || mobileSelectMode) {
     return (
@@ -198,6 +213,7 @@ export const TopBar: React.FC = () => {
             <SelectionActions />
           )}
         </div>}
+        <BackgroundTasks />
       </header>
     );
   }
@@ -253,6 +269,7 @@ export const TopBar: React.FC = () => {
         {supportsGrid && toolTrigger('显示', <Grid2X2 />)}
         {toolTrigger('更多操作', <Ellipsis />)}
       </div>
+      <BackgroundTasks />
       {supportsGrid && <ActiveFilters />}
       {tool && <ToolPanel tool={tool} close={() => setTool(null)} />}
     </header>

@@ -7,6 +7,7 @@ import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import type { Library } from '../lib/types';
 import { HostDirBrowser } from './shared/HostDirBrowser';
+import { ScanProgress } from './shared/ScanProgress';
 import { ModalShell } from './shared/ModalShell';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, Notice } from './shared/ui';
 
@@ -63,10 +64,7 @@ export const SetupModal: React.FC<{
         {onView && current ? <div role="status" className="space-y-4 text-sm">
           <h3 ref={heading} tabIndex={-1} className="text-lg font-medium break-words outline-none">已添加「{current.name}」</h3>
           <p className="break-all text-xs text-zinc-600 dark:text-zinc-300">{current.rootPath}</p>
-          {scanning ? <div className="space-y-2">
-            <p>{scan.status === 'scanning' ? `正在扫描，已检查 ${scan.scannedFiles.toLocaleString()} 个文件` : `正在生成缩略图 · ${scan.thumbnailsDone} / ${scan.thumbnailsTotal}`}</p>
-            <progress aria-label="扫描进度" className="w-full" {...(scan.status === 'thumbnails' && scan.thumbnailsTotal ? { value: scan.thumbnailsDone, max: scan.thumbnailsTotal } : {})} />
-          </div> : current.isOnline === false ? <Notice tone="warn">目录当前离线，请检查挂载状态。</Notice>
+          {scanning ? <ScanProgress scan={scan} /> : current.isOnline === false ? <Notice tone="warn">目录当前离线，请检查挂载状态。</Notice>
             : ready ? <p>{current.itemCount ? `已索引 ${current.itemCount.toLocaleString()} 项` : '扫描完成，这个目录暂时没有可显示的照片或视频。'}</p>
             : <p>正在等待扫描结果，可以关闭窗口，扫描会在后台继续。</p>}
           {scan.watchWarnings?.filter(w => w.libraryId === current.id).map(w => <Notice key={w.message} tone="warn">{w.message}</Notice>)}

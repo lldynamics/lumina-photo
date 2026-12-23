@@ -32,6 +32,7 @@ export const MobileNav: React.FC = () => {
     { target: 'favorites', label: '收藏', icon: <Heart className="w-5 h-5" /> },
     { target: 'folderAlbum', label: '相册目录', icon: <FolderOpen className="w-5 h-5" /> },
   ];
+  const more = !buttons.some(button => nav.section === button.target);
 
   return (
     <nav aria-label="相册导航" className="md:hidden shrink-0 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#14171d]/90 backdrop-blur-md flex items-stretch px-1 pb-[env(safe-area-inset-bottom)]">
@@ -52,8 +53,8 @@ export const MobileNav: React.FC = () => {
           </button>
         );
       })}
-      <button type="button" className={itemClass(false)} onClick={() => nav.setMobileMenuOpen(true)}>
-        <span className="px-3 py-0.5 rounded-full">
+      <button type="button" aria-current={more ? 'page' : undefined} className={itemClass(more)} onClick={() => nav.setMobileMenuOpen(true)}>
+        <span className={`px-3 py-0.5 rounded-full ${more ? 'bg-blue-500/12 dark:bg-blue-400/15' : ''}`}>
           <Menu className="w-5 h-5" />
         </span>
         <span>更多</span>

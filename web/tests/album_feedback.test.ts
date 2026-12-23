@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mergeViewerPage, updateViewerTrash, type ViewerTrash } from '../src/components/lightbox/mediaEdits.ts';
+import { aiProgress, scanProgress } from '../src/lib/backgroundTasks.ts';
 import { enqueueToast, latestTrashUndo, pauseToast, type ToastState } from '../src/lib/toastQueue.ts';
+import type { AiStatusResponse } from '../src/lib/types.ts';
 
 function notice(id: number, undo = false): ToastState {
   return { id, message: String(id), expiresAt: 100,
@@ -40,6 +42,31 @@ test('out-of-order trash restores preserve viewer order and cannot repopulate a 
   assert.equal(updateViewerTrash(state, 0, 10, false), state);
   state = updateViewerTrash(state, 1, 10, false);
   assert.deepEqual(visible(), [10, 20, 30]);
+});
+
+test('scan and thumbnail progress remain indeterminate for withheld or unknown totals', () => {
+  const counts = { scannedFiles: 0, thumbnailsDone: 0, thumbnailsTotal: 0 };
+  assert.equal(scanProgress({ ...counts, status: 'idle' }), null);
+  for (const status of ['scanning', 'thumbnails'] as const) {
+    const task = scanProgress({ ...counts, status });
+    assert.match(task!.label, /正在后台/);
+    assert.doesNotMatch(task!.label, /0/);
+    assert.equal(task!.progress, undefined);
+  }
+  assert.match(scanProgress({ ...counts, status: 'scanning', scannedFiles: 8 })!.label, /8 个文件/);
+  assert.deepEqual(scanProgress({ ...counts, status: 'thumbnails', thumbnailsDone: 3, thumbnailsTotal: 7 })!.progress,
+    { value: 3, max: 7 });
+});
+
+test('AI indicator covers model downloads, running tasks, pause and idle', () => {
+  const status = { tasks: { clip: { key: 'clip', running: true, processed: 5, total: 9 } },
+    clipModel: { downloading: true, downloadProgress: 30 } } as AiStatusResponse;
+  assert.equal(aiProgress(status), 'AI 模型下载 30%');
+  status.clipModel.downloading = false;
+  assert.equal(aiProgress(status), 'AI 语义索引 5/9');
+  status.tasks.clip.paused = true;
+  assert.equal(aiProgress(status), null);
+  assert.equal(aiProgress(null), null);
 });
 
 test('paging past hidden edges preserves undo order and rejects stale boundaries', () => {
