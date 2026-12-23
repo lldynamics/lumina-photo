@@ -5,6 +5,14 @@ services:
     container_name: lumina-photo
     restart: unless-stopped
     stop_grace_period: 60s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=512m
+    # 可按 NAS 实际内存和 AI 模型大小设置 mem_limit。
     # 建议与宿主机数据目录所有者 UID:GID 一致，且宿主机 ./data 权限设为 chmod 700
     user: "${PUID:-1000}:${PGID:-1000}"
     ports:

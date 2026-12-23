@@ -59,7 +59,7 @@ COPY --from=builder /build/server/dist ./server/dist
 COPY --from=builder /build/web/dist ./web/dist
 
 RUN mkdir -p /app/data /photos \
-    && chown -R node:node /app /photos \
+    && chown node:node /app/data /photos \
     && chmod 0700 /app/data
 
 USER node
