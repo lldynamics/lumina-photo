@@ -16,7 +16,7 @@ import { HEIC_EXTS, RAW_EXTS } from './formats.js';
 import { fileIdentity, fileRevision } from './hash.js';
 import { exiftool } from './metadata.js';
 import { openCheckedReadFile } from './osTrash.js';
-import { spawnFfmpeg, extractVideoPoster, mediaInputArgs, pruneCacheDirectory } from './videoPipeline.js';
+import { cancelVideoHoverPreview, spawnFfmpeg, extractVideoPoster, mediaInputArgs, pruneCacheDirectory } from './videoPipeline.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_EDIT_INPUT_BYTES = 128 * 1024 * 1024;
@@ -557,6 +557,7 @@ export function pruneLargeThumbCache(cfg: AppConfig): Promise<void> {
 export async function deleteCachedThumbs(cfg: AppConfig, mediaId: number, faceIds: number[] = []): Promise<void> {
   // Bump cache generation & detach in-flight jobs before unlinking so pre-edit workers cannot poison post-edit cache.
   bumpMediaCacheGen(mediaId);
+  cancelVideoHoverPreview(mediaId);
   smallInFlight.delete(mediaId);
   largeInFlight.delete(mediaId);
   await Promise.all([

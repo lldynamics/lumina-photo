@@ -73,8 +73,23 @@ for line in sys.stdin:
     sys.stdout.flush()
 `;
 
+const windowsErrorMapping = String.raw`
+function Convert-LuminaFileError([int]$code) {
+  if ($code -in 80,183) { return 17 }
+  if ($code -eq 17) { return 18 }
+  if ($code -in 2,3) { return 2 }
+  if ($code -eq 5) { return 13 }
+  if ($code -in 32,33) { return 16 }
+  if ($code -in 112,39) { return 28 }
+  if ($code -eq 19) { return 30 }
+  if ($code -eq 145) { return 39 }
+  return 125
+}
+`;
+
 const windowsRename = String.raw`
 $ErrorActionPreference = 'Stop'
+${windowsErrorMapping}
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -86,17 +101,14 @@ public static class LuminaAtomicRename {
 '@
 if (-not [LuminaAtomicRename]::MoveFileExW($env:LUMINA_ATOMIC_SOURCE, $env:LUMINA_ATOMIC_DEST, 0)) {
   $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  if ($code -eq 80 -or $code -eq 183) { exit 17 }
-  if ($code -eq 17) { exit 18 }
-  if ($code -eq 2 -or $code -eq 3) { exit 2 }
-  if ($code -eq 5 -or $code -eq 32) { exit 13 }
   [Console]::Error.WriteLine("MoveFileExW failed: $code")
-  exit 125
+  exit (Convert-LuminaFileError $code)
 }
 `;
 
 const windowsReplace = String.raw`
 $ErrorActionPreference = 'Stop'
+${windowsErrorMapping}
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -111,12 +123,13 @@ if (-not [LuminaAtomicReplace]::ReplaceFileW($env:LUMINA_ATOMIC_DEST, $env:LUMIN
     $env:LUMINA_ATOMIC_BACKUP, 0, [IntPtr]::Zero, [IntPtr]::Zero)) {
   $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
   [Console]::Error.WriteLine("ReplaceFileW failed: $code")
-  exit 125
+  exit (Convert-LuminaFileError $code)
 }
 `;
 
 const windowsWorker = String.raw`
 $ErrorActionPreference = 'Stop'
+${windowsErrorMapping}
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -136,12 +149,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   $err = 0
   if ($req.op -eq 'replace') {
     if (-not [LuminaAtomicOps]::ReplaceFileW($req.dst, $req.src, $req.backup, 0, [IntPtr]::Zero, [IntPtr]::Zero)) {
-      $err = 125
+      $err = Convert-LuminaFileError ([Runtime.InteropServices.Marshal]::GetLastWin32Error())
     }
   } else {
     if (-not [LuminaAtomicOps]::MoveFileExW($req.src, $req.dst, 0)) {
       $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-      $err = if ($code -eq 80 -or $code -eq 183) { 17 } elseif ($code -eq 17) { 18 } elseif ($code -eq 2 -or $code -eq 3) { 2 } elseif ($code -eq 5 -or $code -eq 32) { 13 } else { 125 }
+      $err = Convert-LuminaFileError $code
     }
   }
   [Console]::Out.WriteLine((@{id=$req.id;errno=$err} | ConvertTo-Json -Compress))
@@ -150,8 +163,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 `;
 
 function mapErrnoError(code: number, stderr = ''): Error {
-  const errorCode = code === 17 ? 'EEXIST' : code === 18 ? 'EXDEV' :
-    code === 2 ? 'ENOENT' : code === 13 ? 'EACCES' : 'ENOTSUP';
+  const common: Record<number, string> = {
+    1: 'EPERM', 2: 'ENOENT', 5: 'EIO', 13: 'EACCES', 16: 'EBUSY', 17: 'EEXIST', 18: 'EXDEV',
+    20: 'ENOTDIR', 21: 'EISDIR', 28: 'ENOSPC', 30: 'EROFS',
+  };
+  const errorCode = common[code] ?? (code === (process.platform === 'darwin' ? 66 : 39) ? 'ENOTEMPTY' : 'ENOTSUP');
   return Object.assign(
     new Error(`文件系统无法安全提交操作${stderr.trim() ? ': ' + stderr.trim() : ''}`),
     { code: errorCode },

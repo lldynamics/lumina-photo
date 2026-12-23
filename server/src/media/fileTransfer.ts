@@ -27,18 +27,6 @@ export function acquireActiveStagingPath(absPath: string): () => void {
   };
 }
 
-export async function withActiveStagingPath<T>(
-  absPath: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const release = acquireActiveStagingPath(absPath);
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
-}
-
 export function isPathActiveInTransfer(candidatePath: string): boolean {
   if (activeStagingCounts.size === 0) return false;
   const cand = canonicalTargetBestEffort(candidatePath);
@@ -286,6 +274,11 @@ export async function transferMediaFiles<T>(
               throw new Error('目标文件身份不安全，已保留来源');
             }
             created.push({ file: dest, stat: moved, hash: sourceHash, movedFrom: src, sourceIndex: i });
+            const durable = await fileIdentity(dest, true);
+            if (!sameAfterRename(durable.stat, moved) || durable.hash !== sourceHash) {
+              throw new Error('移动期间文件内容发生变化，请重试');
+            }
+            await syncDirectory(path.dirname(src));
             continue;
           }
         }
@@ -314,8 +307,8 @@ export async function transferMediaFiles<T>(
         const stamped = await fs.lstat(dest, { bigint: true });
         if (stamped.dev !== entry.stat.dev || stamped.ino !== entry.stat.ino) throw new Error('目标文件已被替换');
         entry.stat = stamped;
-        const verified = await fileIdentity(dest, mode === 'move');
-        const resetReadOnly = process.platform === 'win32' && mode === 'move' && !(stamped.mode & 0o200n);
+        const verified = await fileIdentity(dest, true);
+        const resetReadOnly = process.platform === 'win32' && !(stamped.mode & 0o200n);
         if (!(resetReadOnly ? sameAfterRename(stamped, verified.stat) : sameRevision(stamped, verified.stat)) ||
             sourceHash !== verified.hash || !sameRevision(original.stat, await fs.stat(src, { bigint: true }))) {
           throw new Error('复制期间文件内容发生变化，请重试');
@@ -331,7 +324,7 @@ export async function transferMediaFiles<T>(
     let result: T;
     try {
       if (!targetIsAttached()) throw new Error('目标磁盘已断开，已保留来源文件');
-      if (mode === 'move') await syncDirectory(directory);
+      await syncDirectory(directory);
       checkAccess();
       result = await record(names[0], names[1] ?? null, created.map(entry => entry.hash));
     } catch (error) {

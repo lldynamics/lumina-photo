@@ -734,7 +734,8 @@ export class ScanManager extends EventEmitter {
       if (this.stopping) return null;
       if (!c.known) {
         const isPair = await isLikelyLivePhotoPair(c.photo.absPath, c.mov.absPath);
-        if (!isPair) {
+        if (isPair === null && existingMap.get(c.photo.relPath)?.livePhotoRelPath !== c.mov.relPath) return null;
+        if (isPair === false) {
           this.nonLivePairCache.add(c.negCacheKey);
           if (this.nonLivePairCache.size > 20_000) {
             const oldest = this.nonLivePairCache.values().next().value;

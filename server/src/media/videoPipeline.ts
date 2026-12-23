@@ -447,6 +447,9 @@ export async function streamVideoRange(
 const privateVideoJobs = new Map<string, Promise<string>>();
 const privateVideoControllers = new Map<string, AbortController>();
 const privateVideoReaders = new Map<string, number>();
+export function isActiveVideoCacheFile(file: string): boolean {
+  return privateVideoReaders.has(file) || privateVideoJobs.has(file);
+}
 const responseVideos = new WeakMap<FastifyReply, Set<string>>();
 const pruningDirectories = new Map<string, Promise<void>>();
 
@@ -583,7 +586,7 @@ async function cachePrivateVideo(
         access.checkAccess?.();
         const hwEncoder = await detectHardwareVideoEncoder(controller.signal);
         controller.signal.throwIfAborted();
-        const runModeEncode = (encoder: HardwareVideoEncoder) =>
+        const runModeEncode = (encoder: HardwareVideoEncoder, fd = input.fd) =>
           spawnFfmpeg(
             buildVideoTranscodeArgs({
               inputFile: input.file,
@@ -591,7 +594,7 @@ async function cachePrivateVideo(
               mode: 'file',
               outputFile: temp,
             }),
-            { timeout: 60 * 60_000, fd: input.fd, signal: controller.signal, errorMsg: '视频转换失败' },
+            { timeout: 60 * 60_000, fd, signal: controller.signal, errorMsg: '视频转换失败' },
           );
         if (hwEncoder) {
           try {
@@ -599,7 +602,16 @@ async function cachePrivateVideo(
           } catch {
             controller.signal.throwIfAborted();
             await fsPromises.rm(temp, { force: true }).catch(() => {});
-            await runModeEncode(null);
+            access.checkAccess?.();
+            if (input.fd === undefined) await runModeEncode(null);
+            else {
+              const fresh = await openCheckedReadFile(source, access.libraryRoot);
+              try {
+                if (fileRevision(fresh.stat) !== fileRevision(opened.stat)) throw new Error('视频文件已变化');
+                access.checkAccess?.();
+                await runModeEncode(null, fresh.handle.fd);
+              } finally { await fresh.handle.close(); }
+            }
           }
         } else {
           await runModeEncode(null);
@@ -624,6 +636,9 @@ async function cachePrivateVideo(
 }
 
 const previewInFlight = new Map<number, Promise<string>>();
+export function cancelVideoHoverPreview(mediaId: number): void {
+  previewInFlight.delete(mediaId);
+}
 const hoverPruneInFlight = new Map<string, Promise<void>>();
 let lastHoverPreviewPruneAt = 0;
 
@@ -655,7 +670,7 @@ export async function ensureVideoHoverPreview(
   }
   if (previewInFlight.size >= 4) throw Object.assign(new Error('视频预览正在生成，请稍后重试'), { statusCode: 429 });
 
-  const job = (async () => {
+  const job: Promise<string> = Promise.resolve().then(async () => {
     await fsPromises.mkdir(cfg.videoPreviewsDir, { recursive: true });
     const tmpOut = path.join(cfg.videoPreviewsDir, `${mediaId}.${process.pid}.${Date.now()}.tmp.mp4`);
     const startSec = durationMs && durationMs > 4000 ? Math.min(Math.floor((durationMs / 1000) * 0.15), 5) : 0;
@@ -670,6 +685,8 @@ export async function ensureVideoHoverPreview(
         ];
         await spawnFfmpeg(args, { timeout: 25_000, fd, errorMsg: '视频预览转换失败' });
       });
+      access?.checkAccess?.();
+      if (previewInFlight.get(mediaId) !== job) throw new Error('视频预览已失效');
       await fsPromises.rename(tmpOut, outPath);
       if (Date.now() - lastHoverPreviewPruneAt > 60_000) {
         lastHoverPreviewPruneAt = Date.now();
@@ -686,7 +703,7 @@ export async function ensureVideoHoverPreview(
       await fsPromises.rm(tmpOut, { force: true }).catch(() => {});
       throw err;
     }
-  })();
+  });
 
   previewInFlight.set(mediaId, job);
   try {
@@ -694,7 +711,7 @@ export async function ensureVideoHoverPreview(
     access?.checkAccess?.();
     return result;
   } finally {
-    previewInFlight.delete(mediaId);
+    if (previewInFlight.get(mediaId) === job) previewInFlight.delete(mediaId);
   }
 }
 

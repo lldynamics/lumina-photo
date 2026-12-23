@@ -1,3 +1,4 @@
+import { isActiveVideoCacheFile } from '../media/videoPipeline.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
@@ -50,7 +51,8 @@ async function purgeCacheDirectoryFiles(rootDir: string): Promise<{ freedBytes: 
         continue;
       }
       if (!st.isFile()) continue;
-      if (ent.name.endsWith('.tmp') && now - st.mtimeMs < ACTIVE_TMP_GRACE_MS) continue;
+      if (isActiveVideoCacheFile(fullPath)) continue;
+      if ((ent.name.endsWith('.tmp') || ent.name.endsWith('.tmp.mp4')) && now - st.mtimeMs < ACTIVE_TMP_GRACE_MS) continue;
       try {
         await fsPromises.unlink(fullPath);
         freedBytes += st.size;

@@ -73,7 +73,6 @@ async function matchesFile(file: string | fs.FileHandle, expected: Buffer): Prom
 }
 
 const pixelFileHash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
-export const isEditableInPlaceExt = (ext: string) => ROTATABLE_PIXEL_EXTS.has(ext.toLowerCase());
 
 export interface PhotoTransformOptions {
   rotate?: 0 | 90 | 180 | 270;

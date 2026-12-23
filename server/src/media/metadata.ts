@@ -155,15 +155,15 @@ function strOrNull(val: unknown): string | null {
   return s.length > 0 ? s : null;
 }
 
-export async function isLikelyLivePhotoPair(photoPath: string, moviePath: string): Promise<boolean> {
+export async function isLikelyLivePhotoPair(photoPath: string, moviePath: string): Promise<boolean | null> {
   const movie = await probeVideo(moviePath).catch(() => null);
-  if (!movie) return false;
+  if (!movie) return null;
   if (movie.contentIdentifier) {
     const tags = await exiftool.read(safeExifToolPath(photoPath)).catch(() => null);
     const stillId = strOrNull(tags?.ContentIdentifier) ?? strOrNull(tags && 'MediaGroupUUID' in tags ? tags.MediaGroupUUID : null);
     return stillId ? stillId.toLowerCase() === movie.contentIdentifier.toLowerCase() : true;
   }
-  return movie.durationMs !== null && movie.durationMs <= 6500;
+  return movie.durationMs === null ? null : movie.durationMs <= 6500;
 }
 
 const photoCaptureDate = (tags: { DateTimeOriginal?: unknown; CreationDate?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) =>
