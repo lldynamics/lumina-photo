@@ -43,9 +43,9 @@ export const AdminLoginGate: React.FC<{
         className="w-full max-w-sm rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 space-y-4"
       >
         <div className="flex items-center gap-3">
-          <img src="/icon.svg?v=2" alt="自己用的一个相册" className="w-11 h-11 rounded-2xl shadow-md shrink-0" />
+          <img src="/icon.svg?v=2" alt="Lumina 相册" className="w-11 h-11 rounded-2xl shadow-md shrink-0" />
           <div>
-            <h1 className="text-base font-semibold">自己用的一个相册 · 登录</h1>
+            <h1 className="text-base font-semibold">Lumina 相册 · 登录</h1>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">{namedLogin ? '请输入账号和密码' : memberMode ? '请使用家庭成员账号登录' : localOwner ? '本机管理员登录' : '管理员账号 · admin'}</p>
           </div>
         </div>

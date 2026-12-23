@@ -256,7 +256,7 @@ function useOverlayController() {
         if (n.section === 'people' && n.activePersonId === null) return cat.showToast('请先打开需要导出的人物相册');
         setExportTarget({
           label: `${n.sectionTitle}（当前筛选结果，共 ${n.totalCount} 项）`, scope: 'filter',
-          filter: n.baseFilter, expectedCount: n.totalCount, defaultZipName: n.sectionTitle || '自己用的一个相册导出',
+          filter: n.baseFilter, expectedCount: n.totalCount, defaultZipName: n.sectionTitle || 'Lumina 相册导出',
         });
       },
       openShareSelection: () => {

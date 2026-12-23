@@ -185,7 +185,7 @@ self.addEventListener('fetch', (event) => {
         .catch(async () => {
           const cached = isPublicShareNav ? null : await readShell('/');
           if (cached) return cached;
-          return new Response('当前处于离线状态，无法连接到「自己用的一个相册」服务端。', {
+          return new Response('当前处于离线状态，无法连接到「Lumina 相册」服务端。', {
             status: 503,
             headers: { 'Content-Type': 'text/plain; charset=utf-8' },
           });

@@ -62,7 +62,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     shortSearchAbort.abort();
-    console.log(`\n正在关闭 自己用的一个相册 (${signal})...`);
+    console.log(`\n正在关闭 Lumina 相册 (${signal})...`);
     await runCleanup('video', () => killActiveVideoProcesses());
     if (app) await runCleanup('http', () => app!.close());
     await runCleanup('autoIngest', () => autoIngest.stopAll());
@@ -139,7 +139,7 @@ async function main() {
   const netInfo = await lan.getNetworkInfo(boundPort, cfg.host, { tlsEnabled, publicOrigin: cfg.publicOrigin });
 
   console.log('\n==================================================');
-  console.log('  自己用的一个相册 已启动');
+  console.log('  Lumina 相册 已启动');
   console.log('==================================================');
   if (netInfo.localUrl) console.log(`  本机访问:   ${netInfo.localUrl}`);
   if (netInfo.publicUrl) console.log(`  配置的 HTTPS 访问地址: ${netInfo.publicUrl}`);
@@ -177,7 +177,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('自己用的一个相册 启动失败:', err);
+  console.error('Lumina 相册 启动失败:', err);
   if (process.connected) process.send?.({
     type: 'error',
     message: err instanceof Error ? err.message : String(err),

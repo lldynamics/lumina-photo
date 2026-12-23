@@ -498,7 +498,7 @@ export async function buildApp(
       reply.header('Cache-Control', page.startsWith('/s/') ? 'private, no-store' : 'no-cache');
       return fs.existsSync(path.join(cfg.webDistDir, 'index.html'))
         ? reply.sendFile('index.html', { cacheControl: false })
-        : reply.type('text/html; charset=utf-8').send('<h1>自己用的一个相册 服务端运行中</h1><p>前端尚未构建，请运行 npm run build。</p>');
+        : reply.type('text/html; charset=utf-8').send('<h1>Lumina 相册 服务端运行中</h1><p>前端尚未构建，请运行 npm run build。</p>');
     });
   }
 

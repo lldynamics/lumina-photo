@@ -41,7 +41,7 @@ export const ExportModal: React.FC<{
   const [quality, setQuality] = useState<ExportQuality>('original');
   const [preserveFolders, setPreserveFolders] = useState(true);
   const [includeLiveVideo, setIncludeLiveVideo] = useState(true);
-  const [zipName, setZipName] = useState('自己用的一个相册导出');
+  const [zipName, setZipName] = useState('Lumina 相册导出');
   const [subfolderName, setSubfolderName] = useState('');
   const [separateBatches, setSeparateBatches] = useState(true);
   const [skipExisting, setSkipExisting] = useState(true);
@@ -59,7 +59,7 @@ export const ExportModal: React.FC<{
     exportAbortRef.current = null;
     setBatchIndex(0);
     setSeparateBatches(true);
-    setZipName(target.defaultZipName || '自己用的一个相册导出');
+    setZipName(target.defaultZipName || 'Lumina 相册导出');
     act.clearError(); setLocalResult(null); setSubfolderName('');
     if (!isAdmin) setTab('zip');
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -83,7 +83,7 @@ export const ExportModal: React.FC<{
 
   const multiple = batch && batch.count > 1;
   const batchDirectory = localBatchDirectory(batch);
-  const archiveName = (zipName.trim() || '自己用的一个相册导出') + (multiple ? `-${batch.index + 1}-of-${batch.count}` : '');
+  const archiveName = (zipName.trim() || 'Lumina 相册导出') + (multiple ? `-${batch.index + 1}-of-${batch.count}` : '');
   const mediaIds = batch?.ids ?? target.mediaIds;
   const buildRequest = (extra: Partial<ExportRequest> = {}): ExportRequest => ({
     scope: target.scope, expectedCount: mediaIds?.length ?? target.expectedCount,

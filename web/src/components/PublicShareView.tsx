@@ -172,7 +172,7 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
       <header className="border-b border-zinc-200 dark:border-zinc-800 px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 flex flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0">
           <h1 className="text-base font-semibold truncate">{data.title}</h1>
-          <div className="text-xs text-zinc-500">自己用的一个相册 局域网共享 · {data.itemCount} 项</div>
+          <div className="text-xs text-zinc-500">Lumina 相册 局域网共享 · {data.itemCount} 项</div>
         </div>
         {data.pageCount > 1 && (
           <nav aria-label="分享相册分页" aria-busy={loadingPage !== null} className="flex items-center gap-3 text-sm">

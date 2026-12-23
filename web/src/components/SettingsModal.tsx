@@ -226,7 +226,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <div>
                 <div className="text-sm font-semibold leading-tight">设置中心</div>
-                <div className="text-[10px] text-zinc-500">自己用的一个相册</div>
+                <div className="text-[10px] text-zinc-500">Lumina 相册</div>
               </div>
             </div>
             <button type="button" disabled={panelBusy} onClick={onClose} aria-label="关闭设置中心" className="sm:hidden size-11 grid place-items-center rounded-xl hover:bg-zinc-200/70 dark:hover:bg-zinc-800 text-zinc-500 disabled:opacity-40">

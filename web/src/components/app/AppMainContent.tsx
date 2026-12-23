@@ -94,10 +94,10 @@ export const AppMainContent: React.FC = () => {
     <ErrorBoundary compact key={nav.section} title="当前视图渲染出错" onReset={() => catalog.refreshCatalog('timeline')}>
       {nav.showOnboarding ? (
         <div className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center-safe p-6 sm:p-8 text-center [&>*]:shrink-0">
-          <img src="/icon.svg?v=2" alt="自己用的一个相册" className="w-20 h-20 rounded-3xl shadow-lg mb-5" />
+          <img src="/icon.svg?v=2" alt="Lumina 相册" className="w-20 h-20 rounded-3xl shadow-lg mb-5" />
           {catalog.isAdmin ? (
             <>
-              <h2 className="text-xl font-bold">欢迎使用「自己用的一个相册」</h2>
+              <h2 className="text-xl font-bold">欢迎使用「Lumina 相册」</h2>
               <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-2 max-w-md leading-relaxed">
                 选择电脑、外接硬盘或 NAS 上已有的照片目录。相册会扫描原位置，建立索引和缩略图，不复制照片。
               </p>

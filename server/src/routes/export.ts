@@ -356,7 +356,7 @@ export function registerExportRoutes(
       const includeDeleted = Boolean(job.req.scope === 'filter' && job.req.filter?.trashedOnly);
 
       await streamMediaZipArchive(reply, {
-        zipFilename: safeZipFilename(job.req.zipName?.trim() || '自己用的一个相册导出', 'export'),
+        zipFilename: safeZipFilename(job.req.zipName?.trim() || 'Lumina 相册导出', 'export'),
         items,
         initialWarnings: selectionWarnings(job.req, items.length),
         isRevokedError: (err) => err instanceof ExportAccessChanged,

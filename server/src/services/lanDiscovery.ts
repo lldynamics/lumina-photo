@@ -75,7 +75,7 @@ export class LanDiscoveryService {
       transport.on('error', fail);
       this.service = instance.publish({
         host: localHost,
-        name: '自己用的一个相册',
+        name: 'Lumina 相册',
         type: tlsEnabled ? 'https' : 'http',
         port,
         disableIPv6: true,

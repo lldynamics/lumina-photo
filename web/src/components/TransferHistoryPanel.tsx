@@ -239,7 +239,7 @@ export default function TransferHistoryPanel({
       {error && <p role="alert" className="text-rose-600">{error}</p>}
       {busy && <p role="status">正在读取回执…</p>}
       {!busy && !error && !result?.entries.length && <p>{phoneGuide && source === 'iphone'
-        ? '当前没有匹配的 iPhone 回执。请核对上传助手的连接、收件箱与目标目录，并保留手机原件。' : '暂无匹配记录'}</p>}
+        ? '当前没有匹配的 iPhone 回执。请核对Lumina 相册的连接、收件箱与目标目录，并保留手机原件。' : '暂无匹配记录'}</p>}
       <ul className="max-h-72 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-700">
         {result?.entries.map(r => {
           const verification = describeBackupVerification(r);

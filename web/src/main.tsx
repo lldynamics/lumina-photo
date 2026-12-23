@@ -23,7 +23,7 @@ window.addEventListener('vite:preloadError', (event) => {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ErrorBoundary title="自己用的一个相册 界面遇到意外错误">
+    <ErrorBoundary title="Lumina 相册 界面遇到意外错误">
       <App />
     </ErrorBoundary>
   </StrictMode>,

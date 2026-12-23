@@ -128,9 +128,9 @@ export const Sidebar: React.FC = () => {
     <div className="album-sidebar flex flex-col h-full bg-zinc-50 dark:bg-[#14171d] border-r border-zinc-200/80 dark:border-zinc-800/80 w-68 md:max-lg:w-62 max-w-full select-none pb-[env(safe-area-inset-bottom)]">
       <div className="flex items-center justify-between px-4 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 border-b border-zinc-200/70 dark:border-zinc-800/70">
         <div className="flex items-center gap-2.5">
-          <img src="/icon.svg?v=2" alt="自己用的一个相册" className="w-8 h-8 rounded-xl shadow-sm shrink-0" />
+          <img src="/icon.svg?v=2" alt="Lumina 相册" className="w-8 h-8 rounded-xl shadow-sm shrink-0" />
           <div>
-            <div className="font-semibold text-sm leading-tight">自己用的一个相册</div>
+            <div className="font-semibold text-sm leading-tight">Lumina 相册</div>
             <div className="text-[11px] text-zinc-500 dark:text-zinc-400">纯本地隐私相册</div>
           </div>
         </div>

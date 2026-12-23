@@ -41,7 +41,7 @@ export function App() {
       <Suspense
         fallback={
           <div className="h-screen flex items-center justify-center bg-white dark:bg-[#0f1115] text-xs text-zinc-400">
-            正在连接 自己用的一个相册...
+            正在连接 Lumina 相册...
           </div>
         }
       >
