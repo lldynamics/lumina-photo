@@ -10,7 +10,7 @@ import { registerAiRoutes } from '../src/routes/ai.js';
 import { setRequestAuth } from '../src/routes/auth.js';
 import { Siglip2Engine } from '../src/ai/clipEngine.js';
 import { TesseractOcrEngine } from '../src/ai/ocrEngine.js';
-import { clusterFaces, clusterFacesAsync, createFaceCentroidCache, serializeFaceEmbedding } from '../src/ai/faceEngine.js';
+import { clusterFacesAsync, createFaceCentroidCache, serializeFaceEmbedding } from '../src/ai/faceEngine.js';
 import { createConfig, ensureDataDirs, parseAiQuietHours } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -123,22 +123,21 @@ test('restoring a person name also refreshes existing media outside the archive'
   assert.deepEqual([...touched].sort(),[1,2]);
 });
 
-for (const asyncMode of [false,true]) test('private centroids and assignments stay isolated across rule changes, async=' + asyncMode, async t => {
+test('private centroids and assignments stay isolated across rule changes', async t => {
   const { db,add,face,person,assignment } = await setup(t);
   await add(1,'locked'); await add(2,'excluded'); await add(3);
   person(5,'private name'); person(6,null); face(1,1,5); face(2,2,6);
   const centroidCache = createFaceCentroidCache();
-  const cluster = asyncMode ? clusterFacesAsync : clusterFaces;
-  await cluster(db,{centroidCache,reclusterUnnamed:true});
+  await clusterFacesAsync(db,{centroidCache,reclusterUnnamed:true});
   const hidden = assignment(2);
   db.exec(`INSERT INTO folder_privacy(library_id,folder_path,is_excluded,lock_passcode_hash,updated_at)
     VALUES(1,'locked',0,'hash','now'),(1,'excluded',1,NULL,'now')`);
   face(3,3,null); face(4,1,null);
-  const result = await cluster(db,{centroidCache});
+  const result = await clusterFacesAsync(db,{centroidCache});
   assert.equal(result.assignedFaces,1);
   assert.notEqual(assignment(3),5);
   assert.equal(assignment(4),null);
-  await cluster(db,{centroidCache,reclusterUnnamed:true});
+  await clusterFacesAsync(db,{centroidCache,reclusterUnnamed:true});
   assert.equal(assignment(2),hidden);
   assert.equal(assignment(4),null);
   assert.equal(centroidCache.centroids.has(5),false);
@@ -224,14 +223,13 @@ for (const batchSize of [1, 40]) test('resuming a paused face batch groups persi
   } finally { await next.stopAll(); }
 });
 
-for (const asyncMode of [false,true]) test('repeated reclustering preserves hidden unnamed groups and permits unhiding, async=' + asyncMode, async t => {
+test('repeated reclustering preserves hidden unnamed groups and permits unhiding', async t => {
   const { ai,db,add,face,person,assignment } = await setup(t);
   await add(1); person(7,null); face(1,1,7);
   ai.updatePerson(7,{isHidden:true});
-  const cluster = asyncMode ? clusterFacesAsync : clusterFaces;
   const centroidCache = createFaceCentroidCache();
   for (let i=0;i<2;i++) {
-    await cluster(db,{reclusterUnnamed:true,centroidCache});
+    await clusterFacesAsync(db,{reclusterUnnamed:true,centroidCache});
     assert.equal(assignment(1),7);
     assert.equal(ai.getPeople().length,0);
     assert.equal(ai.getPeople(true)[0].isHidden,true);

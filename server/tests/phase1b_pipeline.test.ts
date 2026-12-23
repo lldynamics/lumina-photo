@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import sharp from 'sharp';
 import {
-  clusterFaces,
+  clusterFacesAsync,
   createFaceCentroidCache,
   serializeFaceEmbedding,
 } from '../src/ai/faceEngine.js';
@@ -159,7 +159,7 @@ describe('Phase 1B High-Impact I/O, Media Pipeline & Off-Transaction AI Clusteri
     }
   });
 
-  it('clusters faces off-transaction, preserves named people, and keeps centroidCache free of temp IDs', () => {
+  it('clusters faces off-transaction, preserves named people, and keeps centroidCache free of temp IDs', async () => {
     const db = openDatabase(':memory:');
     try {
       initSchema(db);
@@ -200,7 +200,7 @@ describe('Phase 1B High-Impact I/O, Media Pipeline & Off-Transaction AI Clusteri
       });
 
       const cache = createFaceCentroidCache();
-      const r1 = clusterFaces(db, { centroidCache: cache });
+      const r1 = await clusterFacesAsync(db, { centroidCache: cache });
       assert.equal(r1.assignedFaces, 4);
       assert.equal(r1.newPeople, 2);
       assert.equal(cache.loaded, true);
@@ -223,7 +223,7 @@ describe('Phase 1B High-Impact I/O, Media Pipeline & Off-Transaction AI Clusteri
       assert.notEqual(Number(f3.person_id), Number(f5.person_id));
 
       // Reclustering unnamed keeps Alice (faces 1 & 2) intact and cleanly regroups the 3 unnamed faces
-      const r2 = clusterFaces(db, { reclusterUnnamed: true, centroidCache: cache });
+      const r2 = await clusterFacesAsync(db, { reclusterUnnamed: true, centroidCache: cache });
       assert.equal(r2.assignedFaces, 3);
       assert.equal(r2.newPeople, 2);
       const f2After = db.prepare('SELECT person_id FROM media_faces WHERE id = 2').get() as { person_id: number | bigint };

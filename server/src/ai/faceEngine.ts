@@ -45,7 +45,9 @@ export class HumanWasmFaceEngine implements FaceDetectionEngine {
       worker.ref();
       try {
         return await new Promise<DetectedFace[]>((resolve, reject) => {
+          const timer = setTimeout(() => fail(new Error('人脸识别超时')), 60_000);
           const finish = () => {
+            clearTimeout(timer);
             worker.off('error', fail);
             worker.off('exit', exited);
             worker.off('message', result);
@@ -60,7 +62,8 @@ export class HumanWasmFaceEngine implements FaceDetectionEngine {
           worker.once('exit', exited);
           worker.once('error', fail);
           worker.once('message', result);
-          worker.postMessage(imagePath);
+          try { worker.postMessage(imagePath); }
+          catch (error) { finish(); reject(error); }
         });
       } catch (error) {
         this.worker = null;
@@ -150,7 +153,8 @@ class FaceInputsChanged extends Error {
 
 // A manual hide is a user decision, just like naming a person. Use the
 // same set of replaceable groups for planning and committing both passes.
-const replaceablePerson = "is_hidden = 0 AND COALESCE(TRIM(name), '') = ''";
+const replaceablePerson = `is_hidden = 0 AND COALESCE(TRIM(name), '') = ''
+  AND NOT EXISTS (SELECT 1 FROM edit_face_origins e WHERE e.person_id = people.id)`;
 const unassignedFaces = (recluster?: boolean) => recluster
   ? `AND (mf.person_id IS NULL OR mf.person_id IN (SELECT id FROM people WHERE ${replaceablePerson}))`
   : 'AND mf.person_id IS NULL';
@@ -361,60 +365,6 @@ function persistClusterAssignments(
   }
 
   return { assignedFaces, newPeople };
-}
-
-export function clusterFaces(
-  db: DatabaseSync,
-  opts: { threshold?: number; reclusterUnnamed?: boolean; centroidCache?: FaceCentroidCache } = {},
-): { assignedFaces: number; newPeople: number } {
-  const revision = faceRevision(db);
-  const scope = buildScopedMediaFilter(db, 'm');
-  const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
-  const unassignedWhere = unassignedFaces(opts.reclusterUnnamed);
-  const unassigned = db
-    .prepare(
-      `SELECT mf.id, mf.media_id, mf.embedding FROM media_faces mf
-       JOIN media m ON m.id = mf.media_id
-       WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
-       ORDER BY mf.confidence DESC, mf.id ASC`,
-    )
-    .all(...scope.params) as Array<{ id: number | bigint; media_id: number | bigint; embedding: Uint8Array }>;
-
-  if (unassigned.length === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
-
-  const workingCentroids = loadWorkingCentroids(db, opts);
-  const store = new PackedCentroidStore(workingCentroids);
-  let nextTempId = -1;
-  const newPeopleDefs: Array<{ tempId: number; coverFaceId: number }> = [];
-  const faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }> = [];
-
-  for (const row of unassigned) {
-    const faceId = toNumber(row.id);
-    const mediaId = toNumber(row.media_id);
-    const vec = l2Normalize(bufferToFloat32(row.embedding));
-    if (vec.length === 0) continue;
-
-    const best = store.findBest(vec, threshold);
-    if (best) {
-      store.update(best.index, vec);
-      faceAssignments.push({ faceId, mediaId, targetId: best.centroid.personId, named: Boolean(best.centroid.name?.trim()) });
-    } else {
-      const tempId = nextTempId--;
-      const created: PersonCentroid = {
-        personId: tempId,
-        name: null,
-        sumVec: new Float32Array(vec),
-        count: 1,
-        centroid: new Float32Array(vec),
-      };
-      workingCentroids.set(tempId, created);
-      store.add(created);
-      newPeopleDefs.push({ tempId, coverFaceId: faceId });
-      faceAssignments.push({ faceId, mediaId, targetId: tempId, named: false });
-    }
-  }
-
-  return persistClusterAssignments(db, opts, revision, workingCentroids, newPeopleDefs, faceAssignments);
 }
 
 /**

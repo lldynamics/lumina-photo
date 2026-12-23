@@ -206,6 +206,6 @@ parentPort!.on('message', async (file: string) => {
   try {
     parentPort!.postMessage({ faces: await runtime.detectFaces(file) });
   } catch (error) {
-    parentPort!.postMessage({ error: (error as Error).message });
+    parentPort!.postMessage({ error: error instanceof Error ? error.message : '人脸识别失败' });
   }
 });

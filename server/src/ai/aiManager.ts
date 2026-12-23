@@ -947,7 +947,9 @@ export class AiManager {
       const affected = prevFaces.flatMap(f => f.person_id === null ? [] : [toNumber(f.person_id)]);
       if (affected.length) {
         this.db.prepare(`DELETE FROM people WHERE id IN (SELECT value FROM json_each(?))
-          AND COALESCE(TRIM(name), '') = '' AND NOT EXISTS (SELECT 1 FROM media_faces WHERE person_id=people.id)`)
+          AND is_hidden = 0 AND COALESCE(TRIM(name), '') = ''
+          AND NOT EXISTS (SELECT 1 FROM edit_face_origins e WHERE e.person_id = people.id)
+          AND NOT EXISTS (SELECT 1 FROM media_faces WHERE person_id=people.id)`)
           .run(JSON.stringify(affected));
         repairPeopleCovers(this.db, { nowIso, personIds: affected });
       }
@@ -1241,10 +1243,11 @@ export class AiManager {
       await this.ensureVectorIndex();
       let vec = this.vectorIndex.getVector(mediaId);
       if (!vec) {
-        const row = this.db.prepare('SELECT model, vector FROM media_embeddings WHERE media_id = ?').get(mediaId) as
-          | { model: string; vector: Uint8Array }
+        const row = this.db.prepare('SELECT model, dim, vector FROM media_embeddings WHERE media_id = ?').get(mediaId) as
+          | { model: string; dim: number; vector: Uint8Array }
           | undefined;
-        if (row && row.model === this.clipEngine.modelId) {
+        if (row && row.model === this.clipEngine.modelId && row.vector instanceof Uint8Array &&
+            toNumber(row.dim) > 0 && row.vector.byteLength === toNumber(row.dim) * 4) {
           vec = bufferToFloat32(row.vector);
           this.vectorIndex.upsert(mediaId, vec, toNumber(sourceCheck.library_id));
         }

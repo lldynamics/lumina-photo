@@ -132,6 +132,9 @@ export function updatePerson(
   let nameChanged = false;
 
   if (patch.name !== undefined) {
+    if (patch.name !== null && (typeof patch.name !== 'string' || patch.name.trim().length > 80)) {
+      throw new AiPermissionError('人物姓名不能超过 80 个字符', 400);
+    }
     sets.push('name = ?');
     params.push(patch.name === null ? null : String(patch.name).trim() || null);
     nameChanged = true;
@@ -154,18 +157,20 @@ export function updatePerson(
     params.push(patch.isHidden ? 1 : 0);
   }
 
-  if (sets.length > 0) {
-    sets.push('updated_at = ?');
-    params.push(new Date().toISOString(), personId);
-    db.prepare(`UPDATE people SET ${sets.join(', ')} WHERE id = ?`).run(...params);
-  }
+  withTransaction(db, () => {
+    if (sets.length > 0) {
+      sets.push('updated_at = ?');
+      params.push(new Date().toISOString(), personId);
+      db.prepare(`UPDATE people SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    }
 
-  if (nameChanged) {
-    const mediaRows = db.prepare('SELECT DISTINCT media_id FROM media_faces WHERE person_id = ?').all(personId) as Array<{
-      media_id: number | bigint;
-    }>;
-    syncMediaFtsBatch(db, mediaRows.map((m) => toNumber(m.media_id)));
-  }
+    if (nameChanged) {
+      const mediaRows = db.prepare('SELECT DISTINCT media_id FROM media_faces WHERE person_id = ?').all(personId) as Array<{
+        media_id: number | bigint;
+      }>;
+      syncMediaFtsBatch(db, mediaRows.map((m) => toNumber(m.media_id)));
+    }
+  });
 
   return getPeople(db, true, allowedLibraryIds, unlockedKeys, personId)[0] ?? null;
 }
@@ -194,9 +199,8 @@ export function mergePeople(
     db.prepare('UPDATE edit_face_origins SET person_id = ? WHERE person_id IN (SELECT value FROM json_each(?))').run(targetPersonId, srcJson);
     db.prepare('DELETE FROM people WHERE id IN (SELECT value FROM json_each(?))').run(srcJson);
     db.prepare('UPDATE people SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), targetPersonId);
+    if (affectedMedia.size > 0) syncMediaFtsBatch(db, Array.from(affectedMedia));
   });
-
-  if (affectedMedia.size > 0) syncMediaFtsBatch(db, Array.from(affectedMedia));
   return true;
 }
 
@@ -248,6 +252,12 @@ export function reassignFace(
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string>,
 ): { personId: number; mediaId: number } | null {
+  if (targetPersonId != null && (!Number.isSafeInteger(targetPersonId) || targetPersonId <= 0)) {
+    throw new AiPermissionError('无效的人物编号', 400);
+  }
+  if (newPersonName !== undefined && (typeof newPersonName !== 'string' || newPersonName.trim().length > 80)) {
+    throw new AiPermissionError('人物姓名不能超过 80 个字符', 400);
+  }
   const face = db
     .prepare(
       `SELECT mf.id, mf.media_id, mf.person_id, m.library_id FROM media_faces mf JOIN media m ON m.id = mf.media_id
@@ -301,9 +311,8 @@ export function reassignFace(
         );
       }
     }
+    syncMediaFts(db, mediaId);
   });
-
-  syncMediaFts(db, mediaId);
   return { personId: finalPersonId, mediaId };
 }
 
