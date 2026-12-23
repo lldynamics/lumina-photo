@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { availableParallelism, totalmem } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { runChild } from './run-child.mjs';
@@ -110,13 +111,31 @@ async function build() {
       stages.push(stage);
       savePhase('building', stages, previous);
       if (process.platform !== 'win32') fs.chmodSync(stage, 0o755);
-      const args = ['--prefix', project, 'run', 'build', '--', '--outDir', stage];
+    }
+    const compile = async (project, index) => {
+      const args = ['--prefix', project, 'run', 'build', '--', '--outDir', stages[index]];
       try {
         await runChild(npmCli ? process.execPath : 'npm', npmCli ? [npmCli, ...args] : args,
           { signal: controller.signal });
       } catch (error) {
         throw new Error(project + ' 构建失败', { cause: error });
       }
+    };
+    // The two compilers read the same sources but write to separate stages.
+    // Keep peak memory down on small NAS hosts and limited containers.
+    const memory = Math.min(totalmem(), process.constrainedMemory() || Infinity);
+    if (availableParallelism() >= 4 && memory >= 4 * 1024 ** 3) {
+      const builds = projects.map(compile);
+      try {
+        await Promise.all(builds);
+      } catch (error) {
+        controller.abort(error);
+        // recoverBuild must never race a compiler that is still writing.
+        await Promise.allSettled(builds);
+        throw error;
+      }
+    } else {
+      for (const [index, project] of projects.entries()) await compile(project, index);
     }
     fs.accessSync(path.join(stages[0], 'index.js'));
     fs.accessSync(path.join(stages[1], 'index.html'));

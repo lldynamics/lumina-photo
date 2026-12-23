@@ -6,14 +6,14 @@ import path from 'node:path';
 /**
  * @param {string} command
  * @param {string[]} args
- * @param {{cwd?:string,signal?:AbortSignal,onOutput?:(chunk:Buffer)=>void,timeoutMs?:number}} [options]
+ * @param {{cwd?:string,env?:NodeJS.ProcessEnv,signal?:AbortSignal,onOutput?:(chunk:Buffer)=>void,timeoutMs?:number}} [options]
  */
-export function runChild(command, args, { cwd, signal, onOutput, timeoutMs = 15 * 60_000 } = {}) {
+export function runChild(command, args, { cwd, env, signal, onOutput, timeoutMs = 15 * 60_000 } = {}) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const posix = process.platform !== 'win32';
     const child = spawn(command, args, {
-      cwd, stdio: ['ignore','pipe','pipe'], detached: posix, windowsHide: true,
+      cwd, env, stdio: ['ignore','pipe','pipe'], detached: posix, windowsHide: true,
     });
     let failure, forceTimer, settled = false;
     const settle = (err) => {
