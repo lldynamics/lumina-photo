@@ -17,6 +17,7 @@ const EDIT_SHORTCUTS: Array<[string, string]> = [
   ['R / Shift+R', '顺 / 逆时针旋转 90°'],
   ['C', '裁剪、翻转与比例调整'],
   ['X / Del', '移入软件回收站'],
+  ['⌘ / Ctrl + Z', '撤销最近一次移入回收站'],
 ];
 
 export const LightboxShortcutsOverlay: React.FC<{

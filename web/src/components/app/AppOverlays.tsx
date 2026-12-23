@@ -4,6 +4,7 @@ import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelectionActions } from '../../context/SelectionContext';
 import { api } from '../../lib/api';
+import { ToastStack } from './ToastStack';
 import { ContextMenu } from '../ContextMenu';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { FolderPrivacyModal } from '../FolderPrivacyModal';
@@ -32,6 +33,7 @@ export const AppOverlays: React.FC = () => {
 
   return (
     <>
+      {ov.lightboxId === null && <ToastStack allowUndo={!ov.anyOverlayOpen && !nav.mobileMenuOpen} />}
       <Suspense fallback={null}>
         {ov.toolDialog?.kind === 'addSelection' && catalog.canEdit && (
           <ErrorBoundary title="家庭相册加载失败" onReset={() => ov.setToolDialog(null)}>
@@ -63,6 +65,7 @@ export const AppOverlays: React.FC = () => {
         {ov.lightboxId !== null && (
           <ErrorBoundary title="大图预览遇到异常" onReset={() => ov.setLightboxId(null)}>
             <Lightbox
+              notifications={<ToastStack allowUndo viewer />}
               items={ov.lightboxItems}
               currentId={ov.lightboxId}
               onClose={ov.closeLightbox}
@@ -89,15 +92,18 @@ export const AppOverlays: React.FC = () => {
                   },
                 });
               }}
-              onItemTrashed={(id) => {
+              onItemTrashed={(id, result) => {
+                sel.showTrashUndo(result, '已将 1 项移入回收站', restoredIds => {
+                  if (restoredIds.includes(id)) ov.setViewerItemTrashed(id, false);
+                });
                 const trashed = ov.lightboxItems.find((it) => it.id === id) ?? sel.loadedItemMapRef.current.get(id);
                 sel.loadedItemMapRef.current.delete(id);
                 sel.setSelectedIds((prev) => {
                   if (!prev.has(id)) return prev;
                   const next = new Set(prev); next.delete(id); return next;
                 });
-                ov.setLightboxItems((prev) => prev.filter((it) => it.id !== id));
-                nav.removeSemanticMedia(id);
+                ov.setViewerItemTrashed(id, true);
+                if (!result.trashUndo) nav.removeSemanticMedia(id);
                 // Boundary prefetch can open photos whose timeline page isn't in memory.
                 sel.emitInlineMutation({
                   type: 'remove', id,

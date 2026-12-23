@@ -49,6 +49,7 @@ import type { SlideshowIntervalSec } from '../lib/preferences';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import type {
   AlbumNode,
+  BatchActionResult,
   BatchActionType,
   LibraryFolderTree,
   LibraryStats,
@@ -74,7 +75,8 @@ interface LightboxProps {
   onMutated: (opts: { change: CatalogChange; structural?: boolean; stats?: LibraryStats }) => void;
   onItemPatched?: (updated: MediaDetail) => void;
   onItemCreated?: (created: MediaDetail, sourceId: number) => void;
-  onItemTrashed?: (id: number) => void;
+  onItemTrashed?: (id: number, result: BatchActionResult) => void;
+  notifications?: React.ReactNode;
   onNotify?: (msg: string) => void;
   initialCropOpen?: boolean;
   onClearInitialCrop?: () => void;
@@ -118,6 +120,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
   onItemPatched,
   onItemCreated,
   onItemTrashed,
+  notifications,
   onNotify,
   initialCropOpen = false,
   onClearInitialCrop,
@@ -247,6 +250,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const trashedIds = useRef(new Set<number>());
+  useEffect(() => {
+    // Only suppress pending removals until the parent has applied them.
+    for (const id of trashedIds.current) {
+      if (!items.some(item => item.id === id)) trashedIds.current.delete(id);
+    }
+  }, [items]);
   const trashingIdsRef = useRef<Set<number>>(new Set());
   const zoomTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const scaleRef = useRef(scale);
@@ -495,10 +504,14 @@ export const Lightbox: React.FC<LightboxProps> = ({
           return { res, refreshed: action === 'trash' ? null : await api.getMediaDetail(targetId) };
         });
         if (!refreshed) {
+          if (!res.affected) {
+            onNotify?.('没有新的项目移入回收站');
+            return;
+          }
           trashedIds.current.add(targetId);
-          onItemTrashed?.(targetId);
+          onItemTrashed?.(targetId, res);
           onMutated({ change: 'all', stats: res.stats });
-          if (activeDetailId.current !== targetId) return;
+          if (!modalRef.current || activeDetailId.current !== targetId) return;
           const latest = itemsRef.current;
           const index = latest.findIndex(item => item.id === targetId);
           const start = index < 0 ? Math.min(currentIndex, latest.length) : index + 1;
@@ -660,7 +673,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
         void applySingleUpdate({ isFavorite: !isFav });
       } else if (!shareToken && !readOnly && (key === 'x' || e.key === 'Backspace' || e.key === 'Delete')) {
         e.preventDefault();
-        void applyBatch('trash');
+        if (!e.repeat) void applyBatch('trash');
       } else if (!shareToken && key === 'i') {
         e.preventDefault();
         setInfoOpen((v) => !v);
@@ -1487,6 +1500,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
             </div>
           </div>
         )}
+        {notifications}
       </div>
 
       {infoOpen && !shareToken && (

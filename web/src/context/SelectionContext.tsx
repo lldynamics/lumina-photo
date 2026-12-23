@@ -72,7 +72,8 @@ function useSelectionActionsController(deps: {
       latestRef.current.catalog.showToast(formatTrashRestoreResult(result));
     };
 
-    const showTrashUndo = (result: BatchActionResult, message: string) => {
+    const showTrashUndo = (result: BatchActionResult, message: string, onRestored?: (ids: number[]) => void) => {
+      if (!mounted.current) return;
       const { catalog: cat, nav: atTrash } = latestRef.current;
       const receipt = result.trashUndo;
       if (!receipt?.mediaIds.length) {
@@ -82,7 +83,7 @@ function useSelectionActionsController(deps: {
       if (atTrash.section === 'semantic') atTrash.removeSemanticMedia(receipt.mediaIds);
       let requested = false;
       cat.showToast(message, {
-        action: { label: '撤销', onClick: () => {
+        action: { label: '撤销', shortcut: 'trashUndo', onClick: () => {
           if (requested || !mounted.current) return;
           requested = true;
           void withBatchLock(async () => {
@@ -90,6 +91,7 @@ function useSelectionActionsController(deps: {
             try {
               const restored = await api.undoTrash(receipt);
               if (!mounted.current) return;
+              if (restored.restoredIds?.length) onRestored?.(restored.restoredIds);
               cat.setStats(restored.stats);
               cat.refreshCatalog('all', { updated: ['stats'] });
               const current = latestRef.current.nav;

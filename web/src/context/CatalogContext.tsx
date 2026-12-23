@@ -8,17 +8,7 @@ import {
   type UserPreferences,
 } from '../lib/preferences';
 import { createAppContext } from './createAppContext';
-
-export interface ToastAction {
-  label: string;
-  onClick: () => void;
-}
-
-export interface ToastState {
-  id: number;
-  message: string;
-  action?: ToastAction;
-}
+import { enqueueToast, pauseToast, type ToastAction, type ToastState } from '../lib/toastQueue';
 
 function useCatalogController() {
   const [sharedPreferences, setSharedPreferences] = useState<UserPreferences>(() => loadUserPreferences());
@@ -62,12 +52,18 @@ function useCatalogController() {
   );
 
   const [privacyRefreshNonce, setPrivacyRefreshNonce] = useState(0);
-  const [toastState, setToastState] = useState<ToastState | null>(null);
+  const [toasts, setToasts] = useState<ToastState[]>([]);
   const toastSeqRef = useRef(0);
-  const toastTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-  }, []);
+  useEffect(() => { setToasts([]); }, [realtime.authScope, privacyRefreshNonce]);
+  useEffect(() => {
+    const deadline = Math.min(...toasts.map(item => item.pausedAt === undefined ? item.expiresAt : Infinity));
+    if (!Number.isFinite(deadline)) return;
+    const timer = window.setTimeout(() => {
+      const now = performance.now();
+      setToasts(queue => queue.filter(item => item.pausedAt !== undefined || item.expiresAt > now));
+    }, Math.max(0, deadline - performance.now()));
+    return () => window.clearTimeout(timer);
+  }, [toasts]);
 
   const perms = getUserPermissions(authStatus);
   const latestRef = useRef({ mapOwner, savedMapPreferences, darkMode });
@@ -75,16 +71,9 @@ function useCatalogController() {
 
   const actions = useMemo(() => {
     const showToast = (msg: string, options?: { action?: ToastAction; durationMs?: number }) => {
-      toastSeqRef.current += 1;
-      const id = toastSeqRef.current;
-      const next: ToastState = { id, message: msg, action: options?.action };
-      setToastState(next);
-      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-      const durationMs = options?.durationMs ?? (options?.action ? 5500 : 3500);
-      toastTimerRef.current = window.setTimeout(() => {
-        setToastState((cur) => (cur?.id === id ? null : cur));
-        toastTimerRef.current = null;
-      }, durationMs);
+      const duration = options?.durationMs ?? (options?.action ? 5500 : 3500);
+      const next = { id: ++toastSeqRef.current, message: msg, action: options?.action, expiresAt: performance.now() + duration };
+      setToasts(queue => enqueueToast(queue, next));
     };
 
     const updatePreferences = (patch: Partial<UserPreferences>) => {
@@ -113,12 +102,11 @@ function useCatalogController() {
 
     return {
       triggerReload,
-      dismissToast: () => {
-        if (toastTimerRef.current !== null) {
-          window.clearTimeout(toastTimerRef.current);
-          toastTimerRef.current = null;
-        }
-        setToastState(null);
+      // Opening a tool clears passive notices only. Actions require an explicit id.
+      dismissToast: (id?: number) => setToasts(queue => queue.filter(item => id === undefined ? item.action : item.id !== id)),
+      setToastPaused: (id: number, pause: boolean) => {
+        const now = performance.now();
+        setToasts(queue => pauseToast(queue, id, pause, now));
       },
       bumpPrivacyRefresh: () => setPrivacyRefreshNonce((n) => n + 1),
       showToast,
@@ -163,9 +151,9 @@ function useCatalogController() {
 
   return useMemo(() => ({
     ...realtime, ...actions,
-    reloadToken, privacyRefreshNonce, preferences, darkMode, toast: toastState?.message ?? null, toastState,
+    reloadToken, privacyRefreshNonce, preferences, darkMode, toasts,
     userRole: perms.userRole, canEdit: perms.canEdit, isAdmin: perms.isGlobalAdmin, canShareAlbum: perms.canShareAlbum,
-  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toastState, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
+  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toasts, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
 }
 
 const [CatalogCtx, useCatalog] = createAppContext<ReturnType<typeof useCatalogController>>('useCatalog');

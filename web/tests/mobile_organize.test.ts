@@ -453,7 +453,9 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
 
     const mainAppSrc = fs.readFileSync(new URL('../src/MainAlbumApp.tsx', import.meta.url), 'utf8');
     assert.ok(mainAppSrc.includes("hasSelection ? 'lg:pb-[env(safe-area-inset-bottom)]' : 'md:pb-[env(safe-area-inset-bottom)]'"));
-    assert.ok(mainAppSrc.includes('line-clamp-2 break-words'));
+    const toastSrc = fs.readFileSync(new URL('../src/components/app/ToastStack.tsx', import.meta.url), 'utf8');
+    assert.ok(toastSrc.includes('line-clamp-2 break-words'));
+    assert.ok(toastSrc.includes('bottom-[calc(5.5rem+env(safe-area-inset-bottom))]'));
 
     const mobileNavSrc = fs.readFileSync(new URL('../src/components/MobileNav.tsx', import.meta.url), 'utf8');
     assert.ok(mobileNavSrc.includes('pb-[env(safe-area-inset-bottom)]'));

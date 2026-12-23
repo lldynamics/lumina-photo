@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { mergeViewerPage, updateViewerTrash, type ViewerTrash } from '../components/lightbox/mediaEdits';
 import { timelineGroupKey } from '../lib/timelineLayoutEngine';
 import type { ExportTarget } from '../components/ExportModal';
 import type { FolderPrivacyTarget } from '../components/FolderPrivacyModal';
@@ -38,7 +39,10 @@ function useOverlayController() {
   const sel = useSelectionActions();
 
   const [lightboxId, setLightboxId] = useState<number | null>(null);
-  const [lightboxItems, setLightboxItems] = useState<MediaItem[]>([]);
+  const [lightboxSource, setLightboxItems] = useState<MediaItem[]>([]);
+  const [viewerTrash, setViewerTrash] = useState<ViewerTrash>({ session: 0, ids: new Set() });
+  const lightboxItems = useMemo(() => viewerTrash.ids.size
+    ? lightboxSource.filter(item => !viewerTrash.ids.has(item.id)) : lightboxSource, [lightboxSource, viewerTrash]);
   const [lightboxBoundaryEnabled, setLightboxBoundaryEnabled] = useState(true);
   const [lightboxInitialCrop, setLightboxInitialCrop] = useState(false);
   const [revealMedia, setRevealMedia] = useState<TimelineRevealRequest | null>(null);
@@ -77,8 +81,8 @@ function useOverlayController() {
   lightboxIdRef.current = lightboxId;
   const lightboxItemsRef = useRef(lightboxItems);
   lightboxItemsRef.current = lightboxItems;
-  const latestRef = useRef({ catalog, nav, sel });
-  latestRef.current = { catalog, nav, sel };
+  const latestRef = useRef({ catalog, nav, sel, viewerTrash });
+  latestRef.current = { catalog, nav, sel, viewerTrash };
 
   const actions = useMemo(() => {
     const triggerRevealFromLightbox = (closingId: number | null) => {
@@ -88,6 +92,7 @@ function useOverlayController() {
     };
 
     const openLightbox = (item: MediaItem, list: MediaItem[], opts?: { boundary?: boolean; crop?: boolean }) => {
+      setViewerTrash(prev => ({ session: prev.session + 1, ids: new Set() }));
       setLightboxItems(list);
       setLightboxBoundaryEnabled(opts?.boundary ?? true);
       setLightboxInitialCrop(Boolean(opts?.crop));
@@ -142,6 +147,7 @@ function useOverlayController() {
       s.clearSelectionAndCaches();
       setLightboxId(null);
       setLightboxItems([]);
+      setViewerTrash(prev => ({ session: prev.session + 1, ids: new Set() }));
       setLightboxInitialCrop(false);
       setCompareItems(null);
       setBatchDateState(null);
@@ -191,7 +197,8 @@ function useOverlayController() {
         const curBucketIdx = buckets.findIndex((b) => b.bucket === edgeBucketKey);
         if (curBucketIdx === -1) return;
         const context = latestRef.current.nav.timelineBucketsRef.current;
-        const key = `${direction}/${edgeItem.id}`;
+        const { session } = latestRef.current.viewerTrash;
+        const key = `${session}/${direction}/${edgeItem.id}`;
         if (prefetching.has(key)) return;
         prefetching.add(key);
         void (async () => {
@@ -204,13 +211,9 @@ function useOverlayController() {
             page = await api.getBucketMedia(adj.bucket, filter, undefined, { direction });
           }
           if (latestRef.current.nav.timelineBucketsRef.current !== context || !page.items.length) return;
-          setLightboxItems((prev) => {
-            const edge = direction === 'prev' ? prev[0] : prev[prev.length - 1];
-            if (edge?.id !== edgeItem.id) return prev;
-            const seen = new Set(prev.map((it) => it.id));
-            const fresh = page.items.filter((it) => !seen.has(it.id));
-            return direction === 'prev' ? [...fresh, ...prev] : [...prev, ...fresh];
-          });
+          const { viewerTrash: current } = latestRef.current;
+          if (current.session !== session || lightboxIdRef.current === null) return;
+          setLightboxItems(prev => mergeViewerPage(prev, page.items, direction, edgeItem.id, current.ids));
         })().catch(() => {}).finally(() => prefetching.delete(key));
       },
       openSettings: (tab?: SettingsTab) => {
@@ -485,6 +488,8 @@ function useOverlayController() {
   return useMemo(() => ({
     ...actions,
     lightboxId, setLightboxId, lightboxItems, setLightboxItems,
+    setViewerItemTrashed: (id: number, trashed: boolean) =>
+      setViewerTrash(prev => updateViewerTrash(prev, viewerTrash.session, id, trashed)),
     lightboxBoundaryEnabled, lightboxInitialCrop, setLightboxInitialCrop, revealMedia,
     settingsTab, setSettingsTab, settingsStartOnIndex, folderPrivacyTarget, setFolderPrivacyTarget,
     importModal, setImportModal, triageOpen, setTriageOpen, triageBackHandler, reviewBackHandler,
@@ -496,7 +501,7 @@ function useOverlayController() {
     contextMenu, setContextMenu, contextMenuView,
     sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
   }), [
-    actions, lightboxId, lightboxItems, lightboxBoundaryEnabled, lightboxInitialCrop, revealMedia,
+    actions, lightboxId, lightboxItems, viewerTrash.session, lightboxBoundaryEnabled, lightboxInitialCrop, revealMedia,
     settingsTab, settingsStartOnIndex, folderPrivacyTarget, importModal, triageOpen, exportTarget, shareTarget, purgeTarget,
     compareItems, batchDateState, smartAlbumModalState, folderPickerState, mobileSelectionSheet, toolDialog,
     contextMenu, contextMenuView, sidebarCreateTrigger, sidebarRenameTrigger, anyOverlayOpen,
