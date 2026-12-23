@@ -127,7 +127,15 @@ struct AlbumCard: View {
                 let featured = preview.first { String($0.id) == wanted }
                 covers = (featured.map { [$0] } ?? Array(preview.prefix(limit))).map { GalleryItem(local: nil, remote: $0) }
             } else if link.localID != nil || link.subset != nil || link.members != nil {
-                let result = await Task.detached { [local = store.local, remote = store.remote, link] () -> [GalleryItem] in
+                let generation = store.revision
+                let result = await Task.detached { [local = store.local, remote = store.remote, offsets = store.localOffsets, link] () -> [GalleryItem] in
+                    func lookup(_ id: String) -> LocalPhoto? {
+                        if let offsets {
+                            guard let i = offsets[id], local.indices.contains(i), local[i].id == id else { return nil }
+                            return local[i]
+                        }
+                        return local.first { $0.id == id }
+                    }
                     if let members = link.members {
                         let photos = local.lazy.filter { members.contains("p:" + $0.id) }.prefix(limit)
                         var items: [GalleryItem] = photos.map { GalleryItem(local: $0) }
@@ -144,30 +152,30 @@ struct AlbumCard: View {
                         options.fetchLimit = wanted.isEmpty ? limit : 0
                         let assets = PHAsset.fetchAssets(in: collection, options: options)
                         if !wanted.isEmpty, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [wanted], options: nil).firstObject,
-                           assets.contains(asset), let photo = local.first(where: { $0.id == wanted }) {
+                           assets.contains(asset), let photo = lookup(wanted) {
                             return [GalleryItem(local: photo)]
                         }
                         let ids = (0..<min(limit, assets.count)).map { assets.object(at: $0).localIdentifier }
-                        return ids.compactMap { id in local.first { $0.id == id }.map { GalleryItem(local: $0) } }
+                        return ids.compactMap { id in lookup(id).map { GalleryItem(local: $0) } }
                     }
                     if let subset = link.subset {
-                        if !wanted.isEmpty, let photo = local.first(where: { $0.id == wanted && subset.includes($0) }) {
+                        if !wanted.isEmpty, let photo = lookup(wanted), subset.includes(photo) {
                             return [GalleryItem(local: photo)]
                         }
                         return local.lazy.filter { subset.includes($0) }.prefix(limit).map { GalleryItem(local: $0) }
                     }
                     return []
                 }.value
-                if !Task.isCancelled { covers = result }
+                if !Task.isCancelled && store.revision == generation { covers = result }
             } else if let api = store.api, !store.offline {
                 do {
                     let (photos, total) = try await api.covers(link.filter, preferred: Int(wanted) ?? serverCover, count: limit)
-                    if !Task.isCancelled && store.visibleScope == api.session.scope {
+                    if !Task.isCancelled && api.matchesAccess(store.api) {
                         count = total
                         covers = photos.map { GalleryItem(local: nil, remote: $0) }
                     }
                 } catch {
-                    if !Task.isCancelled { await store.handle(error, scope: api.session.scope) }
+                    if !Task.isCancelled && api.matchesAccess(store.api) { await store.handle(error, scope: api.session.scope) }
                 }
             }
         }
@@ -185,6 +193,7 @@ private struct CollectionGrid: View {
     @State private var edit: AlbumLink?
     @State private var drop: AlbumLink?
     @State private var dropped = [GalleryItem]()
+    @State private var pendingDrop: (id: UUID, values: Set<String>, link: AlbumLink, revision: Int)?
     @State private var deletingAlbum: AlbumLink?
     @State private var shareTarget: ShareTarget?
     @State private var folderCreate: AlbumLink?
@@ -209,7 +218,25 @@ private struct CollectionGrid: View {
             }
         }
         .sheet(item:$edit) { AlbumStudio(original:$0) }
-        .sheet(item:$drop) { AlbumStudio(items:dropped,destination:$0) }
+        .task(id: pendingDrop?.id) {
+            guard let request = pendingDrop else { return }
+            defer { if pendingDrop?.id == request.id { pendingDrop = nil } }
+            guard store.revision == request.revision else { return }
+            let worker = Task.detached(priority: .userInitiated) { [local = store.local, remote = store.remote, ids = request.values] in
+                let items = try GalleryItem.combined(local: local, remote: remote, sort: false, check: Task.checkCancellation)
+                return items.filter { ids.contains($0.id) }.sorted {
+                    $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date
+                }
+            }
+            let result = await withTaskCancellationHandler {
+                try? await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, pendingDrop?.id == request.id, store.revision == request.revision,
+                  let result, !result.isEmpty else { return }
+            dropped = result
+            drop = request.link
+        }
+        .sheet(item:$drop, onDismiss: { dropped = [] }) { AlbumStudio(items:dropped,destination:$0) }
         .sheet(item: $shareTarget) { CreateShareLinkSheet(target: $0) }
         .sheet(item: $folderCreate) { FolderManageSheet(folder: $0, mode: .createSubfolder) { toast = $0 } }
         .sheet(item: $folderRename) { FolderManageSheet(folder: $0, mode: .rename) { toast = $0 } }
@@ -270,10 +297,9 @@ private struct CollectionGrid: View {
                             pins = order.joined(separator:"\n")
                             return true
                         }
-                        guard link.editable || link.filter["albumId"] != nil else { return false }
-                        dropped = GalleryItem.merged(local:store.local,remote:store.remote).filter { values.contains($0.id) }
-                        guard !dropped.isEmpty else { return false }
-                        drop = link
+                        guard !link.locked, link.editable || link.filter["albumId"] != nil,
+                              values.contains(where: { $0.hasPrefix("n:") || $0.hasPrefix("p:") }) else { return false }
+                        pendingDrop = (UUID(), Set(values), link, store.revision)
                         return true
                     }
                     .contextMenu {
@@ -544,7 +570,7 @@ struct AlbumsHome: View {
                             Spacer()
                             if store.hasUnlockedFolders {
                                 Button("重新锁定", systemImage: "lock.fill") {
-                                    Task { await store.lockAllPrivacyFolders() }
+                                    store.lockAllPrivacyFolders()
                                 }.font(.caption.weight(.medium)).buttonStyle(.bordered).tint(.orange)
                             }
                             Picker("目录视图", selection: $folderTreeMode) {

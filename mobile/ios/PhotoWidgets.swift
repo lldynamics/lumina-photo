@@ -92,6 +92,9 @@ import WidgetKit
         generation = ticket
         let rules = filter
         let scope = store.visibleScope
+        let expected = store.api
+        var widgetAPI = expected
+        widgetAPI?.unlockCookie = nil
         let fm = FileManager.default
         try Task.checkCancellation()
         TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
@@ -109,7 +112,7 @@ import WidgetKit
         let title: String
         let expires: Date?
         if rules.query != nil {
-            guard let api = store.api, scope == rules.scope, !store.offline,
+            guard let api = widgetAPI, scope == rules.scope, !store.offline,
                   api.session.expires > Date() else { throw GalleryError.access }
             if let person = rules.person {
                 guard store.discovery.people.contains(where: { $0.id == "person\(person)" }) else { throw GalleryError.access }
@@ -164,13 +167,15 @@ import WidgetKit
         var rendered = [String: Data]()
         for (day, item, history) in picks {
             try Task.checkCancellation()
-            guard ticket == generation, scope == store.visibleScope else { return }
+            guard ticket == generation, scope == store.visibleScope, expected?.matchesAccess(store.api) != false else { return }
             if let expires, Calendar.current.startOfDay(for: day) >= expires { continue }
             if rendered[item.id] == nil {
                 let image: UIImage?
                 if let p = item.local { image = await PhoneMedia.image(id: p.id, large: false, cover: true) }
-                else if let api = store.api, let remote = item.remote {
-                    image = UIImage(data: try await api.thumbnail(remote, large: true))
+                else if let api = widgetAPI, let remote = item.remote {
+                    let (data, allowed) = try await api.thumbnailData(remote, large: true)
+                    guard allowed, expected?.matchesAccess(store.api) == true else { continue }
+                    image = UIImage(data: data)
                 } else { continue }
                 guard let image, let thumb = await image.byPreparingThumbnail(ofSize: CGSize(width: 600, height: 600)),
                       let jpeg = thumb.jpegData(compressionQuality: 0.78) else { continue }
@@ -188,7 +193,7 @@ import WidgetKit
             cards[history, default: []].append(PhotoCard(day: day, title: label, data: data, token: route.token, expires: expires))
         }
         try Task.checkCancellation()
-        guard ticket == generation, scope == store.visibleScope,
+        guard ticket == generation, scope == store.visibleScope, expected?.matchesAccess(store.api) != false,
               UserDefaults.standard.bool(forKey: "widget.photos.enabled") else { return }
         if let expires, expires <= Date() || expires != store.api?.session.expires { throw GalleryError.access }
         try fm.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
@@ -286,7 +291,7 @@ struct WidgetNavigation: ViewModifier {
     @State private var missing = false
     private var sourceRevision: String {
         guard enabled, DailyCards.filter.scope != nil else { return "" }
-        return "\(store.discovery.people.count)-\(store.albums.count)-\(store.loadingRemote)-\(store.api?.session.expires.timeIntervalSince1970 ?? 0)"
+        return "\(store.api?.unlockEpoch.uuidString ?? "")-\(store.discovery.people.count)-\(store.albums.count)-\(store.loadingRemote)-\(store.api?.session.expires.timeIntervalSince1970 ?? 0)"
     }
     func body(content: Content) -> some View {
         content

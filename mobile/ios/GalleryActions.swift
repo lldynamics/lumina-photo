@@ -107,7 +107,7 @@ final class FavoriteOutbox {
         var unavailable = 0
         var completed = [FavoriteChange]()
         func active() -> Bool {
-            flight == token && store.visibleScope == owner && store.api?.unlockCookie == api.unlockCookie &&
+            flight == token && store.visibleScope == owner && api.matchesAccess(store.api) &&
             api.session.expires > Date()
         }
         func commit() async throws {
@@ -211,7 +211,7 @@ final class GalleryActions {
                 let result = try ShareBatch()
                 for (offset, item) in items.enumerated() {
                     try Task.checkCancellation()
-                    guard store.visibleScope == api?.session.scope else { throw GalleryError.expired }
+                    guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false else { throw GalleryError.expired }
                     guard !needsNAS || store.offline == offline else { throw GalleryError.mismatch }
                     let directory = result.directory.appending(path: "\(offset + 1)")
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -240,7 +240,7 @@ final class GalleryActions {
                         }
                     } else if let selected = item.remote, let api {
                         let remote = try await OfflineFiles.shared.exportVersion(selected, api: api, offline: offline)
-                        guard store.visibleScope == api.session.scope else { throw GalleryError.expired }
+                        guard api.matchesAccess(store.api) else { throw GalleryError.expired }
                         for motion in remote.hasLivePhoto ? [false, true] : [false] {
                             try Task.checkCancellation()
                             let url: URL
@@ -258,7 +258,7 @@ final class GalleryActions {
                     } else { throw TransferError.unavailable }
                 }
                 try Task.checkCancellation()
-                guard store.visibleScope == api?.session.scope else { return }
+                guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false else { return }
                 guard !needsNAS || store.offline == offline else { throw GalleryError.mismatch }
                 if drag { dragging = result } else { batch = result }
             } catch {
@@ -305,9 +305,10 @@ final class GalleryActions {
                     store.scheduleRefresh(work: work)
                 }
                 if let api, !targets.isEmpty {
+                    guard api.matchesAccess(store.api) else { return }
                     try store.favorites.queue(targets, value: value, scope: api.session.scope)
                     await store.favorites.flush(store)
-                    guard store.visibleScope == api.session.scope else { return }
+                    guard api.matchesAccess(store.api) else { return }
                     let pending = targets.filter { store.favorites.changes.desired($0) != nil }.count
                     if pending > 0 {
                         message = store.favorites.issue ?? "已记录 \(pending) 项 NAS 收藏更改，联网后自动重试。可在待处理中心查看。"

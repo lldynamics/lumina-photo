@@ -538,28 +538,33 @@ struct NASControlCenterView: View {
         async let libsTask: [NASLibraryInfo]? = try? api.fetchLibraries()
         async let aiTask: NASAiStatus? = try? api.fetchAiStatus()
 
-        systemInfo = await infoTask
-        if let libs = await libsTask { libraries = libs }
-        aiStatus = await aiTask
-
+        let (info, libs, ai) = await (infoTask, libsTask, aiTask)
+        guard api.matchesAccess(store.api), !Task.isCancelled else { return }
+        systemInfo = info
+        if let libs { libraries = libs }
+        aiStatus = ai
         do {
-            diagnostics = try await api.fetchDiagnostics(refresh: refreshTools)
+            let result = try await api.fetchDiagnostics(refresh: refreshTools)
+            guard api.matchesAccess(store.api) else { return }
+            diagnostics = result
             diagnosticsRestricted = false
-        } catch let err as NSError where err.code == 403 {
-            diagnosticsRestricted = true
-            diagnostics = nil
         } catch {
-            // Keep existing diagnostics if transient failure
+            guard api.matchesAccess(store.api) else { return }
+            if case GalleryError.access = error { diagnosticsRestricted = true; diagnostics = nil }
+            else { await store.handle(error, scope: api.session.scope) }
         }
-
+        guard api.matchesAccess(store.api) else { return }
         do {
-            privacyRules = try await api.fetchFolderPrivacyRules()
+            let rules = try await api.fetchFolderPrivacyRules()
+            guard api.matchesAccess(store.api) else { return }
+            privacyRules = rules
             privacyRestricted = false
-        } catch let err as NSError where err.code == 403 {
+        } catch {
+            guard api.matchesAccess(store.api) else { return }
             privacyRestricted = true
             privacyRules = []
-        } catch {
-            // Keep existing rules if transient failure
+            if case GalleryError.access = error { return }
+            await store.handle(error, scope: api.session.scope)
         }
     }
 
@@ -726,8 +731,8 @@ struct FolderMoveSheet: View {
                 targetLibraryId: targetLib,
                 targetParentPath: targetParent
             ) {
-                store.applyFolderUnlockCookie(rotated.isEmpty ? nil : rotated)
-            }
+                guard store.applyFolderUnlockCookie(rotated.isEmpty ? nil : rotated, from: api) else { return }
+            } else if !api.matchesAccess(store.api) { return }
             await store.refreshRemote()
             onSuccess("已将「\(folder.title)」移动到「\(target.title)」")
             dismiss()
@@ -865,11 +870,13 @@ struct FolderPrivacyRuleSheet: View {
     @State private var newPasscode = ""
     @State private var confirmPasscode = ""
     @State private var forceAdminReset = false
-    @State private var loadingRule = false
+    @State private var loadingRule = true
+    @State private var loadedAccess: GalleryAPI?
+    @State private var loadFailed = false
     @State private var busy = false
     @State private var errorMsg: String?
 
-    private var activeRule: NASFolderPrivacyRule? { loadedRule ?? existingRule }
+    private var activeRule: NASFolderPrivacyRule? { loadedAccess == nil ? existingRule : loadedRule }
     private var currentlyLocked: Bool { activeRule?.isLocked == true }
 
     private var availableLockChoices: [LockChoice] {
@@ -877,10 +884,10 @@ struct FolderPrivacyRuleSheet: View {
     }
 
     private var canSubmit: Bool {
-        if busy || loadingRule { return false }
+        if busy || loadingRule || loadedAccess?.matchesAccess(store.api) != true { return false }
         switch lockChoice {
         case .keep:
-            return true
+            return exclusionScope != (activeRule?.exclusionScope ?? .none)
         case .set:
             let pw = newPasscode.trimmingCharacters(in: .whitespacesAndNewlines)
             return pw.count >= 4 && pw == confirmPasscode.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -902,6 +909,8 @@ struct FolderPrivacyRuleSheet: View {
                     LabeledContent("目录", value: title)
                     if loadingRule {
                         ProgressView("正在读取当前隐私规则…")
+                    } else if loadFailed {
+                        Button("重新读取隐私规则") { Task { await loadRule() } }
                     } else {
                         LabeledContent("相册访问锁", value: currentlyLocked ? (activeRule?.isUnlocked == true ? "当前会话已解锁" : "已上锁") : "未启用")
                     }
@@ -967,26 +976,35 @@ struct FolderPrivacyRuleSheet: View {
                         .disabled(!canSubmit)
                 }
             }
-            .task {
-                if let existingRule {
-                    loadedRule = existingRule
-                    exclusionScope = existingRule.exclusionScope
-                    return
-                }
-                guard let api = store.api else { return }
-                loadingRule = true
-                defer { loadingRule = false }
-                if let rules = try? await api.fetchFolderPrivacyRules(),
-                   let match = rules.first(where: { $0.libraryId == libraryId && $0.folderPath == folderPath }) {
-                    loadedRule = match
-                    exclusionScope = match.exclusionScope
-                }
-            }
+            .task(id: store.api?.unlockEpoch) { if !busy { await loadRule() } }
+        }
+    }
+
+    private func loadRule() async {
+        guard let api = store.api else { return }
+        loadedAccess = nil
+        loadingRule = true
+        loadFailed = false
+        errorMsg = nil
+        defer { if api.matchesAccess(store.api) { loadingRule = false } }
+        do {
+            let rules = try await api.fetchFolderPrivacyRules()
+            guard api.matchesAccess(store.api), !Task.isCancelled else { return }
+            loadedRule = rules.first { $0.libraryId == libraryId && $0.folderPath == folderPath }
+            exclusionScope = loadedRule?.exclusionScope ?? .none
+            lockChoice = .keep
+            currentPasscode = ""; newPasscode = ""; confirmPasscode = ""
+            forceAdminReset = false
+            loadedAccess = api
+        } catch {
+            guard api.matchesAccess(store.api), !Task.isCancelled else { return }
+            loadFailed = true
+            errorMsg = "无法读取隐私规则，请重试。"
         }
     }
 
     private func save() async {
-        guard let api = store.api else { return }
+        guard canSubmit, let api = store.api else { return }
         busy = true; errorMsg = nil
         defer { busy = false }
 
@@ -1000,7 +1018,7 @@ struct FolderPrivacyRuleSheet: View {
         let patch = NASFolderPrivacyPatch(
             libraryId: libraryId,
             folderPath: folderPath,
-            exclusionScope: exclusionScope,
+            exclusionScope: exclusionScope == (activeRule?.exclusionScope ?? .none) ? nil : exclusionScope,
             lockAction: action,
             currentPasscode: (action == .change || action == .remove) && !forceAdminReset ? currentPasscode : nil,
             newPasscode: (action == .set || action == .change) ? newPasscode.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
@@ -1009,8 +1027,10 @@ struct FolderPrivacyRuleSheet: View {
 
         do {
             let result = try await api.updateFolderPrivacyRule(patch)
-            store.applyFolderUnlockCookie(result.unlockCookie)
+            guard store.applyFolderUnlockCookie(result.unlockCookie, from: api) else { return }
+            let applied = store.api
             await store.refreshRemote()
+            guard applied?.matchesAccess(store.api) == true else { return }
             let summary: String = switch lockChoice {
             case .set: "已为「\(title)」启用密码保护"
             case .change: "已更新「\(title)」的文件夹密码"

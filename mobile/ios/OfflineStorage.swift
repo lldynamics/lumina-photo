@@ -365,7 +365,7 @@ actor OfflineFiles {
           entry = staged
         } else {
           if fm.fileExists(atPath: dir.path) { try fm.removeItem(at: dir) }
-          try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+          try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.protectionKey: FileProtectionType.complete])
           if let previous = previous[photo.id], let old = old.first {
             let origin = old.directory.appending(path: String(photo.id))
             if reusable(previous, photo: photo, at: origin) {
@@ -382,6 +382,10 @@ actor OfflineFiles {
         }
         try check(api.session)
         if entry == nil {
+          if let available = try temp.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+             available - 256 * 1024 * 1024 < photo.fileSize {
+            throw CocoaError(.fileWriteOutOfSpace)
+          }
           report(stats)
           entry = try await retrieve(photo, api: api, dir: dir) { [stats] received, _ in
             var live = stats

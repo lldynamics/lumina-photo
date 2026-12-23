@@ -279,8 +279,6 @@ actor StudioArchive {
         return (entries.sorted { $0.updated > $1.updated }, partial)
     }
 
-    func movies(_ scope: UUID?) throws -> [MovieRecord] { try movieList(scope).items }
-
     // Move the whole directory within Application Support. A failed move leaves
     // both the original project and its music intact. Never replace a saved edit.
     private func preserveDeviceDrafts(_ scope: UUID) throws {
@@ -307,6 +305,10 @@ actor StudioArchive {
     }
 
     func visibleList(_ scope: UUID?) throws -> (items: [MovieRecord], partial: Bool) {
+        if let scope, expired.contains(scope) {
+            let local = try movieList(nil)
+            return (local.items.filter(\.deviceOnly), local.partial || files.fileExists(atPath: folder(scope).path))
+        }
         if let scope {
             do { try preserveDeviceDrafts(scope) }
             catch StudioFailure.unreadable { /* list readable projects and surface a warning */ }
@@ -317,8 +319,6 @@ actor StudioArchive {
         let account = try movieList(scope)
         return ((safe + account.items).sorted { $0.updated > $1.updated }, local.partial || account.partial)
     }
-
-    func visibleMovies(_ scope: UUID?) throws -> [MovieRecord] { try visibleList(scope).items }
 
     @discardableResult
     func saveForEditing(_ item: MovieRecord, audio: URL?, account: UUID?) throws -> Bool {
@@ -437,8 +437,15 @@ actor StudioArchive {
     func erase(_ scope: UUID) throws {
         guard !expired.contains(scope) else { return }
         // This also covers expiry at launch, before Explore has ever opened.
-        try preserveDeviceDrafts(scope)
-        expired.insert(scope)
+        defer { expired.insert(scope) }
+        try clearHistory(scope)
+        do { try preserveDeviceDrafts(scope) }
+        catch StudioFailure.unreadable {
+            for project in try movieList(scope).items where !project.deviceOnly {
+                try delete(project.id, scope: scope)
+            }
+            throw StudioFailure.unreadable
+        }
         let url = folder(scope)
         if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
     }

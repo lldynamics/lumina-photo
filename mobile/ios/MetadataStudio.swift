@@ -212,12 +212,12 @@ struct SingleDateEditorSheet: View {
                 }
                 if let remote = item.remote, let api, !store.offline {
                     let iso = ISO8601DateFormatter().string(from: date)
-                    try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(takenAt: iso))
+                    try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(takenAt: iso, expectedSourceVersion: remote.sourceVersion))
                     await store.refreshRemote()
                 }
             } else if let remote = item.remote, let api, !store.offline {
                 let est = try buildEstimate()
-                try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(estimatedDate: .some(est)))
+                try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(estimatedDate: .some(est), expectedSourceVersion: remote.sourceVersion))
                 await store.refreshRemote()
             } else {
                 throw TransferError.unavailable
@@ -234,7 +234,8 @@ struct SingleDateEditorSheet: View {
 struct TagPickerSheet: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    let mediaIDs: [Int]
+    let targets: [RemotePhoto]
+    private var mediaIDs: [Int] { targets.map(\.id) }
     @State var selectedPaths: Set<String>
     let onChanged: (Set<String>) -> Void
 
@@ -297,7 +298,9 @@ struct TagPickerSheet: View {
         loading = true
         defer { loading = false }
         do {
-            allTags = try await api.fetchTags()
+            let fresh = try await api.fetchTags()
+            guard api.matchesAccess(store.api) else { return }
+            allTags = fresh
             issue = nil
         } catch {
             issue = error.localizedDescription
@@ -312,7 +315,10 @@ struct TagPickerSheet: View {
         issue = nil
         defer { busy = false }
         do {
-            try await api.batchTag(mediaIDs, tagPath: clean, remove: false)
+            let pages = try await api.checkMetadataTargets(targets)
+            guard api.matchesAccess(store.api) else { return }
+            try await api.batchTag(mediaIDs, tagPath: clean, remove: false, expectedEditPages: pages)
+            guard api.matchesAccess(store.api) else { return }
             selectedPaths.insert(clean)
             newTagText = ""
             onChanged(selectedPaths)
@@ -329,7 +335,10 @@ struct TagPickerSheet: View {
         issue = nil
         defer { busy = false }
         do {
-            try await api.batchTag(mediaIDs, tagPath: path, remove: currentlyActive)
+            let pages = try await api.checkMetadataTargets(targets)
+            guard api.matchesAccess(store.api) else { return }
+            try await api.batchTag(mediaIDs, tagPath: path, remove: currentlyActive, expectedEditPages: pages)
+            guard api.matchesAccess(store.api) else { return }
             if currentlyActive { selectedPaths.remove(path) } else { selectedPaths.insert(path) }
             onChanged(selectedPaths)
             allTags = (try? await api.fetchTags()) ?? allTags
@@ -506,7 +515,7 @@ struct BatchDateSheet: View {
                     request = BatchDatePayload(mediaIds: ids, mode: "keep", estimatedDate: .some(estimate))
                 }
                 request.expectedEditPages = try await api.checkMetadataTargets(remote)
-                guard api.session == store.api?.session && !store.offline else { throw GalleryError.expired }
+                guard api.matchesAccess(store.api) && !store.offline else { throw GalleryError.expired }
                 // A lost reply to an offset request must never trigger an automatic second offset.
                 submitted = true
                 try await api.batchDate(request)
@@ -631,7 +640,7 @@ struct BatchTagAndRateSheet: View {
         defer { busy = false }
         do {
             let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
-            guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
+            guard api.matchesAccess(store.api), !store.offline else { throw GalleryError.expired }
             try await api.batchRate(remoteIDs, rating: rating, expectedEditPages: pages)
             await store.refreshRemote()
             onDone("已为 \(remoteIDs.count) 项设置 \(rating) 星评分")
@@ -649,7 +658,7 @@ struct BatchTagAndRateSheet: View {
         defer { busy = false }
         do {
             let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
-            guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
+            guard api.matchesAccess(store.api), !store.offline else { throw GalleryError.expired }
             try await api.batchTag(remoteIDs, tagPath: clean, remove: remove, expectedEditPages: pages)
             await store.refreshRemote()
             newTag = ""
@@ -667,6 +676,7 @@ struct TagsManagerView: View {
     @State private var tags = [MediaTag]()
     @State private var loading = true
     @State private var newPath = ""
+    @State private var deleting: MediaTag?
     @State private var renaming: MediaTag?
     @State private var renameText = ""
     @State private var busy = false
@@ -708,7 +718,7 @@ struct TagsManagerView: View {
                             }
                         }
                         .swipeActions(edge: .trailing) {
-                            Button("删除", role: .destructive) { Task { await delete(tag) } }
+                            Button("删除", role: .destructive) { deleting = tag }
                             Button("重命名") {
                                 renaming = tag
                                 renameText = tag.path
@@ -719,6 +729,9 @@ struct TagsManagerView: View {
             }
         }
         .navigationTitle("NAS 标签管理")
+        .confirmationDialog("删除标签？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { tag in
+            Button("删除「\(tag.path)」", role: .destructive) { Task { await delete(tag) } }
+        } message: { _ in Text("将从关联照片上移除此标签。") }
         .refreshable { await load() }
         .task { await load() }
         .alert("重命名标签", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -736,7 +749,10 @@ struct TagsManagerView: View {
         guard let api = store.api, !store.offline else { loading = false; return }
         loading = true; issue = nil
         defer { loading = false }
-        do { tags = try await api.fetchTags() }
+        do {
+            let fresh = try await api.fetchTags()
+            if api.matchesAccess(store.api) { tags = fresh }
+        }
         catch { issue = error.localizedDescription; await store.handle(error, scope: api.session.scope) }
     }
 
@@ -746,7 +762,9 @@ struct TagsManagerView: View {
         busy = true; issue = nil
         defer { busy = false }
         do {
-            tags = try await api.createTag(path: clean)
+            let fresh = try await api.createTag(path: clean)
+            guard api.matchesAccess(store.api) else { return }
+            tags = fresh
             newPath = ""
         } catch {
             issue = error.localizedDescription
@@ -760,7 +778,9 @@ struct TagsManagerView: View {
         busy = true; issue = nil
         defer { busy = false; renaming = nil }
         do {
-            tags = try await api.updateTag(id: tag.id, path: clean)
+            let fresh = try await api.updateTag(id: tag.id, path: clean)
+            guard api.matchesAccess(store.api) else { return }
+            tags = fresh
         } catch {
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
@@ -772,7 +792,9 @@ struct TagsManagerView: View {
         busy = true; issue = nil
         defer { busy = false }
         do {
-            tags = try await api.deleteTag(id: tag.id)
+            let fresh = try await api.deleteTag(id: tag.id)
+            guard api.matchesAccess(store.api) else { return }
+            tags = fresh
         } catch {
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)

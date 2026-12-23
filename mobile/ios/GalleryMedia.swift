@@ -85,7 +85,7 @@ final class LargePreviewPool {
     }
 
     func picture(_ photo: RemotePhoto, api: GalleryAPI) async throws -> UIImage {
-        let key = "\(api.session.scope)-\(photo.id)-\(photo.revision)"
+        let key = "\(api.session.scope)-\(api.unlockEpoch)-\(photo.id)-\(photo.revision)"
         if let image = images.object(forKey: key as NSString) { return image }
         if let job = jobs[key] { return try await job.1.value }
         while order.count >= 5 { jobs.removeValue(forKey: order.removeFirst())?.1.cancel() }
@@ -141,6 +141,7 @@ final class ThumbnailBatchCoalescer {
     }
 
     func fetch(_ photo: RemotePhoto, store: GalleryStore, api: GalleryAPI) async throws -> UIImage {
+        guard api.matchesAccess(store.api) else { throw CancellationError() }
         let scope = api.session.scope
         let memKey = ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope)
         if let cached = ThumbnailMemoryCache.shared.image(for: memKey) {
@@ -167,6 +168,7 @@ final class ThumbnailBatchCoalescer {
                 } else if flushTasks[scope] == nil {
                     flushTasks[scope] = Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(18))
+                        guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                         self.flushTasks[scope] = nil
                         await self.flush(scope: scope, store: store, api: api)
                     }
@@ -189,18 +191,18 @@ final class ThumbnailBatchCoalescer {
         guard !needed.isEmpty else { return }
         if unsupportedScopes.contains(scope) {
             for photo in needed.prefix(8) {
-                guard !Task.isCancelled, store.visibleScope == scope else { return }
+                guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                 _ = try? await fetchSingle(photo, store: store, api: api)
             }
             return
         }
         do {
             let batch = try await api.thumbnailBatch(needed.map(\.id))
-            guard !Task.isCancelled, store.visibleScope == scope else { return }
+            guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
             let cache = store.cache
             for photo in needed {
                 guard let entry = batch.items[photo.id], entry.status == "ok", let blob = entry.data else { continue }
-                if let decoded = await ThumbnailMemoryCache.decode(blob), store.visibleScope == scope {
+                if let decoded = await ThumbnailMemoryCache.decode(blob), api.matchesAccess(store.api) {
                     ThumbnailMemoryCache.shared.insert(
                         decoded, for: ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope))
                     if batch.persistAllowed && store.cacheEnabled, let cache {
@@ -228,7 +230,7 @@ final class ThumbnailBatchCoalescer {
     }
 
     private func flush(scope: UUID, store: GalleryStore, api: GalleryAPI) async {
-        guard let all = pendingByScope[scope], !all.isEmpty else { return }
+        guard api.matchesAccess(store.api), let all = pendingByScope[scope], !all.isEmpty else { return }
         let sliceKeys = Array(all.keys.prefix(48))
         var batchReqs = [Int: PendingRequest]()
         for id in sliceKeys {
@@ -239,13 +241,14 @@ final class ThumbnailBatchCoalescer {
         if let remaining = pendingByScope[scope], !remaining.isEmpty, flushTasks[scope] == nil {
             flushTasks[scope] = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(10))
+                guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                 self.flushTasks[scope] = nil
                 await self.flush(scope: scope, store: store, api: api)
             }
         }
         do {
             let result = try await api.thumbnailBatch(sliceKeys)
-            guard store.visibleScope == scope else {
+            guard api.matchesAccess(store.api) else {
                 for req in batchReqs.values {
                     for w in req.waiters { w.continuation.resume(throwing: GalleryError.expired) }
                 }
@@ -260,7 +263,7 @@ final class ThumbnailBatchCoalescer {
                 switch entry.status {
                 case "ok":
                     if let blob = entry.data, let decoded = await ThumbnailMemoryCache.decode(blob) {
-                        guard store.visibleScope == scope else {
+                        guard api.matchesAccess(store.api) else {
                             for w in req.waiters { w.continuation.resume(throwing: GalleryError.expired) }
                             continue
                         }
@@ -302,15 +305,17 @@ final class ThumbnailBatchCoalescer {
     }
 
     private func fetchSingle(_ photo: RemotePhoto, store: GalleryStore, api: GalleryAPI) async throws -> UIImage {
+        guard api.matchesAccess(store.api) else { throw CancellationError() }
         let scope = api.session.scope
         let (data, persistAllowed) = try await api.thumbnailData(photo, large: false)
-        guard store.visibleScope == scope else { throw GalleryError.expired }
+        guard api.matchesAccess(store.api) else { throw GalleryError.expired }
         guard let picture = await ThumbnailMemoryCache.decode(data) else { throw GalleryError.invalid }
-        guard store.visibleScope == scope else { throw GalleryError.expired }
+        guard api.matchesAccess(store.api) else { throw GalleryError.expired }
         ThumbnailMemoryCache.shared.insert(picture, for: ThumbnailMemoryCache.shared.remoteSmallKey(photo: photo, scope: scope))
         if persistAllowed && store.cacheEnabled, let cache = store.cache {
             await cache.store(data, key: photo.revision)
         }
+        guard api.matchesAccess(store.api) else { throw CancellationError() }
         return picture
     }
 }
@@ -547,7 +552,7 @@ struct GalleryImage: View {
                             return ui.preparingForDisplay() ?? ui
                         }
                 }.value
-                guard !Task.isCancelled, store.visibleScope == api.session.scope else { return }
+                guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                 if let result {
                     image = result
                     if !large { ThumbnailMemoryCache.shared.insert(result, for: memKey) }
@@ -557,27 +562,27 @@ struct GalleryImage: View {
         }
         let key = photo.revision
         if image == nil, let data = await cache.read(key), !Task.isCancelled,
-           let decoded = await ThumbnailMemoryCache.decode(data), !Task.isCancelled {
+           let decoded = await ThumbnailMemoryCache.decode(data), !Task.isCancelled, api.matchesAccess(store.api) {
             image = decoded
             if !large { ThumbnailMemoryCache.shared.insert(decoded, for: memKey) }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
         guard !store.offline, image == nil || large else { failed = image == nil; return }
         do {
             if large {
                 let picture = try await LargePreviewPool.shared.picture(photo, api: api)
-                guard !Task.isCancelled, store.visibleScope == api.session.scope, store.api?.unlockCookie == api.unlockCookie else { return }
+                guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                 image = picture
             } else if !cover {
                 let picture = try await ThumbnailBatchCoalescer.shared.fetch(photo, store: store, api: api)
-                guard !Task.isCancelled, store.api?.session.scope == api.session.scope else { return }
+                guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                 image = picture
                 ThumbnailMemoryCache.shared.insert(picture, for: memKey)
             } else {
                 let (data, persistAllowed) = try await api.thumbnailData(photo, large: large)
-                guard !Task.isCancelled, store.api?.session.scope == api.session.scope,
+                guard !Task.isCancelled, api.matchesAccess(store.api),
                       let picture = await ThumbnailMemoryCache.decode(data),
-                      !Task.isCancelled, store.api?.session.scope == api.session.scope else {
+                      !Task.isCancelled, api.matchesAccess(store.api) else {
                     failed = image == nil
                     return
                 }
@@ -588,6 +593,7 @@ struct GalleryImage: View {
                 }
             }
         } catch {
+            guard api.matchesAccess(store.api) else { return }
             if case GalleryError.access = error { image = nil }
             failed = image == nil
             await store.handle(error, scope: api.session.scope)
@@ -597,7 +603,8 @@ struct GalleryImage: View {
 
 func mediaDirectory() throws -> URL {
     let directory = FileManager.default.temporaryDirectory.appending(path: "lumina-gallery-" + UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                            attributes: [.protectionKey: FileProtectionType.complete])
     return directory
 }
 
@@ -1279,14 +1286,14 @@ struct GalleryViewer: View {
     private func copyPicture() {
         guard !copying else { return }
         copying = true
-        let item = current, scope = store.visibleScope
+        let item = current, scope = store.visibleScope, access = store.api
         Task {
             defer { copying = false }
             do {
                 let input = try await PictureSource.read(item, store: store, original: false)
                 let edit = Adjustments.read(Adjustments.key(item, scope))
                 let output = try await PictureRenderer.shared.render(input, edit: edit)
-                guard store.visibleScope == scope, item.id == current.id else { return }
+                guard store.visibleScope == scope, access?.matchesAccess(store.api) != false, item.id == current.id else { return }
                 UIPasteboard.general.image = output
                 queued = "已复制当前图片"
             } catch { notice = error.localizedDescription }
@@ -1296,7 +1303,9 @@ struct GalleryViewer: View {
     private func quickRate(_ mediaID: Int, value: Int) async {
         guard let api = store.api, !store.offline else { return }
         do {
-            try await api.updateMetadata(mediaID, patch: MediaMetadataPatch(rating: value))
+            guard let remote = current.remote, remote.id == mediaID else { return }
+            try await api.updateMetadata(mediaID, patch: MediaMetadataPatch(rating: value, expectedSourceVersion: remote.sourceVersion))
+            guard api.matchesAccess(store.api) else { return }
             queued = value == 0 ? "已清除评分" : "已评 \(value) 星"
         } catch {
             notice = error.localizedDescription
@@ -1633,7 +1642,7 @@ struct PhotoDetails: View {
         }
         .sheet(isPresented: $editingTags) {
             if let remote = item.remote {
-                TagPickerSheet(mediaIDs: [remote.id], selectedPaths: Set((detail.tags ?? []).map(\.path))) { _ in
+                TagPickerSheet(targets: [remote], selectedPaths: Set((detail.tags ?? []).map(\.path))) { _ in
                     metaRefresh += 1
                 }
             }
@@ -1734,7 +1743,8 @@ struct PhotoDetails: View {
         metaNotice = nil
         defer { savingMeta = false }
         do {
-            try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(rating: value))
+            try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(rating: value, expectedSourceVersion: remote.sourceVersion))
+            guard api.matchesAccess(store.api) else { return }
             detail.rating = value
         } catch {
             metaNotice = error.localizedDescription
@@ -1748,7 +1758,8 @@ struct PhotoDetails: View {
         defer { savingMeta = false }
         do {
             let trimmed = value.isEmpty ? nil : value
-            try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(notes: .some(trimmed)))
+            try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(notes: .some(trimmed), expectedSourceVersion: remote.sourceVersion))
+            guard api.matchesAccess(store.api) else { return "相册会话已变化。" }
             detail.notes = trimmed
             return nil
         } catch {

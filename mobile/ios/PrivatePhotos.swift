@@ -587,7 +587,10 @@ struct QuickVaultImportSheet: View {
     let items: [GalleryItem]
     let onDone: (String) -> Void
 
-    @AppStorage("private.space") private var space = ""
+    @AppStorage("private.spaces") private var savedSpaces = ""
+    @State private var space = ""
+    @State private var operation: Task<Void, Never>?
+    private var spaces: [String] { savedSpaces.split(separator: "|").compactMap { UUID(uuidString: String($0))?.uuidString } }
     @State private var key: SymmetricKey?
     @State private var albums = [VaultAlbum]()
     @State private var selectedAlbumID: URL?
@@ -601,8 +604,14 @@ struct QuickVaultImportSheet: View {
             Form {
                 if key == nil {
                     Section {
+                        if !spaces.isEmpty {
+                            Picker("私密空间", selection: $space) {
+                                Text("原有空间").tag("")
+                                ForEach(spaces.indices, id: \.self) { i in Text("恢复空间 \(i + 1)").tag(spaces[i]) }
+                            }.disabled(authenticating)
+                        }
                         Button("使用面容 / 触控 ID 解锁私密相册", systemImage: "faceid") {
-                            Task { await unlock() }
+                            operation = Task { await unlock() }
                         }
                         .galleryPrimaryAction()
                         .disabled(authenticating)
@@ -621,7 +630,7 @@ struct QuickVaultImportSheet: View {
                                          value: Double(doneCount), total: Double(max(1, items.count)))
                         } else {
                             Button("加密导入 \(items.count) 项", systemImage: "lock.fill") {
-                                Task { await runImport() }
+                                operation = Task { await runImport() }
                             }
                             .galleryPrimaryAction()
                             .disabled(selectedAlbumID == nil || items.isEmpty)
@@ -639,9 +648,10 @@ struct QuickVaultImportSheet: View {
             .interactiveDismissDisabled(importing)
             .privacySensitive()
             .onChange(of: scene) { _, phase in
-                if phase == .background { key = nil; albums = []; dismiss() }
+                if phase == .background { operation?.cancel(); key = nil; albums = []; dismiss() }
             }
-            .task { await unlock() }
+            .onDisappear { operation?.cancel(); key = nil; albums = [] }
+            .task { if spaces.isEmpty { await unlock() } }
         }
     }
 
@@ -657,7 +667,7 @@ struct QuickVaultImportSheet: View {
             let catalog = try await Task.detached(priority: .userInitiated) {
                 try VaultAlbum.catalog(in: dir, key: sym)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, scene != .background else { return }
             key = sym
             albums = catalog.albums
             selectedAlbumID = catalog.albums.first?.id
@@ -668,6 +678,7 @@ struct QuickVaultImportSheet: View {
 
     private func runImport() async {
         guard let key, let target = albums.first(where: { $0.id == selectedAlbumID }), !importing else { return }
+        let access = store.api
         importing = true
         doneCount = 0
         issue = nil
@@ -702,11 +713,14 @@ struct QuickVaultImportSheet: View {
                 } else {
                     throw TransferError.unavailable
                 }
+                try Task.checkCancellation()
+                guard scene == .active, access?.matchesAccess(store.api) != false else { throw CancellationError() }
                 let lease = try VaultLease(ext: sourceURL.pathExtension.isEmpty ? (isMovie ? "mov" : "photo") : sourceURL.pathExtension, source: sourceURL)
                 defer { lease.close() }
                 try await Task.detached(priority: .userInitiated) {
                     try VaultArchive.add(file: lease.url, movie: isMovie, to: target, key: key)
                 }.value
+                try Task.checkCancellation()
                 imported += 1
                 doneCount = imported
             }

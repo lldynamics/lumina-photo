@@ -183,6 +183,17 @@ struct PhotoDrag: ViewModifier {
 }
 
 private actor VisualDistance {
+    func candidates(in photos: [LocalPhoto], excluding source: String) -> [String] {
+        photos.compactMap { $0.video || $0.id == source ? nil : $0.id }
+    }
+
+    func distance(id: String, target: [Double]) async -> Double? {
+        guard !Task.isCancelled,
+              let image = await PhoneMedia.image(id: id, large: false, cover: false, smallSize: 64),
+              !Task.isCancelled, let profile = try? signature(image) else { return nil }
+        return zip(target, profile).reduce(0.0) { $0 + abs($1.0 - $1.1) }
+    }
+
     func signature(_ image: UIImage) throws -> [Double] {
         guard let cg = image.cgImage else { throw GalleryError.invalid }
         var rgba = [UInt8](repeating: 0, count: 8 * 8 * 4)
@@ -230,30 +241,45 @@ struct SimilarBrowser: View {
                     if nas || reference.local == nil {
                         guard let remote = reference.remote, let api = store.api else { throw GalleryError.unavailable(503) }
                         let result: Discovery.Results = try await api.get("ai/similar-visual/\(remote.id)", ["limit": "48"])
+                        guard api.matchesAccess(store.api) else { return }
                         let photos = result.items.map(\.media).filter { $0.id != remote.id }
                         try Task.checkCancellation()
                         link = AlbumLink(
                             id: "similar-nas", title: "NAS 视觉相似", count: photos.count, symbol: "photo", preview: photos)
                     } else {
                         guard let id = reference.local?.id,
-                            let image = await PhoneMedia.image(id: id, large: false, cover: false)
+                            let image = await PhoneMedia.image(id: id, large: false, cover: false, smallSize: 64)
                         else { throw TransferError.unavailable }
                         let engine = VisualDistance()
                         let target = try await engine.signature(image)
-                        var matches = [(Double, String)]()
-                        let candidates = store.local.filter { !$0.video && $0.id != id }
-                        for (i, photo) in candidates.enumerated() {
-                            try Task.checkCancellation()
-                            if i % 20 == 0 { progress = "正在比较构图和色彩 · \(i) / \(candidates.count)" }
-                            guard let thumb = await PhoneMedia.image(id: photo.id, large: false, cover: false),
-                                let profile = try? await engine.signature(thumb)
-                            else { continue }
-                            let distance = zip(target, profile).reduce(0.0) { $0 + abs($1.0 - $1.1) }
-                            if distance < 192 * 64 { matches.append((distance, "p:" + photo.id)) }
-                            if matches.count > 96 { matches = Array(matches.sorted { $0.0 < $1.0 }.prefix(48)) }
+                        let precedes: ((Double, String), (Double, String)) -> Bool = {
+                            $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0
                         }
+                        var matches = [(Double, String)]()
+                        let generation = store.localGeneration
+                        let candidates = await engine.candidates(in: store.local, excluding: id)
+                        // Bound requests and memory even for a six-figure library. No network or persistent image cache.
+                        for start in stride(from: 0, to: candidates.count, by: 4) {
+                            try Task.checkCancellation()
+                            guard store.localGeneration == generation else { throw TransferError.unavailable }
+                            if start % 20 == 0 { progress = "正在比较构图和色彩 · \(start) / \(candidates.count)" }
+                            await withTaskGroup(of: (Double, String)?.self) { group in
+                                for photo in candidates[start..<min(start + 4, candidates.count)] {
+                                    group.addTask {
+                                        guard let distance = await engine.distance(id: photo, target: target),
+                                              distance < 192 * 64 else { return nil }
+                                        return (distance, "p:" + photo)
+                                    }
+                                }
+                                for await match in group {
+                                    if let match { matches.append(match) }
+                                }
+                            }
+                            if matches.count > 96 { matches = Array(matches.sorted(by: precedes).prefix(48)) }
+                        }
+                        guard store.localGeneration == generation else { throw TransferError.unavailable }
                         try Task.checkCancellation()
-                        let ids = Set(matches.sorted { $0.0 < $1.0 }.prefix(48).map(\.1))
+                        let ids = Set(matches.sorted(by: precedes).prefix(48).map(\.1))
                         link = AlbumLink(
                             id: "similar-phone", title: "构图与色彩相近", count: ids.count, symbol: "photo", members: ids)
                     }

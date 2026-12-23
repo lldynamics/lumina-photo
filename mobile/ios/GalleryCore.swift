@@ -355,25 +355,6 @@ struct TriageDeck: Sendable {
     }
 }
 
-struct GallerySection: Identifiable, Sendable {
-    let id: Date
-    let items: [GalleryItem]
-    let offset: Int
-    static func sections(_ items: [GalleryItem]) -> [Self] {
-        var result = [Self]()
-        let calendar = Calendar.current
-        var start = 0
-        while start < items.count {
-            let day = calendar.startOfDay(for: items[start].date)
-            var end = start + 1
-            while end < items.count && calendar.isDate(items[end].date, inSameDayAs: day) { end += 1 }
-            result.append(Self(id: day, items: Array(items[start..<end]), offset: start))
-            start = end
-        }
-        return result
-    }
-}
-
 enum GalleryError: LocalizedError {
     case address, login, expired, unavailable(Int), invalid, mismatch, access, emptyCollection
     case credentials, incompleteSession, loginRejected(UUID, Date), differentAccount, noExtension

@@ -269,7 +269,7 @@ private struct SavedGrid: View {
             get: { selectedIndex.map(PagerLaunch.init) },
             set: { if $0 == nil { selectedIndex = nil } }
         )) { launch in
-            SavedAlbumPager(album: album, startIndex: launch.id) {
+            SavedAlbumPager(album: album, startIndex: launch.id, expires: expires) {
                 selectedIndex = nil
             }
         }
@@ -277,14 +277,17 @@ private struct SavedGrid: View {
 }
 
 private struct SavedAlbumPager: View {
+    @Environment(\.scenePhase) private var scene
+    let expires: Date
     let album: SavedAlbum
     let onClose: () -> Void
     @State private var index: Int
     @State private var playingMotion = false
     @State private var chrome = true
 
-    init(album: SavedAlbum, startIndex: Int, onClose: @escaping () -> Void) {
+    init(album: SavedAlbum, startIndex: Int, expires: Date, onClose: @escaping () -> Void) {
         self.album = album
+        self.expires = expires
         self.onClose = onClose
         _index = State(initialValue: max(0, min(album.entries.count - 1, startIndex)))
     }
@@ -313,6 +316,12 @@ private struct SavedAlbumPager: View {
                 .tabViewStyle(.page(indexDisplayMode: .never))
             }
             .onChange(of: index) { _, _ in playingMotion = false }
+            .task(id: expires) {
+                do { try await Task.sleep(for: .seconds(max(0, expires.timeIntervalSinceNow))) }
+                catch { return }
+                onClose()
+            }
+            .onChange(of: scene) { _, state in if state == .active && Date() >= expires { onClose() } }
             .navigationTitle("\(index + 1) / \(album.entries.count)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(chrome ? .visible : .hidden, for: .navigationBar)

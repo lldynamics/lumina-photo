@@ -200,7 +200,7 @@ struct MoviePage: View {
                 engine.pause()
                 source?.stop()
                 if player === engine {
-                    remember(engine, key: resumeKey, track: store.visibleScope == api?.session.scope)
+                    remember(engine, key: resumeKey, track: store.visibleScope == api?.session.scope && api?.matchesAccess(store.api) != false)
                     player = nil
                     loader = nil
                 }
@@ -245,13 +245,13 @@ struct MoviePage: View {
                     throw TransferError.unavailable
                 }
                 try Task.checkCancellation()
-                guard store.visibleScope == api?.session.scope else { throw GalleryError.expired }
+                guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false else { throw GalleryError.expired }
                 engine.replaceCurrentItem(with: input)
                 player = engine
                 loader = source
                 let position = UserDefaults.standard.object(forKey: resumeKey) as? Double ??
                     UserDefaults.standard.double(forKey: legacyKey)
-                if !motion, position > 2 { await engine.seek(to: CMTime(seconds: position, preferredTimescale: 600)) }
+                if !motion, api?.unlockCookie == nil, position > 2 { await engine.seek(to: CMTime(seconds: position, preferredTimescale: 600)) }
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
                 engine.defaultRate = speed
                 engine.playImmediately(atRate: speed)
@@ -259,7 +259,7 @@ struct MoviePage: View {
                     try await Task.sleep(for: .seconds(1))
                     if input.status == .failed { throw input.error ?? TransferError.unavailable }
                     let checkpoint = Date().timeIntervalSince(lastCheckpoint) >= 20
-                    remember(engine, key: resumeKey, track: checkpoint && store.visibleScope == api?.session.scope)
+                    remember(engine, key: resumeKey, track: checkpoint && store.visibleScope == api?.session.scope && api?.matchesAccess(store.api) != false)
                     if checkpoint { lastCheckpoint = Date() }
                 }
             } catch {
@@ -274,7 +274,7 @@ struct MoviePage: View {
 
     private func remember(_ engine: AVPlayer, key: String, track: Bool = true) {
         let time = engine.currentTime().seconds
-        guard !motion, time.isFinite, time > 1 else { return }
+        guard track, !store.hasUnlockedFolders, !motion, time.isFinite, time > 1 else { return }
         let duration = engine.currentItem?.duration.seconds ?? .nan
         let position = duration.isFinite && time >= duration - 2 ? 0 : time
         if UserDefaults.standard.double(forKey: key) != position {

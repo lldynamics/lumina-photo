@@ -228,7 +228,7 @@ enum PlusFixtures {
         let source = root.appending(path: "device-a"), target = root.appending(path: "device-b")
         let old = SymmetricKey(size: .bits256), new = SymmetricKey(size: .bits256)
         let album = try VaultAlbum.create("Private-234", in: source, key: old)
-        let first = try VaultAlbum.albums(in: source, key: old)
+        let first = try VaultAlbum.catalog(in: source, key: old).albums
         precondition(first.count == 2 && first[1].name == "Private-234")
         let name = try Data(contentsOf: album.folder.appending(path: "album"))
         precondition(name.range(of: Data("Private-234".utf8)) == nil)
@@ -268,7 +268,7 @@ enum PlusFixtures {
         precondition(healthy.albums == first && healthy.unreadable == 1)
         let readable = try VaultArchive.image(album.folder.appending(path: "old.sealed"), key: old)
         precondition(readable == photo)
-        do { _ = try VaultAlbum.albums(in: source, key: new); preconditionFailure("accepted wrong key") }
+        do { _ = try VaultAlbum.catalog(in: source, key: new); preconditionFailure("accepted wrong key") }
         catch VaultFailure.catalog {}
         do { _ = try VaultArchive.restore(archive, code: code, into: source, key: new); preconditionFailure("mixed vault keys") }
         catch VaultFailure.catalog {}
@@ -279,9 +279,9 @@ enum PlusFixtures {
         let defaultRoot = root.appending(path: "default")
         try VaultAlbum.prepare(defaultRoot)
         try still.write(to: defaultRoot.appending(path: "photo.sealed"))
-        do { _ = try VaultAlbum.albums(in: defaultRoot, key: new); preconditionFailure("accepted wrong default key") }
+        do { _ = try VaultAlbum.catalog(in: defaultRoot, key: new); preconditionFailure("accepted wrong default key") }
         catch VaultFailure.catalog {}
-        let defaultsOnly = try VaultAlbum.albums(in: defaultRoot, key: old)
+        let defaultsOnly = try VaultAlbum.catalog(in: defaultRoot, key: old).albums
         precondition(defaultsOnly.count == 1)
         print("Damaged album isolated, healthy contents readable, wrong keys refused and damaged directory retained")
         let bytes = try Data(contentsOf: archive)
@@ -293,7 +293,7 @@ enum PlusFixtures {
             catch {}
             do { _ = try VaultArchive.restore(corrupted, code: value, into: target, key: new); preconditionFailure("accepted bad backup") }
             catch {}
-            let recovered = try VaultAlbum.albums(in: target, key: new)
+            let recovered = try VaultAlbum.catalog(in: target, key: new).albums
             precondition(recovered.count == 1)
             if FileManager.default.fileExists(atPath: target.path) {
                 let contents = try FileManager.default.contentsOfDirectory(atPath: target.path)

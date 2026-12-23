@@ -1,4 +1,31 @@
 import CoreSpotlight
+import UIKit
+
+@MainActor
+private final class PrivacyCurtain: UIView {
+    static func set(_ covered: Bool, scene: UIWindowScene) {
+        for window in scene.windows {
+            let existing = window.subviews.first { $0 is PrivacyCurtain }
+            if !covered { existing?.removeFromSuperview(); continue }
+            guard existing == nil, !window.isHidden else { continue }
+            let cover = PrivacyCurtain(frame: window.bounds)
+            cover.backgroundColor = .systemBackground
+            cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            window.addSubview(cover)
+        }
+    }
+}
+
+extension View {
+    func protectAppSnapshot() -> some View {
+        onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { event in
+            if let scene = event.object as? UIWindowScene { PrivacyCurtain.set(true, scene: scene) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { event in
+            if let scene = event.object as? UIWindowScene { PrivacyCurtain.set(false, scene: scene) }
+        }
+    }
+}
 import SwiftUI
 import Photos
 
@@ -168,6 +195,12 @@ struct GalleryRoot: View {
             }
         }
         .modifier(WidgetNavigation(store: store, enabled: widgets, version: widgetVersion))
+        .id(store.relockID)
+        .protectAppSnapshot()
+        .onChange(of: store.relockID) { _, _ in spotlightAlbum = nil; albumID = nil }
+        .onChange(of: scene) { _, phase in
+            if phase == .background { store.backgroundPrivacyLock() }
+        }
         .environment(store)
         .modifier(GalleryTint())
         #if targetEnvironment(simulator)
@@ -235,9 +268,6 @@ struct GalleryRoot: View {
                 await store.resumeLocal(work: work, scope: scope)
                 await remote
             } else if scene == .background {
-                if store.hasUnlockedFolders {
-                    Task { await store.lockAllPrivacyFolders() }
-                }
                 store.downloads.enterBackground()
                 TransferAutomation.shared.schedule()
             }

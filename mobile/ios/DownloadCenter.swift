@@ -38,6 +38,7 @@ private enum DownloadJournal {
     private var online = false
     private var wireless = false
     private var runner: Task<Void, Never>?
+    private var activityUpdate: Task<Void, Never>?
     private var current: UUID?
     private var token = UUID()
     private var background: UIBackgroundTaskIdentifier = .invalid
@@ -69,11 +70,18 @@ private enum DownloadJournal {
         guard let next = store.visibleScope else { return }
         if next == scope { owner = store; reconcile(); return }
         if scope != nil { reset() }
+        issue = nil
         do { jobs = try DownloadJournal.restore(next) }
-        catch { issue = "无法读取下载任务，请检查设备存储。"; return }
+        catch is DecodingError {
+            let queue = DownloadJournal.file(next, "queue")
+            do {
+                try FileManager.default.moveItem(at: queue, to: DownloadJournal.file(next, "damaged-" + UUID().uuidString))
+                jobs = []
+                issue = "原下载队列无法解码，已隔离保留。可重新添加任务。"
+            } catch { issue = "无法保留损坏的下载队列，请检查存储。"; return }
+        } catch { issue = "无法读取下载任务，请检查设备存储。"; return }
         owner = store
         scope = next
-        issue = nil
         let network = NWPathMonitor()
         network.pathUpdateHandler = { [weak self] path in
             let ready = path.status == .satisfied
@@ -126,7 +134,11 @@ private enum DownloadJournal {
             running = false
         }
         let foreground = UIApplication.shared.applicationState == .active
-        Task.detached {
+        let previous = activityUpdate
+        previous?.cancel()
+        activityUpdate = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
             let content = ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 300))
             if !running {
                 for activity in Activity<DownloadActivity>.activities {
@@ -153,6 +165,7 @@ private enum DownloadJournal {
     func hasAlbum(_ id: String) -> Bool { jobs.contains { $0.source == id && $0.phase != .finished } }
 
     func add(_ link: AlbumLink) {
+        guard owner?.hasUnlockedFolders == false else { issue = "请先锁定隐私文件夹再创建离线任务。"; return }
         guard !link.locked, !hasAlbum(link.id), scope != nil else { return }
         jobs.append(DownloadJob(id: UUID(), title: link.title, source: link.id, filter: link.filter, total: link.count, bytes: 0))
         snapshot()
@@ -161,7 +174,7 @@ private enum DownloadJournal {
 
     func add(_ pack: TravelPack) throws {
         let link = pack.link
-        guard pack.canRepair, !link.locked, let approval = pack.approval, approval.scope == scope,
+        guard owner?.hasUnlockedFolders == false, pack.canRepair, !link.locked, let approval = pack.approval, approval.scope == scope,
               approval.filter == link.filter, approval.source == link.id, !hasAlbum(link.id) else { throw TravelFailure.changed }
         let job = DownloadJob(id: UUID(), title: link.title, source: link.id, filter: link.filter,
                               total: pack.count, bytes: pack.bytes, approval: approval)
@@ -172,16 +185,16 @@ private enum DownloadJournal {
     }
 
     func add(_ photos: [RemotePhoto]) async throws {
-        guard let scope, !photos.isEmpty else { throw GalleryError.access }
+        guard let scope, let access = owner?.api, access.unlockCookie == nil, !photos.isEmpty else { throw GalleryError.access }
         let permission = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard permission == .authorized || permission == .limited else { throw TransferError.permission }
-        guard self.scope == scope, owner?.visibleScope == scope else { throw GalleryError.expired }
+        guard self.scope == scope, access.matchesAccess(owner?.api) else { throw GalleryError.expired }
         let id = UUID()
         let size = try await Task.detached {
             try DownloadJournal.store(photos, scope: scope, name: id.uuidString)
             return photos.reduce(Int64(0)) { $0 + max(0, $1.fileSize) }
         }.value
-        guard self.scope == scope, owner?.visibleScope == scope else {
+        guard self.scope == scope, access.matchesAccess(owner?.api) else {
             try? DownloadJournal.remove(scope, id)
             throw GalleryError.expired
         }
@@ -313,6 +326,7 @@ private enum DownloadJournal {
             return
         }
         jobs[index].phase = .running
+        api.unlockCookie = nil
         api.wifiOnly = wifiOnly
         let job = jobs[index]
         let stamp = UUID()

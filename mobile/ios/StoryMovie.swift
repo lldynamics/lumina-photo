@@ -102,6 +102,7 @@ enum StoryMovie {
         throw TransferError.unsupported
       }
       let size = photo.extent
+      guard size.width > 0, size.height > 0, !size.isInfinite else { throw TransferError.unsupported }
       let factor = min(canvas.width / size.width, canvas.height / size.height)
       let tx = canvas.midX - size.midX * factor
       let ty = canvas.midY - size.midY * factor
@@ -397,6 +398,8 @@ struct StoryExportPage: View {
           let access = file.startAccessingSecurityScopedResource()
           defer { if access { file.stopAccessingSecurityScopedResource() } }
           try Task.checkCancellation()
+          let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+          guard info.isRegularFile == true, let bytes = info.fileSize, bytes > 0, bytes <= 100 * 1024 * 1024 else { throw TransferError.unsupported }
           try FileManager.default.copyItem(at: file, to: local)
           try Task.checkCancellation()
           guard let track = try await AVURLAsset(url: local).loadTracks(withMediaType: .audio).first else {
@@ -419,7 +422,7 @@ struct StoryExportPage: View {
     guard !frozen, !slides.isEmpty, !needsAudio else { return }
     exportFailed = false
     let cut = draft
-    let scope = store.visibleScope
+    let scope = store.visibleScope, access = store.api
     let soundtrack = cut.sound == "自选音频" ? musicFile : nil
     progress = "准备照片…"
     issue = nil
@@ -429,7 +432,7 @@ struct StoryExportPage: View {
         let output = try ShareBatch()
         var inputs = [URL]()
         for (i, p) in cut.slides.enumerated() {
-          guard scope == store.visibleScope else { throw GalleryError.expired }
+          guard scope == store.visibleScope, access?.matchesAccess(store.api) != false else { throw GalleryError.expired }
           try Task.checkCancellation()
           progress = "准备照片 \(i+1) / \(slides.count)"
           var image: UIImage?
@@ -441,7 +444,12 @@ struct StoryExportPage: View {
             if let url = try await OfflineFiles.shared.validatedFile(remote, session: api.session) {
               image = UIImage(contentsOfFile: url.path)
             }
-            if image == nil && !store.offline { image = UIImage(data: try await api.thumbnail(remote, large: true)) }
+            if image == nil && !store.offline {
+              let (data, persistAllowed) = try await api.thumbnailData(remote, large: true)
+              guard persistAllowed else { throw GalleryError.access }
+              image = UIImage(data: data)
+            }
+            guard api.unlockCookie == nil, api.matchesAccess(store.api) else { throw GalleryError.access }
           }
           guard let image else { throw TransferError.unavailable }
           let path = output.directory.appending(path: "slide-\(i).jpg")
@@ -455,7 +463,7 @@ struct StoryExportPage: View {
           track: soundtrack?.files.first
         ) { progress = $0 }
         try Task.checkCancellation()
-        guard scope == store.visibleScope else { throw GalleryError.expired }
+        guard scope == store.visibleScope, access?.matchesAccess(store.api) != false else { throw GalleryError.expired }
         output.files = [url]
         batch = output
         player = AVPlayer(url: url)

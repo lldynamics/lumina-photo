@@ -46,10 +46,6 @@ struct VaultAlbum: Identifiable, Sendable, Hashable {
         var unreadable = 0
     }
 
-    static func albums(in root: URL, key: SymmetricKey) throws -> [Self] {
-        try catalog(in: root, key: key).albums
-    }
-
     static func catalog(in root: URL, key: SymmetricKey) throws -> Catalog {
         let primary = Self(folder: root, name: "私密收藏")
         var result = Catalog(albums: [primary])

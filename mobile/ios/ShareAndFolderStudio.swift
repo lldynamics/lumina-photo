@@ -109,6 +109,7 @@ struct CreateShareLinkSheet: View {
         defer { busy = false }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCode = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanCode.isEmpty || cleanCode.unicodeScalars.count >= 4 else { issue = "分享口令至少需要 4 个字符。"; return }
         var payload: CreateSharePayload
         switch target {
         case .selection(let ids, _):
@@ -144,7 +145,10 @@ struct CreateShareLinkSheet: View {
             )
         }
         do {
-            created = try await api.createShare(payload)
+            let result = try await api.createShare(payload)
+            guard api.matchesAccess(store.api) else { return }
+            passcode = ""
+            created = result
         } catch {
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
@@ -224,7 +228,10 @@ struct SharesManagerView: View {
         guard let api = store.api, !store.offline else { loading = false; return }
         loading = true; issue = nil
         defer { loading = false }
-        do { shares = try await api.listShares() }
+        do {
+            let fresh = try await api.listShares()
+            if api.matchesAccess(store.api) { shares = fresh }
+        }
         catch { issue = error.localizedDescription; await store.handle(error, scope: api.session.scope) }
     }
 
@@ -232,6 +239,7 @@ struct SharesManagerView: View {
         guard let api = store.api else { return }
         do {
             try await api.deleteShare(id: share.id)
+            guard api.matchesAccess(store.api) else { return }
             shares.removeAll { $0.id == share.id }
             toast = "已撤销「\(share.title)」"
         } catch {
@@ -293,8 +301,10 @@ struct FolderUnlockSheet: View {
         passcode = ""
         do {
             let result = try await api.unlockFolder(libraryId: libraryId, folderPath: folderPath, passcode: secret)
-            store.applyFolderUnlockCookie(result.unlockCookie)
+            guard store.applyFolderUnlockCookie(result.unlockCookie, from: api) else { return }
+            let applied = store.api
             await store.refreshRemote()
+            guard applied?.matchesAccess(store.api) == true else { return }
             if result.unlocked {
                 onUnlocked()
                 dismiss()
@@ -364,8 +374,8 @@ struct FolderManageSheet: View {
         do {
             if mode == .rename {
                 if let rotatedCookie = try await api.renameFolder(libraryId: libraryId, folderPath: folderPath, newName: clean) {
-                    store.applyFolderUnlockCookie(rotatedCookie.isEmpty ? nil : rotatedCookie)
-                }
+                    guard store.applyFolderUnlockCookie(rotatedCookie.isEmpty ? nil : rotatedCookie, from: api) else { return }
+                } else if !api.matchesAccess(store.api) { return }
             } else {
                 try await api.createFolder(libraryId: libraryId, parentPath: folderPath, name: clean)
             }

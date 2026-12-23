@@ -151,6 +151,7 @@ struct AlbumStudio: View {
                 }
                 var ids = items.compactMap { $0.remote?.id }
                 if let id = original?.filter["albumId"], !merging {
+                    guard let number = Int(id), number > 0, String(number) == id else { throw GalleryError.invalid }
                     _ = try await api.mutate("albums/" + id, ["name": clean], method: "PATCH")
                 } else {
                     if merging, let original {

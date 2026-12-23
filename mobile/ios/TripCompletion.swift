@@ -144,7 +144,10 @@ extension PickShelf {
         do { paths = try FileManager.default.contentsOfDirectory(at: folder(scope), includingPropertiesForKeys: nil) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
         return try paths.filter { $0.pathExtension == "trip" }.compactMap { url in
-            guard let draft = try read(TripDraft.self, at: url) else { return nil }
+            let candidate: TripDraft?
+            do { candidate = try read(TripDraft.self, at: url) }
+            catch is DecodingError { return nil }
+            guard let draft = candidate else { return nil }
             return TripDraft.Summary(id: draft.id, title: draft.title, saved: draft.saved, count: draft.selection.count)
         }.sorted { $0.saved > $1.saved }
     }

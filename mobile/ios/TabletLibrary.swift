@@ -129,7 +129,7 @@ struct GallerySidebar: View {
                     Label("NAS 控制台", systemImage: "server.rack").tag(SideDestination.tool(.serverControl))
                     if store.hasUnlockedFolders {
                         Button("重新锁定隐私目录", systemImage: "lock.fill") {
-                            Task { await store.lockAllPrivacyFolders() }
+                            store.lockAllPrivacyFolders()
                         }
                         .foregroundStyle(.orange)
                     }
@@ -218,7 +218,7 @@ struct GallerySidebar: View {
         return id
     }
     func remove(_ id: UUID) { entries[id] = nil }
-    func dismissRemote(_ scope: UUID) { entries = entries.filter { $0.value.scope != scope } }
+    func dismissRemote(_ scope: UUID) { entries = entries.filter { $0.value.scope != scope || $0.value.item.remote == nil } }
 }
 
 // A full-screen editor also triggers onDisappear. Keep the photo while the scene owns this object.
@@ -280,6 +280,10 @@ struct IndependentPhoto: View {
                 } actions: { Button("关闭窗口") { close() } }
             }
         }.environment(store).environmentObject(TransferAutomation.shared.work)
+            .protectAppSnapshot()
+            .onChange(of: store.relockID) { _, _ in
+                if let id, PhotoWindows.shared.entries[id] == nil { close() }
+            }
             .onChange(of: id, initial: true) { _, value in lifetime.id = value }
             .onChange(of: store.visibleScope) { _, _ in close() }
             .onChange(of: store.status) { _, _ in close() }

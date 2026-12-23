@@ -1,9 +1,11 @@
 import Foundation
 import Observation
+import UIKit
 import Photos
 
 private struct LocalSnapshot: Sendable {
     var photos: [LocalPhoto]
+    var offsets: [String: Int]
     var albums: [AlbumLink]
     var keys: [String: LocalFingerprint]
 
@@ -101,6 +103,7 @@ private struct LocalSnapshot: Sendable {
         }
         let options = UploadModel.mediaFetchOptions(kind: .all, dateRange: .all)
         options.includeAllBurstAssets = true
+        next.offsets = Dictionary(uniqueKeysWithValues: next.photos.enumerated().map { ($0.element.id, $0.offset) })
         next.albums = Self.readAlbums(options)
         return next
     }
@@ -137,7 +140,7 @@ private struct LocalSnapshot: Sendable {
             if batch.count < 512 { break }
             cursor = last.receipt.id
         }
-        return Self(photos: photos, albums: readAlbums(options), keys: keys, assets: assets, rawIDs: rawIDs, rawAssets: rawResult)
+        return Self(photos: photos, offsets: offsets, albums: readAlbums(options), keys: keys, assets: assets, rawIDs: rawIDs, rawAssets: rawResult)
     }
 
     private static func readAlbums(_ options: PHFetchOptions) -> [AlbumLink] {
@@ -213,20 +216,67 @@ final class GalleryStore {
     var familyCovers = [Int: Int]()
     var api: GalleryAPI?
     var hasUnlockedFolders: Bool { api?.unlockCookie?.isEmpty == false }
-    func applyFolderUnlockCookie(_ cookie: String?) {
-        guard var current = api else { return }
-        current.unlockCookie = (cookie?.isEmpty == false) ? cookie : nil
-        api = current
-        invalidateFavorites()
-        ThumbnailMemoryCache.shared.clearAll()
+    private(set) var relockID = UUID()
+    private var remoteAccess: UUID?
+    var canSaveRemote: Bool {
+        guard let api else { return false }
+        return api.unlockCookie == nil && remoteAccess == api.unlockEpoch
     }
-    func lockAllPrivacyFolders() async {
-        guard let current = api, current.unlockCookie?.isEmpty == false else { return }
-        let scope = current.session.scope
-        _ = try? await current.lockFolders()
-        guard visibleScope == scope else { return }
-        applyFolderUnlockCookie(nil)
-        await refreshRemote()
+
+    // A stale request cannot install or clear a different account's grants.
+    @discardableResult
+    func applyFolderUnlockCookie(_ cookie: String?, from source: GalleryAPI) -> Bool {
+        guard source.matchesAccess(api), var current = api else { return false }
+        if cookie?.isEmpty == false && UIApplication.shared.applicationState == .background { return false }
+        let wasUnlocked = hasUnlockedFolders
+        current.rotateUnlock(cookie)
+        api = current
+        version += 1
+        windowRequest += 1
+        loadingRemote = false
+        remoteAccess = nil
+        remote = []; albums = []; folders = []; discovery = Discovery()
+        catalog = nil; addition = nil; more = 0; albumDrop = nil
+        invalidateFavorites()
+        ThumbnailBatchCoalescer.shared.clear(scope: current.session.scope)
+        ThumbnailMemoryCache.shared.clearAll()
+        LargePreviewPool.shared.clear()
+        intelligence.resetRemote(keepingPreference: true)
+        LibrarySpotlight.clearNAS()
+        DailyCards.clearNAS()
+        if wasUnlocked {
+            relockID = UUID()
+            PhotoWindows.shared.dismissRemote(current.session.scope)
+        }
+        revision += 1
+        return true
+    }
+
+    func lockAllPrivacyFolders() {
+        guard let current = api, hasUnlockedFolders, applyFolderUnlockCookie(nil, from: current),
+              let locked = api else { return }
+        let activity = ChunkUploadActivity(name: "锁定隐私文件夹", allowBackground: true)
+        Task { @MainActor in
+            defer { activity.end() }
+            do { _ = try await current.lockFolders() }
+            catch {
+                if locked.matchesAccess(api) { message = "本机已锁定，未能通知 NAS。" }
+            }
+        }
+        Task { @MainActor in
+            if locked.matchesAccess(api), UIApplication.shared.applicationState == .active { await refreshRemote() }
+        }
+    }
+
+    func backgroundPrivacyLock() {
+        guard var current = api else { return }
+        if hasUnlockedFolders { lockAllPrivacyFolders(); return }
+        // An unlock may still be in flight even when there is no cookie yet.
+        current.rotateUnlock(nil)
+        api = current
+        version += 1
+        loadingRemote = false
+        ThumbnailBatchCoalescer.shared.clear(scope: current.session.scope)
     }
     var cache: GalleryCache?
     var offline = false
@@ -318,7 +368,7 @@ final class GalleryStore {
         let batch = try await api.window(index, range: range)
         try Task.checkCancellation()
         guard request == favoriteRequest, api.session == self.api?.session, !offline,
-              api.unlockCookie == self.api?.unlockCookie else { throw CancellationError() }
+              api.matchesAccess(self.api) else { throw CancellationError() }
         index.loaded = range
         favoritePage = WallWindow(catalog: index, photos: batch)
     }
@@ -377,6 +427,10 @@ final class GalleryStore {
     }
     private var matchTask: Task<Void, Never>?
     @ObservationIgnored private var snapshotBase: LocalSnapshot?
+    var localOffsets: [String: Int]? {
+        guard snapshotBase?.photos.count == local.count else { return nil }
+        return snapshotBase?.offsets
+    }
     @ObservationIgnored private var snapshotScope: String?
     @ObservationIgnored private var events = [PHChange]()
     @ObservationIgnored private var receiptsChanged = false
@@ -616,10 +670,10 @@ final class GalleryStore {
                 break
             }
         }
-        guard current == version, !confirmed.isEmpty else { return 0 }
+        guard current == version, api.matchesAccess(self.api), !confirmed.isEmpty else { return 0 }
         remote = remote.map { confirmed[$0.id] ?? $0 }
         revision += 1
-        if !hasUnlockedFolders { await cache?.snapshot(remote, first: newerCount) }
+        if canSaveRemote { await cache?.snapshot(remote, first: newerCount) }
         return confirmed.count
     }
 
@@ -648,14 +702,22 @@ final class GalleryStore {
         defer { signingIn = false }
         message = nil
         do {
-            let url = try GallerySession.origin(address)
             let account = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let origin = try GallerySession.origin(address)
             if let existing = profiles.sessions.first(where: {
-                $0.origin.host?.lowercased() == url.host?.lowercased() && ($0.origin.port ?? 443) == (url.port ?? 443) &&
-                $0.username == (account.isEmpty ? "admin" : account) && $0.expires > Date()
+                $0.origin == origin && $0.username == (account.isEmpty ? "admin" : account) && $0.expires > Date()
             }) {
-                try await switchTo(existing)
-                return
+                do {
+                    try await renewCredentials(existing, passcode: passcode)
+                    guard let updated = profiles.sessions.first(where: { $0.scope == existing.scope }) else { throw GalleryError.expired }
+                    if visibleScope != updated.scope { try await switchTo(updated) }
+                    return
+                } catch where existing.invalidated(by: error) {
+                    // A revoked session cannot authorize reusing its offline files.
+                    await forget(existing, expired: true)
+                    guard !keychainPending, !profiles.sessions.contains(existing) else { throw error }
+                    try Task.checkCancellation()
+                }
             }
             let session = try await GalleryAPI.login(address: address, username: account, passcode: passcode)
             do { try await switchTo(session) }
@@ -675,9 +737,14 @@ final class GalleryStore {
         guard !signingIn, profiles.sessions.contains(session), session.expires > Date() else { throw GalleryError.expired }
         signingIn = true
         defer { signingIn = false }
+        try await renewCredentials(session, passcode: passcode)
+    }
+
+    private func renewCredentials(_ session: GallerySession, passcode: String) async throws {
         let previous = GalleryAPI(session: session)
         let access: NASAccess = try await previous.get("auth/status")
-        guard access.authenticated, let account = access.currentUser, let username = account.username,
+        guard access.authenticated else { throw GalleryError.loginRejected(session.scope, session.expires) }
+        guard let account = access.currentUser, let username = account.username,
               account.username == session.username, account.role == session.role,
               session.account?.corresponds(to: account) != false else { throw GalleryError.differentAccount }
         let fresh = try await GalleryAPI.login(address: session.origin.absoluteString, username: username, passcode: passcode)
@@ -696,6 +763,7 @@ final class GalleryStore {
             profiles = book
             keychainPending = false
             if visibleScope == session.scope {
+                if let current = api { applyFolderUnlockCookie(nil, from: current) }
                 api = GalleryAPI(session: updated)
                 message = nil
                 await refreshRemote()
@@ -738,7 +806,7 @@ final class GalleryStore {
         }
         await cache.setEnabled(enabled)
         guard api?.session.scope == scope else { return }
-        if enabled { if !hasUnlockedFolders { await cache.snapshot(remote, first: newerCount) } }
+        if enabled { if canSaveRemote { await cache.snapshot(remote, first: newerCount) } }
         else {
             ThumbnailMemoryCache.shared.clearAll()
             if offline { remote = []; revision += 1 }
@@ -765,6 +833,8 @@ final class GalleryStore {
         trashedIDs = []
         offlineGeneration &+= 1
         version += 1
+        remoteAccess = nil
+        LargePreviewPool.shared.clear()
         api = nil; cache = nil; cacheEnabled = false
         remote = []; albums = []; folders = []; discovery = Discovery()
         alerts.missing = []
@@ -773,10 +843,6 @@ final class GalleryStore {
         restoredScope = nil
         source = .all
         revision += 1
-    }
-
-    func logout(expired: Bool = false) async {
-        if let session = api?.session { await forget(session, expired: expired) }
     }
 
     func forget(_ session: GallerySession, expired: Bool = false) async {
@@ -858,7 +924,7 @@ final class GalleryStore {
         }
         revision += 1
         do {
-            if !hasUnlockedFolders { try await cache?.markFavorites(marks, ranks: ranks) }
+            if canSaveRemote { try await cache?.markFavorites(marks, ranks: ranks) }
         } catch {
             if visibleScope == scope { message = "收藏已同步，离线预览索引暂未更新。" }
         }
@@ -902,6 +968,7 @@ final class GalleryStore {
             index.loaded = range
             restoredScope = api.session.scope
             trashedIDs.subtract(batch.map(\.id))
+            remoteAccess = api.unlockEpoch
             remote = batch; catalog = index; more = index.total - range.upperBound
             invalidateFavorites()
             addition = nil
@@ -911,7 +978,7 @@ final class GalleryStore {
             let now = Date()
             lastLibraryUpdate[api.session.scope] = now
             UserDefaults.standard.set(now, forKey: "library.update." + api.session.scope.uuidString)
-            if !hasUnlockedFolders { await cache?.snapshot(remote, first: range.lowerBound) }
+            if canSaveRemote { await cache?.snapshot(remote, first: range.lowerBound) }
             guard version == current else { return }
             await loadCollections(api, current: current)
         } catch {
@@ -926,7 +993,8 @@ final class GalleryStore {
                 message = cached.isEmpty ? "暂时连不上 NAS，仍可浏览本机照片。" : "NAS 离线，正在显示上次缓存的预览。"
             } else {
                 remote = []; message = error.localizedDescription
-                await cache?.snapshot([])
+                // Preserve the last known-good snapshot on a transient service/decoding failure.
+                if case GalleryError.access = error { await cache?.snapshot([]) }
             }
             guard current == version else { return }
             invalidateFavorites()
@@ -956,7 +1024,7 @@ final class GalleryStore {
             changeGeneration += 1
         }
         if sameAccount && result.sentNASRequest {
-            if !hasUnlockedFolders { await cache?.snapshot(remote, first: newerCount) }
+            if canSaveRemote { await cache?.snapshot(remote, first: newerCount) }
             guard api?.session == session else { return }
             await refreshRemote()
         }
@@ -987,7 +1055,7 @@ final class GalleryStore {
             let batch = try await api.window(index, range: range)
             guard current == version, request == windowRequest, !Task.isCancelled else { return }
             trashedIDs.subtract(batch.map(\.id))
-            guard api.unlockCookie == self.api?.unlockCookie,
+            guard api.matchesAccess(self.api),
                   wallIndex(index.favorites)?.loaded == index.loaded,
                   wallIndex(index.favorites)?.revision == index.revision else { return }
             var window = WallWindow(catalog: index, photos: wallRows(index.favorites))
@@ -1004,7 +1072,7 @@ final class GalleryStore {
             addition = additive ? (revision, batch) : nil
             more = index.total - window.catalog.loaded.upperBound
             revision += 1
-            guard !hasUnlockedFolders else { return }
+            guard canSaveRemote else { return }
             if replace { await cache?.snapshot(remote, first: range.lowerBound) }
             else {
                 await cache?.extend(batch, page: range, prior: index.loaded, keeping: window.catalog.loaded, fallback: remote)
@@ -1025,7 +1093,7 @@ final class GalleryStore {
         async let places: Discovery.Places? = try? api.get("timeline/locations")
         async let memories: Discovery.Memories? = try? api.get("timeline/memories")
         let (f, a, p, l, m) = await (tree, sets, people, places, memories)
-        guard version == current else { return }
+        guard version == current, api.matchesAccess(self.api) else { return }
         folders = f?.libraries.flatMap { $0.links(0) } ?? []
         albums = a?.albums.flatMap { $0.links(0) } ?? []
         discovery.people = p?.people.filter { !$0.isHidden }.map {

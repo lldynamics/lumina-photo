@@ -125,34 +125,6 @@ struct TimelineDay: Identifiable, Sendable {
         let last = previous.lowerBound + (previous.count - 1) / columns * columns
         return min(last + column, previous.upperBound - 1)
     }
-
-    static func make(_ items: [GalleryItem], calendar: Calendar = .current) -> [Self] {
-        var result = [Self]()
-        var first = 0
-        while first < items.count {
-            let day = calendar.startOfDay(for: items[first].date)
-            let month = calendar.dateInterval(of: .month, for: day)?.start ?? day
-            var names = Set<String>()
-            var latitude: Double?, longitude: Double?
-            var varied = false
-            var end = first
-            while end < items.count && calendar.isDate(items[end].date, inSameDayAs: day) {
-                if let name = items[end].remote?.locationName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !name.isEmpty, names.count < 2 { names.insert(name) }
-                if let lat = items[end].local?.latitude, let lng = items[end].local?.longitude {
-                    if let latitude, let longitude { varied = varied || abs(latitude - lat) > 0.05 || abs(longitude - lng) > 0.05 }
-                    else { latitude = lat; longitude = lng }
-                }
-                end += 1
-            }
-            if end == first { end += 1 }
-            result.append(Self(stamp: WallDate.key(day, calendar), date: day, month: month, range: first..<end, startsMonth: result.last?.month != month,
-                               place: names.count > 1 || varied ? "多个地点" : names.first,
-                               latitude: latitude, longitude: longitude))
-            first = end
-        }
-        return result
-    }
 }
 
 struct PhotoAvailability: Equatable, Sendable {

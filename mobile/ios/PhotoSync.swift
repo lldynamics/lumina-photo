@@ -337,7 +337,7 @@ final class PhotoSync {
             if revision == favoriteRevision, store.remote.contains(where: { $0.isFavorite != favorites.contains($0.id) }) {
                 store.remote = store.remote.map { p in var updated = p; updated.isFavorite = favorites.contains(p.id); return updated }
                 store.revision += 1
-                if !store.hasUnlockedFolders { await store.cache?.snapshot(store.remote, first: store.newerCount) }
+                if store.canSaveRemote { await store.cache?.snapshot(store.remote, first: store.newerCount) }
                 try verify()
             }
             if state != original {

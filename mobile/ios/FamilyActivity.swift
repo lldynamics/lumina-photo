@@ -55,7 +55,7 @@ struct NASArtwork: View {
             guard let api = store.api else { return }
             do {
                 let req = try api.session.request(path)
-                let (data, response) = try await GalleryTransport.shared.data(for: req)
+                let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
                 guard !Task.isCancelled, api.session.scope == store.visibleScope,
                       (response as? HTTPURLResponse)?.statusCode == 200, response.mimeType?.hasPrefix("image/") == true else { return }
                 image = UIImage(data: data)

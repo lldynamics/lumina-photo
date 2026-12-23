@@ -2,8 +2,7 @@ import Foundation
 
 enum GalleryWorkflowFixtures {
     static func run() async throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let calendar = WallDate.calendar
         let first = calendar.date(from: DateComponents(year: 2025, month: 3, day: 1))!
         func photo(_ id: String, age: Int = 0, video: Bool = false) -> GalleryItem {
             GalleryItem(local: LocalPhoto(id: id, date: calendar.date(byAdding: .day, value: -age, to: first)!,
@@ -83,14 +82,16 @@ enum GalleryWorkflowFixtures {
         precondition(LocalChanges.apply(baseline, removed: [], updated: [:], count: 4) == nil)
         precondition(LocalChanges.apply(baseline, removed: [], updated: [0: inserted, 1: inserted], count: 3) == nil)
         let rows = [a, b, photo("c"), photo("d"), photo("e", age: 1), photo("f", age: 2), photo("g", age: 2)]
-        let days = TimelineDay.make(rows, calendar: calendar)
+        let days = WallFeed.build(rows, order: .capture, phone: true, records: [:], catalog: nil).days
+        precondition(days.map(\.stamp) == ["2025-03-01", "2025-02-28", "2025-02-27"])
         precondition(days.map(\.range) == [0..<4, 4..<5, 5..<7])
         precondition(days.map(\.startsMonth) == [true, true, false])
         precondition(TimelineDay.step(from: 2, by: 3, in: days, total: rows.count) == 3)
         precondition(TimelineDay.step(from: 3, by: 3, in: days, total: rows.count) == 4)
         precondition(TimelineDay.step(from: 6, by: -3, in: days, total: rows.count) == 4)
         precondition(TimelineDay.step(from: 6, by: 3, in: days, total: rows.count) == 6)
-        let cities = TimelineDay.make([nas, GalleryItem(local: nil, remote: remote(3))], calendar: calendar)
+        let cities = WallFeed.build([nas, GalleryItem(local: nil, remote: remote(3))],
+                                    order: .capture, phone: false, records: [:], catalog: nil).days
         precondition(cities.count == 1 && cities[0].place == "多个地点")
         let mixed = PhotoSelection([a, nas, lost, photo("clip", video: true)], online: true)
         precondition(!mixed.canCompare && mixed.stills.count == 2 && mixed.videos == 1 && mixed.unavailable == 1)
@@ -201,6 +202,15 @@ enum GalleryWorkflowFixtures {
         try data.write(to: url)
         try await archive.erase(first.scope)
         let signedIn = login(allowed: [4,3])
+        let initialAPI = GalleryAPI(session: signedIn)
+        var access = initialAPI
+        precondition(access.matchesAccess(initialAPI))
+        access.rotateUnlock("test")
+        let unlocked = access
+        access.rotateUnlock(nil)
+        precondition(!access.matchesAccess(initialAPI) && !access.matchesAccess(unlocked))
+        access.rotateUnlock("test")
+        precondition(!access.matchesAccess(unlocked) && !access.matchesAccess(nil))
         let plan = try StudioPlan.read(url, session: signedIn)
         precondition(plan.project.settings.track == nil && plan.project.settings.sound == "自选音频")
         for invalid in [nil, login(8), login(host:"other.invalid"), login(allowed:[3]), login(age:-10)] {
@@ -216,11 +226,11 @@ enum GalleryWorkflowFixtures {
         wrong[refs[0]] = assets[refs[1]]
         do { try await archive.restorePlan(plan, assets: wrong, session: signedIn); preconditionFailure("replaced slide") }
         catch StudioFailure.missing {}
-        let empty = try await archive.movies(signedIn.scope)
+        let empty = try await archive.movieList(signedIn.scope).items
         precondition(empty.isEmpty)
         try await archive.restorePlan(plan, assets: assets, session: signedIn)
         try await archive.restorePlan(plan, assets: assets, session: signedIn)
-        let copies = try await archive.movies(signedIn.scope)
+        let copies = try await archive.movieList(signedIn.scope).items
         precondition(copies.count == 2 && Set(copies.map(\.id)).count == 2)
         precondition(copies.allSatisfy { $0.id != item.id && $0.settings == item.portableCopy().settings && $0.choices == item.choices })
         let local = assets.values.filter { $0.local != nil }
@@ -228,7 +238,7 @@ enum GalleryWorkflowFixtures {
         let file = try StudioPlan.export(phone, session: nil)
         let imported = try StudioPlan.decode(file, session: nil)
         try await archive.restorePlan(imported, assets: assets, session: nil)
-        let deviceProjects = try await archive.movies(nil)
+        let deviceProjects = try await archive.movieList(nil).items
         precondition(deviceProjects.count == 1 && deviceProjects.first?.settings == phone.settings)
         for bad in [Data(data.dropLast()), Data("{}".utf8), Data(text.replacingOccurrences(of: "lumina.story.v1", with: "v2").utf8)] {
             do { _ = try StudioPlan.decode(bad, session: signedIn); preconditionFailure("malformed plan") }
@@ -266,8 +276,8 @@ enum GalleryWorkflowFixtures {
         try await archive.save(entry, audio: audio, scope: account)
         try FileManager.default.removeItem(at: audio)
         let next = StudioArchive(directory: dir)
-        let list = try await next.movies(account)
-        let otherList = try await next.movies(other)
+        let list = try await next.movieList(account).items
+        let otherList = try await next.movieList(other).items
         precondition(list.count == 1 && list[0].id == draft.id && otherList.isEmpty && list[0].duration == 18)
         precondition(list[0].settings == MovieRecord.Settings(draft))
         let music = try await next.copyMusic(draft.id, scope: account, into: dir)
@@ -282,7 +292,7 @@ enum GalleryWorkflowFixtures {
         var shorter = draft
         shorter.slides = Array(photos.prefix(2))
         try await next.save(MovieRecord(shorter, options: shorter.slides), audio: music, scope: account)
-        let reopened = try await next.movies(account)
+        let reopened = try await next.movieList(account).items
         precondition(reopened.first?.choices == refs && reopened.first?.settings.slides.count == 2)
         do {
             try await next.save(entry, audio: music, scope: account)
@@ -295,11 +305,11 @@ enum GalleryWorkflowFixtures {
             try await next.save(MovieRecord(edit, options: photos), audio: audio, scope: account)
             preconditionFailure("missing audio")
         } catch is CocoaError {}
-        let previous = try await next.movies(account)
+        let previous = try await next.movieList(account).items
         precondition(previous.first?.title == draft.title)
         try await next.clearHistory(account)
         let empty = try await next.history(account)
-        let kept = try await next.movies(account)
+        let kept = try await next.movieList(account).items
         precondition(empty.viewed.isEmpty && empty.edited.isEmpty && kept.count == 1)
         try await next.delete(draft.id, scope: account)
         do { try await next.save(entry, audio: music, scope: account); preconditionFailure("deleted draft") }
@@ -320,11 +330,11 @@ enum GalleryWorkflowFixtures {
         let combo = MovieRecord(mixed, options: mixed.slides)
         precondition(!combo.deviceOnly)
         try await next.saveForEditing(combo, audio: music, account: other)
-        let accountDrafts = try await next.movies(other)
+        let accountDrafts = try await next.movieList(other).items
         precondition(accountDrafts.count == 2 && accountDrafts.filter { !$0.deviceOnly }.count == 1)
         try await next.record(refs, editing: false, scope: other)
         try await next.erase(other)
-        let survivors = try await next.visibleMovies(nil)
+        let survivors = try await next.visibleList(nil).items
         precondition(Set(survivors.map(\.id)) == [old.id, device.id])
         let exportFolder = dir.appending(path: "restored")
         try FileManager.default.createDirectory(at: exportFolder, withIntermediateDirectories: true)
@@ -332,7 +342,7 @@ enum GalleryWorkflowFixtures {
         let data = try Data(contentsOf: track!)
         precondition(data == bytes && survivors.allSatisfy { $0.settings == localDraft.settings })
         try await next.duplicate(survivors[0], account: account)
-        let copies = try await next.visibleMovies(account)
+        let copies = try await next.visibleList(account).items
         precondition(copies.count == 3 && Set(copies.map(\.id)).count == 3 && copies.allSatisfy(\.deviceOnly))
         do { try await next.record(refs, editing: true, scope: other); preconditionFailure("late write") }
         catch GalleryError.expired {}
@@ -343,21 +353,25 @@ enum GalleryWorkflowFixtures {
         try await next.save(MovieRecord(third, options: localPhotos), audio: music, scope: damaged)
         let bad = dir.appending(path: "LuminaStudio/\(damaged.uuidString)/\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: true)
+        try await next.record(refs, editing: true, scope: damaged)
         let broken = bad.appending(path: "draft.json")
         let raw = Data("unreadable".utf8)
         try raw.write(to: broken)
         do { try await next.erase(damaged); preconditionFailure("do not erase unreadable drafts") }
         catch StudioFailure.unreadable {}
+        precondition(!FileManager.default.fileExists(atPath: bad.deletingLastPathComponent().appending(path: "history.json").path))
+        do { try await next.record(refs, editing: true, scope: damaged); preconditionFailure("late history") }
+        catch GalleryError.expired {}
         let partial = try await next.visibleList(damaged)
-        let stillLocal = try await next.visibleMovies(nil)
+        let stillLocal = try await next.visibleList(nil).items
         let unchanged = try Data(contentsOf: broken)
         precondition(partial.partial && unchanged == raw && stillLocal.contains { $0.id == third.id })
         let collision = UUID()
         try await next.save(localDraft, audio: music, scope: collision)
-        let duplicates = try await next.visibleMovies(collision)
+        let duplicates = try await next.visibleList(collision).items
         precondition(duplicates.count == stillLocal.count + 1 && Set(duplicates.map(\.id)).count == duplicates.count)
         try await next.erase(collision)
-        let check = try await next.visibleMovies(nil)
+        let check = try await next.visibleList(nil).items
         precondition(check.count == duplicates.count && check.allSatisfy(\.deviceOnly))
         print("Draft recovery: unreadable legacy record preserved, remaining local drafts and same-ID music migrated")
         print("Recent activity, scope isolation, movie reopen, cover, music, missing assets, atomic replacement and deletion passed")

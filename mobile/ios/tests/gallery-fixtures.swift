@@ -36,12 +36,12 @@ enum GalleryFixtures {
         precondition(rows.count == 3 && rows.first(where: { $0.local != nil })?.remote?.id == 42)
         precondition(rows.first(where: { $0.local != nil })?.favorite == true)
         precondition(rows.allSatisfy { $0.local?.backed != true })
-        precondition(GallerySection.sections(rows).count == 1)
+        precondition(Period.make(rows, scale: .day).map(\.range) == [0..<3])
         precondition(GalleryItem.merged(local: [], remote: remote).count == 3)
         let copy = LocalPhoto(id: "second", date: .distantPast, modified: 1, video: false, live: false,
                           duration: 0, favorite: false, identity: local.identity)
         let duplicates = GalleryItem.merged(local: [copy,local], remote: remote)
-        precondition(duplicates.count == 4 && GallerySection.sections(duplicates).last?.offset == 3)
+        precondition(duplicates.count == 4 && Period.make(duplicates, scale: .day).map(\.range) == [0..<3, 3..<4])
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let dates = ["2025-01-01T01:00:00Z","2025-01-01T00:00:00Z","2024-12-31T23:59:59Z",

@@ -162,11 +162,11 @@ final class VisionIndex {
     var retry = 0
     var includeNAS = false
 
-    func resetRemote() {
+    func resetRemote(keepingPreference: Bool = false) {
         generation += 1
         remoteRecords.removeAll()
         topics = []
-        includeNAS = false
+        if !keepingPreference { includeNAS = false }
         running = false
         scope = nil
     }
@@ -190,7 +190,7 @@ final class VisionIndex {
         running = false
         skipped = 0; failed = 0; completed = 0; issue = nil
         let local = store.local
-        let remote = includeNAS && !store.offline ? store.remote : []
+        let remote = includeNAS && !store.offline && store.canSaveRemote ? store.remote : []
         let cached = await analyzer.restore(local)
         guard !Task.isCancelled, generation == token else { return }
         if !enabled && cached.isEmpty && remoteRecords.isEmpty {
@@ -255,9 +255,10 @@ final class VisionIndex {
                     guard generation == token else { return }
                     dirty = true
                 } else if let p = item.remote, let api, store.visibleScope == api.session.scope {
-                    let data = try await api.thumbnail(p, large: false)
+                    let (data, persist) = try await api.thumbnailData(p, large: false)
+                    guard persist, api.matchesAccess(store.api), generation == token else { continue }
                     labels = try await analyzer.analyze(data)
-                    guard generation == token && store.visibleScope == api.session.scope else { return }
+                    guard generation == token && api.matchesAccess(store.api) else { return }
                     remoteRecords[p.revision] = labels
                 } else { continue }
                 collect(item, labels)
