@@ -1067,18 +1067,21 @@ extension GalleryAPI {
 
     struct FolderResult: Decodable, Sendable {
         let movedCount: Int
+        let organizedCount: Int?
         let copiedCount: Int
         let skippedCount: Int
         let errors: [String]
     }
 
-    func moveMediaToFolder(_ photos: [RemotePhoto], targetLibraryId: Int, targetFolderPath: String, copy: Bool) async throws -> FolderResult {
+    func moveMediaToFolder(_ photos: [RemotePhoto], targetLibraryId: Int, targetFolderPath: String, copy: Bool,
+                           markOrganized: Bool = false) async throws -> FolderResult {
         struct Body: Encodable {
             let mediaIds: [Int]
             let targetLibraryId: Int
             let targetFolderPath: String
             let mode: String
             let expected: [String:String]
+            let markOrganized: Bool?
         }
         var expected = [String:String]()
         for photo in photos {
@@ -1087,7 +1090,8 @@ extension GalleryAPI {
             expected[String(photo.id)] = key + "#" + photo.filename
         }
         let data = try await mutate("media/move-to-folder", Body(mediaIds: photos.map(\.id),
-            targetLibraryId: targetLibraryId, targetFolderPath: targetFolderPath, mode: copy ? "copy" : "move", expected: expected))
+            targetLibraryId: targetLibraryId, targetFolderPath: targetFolderPath, mode: copy ? "copy" : "move", expected: expected,
+            markOrganized: markOrganized && !copy ? true : nil))
         let receipt = try JSONDecoder().decode(FolderResult.self, from: data)
         guard receipt.movedCount >= 0, receipt.copiedCount >= 0, receipt.skippedCount >= 0,
               receipt.movedCount <= photos.count, receipt.copiedCount <= photos.count, receipt.skippedCount <= photos.count,

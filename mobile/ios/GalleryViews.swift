@@ -901,8 +901,10 @@ struct AlbumPhotos: View {
             } else if rows.isEmpty {
                 if loading { GridLoading() }
                 else {
-                    ContentUnavailableView("相册为空", systemImage: "photo.stack",
-                                           description: Text("请在照片页选择项目，再点“加入相册”。"))
+                    if link.id.hasPrefix("nas-filter-") {
+                        ContentUnavailableView("没有符合条件的 NAS 项目", systemImage: "tray")
+                    } else { ContentUnavailableView("相册为空", systemImage: "photo.stack",
+                                           description: Text("请在照片页选择项目，再点“加入相册”。")) }
                 }
             }
         } footer: {

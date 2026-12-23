@@ -138,6 +138,13 @@ struct SearchConditions: Sendable {
             with: " $1年以前 ", options: .regularExpression)
         text = text.replacingOccurrences(of: #"(?i)([0-9]+(?:\.[0-9]+)?)\s*GB\s*以上"#, with: " $1GB以上 ", options: .regularExpression)
         text = text.replacingOccurrences(of: #"(?i)([0-9]+(?:\.[0-9]+)?)\s*MB\s*以上"#, with: " $1MB以上 ", options: .regularExpression)
+        for (index, numeral) in ["一", "二", "三", "四", "五"].enumerated() {
+            let stars = index + 1
+            let pattern = #"(?<![0-9])(?:至少|评分)?[\#(numeral)\#(stars)]\s*星(?:级)?(?:及以上|以上|起)?"#
+            text = text.replacingOccurrences(of: pattern, with: " \(stars)星 ", options: .regularExpression)
+        }
+        text = text.replacingOccurrences(of: "实况照片", with: " 实况 ")
+            .replacingOccurrences(of: #"(?i)RAW照片"#, with: " RAW ", options: .regularExpression)
         var structured = text != original
         let input = text
         let matches = duration?.matches(in: input, range: NSRange(input.startIndex..., in: input)) ?? []

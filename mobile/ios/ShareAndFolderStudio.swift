@@ -393,6 +393,7 @@ struct MoveToFolderSheet: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let items: [GalleryItem]
+    var organizeMove = false
     let onDone: (String) -> Void
 
     @State private var copyMode = false
@@ -421,6 +422,7 @@ struct MoveToFolderSheet: View {
                             Text("复制副本").tag(true)
                         }.pickerStyle(.segmented)
                     } footer: {
+                        if organizeMove && !copyMode { Text("成功移动后同时标为已整理，不随滑卡撤销。") }
                         Text("将对 \(remoteIDs.count) 项 NAS 照片执行磁盘目录\(copyMode ? "复制" : "移动")。")
                     }
                     if let selectedFolder {
@@ -481,7 +483,7 @@ struct MoveToFolderSheet: View {
         busy = true; issue = nil
         defer { busy = false }
         let originals = items.compactMap(\.remote), copying = copyMode
-        var completed = 0, skipped = 0
+        var completed = 0, skipped = 0, organized = 0
         do {
             let current = try await api.complete(GalleryPage(ids: remoteIDs, filter: [:])) { _, _ in }
             guard current.count == originals.count, zip(originals, current).allSatisfy({ prior, now in
@@ -495,13 +497,19 @@ struct MoveToFolderSheet: View {
                 guard target.filter == selectedFolder?.filter else { throw GalleryError.mismatch }
                 let batch = Array(current.dropFirst(offset).prefix(1024))
                 attempted = true
-                let result = try await api.moveMediaToFolder(batch, targetLibraryId: lib, targetFolderPath: path, copy: copying)
+                let result = try await api.moveMediaToFolder(batch, targetLibraryId: lib, targetFolderPath: path,
+                    copy: copying, markOrganized: organizeMove)
+                if result.organizedCount == result.movedCount { organized += result.movedCount }
                 let count = result.movedCount + result.copiedCount
                 completed += count; skipped += result.skippedCount
                 guard result.errors.isEmpty, count + result.skippedCount == batch.count else { throw GalleryError.mismatch }
             }
             await store.refreshRemote()
-            onDone("已\(copying ? "复制" : "移动") \(completed) 项到「\(target.title)」，跳过 \(skipped) 项")
+            var summary = "已\(copying ? "复制" : "移动") \(completed) 项到「\(target.title)」，跳过 \(skipped) 项"
+            if organizeMove && !copying && completed > 0 {
+                summary += organized == completed ? "，已标为已整理。" : "。服务未确认整理状态，请刷新核对，无需重复移动。"
+            }
+            onDone(summary)
             dismiss()
         } catch {
             issue = attempted ? "已确认完成 \(completed) 项，跳过 \(skipped) 项。其余项目请刷新后核对，避免重复操作。\(error.localizedDescription)" : error.localizedDescription

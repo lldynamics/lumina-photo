@@ -154,7 +154,7 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
     for (const stale of [{}, { [photoAId]: token + '#renamed.jpg' }, { [photoAId]: 'changed#' + row.filename }]) {
       const rejected = await app.inject({
         method: 'POST', url: '/api/media/move-to-folder',
-        payload: { mediaIds: [photoAId], targetLibraryId: libAId, targetFolderPath: 'NeverCreated', mode: 'move', expected: stale },
+        payload: { mediaIds: [photoAId], targetLibraryId: libAId, targetFolderPath: 'NeverCreated', mode: 'move', markOrganized: true, expected: stale },
       });
       assert.equal(rejected.statusCode, 409, rejected.body);
       assert.ok(fs.existsSync(path.join(libADir, 'move_me.jpg')));
@@ -169,11 +169,14 @@ describe('Phase 0 Security, Data Integrity & Query Performance Regressions', () 
         targetLibraryId: libAId,
         targetFolderPath: 'Dest',
         mode: 'move',
+        markOrganized: true,
         expected,
       },
     });
     assert.equal(moveRes.statusCode, 200);
     assert.equal(moveRes.json().movedCount, 1);
+    assert.equal(moveRes.json().organizedCount, 1);
+    assert.equal(db.prepare('SELECT is_organized FROM media WHERE id=?').get(photoAId)?.is_organized, 1);
 
     const movedRow = db
       .prepare('SELECT rel_path, full_hash, indexed_file_revision FROM media WHERE id = ?')

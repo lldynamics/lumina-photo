@@ -10,6 +10,9 @@ struct PhotoTriageSheet: View {
     @State private var deck: TriageDeck
     @State private var drag = CGSize.zero
     @State private var addToAlbumItem: GalleryItem?
+    @State private var moving: GalleryItem?
+    @State private var ratingBusy = false
+    @State private var nasResult: String?
     @State private var removal: RemovalPlan?
     @State private var actions = GalleryActions()
     @State private var reviewMode = false
@@ -199,7 +202,7 @@ struct PhotoTriageSheet: View {
                 } else if reviewMode || batchReached || deck.finished {
                     summaryView
                 } else {
-                    cardStage
+                    cardStage.disabled(ratingBusy)
                 }
             }
             .navigationTitle(previous == nil ? title : "继续上次挑片").navigationBarTitleDisplayMode(.inline)
@@ -246,6 +249,14 @@ struct PhotoTriageSheet: View {
                     }
                 }
             }
+            .sheet(item: $moving) { item in
+                MoveToFolderSheet(items: [item], organizeMove: true) { result in
+                    nasResult = result
+                }
+            }
+            .alert("NAS 整理", isPresented: Binding(get: { nasResult != nil }, set: { if !$0 { nasResult = nil } })) {
+                Button("好") { nasResult = nil }
+            } message: { Text(nasResult ?? "") }
             .sheet(item: $addToAlbumItem) { AlbumStudio(items: [$0]) }
             .removalSheet($removal, onChange: {
                 deck.finishTrashReview()
@@ -428,6 +439,21 @@ struct PhotoTriageSheet: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if let current = deck.current, let remote = current.remote,
+                   let api = store.api, api.session.role != "viewer", !store.offline {
+                    Menu {
+                        Button("移动到文件夹…", systemImage: "folder") { moving = current }
+                        Section("立即写入 NAS，不随滑卡撤销") {
+                            ForEach(0...5, id: \.self) { stars in
+                                Button(stars == 0 ? "清除评分" : "评 \(stars) 星") {
+                                    rate(remote, stars: stars, api: api)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "folder.badge.gearshape").frame(width: 44, height: 44)
+                    }.accessibilityLabel("NAS 移目录与评星")
+                }
                 Button {
                     preferred = preferred == deck.cursor ? nil : deck.cursor
                     checkpoint()
@@ -511,6 +537,24 @@ struct PhotoTriageSheet: View {
         }
         .buttonStyle(.plain)
         .animation(reduced ? nil : .snappy(duration: 0.16), value: highlighted)
+    }
+
+    private func rate(_ photo: RemotePhoto, stars: Int, api: GalleryAPI) {
+        guard !ratingBusy, api.matchesAccess(store.api), deck.current?.remote?.id == photo.id else { return }
+        ratingBusy = true
+        Task {
+            defer { ratingBusy = false }
+            do {
+                let patch = MediaMetadataPatch(rating: stars, expectedSourceVersion: photo.sourceVersion)
+                try await api.updateMetadata(photo.id, patch: patch)
+                guard api.matchesAccess(store.api) else { return }
+                nasResult = stars == 0 ? "已清除评分" : "已评 \(stars) 星"
+                await store.refreshRemote()
+            } catch {
+                if api.matchesAccess(store.api) { nasResult = error.localizedDescription }
+                await store.handle(error, scope: api.session.scope)
+            }
+        }
     }
 
     private func commit(_ decision: TriageDeck.Decision) {

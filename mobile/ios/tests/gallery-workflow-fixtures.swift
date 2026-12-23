@@ -139,9 +139,16 @@ enum GalleryWorkflowFixtures {
         precondition(!mayDisplay(lost) && !mayDisplay(nas, expires: .distantPast) && !mayDisplay(nas, scope: nil))
         precondition(!mayDisplay(photo("video", video: true)))
         print("External display: disconnected, expired, video, restricted folder and PhotoKit permission guards passed")
+        for mode in 0...3 {
+            let draft = SearchPreset(text: "海边", mode: mode)
+            precondition(draft.canPreview(offline: false) == (mode == 0))
+            precondition(draft.canPreview(offline: true) == (mode != 2))
+            precondition(draft.submitLabel.contains("NAS") == (mode != 0))
+        }
         let preset = SearchPreset(text: "去年 视频", mode: 0)
         precondition(preset.localScope && preset.relaxed?.title == "去年" && preset.relaxed?.relaxed == nil)
         let filtered = SearchPreset(text: "去年", mode: 3, facets: [.init(label: "杭州", name: "location", value: "杭州")])
+        precondition(filtered.submitLabel == "在 NAS 搜索")
         precondition(!filtered.localScope && filtered.relaxed?.localScope == true && filtered.relaxed?.mode == 3)
         let layout = ExploreLayout(order: "地点|最近浏览|地点|已删", hiding: "最近浏览", pins: "继续编辑|最近浏览")
         precondition(layout.visible.first == .edits && layout.visible[1] == .cities && !layout.visible.contains(.viewed))
@@ -196,6 +203,11 @@ enum GalleryWorkflowFixtures {
         }
         let restored = try retained.unlock(locked, fresh: fresh, now: time)
         precondition(restored.scope == original.scope && restored.cookie == fresh.cookie && retained.active == restored)
+        let stars = PhotoQuery("帮我找四星以上的视频")
+        precondition(stars.filter["minRating"] == "4" && stars.filter["type"] == "video" && stars.filter["search"] == nil)
+        precondition(PhotoQuery("3 星及以上 RAW").filter["rawOnly"] == "1")
+        precondition(PhotoQuery("5星实况").filter["hasLivePhotoOnly"] == "1")
+        precondition(PhotoQuery("待整理").filter["inbox"] == "1")
         let originalAdmin = session(admin)
         var administrator = NASProfiles(sessions: [originalAdmin], selected: originalAdmin.scope)
         let renewed = try administrator.renew(originalAdmin, confirmed: admin, fresh: session(admin, age: 600), now: time)

@@ -110,7 +110,7 @@ final class PhotoSearch {
             guard !loading && (newer ? earlierPages : more) > 0 else { return }
         } else { reset() }
         let value = draft
-        guard !value.title.isEmpty, owner == store.visibleScope, !typing || value.mode == 0 || (store.offline && value.mode != 2) else { return }
+        guard !value.title.isEmpty, owner == store.visibleScope, !typing || value.canPreview(offline: store.offline) else { return }
         if !append && !typing {
             history.record(value)
             persist()
@@ -123,6 +123,10 @@ final class PhotoSearch {
             do {
                 if typing { try await Task.sleep(for: .milliseconds(280)) }
                 let parsed = PhotoQuery(value.text)
+                if parsed.nasOnly && value.mode == 0 {
+                    self.error = "星级、RAW 和待整理需要在 NAS 中搜索。请切换到 NAS 或全部来源。"
+                    return
+                }
                 if !append && value.localScope && store.canRead {
                     let albums = Dictionary(uniqueKeysWithValues: store.intelligence.localTopics.map { ($0.topic, $0.link.members ?? []) })
                     let membership = try await AlbumMembership.resolve(store.localAlbums, needed: parsed.conditions.needsAlbums)
@@ -151,6 +155,8 @@ final class PhotoSearch {
                     return
                 }
                 guard let api else { throw TransferError.unavailable }
+                // A draft started offline must never become a network request on reconnect.
+                if typing && !store.offline { reset(); return }
                 if store.offline {
                     try await showOffline(store, value: value, parsed: parsed, session: api.session)
                     return
@@ -280,6 +286,14 @@ struct SearchOptions: View {
             }
             if !value.title.isEmpty {
                 ConditionBar(model: model) { focus.wrappedValue = false }
+                if value.mode != 0 && !store.offline && !model.started && !model.loading {
+                    Button(action: submit) {
+                        Label(value.submitLabel, systemImage: "magnifyingglass")
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("explore.submitDraft")
+                }
                 scopeNotes
                 if value.mode != 2 {
                     Button("存为智能相册", systemImage: "wand.and.stars") {
@@ -456,7 +470,7 @@ struct SearchOptions: View {
 
     @ViewBuilder private var suggestions: some View {
         let part = value.text.last?.isWhitespace == true ? "" : String(query.split(whereSeparator: \.isWhitespace).last ?? "")
-        let words = ["今天", "昨天", "上个月", "去年", "收藏", "实况", "视频", "截图", "最近3个月",
+        let words = ["4星以上", "RAW", "待整理", "照片", "今天", "昨天", "上个月", "去年", "收藏", "实况", "视频", "截图", "最近3个月",
                      "未加入相册", "未独立备份", "未收藏", "晚上", "有人物", "1GB以上", "家人", "合照", "模糊", "过暗", "闭眼"]
             + years.map(\.title) + SceneTopic.allCases.map(\.rawValue)
         let existing = Set(value.tokens)
@@ -493,7 +507,7 @@ struct SearchOptions: View {
             model.draft.text = replacingLast(part, with: "")
             model.draft.facets.removeAll { $0.name == key }
             model.draft.facets.append(.init(label: link.title, name: key, value: id))
-            model.reset()
+            model.run(store, typing: true)
         } label: {
             Chip(title: link.title, selected: false, symbol: link.symbol)
         }
@@ -520,7 +534,7 @@ struct SearchOptions: View {
                             model.reset()
                             model.draft = entry
                             if entry.mode == 0 { submit() }
-                            else { focus.wrappedValue = true }
+                            else { model.run(store, typing: true) }
                         } label: {
                             Chip(title: entry.scopeLabel + " · " + entry.title, selected: false)
                         }.contextMenu {

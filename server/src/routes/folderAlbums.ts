@@ -245,7 +245,7 @@ export function registerFolderAlbumRoutes(
     },
   );
 
-  app.post<{ Body: { mediaIds: number[]; targetLibraryId: number; targetFolderPath?: string; mode?: 'move' | 'copy'; expected?: Record<string, string> } }>(
+  app.post<{ Body: { mediaIds: number[]; targetLibraryId: number; targetFolderPath?: string; mode?: 'move' | 'copy'; expected?: Record<string, string>; markOrganized?: boolean } }>(
     '/api/media/move-to-folder',
     async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.targetLibraryId, req.body?.targetFolderPath, {
@@ -279,6 +279,7 @@ export function registerFolderAlbumRoutes(
         return reply.code(409).send({ error: '选择范围或原件已变化，请刷新后重新选择' });
       }
       const mode = req.body?.mode === 'copy' ? 'copy' : 'move';
+      const markOrganized = mode === 'move' && req.body.markOrganized === true;
       const result = await moveOrCopyMediaToFolder(
         db, cfg, scanner, mediaIds, auth.libraryId, auth.folderPath, mode,
         (folder) => assertFolderAccess(req, auth.libraryId, folder),
@@ -286,6 +287,7 @@ export function registerFolderAlbumRoutes(
           if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id)) throw new FolderOperationError('来源照片访问权限已变化', 403);
           if (!matchesSnapshot([id])) throw new FolderOperationError('来源照片已变化，请重新选择', 409);
         },
+        markOrganized,
       );
       if (mode === 'move' && result.movedCount > 0 && aiManager) {
         const movedRows = db
@@ -293,7 +295,8 @@ export function registerFolderAlbumRoutes(
           .all(auth.libraryId, JSON.stringify(mediaIds)) as Array<{ id: number | bigint }>;
         if (movedRows.length > 0) aiManager.updateMediaLibraryIds(movedRows.map((r) => toNumber(r.id)), auth.libraryId);
       }
-      return { ...result, libraries: await getScopedTrees(req), stats: getLibraryStats(db, allowed, readCurrentUnlocks(req)) };
+      return { ...result, ...(markOrganized && { organizedCount: result.movedCount }),
+        libraries: await getScopedTrees(req), stats: getLibraryStats(db, allowed, readCurrentUnlocks(req)) };
     },
   );
 }

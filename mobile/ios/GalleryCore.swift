@@ -839,6 +839,9 @@ struct PhotoQuery: Sendable {
                 }
             }
             switch word {
+            case "1星", "2星", "3星", "4星", "5星": filter["minRating"] = String(word.prefix(1))
+            case "RAW", "raw": filter["rawOnly"] = "1"
+            case "待整理": filter["inbox"] = "1"
             case "视频": filter["type"] = "video"
             case "照片","图片": filter["type"] = "photo"
             case "收藏","喜爱": filter["favorite"] = "1"
@@ -857,6 +860,7 @@ struct PhotoQuery: Sendable {
 
     func localIDs(_ photos: [LocalPhoto], albums: [SceneTopic:Set<String>], index: [String: PhotoInsight] = [:],
                   membership: AlbumMembership? = nil) -> Set<String> {
+        guard !nasOnly else { return [] }
         let period = SearchConditions.interval(filter, calendar)
         let video = filter["type"].map { $0 == "video" }
         let favorite = filter["favorite"] == "1", live = filter["hasLivePhotoOnly"] == "1"
@@ -884,7 +888,8 @@ enum OfflineAvailability: String, Sendable {
 }
 
 extension PhotoQuery {
-    var requiresNAS: Bool { conditions.needsFaces || conditions.filed != nil || conditions.family }
+    var nasOnly: Bool { filter["minRating"] != nil || filter["rawOnly"] != nil || filter["inbox"] != nil }
+    var requiresNAS: Bool { nasOnly || conditions.needsFaces || conditions.filed != nil || conditions.family }
 
     func offline(cached: [RemotePhoto], saved: [Int:RemotePhoto], trashed: Set<Int>,
                  location: String? = nil, pending: FavoriteLedger = FavoriteLedger()) throws -> [RemotePhoto] {
@@ -1069,6 +1074,16 @@ struct SearchPreset: Hashable, Codable, Sendable {
         text = values.joined(separator: " ")
     }
 
+    func canPreview(offline: Bool) -> Bool { mode == 0 || (offline && mode != 2) }
+    var submitLabel: String {
+        switch mode {
+        case 1: "在 NAS 搜索"
+        case 2: "用 NAS 的 AI 搜索"
+        case 3 where localScope: "搜索本机和 NAS"
+        case 3: "在 NAS 搜索"
+        default: "搜索本机"
+        }
+    }
     var localScope: Bool { (mode == 0 || mode == 3) && facets.isEmpty }
     var relaxed: Self? {
         var result = self

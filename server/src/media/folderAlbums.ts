@@ -1421,6 +1421,7 @@ export async function moveOrCopyMediaToFolder(
   mode: 'move' | 'copy',
   assertDestination?: (folderPath: string) => void,
   assertSource?: (id: number) => void,
+  markOrganized = false,
 ): Promise<MoveToFolderResult> {
   const uniqueIds = Array.from(
     new Set(mediaIds.filter((id) => Number.isInteger(id) && id > 0)),
@@ -1576,6 +1577,10 @@ export async function moveOrCopyMediaToFolder(
                 db.prepare(
                   'INSERT OR REPLACE INTO live_fingerprints (media_id, motion_hash, mtime_ms, file_revision) VALUES (?, ?, ?, ?)',
                 ).run(id, verifiedHashes[1], fileMtimeMs(liveStat), fileRevision(liveStat));
+              }
+              if (markOrganized) {
+                db.prepare('UPDATE media SET manual_organized = 1 WHERE id = ?').run(id);
+                recomputeOrganizedFlag(db, [id]);
               }
               restoreMobile?.();
               clearDeletedFoldersForActiveWrite(db, targetLibraryId, targetFolderPath);

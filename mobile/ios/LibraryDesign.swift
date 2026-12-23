@@ -346,6 +346,9 @@ struct PhotoFilters: View {
 
 /// The navigation bar entry for source, favorites and backup status filters.
 struct PhotoFilterMenu: View {
+    @Environment(GalleryStore.self) private var store
+    @State private var nasFilter = false
+    @State private var inbox = false
     @Binding var source: PhotoSource
     @Binding var favorites: Bool
     @Binding var filter: BackupFilter
@@ -362,6 +365,10 @@ struct PhotoFilterMenu: View {
             Picker("照片来源", selection: $source) {
                 ForEach(PhotoSource.allCases, id: \.self) { item in Text(item.title).tag(item) }
             }.pickerStyle(.inline)
+            if store.api != nil {
+                Button("NAS 待整理", systemImage: "tray") { inbox = true }.disabled(store.offline)
+                Button("NAS 星级与媒体类型", systemImage: "star") { nasFilter = true }.disabled(store.offline)
+            }
             Toggle(isOn: $favorites) { Label("仅显示收藏", systemImage: "heart") }
             Picker(selection: $filter) {
                 ForEach(BackupFilter.allCases, id: \.self) { choice in Text(choice.label).tag(choice) }
@@ -387,6 +394,8 @@ struct PhotoFilterMenu: View {
         }
         .accessibilityValue(active.count == 0 ? "未筛选" : "\(active.count) 个条件")
         .accessibilityIdentifier("gallery.filter")
+        .sheet(isPresented: $nasFilter) { NASFilterView(favorites: favorites) }
+        .sheet(isPresented: $inbox) { NASFilterView(inbox: true) }
         .alert("备份与离线状态", isPresented: $explaining) {
             Button("好", role: .cancel) {}
         } message: {
@@ -619,6 +628,47 @@ struct WallDayHeader: View {
                 if let name = day.place { Text(name) }
                 else if let lat = day.latitude, let lng = day.longitude { PlaceLabel(lat:lat,lng:lng,title:nil) }
             }.font(.caption).foregroundStyle(.secondary).lineLimit(1).accessibilityHint("打开地图相册")
+        }
+    }
+}
+
+// NAS queries use the server selection and page through the entire matching range.
+private struct NASFilterView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var favorites = false
+    @State var inbox = false
+    @State private var stars = 0
+    @State private var kind = "全部"
+    private var results: AlbumLink {
+        var query = kind == "全部" ? [:] : PhotoQuery(kind).filter
+        if stars > 0 { query["minRating"] = String(stars) }
+        if inbox { query["inbox"] = "1" }
+        if favorites { query["favorite"] = "1" }
+        let title = [inbox ? "NAS 待整理" : "NAS", kind, stars > 0 ? "\(stars) 星以上" : "", favorites ? "收藏" : ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        return AlbumLink(id: "nas-filter-" + title, title: title, count: 0, symbol: "tray", filter: query)
+    }
+
+    var body: some View {
+        NavigationStack {
+            let link = results
+            AlbumPhotos(link: link).id(link.id)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Picker("最低星级", selection: $stars) {
+                                Text("不限星级").tag(0)
+                                ForEach(1...5, id: \.self) { Text("\($0) 星及以上").tag($0) }
+                            }
+                            Picker("媒体类型", selection: $kind) {
+                                ForEach(["全部", "照片", "视频", "实况", "RAW", "截图"], id: \.self) { Text($0) }
+                            }
+                            Toggle("仅待整理", isOn: $inbox)
+                            Toggle("仅收藏", isOn: $favorites)
+                        } label: { Label("星级与媒体类型", systemImage: "line.3.horizontal.decrease.circle") }
+                    }
+                }
         }
     }
 }
