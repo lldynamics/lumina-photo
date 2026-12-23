@@ -264,7 +264,8 @@ private struct SpaceReleaseSkipBreakdownView: View {
 
 private struct SpaceReleaseListView: View {
     let candidates: [SpaceReleaseCandidate]
-    @Binding var selectedIDs: Set<String>
+    @Binding var selection: SpaceReleaseSelection
+    private var selectedIDs: Set<String> { selection.selected }
     @Binding var sort: SpaceReleaseSort
     @ObservedObject var work: UploadModel
 
@@ -296,15 +297,14 @@ private struct SpaceReleaseListView: View {
                 HStack(spacing: 12) {
                     let allSelected = !candidates.isEmpty && selectedIDs.count == candidates.count
                     Button(allSelected ? "取消全选" : "全选（\(candidates.count)）") {
-                        if allSelected { selectedIDs.removeAll() }
-                        else { selectedIDs = Set(candidates.map(\.id)) }
+                        selection.select(allSelected ? [] : Set(candidates.map(\.id)), in: candidates)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
                     if !videoIDs.isEmpty && videoIDs.count < candidates.count {
                         Button("仅选视频（\(videoIDs.count)）") {
-                            selectedIDs = videoIDs
+                            selection.select(videoIDs, in: candidates)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -317,7 +317,7 @@ private struct SpaceReleaseListView: View {
                 LabeledContent("已选预计容量", value: formatByteSize(selectedBytes))
                     .monospacedDigit()
             } footer: {
-                Text("点击缩略图可全屏预览确认，取消勾选的项目不会参与本次释放。")
+                Text("点击缩略图可只读预览。本次进入释放中心后，调整筛选或重新扫描都会保留手动取消的勾选。")
             }
 
             Section("待释放项目") {
@@ -325,13 +325,12 @@ private struct SpaceReleaseListView: View {
                     let checked = selectedIDs.contains(candidate.id)
                     HStack(spacing: 12) {
                         Button {
-                            if checked { selectedIDs.remove(candidate.id) }
-                            else { selectedIDs.insert(candidate.id) }
+                            selection.toggle(candidate.id)
                         } label: {
                             Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                                 .font(.title3)
                                 .foregroundStyle(checked ? Color.accentColor : Color.secondary)
-                                .frame(width: 36, height: 44)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -400,7 +399,7 @@ private struct SpaceReleaseListView: View {
         .navigationTitle("待释放清单")
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $preview) { selection in
-            GalleryViewer(selection: selection, moved: { _ in })
+            GalleryViewer(selection: selection, previewOnly: true, moved: { _ in })
                 .environment(GalleryStore.shared)
                 .environmentObject(work)
         }
@@ -559,7 +558,8 @@ struct PhotoSpaceView: View {
     @Environment(\.scenePhase) private var phase
     @State private var filter: SpaceReleaseFilter
     @State private var scan: SpaceReleaseScanResult?
-    @State private var selectedIDs: Set<String> = []
+    @State private var selection = SpaceReleaseSelection()
+    private var selectedIDs: Set<String> { selection.selected }
     @State private var finishedSummary: PhotoSpaceSummary?
     @State private var outcome: String?
     @State private var guideExpanded = false
@@ -682,7 +682,7 @@ struct PhotoSpaceView: View {
                         NavigationLink {
                             SpaceReleaseListView(
                                 candidates: scan.candidates,
-                                selectedIDs: $selectedIDs,
+                                selection: $selection,
                                 sort: $filter.sort,
                                 work: work
                             )
@@ -884,6 +884,10 @@ struct PhotoSpaceView: View {
     private func runScan() {
         let previous = scanJob
         previous?.cancel()
+        // A cancelled rescan must never expose the previous filter's release action.
+        scan = nil
+        pendingVerifyResult = nil
+        selection.refresh([])
         let token = UUID()
         scanToken = token
         outcome = nil
@@ -903,20 +907,19 @@ struct PhotoSpaceView: View {
                 }
                 guard !Task.isCancelled, scanToken == token else { return }
                 scan = result
-                selectedIDs = Set(result.candidates.map(\.id))
+                selection.refresh(result.candidates)
             } catch is CancellationError {
                 if scanToken == token && scan == nil { outcome = "扫描已取消。" }
             } catch {
                 guard scanToken == token else { return }
                 scan = nil
-                selectedIDs = []
                 outcome = error.localizedDescription
             }
         }
     }
 
     private func startVerification(resuming prior: SpaceReleaseVerifyResult?) {
-        guard let scan, verifyJob == nil, !committing else { return }
+        guard let scan, !isBusy, !selectedIDs.isEmpty else { return }
         let token = UUID()
         verifyToken = token
         outcome = nil
@@ -973,6 +976,13 @@ struct PhotoSpaceView: View {
 
     private func commitResult(_ result: SpaceReleaseVerifyResult) {
         guard !committing else { return }
+        pendingVerifyResult = nil
+        guard let scan, scan.generation == result.generation, scan.scope == result.scope,
+              result.requestedCount == selectedIDs.count,
+              result.passed.allSatisfy({ selectedIDs.contains($0.id) }) else {
+            outcome = "待释放清单已变化，请重新核验。"
+            return
+        }
         committing = true
         outcome = nil
         Task { @MainActor in
@@ -980,16 +990,14 @@ struct PhotoSpaceView: View {
             do {
                 let client = try NASClient(endpoint: endpoint, token: token)
                 let plan = try await work.commitSpaceRelease(client: client, result: result)
-                pendingVerifyResult = nil
                 let summary = PhotoSpaceSummary(
                     plan,
                     stage: .finished,
-                    precheckUsed: scan?.precheckUsed ?? true,
+                    precheckUsed: scan.precheckUsed,
                     stoppedEarly: result.stoppedEarly
                 )
                 finishedSummary = summary
-                let removedIDs = Set(plan.items.map(\.receipt.id))
-                selectedIDs.subtract(removedIDs)
+                selection.refresh([])
                 if summary.moved { guideExpanded = true }
             } catch is CancellationError {
                 outcome = "系统删除已取消，未移除任何原件。"

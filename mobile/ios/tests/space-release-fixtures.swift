@@ -294,6 +294,33 @@ struct LocalPhoto {
         precondition(favIncludedScan.candidates.contains(where: { $0.id == "undated" }))
         precondition(favIncludedScan.candidates.allSatisfy { $0.mediaKind != .video })
 
+        var choices = SpaceReleaseSelection()
+        choices.refresh(scan1.candidates)
+        precondition(choices.selected.count == 6)
+        choices.toggle("first")
+        choices.toggle("clip-big")
+        choices.refresh([]) // cancelled scan
+        precondition(choices.selected.isEmpty)
+        choices.refresh(largeVideoScan.candidates)
+        precondition(choices.selected.isEmpty)
+        choices.select(["clip-big", "first"], in: largeVideoScan.candidates)
+        precondition(choices.selected == ["clip-big"])
+        choices.refresh(favIncludedScan.candidates)
+        precondition(choices.selected.contains("fav-photo") && !choices.selected.contains("first"))
+        choices.refresh(scan1.candidates)
+        precondition(choices.selected == Set(scan1.candidates.map(\.id)).subtracting(["first"]))
+        choices.select([], in: largeVideoScan.candidates)
+        choices.refresh(scan1.candidates)
+        precondition(!choices.selected.contains("first") && !choices.selected.contains("clip-big"))
+        choices.select(["clip-small"], in: scan1.candidates)
+        choices.refresh(scan1.candidates.reversed())
+        let onlySelected = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: choices.selected)
+        precondition(onlySelected.allPassed && onlySelected.passed.map(\.id) == ["clip-small"])
+        choices.toggle("first")
+        choices.refresh(scan1.candidates)
+        precondition(choices.selected == ["first","clip-small"])
+        print("PASS manual exclusions across filters, bulk selection, cancelled rescans and full verification")
+
         // Legacy NAS receiver (no precheckSupported)
         client.snapshot.precheckSupported = false
         let legacyScan = try await work.scanSpaceRelease(client: client, filter: defaultFilter)
@@ -354,6 +381,16 @@ struct LocalPhoto {
             }
         )
         precondition(paused.stoppedEarly && paused.pausedByBackground && paused.passed.map(\.id) == ["clip-big"] && paused.remainingIDs.count == 3)
+        do {
+            _ = try await work.verifySpaceRelease(
+                client: client, scan: scan1, selectedIDs: cleanSelection.subtracting(["clip-big"]),
+                priorPassed: paused.passed, priorSkipped: paused.skippedBuckets,
+                priorRemainingIDs: paused.remainingIDs
+            )
+            print("FAIL resume accepted a previously verified item outside the current selection")
+            exit(1)
+        } catch PhotoReleaseError.changed {}
+        print("PASS paused verification refuses stale results after deselection")
         let resumed = try await work.verifySpaceRelease(
             client: client, scan: scan1, selectedIDs: cleanSelection,
             priorPassed: paused.passed, priorSkipped: paused.skippedBuckets,

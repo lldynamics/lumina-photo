@@ -301,6 +301,33 @@ struct SpaceReleaseCandidate: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Only the active scan can supply IDs for verification. Keep manual exclusions
+/// for the lifetime of this release screen, even while a filter hides them.
+struct SpaceReleaseSelection {
+    private var excluded = Set<String>()
+    private(set) var selected = Set<String>()
+
+    mutating func refresh(_ candidates: [SpaceReleaseCandidate]) {
+        selected = Set(candidates.lazy.map(\.id)).subtracting(excluded)
+    }
+
+    mutating func toggle(_ id: String) {
+        if selected.remove(id) != nil {
+            excluded.insert(id)
+        } else {
+            excluded.remove(id)
+            selected.insert(id)
+        }
+    }
+
+    mutating func select(_ ids: Set<String>, in candidates: [SpaceReleaseCandidate]) {
+        let visible = Set(candidates.map(\.id))
+        selected = ids.intersection(visible)
+        excluded.formUnion(visible)
+        excluded.subtract(selected)
+    }
+}
+
 struct SpaceReleaseScanResult: Sendable {
     let generation: UUID
     let scope: String
@@ -816,6 +843,14 @@ extension UploadModel {
         let orderedSelection = SpaceReleaseFilter(sort: sort ?? scan.filter.sort)
             .sortCandidates(scan.candidates.filter { selectedIDs.contains($0.id) })
         let alreadyPassedIDs = Set(priorPassed.map(\.id))
+        // A paused verification is only valid for the same selected candidates.
+        // Never carry a previous pass across an exclusion or a changed revision.
+        if !priorPassed.isEmpty {
+            let current = orderedSelection.filter { alreadyPassedIDs.contains($0.id) }
+            let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            guard alreadyPassedIDs.count == priorPassed.count, current.count == priorPassed.count,
+                  priorPassed.allSatisfy({ byID[$0.id] == $0 }) else { throw PhotoReleaseError.changed }
+        }
         let todo: [SpaceReleaseCandidate]
         if let priorRemainingIDs {
             let remainingSet = Set(priorRemainingIDs)

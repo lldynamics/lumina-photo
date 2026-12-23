@@ -669,9 +669,11 @@ struct GalleryViewer: View {
     private let moved: (String)->Void
     private let closeWindow: (() -> Void)?
     private let nativeZoomDismiss: Bool
+    private let previewOnly: Bool
 
     init(selection: ViewerSelection, album: AlbumLink? = nil, paging: ViewerPaging? = nil, closeWindow: (() -> Void)? = nil,
-         nativeZoomDismiss: Bool = false, moved: @escaping (String)->Void) {
+         nativeZoomDismiss: Bool = false, previewOnly: Bool = false, moved: @escaping (String)->Void) {
+        self.previewOnly = previewOnly
         self.closeWindow = closeWindow
         self.album = album
         self.nativeZoomDismiss = nativeZoomDismiss
@@ -791,7 +793,7 @@ struct GalleryViewer: View {
                 guard !zoomed, !locked, !holdingLive else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if dy < -16 && abs(dy) > abs(dx) * 1.35 && dragOffset == .zero {
+                if !previewOnly && dy < -16 && abs(dy) > abs(dx) * 1.35 && dragOffset == .zero {
                     pullUpAmount = min(64, -dy * 0.55)
                     return
                 }
@@ -822,7 +824,7 @@ struct GalleryViewer: View {
                     closeViewer()
                     return
                 }
-                if dy < -75 && abs(dy) > abs(dx) * 1.6 && dragOffset == .zero {
+                if !previewOnly && dy < -75 && abs(dy) > abs(dx) * 1.6 && dragOffset == .zero {
                     showInfo = true
                 }
                 if dragOffset != .zero {
@@ -905,13 +907,13 @@ struct GalleryViewer: View {
                 return .handled
             }
             .onKeyPress(.delete) {
-                guard !locked, !store.changingPhotos else { return .ignored }
+                guard !previewOnly, !locked, !store.changingPhotos else { return .ignored }
                 motion = false
                 removal = RemovalPlan([current], session: store.api?.session, queue: work.libraryQueue)
                 return .handled
             }
             .onKeyPress(characters: CharacterSet(charactersIn: "fieFIE012345"), phases: .down) { press in
-                guard !locked, press.modifiers.isEmpty else { return .ignored }
+                guard !previewOnly, !locked, press.modifiers.isEmpty else { return .ignored }
                 let ch = press.characters.lowercased()
                 switch ch {
                 case "f":
@@ -975,7 +977,7 @@ struct GalleryViewer: View {
                 let photo = current, scope = store.visibleScope
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
                 if scope == store.visibleScope && !Task.isCancelled && current.id == photo.id {
-                    store.remember([photo])
+                    if !previewOnly { store.remember([photo]) }
                     if abs(index - pageCenter) >= 8 && scrubOrigin == nil {
                         var tx = Transaction()
                         tx.disablesAnimations = true
@@ -1009,7 +1011,14 @@ struct GalleryViewer: View {
                 else if let id = current.local?.id, !store.local.contains(where: { $0.id == id }) { closeViewer() }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if visible { bottom.transition(.opacity) }
+                if visible && previewOnly {
+                    VStack(spacing: 8) {
+                        if items.count > 1 && vertical != .compact { filmstrip }
+                        Label("只读预览 · 返回清单后核验并移除", systemImage: "eye")
+                            .font(.footnote).padding(.bottom, 8)
+                            .accessibilityIdentifier("backup.previewOnly")
+                    }
+                } else if visible { bottom.transition(.opacity) }
             }
             .sheet(isPresented: $addToAlbum) { AlbumStudio(items: [current]) }
             .sheet(isPresented: $chooseCover) { CoverPicker(item: current) { queued = $0 } }
@@ -1041,6 +1050,7 @@ struct GalleryViewer: View {
         .interactiveDismissDisabled(locked)
         #if targetEnvironment(simulator)
         .task {
+            guard !previewOnly else { return }
             if let tab = ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"], ["editor", "wipe"].contains(tab) {
                 try? await Task.sleep(for:.milliseconds(800))
                 editing = true
