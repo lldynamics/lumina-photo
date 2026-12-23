@@ -11,7 +11,7 @@ import { findDuplicateInLibrary, verifyMediaIdentity } from './dedup.js';
 import { transferMediaFiles, type BoundTransferSources } from './fileTransfer.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from '../services/diskSpace.js';
 import { clearDeletedFoldersForActiveWrite, FolderOperationError, invalidateFolderTreeCache, normalizeFolderPath, resolveSafeFolderDir } from './folderAlbums.js';
-import { canonicalizeLibraryFolderPath, FolderPrivacyUnavailableError, getBlockingLockForFolder, isCaseInsensitiveDirectory } from './folderPrivacy.js';
+import { directLibraryFolderPath, FolderPrivacyUnavailableError, getBlockingLockForFolder, isCaseInsensitiveDirectory } from './folderPrivacy.js';
 import { classifyFile, isIgnoredEntryName, livePairCandidates, type ClassifiedFile } from './formats.js';
 import { computeQuickHash, fileMtimeMs, fileRevision } from './hash.js';
 import { captureImportEntry, ImportSource, type ImportPin } from './importSource.js';
@@ -218,7 +218,7 @@ export async function discoverUnitsInDirectory(
       try {
         const bound = source ? await bindUnit(source, pairUnit) : null;
         try {
-          paired = await isLikelyLivePhotoPair(bound?.unit.absPath ?? photo.absPath, bound?.unit.liveAbsPath ?? mov.absPath);
+          paired = await isLikelyLivePhotoPair(bound?.unit.absPath ?? photo.absPath, bound?.unit.liveAbsPath ?? mov.absPath) === true;
           // A partially delivered MOV may lack the metadata needed to pair
           // it. Do not turn an undecidable pair into two standalone imports.
           if (!paired && bound && await deferUnpaired?.(bound.unit)) {
@@ -325,7 +325,7 @@ export function resolveImportTargetLibrary(db: DatabaseSync, libraryId: number, 
     | undefined;
   if (!libRow) throw new FolderOperationError('目标图库目录不存在', 404);
   if (!rootAvailable(libRow.root_path, libRow.root_identity)) throw new FolderOperationError('图库原磁盘未连接', 409);
-  const baseTargetFolder = targetFolderPath ? canonicalizeLibraryFolderPath(libRow.root_path, targetFolderPath) : '';
+  const baseTargetFolder = targetFolderPath ? directLibraryFolderPath(libRow.root_path, targetFolderPath) : '';
   if (getBlockingLockForFolder(db, libraryId, baseTargetFolder, unlockedKeys)) {
     throw new FolderOperationError('目标文件夹已上锁，请先解锁后再导入照片', 403);
   }
@@ -362,7 +362,7 @@ function resolveArchiveDestFolder(
     sub = `${monthBucket.slice(0, 4)}/${monthBucket}`;
   }
   if (sub) {
-    destFolder = canonicalizeLibraryFolderPath(rootPath, destFolder ? `${destFolder}/${sub}` : sub);
+    destFolder = directLibraryFolderPath(rootPath, destFolder ? `${destFolder}/${sub}` : sub);
   }
   if (getBlockingLockForFolder(db, libraryId, destFolder, unlockedKeys)) {
     throw new Error(`目标归档子目录「${destFolder}」已上锁，请先解锁`);

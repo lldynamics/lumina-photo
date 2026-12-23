@@ -9,7 +9,7 @@ import { toNumber } from '../db/connection.js';
 import { buildScopedMediaFilter, buildWhereClause, sanitizeMediaFilterParams } from '../db/queries.js';
 import { createMacMetadataBatch, type MacMetadataWriter } from '../media/fileMetadata.js';
 import { transferMediaFiles } from '../media/fileTransfer.js';
-import { FolderOperationError, resolveSafeFolderDir } from '../media/folderAlbums.js';
+import { resolveSafeFolderDir } from '../media/folderAlbums.js';
 import { normalizeFolderPath } from '../media/folderPath.js';
 import { buildPrivacySqlCondition, getUnlockedFolderKeyList, getUnlockedFolderKeys, isCaseInsensitiveDirectory } from '../media/folderPrivacy.js';
 import { renderJpegExportBuffer } from '../media/imagePipeline.js';

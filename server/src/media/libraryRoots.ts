@@ -62,6 +62,7 @@ function cachedMacVolume(root: string, device: bigint): string | undefined {
       return nonBlock.volume;
     }
   }
+  return undefined;
 }
 
 function macVolumeTarget(device: bigint, name: string) {

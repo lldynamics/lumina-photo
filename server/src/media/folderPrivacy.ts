@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
 import { privacyCaseFold, privacyExactPath } from '../db/privacyCaseFold.js';
 import { safeCompareHex, signTokenHmac } from '../services/cryptoAuth.js';
-import { normalizeFolderPath } from './folderPath.js';
+import { FolderOperationError, normalizeFolderPath } from './folderPath.js';
 import type { FolderExclusionScope } from '../types.js';
 
 export const FOLDER_UNLOCK_COOKIE_NAME = 'lumina_folder_unlocks';
@@ -127,7 +127,17 @@ export function isLibraryCaseInsensitive(db: DatabaseSync, libraryId: number): b
   return isCaseInsensitiveDirectory(libraryRootForPrivacy(db, libraryId));
 }
 
+// Rule lookup must identify the protected directory even when a library points
+// to it by an alias. A mutation must reject the alias before it loses that detail.
 export function canonicalizeLibraryFolderPath(libraryRoot: string, folderPathRaw: string): string {
+  return resolveLibraryFolder(libraryRoot, folderPathRaw, true);
+}
+
+export function directLibraryFolderPath(libraryRoot: string, folderPathRaw: string): string {
+  return resolveLibraryFolder(libraryRoot, folderPathRaw, false);
+}
+
+function resolveLibraryFolder(libraryRoot: string, folderPathRaw: string, allowAlias: boolean): string {
   const clean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
   if (!clean) return '';
   try {
@@ -139,22 +149,26 @@ export function canonicalizeLibraryFolderPath(libraryRoot: string, folderPathRaw
     for (const seg of clean.split('/')) {
       if (stillExisting) {
         const candidate = path.join(curReal, seg);
-        if (fs.existsSync(candidate)) {
+        const entry = fs.lstatSync(candidate, { throwIfNoEntry: false });
+        if (!allowAlias && entry?.isSymbolicLink()) throw new FolderOperationError('文件夹路径包含符号链接', 403);
+        if (entry) {
           const realCandidate = fs.realpathSync.native(candidate);
           const rel = path.relative(realRoot, realCandidate);
-          if (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
-            resolvedParts.splice(0, resolvedParts.length, ...rel.split(path.sep).filter(Boolean));
-            curReal = realCandidate;
-            continue;
+          if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+            throw new FolderOperationError('目标路径超出图库子目录范围', 403);
           }
+          resolvedParts.splice(0, resolvedParts.length, ...rel.split(path.sep).filter(Boolean));
+          curReal = realCandidate;
+          continue;
         }
         stillExisting = false;
       }
       resolvedParts.push(seg);
     }
     return resolvedParts.join('/');
-  } catch {
-    return clean;
+  } catch (err) {
+    if (err instanceof FolderOperationError) throw err;
+    throw new FolderPrivacyUnavailableError(err);
   }
 }
 
@@ -162,7 +176,7 @@ export function canonicalizeLibraryFolderPathById(db: DatabaseSync, libraryId: n
   const clean = folderPathRaw ? normalizeFolderPath(folderPathRaw) : '';
   if (!clean) return '';
   const root = libraryRootForPrivacy(db, libraryId);
-  return root ? canonicalizeLibraryFolderPath(root, clean) : clean;
+  return root ? directLibraryFolderPath(root, clean) : clean;
 }
 
 interface UnlockCookiePayload {

@@ -6,7 +6,7 @@ import { buildFolderAlbumTrees, invalidateFolderTreeCache } from '../media/folde
 import { FolderOperationError } from '../media/folderPath.js';
 import {
   buildUnlockCookieValue,
-  canonicalizeLibraryFolderPath,
+  directLibraryFolderPath,
   canonicalizeLibraryFolderPathById,
   exclusionCodes,
   folderPrivacyKey,
@@ -25,6 +25,7 @@ import {
 } from '../media/folderPrivacy.js';
 import {
   extractClientIp,
+  rateLimitAddress,
   hashSecretAsync,
   MAX_SECRET_LENGTH,
   SlidingWindowRateLimiter,
@@ -132,7 +133,7 @@ export function registerFolderPrivacyRoutes(
       return reply.code(400).send({ error: '无效的文件夹路径' });
     }
     const folderPath = resolveFolderOr400(reply, () =>
-      req.body?.folderPath ? canonicalizeLibraryFolderPath(libRow.root_path, req.body.folderPath) : '',
+      req.body?.folderPath ? directLibraryFolderPath(libRow.root_path, req.body.folderPath) : '',
     );
     if (folderPath === null) return;
 
@@ -278,7 +279,7 @@ export function registerFolderPrivacyRoutes(
         return reply.code(400).send({ error: '请输入有效的文件夹密码' });
       }
 
-      const clientIp = extractClientIp(req, cfg);
+      const clientIp = rateLimitAddress(extractClientIp(req, cfg));
       const releaseIpAttempt = unlockIpLimiter.reserve(clientIp);
       if (!releaseIpAttempt) return reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
       const releaseAttempt = unlockLimiter.reserve(`${clientIp}::${folderPrivacyKey(blocking.libraryId, blocking.folderPath)}`);

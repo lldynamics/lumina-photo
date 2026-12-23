@@ -26,8 +26,9 @@ import type {
   MoveToFolderResult,
 } from '../types.js';
 import {
-  canonicalizeLibraryFolderPath,
+  directLibraryFolderPath,
   folderAncestors,
+  canonicalizeLibraryFolderPathById,
   folderPrivacyKey,
   getBlockingLockRule,
   getFolderPrivacyState,
@@ -110,6 +111,13 @@ export function resolveSafeFolderDir(
   const relative = path.relative(rootResolved, target);
   if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
     throw new FolderOperationError('目标路径超出图库根目录范围', 403);
+  }
+  let component = rootResolved;
+  for (const part of relative.split(path.sep)) {
+    component = path.join(component, part);
+    const info = fs.lstatSync(component, { throwIfNoEntry: false });
+    if (!info) break;
+    if (info.isSymbolicLink()) throw new FolderOperationError('文件夹路径包含符号链接', 403);
   }
   try {
     assertRealPathInsideRoot(rootResolved, target, false);
@@ -614,9 +622,9 @@ export async function createFolderAlbum(
   const segments = rawClean.split('/').map((seg) => sanitizeFolderSegment(seg));
   const relSubPath = segments.join('/');
   const parentPath = parentPathRaw
-    ? canonicalizeLibraryFolderPath(lib.rootPath, parentPathRaw)
+    ? directLibraryFolderPath(lib.rootPath, parentPathRaw)
     : '';
-  const folderPath = canonicalizeLibraryFolderPath(
+  const folderPath = directLibraryFolderPath(
     lib.rootPath,
     parentPath ? `${parentPath}/${relSubPath}` : relSubPath,
   );
@@ -658,7 +666,7 @@ export async function renameFolderAlbum(
   checkAccess?: (source: string, target: string) => void,
 ): Promise<{ folderPath: string }> {
   const lib = getLibraryRow(db, libraryId);
-  const source = canonicalizeLibraryFolderPath(lib.rootPath, folderPathRaw);
+  const source = directLibraryFolderPath(lib.rootPath, folderPathRaw);
   if (!source) throw new FolderOperationError('不能重命名图库根目录', 400);
   const dir = path.posix.dirname(source);
   const cleanName = sanitizeFolderSegment(newNameRaw);
@@ -675,10 +683,10 @@ export async function moveFolderAlbum(
 ): Promise<{ libraryId: number; folderPath: string }> {
   const srcLib = getLibraryRow(db, libraryId);
   const dstLib = getLibraryRow(db, targetLibraryId);
-  const source = canonicalizeLibraryFolderPath(srcLib.rootPath, folderPathRaw);
+  const source = directLibraryFolderPath(srcLib.rootPath, folderPathRaw);
   if (!source) throw new FolderOperationError('不能移动图库根目录', 400);
   const parent = targetParentPathRaw
-    ? canonicalizeLibraryFolderPath(dstLib.rootPath, targetParentPathRaw)
+    ? directLibraryFolderPath(dstLib.rootPath, targetParentPathRaw)
     : '';
   const target = parent
     ? `${parent}/${path.posix.basename(source)}`
@@ -698,7 +706,7 @@ async function relocateFolder(
   onMovedIds?: (ids: number[]) => void,
 ) {
   const from = getLibraryRow(db, sourceId), to = getLibraryRow(db, targetId);
-  const source = canonicalizeLibraryFolderPath(from.rootPath, sourceRaw);
+  const source = directLibraryFolderPath(from.rootPath, sourceRaw);
   const assertAccess = () => checkAccess?.(source, target);
   assertAccess();
   if (sourceId === targetId && source === target) return;
@@ -922,7 +930,7 @@ function createOriginalDirectoryGuard(db: DatabaseSync): (directory: string) => 
   };
 }
 
-async function hasAnyRealFiles(dirPath: string, protectRetained = false): Promise<boolean> {
+async function hasAnyRealFiles(db: DatabaseSync, root: string, dirPath: string, protectRetained = false): Promise<boolean> {
   const entries = await fsPromises
     .readdir(dirPath, { withFileTypes: true });
   const names = new Set(entries.map(entry => entry.name));
@@ -937,10 +945,11 @@ async function hasAnyRealFiles(dirPath: string, protectRetained = false): Promis
       if (isLuminaInternalHiddenDir(e.name)) {
         // An unregistered master must also survive deleting an otherwise empty folder.
         if (protectRetained || e.name.startsWith('.lumina-transfer-recovery-') ||
+            (e.name.startsWith('.lumina-retained-original-') && !await retainedSnapshot(db, root, full)) ||
             (e.name === '.lumina-originals' && (await fsPromises.readdir(full)).length)) return true;
         continue;
       }
-      if (await hasAnyRealFiles(full, protectRetained)) return true;
+      if (await hasAnyRealFiles(db, root, full, protectRetained)) return true;
     } else {
       return true;
     }
@@ -974,7 +983,7 @@ export async function deleteFolderAlbum(
   options: { protectRetained?: boolean; assertAccess?: () => void; onTrashedIds?: (ids: number[]) => void } = {},
 ): Promise<{ trashedMediaCount: number; removedDir: boolean }> {
   const lib = getLibraryRow(db, libraryId);
-  const folderPath = normalizeFolderPath(folderPathRaw);
+  const folderPath = canonicalizeLibraryFolderPathById(db, libraryId, folderPathRaw);
   if (!folderPath) {
     throw new FolderOperationError('不能删除图库根目录', 400);
   }
@@ -1023,11 +1032,11 @@ export async function deleteFolderAlbum(
   let stillHasFiles = false;
   await scanner.withWatchSuppressed([libraryId], async () => {
     if (fs.existsSync(absDir)) {
-      stillHasFiles = containsEditOriginal(absDir) || await hasAnyRealFiles(absDir, options.protectRetained);
+      stillHasFiles = containsEditOriginal(absDir) || await hasAnyRealFiles(db, lib.rootPath, absDir, options.protectRetained);
       options.assertAccess?.();
       if (!stillHasFiles) {
         const res = await moveFilesToOsTrash([absDir], [lib.rootPath], async () => {
-          if (!rootAvailable(lib.rootPath, lib.rootIdentity) || await hasAnyRealFiles(absDir, options.protectRetained) ||
+          if (!rootAvailable(lib.rootPath, lib.rootIdentity) || await hasAnyRealFiles(db, lib.rootPath, absDir, options.protectRetained) ||
             containsEditOriginal(absDir) || isPathActiveInTransfer(absDir)) {
             throw new Error('目录内容或所在磁盘已改变，已停止清理');
           }
@@ -1118,9 +1127,9 @@ export async function cleanupEmptyDeletedFoldersAfterPurge(
     let gone = !fs.existsSync(absDir);
     if (!gone) {
       await scanner.withWatchSuppressed([libraryId], async () => {
-        if (fs.existsSync(absDir) && !containsEditOriginal(absDir) && !(await hasAnyRealFiles(absDir))) {
+        if (fs.existsSync(absDir) && !containsEditOriginal(absDir) && !(await hasAnyRealFiles(db, lib.rootPath, absDir))) {
           await moveFilesToOsTrash([absDir], [lib.rootPath], async () => {
-            if (!rootAvailable(lib.rootPath, lib.rootIdentity) || await hasAnyRealFiles(absDir) ||
+            if (!rootAvailable(lib.rootPath, lib.rootIdentity) || await hasAnyRealFiles(db, lib.rootPath, absDir) ||
               containsEditOriginal(absDir) || isPathActiveInTransfer(absDir)) {
               throw new Error('目录内容已变化');
             }
@@ -1422,7 +1431,7 @@ export async function moveOrCopyMediaToFolder(
 
   const dstLib = getLibraryRow(db, targetLibraryId);
   const targetFolderPath = targetFolderPathRaw
-    ? canonicalizeLibraryFolderPath(dstLib.rootPath, targetFolderPathRaw)
+    ? directLibraryFolderPath(dstLib.rootPath, targetFolderPathRaw)
     : '';
   const destDir = resolveSafeFolderDir(dstLib.rootPath, targetFolderPath);
   assertDestination?.(targetFolderPath);

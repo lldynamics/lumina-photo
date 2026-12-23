@@ -198,7 +198,13 @@ async function recover(move: PendingMove, onRestore?: (name: string) => void) {
       if (!verified) await restoreParked(copy, dest + ' (恢复暂存)');
     }
     // Keep any remaining entries; a concurrent writer may still hold them open.
-    await retainStage(targetStage, 'transfer-recovery-folder');
+    if (move.committed && rootAvailable(targetStage, move.target_stage_id)) {
+      try { await fs.rmdir(targetStage); }
+      catch (err) {
+        if (!['ENOTEMPTY', 'EEXIST'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+        await retainStage(targetStage, 'transfer-recovery-folder');
+      }
+    } else await retainStage(targetStage, 'transfer-recovery-folder');
   }
   return keptOriginal || !await statEntry(parked);
 }

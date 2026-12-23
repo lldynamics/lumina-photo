@@ -357,7 +357,7 @@ export function registerImportRoutes(
             throw new FolderOperationError(INVALID_UPLOAD_DIRECTORY, 400);
           }
           const cleanName = sanitizeUploadFilename(part.filename ?? '');
-          if (!cleanName) {
+          if (!cleanName || !classifyFile(cleanName)) {
             part.file.resume();
             throw new FolderOperationError('上传文件名无效', 400);
           }
@@ -381,7 +381,7 @@ export function registerImportRoutes(
             }
             targetPath = effectiveMode === 'preserve'
               ? uploadPath(baseDir, `${parsedName.name} (${i})${parsedName.ext}`)
-              : uploadPath(path.join(stagingDir, `dup_${i}`), cleanName);
+              : uploadPath(path.join(stagingDir, 'dup_' + crypto.randomUUID()), cleanName);
           }
           await fsPromises.mkdir(path.dirname(targetPath), { recursive: true });
           const fileHasher = crypto.createHash('sha256');
@@ -919,7 +919,7 @@ export function registerImportRoutes(
   let lastChunkSweepTs = 0;
   async function pruneStaleChunkUploads(force = false): Promise<void> {
     const now = Date.now();
-    if (!force && now - lastChunkSweepTs < 30 * 60_000) return;
+    if (!force && now - lastChunkSweepTs < 5 * 60_000) return;
     lastChunkSweepTs = now;
     const chunksRoot = path.join(cfg.tmpDir, 'chunks');
     for (const ent of await fsPromises.readdir(chunksRoot, { withFileTypes: true }).catch(() => [])) {
@@ -928,7 +928,10 @@ export function registerImportRoutes(
       const dirStat =
         (await fsPromises.stat(path.join(sessionDir, 'meta.json')).catch(() => null)) ??
         (await fsPromises.stat(sessionDir).catch(() => null));
-      if (dirStat && now - dirStat.mtimeMs > CHUNK_SESSION_TTL_MS) {
+      if (!dirStat || now - dirStat.mtimeMs < 15 * 60_000) continue;
+      const empty = (await fsPromises.readdir(sessionDir).catch(() => ['unknown'])).every(name => name === 'meta.json');
+      if (pendingSessions.has(ent.name) || completing.has(ent.name) || writers.has(ent.name) || deleting.has(ent.name)) continue;
+      if (empty || now - dirStat.mtimeMs > CHUNK_SESSION_TTL_MS) {
         verifiedChunkRevisions.delete(ent.name);
         await fsPromises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
       }

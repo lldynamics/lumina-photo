@@ -9,7 +9,7 @@ import { openDatabase } from '../src/db/connection.js';
 import { getAlbumTree, getLibraries, getSmartAlbumsWithCounts, getTagsWithCounts } from '../src/db/queries.js';
 import { initSchema } from '../src/db/schema.js';
 import { albumHasUnauthorizedMedia } from '../src/routes/albums.js';
-import { buildUnlockCookieValue, canonicalizeLibraryFolderPath, folderPrivacyKey, isPathCoveredByRule, parseUnlockedFolderKeys, revokeFolderUnlocks } from '../src/media/folderPrivacy.js';
+import { buildUnlockCookieValue, canonicalizeLibraryFolderPath, directLibraryFolderPath, folderPrivacyKey, isPathCoveredByRule, parseUnlockedFolderKeys, revokeFolderUnlocks } from '../src/media/folderPrivacy.js';
 import { hashSecretAsync } from '../src/services/cryptoAuth.js';
 import { resolveSafeMediaPath, UnsafePathError } from '../src/media/osTrash.js';
 
@@ -75,6 +75,9 @@ test('privacy mutations and metadata respect locks, trash, scope and current unl
     assert.throws(() => ai.updatePerson(person, { name: 'blocked again' }, [a], unlocked), AiPermissionError);
 
     assert.equal(canonicalizeLibraryFolderPath(lib1, 'alias'), 'vault/nested');
+    assert.equal(directLibraryFolderPath(lib1, 'vault/nested'), 'vault/nested');
+    assert.throws(() => directLibraryFolderPath(lib1, 'alias'), { statusCode: 403 });
+    assert.throws(() => directLibraryFolderPath(lib1, 'alias/child'), { statusCode: 403 });
     fs.writeFileSync(path.join(lib1, 'vault', 'nested', 'photo.jpg'), 'original');
     fs.symlinkSync(path.join(lib1, 'vault', 'nested', 'photo.jpg'), path.join(lib1, 'public-link.jpg'));
     assert.throws(() => resolveSafeMediaPath(lib1, 'public-link.jpg'), UnsafePathError);

@@ -14,6 +14,10 @@ export function normalizeFolderPath(raw: string): string {
   if (!clean) return '';
   const parts = clean.split('/');
   for (const p of parts) {
+    if (process.platform === 'win32' && (/[<>:"|?*\x00-\x1f]|[. ]$/.test(p) ||
+        /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(p))) {
+      throw new FolderOperationError('文件夹名称不适用于 Windows', 400);
+    }
     if (!p || p === '.' || p === '..' || p.startsWith('.')) {
       throw new FolderOperationError(`文件夹路径包含非法段: ${p}`, 400);
     }
