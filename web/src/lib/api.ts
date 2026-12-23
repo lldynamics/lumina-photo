@@ -371,6 +371,7 @@ export const api = {
 
   getAiStatus: (signal?: AbortSignal) => apiGet<AiStatusResponse>('/api/ai/status', signal),
   updateAiSettings: (patch: { hfMirror?: 'official' | 'mirror'; ocrScope?: 'screenshots' | 'all' }) => apiPatch<AiStatusResponse>('/api/ai/settings', patch),
+  cancelClipDownload: () => apiPost<AiStatusResponse>('/api/ai/models/clip/download/cancel', {}),
   downloadClipModel: () => apiPost<AiStatusResponse>('/api/ai/models/clip/download', {}),
   clearClipModelCache: () => apiDelete<AiStatusResponse>('/api/ai/models/clip/cache'),
   startAiTask: (task: AiTaskKey | 'all', reindex = false) => apiPost<AiStatusResponse>('/api/ai/start', { task, reindex }),

@@ -56,7 +56,7 @@ export function isVerified(root: string, channel: Channel, stamp: string) {
 }
 
 export async function prepareModel(root: string, channel: Channel, mirror: boolean, localOnly: boolean,
-  signal: AbortSignal, progress: (pct: number, name: string) => void) {
+  signal: AbortSignal, progress: (pct: number, name: string, received?: number) => void) {
   const names = files(channel);
   const total = names.reduce((sum,name) => sum + manifest[name].size, 0);
   let processed = 0;
@@ -88,7 +88,7 @@ export async function prepareModel(root: string, channel: Channel, mirror: boole
           bytes += chunk.length;
           if (bytes > size) throw new Error('模型文件过大');
           hash.update(chunk);
-          progress(Math.round(100 * (processed + bytes) / total), name);
+          progress(Math.round(100 * (processed + bytes) / total), name, chunk.length);
           yield chunk;
         }
       }

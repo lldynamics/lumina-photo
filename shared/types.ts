@@ -896,6 +896,8 @@ export interface ClipModelCacheStatus {
   cached: boolean;
   sizeBytes: number;
   downloading: boolean;
+  receivedBytes?: number;
+  bytesPerSecond?: number;
   downloadProgress: number | null;
   downloadMessage: string | null;
   lastError: string | null;

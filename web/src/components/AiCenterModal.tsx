@@ -10,6 +10,16 @@ import type { AiStatusResponse, AiTaskKey, UserRole } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
 import { Notice, SegmentedControl } from './shared/ui';
 
+function TransferRate({ bytes, speed }: { bytes: number; speed: number }) {
+  const [stalledAt, setStalledAt] = useState<number>();
+  React.useEffect(() => {
+    // SSE emits only on progress, so an idle connection needs a local expiry.
+    const timer = window.setTimeout(() => setStalledAt(bytes), 3500);
+    return () => window.clearTimeout(timer);
+  }, [bytes]);
+  return <span>本次已接收 {(bytes / 1e6).toFixed(1)} MB · {formatBytes(stalledAt === bytes ? 0 : speed)}/s</span>;
+}
+
 const ProgressBox: React.FC<{
   title: React.ReactNode;
   valueLabel: React.ReactNode;
@@ -185,11 +195,19 @@ export const AiCenterModal: React.FC<{
               </div>
 
               {cm?.downloading && (
-                <ProgressBox
-                  title={cm.downloadMessage || '正在下载 SigLIP2 模型权重...'}
-                  valueLabel={typeof cm.downloadProgress === 'number' ? `${cm.downloadProgress}%` : '准备中'}
-                  pct={typeof cm.downloadProgress === 'number' ? Math.max(4, cm.downloadProgress) : 10}
-                />
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <TransferRate bytes={cm.receivedBytes ?? 0} speed={cm.bytesPerSecond ?? 0} />
+                    <button type="button" className="shrink-0 rounded-lg border px-3 min-h-10" disabled={busyKey !== null}
+                      onClick={() => void runAction('cancel-clip', api.cancelClipDownload, '已取消本次下载，已核验的文件会保留')}>取消下载</button>
+                  </div>
+                  <ProgressBox
+                    title={cm.downloadMessage || '正在下载 SigLIP2 模型权重...'}
+                    valueLabel={typeof cm.downloadProgress === 'number' ? `${cm.downloadProgress}%` : '准备中'}
+                    pct={typeof cm.downloadProgress === 'number' ? Math.max(4, cm.downloadProgress) : 10}
+                  />
+                  <p className="text-xs text-zinc-500">长时间没有进度时可取消下载，切换到{status?.hfMirror === 'mirror' ? '官方源' : '国内镜像'}后重试。</p>
+                </div>
               )}
 
               {cm?.lastError && (

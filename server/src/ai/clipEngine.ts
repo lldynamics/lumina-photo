@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import type { AppConfig } from '../config.js';
 import { l2Normalize } from './vectorMath.js';
 
-export type DownloadProgressCallback = (pct: number | null, message: string | null) => void;
+export type DownloadProgressCallback = (pct: number | null, message: string | null, received?: number) => void;
 
 export interface ClipModelDiskInfo {
   cacheDir: string;
@@ -21,7 +21,7 @@ export interface SemanticEmbeddingEngine {
   isLoaded(kind?: 'vision' | 'text'): boolean;
   setHfMirror?(mirror: 'official' | 'mirror'): void;
   getCacheInfo?(): ClipModelDiskInfo;
-  prefetch?(onProgress?: DownloadProgressCallback): Promise<void>;
+  prefetch?(onProgress?: DownloadProgressCallback, signal?: AbortSignal): Promise<void>;
   cancelLoads?(): void;
   clearCache?(): Promise<void>;
   embedImage(imagePath: string, onProgress?: DownloadProgressCallback): Promise<Float32Array>;
@@ -121,16 +121,16 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     return info;
   }
 
-  async prefetch(onProgress?: DownloadProgressCallback): Promise<void> {
+  async prefetch(onProgress?: DownloadProgressCallback, signal?: AbortSignal): Promise<void> {
     await this.runExclusiveAll(async () => {
-      await this.ensureChannelLoaded('vision', (pct, msg) => {
+      await this.ensureChannelLoaded('vision', (pct, msg, received) => {
         if (pct === null) return;
-        onProgress?.(Math.min(50, Math.round(pct * 0.5)), msg ? `[1/2 视觉权重] ${msg}` : '正在下载视觉权重...');
-      });
-      await this.ensureChannelLoaded('text', (pct, msg) => {
+        onProgress?.(Math.min(50, Math.round(pct * 0.5)), msg ? `[1/2 视觉权重] ${msg}` : '正在下载视觉权重...', received);
+      }, false, signal);
+      await this.ensureChannelLoaded('text', (pct, msg, received) => {
         if (pct === null) return;
-        onProgress?.(Math.min(100, 50 + Math.round(pct * 0.5)), msg ? `[2/2 文本权重] ${msg}` : '正在下载文本权重...');
-      });
+        onProgress?.(Math.min(100, 50 + Math.round(pct * 0.5)), msg ? `[2/2 文本权重] ${msg}` : '正在下载文本权重...', received);
+      }, false, signal);
       this.cachedDiskInfo = null;
       onProgress?.(null, null);
     });
@@ -196,21 +196,24 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
   }
 
   // Callers run on the per-channel queue (or the shared prefetch barrier).
-  private async ensureChannelLoaded(channel: 'vision' | 'text', onProgress?: DownloadProgressCallback, localOnly = false): Promise<void> {
+  private async ensureChannelLoaded(channel: 'vision' | 'text', onProgress?: DownloadProgressCallback, localOnly = false, parent?: AbortSignal): Promise<void> {
+    parent?.throwIfAborted();
     if (this.closing) throw new Error('服务正在关闭');
     if (channel === 'vision' ? this.processor && this.visionModel && this.RawImageCtor : this.tokenizer && this.textModel) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const abort = () => controller.abort(parent?.reason);
+    parent?.addEventListener('abort', abort, { once: true });
     this.loading.add(controller);
     const timer = setTimeout(() => controller.abort(new Error('模型加载超时，请检查网络后重试')), 180_000).unref();
     const cancelled = new Promise<never>((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     });
     const load = (async () => {
-      const { hf, progressCallback } = await this.getTransformersModule((pct, message) => {
+      const { hf, progressCallback } = await this.getTransformersModule((pct, message, received) => {
         if (signal.aborted) return;
         timer.refresh();
-        onProgress?.(pct, message);
+        onProgress?.(pct, message, received);
       }, channel, signal, localOnly);
       signal.throwIfAborted();
       const options = { local_files_only: true, progress_callback: progressCallback };
@@ -246,6 +249,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
       throw error;
     } finally {
       clearTimeout(timer);
+      parent?.removeEventListener('abort', abort);
       this.loading.delete(controller);
     }
   }

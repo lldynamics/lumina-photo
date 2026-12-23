@@ -32,7 +32,7 @@ export function registerAiRoutes(
           ...status,
           clipModel: {
             ...status.clipModel,
-            cacheDir: '',
+            cacheDir: '', receivedBytes: undefined, bytesPerSecond: undefined,
             lastError: status.clipModel.lastError ? '模型加载失败，请查看服务器日志' : null,
           },
         };
@@ -82,6 +82,11 @@ export function registerAiRoutes(
   app.post('/api/ai/models/clip/download', async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可下载或管理本地 AI 模型')) return;
     return await ai.downloadClipModel(null);
+  });
+
+  app.post('/api/ai/models/clip/download/cancel', async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '仅管理员可取消模型下载')) return;
+    return ai.cancelClipDownload();
   });
 
   app.delete('/api/ai/models/clip/cache', async (req, reply) => {

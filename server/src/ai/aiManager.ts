@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { DownloadMeter } from './downloadMeter.js';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { isWithinQuietHours, msUntilQuietHoursStart, type AppConfig } from '../config.js';
@@ -155,6 +156,8 @@ export class AiManager {
   private lastStatusEmitTs = 0;
   private pendingEmitTimer: NodeJS.Timeout | null = null;
   private clipDownloadState = {
+    controller: null as AbortController | null,
+    meter: new DownloadMeter(),
     downloading: false,
     downloadProgress: null as number | null,
     downloadMessage: null as string | null,
@@ -527,6 +530,8 @@ export class AiManager {
         cached: diskInfo.cached,
         sizeBytes: diskInfo.sizeBytes,
         downloading: this.clipDownloadState.downloading,
+        receivedBytes: this.clipDownloadState.meter.receivedBytes,
+        bytesPerSecond: this.clipDownloadState.downloading ? this.clipDownloadState.meter.bytesPerSecond() : 0,
         downloadProgress: this.clipDownloadState.downloadProgress,
         downloadMessage: this.clipDownloadState.downloadMessage,
         lastError: this.clipDownloadState.lastError,
@@ -548,7 +553,9 @@ export class AiManager {
 
   async downloadClipModel(allowedLibraryIds?: number[] | null): Promise<AiStatusResponse> {
     if (this.stoppedAll || this.clipDownloadState.downloading) return this.getStatus(allowedLibraryIds);
+    const controller = new AbortController();
     Object.assign(this.clipDownloadState, {
+      controller, meter: new DownloadMeter(),
       downloading: true,
       downloadProgress: 0,
       downloadMessage: this.hfMirror === 'mirror' ? '正在连接国内加速镜像 (hf-mirror.com)...' : '正在连接官方源 (huggingface.co)...',
@@ -558,26 +565,44 @@ export class AiManager {
 
     this.clipDownloadState.promise = (async () => {
       try {
-        await this.clipEngine.prefetch?.((pct, msg) => {
+        await this.clipEngine.prefetch?.((pct, msg, received = 0) => {
+          if (controller.signal.aborted) return;
+          this.clipDownloadState.meter.record(received);
           this.clipDownloadState.downloadProgress = pct;
           this.clipDownloadState.downloadMessage = msg;
           this.emitStatus(false);
-        });
+        }, controller.signal);
       } catch (err) {
+        if (controller.signal.aborted) return;
         this.clipDownloadState.lastError = (err as Error).message || 'SigLIP2 模型下载失败';
       } finally {
-        Object.assign(this.clipDownloadState, {
-          downloading: false,
-          downloadProgress: null,
-          downloadMessage: null,
-          promise: null,
-        });
-        this.touchModelActivity();
-        this.emitStatus(true);
+        // A cancelled queue entry can exit after the user has already retried.
+        if (this.clipDownloadState.controller === controller) this.finishClipDownload();
       }
     })();
 
     return this.getStatus(allowedLibraryIds);
+  }
+
+  cancelClipDownload(): AiStatusResponse {
+    const controller = this.clipDownloadState.controller;
+    if (controller) {
+      controller.abort();
+      this.finishClipDownload();
+    }
+    return this.getStatus(null);
+  }
+
+  private finishClipDownload() {
+    Object.assign(this.clipDownloadState, {
+      controller: null,
+      downloading: false,
+      downloadProgress: null,
+      downloadMessage: null,
+      promise: null,
+    });
+    this.touchModelActivity();
+    this.emitStatus(true);
   }
 
   async clearClipModelCache(allowedLibraryIds?: number[] | null): Promise<AiStatusResponse> {
@@ -1479,6 +1504,7 @@ export class AiManager {
 
   async stopAll(): Promise<void> {
     this.stoppedAll = true;
+    this.clipDownloadState.controller?.abort();
     this.clipEngine.cancelLoads?.();
     this.invalidateFaceCentroidCache();
     this.hiddenIndexedCache = null;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -8,6 +8,8 @@ import { AiManager, type AiManagerOverrides } from '../src/ai/aiManager.js';
 import Fastify from 'fastify';
 import { registerAiRoutes } from '../src/routes/ai.js';
 import { setRequestAuth } from '../src/routes/auth.js';
+import { prepareModel } from '../src/ai/siglipFiles.js';
+import { DownloadMeter } from '../src/ai/downloadMeter.js';
 import { Siglip2Engine } from '../src/ai/clipEngine.js';
 import { TesseractOcrEngine } from '../src/ai/ocrEngine.js';
 import { clusterFacesAsync, createFaceCentroidCache, serializeFaceEmbedding } from '../src/ai/faceEngine.js';
@@ -355,6 +357,7 @@ test('a member can reopen an idle cached text channel but cannot initiate a down
   });
   registerAiRoutes(app,ai,()=>true,()=>true);
   try {
+    assert.equal((await app.inject({ method:'POST', url:'/api/ai/models/clip/download/cancel' })).statusCode,403);
     assert.equal((await app.inject('/api/ai/search?q=test')).statusCode,403);
     assert.deepEqual(requests,[]);
     cached = true;
@@ -485,4 +488,97 @@ test('ONNX releases aliased output tensors once, including when inference throws
   fail = true;
   await assert.rejects(engine.embedText('red'),/inference failed/);
   assert.equal(disposed,3);
+});
+
+test('cancelling a partial model file removes the incomplete download and supports switching source', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'lumina-model-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hosts: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    hosts.push(new URL(url).hostname);
+    return new Response(new Uint8Array(32));
+  });
+  for (const mirror of [false, true]) {
+    const controller = new AbortController();
+    let bytes = 0;
+    await assert.rejects(prepareModel(dir, 'vision', mirror, false, controller.signal, (_, _name, chunk) => {
+      bytes += chunk ?? 0;
+      controller.abort();
+    }), { name: 'AbortError' });
+    assert.equal(bytes, 32);
+    assert.deepEqual((await readdir(dir, { recursive: true })).filter(name => name.includes('.tmp.')), []);
+  }
+  assert.deepEqual(hosts, ['huggingface.co', 'hf-mirror.com']);
+});
+
+test('download speed excludes cache hits and drops to zero when the transfer stalls', () => {
+  const meter = new DownloadMeter();
+  meter.record(0, 0);
+  assert.equal(meter.bytesPerSecond(100), 0);
+  meter.record(1024, 500);
+  meter.record(1024, 600);
+  assert.equal(meter.bytesPerSecond(1500), 2048);
+  assert.equal(meter.bytesPerSecond(4000), 0);
+  meter.record(512, 4500);
+  assert.equal(meter.bytesPerSecond(4600), 512);
+  assert.equal(meter.receivedBytes, 2560);
+});
+
+test('prefetch cancellation isolates stale progress, retry and text search', async t => {
+  const old = Promise.withResolvers<void>();
+  const retry = Promise.withResolvers<void>();
+  const signals: AbortSignal[] = [];
+  const { ai } = await setup(t, { clipEngine: {
+    modelId: 'fixture', isLoaded: () => true, dispose: async () => {},
+    embedImage: async () => new Float32Array([1]), embedText: async () => new Float32Array([1]),
+    prefetch: async (progress, signal) => {
+      assert.ok(signal);
+      signals.push(signal);
+      progress?.(10, 'receiving', 512);
+      await (signals.length === 1 ? old : retry).promise;
+      progress?.(99, 'late', 999);
+      signal.throwIfAborted();
+    },
+  } });
+  try {
+    const started = (await ai.downloadClipModel()).clipModel;
+    assert.equal(started.receivedBytes, 512);
+    assert.ok((started.bytesPerSecond ?? 0) > 0);
+    assert.equal(ai.cancelClipDownload().clipModel.downloading, false);
+    assert.equal(signals[0].aborted, true);
+    await ai.downloadClipModel();
+    old.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    const next = ai.getStatus().clipModel;
+    assert.deepEqual([next.downloading, next.receivedBytes, next.downloadProgress, next.lastError], [true, 512, 10, null]);
+    assert.equal((await ai.semanticSearch('海边')).query, '海边');
+    retry.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ai.getStatus().clipModel.downloading, false);
+    assert.equal(signals[1].aborted, false);
+  } finally { old.resolve(); retry.resolve(); }
+});
+
+test('prefetch abort reaches the active engine channel without closing the engine', async t => {
+  const { cfg } = await setup(t);
+  const engine = new Siglip2Engine(cfg);
+  const controller = new AbortController();
+  const started = Promise.withResolvers<AbortSignal>();
+  let loads = 0;
+  const intercept = engine as unknown as { getTransformersModule: (cb: unknown, channel: string, signal: AbortSignal) => Promise<unknown> };
+  intercept.getTransformersModule = async (_cb, _channel, signal) => {
+    if (++loads > 1) throw new Error('retry reached loader');
+    started.resolve(signal);
+    return await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  };
+  try {
+    const download = engine.prefetch(undefined, controller.signal);
+    const active = await started.promise;
+    controller.abort();
+    await assert.rejects(download, { name: 'AbortError' });
+    assert.ok(active.aborted);
+    await assert.rejects(engine.prefetch(), /retry reached loader/);
+    await assert.rejects(engine.prefetch(undefined, controller.signal), { name: 'AbortError' });
+    assert.equal(loads, 2);
+  } finally { await engine.dispose(); }
 });
