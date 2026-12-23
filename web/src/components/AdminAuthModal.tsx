@@ -56,7 +56,19 @@ export const AdminLoginGate: React.FC<{
         )}
 
         {localOwner && (
-          <p className="text-xs">尚未设置管理员密码。请使用相册数据目录（默认 ~/.lumina-photo）中 .owner-access 文件的内容登录，再到「安全与成员」设置密码。</p>
+          <div className="space-y-2 text-xs leading-relaxed">
+            <p>尚未设置管理员密码。请在运行相册的电脑上用本机凭据登录，再到「安全与成员」设置密码。</p>
+            <details className="space-y-2 break-words">
+              <summary className="cursor-pointer font-medium text-indigo-600 dark:text-indigo-400">如何找到本机凭据</summary>
+              <p>使用 Mac 菜单栏或 Linux 托盘时，选择「复制初次登录凭据」，在 60 秒内粘贴到下方登录。凭据仅本机可用一次，请勿分享。</p>
+              <p>没有托盘入口时，可手动查找本机凭据。</p>
+              <ol className="list-decimal pl-4 space-y-1">
+                <li>打开相册数据目录，默认是 <code>~/.lumina-photo</code>。如果更改过存储位置，请使用实际目录。</li>
+                <li>Mac 在访达按 ⇧⌘G 可前往该目录，按 ⇧⌘. 显示隐藏文件。在其他系统请打开文件管理器的“显示隐藏文件”。</li>
+                <li>用文本编辑器打开 <code>.owner-access</code>，仅将文件内容粘贴到下方凭据框。请勿转发或分享截图。</li>
+              </ol>
+            </details>
+          </div>
         )}
 
         {!namedLogin && (authStatus?.hasUsers || memberMode) && (
@@ -91,7 +103,7 @@ export const AdminLoginGate: React.FC<{
             <input id="album-passcode"
               name="password" autoComplete={localOwner ? 'off' : 'current-password'}
               type="password" autoFocus={!showUsername} value={passcode} onChange={(e) => setPasscode(e.target.value)}
-              placeholder={namedLogin ? '输入密码' : memberMode ? '输入成员访问口令...' : localOwner ? '粘贴 .owner-access 中的内容' : '输入管理员密码'}
+              placeholder={namedLogin ? '输入密码' : memberMode ? '输入成员访问口令...' : localOwner ? '粘贴本机管理员凭据' : '输入管理员密码'}
               className={`${INPUT_CLS} text-sm py-2.5 px-3.5`}
             />
           </div>
@@ -337,7 +349,7 @@ export const AdminSecurityModal: React.FC<{
                 </Field>
                 <label className="flex items-start gap-2 cursor-pointer">
                   <input type="checkbox" checked={requireOnLoopback} onChange={(e) => setRequireOnLoopback(e.target.checked)} className="mt-0.5" />
-                  <span className="text-zinc-600 dark:text-zinc-300 leading-relaxed">本机管理工具也必须登录（关闭时可使用数据目录中的 .owner-access 凭据）</span>
+                  <span className="text-zinc-600 dark:text-zinc-300 leading-relaxed">本机管理工具也必须登录（关闭时可使用本机管理员凭据）</span>
                 </label>
 
                 <Notice tone="error">{act.error}</Notice>

@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buildApp } from './app.js';
+import { issueTrayLoginCode, trayLoginAvailable } from './routes/auth.js';
+import { isLoopbackAddress } from './services/cryptoAuth.js';
 import { AiManager } from './ai/aiManager.js';
 import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from './config.js';
 import { assertSqliteFts5, openDatabase } from './db/connection.js';
@@ -88,6 +90,20 @@ async function main() {
   app = await buildApp(cfg, db, scanner, lan, ai, autoIngest);
   if (shuttingDown) return;
 
+  let trayLoginEnabled = false;
+  if (process.env.LUMINA_SUPERVISED === '1' && process.connected) {
+    app.addHook('onResponse', async req => {
+      if (!shuttingDown && trayLoginEnabled && process.connected && req.routeOptions.url === '/api/auth/passcode') {
+        process.send?.({ type: 'trayLoginStatus', available: trayLoginAvailable(cfg, db) }, () => {});
+      }
+    });
+    process.on('message', message => {
+      if (shuttingDown || !process.connected || !trayLoginEnabled || message !== 'copyTrayLogin') return;
+      const code = issueTrayLoginCode(cfg, db);
+      process.send?.({ type: 'trayLogin', code }, () => {});
+    });
+  }
+
   await app.listen({ host: cfg.host, port: cfg.port });
   if (shuttingDown) return;
   const addr = app.server.address();
@@ -140,8 +156,10 @@ async function main() {
   console.log('==================================================\n');
 
   if (shuttingDown) return;
+  trayLoginEnabled = !!netInfo.localUrl && isLoopbackAddress(new URL(netInfo.localUrl).hostname.replace(/^\[|\]$/g, ''));
   if (process.connected) process.send?.({
     type: 'ready',
+    trayLoginAvailable: trayLoginEnabled && trayLoginAvailable(cfg, db),
     port: boundPort,
     host: boundHost,
     dataDir: cfg.dataDir,

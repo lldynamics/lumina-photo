@@ -1,4 +1,5 @@
 import AppKit
+import UserNotifications
 import Foundation
 
 struct LanAddressPayload: Codable, Sendable {
@@ -21,6 +22,9 @@ struct TrayMessage: Codable, Sendable {
   let dataDir: String?
   let logFile: String?
   let autostart: Bool?
+  let autostartError: String?
+  let trayLoginAvailable: Bool?
+  let trayLoginCopied: Bool?
   let error: String?
 }
 
@@ -61,6 +65,8 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
   private var currentDataDir: String?
   private var currentLogFile: String?
   private var currentAutostart = false
+  private var trayLoginAvailable = false
+  private var autostartError: String?
   private var currentError: String?
   private var copiedFeedback: String?
 
@@ -264,6 +270,10 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     if let port = msg.port { currentPort = port }
     currentOpenUrl = msg.openUrl ?? msg.url
     currentLocalUrl = msg.localUrl
+    trayLoginAvailable = msg.trayLoginAvailable == true
+    if let copied = msg.trayLoginCopied {
+      notify(copied ? "已复制本机一次性凭据，60 秒内粘贴到本机相册登录页" : "凭据复制失败，请检查本机登录方式或剪贴板")
+    }
     currentLanUrl = msg.lanUrl
     currentMdnsUrl = msg.mdnsUrl
     currentPublicUrl = msg.publicUrl
@@ -273,7 +283,17 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
     if let dir = msg.dataDir { currentDataDir = dir }
     if let logFile = msg.logFile { currentLogFile = logFile }
+    let oldAutostart = currentAutostart
     if let autostart = msg.autostart { currentAutostart = autostart }
+    if let reason = msg.autostartError {
+      autostartError = reason
+      notify("开机自启设置失败，可从菜单栏复制完整报错")
+    } else if let next = msg.autostart, next != oldAutostart {
+      autostartError = nil
+    }
+    if currentStatus == "error", let error = msg.error, error != currentError {
+      notify("相册服务异常，可从菜单栏复制完整报错或重启服务")
+    }
     currentError = msg.error
 
     updateStatusIcon()
@@ -396,10 +416,27 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     menu.addItem(item)
   }
 
+  private func notify(_ message: String) {
+    guard Bundle.main.bundleIdentifier != nil else { return }
+    let center = UNUserNotificationCenter.current()
+    let title = displayName
+    center.requestAuthorization(options: [.alert]) { allowed, _ in
+      guard allowed else { return }
+      let content = UNMutableNotificationContent()
+      content.title = title
+      content.body = message
+      center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+  }
+
   private func copyToPasteboard(_ url: String, feedbackLabel: String) {
     let pb = NSPasteboard.general
     pb.clearContents()
-    pb.setString(url, forType: .string)
+    guard pb.setString(url, forType: .string) else {
+      notify("无法写入剪贴板")
+      return
+    }
+    notify(feedbackLabel)
     copiedFeedback = feedbackLabel
     rebuildMenu()
     DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
@@ -443,6 +480,13 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       addDisabledLabel("  地址: \(openUrl)")
     }
 
+    for (label, details) in [("服务", currentError), ("开机自启", autostartError)] {
+      if let details, !details.isEmpty {
+        addActionItem("复制\(label)完整报错", enabled: !isQuitting) { [weak self] in
+          self?.copyToPasteboard(details, feedbackLabel: "已复制完整报错")
+        }
+      }
+    }
     if let feedback = copiedFeedback {
       addDisabledLabel("✓ \(feedback)")
     }
@@ -468,6 +512,12 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       enabled: currentStatus == "running" && currentOpenUrl != nil && !isQuitting
     ) { [weak self] in
       self?.sendAction(["action": "updates"])
+    }
+
+    if currentStatus == "running" && trayLoginAvailable {
+      addActionItem("复制初次登录凭据（仅本机，60 秒）", enabled: !isQuitting) { [weak self] in
+        self?.sendAction(["action": "copyTrayLogin"])
+      }
     }
 
     if let localUrl = currentLocalUrl {
@@ -779,12 +829,13 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
           self.finishTermination()
           return
         }
+        if self.currentStatus != "error" { self.notify("后台进程意外退出，可从菜单栏复制完整报错") }
         self.currentStatus = "error"
         if self.currentError == nil || self.currentError?.isEmpty == true {
           let tail = self.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
           self.currentError = tail.isEmpty
             ? "后台进程意外退出 (退出码 \(finishedProc.terminationStatus))"
-            : tail.components(separatedBy: .newlines).last
+            : tail
         }
         self.updateStatusIcon()
         self.rebuildMenu()

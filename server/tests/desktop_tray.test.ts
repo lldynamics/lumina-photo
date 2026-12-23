@@ -3,6 +3,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -446,6 +447,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.equal(running1.port, port);
     assert.equal(running1.localUrl, `http://127.0.0.1:${port}`);
     assert.equal(running1.autostart, false);
+    assert.equal(running1.trayLoginAvailable, false);
     const stderr = stderrChunks.join('').replace(
       /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n(?:\(Use \x60node --trace-warnings \.\.\.\x60 to show where the warning was created\)\r?\n)?/gm,
       '',
@@ -531,6 +533,55 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     assert.equal(exitCode, 0);
     assert.equal(fs.existsSync(path.join(dataDir, 'tray-runtime.json')), false);
     assert.equal(fs.existsSync(path.join(dataDir, 'logs', 'server.log')), true);
+  });
+
+  it('confines the local login code to a requested clipboard write and hides the entry after setting a password', {
+    skip: process.platform !== 'darwin' && process.platform !== 'linux',
+  }, async () => {
+    const dataDir = path.join(tmpRoot, 'tray-login-data');
+    fs.mkdirSync(dataDir, { mode: 0o700 });
+    const db = new DatabaseSync(path.join(dataDir, 'lumina.db'));
+    db.exec('CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
+    db.close();
+    const port = await getFreePort();
+    // A disposable copy has no access to any real clipboard. Send the synthetic code
+    // directly to the loopback login form, keeping it out of IPC assertions and files.
+    const isolated = path.join(fixtureDir, 'scripts', 'test-tray-login.mjs');
+    const source = fs.readFileSync(startScript, 'utf8');
+    const clipboard = source.slice(source.indexOf('function copyTextToClipboard('), source.indexOf('\n}', source.indexOf('function copyTextToClipboard(')) + 2);
+    assert.ok(clipboard.includes('pbcopy') && clipboard.includes('wl-copy'));
+    fs.writeFileSync(isolated, source.replace(clipboard, `function copyTextToClipboard(code) {
+      const url = 'http://127.0.0.1:' + process.env.PORT + '/api/auth/';
+      const post = (route, payload, headers = {}) => fetch(url + route, { method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(payload) });
+      void post('login', { passcode: code }).then(res => {
+        if (!res.ok) throw new Error('login failed');
+        return post('passcode', { newPasscode: 'fixture-admin-only' }, {
+          cookie: res.headers.getSetCookie().map(s => s.split(';')[0]).join('; '),
+          'x-lumina-session-proof': res.headers.get('x-lumina-session-proof')
+        });
+      }).then(res => { if (!res.ok) throw new Error('setup failed'); });
+      return true;
+    }`));
+    const child = spawn(process.execPath, [isolated, '--managed-by-tray', '--no-open'], {
+      cwd: fixtureDir, stdio: ['pipe', 'pipe', 'pipe'], env: fixtureEnv(dataDir, port),
+    });
+    spawned.push(child);
+    const states: Record<string, unknown>[] = [];
+    const output = readline.createInterface({ input: child.stdout! });
+    output.on('line', line => states.push(JSON.parse(line)));
+    const running = await waitFor(() => states.find(s => s.status === 'running'), 60_000);
+    assert.equal(running.trayLoginAvailable, true);
+    assert.equal(states.some(s => 'trayLoginCopied' in s), false);
+    child.stdin!.write(JSON.stringify({ action: 'copyTrayLogin' }) + '\n');
+    await waitFor(() => states.find(s => s.trayLoginCopied === true));
+    await waitFor(() => states.find(s => s.status === 'running' && s.trayLoginAvailable === false));
+    assert.ok(!/lumina-[0-9a-f]{48}/.test(JSON.stringify(states)));
+    const status = await fetch(`http://127.0.0.1:${port}/api/auth/status`);
+    assert.equal((await status.json() as { hasPasscode: boolean }).hasPasscode, true);
+    const exited = new Promise<number | null>(resolve => child.once('exit', resolve));
+    child.stdin!.write(JSON.stringify({ action: 'quit' }) + '\n');
+    assert.equal(await exited, 0);
   });
 
   it('starts headless with --no-tray and shuts down cleanly on SIGTERM', async () => {

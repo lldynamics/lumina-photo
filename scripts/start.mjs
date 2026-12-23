@@ -181,7 +181,7 @@ function openDesktopItem(target) {
 }
 
 function copyTextToClipboard(text) {
-  if (!text) return;
+  if (!text) return false;
   if (process.platform === 'darwin') {
     const res = spawnSync('/usr/bin/pbcopy', [], {
       input: text,
@@ -189,7 +189,7 @@ function copyTextToClipboard(text) {
       stdio: ['pipe', 'ignore', 'ignore'],
       timeout: 2000,
     });
-    if (res.status === 0) return;
+    if (res.status === 0) return true;
   } else if (process.platform === 'linux') {
     const candidates = [
       ['wl-copy', []],
@@ -204,17 +204,18 @@ function copyTextToClipboard(text) {
         stdio: ['pipe', 'ignore', 'ignore'],
         timeout: 2000,
       });
-      if (res.status === 0) return;
+      if (res.status === 0) return true;
     }
   } else if (process.platform === 'win32') {
-    spawnSync(windowsSystem('clip.exe'), [], {
+    return spawnSync(windowsSystem('clip.exe'), [], {
       windowsHide: true,
       input: text,
       encoding: 'utf8',
       stdio: ['pipe', 'ignore', 'ignore'],
       timeout: 2000,
-    });
+    }).status === 0;
   }
+  return false;
 }
 
 function checkRuntimeAlreadyRunning(runtimePath) {
@@ -452,6 +453,7 @@ async function main() {
     publicUrl: null,
     tailscaleUrl: null,
     lanAddresses: [],
+    trayLoginAvailable: false,
     dataDir,
     logFile,
     autostart: isAutostartEnabled(autostartOptions),
@@ -581,13 +583,26 @@ async function main() {
       return;
     }
 
+    if (action === 'copyTrayLogin') {
+      if (!state.trayLoginAvailable || state.status !== 'running' || !serverChild?.connected || shuttingDown) {
+        pushState({ trayLoginCopied: false });
+        return;
+      }
+      serverChild.send('copyTrayLogin', error => {
+        if (error) pushState({ trayLoginCopied: false });
+      });
+      return;
+    }
+
     if (action === 'copyUrl') {
-      copyTextToClipboard(typeof msg.url === 'string' ? msg.url : state.openUrl);
+      const copied = copyTextToClipboard(typeof msg.url === 'string' ? msg.url : state.openUrl);
+      if (process.platform === 'linux') pushState({ copyResult: copied });
       return;
     }
 
     if (action === 'toggleAutostart') {
       const next = !isAutostartEnabled(autostartOptions);
+      let autostartError = null;
       try {
         setAutostartEnabled(next, {
           appBundlePath: opts.appBundlePath ?? undefined,
@@ -596,12 +611,12 @@ async function main() {
           ...autostartOptions,
         });
       } catch (err) {
-        logSupervisor(
-          `切换开机自启失败: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        autostartError = err instanceof Error ? err.message : String(err);
+        logSupervisor(`切换开机自启失败: ${autostartError}`);
       }
       state.autostart = isAutostartEnabled(autostartOptions);
-      pushState();
+      if (state.autostart !== next) autostartError ||= '系统未应用开机自启设置';
+      pushState({ autostartError });
       return;
     }
 
@@ -733,7 +748,10 @@ async function main() {
       if (code && code !== 0 && code !== 75) {
         writeLog(`[tray] exited with code ${code}\n`);
       }
-      if (trayChild === tray) trayChild = null;
+      if (trayChild === tray) {
+        trayChild = null;
+        if (!shuttingDown && !isRestarting && state.status === 'error' && !serverChild) void shutdown('tray-closed', 1);
+      }
     });
 
     pushState();
@@ -885,6 +903,7 @@ async function main() {
         state.port = msg.port ?? requestedPort;
         state.openUrl = primaryUrl;
         state.localUrl = msg.localUrl ?? null;
+        state.trayLoginAvailable = msg.trayLoginAvailable === true;
         state.lanUrl = msg.lanUrl ?? null;
         state.mdnsUrl = msg.mdnsUrl ?? null;
         state.publicUrl = msg.publicUrl ?? null;
@@ -903,6 +922,14 @@ async function main() {
         } else {
           initialOpenDone = true;
         }
+      } else if (msg.type === 'trayLoginStatus') {
+        state.trayLoginAvailable = msg.available === true;
+        pushState();
+      } else if (msg.type === 'trayLogin' && state.status === 'running') {
+        // Do not forward the code to the tray, runtime file, logs or notifications.
+        const valid = state.trayLoginAvailable && typeof msg.code === 'string' && /^lumina-[0-9a-f]{48}$/.test(msg.code);
+        if (!msg.code) state.trayLoginAvailable = false;
+        pushState({ trayLoginCopied: valid && copyTextToClipboard(msg.code) });
       } else if (msg.type === 'error') {
         state.status = 'error';
         state.error = msg.message || '服务启动失败';
@@ -918,17 +945,17 @@ async function main() {
       }
 
       removeRuntimeFileIfOwned();
-      const tailLine = stderrTail.trim().split('\n').pop();
+      const errorDetails = stderrTail.trim();
       state.status = 'error';
       state.error =
         state.error ||
-        tailLine ||
+        errorDetails ||
         (signal
           ? `服务被信号 ${signal} 终止`
           : `服务已退出 (退出码 ${code ?? 1})`);
       pushState();
 
-      if (!opts.managedByTray) {
+      if (!opts.managedByTray && !trayChild) {
         await stopTrayChild();
         await closeLogStream();
         process.exit(code ?? 1);
@@ -1029,7 +1056,7 @@ async function main() {
     state.status = 'error';
     state.error = msg;
     pushState();
-    if (!opts.managedByTray) {
+    if (!opts.managedByTray && !trayChild) {
       await stopTrayChild();
       await closeLogStream();
       process.exit(1);

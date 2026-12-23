@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -104,6 +105,17 @@ def detect_backend():
     return None, {}
 
 
+def notify(message: str) -> None:
+    # Notifications never include addresses, filesystem paths or error details.
+    def deliver():
+        try:
+            subprocess.run(["notify-send", "自己用的一个相册", message], timeout=5,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Keep the menu feedback on desktops without a notification daemon.
+    threading.Thread(target=deliver, daemon=True).start()
+
+
 class TrayState:
     def __init__(self) -> None:
         self.status = "starting"
@@ -118,11 +130,14 @@ class TrayState:
         self.data_dir = None
         self.log_file = None
         self.autostart = False
+        self.tray_login_available = False
         self.error = None
+        self.autostart_error = None
+        self.pending_feedback = None
         self.copied_feedback = None
         self.quitting = False
 
-    def apply(self, msg: dict) -> str | None:
+    def apply(self, msg: dict, announce=notify) -> str | None:
         msg_type = msg.get("type")
         if msg_type in ("shutdown", "alreadyRunning"):
             return msg_type
@@ -144,6 +159,19 @@ class TrayState:
             self.log_file = msg.get("logFile")
         if msg.get("autostart") is not None:
             self.autostart = bool(msg["autostart"])
+        if "autostartError" in msg:
+            self.autostart_error = msg["autostartError"]
+            if self.autostart_error:
+                announce("开机自启设置失败，可从托盘复制完整报错")
+        self.tray_login_available = msg.get("trayLoginAvailable") is True
+        if "trayLoginCopied" in msg:
+            announce("已复制本机一次性凭据，60 秒内粘贴到本机相册登录页" if msg["trayLoginCopied"]
+                     else "凭据复制失败，请检查本机登录方式或剪贴板")
+        if "copyResult" in msg and self.pending_feedback:
+            announce(self.pending_feedback if msg["copyResult"] else "复制失败，请检查剪贴板工具")
+            self.pending_feedback = None
+        if self.status == "error" and msg.get("error") and self.error != msg["error"]:
+            announce("相册服务异常，可从托盘复制完整报错或重启服务")
         self.error = msg.get("error")
         return None
 
@@ -176,6 +204,9 @@ def build_menu_spec(state: TrayState) -> list[tuple]:
     sub = state.subtitle()
     if sub:
         entries.append(("disabled", sub))
+    for label, error in [("服务", state.error), ("开机自启", state.autostart_error)]:
+        if error:
+            entries.append(("copy", f"复制{label}完整报错", str(error), "已复制完整报错", not state.quitting))
     if state.copied_feedback:
         entries.append(("disabled", f"✓ {state.copied_feedback}"))
 
@@ -193,6 +224,9 @@ def build_menu_spec(state: TrayState) -> list[tuple]:
     entries.append(("action", "软件更新…", "updates", None,
                     state.status == "running" and bool(state.open_url) and not state.quitting))
 
+    if state.status == "running" and state.tray_login_available:
+        entries.append(("action", "复制初次登录凭据（仅本机，60 秒）", "copyTrayLogin", None, not state.quitting))
+
     if state.local_url:
         entries.append(
             ("copy", f"复制本机地址 ({state.local_url})", state.local_url, "已复制本机地址", not state.quitting)
@@ -205,7 +239,13 @@ def build_menu_spec(state: TrayState) -> list[tuple]:
             ("copy", f"复制公网地址 ({state.public_url})", state.public_url, "已复制公网地址", not state.quitting)
         )
 
-    if state.lan_url:
+    addresses = [a for a in state.lan_addresses if isinstance(a, dict) and a.get("url")]
+    if len(addresses) > 1 and state.lan_url:
+        remote_added = True
+        entries.append(("addresses", "复制局域网地址", [
+            (f"{a.get('interfaceName') or '局域网'} · {a['url']}", a["url"]) for a in addresses
+        ], not state.quitting))
+    elif state.lan_url:
         remote_added = True
         first_lan = state.lan_addresses[0] if state.lan_addresses else None
         iface = first_lan.get("interfaceName") if isinstance(first_lan, dict) else None
@@ -283,6 +323,7 @@ def start_stdin_reader(on_message, on_eof) -> None:
 
 
 def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
+    announce = notify
     Gtk = mods["Gtk"]
     Gdk = mods["Gdk"]
     GLib = mods["GLib"]
@@ -323,7 +364,10 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
             except Exception:
                 copied = False
         if not copied:
+            state.pending_feedback = feedback
             send_action({"action": "copyUrl", "url": url})
+            return
+        announce(feedback)
         state.copied_feedback = feedback
         rebuild_menu()
 
@@ -360,7 +404,7 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
         state.quitting = True
         rebuild_menu()
         send_action({"action": "quit"})
-        GLib.timeout_add(800, lambda: (Gtk.main_quit(), False)[1])
+        # The supervisor sends shutdown after the server closes, or EOF on exit.
 
     def dispatch_action(action: str) -> None:
         if action == "restart":
@@ -387,6 +431,17 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
                     add_disabled(spec[1])
                 elif kind == "separator":
                     menu.append(Gtk.SeparatorMenuItem())
+                elif kind == "addresses":
+                    _, label, addresses, enabled = spec
+                    parent = Gtk.MenuItem(label=label)
+                    parent.set_sensitive(enabled)
+                    submenu = Gtk.Menu()
+                    for title, url in addresses:
+                        item = Gtk.MenuItem(label=title)
+                        item.connect("activate", lambda _, u=url: copy_url(u, "已复制局域网地址"))
+                        submenu.append(item)
+                    parent.set_submenu(submenu)
+                    menu.append(parent)
                 elif kind == "copy":
                     _, label, url, feedback, enabled = spec
                     add_action(label, lambda u=url, fb=feedback: copy_url(u, fb), enabled=enabled)
@@ -416,7 +471,7 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
         status_icon.connect("popup-menu", on_popup)
 
     def handle_msg(msg: dict):
-        ctrl = state.apply(msg)
+        ctrl = state.apply(msg, announce)
         if ctrl in ("shutdown", "alreadyRunning"):
             Gtk.main_quit()
             return False
@@ -468,6 +523,16 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
     tray.setContextMenu(menu)
     tray.show()
 
+    def announce(message):
+        if tray.supportsMessages():
+            tray.showMessage("自己用的一个相册", message)
+        else:
+            notify(message)
+
+    trigger = getattr(QSystemTrayIcon, "ActivationReason", QSystemTrayIcon).Trigger
+    tray.activated.connect(lambda reason: send_action({"action": "open"})
+                           if reason == trigger and state.status == "running" and not state.quitting else None)
+
     def copy_url(url: str, feedback: str) -> None:
         copied = False
         if not os.environ.get("WAYLAND_DISPLAY"):
@@ -479,7 +544,10 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
             except Exception:
                 copied = False
         if not copied:
+            state.pending_feedback = feedback
             send_action({"action": "copyUrl", "url": url})
+            return
+        announce(feedback)
         state.copied_feedback = feedback
         rebuild_menu()
 
@@ -520,7 +588,7 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
         state.quitting = True
         rebuild_menu()
         send_action({"action": "quit"})
-        QtCore.QTimer.singleShot(800, app.quit)
+        # Keep the event loop responsive until shutdown or EOF.
 
     def dispatch_action(action: str) -> None:
         if action == "restart":
@@ -541,6 +609,15 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
                 add_disabled(spec[1])
             elif kind == "separator":
                 menu.addSeparator()
+            elif kind == "addresses":
+                _, label, addresses, enabled = spec
+                submenu = menu.addMenu(label)
+                submenu.setEnabled(enabled)
+                actions_ref.append(submenu)
+                for title, url in addresses:
+                    item = submenu.addAction(title)
+                    item.triggered.connect(lambda _=False, u=url: copy_url(u, "已复制局域网地址"))
+                    actions_ref.append(item)
             elif kind == "copy":
                 _, label, url, feedback, enabled = spec
                 add_action(label, lambda u=url, fb=feedback: copy_url(u, fb), enabled=enabled)
@@ -552,7 +629,7 @@ def run_qt_tray(_backend_name: str, mods: dict, icon_path: str | None) -> int:
                 add_action(label, lambda a=action: dispatch_action(a), enabled=enabled)
 
     def on_msg(msg: dict) -> None:
-        ctrl = state.apply(msg)
+        ctrl = state.apply(msg, announce)
         if ctrl in ("shutdown", "alreadyRunning"):
             app.quit()
             return

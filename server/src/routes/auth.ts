@@ -79,6 +79,7 @@ function getAuthStmts(db: DatabaseSync): AuthPreparedStatements {
 }
 
 export function initializeOwnerCredential(cfg: AppConfig): void {
+  trayCodes.delete(cfg);
   ownerCredentials.set(cfg, getOrCreateHmacSecret(cfg, '.owner-access', true));
 }
 
@@ -233,6 +234,30 @@ setupNetworks.addSubnet('172.16.0.0', 12);
 setupNetworks.addSubnet('192.168.0.0', 16);
 setupNetworks.addSubnet('100.64.0.0', 10);
 setupNetworks.addSubnet('fc00::', 7, 'ipv6');
+
+// Only the desktop supervisor can request a code, through the private IPC channel.
+// Keep the permanent local-owner credential out of the clipboard and IPC.
+const trayCodes = new WeakMap<AppConfig, { digest: string; until: number; epoch: string | null }>();
+
+export function trayLoginAvailable(cfg: AppConfig, db: DatabaseSync): boolean {
+  return ownerCredentials.has(cfg) && !cfg.adminPasscodeEnv && !getSetting(db, 'admin_passcode_hash') && !setupPending(db);
+}
+
+export function issueTrayLoginCode(cfg: AppConfig, db: DatabaseSync, now = Date.now()): string | null {
+  trayCodes.delete(cfg);
+  if (!trayLoginAvailable(cfg, db)) return null;
+  const code = 'lumina-' + crypto.randomBytes(24).toString('hex');
+  trayCodes.set(cfg, { digest: sha256Hex(code), until: now + 60_000, epoch: getSetting(db, 'local_owner_session_epoch') });
+  return code;
+}
+
+function consumeTrayLoginCode(cfg: AppConfig, db: DatabaseSync, input: string): boolean {
+  const challenge = trayCodes.get(cfg);
+  if (!challenge || !safeCompareHex(challenge.digest, sha256Hex(input))) return false;
+  trayCodes.delete(cfg);
+  return challenge.until > Date.now() && challenge.epoch === getSetting(db, 'local_owner_session_epoch')
+    && trayLoginAvailable(cfg, db);
+}
 
 function allowSetup(req: FastifyRequest, cfg: AppConfig, local: boolean): boolean {
   if (local) return true;
@@ -627,7 +652,7 @@ export function registerAuthRoutes(
       }
 
       let valid = false;
-      if (ownerLogin && owner) valid = safeCompareHex(owner, input);
+      if (ownerLogin && owner) valid = safeCompareHex(owner, input) || consumeTrayLoginCode(cfg, db, input);
       else if (cfg.adminPasscodeEnv) valid = safeCompareHex(sha256Hex(input), sha256Hex(cfg.adminPasscodeEnv));
       else if (storedHash) valid = await verifySecretAsync(input, storedHash);
 

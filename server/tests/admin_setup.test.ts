@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { buildApp } from '../src/app.js';
+import { issueTrayLoginCode, trayLoginAvailable } from '../src/routes/auth.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -32,7 +33,7 @@ async function fixture(t: TestContext, options: { managed?: boolean; legacy?: bo
   });
   return {
     get app() { return app; },
-    db, dataDir,
+    cfg, db, dataDir,
     async restart() {
       await app.close();
       initSchema(db);
@@ -136,4 +137,36 @@ test('managed, upgraded and previously used databases never accept initial setup
   const f = await fixture(t);
   f.db.exec("INSERT INTO libraries(name,root_path,created_at) VALUES ('test','/test','today'); DELETE FROM libraries");
   assert.equal((await f.setup('owner')).statusCode, 409);
+});
+
+test('tray login is explicit, local, one-use and only for existing galleries without a password', async t => {
+  for (const options of [{}, { managed: true }]) {
+    const { cfg, db } = await fixture(t, options);
+    assert.equal(trayLoginAvailable(cfg, db), false);
+    assert.equal(issueTrayLoginCode(cfg, db), null);
+  }
+  const f = await fixture(t, { legacy: true });
+  const { cfg, db } = f;
+  const login = (passcode: string, remoteAddress = '127.0.0.1') =>
+    f.app.inject({ method: 'POST', url: '/api/auth/login', remoteAddress, payload: { passcode } });
+  assert.equal(trayLoginAvailable(cfg, db), true);
+  const stale = issueTrayLoginCode(cfg, db)!;
+  const code = issueTrayLoginCode(cfg, db)!;
+  assert.ok(code && stale !== code);
+  assert.equal((await f.app.inject('/api/auth/status')).body.includes(code), false);
+  assert.equal((await login(code, '192.0.2.8')).statusCode, 400);
+  assert.equal((await login(stale)).statusCode, 401);
+  const response = await login(code);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().status.currentUser.role, 'admin');
+  assert.ok(response.headers['x-lumina-session-proof']);
+  assert.equal((await login(code)).statusCode, 401);
+  const expired = issueTrayLoginCode(cfg, db, Date.now() - 61_000)!;
+  assert.equal((await login(expired)).statusCode, 401);
+  const pending = issueTrayLoginCode(cfg, db)!;
+  await f.restart();
+  assert.equal((await login(pending)).statusCode, 401);
+  db.prepare("INSERT OR REPLACE INTO app_settings VALUES ('admin_passcode_hash', 'set', 'today')").run();
+  assert.equal(trayLoginAvailable(cfg, db), false);
+  assert.equal(issueTrayLoginCode(cfg, db), null);
 });
