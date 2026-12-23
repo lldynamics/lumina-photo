@@ -5,10 +5,10 @@ final class GalleryUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["测试包已有照片访问设置，停止测试"].exists)
     }
 
-    @MainActor private func run(_ argument: String, perform: (XCUIApplication) throws -> Void) throws {
+    @MainActor private func run(_ argument: String, options: [String] = [], perform: (XCUIApplication) throws -> Void) throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN",argument]
+        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN",argument] + options
         app.launchEnvironment["LUMINA_FIXTURE_SCOPE"] = UUID().uuidString
         app.launch()
         defer { app.terminate() }
@@ -74,6 +74,177 @@ final class GalleryUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: 7), .completed, "Expected \(label), got \(item.label)")
     }
 
+    @MainActor func testSingleBackupStatus() throws {
+        try run("-SingleBackup") { app in
+            XCTAssertFalse(app.buttons["status.singleBackup"].exists)
+            tap(app.buttons["连接备份接收端"], app)
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+        }
+        // The fixture has no saved receiver token. Fail before any PhotoKit or network access.
+        try run("-SingleBackup", options: ["-lumina.transfer.endpoint.v1", "https://synthetic.invalid"]) { app in
+            let backup = app.buttons["status.singleBackup"]
+            expect(backup, label: "立即备份这张照片")
+            tap(backup, app)
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "访问令牌")).firstMatch
+                .waitForExistence(timeout: 7))
+            XCTAssertFalse(app.navigationBars["任务"].exists)
+            tap(app.buttons["打开照片备份"], app)
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+        }
+    }
+
+    @MainActor func testLiveControlLeavesImageLongPressFree() throws {
+        try run("-LiveViewer") { app in
+            let control = app.buttons["viewer.live"].firstMatch
+            let requests = app.staticTexts["fixture.liveRequests"]
+            expect(control, label: "播放实况")
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.48)).press(forDuration: 0.75)
+            expect(control, label: "播放实况")
+            expect(requests, label: "0")
+            control.press(forDuration: 1.2)
+            expect(requests, label: "1")
+            expect(control, label: "播放实况")
+            tap(control, app)
+            expect(control, label: "停止实况")
+            expect(requests, label: "2")
+            tap(control, app)
+            expect(control, label: "播放实况")
+            tap(control, app)
+            expect(requests, label: "3")
+            control.press(forDuration: 0.9)
+            expect(control, label: "播放实况")
+            expect(requests, label: "3")
+            app.swipeLeft()
+            XCTAssertTrue(app.staticTexts["2/2"].waitForExistence(timeout: 7))
+            XCTAssertFalse(control.exists)
+        }
+    }
+
+    @MainActor func testNASPhotoHDR() throws {
+        try run("-HDRViewer") { app in
+            let hdr = app.staticTexts["HDR"].firstMatch
+            XCTAssertTrue(hdr.waitForExistence(timeout: 7))
+            tap(app.buttons["追加一页"], app)
+            XCTAssertTrue(app.staticTexts["1/5"].waitForExistence(timeout: 7))
+            XCTAssertTrue(hdr.exists, "Paging must preserve the HDR result for the same original")
+            tap(app.buttons["替换原件"], app)
+            XCTAssertTrue(app.staticTexts["1/4"].waitForExistence(timeout: 7))
+            XCTAssertFalse(hdr.waitForExistence(timeout: 1.5))
+            for index in 2...4 {
+                app.swipeLeft()
+                XCTAssertTrue(app.staticTexts["\(index)/4"].waitForExistence(timeout: 7))
+                if index == 3 { XCTAssertTrue(hdr.waitForExistence(timeout: 7)) }
+                else { XCTAssertFalse(hdr.waitForExistence(timeout: 1.5)) }
+            }
+        }
+    }
+
+    @MainActor func testLockedSessionRetainsOfflineFiles() throws {
+        try run("-Retention") { app in
+            expect(app.staticTexts["fixture.retention"], label: "续期、锁定、重启、重验、退出通过")
+        }
+    }
+
+    @MainActor func testSwitchToExpiringProfileRenewsOfflineFiles() throws {
+        try run("-Retention", options: ["-SwitchRetention"]) { app in
+            expect(app.staticTexts["fixture.retention"], label: "续期、锁定、重启、重验、退出通过")
+        }
+    }
+
+    @MainActor func testStudioUndoAndFreeCrop() throws {
+        try run("-Studio") { app in
+            let commit = app.buttons["studio.commit"].firstMatch
+            XCTAssertTrue(commit.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.sliders["曝光"].waitForExistence(timeout: 5))
+            XCTAssertEqual(app.sliders.count, 1)
+            app.sliders["曝光"].adjust(toNormalizedSliderPosition: 0.8)
+            tap(app.buttons["studio.undo"].firstMatch, app)
+            tap(app.buttons["studio.redo"].firstMatch, app)
+            tap(app.buttons["裁剪"].firstMatch, app)
+            tap(app.buttons["自由"].firstMatch, app)
+            XCTAssertTrue(app.sliders["拉直"].waitForExistence(timeout: 5))
+            XCTAssertEqual(app.sliders.count, 1)
+            XCTAssertTrue(commit.isEnabled)
+        }
+    }
+
+    @MainActor func testConnectionFeedback() throws {
+        try run("-ConnectionStatus") { app in
+            tap(app.buttons["开始验证"], app)
+            XCTAssertTrue(app.descendants(matching: .any)["正在验证接收端连接…"].firstMatch.waitForExistence(timeout: 5))
+            tap(app.buttons["证书异常"], app)
+            let issue = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "证书验证失败")).firstMatch
+            XCTAssertTrue(issue.waitForExistence(timeout: 5))
+            tap(app.buttons["验证通过"], app)
+            XCTAssertTrue(app.staticTexts["已连接 · 独立备份卷在线"].waitForExistence(timeout: 5))
+            XCTAssertFalse(issue.exists)
+        }
+    }
+
+    @MainActor func testNarrowRatingTouchTargets() throws {
+        try run("-RatingTargets") { app in
+            let clear = app.buttons["清除评分"].firstMatch
+            XCTAssertTrue(clear.waitForExistence(timeout: 7))
+            let stars = (1...5).map { app.buttons["\($0) 星"].firstMatch }
+            // XCTest can report a 132-pixel control as 43.99999999999997 points on a 3x display.
+            // Correct only floating-point roundoff, never round a fractional target up to size.
+            let shot = try XCTUnwrap(app.screenshot().image.cgImage)
+            let scale = (CGFloat(shot.width) / app.frame.width).rounded()
+            XCTAssertGreaterThanOrEqual(scale, 1)
+            let precision = CGFloat(max(shot.width, shot.height)).ulp * 4
+            func pixels(_ points: CGFloat) -> CGFloat {
+                let value = points * scale
+                return abs(value - value.rounded()) <= precision ? value.rounded() : value
+            }
+            func pixelFrame(_ frame: CGRect) -> CGRect {
+                CGRect(x: pixels(frame.minX), y: pixels(frame.minY),
+                       width: pixels(frame.width), height: pixels(frame.height))
+            }
+            let bounds = pixelFrame(app.frame)
+            let frames = (stars + [clear]).map { pixelFrame($0.frame) }
+            for (index, frame) in frames.enumerated() {
+                XCTAssertGreaterThanOrEqual(frame.width, 44 * scale)
+                XCTAssertGreaterThanOrEqual(frame.height, 44 * scale)
+                XCTAssertTrue(bounds.contains(frame))
+                for prior in frames.prefix(index) {
+                    XCTAssertTrue(prior.intersection(frame).isEmpty)
+                }
+            }
+            XCTAssertGreaterThanOrEqual(frames[5].minY, frames[0].maxY)
+            for n in [1, 5] {
+                tap(stars[n - 1], app)
+                expect(app.staticTexts["fixture.rating"], label: "n:\(n)")
+            }
+            tap(clear, app)
+            expect(app.staticTexts["fixture.rating"], label: "n:0")
+        }
+    }
+
+    @MainActor func testReleasePreviewIsReadOnly() throws {
+        try run("-ReleasePreview") { app in
+            let marker = app.descendants(matching: .any)["backup.previewOnly"].firstMatch
+            XCTAssertTrue(marker.waitForExistence(timeout: 7))
+            // On Duo, Label exposes its decorative eye before its text under the same identifier.
+            let preview = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "只读预览")).firstMatch
+            XCTAssertTrue(preview.waitForExistence(timeout: 7), String(app.debugDescription.suffix(2600)))
+            for label in ["删除", "信息", "编辑", "分享", "收藏", "取消收藏", "存到系统相册"] {
+                XCTAssertFalse(app.buttons[label].exists, label)
+            }
+            app.swipeLeft()
+            expect(app.staticTexts["fixture.previewPosition"], label: "n:2")
+            app.swipeUp()
+            XCTAssertFalse(app.buttons["删除"].exists)
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: preview)
+            let settled = XCTWaiter.wait(for: [ready], timeout: 5)
+            XCTAssertEqual(settled, .completed, String(app.debugDescription.suffix(2600)))
+            XCTAssertTrue(preview.isHittable)
+            XCTAssertTrue(app.buttons["完成"].firstMatch.isHittable)
+            app.swipeRight()
+            expect(app.staticTexts["fixture.previewPosition"], label: "n:1")
+            XCTAssertFalse(app.buttons["删除"].exists)
+        }
+    }
+
     @MainActor func testPagingBothDirections() throws {
         for forward in [true, false] {
             try run(forward ? "-PageForward" : "-PageBackward") { app in
@@ -101,6 +272,19 @@ final class GalleryUITests: XCTestCase {
                 app.swipeRight()
                 expect(current, label: "n:\(id) · 512")
             }
+        }
+    }
+
+    @MainActor func testDenseWallStatusTapOpensPhoto() throws {
+        try run("-WallFollow", options: ["-gallery.markers", "完整", "-gallery.columns", "6",
+                                         "-gallery.tabletInspector", "NO"]) { app in
+            let first = app.buttons.matching(identifier: "gallery.tile").firstMatch
+            XCTAssertTrue(first.waitForExistence(timeout: 7))
+            XCTAssertTrue((first.value as? String)?.contains("已收藏") == true)
+            // Hit the center of the 23 pt glyph at the top trailing corner.
+            first.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0))
+                .withOffset(CGVector(dx: -16, dy: 16)).tap()
+            XCTAssertTrue(app.staticTexts["1/24"].waitForExistence(timeout: 7))
         }
     }
 
@@ -171,6 +355,15 @@ final class GalleryUITests: XCTestCase {
             tap(app.buttons["关闭"].firstMatch, app)
             tap(app.buttons["gallery.select"].firstMatch, app)
             XCTAssertFalse(accept.exists)
+        }
+    }
+
+    @MainActor func testNASTriageRating() throws {
+        try run("-NASTriage") { app in
+            tap(app.buttons["NAS 移目录与评星"].firstMatch, app)
+            XCTAssertTrue(app.buttons["移动到文件夹…"].firstMatch.waitForExistence(timeout: 7))
+            tap(app.buttons["评 4 星"].firstMatch, app)
+            XCTAssertTrue(app.staticTexts["已评 4 星"].firstMatch.waitForExistence(timeout: 7))
         }
     }
 
@@ -398,6 +591,21 @@ final class GalleryUITests: XCTestCase {
         }
     }
 
+    @MainActor func testExplicitSearchDraft() throws {
+        try run("-SearchDraft") { app in
+            let history = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "合成海边")).firstMatch
+            XCTAssertTrue(history.waitForExistence(timeout: 10))
+            history.tap()
+            let submit = app.buttons["explore.submitDraft"]
+            XCTAssertTrue(submit.waitForExistence(timeout: 5))
+            let done = app.staticTexts["已完成合成查询"]
+            XCTAssertFalse(done.waitForExistence(timeout: 1))
+            submit.tap()
+            XCTAssertTrue(done.waitForExistence(timeout: 10))
+            XCTAssertFalse(submit.exists)
+        }
+    }
+
     @MainActor func testEditConditions() throws {
         try run("-Conditions") { app in
             tap(app.buttons["修改条件"], app)
@@ -425,21 +633,69 @@ final class GalleryUITests: XCTestCase {
         }
     }
 
+    // On Duo the system can present the tab buttons in a vertical rail
+    // outside XCUIElementTypeTabBar. iPad's sidebar uses our own identifiers.
+    @MainActor private func libraryEntry(_ key: String, _ label: String, in app: XCUIApplication) -> XCUIElement {
+        let sidebar = app.descendants(matching: .any)["sidebar." + key].firstMatch
+        if sidebar.exists { return sidebar }
+        let tab = app.tabBars.buttons[label].firstMatch
+        if tab.exists { return tab }
+        return app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
+    @MainActor func testBackupMenuAndEdgeSwipe() throws {
+        try run("-RealRoot") { app in
+            XCTAssertTrue(app.navigationBars["照片"].waitForExistence(timeout: 10))
+            tap(app.buttons["gallery.tasks"].firstMatch, app)
+            XCTAssertTrue(app.buttons["待处理中心"].firstMatch.waitForExistence(timeout: 5))
+            tap(app.buttons["照片备份"].firstMatch, app)
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+            let tasks = app.buttons["backup.tasks"].firstMatch
+            reveal(tasks, app)
+            tap(tasks, app)
+            let bar = app.navigationBars["任务"]
+            XCTAssertTrue(bar.waitForExistence(timeout: 6))
+            // The navigation bar spans the sheet, even on a regular-width iPad.
+            let start = bar.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 1))
+                .withOffset(CGVector(dx: 2, dy: 120))
+            start.press(forDuration: 0.08, thenDragTo: start.withOffset(CGVector(dx: bar.frame.width * 0.8, dy: 0)))
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 6))
+        }
+    }
+
+    @MainActor func testSpaceEntryWithoutPairing() throws {
+        try run("-RealRoot") { app in
+            XCTAssertTrue(app.navigationBars["照片"].waitForExistence(timeout: 10))
+            tap(libraryEntry("account", "我的", in: app), app)
+            let space = app.buttons["空间与释放"].firstMatch
+            reveal(space, app)
+            tap(space, app)
+            XCTAssertTrue(app.navigationBars["空间与释放"].waitForExistence(timeout: 6))
+            XCTAssertFalse(app.buttons["space.release"].exists)
+            tap(app.buttons["space.configure"].firstMatch, app)
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+        }
+    }
+
     @MainActor func testRootAndBackup() throws {
         try run("-RealRoot") { app in
             XCTAssertTrue(app.navigationBars["照片"].waitForExistence(timeout: 10))
-            let pad = app.frame.width > 600
             for (key,title) in [("albums","相册"),("discover","探索"),("account","我的")] {
-                let entry = pad ? app.descendants(matching: .any)["sidebar." + key].firstMatch : app.tabBars.buttons[title].firstMatch
-                tap(entry,app)
+                tap(libraryEntry(key, title, in: app), app)
                 XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 6),title)
             }
             tap(app.buttons["account.backup"].firstMatch, app)
             XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
-            tap(app.buttons["备份功能"].firstMatch,app)
-            tap(app.buttons["任务与回执"].firstMatch,app)
+            reveal(app.buttons["backup.tasks"].firstMatch, app)
+            tap(app.buttons["backup.tasks"].firstMatch,app)
             XCTAssertTrue(app.navigationBars["任务"].waitForExistence(timeout: 5))
-            tap(app.buttons["backup.home"].firstMatch,app)
+            // Duo may put Done first in the accessibility hierarchy.
+            tap(app.buttons["BackButton"].firstMatch, app)
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 5))
+            reveal(app.buttons["backup.settings"].firstMatch, app)
+            tap(app.buttons["backup.settings"].firstMatch, app)
+            XCTAssertTrue(app.navigationBars["备份设置"].waitForExistence(timeout: 5))
+            tap(app.buttons["BackButton"].firstMatch, app)
             XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 5))
         }
     }
