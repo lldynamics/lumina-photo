@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { backupPlan, buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp, extractCookieHeader } from './fixtures/ownerApp.js';
 import {
   cleanStaleTempFiles,
   createConfig,
@@ -22,23 +22,6 @@ import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import type { BackupRestoreResult, MediaDetail } from '../src/types.js';
-
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | number | undefined>,
-  cookieName: string,
-): string {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(`${cookieName}=`)) {
-      return first;
-    }
-  }
-  throw new Error(
-    `Expected Set-Cookie ${cookieName} in ${JSON.stringify(list)}`,
-  );
-}
 
 describe('Audit v2 Security, Isolation, Timezone & Data Integrity Regressions', () => {
   let rootDir: string;

@@ -160,6 +160,8 @@ export function registerTimelineRoutes(
 ): void {
   const dupGate = { running: false, completedAt: 0 };
   const simGate = { running: false, completedAt: 0 };
+  const adminDupGate = { running: false, completedAt: 0 };
+  const adminSimGate = { running: false, completedAt: 0 };
   const skeletonEpoch = crypto.randomUUID();
   const skeletonCache = new Map<string, Buffer>();
   const reader = new SkeletonReader(db);
@@ -456,7 +458,7 @@ export function registerTimelineRoutes(
   });
 
   app.get<{ Querystring: { limit?: string } }>('/api/timeline/duplicates', (req, reply) =>
-    withScanGate(dupGate, 5000, '重复照片检查正在运行或刚刚完成，请稍后重试', req, reply, async () => {
+    withScanGate(isGlobalAdmin(req) ? adminDupGate : dupGate, 5000, '重复照片检查正在运行或刚刚完成，请稍后重试', req, reply, async () => {
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const ctrl = new AbortController();
       const onClose = () => ctrl.abort(new Error('请求已取消'));
@@ -476,7 +478,7 @@ export function registerTimelineRoutes(
   );
 
   app.get<{ Querystring: { maxDistance?: string; limit?: string } }>('/api/timeline/similar', (req, reply) =>
-    withScanGate(simGate, 3000, '相似照片分析正在运行或刚刚完成，请稍后重试', req, reply, async () => {
+    withScanGate(isGlobalAdmin(req) ? adminSimGate : simGate, 3000, '相似照片分析正在运行或刚刚完成，请稍后重试', req, reply, async () => {
       const maxDistance = Math.min(13, Math.max(1, Number(req.query.maxDistance) || 8));
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const allowed = getAllowedLibraryIds(req);

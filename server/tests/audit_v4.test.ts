@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { buildApp } from './fixtures/ownerApp.js';
+import { buildApp, extractCookieHeader } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -20,23 +20,6 @@ import {
   restoreFromBackupZipFile,
 } from '../src/routes/backup.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
-
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | number | undefined>,
-  cookieName: string,
-): string {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(`${cookieName}=`)) {
-      return first;
-    }
-  }
-  throw new Error(
-    `Expected Set-Cookie ${cookieName} in ${JSON.stringify(list)}`,
-  );
-}
 
 describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People & Storage Regressions', () => {
   let rootDir: string;
@@ -52,7 +35,6 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
   let app: FastifyInstance;
 
   let lib1Id = 0;
-  let lib2Id = 0;
   let origTrashOverride: string | undefined;
 
   before(async () => {
@@ -117,13 +99,13 @@ describe('Audit v4 Security, Folder Deletion Lifecycle, Privacy Oracle, People &
       })
     ).json().library.id;
 
-    lib2Id = (
-      await app.inject({
-        method: 'POST',
-        url: '/api/libraries',
-        payload: { name: '二号图库', rootPath: lib2Dir },
-      })
-    ).json().library.id;
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/libraries',
+      payload: { name: '二号图库', rootPath: lib2Dir },
+    });
+    assert.equal(second.statusCode, 201);
+    assert.ok(second.json().library.id);
 
     for (let i = 0; i < 80; i++) {
       const info = (

@@ -12,7 +12,7 @@ import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
 import { Siglip2Engine } from '../src/ai/clipEngine.js';
 import { generateFaceThumb } from '../src/ai/faceEngine.js';
-import { buildApp } from './fixtures/ownerApp.js';
+import { buildApp, extractCookieHeader } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
@@ -28,23 +28,6 @@ import {
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
 const execFileAsync = promisify(execFile);
-
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | number | undefined>,
-  cookieName: string,
-): string {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(`${cookieName}=`)) {
-      return first;
-    }
-  }
-  throw new Error(
-    `Expected Set-Cookie ${cookieName} in ${JSON.stringify(list)}`,
-  );
-}
 
 describe('Audit v3 Security Hardening, Scoped Isolation, AI & Media Pipeline Regressions', () => {
   let rootDir: string;

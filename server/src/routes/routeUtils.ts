@@ -135,6 +135,10 @@ export function sendRouteError(
     return reply.code(err.statusCode).send({ error: err.message });
   }
   const statusCode = (err as { statusCode?: number } | null)?.statusCode ?? 500;
+  if (statusCode >= 500) {
+    reply.log.error({ err }, 'Route failed');
+    return reply.code(statusCode).send({ error: statusCode === 507 ? DISK_MESSAGE : fallbackMessage });
+  }
   const message = err instanceof Error && err.message ? err.message : fallbackMessage;
   return reply.code(statusCode).send({ error: message });
 }

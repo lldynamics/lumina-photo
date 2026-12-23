@@ -3,6 +3,26 @@ import path from 'node:path';
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import { buildApp as buildGallery } from '../../src/app.js';
 
+type ResponseHeaders = Record<string, string | string[] | number | undefined>;
+type CookieMatch = string | { prefix: string };
+
+export function findCookieHeader(headers: ResponseHeaders, match: CookieMatch): string | null {
+  const prefix = typeof match === 'string' ? `${match}=` : match.prefix;
+  const raw = headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+  for (const header of list) {
+    const first = header.split(';')[0];
+    if (first.startsWith(prefix)) return first;
+  }
+  return null;
+}
+
+export function extractCookieHeader(headers: ResponseHeaders, match: CookieMatch): string {
+  const cookie = findCookieHeader(headers, match);
+  if (!cookie) throw new Error(`Missing Set-Cookie for ${typeof match === 'string' ? match : match.prefix}`);
+  return cookie;
+}
+
 export async function backupPlan(app: FastifyInstance, filename: string) {
   const preview = await app.inject({method:'POST',url:'/api/backup/restore',payload:{filename,preview:true}});
   if (preview.statusCode !== 200 || !preview.json().planId) throw new Error('Failed to preview backup: '+preview.body);

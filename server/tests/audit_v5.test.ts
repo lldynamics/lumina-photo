@@ -11,11 +11,11 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
-import { buildApp } from './fixtures/ownerApp.js';
+import { buildApp, extractCookieHeader } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { withActiveStagingPath } from '../src/media/fileTransfer.js';
+import { acquireActiveStagingPath } from '../src/media/fileTransfer.js';
 import { isCaseInsensitiveDirectory } from '../src/media/folderPrivacy.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
@@ -25,23 +25,6 @@ import { SlidingWindowRateLimiter } from '../src/services/cryptoAuth.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
 const execFileAsync = promisify(execFile);
-
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | number | undefined>,
-  cookiePrefix: string,
-): string {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(cookiePrefix)) {
-      return first;
-    }
-  }
-  throw new Error(
-    `Expected Set-Cookie starting with ${cookiePrefix} in ${JSON.stringify(list)}`,
-  );
-}
 
 function sha256Buffer(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -258,6 +241,24 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     assert.equal(fs.existsSync(path.join(lib1Dir, 'Travel', 'beach.jpg')), true);
   });
 
+  it('keeps existing reservations at capacity and releases only the matching overflow attempt', () => {
+    const limiter = new SlidingWindowRateLimiter(2, 60_000, 64);
+    for (let i = 0; i < 64; i++) {
+      assert.ok(limiter.reserve('row-' + i));
+      assert.ok(limiter.reserve('row-' + i));
+    }
+    const release = limiter.reserve('extra');
+    assert.ok(release);
+    assert.ok(limiter.reserve('extra'));
+    assert.equal(limiter.reserve('extra'), null);
+    limiter.reset('row-1');
+    assert.equal(limiter.isRateLimited('extra'), true);
+    release();
+    assert.ok(limiter.reserve('extra'));
+    assert.equal(limiter.reserve('extra'), null);
+    assert.equal(limiter.reserve('row-0'), null);
+  });
+
   it('blocks local import/export paths overlapping registered libraries and bounds SlidingWindowRateLimiter memory', async () => {
     const pubId = Number(
       (
@@ -401,7 +402,7 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
       payload: { passcode: 'open2026' },
     });
     assert.equal(unlockShare.statusCode, 200);
-    const shareCookie = extractCookieHeader(unlockShare.headers, 'lumina_share_');
+    const shareCookie = extractCookieHeader(unlockShare.headers, { prefix: 'lumina_share_' });
     const cookieVal = decodeURIComponent(shareCookie.split('=')[1] ?? '');
     const cookieParts = cookieVal.split('.');
     assert.equal(cookieParts.length, 2, 'Expected <payloadB64Url>.<hmac> v2 share cookie');
@@ -545,7 +546,7 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
           payload: { username: 'scoped_mem_v5', passcode: 'mem12345' },
         })
       ).headers,
-      'lumina_user_session=',
+      'lumina_user_session',
     );
 
     // 1. Batch addToAlbum into cross-library album MUST be blocked (403)
@@ -663,7 +664,8 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
     // Only an independently verified online copy can make an idle directory disposable.
     await fsPromises.copyFile(path.join(lib1Dir,'pub_v5.jpg'),path.join(idleRetDir, 'done.jpg'));
 
-    await withActiveStagingPath(activeRetDir, async () => {
+    const releaseStaging = acquireActiveStagingPath(activeRetDir);
+    try {
       const preview = (await app.inject('/api/timeline/storage')).json();
       const cleanRes = await app.inject({
         method: 'POST',
@@ -671,7 +673,9 @@ describe('Audit v5 Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio 
         payload: {planId:preview.retainedPlanId},
       });
       assert.equal(cleanRes.statusCode, 200);
-    });
+    } finally {
+      releaseStaging();
+    }
 
     assert.equal(fs.existsSync(activeRetDir), true, 'Active in-flight staging dir must NOT be deleted');
     assert.equal(fs.existsSync(lockedRetDir), true, 'Locked folder .lumina-originals must NOT be deleted while locked');

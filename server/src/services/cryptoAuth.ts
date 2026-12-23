@@ -175,8 +175,21 @@ export function extractClientIp(
   return clients.values().next().value ?? remote;
 }
 
+// Group only rate limits by /64. Trusted proxies still compare full addresses.
+export function rateLimitAddress(value: string): string {
+  const ip = canonicalClientIp(value.replace(/^\[|\]$/g, ''));
+  if (!ip.startsWith('[') || ip === '[::1]') return ip;
+  const [left, right] = ip.slice(1, -1).split('::');
+  const a = left ? left.split(':') : [];
+  const b = right ? right.split(':') : [];
+  return [...a, ...Array(8 - a.length - b.length).fill('0'), ...b].slice(0, 4).join(':') + '::/64';
+}
+
+type AttemptBuckets = Map<string, Array<{ at: number }>>;
+
 export class SlidingWindowRateLimiter {
-  private buckets = new Map<string, Array<{ at: number }>>();
+  private buckets: AttemptBuckets = new Map();
+  private overflow: AttemptBuckets = new Map();
   private maxAttempts: number;
   private windowMs: number;
   private maxKeys: number;
@@ -188,35 +201,48 @@ export class SlidingWindowRateLimiter {
     this.maxKeys = Math.max(64, maxKeys);
   }
 
-  isRateLimited(key: string): boolean {
-    const safeKey = key.slice(0, 256);
+  private budget(key: string) {
     const now = Date.now();
     this.maybeCleanup(now);
-    const hits = this.buckets.get(safeKey);
-    if (!hits) return false;
-    const valid = hits.filter((hit) => now - hit.at < this.windowMs);
-    if (valid.length === 0) {
-      this.buckets.delete(safeKey);
-      return false;
+    let safeKey = key.slice(0, 256);
+    let table = this.buckets;
+    // Keep active limits intact at capacity. New names share at most 256
+    // additional budgets. Never migrate an active budget when a slot opens.
+    if (!table.has(safeKey) && (table.size >= this.maxKeys || this.overflow.size)) {
+      const slot = crypto.createHash('sha256').update(safeKey).digest('hex').slice(0, 2);
+      if (table.size >= this.maxKeys || this.overflow.has(slot)) {
+        safeKey = slot;
+        table = this.overflow;
+      }
     }
-    this.buckets.set(safeKey, valid);
-    return valid.length >= this.maxAttempts;
+    const hits = (table.get(safeKey) ?? []).filter(hit => now - hit.at < this.windowMs);
+    if (hits.length) table.set(safeKey, hits);
+    else table.delete(safeKey);
+    return { table, safeKey, hits };
+  }
+
+  isRateLimited(key: string): boolean {
+    return this.budget(key).hits.length >= this.maxAttempts;
   }
 
   /** Reserve an attempt synchronously, before any asynchronous password check.
    *  Only the reservation belonging to a successful attempt is released. */
-  reserve(key: string): (() => void) | null {
-    if (this.isRateLimited(key)) return null;
-    const safeKey = key.slice(0, 256);
-    // Do not evict a live protected bucket to admit an attacker-selected key.
-    if (!this.buckets.has(safeKey) && this.buckets.size >= this.maxKeys) return null;
-    const hit = this.addHit(safeKey);
+  reserve(key: string, gradual = false): (() => void) | null {
+    const { table, safeKey, hits: recent } = this.budget(key);
+    if (recent.length >= this.maxAttempts) return null;
+    if (gradual && recent.length >= 12) {
+      const delay = Math.min(30_000, 1000 * 2 ** Math.floor((recent.length - 12) / 2));
+      if (Date.now() - recent[recent.length - 1].at < delay) return null;
+    }
+    const hit = { at: Date.now() };
+    recent.push(hit);
+    table.set(safeKey, recent);
     return () => {
-      const hits = this.buckets.get(safeKey);
+      const hits = table.get(safeKey);
       if (!hits) return;
       const remaining = hits.filter((entry) => entry !== hit);
-      if (remaining.length) this.buckets.set(safeKey, remaining);
-      else this.buckets.delete(safeKey);
+      if (remaining.length) table.set(safeKey, remaining);
+      else table.delete(safeKey);
     };
   }
 
@@ -247,14 +273,14 @@ export class SlidingWindowRateLimiter {
   }
 
   private maybeCleanup(now: number): void {
-    if (now - this.lastCleanup < 60_000 && this.buckets.size < this.maxKeys) {
-      return;
-    }
+    if (now - this.lastCleanup < Math.min(this.windowMs, 60_000)) return;
     this.lastCleanup = now;
-    for (const [k, hits] of this.buckets.entries()) {
-      const valid = hits.filter((hit) => now - hit.at < this.windowMs);
-      if (valid.length === 0) this.buckets.delete(k);
-      else this.buckets.set(k, valid);
+    for (const table of [this.buckets, this.overflow]) {
+      for (const [k, hits] of table) {
+        const valid = hits.filter((hit) => now - hit.at < this.windowMs);
+        if (valid.length === 0) table.delete(k);
+        else table.set(k, valid);
+      }
     }
   }
 }

@@ -259,7 +259,9 @@ export async function buildApp(
     if (error instanceof Error && typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
       return reply.code(statusCode).send({ error: error.message });
     }
-    return reply.send(error);
+    _req.log.error({ err: error }, 'Request failed');
+    const code = typeof statusCode === 'number' && statusCode >= 500 && statusCode < 600 ? statusCode : 500;
+    return reply.code(code).send({ error: code === 507 ? DISK_MESSAGE : '服务暂时不可用，请稍后重试' });
   });
   lan.setTlsCertificate(certificate);
 
@@ -428,17 +430,18 @@ export async function buildApp(
   registerFolderPrivacyRoutes(app, cfg, db, adminSecret, sessionStillCurrent);
   registerImportRoutes(app, cfg, db, scanner, sessionStillCurrent, importTargetStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks, aiManager);
   registerExportRoutes(app, cfg, db, sessionStillCurrent, mediaAccessStillCurrent, readCurrentUnlocks);
-  registerTimelineRoutes(app, db, scanner, (req, unlockedAtDispatch) => {
+  const searchAccessCurrent = (req: FastifyRequest, unlockedAtDispatch?: string[]) => {
     if (!unlockedAtDispatch) return sessionStillCurrent(req);
     // A queued read can outlive a session or folder unlock even without any writes.
     accessSnapshotCache.delete(req);
     const current = getCurrentAccessSnapshot(req, false);
     return current.sameAsInitial && unlockedAtDispatch.every(key => current.unlocked.has(key));
-  }, importTargetStillCurrent);
+  };
+  registerTimelineRoutes(app, db, scanner, searchAccessCurrent, importTargetStillCurrent);
   registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds, sessionStillCurrent, readCurrentUnlocks);
   registerAlbumRoutes(app, db);
   registerFamilyAlbums(app, db);
-  registerSearchConditions(app, db);
+  registerSearchConditions(app, db, searchAccessCurrent);
   registerMobileLibrary(app, db, cfg.dataDir);
   registerSmartAlbumRoutes(app, db);
   registerTagRoutes(app, db);
@@ -463,7 +466,8 @@ export async function buildApp(
       if (err instanceof Error && typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
         return reply.code(err.statusCode).send({ error: err.message });
       }
-      return reply.send(err);
+      req.log.error({ err }, 'Share request failed');
+      return reply.code(500).send({ error: '分享服务暂时不可用，请稍后重试' });
     });
     registerShareRoutes(shares, cfg, db, lan, sessionStillCurrent);
   });

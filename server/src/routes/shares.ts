@@ -29,6 +29,7 @@ import { ensurePrivateVideo, parseVideoTranscodeQuality } from '../media/videoPi
 import { appendZipBuffer, appendZipFile } from '../media/zipEntries.js';
 import {
   extractClientIp,
+  rateLimitAddress,
   getOrCreateHmacSecret,
   hashSecretAsync,
   MAX_SECRET_LENGTH,
@@ -295,6 +296,7 @@ export function registerShareRoutes(
   sessionStillCurrent: (req: FastifyRequest) => boolean,
 ): void {
   const shareSecret = getOrCreateHmacSecret(cfg, '.share_secret');
+  const tokenLimiter = new SlidingWindowRateLimiter(40, 5 * 60_000);
   const unlockLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
   class ShareAccessRevokedError extends Error {
     readonly statusCode = 404;
@@ -373,6 +375,7 @@ export function registerShareRoutes(
       return reply.code(400).send({ error: '分享有效期无效' });
     }
     const passcode = body.passcode?.trim();
+    if (passcode && Array.from(passcode).length < 4) return reply.code(400).send({ error: '分享口令至少需要 4 个字符' });
     if (passcode && passcode.length > 256) return reply.code(400).send({ error: '分享口令太长' });
     const passcodeHash = passcode ? await hashSecretAsync(passcode) : null;
     if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '分享权限已变化，请重试' });
@@ -556,7 +559,7 @@ export function registerShareRoutes(
     async (req, reply) => {
       const share = loadValidShare(db, req.params.token, reply);
       if (!share) return;
-      const releaseAttempt = unlockLimiter.reserve(`share:${extractClientIp(req, cfg)}:${req.params.token}`);
+      const releaseAttempt = unlockLimiter.reserve(`share:${rateLimitAddress(extractClientIp(req, cfg))}:${req.params.token}`);
       if (!releaseAttempt) return reply.code(429).send({ error: '访问口令尝试过于频繁，请 5 分钟后再试' });
 
       if (!share.passcode_hash) {
@@ -566,10 +569,13 @@ export function registerShareRoutes(
       if (req.body?.passcode != null && typeof req.body.passcode !== 'string') {
         return reply.code(400).send({ error: '分享口令必须为文本' });
       }
+      const releaseToken = tokenLimiter.reserve(share.token, true);
+      if (!releaseToken) return reply.code(429).send({ error: '尝试过于频繁，请稍后重试' });
       const passcode = req.body?.passcode?.trim() ?? '';
       if (passcode.length > MAX_SECRET_LENGTH || !(await verifySecretAsync(passcode, share.passcode_hash))) {
         return reply.code(401).send({ error: '访问口令不正确' });
       }
+      releaseToken();
       releaseAttempt();
       reply.setCookie(`lumina_share_${share.token}`, signShareCookie(share.token, share.passcode_hash, shareSecret), {
         path: '/', httpOnly: true, sameSite: 'lax', secure: isSecureRequest(req, cfg), maxAge: SHARE_UNLOCK_TTL_SEC,
@@ -770,7 +776,7 @@ export function registerShareRoutes(
     if (!isShareUnlocked(req, share, shareSecret)) return reply.code(401).send({ error: '请先输入分享访问口令' });
     if (share.allow_download !== 1) return reply.code(403).send({ error: '分享者未开放下载权限' });
 
-    const clientIp = extractClientIp(req, cfg);
+    const clientIp = rateLimitAddress(extractClientIp(req, cfg));
     const activeList = Array.from(activeArchives.values());
     if (
       activeArchives.size >= 4 ||

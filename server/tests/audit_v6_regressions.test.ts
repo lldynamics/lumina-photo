@@ -9,7 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { cosineSimilarity, l2Normalize, VectorIndex } from '../src/ai/vectorMath.js';
-import { backupPlan, buildApp } from './fixtures/ownerApp.js';
+import { backupPlan, buildApp, findCookieHeader } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { getBucketPage } from '../src/db/queries.js';
@@ -21,21 +21,6 @@ import { ScanManager } from '../src/media/scanner.js';
 import { extractZipEntryToFile } from '../src/routes/backup.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { decodeThumbBatchBinary } from '../src/timelineBinary.js';
-
-function extractCookieHeader(
-  resHeaders: Record<string, string | string[] | number | undefined>,
-  cookieName: string,
-): string | null {
-  const raw = resHeaders['set-cookie'];
-  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  for (const c of list) {
-    const first = c.split(';')[0];
-    if (first.startsWith(`${cookieName}=`)) {
-      return first;
-    }
-  }
-  return null;
-}
 
 function rawToArrayBuffer(raw: Buffer): ArrayBuffer {
   return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
@@ -153,7 +138,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
       payload: { newPasscode: 'root-pass-1234', requireOnLoopback: true },
     });
     assert.equal(setRoot.statusCode, 200);
-    const rootCookie = extractCookieHeader(setRoot.headers, 'lumina_admin_session');
+    const rootCookie = findCookieHeader(setRoot.headers, 'lumina_admin_session');
     assert.ok(rootCookie, 'root admin should receive root session cookie');
 
     try {
@@ -194,7 +179,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
         payload: { username: 'alice_admin', passcode: 'alice-pass-1234' },
       });
       assert.equal(aliceLogin.statusCode, 200);
-      const aliceCookie = extractCookieHeader(aliceLogin.headers, 'lumina_user_session');
+      const aliceCookie = findCookieHeader(aliceLogin.headers, 'lumina_user_session');
       assert.ok(aliceCookie);
 
       // Alice changes root passcode — MUST NOT receive lumina_admin_session root cookie
@@ -206,7 +191,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
       });
       assert.equal(changeRoot.statusCode, 200);
       assert.equal(
-        extractCookieHeader(changeRoot.headers, 'lumina_admin_session'),
+        findCookieHeader(changeRoot.headers, 'lumina_admin_session'),
         null,
         'named admin must not be issued a lingering root admin cookie',
       );
@@ -233,7 +218,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
         payload: { libraryId: libId, folderPath: 'Vault', passcode: 'vault-pass-99' },
       });
       assert.equal(unlockRes.statusCode, 200);
-      const aliceUnlockCookie = extractCookieHeader(unlockRes.headers, 'lumina_folder_unlocks');
+      const aliceUnlockCookie = findCookieHeader(unlockRes.headers, 'lumina_folder_unlocks');
       assert.ok(aliceUnlockCookie);
 
       // Switch account from Alice -> Bob in the same browser session
@@ -259,7 +244,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
         url: '/api/auth/login',
         payload: { username: 'alice_admin', passcode: 'alice-pass-1234' },
       });
-      const aliceFreshCookie = extractCookieHeader(aliceRelogin.headers, 'lumina_user_session')!;
+      const aliceFreshCookie = findCookieHeader(aliceRelogin.headers, 'lumina_user_session')!;
       const vaultCheckWithOldUnlock = await app.inject({
         method: 'GET',
         url: `/api/media/${lockedPhotoId}`,
@@ -273,7 +258,7 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
         url: '/api/auth/login',
         payload: { passcode: 'root-pass-5678' },
       });
-      const freshRootCookie = extractCookieHeader(freshRootLogin.headers, 'lumina_admin_session')!;
+      const freshRootCookie = findCookieHeader(freshRootLogin.headers, 'lumina_admin_session')!;
       const disableAlice = await app.inject({
         method: 'PATCH',
         url: `/api/users/${aliceId}`,
@@ -656,6 +641,14 @@ describe('Audit v6 Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Sear
       assert.equal(ruleRows[0].is_excluded, 1);
       assert.ok(ruleRows[0].lock_passcode_hash, 'existing lock must be preserved');
     }
+  });
+
+  it('rejects a dimension change without losing previously indexed photos', () => {
+    const index = new VectorIndex();
+    index.upsert(1, new Float32Array([1, 0]));
+    assert.throws(() => index.upsert(2, new Float32Array([0, 1, 0])), RangeError);
+    assert.equal(index.getVector(1)?.length, 2);
+    assert.equal(index.getVector(2), null);
   });
 
   it('VectorIndex min-heap matches exact top-K cosine order with allowedLibraryIds and deniedMediaIds filters', () => {

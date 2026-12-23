@@ -86,10 +86,6 @@ export class VectorIndex {
     return this.mediaIds.length;
   }
 
-  getDimension(): number {
-    return this.dim;
-  }
-
   getMemoryBytes(): number {
     return this.vectors.byteLength + this.scales.byteLength + this.libraryIds.byteLength;
   }
@@ -108,8 +104,7 @@ export class VectorIndex {
     if (dim <= 0) return;
     if (this.dim === 0) this.dim = dim;
     else if (this.dim !== dim) {
-      this.clear();
-      this.dim = dim;
+      throw new RangeError('向量维度与当前索引不符');
     }
     if (minRows <= this.capacity) return;
     const nextCap = Math.max(minRows, Math.max(64, this.capacity * 2));

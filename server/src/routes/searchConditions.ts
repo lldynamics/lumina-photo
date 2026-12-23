@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildScopedMediaFilter } from '../db/queries.js';
 import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
@@ -6,7 +6,9 @@ import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
 
 // Return only visible IDs. The client intersects these with its usual scoped
 // timeline (or AI) results. Device backup receipts never leave the phone.
-export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync) {
+export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync,
+  current?: (req: FastifyRequest, unlocked: string[]) => boolean) {
+  let nightScans = 0;
   type Query = {
     album?: string; family?: string; group?: string; city?: string; person?: string; night?: string;
     timeZone?: string; minBytes?: string; unfavorited?: string; screenshotsOrChat?: string;
@@ -65,15 +67,31 @@ export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync)
         "m.folder_path LIKE '%微信%' OR m.folder_path LIKE '%wechat%')");
     }
     if (night) extra.push('m.estimated_period IS NULL AND m.taken_at_ts BETWEEN -8640000000000000 AND 8640000000000000');
-    const rows = db.prepare('SELECT m.id,m.taken_at_ts FROM media m WHERE m.deleted_at IS NULL ' + scope.andSql +
-      ' AND ' + extra.join(' AND ') + ' ORDER BY m.id').iterate(...scope.params,...args);
+    const query = 'SELECT m.id,m.taken_at_ts FROM media m WHERE m.deleted_at IS NULL ' + scope.andSql +
+      ' AND ' + extra.join(' AND ');
     const ids: number[] = [];
-    for (const row of rows) {
-      if (clock) {
-        const hour = Number(clock.format(Number(row.taken_at_ts)));
-        if (hour >= 6 && hour < 18) continue;
-      }
-      ids.push(Number(row.id));
+    if (!clock) {
+      for (const row of db.prepare(query + ' ORDER BY m.id').iterate(...scope.params,...args)) ids.push(Number(row.id));
+    } else {
+      if (nightScans >= 2) return reply.code(429).send({error:'夜间照片检索繁忙，请稍后重试'});
+      nightScans++;
+      try {
+        const unlocked = [...getUnlockedFolderKeys(req)];
+        const page = db.prepare(query + ' AND m.id > ? ORDER BY m.id LIMIT 1024');
+        let last = 0;
+        for (;;) {
+          const rows = page.all(...scope.params,...args,last);
+          for (const row of rows) {
+            last = Number(row.id);
+            const hour = Number(clock.format(Number(row.taken_at_ts)));
+            if (hour < 6 || hour >= 18) ids.push(last);
+          }
+          if (rows.length < 1024) break;
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (reply.raw.destroyed) return;
+          if (current && !current(req, unlocked)) return reply.code(403).send({error:'访问权限已变化，请重新检索'});
+        }
+      } finally { nightScans--; }
     }
     return reply.header('Cache-Control','private, no-store').send({ids});
   });

@@ -15,6 +15,7 @@ import { parsePositiveId, writeFolderUnlockCookie } from './routeUtils.js';
 import {
   trustedProxyPeer,
   extractClientIp,
+  rateLimitAddress,
   getOrCreateHmacSecret,
   hashSecretAsync,
   isLoopbackAddress,
@@ -530,7 +531,7 @@ export function registerAuthRoutes(
       }
       const conflict = () => reply.code(409).send({ error: '管理员已设置，请刷新页面登录' });
       if (cfg.adminPasscodeEnv || !setupPending(db)) return conflict();
-      const release = loginIpLimiter.reserve('setup:' + extractClientIp(req, cfg));
+      const release = loginIpLimiter.reserve('setup:' + rateLimitAddress(extractClientIp(req, cfg)));
       if (!release) return reply.code(429).send({ error: '尝试次数过多，请 5 分钟后再试' });
       const { username, passcode } = req.body ?? {};
       if (typeof username !== 'string' || !usernamePattern.test(username)) {
@@ -570,26 +571,36 @@ export function registerAuthRoutes(
       const rawUsername = req.body?.username?.trim() ?? '';
       const adminName = getSetting(db, 'admin_username');
       const requireName = adminName !== null && Boolean(cfg.adminPasscodeEnv || getSetting(db, 'admin_passcode_hash'));
-      const clientIp = extractClientIp(req, cfg);
+      const clientIp = rateLimitAddress(extractClientIp(req, cfg));
       const releaseIpAttempt = loginIpLimiter.reserve(`login-ip:${clientIp}`);
       if (!releaseIpAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
-      if (rawUsername.length > 64) return reply.code(401).send({ error: '用户名或访问口令不正确' });
+      if (rawUsername.length > 64) {
+        releaseIpAttempt();
+        return reply.code(401).send({ error: '用户名或访问口令不正确' });
+      }
 
-      const accountKey = rawUsername ? rawUsername.toLowerCase() : 'admin';
+      const memberLogin = (!rawUsername && requireName) || (!!rawUsername && rawUsername.toLowerCase() !== (adminName ?? 'admin').toLowerCase());
+      const userRow = memberLogin ? db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1')
+        .get(rawUsername) : undefined;
+      // Unknown names share the address budget and never consume real account slots.
+      const accountKey = !memberLogin ? 'admin' : userRow ? 'user-' + String(userRow.id) : 'unknown';
       const releaseLoginAttempt = loginLimiter.reserve(`login:${accountKey}:${clientIp}`);
-      if (!releaseLoginAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
+      if (!releaseLoginAttempt) {
+        releaseIpAttempt();
+        return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
+      }
 
-      const releaseAccountAttempt = accountLimiter.reserve(accountKey);
-      if (!releaseAccountAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
+      const releaseAccountAttempt = accountKey === 'unknown' ? () => {} : accountLimiter.reserve(accountKey, true);
+      if (!releaseAccountAttempt) {
+        releaseLoginAttempt();
+        releaseIpAttempt();
+        return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
+      }
       const input = req.body?.passcode?.trim() ?? '';
       if (input.length > 256) return reply.code(401).send({ error: '访问口令不正确' });
       const cOpts = cookieOptions(req, cfg);
 
-      if ((!rawUsername && requireName) || (rawUsername && rawUsername.toLowerCase() !== (adminName ?? 'admin').toLowerCase())) {
-        const userRow = db
-          .prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1')
-          .get(rawUsername) as Record<string, unknown> | undefined;
-
+      if (memberLogin) {
         const validUser = await verifySecretAsync(input, userRow ? String(userRow.passcode_hash) : DUMMY_PASSCODE_HASH);
         const currentUser = userRow && db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').get(toNumber(userRow.id));
         if (!validUser || !currentUser || currentUser.passcode_hash !== userRow?.passcode_hash) {
@@ -674,7 +685,7 @@ export function registerAuthRoutes(
         const providedCurrent = body.currentPasscode?.trim() ?? '';
         if (!providedCurrent) return reply.code(401).send({ error: '修改或关闭管理员口令需先输入当前口令验证' });
         if (providedCurrent.length > 256) return reply.code(401).send({ error: '当前口令验证失败' });
-        const releaseAttempt = passcodeChangeLimiter.reserve(`admin-passcode:${extractClientIp(req, cfg)}`);
+        const releaseAttempt = passcodeChangeLimiter.reserve(`admin-passcode:${rateLimitAddress(extractClientIp(req, cfg))}`);
         if (!releaseAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
         if (!(await verifySecretAsync(providedCurrent, storedHash))) {
           return reply.code(401).send({ error: '当前口令验证失败' });
@@ -908,7 +919,10 @@ export function registerAuthRoutes(
       sets.push('is_active = ?');
       params.push(body.isActive ? 1 : 0);
     }
-    const shouldRevokeUserSessions = body.isActive === false || Boolean(newHash);
+    const librarySet = (ids: number[] | null) => ids === null ? null : [...new Set(ids)].sort((a, b) => a - b).join(',');
+    const changedAccess = nextRole !== existing.role ||
+      librarySet(nextAllowed) !== librarySet(parseAllowedLibraryIds(existing.allowed_library_ids));
+    const shouldRevokeUserSessions = changedAccess || body.isActive === false || Boolean(newHash);
     if (shouldRevokeUserSessions) {
       sets.push('session_epoch = COALESCE(session_epoch, 0) + 1');
     }
