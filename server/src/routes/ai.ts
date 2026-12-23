@@ -4,9 +4,18 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AiPermissionError, type AiManager } from '../ai/aiManager.js';
 import { FolderPrivacyUnavailableError, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { isSpaceError } from '../services/diskSpace.js';
-import type { AiTaskKey } from '../types.js';
+import type { AiTaskKey, SemanticSearchFolder } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { isTruthyQueryFlag, openSseStream, parsePositiveIdArray, requirePositiveId } from './routeUtils.js';
+
+type VectorQuery = { limit?: string; libraryId?: string; folderPath?: string; includeSubfolders?: string };
+
+function parseSearchFolder({ libraryId, folderPath, includeSubfolders }: VectorQuery): SemanticSearchFolder | undefined | null {
+  if (libraryId === undefined && folderPath === undefined && includeSubfolders === undefined) return undefined;
+  if (typeof libraryId !== 'string' || !Number.isSafeInteger(Number(libraryId)) || Number(libraryId) <= 0 ||
+      typeof folderPath !== 'string' || (includeSubfolders !== '0' && includeSubfolders !== '1')) return null;
+  return { libraryId: Number(libraryId), folderPath, includeSubfolders: includeSubfolders === '1' };
+}
 
 const isValidTaskTarget = (raw: unknown): raw is AiTaskKey | 'all' =>
   raw === 'clip' || raw === 'face' || raw === 'ocr' || raw === 'all';
@@ -131,8 +140,10 @@ export function registerAiRoutes(
     });
   });
 
-  app.get<{ Querystring: { q?: string; limit?: string } }>('/api/ai/search', async (req, reply) => {
+  app.get<{ Querystring: VectorQuery & { q?: string } }>('/api/ai/search', async (req, reply) => {
     const q = String(req.query.q ?? '').trim();
+    const folder = parseSearchFolder(req.query);
+    if (folder === null) return reply.code(400).send({ error: '请提供有效的相册目录范围' });
     if (q.length > 1024) return reply.code(400).send({ error: '搜索关键词太长' });
     const limit = Number(req.query.limit || 60);
     const globalAdmin = isGlobalAdmin(req);
@@ -140,7 +151,7 @@ export function registerAiRoutes(
       return reply.code(403).send({ error: '请管理员先加载语义搜索模型' });
     }
     return await runVectorSearch(req, reply, '本地语义搜索模型不可用', async () => {
-      const result = await ai.semanticSearch(q, Number.isFinite(limit) ? limit : 60, getAllowedLibraryIds(req), globalAdmin);
+      const result = await ai.semanticSearch(q, Number.isFinite(limit) ? limit : 60, getAllowedLibraryIds(req), globalAdmin, folder);
       if (!sessionStillCurrent(req)) {
         reply.code(403).send({ error: '访问权限已变化' });
         return null;
@@ -149,13 +160,15 @@ export function registerAiRoutes(
     });
   });
 
-  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>('/api/ai/similar-visual/:id', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: VectorQuery }>('/api/ai/similar-visual/:id', async (req, reply) => {
     const mediaId = requirePositiveId(req.params.id, reply, '无效的媒体 ID');
     if (!mediaId) return;
+    const folder = parseSearchFolder(req.query);
+    if (folder === null) return reply.code(400).send({ error: '请提供有效的相册目录范围' });
     const limit = Number(req.query.limit || 30);
     return await runVectorSearch(req, reply, '视觉相似搜索失败', async () => {
       const res = await ai.findSimilarByMediaId(
-        mediaId, Number.isFinite(limit) ? limit : 30, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), isGlobalAdmin(req),
+        mediaId, Number.isFinite(limit) ? limit : 30, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), isGlobalAdmin(req), folder,
       );
       if (!res || !mediaAccessStillCurrent(req, mediaId)) {
         reply.code(404).send({ error: '照片不存在或无权访问' });

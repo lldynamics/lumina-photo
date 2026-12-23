@@ -358,6 +358,9 @@ test('a member can reopen an idle cached text channel but cannot initiate a down
   registerAiRoutes(app,ai,()=>true,()=>true);
   try {
     assert.equal((await app.inject({ method:'POST', url:'/api/ai/models/clip/download/cancel' })).statusCode,403);
+    assert.equal((await app.inject('/api/ai/search?q=test&libraryId=1')).statusCode,400);
+    assert.equal((await app.inject('/api/ai/similar-visual/1?libraryId=1')).statusCode,400);
+    assert.equal((await app.inject('/api/ai/similar-visual/1?libraryId=1&folderPath=&includeSubfolders=2')).statusCode,400);
     assert.equal((await app.inject('/api/ai/search?q=test')).statusCode,403);
     assert.deepEqual(requests,[]);
     cached = true;
@@ -488,6 +491,50 @@ test('ONNX releases aliased output tensors once, including when inference throws
   fail = true;
   await assert.rejects(engine.embedText('red'),/inference failed/);
   assert.equal(disposed,3);
+});
+
+test('AI folder restriction applies before ranking, counts and member scope', async t => {
+  const { ai, db, add } = await setup(t);
+  const put = db.prepare("INSERT INTO media_embeddings VALUES(?,'fixture',2,?,'now')");
+  for (const [i, folder] of ['other', 'trip2', 'trip-old', 'trip', 'trip/day', ''].entries()) {
+    await add(i + 1, folder);
+    put.run(i + 1, Buffer.from(new Float32Array([1, i + 1]).buffer));
+  }
+  const folder = { libraryId: 1, folderPath: 'trip', includeSubfolders: false };
+  const single = await ai.semanticSearch('海边', 1, [1], true, folder);
+  assert.deepEqual(single.items.map(item => item.media.id), [4]);
+  assert.deepEqual([single.indexedCount, single.totalPhotos], [1, 1]);
+  const nested = await ai.semanticSearch('海边', 10, [1], true, { ...folder, includeSubfolders: true });
+  assert.deepEqual(nested.items.map(item => item.media.id), [4, 5]);
+  assert.deepEqual([nested.indexedCount, nested.totalPhotos], [2, 2]);
+  const sameFolder = await ai.findSimilarByMediaId(4, 10, [1], undefined, false, folder);
+  assert.ok(sameFolder);
+  assert.deepEqual(sameFolder.items, []);
+  assert.deepEqual([sameFolder.indexedCount, sameFolder.totalPhotos], [1, 1]);
+  const similar = await ai.findSimilarByMediaId(4, 1, [1], undefined, false, { ...folder, includeSubfolders: true });
+  assert.ok(similar);
+  assert.deepEqual(similar.items.map(item => item.media.id), [5]);
+  assert.deepEqual([similar.indexedCount, similar.totalPhotos], [2, 2]);
+  const app = Fastify();
+  t.after(() => app.close());
+  app.addHook('onRequest', async req => {
+    setRequestAuth(req, {
+      authenticated: true, authRequired: true, hasPasscode: true, isLoopback: false, requireOnLoopback: false, envManaged: false,
+      currentUser: { role: 'member', id: 1, username: 'u1', displayName: 'name1', allowedLibraryIds: [1] },
+    });
+  });
+  registerAiRoutes(app, ai, () => true, () => true);
+  const response = await app.inject('/api/ai/similar-visual/4?libraryId=1&folderPath=trip&includeSubfolders=1&limit=1');
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json().items, similar.items);
+  assert.equal(response.json().totalPhotos, 2);
+  const root = await ai.semanticSearch('', 10, [1], true, { ...folder, folderPath: '' });
+  assert.deepEqual([root.indexedCount, root.totalPhotos], [1, 1]);
+  const denied = await ai.semanticSearch('海边', 10, [], true, folder);
+  assert.deepEqual([denied.items, denied.indexedCount, denied.totalPhotos], [[], 0, 0]);
+  db.exec("INSERT INTO folder_privacy(library_id,folder_path,is_excluded,updated_at) VALUES(1,'trip',1,'now')");
+  const excluded = await ai.semanticSearch('海边', 1, [1], true, folder);
+  assert.deepEqual([excluded.items, excluded.indexedCount, excluded.totalPhotos], [[], 0, 0]);
 });
 
 test('cancelling a partial model file removes the incomplete download and supports switching source', async t => {

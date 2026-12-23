@@ -8,6 +8,7 @@ import { toNumber, withTransaction } from '../db/connection.js';
 import {
   buildAllowedLibraryCondition,
   buildScopedMediaFilter,
+  buildWhereClause,
   mapMediaRow,
   MEDIA_ITEM_SELECT,
   repairPeopleCovers,
@@ -31,6 +32,7 @@ import type {
   AiTaskStatus,
   MediaItem,
   PersonSummary,
+  SemanticSearchFolder,
   SemanticSearchItem,
   SemanticSearchResponse,
 } from '../types.js';
@@ -1145,12 +1147,11 @@ export class AiManager {
     }
   }
 
-  private countScopedPhotos(allowedLibraryIds?: number[] | null): number {
-    const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM media m WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${scope.andSql}`)
-      .get(...scope.params) as { cnt: number | bigint };
-    return toNumber(row.cnt);
+  private photoScope(allowedLibraryIds?: number[] | null, folder?: SemanticSearchFolder) {
+    const global = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
+    return folder
+      ? buildWhereClause(this.db, { ...folder, mediaType: 'photo' }, global.clauses, global.params)
+      : { sql: `WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${global.andSql}`, params: global.params };
   }
 
   private buildVectorSearchResponse(opts: {
@@ -1160,17 +1161,28 @@ export class AiManager {
     minScore: number;
     excludeMediaId?: number;
     allowedLibraryIds?: number[] | null;
-    totalPhotos: number;
+    folder?: SemanticSearchFolder;
     t0: number;
   }): SemanticSearchResponse {
+    // Resolve the folder and privacy scope after the model and vector index finish loading.
+    const { sql, params } = this.photoScope(opts.allowedLibraryIds, opts.folder);
+    let allowedMediaIds: Set<number> | undefined;
+    if (opts.folder) {
+      allowedMediaIds = new Set();
+      for (const row of this.db.prepare(`SELECT m.id FROM media m ${sql}`).iterate(...params)) {
+        allowedMediaIds.add(toNumber(row.id));
+      }
+    }
+    const totalPhotos = allowedMediaIds?.size ??
+      toNumber(this.db.prepare(`SELECT COUNT(*) AS cnt FROM media m ${sql}`).get(...params)?.cnt);
     const allowedLibsSet = Array.isArray(opts.allowedLibraryIds) ? new Set(opts.allowedLibraryIds) : null;
     const deniedMediaIds = this.getHiddenIndexedMediaIds();
-    const indexedCount = this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds);
+    const indexedCount = this.vectorIndex.countMatching(allowedLibsSet, deniedMediaIds, allowedMediaIds);
     const clampedLimit = Math.min(200, Math.max(1, opts.limit));
     const items =
       opts.vec && opts.vec.length > 0
         ? this.hydrateHits(
-            this.vectorIndex.search(opts.vec, clampedLimit * 2, opts.minScore, opts.excludeMediaId, null, {
+            this.vectorIndex.search(opts.vec, clampedLimit * 2, opts.minScore, opts.excludeMediaId, allowedMediaIds, {
               allowedLibraryIds: allowedLibsSet,
               deniedMediaIds,
             }),
@@ -1182,7 +1194,7 @@ export class AiManager {
       query: opts.query,
       model: this.clipEngine.modelId,
       indexedCount,
-      totalPhotos: opts.totalPhotos,
+      totalPhotos,
       elapsedMs: Number((performance.now() - opts.t0).toFixed(2)),
       items,
     };
@@ -1193,15 +1205,16 @@ export class AiManager {
     limit = 60,
     allowedLibraryIds?: number[] | null,
     allowModelLoad = true,
+    folder?: SemanticSearchFolder,
   ): Promise<SemanticSearchResponse> {
     const clean = query.trim();
-    const totalPhotos = this.countScopedPhotos(allowedLibraryIds);
     if (!clean) {
-      const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
+      const { sql, params } = this.photoScope(allowedLibraryIds, folder);
       const count = this.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM media_embeddings me JOIN media m ON m.id=me.media_id WHERE me.model=? AND m.deleted_at IS NULL ${scope.andSql}`)
-        .get(this.clipEngine.modelId, ...scope.params);
-      return { query: '', model: this.clipEngine.modelId, indexedCount: toNumber(count?.cnt), totalPhotos, elapsedMs: 0, items: [] };
+        .prepare(`SELECT COUNT(*) AS cnt FROM media_embeddings me JOIN media m ON m.id=me.media_id ${sql} AND me.model=?`)
+        .get(...params, this.clipEngine.modelId);
+      const total = this.db.prepare(`SELECT COUNT(*) AS cnt FROM media m ${sql}`).get(...params);
+      return { query: '', model: this.clipEngine.modelId, indexedCount: toNumber(count?.cnt), totalPhotos: toNumber(total?.cnt), elapsedMs: 0, items: [] };
     }
 
     const t0 = performance.now();
@@ -1224,7 +1237,9 @@ export class AiManager {
         { allowLoad: allowModelLoad },
       );
       await this.ensureVectorIndex();
-      return this.buildVectorSearchResponse({ query: clean, vec: queryVec, limit, minScore: 0.05, allowedLibraryIds, totalPhotos, t0 });
+      return this.buildVectorSearchResponse({
+        query: clean, vec: queryVec, limit, minScore: 0.05, allowedLibraryIds, folder, t0,
+      });
     } finally {
       this.activeQueries--;
       this.touchModelActivity();
@@ -1249,6 +1264,7 @@ export class AiManager {
     allowedLibraryIds?: number[] | null,
     unlockedKeys?: ReadonlySet<string>,
     allowEmbedding = true,
+    folder?: SemanticSearchFolder,
   ): Promise<SemanticSearchResponse | null> {
     if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
     const libCond = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
@@ -1260,7 +1276,6 @@ export class AiManager {
     const sourceCheck = selectSource.get(mediaId, ...libCond.params);
     if (!sourceCheck) return null;
     const expected = mediaRevision(sourceCheck);
-    const totalPhotos = this.countScopedPhotos(allowedLibraryIds);
 
     const t0 = performance.now();
     this.activeQueries++;
@@ -1316,7 +1331,7 @@ export class AiManager {
         minScore: 0.1,
         excludeMediaId: mediaId,
         allowedLibraryIds,
-        totalPhotos,
+        folder,
         t0,
       });
     } finally {

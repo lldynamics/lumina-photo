@@ -227,12 +227,14 @@ export class VectorIndex {
   countMatching(
     allowedLibraryIds?: ReadonlySet<number> | null,
     deniedMediaIds?: ReadonlySet<number> | null,
+    allowedMediaIds?: ReadonlySet<number>,
   ): number {
-    if (!allowedLibraryIds && (!deniedMediaIds || deniedMediaIds.size === 0)) return this.mediaIds.length;
+    if (!allowedMediaIds && !allowedLibraryIds && (!deniedMediaIds || deniedMediaIds.size === 0)) return this.mediaIds.length;
     if (allowedLibraryIds && allowedLibraryIds.size === 0) return 0;
     let count = 0;
     for (let i = 0; i < this.mediaIds.length; i++) {
       if (allowedLibraryIds && !allowedLibraryIds.has(this.libraryIds[i])) continue;
+      if (allowedMediaIds && !allowedMediaIds.has(this.mediaIds[i])) continue;
       if (deniedMediaIds && deniedMediaIds.has(this.mediaIds[i])) continue;
       count++;
     }

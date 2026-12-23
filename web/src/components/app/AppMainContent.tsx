@@ -133,7 +133,7 @@ export const AppMainContent: React.FC = () => {
             onQuickQuery={(query) => { nav.setSearchInput(query); void nav.runSemanticSearch({ query }); }}
             onOpenLightbox={openStaticLightbox} onContextMenuTile={ov.handleContextMenuTile}
             onOpenAiModal={catalog.isAdmin ? () => ov.openSettings('ai') : undefined}
-            onClear={() => { nav.setSearchMode('keyword'); nav.selectSection('all'); }}
+            onClear={() => nav.changeSearchMode('keyword')}
           />
         </LazyView>
       ) : nav.section === 'storage' ? (

@@ -10,7 +10,7 @@ import type {
   LibraryFolderTree, LibraryStats, LocalExportResult, LocalImportPreview, LocalImportProgress, LocationsSummaryResponse, MediaDetail,
   MediaFilterParams, MediaItem, MediaMetadataPatch, MediaType, MemoriesResponse, MoveToFolderResult, NetworkInfo,
   PersonSummary, PhotoTransformRequest, PhotoTransformResult, PublicShareResponse, PurgePreview, PurgeRequest, PurgeResult,
-  RotateMediaResult, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum, SoftwareUpdateStatus,
+  RotateMediaResult, SemanticSearchFolder, SemanticSearchResponse, ShareItem, SimilarGroup, SimilarSearchCoverage, SmartAlbum, SoftwareUpdateStatus,
   SourceCleanupPreview, SourceCleanupRequest, SourceCleanupResult, StorageBreakdownResponse, SystemDiagnostics, SystemInfo, TagItem, TimelineBucketsResponse, TimelineItemsResponse, TimelineSkeletonData, TransferPairingRequest, TransferPairingResponse, UserRole,
 } from './types';
 
@@ -121,6 +121,18 @@ function appendQuery(filter: MediaFilterParams, extra: Record<string, string | n
   for (const [k, v] of Object.entries(extra)) if (v !== undefined) params.set(k, String(v));
   const qs = params.toString();
   return qs ? `?${qs}` : '';
+}
+
+function vectorQuery(limit: number, folder?: SemanticSearchFolder, q?: string): URLSearchParams {
+  const params = new URLSearchParams();
+  if (q !== undefined) params.set('q', q);
+  params.set('limit', String(limit));
+  if (folder) {
+    params.set('libraryId', String(folder.libraryId));
+    params.set('folderPath', folder.folderPath);
+    params.set('includeSubfolders', folder.includeSubfolders ? '1' : '0');
+  }
+  return params;
 }
 
 export const api = {
@@ -376,8 +388,10 @@ export const api = {
   clearClipModelCache: () => apiDelete<AiStatusResponse>('/api/ai/models/clip/cache'),
   startAiTask: (task: AiTaskKey | 'all', reindex = false) => apiPost<AiStatusResponse>('/api/ai/start', { task, reindex }),
   stopAiTask: (task: AiTaskKey | 'all') => apiPost<AiStatusResponse>('/api/ai/stop', { task }),
-  semanticSearch: (q: string, limit = 60, signal?: AbortSignal) => apiGet<SemanticSearchResponse>(`/api/ai/search?q=${encodeURIComponent(q)}&limit=${limit}`, signal),
-  findSimilarVisual: (mediaId: number, limit = 30, signal?: AbortSignal) => apiGet<SemanticSearchResponse>(`/api/ai/similar-visual/${mediaId}?limit=${limit}`, signal),
+  semanticSearch: (q: string, limit = 60, signal?: AbortSignal, folder?: SemanticSearchFolder) =>
+    apiGet<SemanticSearchResponse>(`/api/ai/search?${vectorQuery(limit, folder, q)}`, signal),
+  findSimilarVisual: (mediaId: number, limit = 30, signal?: AbortSignal, folder?: SemanticSearchFolder) =>
+    apiGet<SemanticSearchResponse>(`/api/ai/similar-visual/${mediaId}?${vectorQuery(limit, folder)}`, signal),
 
   getPeople: (includeHidden = false, signal?: AbortSignal) => apiGet<{ people: PersonSummary[] }>(`/api/people?includeHidden=${includeHidden ? '1' : '0'}`, signal),
   personFaces: (id: number, after = 0, signal?: AbortSignal) =>

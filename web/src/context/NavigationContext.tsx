@@ -126,8 +126,8 @@ function useNavigationController() {
   }>({ buckets: [], groupBy: 'month', filter: {}, prefetching: new Set() });
   const viewExportRef = useRef<Pick<ExportTarget, 'scope' | 'mediaIds' | 'filter'> | null>(null);
 
-  const latestRef = useRef({ catalog, nav, searchInput, semantic });
-  latestRef.current = { catalog, nav, searchInput, semantic };
+  const latestRef = useRef({ catalog, nav, searchInput, semantic, includeSubfolders });
+  latestRef.current = { catalog, nav, searchInput, semantic, includeSubfolders };
 
   const actions = useMemo(() => {
     const navigate = (section: NavSection, patch: Partial<NavDestination> = {}) => {
@@ -147,7 +147,9 @@ function useNavigationController() {
       setNav((prev) => ({ ...prev, section: 'semantic' }));
       setSearchMode('semantic');
       setResult({ key: '', count: 0 });
-      return latestRef.current.semantic.run(target);
+      const { nav: cur, includeSubfolders, semantic } = latestRef.current;
+      const folder = cur.section === 'folderAlbum' || cur.section === 'semantic' ? cur.activeFolder : null;
+      return semantic.run(target, folder ? { ...folder, includeSubfolders } : undefined);
     };
 
     const selectSmartAlbum = (id: number) => navigate('smartAlbum', { activeSmartAlbumId: id });
@@ -219,7 +221,7 @@ function useNavigationController() {
           if (q.trim()) void runSemanticSearch({ query: q });
         } else if (cur.section === 'semantic') {
           latestRef.current.semantic.reset();
-          setNav((prev) => ({ ...prev, section: 'all' }));
+          setNav((prev) => ({ ...prev, section: prev.activeFolder ? 'folderAlbum' : 'all' }));
         }
       },
       restoreNavState: (st: {

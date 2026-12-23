@@ -921,6 +921,12 @@ export interface AiStatusResponse {
   ocrWithTextCount: number;
 }
 
+export interface SemanticSearchFolder {
+  libraryId: number;
+  folderPath: string;
+  includeSubfolders: boolean;
+}
+
 export interface SemanticSearchItem {
   media: MediaItem;
   score: number;

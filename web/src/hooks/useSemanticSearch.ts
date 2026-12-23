@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { removeSemanticItems } from '../lib/batchActions';
 import { api } from '../lib/api';
 import { ResourceRefresh } from '../lib/resourceRefresh';
-import type { MediaItem, SemanticSearchResponse } from '../lib/types';
+import type { MediaItem, SemanticSearchFolder, SemanticSearchResponse } from '../lib/types';
 
 export type SemanticSearchTarget = { query: string } | { source: MediaItem };
 
@@ -34,7 +34,7 @@ export function useSemanticSearch() {
     setSearch(EMPTY_SEARCH);
   }, [requests]);
 
-  const run = useCallback(async (target: SemanticSearchTarget) => {
+  const run = useCallback(async (target: SemanticSearchTarget, folder?: SemanticSearchFolder) => {
     const source = 'source' in target ? target.source : null;
     const query = 'query' in target ? target.query.trim() : '';
     if (!source && !query) {
@@ -49,7 +49,7 @@ export function useSemanticSearch() {
 
     await requests.load(
       'semantic-search',
-      signal => source ? api.findSimilarVisual(source.id, 30, signal) : api.semanticSearch(query, 60, signal),
+      signal => source ? api.findSimilarVisual(source.id, 30, signal, folder) : api.semanticSearch(query, 60, signal, folder),
       result => {
         setSearch({ ...started, loading: false, result: removeSemanticItems(result, removedDuringRequest) });
       },
