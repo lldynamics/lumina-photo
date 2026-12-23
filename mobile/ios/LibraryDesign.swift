@@ -93,7 +93,7 @@ extension LibrarySignal {
         case .uploaded: "已记录上传，尚未确认独立备份。请保留本机原件。"
         case .verified: "上次核验时已有独立备份。清理前仍须在备份页重新核对原件和回执。"
         case .matched: "原件内容一致，未取得独立备份凭据。请保留本机原件。"
-        case .phone: "当前没有上传记录或已匹配的 NAS 照片。可前往备份页上传。"
+        case .phone: "当前没有上传记录或已匹配的 NAS 照片。备份不会移除本机原件。"
         case .nas: "未匹配本机原件。可以下载到系统相册或保存为离线相册。"
         case .offline: "登录有效期内可离线查看。到期后锁定，退出登录时清除离线副本。"
         }
@@ -123,6 +123,9 @@ struct StatusSheet: View {
     @State private var refreshing = false
     @State private var refreshed: GalleryItem?
     @State private var downloadMessage = ""
+    @AppStorage(CredentialStore.endpointKey) private var receiver = ""
+    @State private var preparingBackup: Task<Void, Never>?
+    @State private var backupIssue: String?
     private var current: GalleryItem { refreshed ?? item }
     private var state: LibrarySignal { store.signal(current, work: work) }
     private var facts: PhotoAvailability {
@@ -186,11 +189,30 @@ struct StatusSheet: View {
                     TransferView(startAt: target, followUpIDs: ids)
                 }
         }.presentationDetents([.medium, .large], selection: $detent)
+        .onDisappear { preparingBackup?.cancel() }
+        .onChange(of: receiver) { _, _ in backupIssue = nil }
+        .onChange(of: store.revision) { _, _ in updateLocal() }
     }
 
     private func updateLocal() {
         guard let id = current.local?.id, let local = store.local.first(where: { $0.id == id }) else { return }
         refreshed = GalleryItem(local: local, remote: current.remote)
+    }
+
+    private func startBackup(_ photo: LocalPhoto, endpoint: String) {
+        guard preparingBackup == nil, state == .phone, current.local?.id == photo.id else { return }
+        backupIssue = nil
+        preparingBackup = Task {
+            defer { preparingBackup = nil }
+            do {
+                try await TransferAutomation.shared.startSingleBackup(id: photo.id, modified: photo.modified, endpoint: endpoint)
+                if !Task.isCancelled { route = .queue }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled { backupIssue = error.localizedDescription }
+            }
+        }
     }
 
     @ViewBuilder private var action: some View {
@@ -209,7 +231,34 @@ struct StatusSheet: View {
             if refreshing { ProgressView() }
             if let message = store.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             NavigationLink("检查 NAS 连接") { NASManager() }
-        case .phone, .matched:
+        case .phone:
+            if let photo = current.local {
+                if receiver.isEmpty {
+                    Button("连接备份接收端", systemImage: "qrcode.viewfinder") { route = .home }
+                    Text("配对后返回这里，即可单独备份当前项目。").font(.footnote).foregroundStyle(.secondary)
+                } else if !work.queue.isEmpty {
+                    Button("查看未完成的备份任务", systemImage: "list.bullet") { route = .queue }
+                    Text("先处理现有任务，再备份当前项目。").font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    let busy = work.preparingQueue || work.running || work.preflighting || work.checkingStatus
+                    Text("仅上传当前\(photo.video ? "视频" : photo.live ? "实况照片及动态部分" : "照片")至 \(ConnectionSummary.destination(receiver))。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button(photo.video ? "立即备份这个视频" : "立即备份这张照片", systemImage: "icloud.and.arrow.up") {
+                        startBackup(photo, endpoint: receiver)
+                    }
+                    .disabled(preparingBackup != nil || busy)
+                    .accessibilityIdentifier("status.singleBackup")
+                    if preparingBackup != nil { ProgressView("正在核对原件和备份目标…") }
+                    else if busy { Text("备份服务正在处理其他任务，请稍后再试。").font(.footnote).foregroundStyle(.secondary) }
+                    if let backupIssue {
+                        Label(backupIssue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Button("打开照片备份", systemImage: "icloud") { route = .home }
+                    }
+                }
+            }
+            Button("选择上传范围", systemImage: "photo.on.rectangle") { route = .upload }
+                .disabled(preparingBackup != nil)
+        case .matched:
             Button("选择上传范围", systemImage: "icloud.and.arrow.up") { route = .upload }
         case .nas, .offline: EmptyView()
         default:

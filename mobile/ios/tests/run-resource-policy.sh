@@ -34,7 +34,7 @@ xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cach
     awk '/^struct AssetReadCheck:/{on=1} /^struct NASClient:/{on=0} on' ios/LuminaTransfer.swift
     printf 'extension UploadModel {\n'
     awk '/^    nonisolated static func asset\(/{on=1} on{print} on&&/^    }$/{exit}' ios/LuminaTransfer.swift
-    awk '/^    private func connectedStatus\(/{on=1} /^    private var width:/{on=0} on' ios/CoreEngine.swift
+    awk '/^    func start\(targets:/{on=1} /^    private var width:/{on=0} on' ios/CoreEngine.swift
     printf '}\n'
     awk '/^final class ChunkUploadActivity /{print "@MainActor";on=1} on{print} on&&/^}$/{exit}' ios/LuminaTransfer.swift
     printf 'extension TransferAutomation {\n'

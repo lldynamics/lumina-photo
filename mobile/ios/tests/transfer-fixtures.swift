@@ -33,6 +33,7 @@ enum UIBackgroundTaskIdentifier: Equatable { case invalid, grant(Int) }
 enum CredentialStore {
     static func loadEndpoint()->String {"https://upload.invalid"}
     static func loadToken()->String {"fake"}
+    static func readToken() throws -> String { loadToken() }
 }
 struct ServerStatus: Sendable {
     var serverId:String? = "S"
@@ -61,6 +62,7 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     func refreshReceipts(client:NASClient,limitedTo:Set<String>) async {}
     var message="",queueEndpoint=CredentialStore.loadEndpoint()
     var running=false,preflighting=false,preparingQueue=false,paused=false,restoreFailed=false
+    var queueGeneration=UUID(), checkingStatus=false
     var activeTask:Task<Void,Never>?
     var workers=[String:Task<Void,Never>]()
     var queue=ArraySlice<QueueEntry>()
@@ -192,7 +194,68 @@ struct TransferFixtures {
     }
 
     @MainActor
-    static func main() async throws {
+    static func singleBackup() async throws {
+        let endpoint = CredentialStore.loadEndpoint()
+        let scope = TransferScope(endpoint: endpoint, serverId: "S", targetId: "A").key
+        let plan = BackupPlanSettings(identity: "untouched", endpoint: endpoint, scope: scope,
+                                      allLibrary: true, omitScreenshots: true)
+        for mode in ["single", "live", "noPlan", "absent", "hidden", "excluded", "busy", "queued", "restoring",
+                     "wrongEndpoint", "changedTarget", "changedWithoutPlan", "modified", "cancelled", "checking"] {
+            let manager = TransferAutomation()
+            let work = manager.work
+            let automatic = ["noPlan", "changedWithoutPlan"].contains(mode) ? BackupPlanSettings() : plan
+            manager.rules.automatic = automatic
+            if mode == "changedWithoutPlan" { work.serverStatus = ServerStatus(targetId: "A") }
+            PHAsset.visible = ["other": PHAsset(localIdentifier: "other")]
+            if mode != "absent" {
+                PHAsset.visible["selected"] = PHAsset(localIdentifier: "selected", modificationDate: Date(timeIntervalSince1970: 231),
+                    isHidden: mode == "hidden", mediaSubtypes: mode == "excluded" ? [.photoScreenshot] : mode == "live" ? [.photoLive] : [])
+            }
+            if mode == "queued" {
+                work.queue.append(QueueEntry(target: AssetUploadTarget(id: "other", albumName: nil), label: "other", state: .paused))
+            }
+            manager.autoRunning = mode == "busy"
+            work.preparingQueue = mode == "restoring"
+            work.checkingStatus = mode == "checking"
+            let changed = ["changedTarget", "changedWithoutPlan"].contains(mode)
+            let shouldStart = changed || ["single", "live", "noPlan"].contains(mode)
+            NASClient.answers = [changed ? "B" : "A"]
+            let task = Task { @MainActor in
+                try await manager.startSingleBackup(id: "selected", modified: mode == "modified" ? 230 : 231,
+                    endpoint: mode == "wrongEndpoint" ? "https://other.invalid" : endpoint)
+            }
+            if mode == "cancelled" { task.cancel() }
+            do {
+                try await task.value
+                precondition(shouldStart, mode)
+                await work.activeTask?.value
+                if changed {
+                    precondition(work.workerTargets.isEmpty && work.queue.first?.scope == scope)
+                    let saved = try work.store.loadQueue(endpoint: endpoint)
+                    precondition(saved.count == 1 && saved[0].id == "selected" && saved[0].automaticID == nil)
+                    let target = saved[0].target
+                    precondition(target.excludesHidden && target.selection?.modified == 231 && target.selection?.scope == scope)
+                    PHAsset.visible["selected"]?.modificationDate = Date(timeIntervalSince1970: 232)
+                    do {
+                        _ = try UploadModel.asset(target.id, selection: target.selection)
+                        preconditionFailure("a stale persisted selection must not be uploaded")
+                    } catch TransferError.changedAsset {}
+                } else {
+                    precondition(work.workerTargets == ["selected"] && work.queue.isEmpty)
+                }
+            } catch {
+                precondition(!shouldStart, "\(mode) \(error)")
+                precondition(work.workerTargets.isEmpty && work.activeTask == nil)
+                precondition(work.queue.map(\.id) == (mode == "queued" ? ["other"] : []))
+                precondition(NASClient.answers.count == 1)
+            }
+            precondition(!manager.userPreparing && manager.rules.automatic == automatic)
+        }
+        print("Single backup: 15 cases including Live, no plan, permissions, exclusions, busy queue, cancellation, persisted versions and changed target passed")
+    }
+
+    @MainActor static func main() async throws {
+        try await singleBackup()
         try selection()
         let endpoint = CredentialStore.loadEndpoint()
         let scope = TransferScope(endpoint: endpoint, serverId: "S", targetId: "A").key

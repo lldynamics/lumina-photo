@@ -429,7 +429,7 @@ struct TransferView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
 
-    private var busy: Bool { pairing || work.running || work.preflighting || work.preparingQueue || selecting || manager.autoRunning || manager.shareBusy }
+    private var busy: Bool { pairing || work.running || work.preflighting || work.preparingQueue || selecting || manager.userPreparing || manager.autoRunning || manager.shareBusy }
     private var gallery: URL? { TransferRules.webURL(manager.rules.webLinks[endpoint] ?? "") }
     private var scopedReceipts: [Receipt] {
         if reviewIDs == nil && !videosOnly && minSize == 0 && shotYear == 0 { return work.results }
@@ -1095,7 +1095,9 @@ struct TransferView: View {
                     Button(role: .destructive) {
                         do { shareDiscard = try ShareCopy(file) }
                         catch { manager.refreshShares(); work.message = error.localizedDescription }
-                    } label: { Image(systemName: "trash").frame(width: 40, height: 40) }
+                    } label: {
+                        Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
                     .accessibilityLabel("丢弃暂存副本 " + file.lastPathComponent)
                 }.buttonStyle(.borderless).disabled(busy)
             }

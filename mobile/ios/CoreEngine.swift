@@ -412,7 +412,7 @@ extension UploadModel {
                         if retry || resume || plan != nil { target.omitHidden = old.target.omitHidden }
                     } else if let plan { target.omitHidden = plan.omitHidden }
                     active.append(QueueEntry(target: target, label: oldByID[target.id]?.label ?? "第 \(index + 1) 项",
-                                             scope: oldByID[target.id]?.scope ?? plan?.scope,
+                                             scope: oldByID[target.id]?.scope ?? plan?.scope ?? target.selection?.scope,
                                              automaticID: plan?.identity ?? (resume || retry ? oldByID[target.id]?.automaticID : nil),
                                              forceReverify: retry || oldByID[target.id]?.forceReverify == true))
                 }
@@ -554,7 +554,7 @@ extension UploadModel {
         do {
             try Task.checkCancellation()
             let omitHidden = entry.target.excludesHidden
-            let asset = try Self.asset(id, omitHidden: omitHidden)
+            let asset = try Self.asset(id, omitHidden: omitHidden, selection: entry.target.selection)
             let access = AssetReadCheck(id: id, omitHidden: omitHidden, modified: asset.modificationDate)
             let stamp = asset.modificationDate?.timeIntervalSince1970
             let paths = entry.target.paths

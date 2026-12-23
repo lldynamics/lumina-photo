@@ -976,13 +976,17 @@ final class UploadModel: ObservableObject {
         }
     }
 
-    nonisolated static func asset(_ id: String, omitHidden: Bool = true) throws -> PHAsset {
+    nonisolated static func asset(_ id: String, omitHidden: Bool = true,
+                                  selection: AssetUploadTarget.Selection? = nil) throws -> PHAsset {
         let opts = PHFetchOptions()
         opts.includeHiddenAssets = !omitHidden
         opts.includeAllBurstAssets = true
         guard let a = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: opts).firstObject,
               !omitHidden || !a.isHidden else {
             throw TransferError.inaccessibleAsset
+        }
+        if let selection, a.modificationDate?.timeIntervalSince1970 != selection.modified {
+            throw TransferError.changedAsset
         }
         return a
     }
@@ -1180,8 +1184,10 @@ final class UploadModel: ObservableObject {
         }
         return targets.map { target in
             let names = paths[target.id]?.sorted() ?? target.paths
-            return AssetUploadTarget(id: target.id, albumName: names.first?.split(separator: "/").last.map(String.init),
-                                     albumPaths: names, omitHidden: target.omitHidden)
+            var enriched = target
+            enriched.albumName = names.first?.split(separator: "/").last.map(String.init)
+            enriched.albumPaths = names
+            return enriched
         }
     }
 

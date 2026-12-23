@@ -88,7 +88,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
     @Published var pendingShares = [URL]()
     @Published var shareBusy = false { didSet { resumeWhenIdle() } }
     @Published var autoRunning = false { didSet { resumeWhenIdle() } }
-    var userPreparing = false { didSet { resumeWhenIdle() } }
+    @Published var userPreparing = false { didSet { resumeWhenIdle() } }
     private var waitingForIdle = false
 
     private func resumeWhenIdle() {
@@ -449,6 +449,64 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
             }
         }
         return result
+    }
+
+    enum SingleBackupIssue: LocalizedError {
+        case busy, queued, excluded
+        var errorDescription: String? {
+            switch self {
+            case .busy: "有任务正在处理，请稍后再试。"
+            case .queued: "已有未完成的备份任务，请先到任务页处理。"
+            case .excluded: "此项目已被备份条件排除。可在上传页检查排除条件。"
+            }
+        }
+    }
+
+    // Share the picker’s visibility checks and the normal manual queue, without
+    // changing the picker, album selection or the user's scheduled backup plan.
+    func startSingleBackup(id: String, modified: TimeInterval?, endpoint: String) async throws {
+        func checkQueue() throws {
+            try Task.checkCancellation()
+            guard !autoRunning, !shareBusy, !work.running, !work.preparingQueue,
+                  !work.checkingStatus, !work.preflighting else { throw SingleBackupIssue.busy }
+            guard !work.restoreFailed else { throw QueueStorageError.unavailable }
+            guard work.queue.isEmpty else { throw SingleBackupIssue.queued }
+            guard !endpoint.isEmpty, endpoint == work.queueEndpoint, endpoint == CredentialStore.loadEndpoint() else {
+                throw TransferError.changedTarget
+            }
+        }
+        try checkQueue()
+        guard !userPreparing else { throw SingleBackupIssue.busy }
+        guard !id.isEmpty else { throw TransferError.inaccessibleAsset }
+        let token = try CredentialStore.readToken()
+        let client = try NASClient(endpoint: endpoint, token: token)
+        let generation = work.queueGeneration
+        let changes = work.libraryGeneration
+        let plan = rules.automatic
+        guard !plan.enabled || plan.endpoint == endpoint else { throw TransferError.changedTarget }
+        let destination = work.serverStatus.map { client.scope(for: $0) }
+        let knownScope = destination?.stable == true ? destination?.key : nil
+        if plan.enabled, let knownScope, knownScope != plan.scope { throw TransferError.changedTarget }
+
+        userPreparing = true
+        defer { userPreparing = false }
+        let target = try await Task.detached(priority: .userInitiated) {
+            var filters = plan.enabled ? plan : BackupPlanSettings()
+            filters.omitHidden = true
+            let review = Self.review([AssetUploadTarget(id: id, albumName: nil)], plan: filters, manual: true)
+            guard review.unreadable == 0 else { throw TransferError.inaccessibleAsset }
+            guard var target = review.targets.first else { throw SingleBackupIssue.excluded }
+            target.selection = .init(modified: modified, scope: plan.enabled ? plan.scope : knownScope)
+            _ = try UploadModel.asset(id, selection: target.selection)
+            return target
+        }.value
+        try checkQueue()
+        guard generation == work.queueGeneration, changes == work.libraryGeneration,
+              plan == rules.automatic, try CredentialStore.readToken() == token else {
+            throw TransferError.changedTarget
+        }
+        work.transferConcurrency = rules.maxParallel
+        work.start(targets: [target], client: client)
     }
 
     func publish(force: Bool = false) {

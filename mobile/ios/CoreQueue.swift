@@ -32,6 +32,12 @@ struct AssetUploadTarget: Codable, Sendable {
     var albumPaths: [String] = []
     // Legacy queues never captured this choice. Default to excluding hidden assets.
     var omitHidden: Bool?
+    // Direct backup must still refer to the displayed version after a queue restart.
+    struct Selection: Codable, Sendable {
+        let modified: TimeInterval?
+        let scope: String?
+    }
+    var selection: Selection?
     var excludesHidden: Bool { omitHidden ?? true }
 
     var paths: [String] {
