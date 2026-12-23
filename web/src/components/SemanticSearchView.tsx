@@ -104,7 +104,7 @@ export const SemanticSearchView: React.FC<{
             const pct = Math.max(0, Math.min(100, Math.round(score * 100)));
             return (
               <div
-                key={media.id} onContextMenu={(e) => onContextMenuTile?.(e, media, flatMedia)}
+                key={media.id} onContextMenu={(e) => { if (onContextMenuTile) { e.preventDefault(); e.stopPropagation(); onContextMenuTile(e, media, flatMedia); } }}
                 className={`group relative aspect-square rounded-xl overflow-hidden bg-zinc-200 dark:bg-zinc-800 cursor-pointer transition-all ${
                   isSelected ? 'ring-2 ring-blue-500 ring-offset-2 dark:ring-offset-zinc-950' : ''
                 }`}

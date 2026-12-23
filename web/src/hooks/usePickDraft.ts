@@ -10,13 +10,14 @@ import type { MediaFilterParams, MediaItem, TriageSnapshot } from '../lib/types'
 
 const empty = (): PickBoard => ({draft:newTriage([]),rows:new Map()});
 
-export function usePickDraft(open: boolean, account: string, filter: MediaFilterParams) {
+export function usePickDraft(open: boolean, account: string, filter: MediaFilterParams, privateSession = false) {
   const key = useMemo(() => pickKey(account),[account]);
   const disk = useMemo(() => new PickDisk(key),[key]);
   const session = useRef<AbortController | null>(null);
   const initialFilter = useRef(filter);
   const [saved, setSaved] = useState<LocalPick | null>(null);
   const [board, setBoard] = useState<PickBoard>(empty);
+  const version = useRef(0);
   const active = useRef(board);
   const [label, setLabel] = useState('');
   const [loading, setLoading] = useState(true);
@@ -27,6 +28,10 @@ export function usePickDraft(open: boolean, account: string, filter: MediaFilter
   const [generation, setGeneration] = useState(0);
 
   const persist = useCallback(async (current: PickBoard | null, title: string) => {
+    if (privateSession) {
+      setProblem('隐私目录已解锁，本次进度仅保留在当前页面。');
+      return false;
+    }
     try {
       await disk.save(current ? {draft:current.draft,label:title,savedAt:Date.now()} : null);
       setProblem('');
@@ -35,11 +40,12 @@ export function usePickDraft(open: boolean, account: string, filter: MediaFilter
       setProblem('进度未保存。' + (e instanceof Error ? e.message : '请检查浏览器存储。'));
       return false;
     }
-  },[disk]);
+  },[disk,privateSession]);
 
   const load = useCallback(async (from?: LocalPick, existing?: PickBoard, fromNAS?: number) => {
     const signal = session.current?.signal;
     if (!signal || signal.aborted) return;
+    const request = ++version.current;
     setLoading(true);
     setError('');
     try {
@@ -56,7 +62,7 @@ export function usePickDraft(open: boolean, account: string, filter: MediaFilter
         from && !existing && fromNAS === undefined
           ? (ids, versions) => api.checkTimelineItems(ids, versions, signal, selectionRevision) : undefined,
         fromNAS !== undefined);
-      if (signal.aborted) return;
+      if (signal.aborted || request !== version.current) return;
       if (!existing && from && !result.board.draft.ids.length) {
         setError('之前的原件均已失效或不可访问，可稍后重试或清除本机草稿。');
         return;
@@ -72,9 +78,9 @@ export function usePickDraft(open: boolean, account: string, filter: MediaFilter
       }
       if (from && result.board.draft.ids.length) void persist(result.board,title);
     } catch (e) {
-      if (!signal.aborted) setError((e as Error).message || '加载挑片照片失败');
+      if (!signal.aborted && request === version.current) setError((e as Error).message || '加载挑片照片失败');
     } finally {
-      if (!signal.aborted) setLoading(false);
+      if (!signal.aborted && request === version.current) setLoading(false);
     }
   },[persist]);
 
@@ -83,17 +89,24 @@ export function usePickDraft(open: boolean, account: string, filter: MediaFilter
     const controller = new AbortController();
     session.current = controller;
     setLoading(true);
-    disk.read().then(previous => {
-      if (controller.signal.aborted) return;
+    active.current = empty();
+    setBoard(active.current);
+    setStarted(false);
+    setRemoved(0);
+    setProblem('');
+    setSaved(null);
+    const request = ++version.current;
+    (privateSession ? Promise.resolve(null) : disk.read()).then(previous => {
+      if (controller.signal.aborted || request !== version.current) return;
       if (previous) { setSaved(previous); setLoading(false); }
       else void load();
     }).catch(() => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || request !== version.current) return;
       setProblem('无法读取本机进度，请检查浏览器存储。');
       void load();
     });
     return () => { controller.abort(); session.current = null; };
-  }, [open,disk,load]);
+  }, [open,disk,load,privateSession]);
 
   const {draft,rows} = board;
   const cursor = draft.marks.length;
@@ -109,6 +122,8 @@ export function usePickDraft(open: boolean, account: string, filter: MediaFilter
   },[open,saved,loading,error,needsPage,draft,board,label,load]);
 
   const update = useCallback((make: (old: TriageSnapshot) => TriageSnapshot) => {
+    version.current++;
+    setLoading(false);
     const prev = active.current;
     const next = { ...prev, draft: make(prev.draft) };
     active.current = next;

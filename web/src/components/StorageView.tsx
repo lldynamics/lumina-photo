@@ -224,19 +224,19 @@ export const StorageView: React.FC<{
                   </button>
                 )}
                 <span className="hidden @min-[26rem]:block w-6 text-center text-[11px] text-zinc-400 tabular-nums shrink-0">#{idx + 1}</span>
-                <div onClick={() => onOpenLightbox(item, data.largestItems)} className="size-10 @min-[20rem]:size-14 rounded-lg overflow-hidden bg-zinc-200 dark:bg-zinc-800 shrink-0 cursor-pointer relative">
+                <button type="button" aria-label={'预览 ' + item.filename} onClick={() => onOpenLightbox(item, data.largestItems)} className="size-10 @min-[20rem]:size-14 rounded-lg overflow-hidden bg-zinc-200 dark:bg-zinc-800 shrink-0 cursor-pointer relative">
                   <img src={mediaThumbSmUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} loading="lazy" className="w-full h-full object-cover" />
                   {item.mediaType === 'video' && (
                     <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/70 text-white text-[9px] tabular-nums flex items-center gap-0.5">
                       <Film className="w-2.5 h-2.5" />{formatDuration(item.durationMs)}
                     </span>
                   )}
-                </div>
-                <div onClick={() => onOpenLightbox(item, data.largestItems)} className="flex-1 min-w-0 cursor-pointer space-y-0.5">
-                  <div className="text-xs font-semibold truncate">{item.filename}</div>
-                  <div className="text-[11px] text-blue-600 dark:text-blue-400 font-mono truncate">[{item.libraryName}] {item.relPath}</div>
-                  <div className="text-[10px] text-zinc-400 tabular-nums">{item.width}×{item.height} · {item.ext.toUpperCase()} · {formatCaptureDate(item)}</div>
-                </div>
+                </button>
+                <button type="button" aria-label={'预览 ' + item.filename} onClick={() => onOpenLightbox(item, data.largestItems)} className="flex-1 text-left min-w-0 cursor-pointer space-y-0.5">
+                  <span className="block text-xs font-semibold truncate">{item.filename}</span>
+                  <span className="block text-[11px] text-blue-600 dark:text-blue-400 font-mono truncate">[{item.libraryName}] {item.relPath}</span>
+                  <span className="block text-[10px] text-zinc-400 tabular-nums">{item.width}×{item.height} · {item.ext.toUpperCase()} · {formatCaptureDate(item)}</span>
+                </button>
                 <div className="text-right shrink-0 space-y-1">
                   <div className="text-xs font-bold tabular-nums text-zinc-900 dark:text-white">{formatBytes(totalItemBytes)}</div>
                   {!readOnly && (

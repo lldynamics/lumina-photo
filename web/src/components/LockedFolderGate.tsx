@@ -46,7 +46,7 @@ export const LockedFolderGate: React.FC<{
           <div className="relative">
             <KeyRound className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
-              autoFocus type="password" value={passcode} autoComplete="current-password" placeholder="输入文件夹密码..."
+              autoFocus type="password" value={passcode} autoComplete="off" placeholder="输入文件夹密码..."
               onChange={(e) => { setPasscode(e.target.value); if (act.error) act.clearError(); }}
               className={`${INPUT_CLS} text-sm py-2.5 pl-9 focus:border-amber-500`}
             />

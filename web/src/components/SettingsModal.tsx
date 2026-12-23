@@ -1,3 +1,4 @@
+import { ErrorBoundary } from './ErrorBoundary';
 import React, { useEffect, useState } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownCircle, CheckCircle2, ChevronLeft, ChevronRight, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
@@ -308,6 +309,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>}
 
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <ErrorBoundary key={activeTab} compact title="设置页面加载失败">
             <React.Suspense fallback={<p role="status" className="p-4 text-sm">正在加载设置…</p>}>
             <EmbeddedCloseContext.Provider value={setPanelBusy}>
             {activeTab === 'ai' && (
@@ -348,6 +350,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <SoftwareUpdatePanel onBackup={() => navigateToTab('backup')} />
             )}
             </React.Suspense>
+            </ErrorBoundary>
             {activeTab === 'diagnostics' && isAdmin && (
               <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
                 <div className="flex items-center justify-between gap-2">

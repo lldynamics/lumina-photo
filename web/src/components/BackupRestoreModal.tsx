@@ -32,33 +32,56 @@ export const BackupRestoreModal: React.FC<{
   const act = useAsyncAction('操作失败');
   const fileRef = useRef<HTMLInputElement>(null);
   const running = useRef(false);
-  const localBusy = creating || restoringTarget !== null || (act.busy && !loading);
+  const localBusy = creating || restoringTarget !== null || act.busy;
   const busy = localBusy || act.busy || Boolean(backupProgress?.active);
   const backupWasActive = useRef(false);
 
+  const summaryRequest = useRef<AbortController | null>(null);
+  const [summaryError, setSummaryError] = useState('');
   const loadSummary = useCallback(async () => {
+    summaryRequest.current?.abort();
+    const ctrl = summaryRequest.current = new AbortController();
     setLoading(true);
-    const res = await act.run(() => api.getBackupSummary());
-    if (res) setSummary(res);
+    setSummaryError('');
+    try {
+      const data = await api.getBackupSummary(ctrl.signal);
+      if (!ctrl.signal.aborted) setSummary(data);
+    } catch {
+      if (!ctrl.signal.aborted) setSummaryError('无法读取备份列表。');
+    } finally { if (!ctrl.signal.aborted) setLoading(false); }
+  }, []);
+
+  const applySummary = (data: BackupSummaryResponse) => {
+    summaryRequest.current?.abort();
     setLoading(false);
-  }, [act.run]);
+    setSummaryError('');
+    setSummary(data);
+  };
 
   useEffect(() => {
     if (!open) return;
     setRestoreResult(null); setCoverage(null); setPending(null);
     void loadSummary();
+    return () => summaryRequest.current?.abort();
   }, [open, loadSummary]);
 
   useEffect(() => {
     if (!open) return;
     let alive = true;
-    const poll = () => void api.getBackupProgress().then((v) => {
-      if (!alive) return;
-      if (backupWasActive.current && !v.active) void loadSummary();
-      if (!v.active) setCancelling(false);
-      backupWasActive.current = v.active;
-      setBackupProgress(v);
-    }).catch(() => {});
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const v = await api.getBackupProgress();
+        if (!alive) return;
+        if (backupWasActive.current && !v.active) void loadSummary();
+        if (!v.active) setCancelling(false);
+        backupWasActive.current = v.active;
+        setBackupProgress(v);
+      } catch { /* retry on the next tick */ }
+      finally { inFlight = false; }
+    };
     poll();
     const timer = window.setInterval(poll, 800);
     return () => { alive = false; window.clearInterval(timer); };
@@ -90,7 +113,7 @@ export const BackupRestoreModal: React.FC<{
     setCreating(true); setCoverage(null); act.clearError();
     try {
       const res = await api.createBackup();
-      setSummary(res.summary); setCoverage(describeCoverage(res.backup));
+      applySummary(res.summary); setCoverage(describeCoverage(res.backup));
       onNotify(`已创建备份 ${res.backup.filename}`);
     } catch (err) {
       if ((err as Error).message === '已取消备份') onNotify('已取消整理数据备份');
@@ -232,6 +255,7 @@ export const BackupRestoreModal: React.FC<{
         )}
 
         <Notice tone="error">{act.error}</Notice>
+        {summaryError && <Notice tone="error">{summaryError}<button className="underline" onClick={() => void loadSummary()}>重试</button></Notice>}
 
         <div className="space-y-2">
           <div className="font-medium text-zinc-600 dark:text-zinc-300">已保存的本地备份归档 ({summary?.backups.length ?? 0})</div>
@@ -262,7 +286,7 @@ export const BackupRestoreModal: React.FC<{
                           onClick={() => {
                             setReview(null);
                             if (!confirmRemoval(review, summary.backups, sessionProof, message => window.confirm(message))) return;
-                            void act.run(async () => setSummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败');
+                            void act.run(async () => applySummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败');
                           }}>
                           {review.ready ? '确认删除' : '请等待 3 秒'}
                         </button>

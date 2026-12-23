@@ -162,6 +162,7 @@ export const ImportModal: React.FC<{
     localCleanupAbort.current?.abort();
   }, []);
   const clearLocalCleanup = () => {
+    if (localCleanupExecuting) return;
     localCleanupAbort.current?.abort();
     localCleanupAbort.current = null;
     setLocalCleanupExecuting(false);
@@ -178,6 +179,7 @@ export const ImportModal: React.FC<{
     setPreview(null);
   }, [open, sourcePath, targetKey, tab]);
   const clearPreview = () => {
+    if (localCleanupExecuting) return;
     previewRequest.current?.abort();
     setPreviewing(false);
     setPreview(null);
@@ -229,7 +231,7 @@ export const ImportModal: React.FC<{
         cleanDuplicates: opts.cleanDuplicates,
         cleanRetained: opts.cleanRetained,
         pruneEmptyDirs: opts.pruneEmptyDirs,
-      }, controller.signal);
+      });
       if (controller.signal.aborted) return;
       setLocalCleanupResult(res);
       const fresh = await api.previewLocalCleanup(trimmed, controller.signal).catch(() => null);
@@ -339,7 +341,9 @@ export const ImportModal: React.FC<{
     .filter(unit => unit.kind === 'live').flatMap(unit => unit.files)), [q.pendingFiles]);
   const activeCount = q.pendingFiles.length - q.heldFiles.size;
 
+  const blockDismiss = localCleanupExecuting || q.localStarting;
   const handleClose = () => {
+    if (blockDismiss) return;
     if (q.uploading || isLocalRunning) {
       onBackgroundMinimize?.();
     } else {
@@ -575,6 +579,7 @@ export const ImportModal: React.FC<{
       open={open}
       onClose={handleClose}
       onEscape={handleClose}
+      disableClose={blockDismiss}
       ariaLabel="导入照片"
       title="上传与导入助手（自动精确查重）"
       subtitle="可先查重、预览归档路径，再开始上传。保持本页打开可在浏览相册时继续上传。"
@@ -586,13 +591,13 @@ export const ImportModal: React.FC<{
           icon={<HardDrive className="w-10 h-10" />}
           title="尚未设置本地图库根目录"
           subtitle={initialDrop ? '请先添加图库目录，关闭设置后可继续导入刚才拖入的文件。' : '请先添加一个图库目录用于存放导入的照片和相册文件夹'}
-          action={isAdmin && <button type="button" onClick={() => { if (!initialDrop) onClose(); onOpenSetup(); }} className={BTN_PRIMARY}>去添加图库目录</button>}
+          action={isAdmin && <button type="button" onClick={() => { if (blockDismiss) return; if (!initialDrop) onClose(); onOpenSetup(); }} className={BTN_PRIMARY}>去添加图库目录</button>}
         />
       ) : (
         <>
           <UnderlineTabs
             value={tab}
-            onChange={setTab}
+            onChange={next => { if (!blockDismiss) setTab(next); }}
             tabs={[
               { id: 'upload', label: '上传文件', icon: <Upload className="w-3.5 h-3.5" /> },
               { id: 'local', label: '本地 / SD 卡', icon: <HardDrive className="w-3.5 h-3.5" />, hidden: !isAdmin },
@@ -601,7 +606,7 @@ export const ImportModal: React.FC<{
           />
 
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
-            {tab !== 'history' && <fieldset disabled={q.uploading || isLocalRunning}>
+            {tab !== 'history' && <fieldset disabled={q.uploading || isLocalRunning || localCleanupExecuting}>
               <Field label="导入到目标相册文件夹">
                 {!validTarget && <Notice tone="warn">目标文件夹不可用，请选择其他文件夹或先解锁。</Notice>}
                 <FolderSelect
@@ -1065,7 +1070,7 @@ export const ImportModal: React.FC<{
                     </>
                   ) : (
                     <>
-                      <button type="button" onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
+                      <button type="button" disabled={blockDismiss} onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
                       {q.paused && q.pendingFiles.length > 0 ? (
                         <button
                           type="button"
@@ -1091,7 +1096,7 @@ export const ImportModal: React.FC<{
               </div>
             ) : (
               <div className="space-y-4">
-                <fieldset disabled={isLocalRunning}>
+                <fieldset disabled={isLocalRunning || localCleanupExecuting}>
                   <Field label="选择要导入的来源文件夹（如 SD 卡、微信导出目录、旧硬盘）">
                     <HostDirBrowser
                       browse={browse}
@@ -1247,7 +1252,7 @@ export const ImportModal: React.FC<{
                     </>
                   ) : (
                     <>
-                      <button type="button" onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
+                      <button type="button" disabled={blockDismiss} onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
                       <button
                         type="button"
                         disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}

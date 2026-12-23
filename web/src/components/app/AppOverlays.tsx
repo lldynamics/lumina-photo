@@ -135,137 +135,153 @@ export const AppOverlays: React.FC = () => {
         )}
 
         {ov.settingsTab !== null && (
-          <SettingsModal
-            open initialTab={ov.settingsTab} startOnMobileIndex={ov.settingsStartOnIndex} onClose={() => ov.setSettingsTab(null)}
-            isAdmin={catalog.isAdmin} userRole={catalog.userRole} authStatus={catalog.authStatus}
-            libraries={catalog.libraries} folderTrees={catalog.folderTrees} aiStatus={catalog.aiStatus}
-            density={nav.density} preferences={catalog.preferences}
-            privacyRefreshNonce={catalog.privacyRefreshNonce}
-            onUpdatePreferences={catalog.updatePreferences} onDensityChange={nav.setDensity}
-            onAiStatusUpdated={catalog.setAiStatus} onLibrariesChanged={() => catalog.refreshCatalog('all')}
-            onOpenFolderPrivacy={ov.openFolderPrivacy} onJumpToFolder={(id, path) => { nav.clearFilters(); nav.selectFolderAlbum(id, path); }}
-            onOpenInbox={() => nav.selectSection('inbox')}
-            onFolderTreesUpdated={ov.refreshAfterPrivacyChange}
-            onAuthUpdated={(st) => { catalog.setAuthStatus(st); catalog.showToast('安全与成员配置已更新'); }}
-            onLogout={() => void ov.handleLogout()}
-            onRestored={() => catalog.refreshCatalog('all', { invalidatePending: true })}
-            onNotify={catalog.showToast}
-          />
+          <ErrorBoundary title="设置加载失败" onReset={() => ov.setSettingsTab(null)}>
+            <SettingsModal
+              open initialTab={ov.settingsTab} startOnMobileIndex={ov.settingsStartOnIndex} onClose={() => ov.setSettingsTab(null)}
+              isAdmin={catalog.isAdmin} userRole={catalog.userRole} authStatus={catalog.authStatus}
+              libraries={catalog.libraries} folderTrees={catalog.folderTrees} aiStatus={catalog.aiStatus}
+              density={nav.density} preferences={catalog.preferences}
+              privacyRefreshNonce={catalog.privacyRefreshNonce}
+              onUpdatePreferences={catalog.updatePreferences} onDensityChange={nav.setDensity}
+              onAiStatusUpdated={catalog.setAiStatus} onLibrariesChanged={() => catalog.refreshCatalog('all')}
+              onOpenFolderPrivacy={ov.openFolderPrivacy} onJumpToFolder={(id, path) => { nav.clearFilters(); nav.selectFolderAlbum(id, path); }}
+              onOpenInbox={() => nav.selectSection('inbox')}
+              onFolderTreesUpdated={ov.refreshAfterPrivacyChange}
+              onAuthUpdated={(st) => { catalog.setAuthStatus(st); catalog.showToast('安全与成员配置已更新'); }}
+              onLogout={() => void ov.handleLogout()}
+              onRestored={() => catalog.refreshCatalog('all', { invalidatePending: true })}
+              onNotify={catalog.showToast}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.importModal && !ov.settingsTab && catalog.canEdit && (
-          <ImportModal
-            open folderTrees={catalog.folderTrees}
-            albums={catalog.albums}
-            tags={catalog.tags}
-            defaultTarget={ov.importModal.drop ? ov.importModal.defaultTarget : ov.importModal.defaultTarget ?? nav.activeFolder}
-            initialDrop={ov.importModal.drop}
-            initialFiles={ov.importModal.files}
-            onClose={() => ov.setImportModal(null)}
-            onImported={() => catalog.refreshCatalog('files')}
-            onOpenSetup={() => ov.openSettings('libraries')}
-            onBackgroundMinimize={() => catalog.showToast('上传已转入后台运行，可随时点击右下角进度条展开')}
-            onNavigateFolder={(libId, fp) => { ov.setImportModal(null); nav.selectFolderAlbum(libId, fp); }}
-            onNavigateInbox={() => { ov.setImportModal(null); nav.selectSection('inbox'); }}
-            isAdmin={catalog.isAdmin}
-          />
+          <ErrorBoundary title="导入加载失败" onReset={() => ov.setImportModal(null)}>
+            <ImportModal
+              open folderTrees={catalog.folderTrees}
+              albums={catalog.albums}
+              tags={catalog.tags}
+              defaultTarget={ov.importModal.drop ? ov.importModal.defaultTarget : ov.importModal.defaultTarget ?? nav.activeFolder}
+              initialDrop={ov.importModal.drop}
+              initialFiles={ov.importModal.files}
+              onClose={() => ov.setImportModal(null)}
+              onImported={() => catalog.refreshCatalog('files')}
+              onOpenSetup={() => ov.openSettings('libraries')}
+              onBackgroundMinimize={() => catalog.showToast('上传已转入后台运行，可随时点击右下角进度条展开')}
+              onNavigateFolder={(libId, fp) => { ov.setImportModal(null); nav.selectFolderAlbum(libId, fp); }}
+              onNavigateInbox={() => { ov.setImportModal(null); nav.selectSection('inbox'); }}
+              isAdmin={catalog.isAdmin}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.exportTarget && (
-          <ExportModal
-            open target={ov.exportTarget} onClose={() => ov.setExportTarget(null)} isAdmin={catalog.isAdmin}
-          />
+          <ErrorBoundary title="导出加载失败" onReset={() => ov.setExportTarget(null)}>
+            <ExportModal
+              open target={ov.exportTarget} onClose={() => ov.setExportTarget(null)} isAdmin={catalog.isAdmin}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.shareTarget && (
-          <ShareModal
-            open target={ov.shareTarget} authStatus={catalog.authStatus}
-            onOpenSecurity={() => { ov.setShareTarget(null); ov.openSettings('security'); }}
-            onClose={() => ov.setShareTarget(null)}
-          />
+          <ErrorBoundary title="分享加载失败" onReset={() => ov.setShareTarget(null)}>
+            <ShareModal
+              open target={ov.shareTarget} authStatus={catalog.authStatus}
+              onOpenSecurity={() => { ov.setShareTarget(null); ov.openSettings('security'); }}
+              onClose={() => ov.setShareTarget(null)}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.folderPickerState && (
-          <FolderPickerModal
-            open
-            title={ov.folderPickerState.kind === 'moveFolder'
-              ? `移动文件夹「${ov.folderPickerState.name}」`
-              : ov.folderPickerState.title ?? '选择目标相册文件夹'}
-            subtitle={ov.folderPickerState.kind === 'moveFolder'
-              ? '将会在硬盘上将整个目录及其照片一起搬迁到所选父文件夹下'
-              : ov.folderPickerState.kind === 'copyMedia'
-                ? '保留原图，在目标文件夹新建一份副本'
-                : '将在硬盘上把原文件（及关联实况视频）移动到目标文件夹'}
-            confirmLabel={ov.folderPickerState.kind === 'copyMedia' ? '确认复制到此处' : '确认移动到此处'}
-            folderTrees={catalog.folderTrees}
-            excludeFolder={ov.folderPickerState.kind === 'moveFolder'
-              ? { libraryId: ov.folderPickerState.libraryId, folderPath: ov.folderPickerState.folderPath }
-              : undefined}
-            onCreateFolder={catalog.createFolderAlbum}
-            onConfirm={async (targetLibId, targetPath) => {
-              const fp = ov.folderPickerState;
-              if (!fp) return;
-              if (fp.kind === 'moveFolder') {
-                await nav.moveFolderAlbum(fp.libraryId, fp.folderPath, targetLibId, targetPath, true);
-              } else {
-                await sel.moveMediaToFolder(fp.mediaIds, targetLibId, targetPath, fp.kind === 'copyMedia' ? 'copy' : 'move', true);
-              }
-            }}
-            onClose={() => ov.setFolderPickerState(null)}
-          />
+          <ErrorBoundary title="文件夹选择加载失败" onReset={() => ov.setFolderPickerState(null)}>
+            <FolderPickerModal
+              open
+              title={ov.folderPickerState.kind === 'moveFolder'
+                ? `移动文件夹「${ov.folderPickerState.name}」`
+                : ov.folderPickerState.title ?? '选择目标相册文件夹'}
+              subtitle={ov.folderPickerState.kind === 'moveFolder'
+                ? '将会在硬盘上将整个目录及其照片一起搬迁到所选父文件夹下'
+                : ov.folderPickerState.kind === 'copyMedia'
+                  ? '保留原图，在目标文件夹新建一份副本'
+                  : '将在硬盘上把原文件（及关联实况视频）移动到目标文件夹'}
+              confirmLabel={ov.folderPickerState.kind === 'copyMedia' ? '确认复制到此处' : '确认移动到此处'}
+              folderTrees={catalog.folderTrees}
+              excludeFolder={ov.folderPickerState.kind === 'moveFolder'
+                ? { libraryId: ov.folderPickerState.libraryId, folderPath: ov.folderPickerState.folderPath }
+                : undefined}
+              onCreateFolder={catalog.createFolderAlbum}
+              onConfirm={async (targetLibId, targetPath) => {
+                const fp = ov.folderPickerState;
+                if (!fp) return;
+                if (fp.kind === 'moveFolder') {
+                  await nav.moveFolderAlbum(fp.libraryId, fp.folderPath, targetLibId, targetPath, true);
+                } else {
+                  await sel.moveMediaToFolder(fp.mediaIds, targetLibId, targetPath, fp.kind === 'copyMedia' ? 'copy' : 'move', true);
+                }
+              }}
+              onClose={() => ov.setFolderPickerState(null)}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.compareItems && (
-          <CompareModal
-            open items={ov.compareItems} onClose={() => ov.setCompareItems(null)} readOnly={!catalog.canEdit}
-            filter={nav.section === 'folderAlbum' ? nav.baseFilter : {}}
-            reviewBackHandler={ov.reviewBackHandler}
-            onChoose={(preferred) => {
-              sel.setSelectedIds(new Set([preferred.id]));
-              ov.setCompareItems(null);
-            }}
-            onTrashed={(result) => {
-              const removed = new Set(result.trashUndo?.mediaIds ?? []);
-              catalog.setStats(result.stats);
-              catalog.refreshCatalog('all', { updated: ['stats'] });
-              sel.setSelectedIds(prev => new Set(Array.from(prev).filter(id => !removed.has(id))));
-              ov.setCompareItems(null);
-              sel.showTrashUndo(result, `已将 ${result.affected} 张移入回收站`);
-            }}
-            onToggleFavorite={async (item) => {
-              try {
-                const updated = await api.updateMedia(item.id, { isFavorite: !item.isFavorite });
-                ov.setCompareItems((prev) =>
-                  prev ? prev.map((it) => (it.id === item.id ? { ...it, ...updated } : it)) : null,
-                );
-                sel.emitInlineMutation({ type: 'patch', id: updated.id, patch: { isFavorite: updated.isFavorite } });
-                nav.patchSemanticMedia(updated);
-                // DuplicatesView applies the same patch and reranks immediately.
-                catalog.refreshCatalog('marks', { timeline: false });
-              } catch (err) {
-                catalog.showToast((err as Error).message || '更新收藏状态失败');
-              }
-            }}
-          />
+          <ErrorBoundary title="照片对比加载失败" onReset={() => ov.setCompareItems(null)}>
+            <CompareModal
+              open items={ov.compareItems} onClose={() => ov.setCompareItems(null)} readOnly={!catalog.canEdit}
+              filter={nav.section === 'folderAlbum' ? nav.baseFilter : {}}
+              reviewBackHandler={ov.reviewBackHandler}
+              onChoose={(preferred) => {
+                sel.setSelectedIds(new Set([preferred.id]));
+                ov.setCompareItems(null);
+              }}
+              onTrashed={(result) => {
+                const removed = new Set(result.trashUndo?.mediaIds ?? []);
+                catalog.setStats(result.stats);
+                catalog.refreshCatalog('all', { updated: ['stats'] });
+                sel.setSelectedIds(prev => new Set(Array.from(prev).filter(id => !removed.has(id))));
+                ov.setCompareItems(null);
+                sel.showTrashUndo(result, `已将 ${result.affected} 张移入回收站`);
+              }}
+              onToggleFavorite={async (item) => {
+                try {
+                  const updated = await api.updateMedia(item.id, { isFavorite: !item.isFavorite });
+                  ov.setCompareItems((prev) =>
+                    prev ? prev.map((it) => (it.id === item.id ? { ...it, ...updated } : it)) : null,
+                  );
+                  sel.emitInlineMutation({ type: 'patch', id: updated.id, patch: { isFavorite: updated.isFavorite } });
+                  nav.patchSemanticMedia(updated);
+                  // DuplicatesView applies the same patch and reranks immediately.
+                  catalog.refreshCatalog('marks', { timeline: false });
+                } catch (err) {
+                  catalog.showToast((err as Error).message || '更新收藏状态失败');
+                }
+              }}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.batchDateState && (
-          <BatchDateModal
-            open mediaIds={ov.batchDateState.mediaIds} sampleItem={ov.batchDateState.sampleItem}
-            onClose={() => ov.setBatchDateState(null)}
-            onSaved={(affected) => {
-              sel.handleClearSelection();
-              catalog.refreshCatalog('dates');
-              catalog.showToast(`已更新 ${affected} 项的日期或地点`);
-            }}
-          />
+          <ErrorBoundary title="批量日期加载失败" onReset={() => ov.setBatchDateState(null)}>
+            <BatchDateModal
+              open mediaIds={ov.batchDateState.mediaIds} sampleItem={ov.batchDateState.sampleItem}
+              onClose={() => ov.setBatchDateState(null)}
+              onSaved={(affected) => {
+                sel.handleClearSelection();
+                catalog.refreshCatalog('dates');
+                catalog.showToast(`已更新 ${affected} 项的日期或地点`);
+              }}
+            />
+          </ErrorBoundary>
         )}
 
         {ov.smartAlbumModalState && (
-          <SmartAlbumModal
-            open editing={ov.smartAlbumModalState.editing} initialFilter={ov.smartAlbumModalState.initialFilter}
-            tags={catalog.tags} onClose={() => ov.setSmartAlbumModalState(null)} onSaved={nav.saveSmartAlbumResult}
-          />
+          <ErrorBoundary title="智能相册加载失败" onReset={() => ov.setSmartAlbumModalState(null)}>
+            <SmartAlbumModal
+              open editing={ov.smartAlbumModalState.editing} initialFilter={ov.smartAlbumModalState.initialFilter}
+              tags={catalog.tags} onClose={() => ov.setSmartAlbumModalState(null)} onSaved={nav.saveSmartAlbumResult}
+            />
+          </ErrorBoundary>
         )}
       </Suspense>
 

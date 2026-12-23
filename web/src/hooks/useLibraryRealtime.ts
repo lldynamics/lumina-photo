@@ -283,6 +283,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       }
       case 'timeline':
         onDataReloadRef.current();
+        return undefined;
     }
   }, [requests, makeRefreshErrorHandler, scope]);
 

@@ -12,8 +12,6 @@ import { LockedFolderGate } from '../LockedFolderGate';
 import { TimelineEmptyState } from '../TimelineEmptyState';
 import { VirtualTimeline } from '../VirtualTimeline';
 
-export type { ActiveFolderLockState } from '../../context/NavigationContext';
-
 const DuplicatesView = lazy(() => import('../DuplicatesView').then((m) => ({ default: m.DuplicatesView })));
 const FamilyView = lazy(() => import('../family/FamilyView'));
 const InsightsView = lazy(() => import('../insights/InsightsView'));

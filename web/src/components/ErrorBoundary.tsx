@@ -26,7 +26,7 @@ export class ErrorBoundary extends React.Component<
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+  override componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[ErrorBoundary]', error, info.componentStack);
   }
 
@@ -35,18 +35,19 @@ export class ErrorBoundary extends React.Component<
     this.props.onReset?.();
   };
 
-  render(): React.ReactNode {
+  override render(): React.ReactNode {
     if (!this.state.hasError) {
       return this.props.children;
     }
 
-    const { title = '页面渲染遇到异常', compact = false } = this.props;
+    const { title = '页面渲染遇到异常', compact = false, onReset } = this.props;
     const msg = this.state.error?.message || '发生了未预期的界面错误';
 
     return (
       <div
         className={`flex flex-col items-center justify-center text-center p-6 ${
-          compact ? 'flex-1 min-h-[260px]' : 'h-screen bg-white dark:bg-[#0f1115]'
+          compact ? 'flex-1 min-h-[260px]' : onReset
+            ? 'fixed inset-0 z-[300] bg-black/45' : 'h-screen bg-white dark:bg-[#0f1115]'
         }`}
       >
         <div className="max-w-md w-full rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/80 p-6 space-y-4 shadow-sm">
@@ -68,7 +69,7 @@ export class ErrorBoundary extends React.Component<
               className="px-3.5 py-2 rounded-xl text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white inline-flex items-center gap-1.5"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              重试此视图
+              {onReset && !compact ? '返回' : '重试此视图'}
             </button>
             <button
               type="button"

@@ -134,7 +134,7 @@ export const api = {
   logoutAdmin: () => apiPost<{ ok: boolean; status: AuthStatusResponse }>('/api/auth/logout'),
   updateAdminPasscode: (payload: { newPasscode?: string | null; requireOnLoopback?: boolean; currentPasscode?: string }) =>
     apiPost<{ ok: boolean; status: AuthStatusResponse }>('/api/auth/passcode', payload),
-  getUsers: () => apiGet<{ users: FamilyUser[] }>('/api/users'),
+  getUsers: (signal?: AbortSignal) => apiGet<{ users: FamilyUser[] }>('/api/users', signal),
   createUser: (payload: { username: string; displayName: string; role: UserRole; passcode: string; allowedLibraryIds?: number[] | null }) =>
     apiPost<{ user: FamilyUser }>('/api/users', payload),
   updateUser: (id: number, patch: { displayName?: string; role?: UserRole; passcode?: string; allowedLibraryIds?: number[] | null; isActive?: boolean }) =>
@@ -195,7 +195,6 @@ export const api = {
   getDuplicates: (signal?: AbortSignal) => apiGet<{ groups: DuplicateGroup[] }>('/api/timeline/duplicates', signal),
   getSimilar: (maxDistance = 8, signal?: AbortSignal) =>
     apiGet<{ groups: SimilarGroup[]; missingPhashCount: number; coverage: SimilarSearchCoverage }>(`/api/timeline/similar?maxDistance=${maxDistance}`, signal),
-  getSimilarGroups: (maxDistance = 8, signal?: AbortSignal) => api.getSimilar(maxDistance, signal),
   getMemories: (signal?: AbortSignal) => apiGet<MemoriesResponse>('/api/timeline/memories?allPhotosView=1', signal),
   getLocations: (signal?: AbortSignal) => apiGet<LocationsSummaryResponse>('/api/timeline/locations', signal),
   getLocationClusters: (params: { minLat: number; maxLat: number; minLng: number; maxLng: number; zoom: number }, signal?: AbortSignal) =>
@@ -249,7 +248,6 @@ export const api = {
     apiPatch<{ albums: AlbumNode[] }>(`/api/albums/${id}`, patch),
   deleteAlbum: (id: number) => apiDelete<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${id}`),
   addAlbumMedia: (albumId: number, mediaIds: number[]) => apiPost<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${albumId}/media`, { mediaIds }),
-  removeAlbumMedia: (albumId: number, mediaIds: number[]) => apiDelete<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${albumId}/media`, { mediaIds }),
 
   getTags: (signal?: AbortSignal) => apiGet<{ tags: TagItem[] }>('/api/tags', signal),
   createTag: (path: string, color?: string | null) => apiPost<{ id: number; tags: TagItem[] }>('/api/tags', { path, color }),
@@ -285,7 +283,6 @@ export const api = {
     apiPost<{ freeBytes: number | null; reserveBytes: number; conflicts?: number[]; caseInsensitive?: boolean }>(
       '/api/import/capacity', target, signal,
     ),
-  uploadImport: (formData: FormData): Promise<ImportResult & { stats: LibraryStats }> => api.uploadImportWithProgress(formData),
   uploadImportWithProgress: (
     formData: FormData,
     onProgress?: (loaded: number, total: number) => void,
@@ -478,7 +475,7 @@ export const api = {
       signal,
     ),
 
-  getBackupSummary: () => apiGet<BackupSummaryResponse>('/api/backup/summary'),
+  getBackupSummary: (signal?: AbortSignal) => apiGet<BackupSummaryResponse>('/api/backup/summary', signal),
   getBackupProgress: () => apiGet<BackupProgress>('/api/backup/progress'),
   cancelBackup: () => apiPost<{ ok: boolean }>('/api/backup/cancel', {}),
   createBackup: () => apiPost<{ backup: BackupArchiveItem; summary: BackupSummaryResponse }>('/api/backup/create', {}),
@@ -494,7 +491,7 @@ export const api = {
     return handleResponse<BackupRestoreResult>(await galleryFetch('/api/backup/restore', { method: 'POST', body: fd, credentials: 'same-origin' }));
   },
 
-  getFolderPrivacyRules: () => apiGet<FolderPrivacyListResponse>('/api/folder-privacy/rules'),
+  getFolderPrivacyRules: (signal?: AbortSignal) => apiGet<FolderPrivacyListResponse>('/api/folder-privacy/rules', signal),
   updateFolderPrivacyRule: (payload: {
     libraryId: number; folderPath?: string; exclusionScope?: FolderPrivacyRuleItem['exclusionScope']; lockAction?: 'set' | 'change' | 'remove';
     currentPasscode?: string; newPasscode?: string; forceAdminReset?: boolean;

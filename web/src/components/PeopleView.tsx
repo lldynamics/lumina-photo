@@ -52,6 +52,10 @@ export const PeopleView: React.FC<{
   const [includeHidden, setIncludeHidden] = useState(false);
   const [mergeMode, setMergeMode] = useState(false);
   const [mergeIds, setMergeIds] = useState<number[]>([]);
+  const visiblePeople = useMemo(() => new Set(people.filter(p => includeHidden || !p.isHidden).map(p => p.id)), [people, includeHidden]);
+  useEffect(() => {
+    setMergeIds(ids => ids.every(id => visiblePeople.has(id)) ? ids : ids.filter(id => visiblePeople.has(id)));
+  }, [visiblePeople]);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const pending = useRef(false);
@@ -231,9 +235,9 @@ export const PeopleView: React.FC<{
               {people.length >= 2 && (mergeMode ? (
                 <>
                   <button
-                    type="button" disabled={busy || mergeIds.length < 2}
+                    type="button" disabled={busy || mergeIds.length < 2 || !mergeIds.every(id => visiblePeople.has(id))}
                     onClick={() => {
-                      if (mergeIds.length < 2) { onNotify('请至少选择 2 个人物进行合并'); return; }
+                      if (mergeIds.length < 2 || !mergeIds.every(id => visiblePeople.has(id))) { onNotify('请至少选择 2 个人物进行合并'); return; }
                       const [targetId, ...sources] = mergeIds;
                       void withNotify(async () => {
                         const res = await api.mergePeople(sources, targetId);

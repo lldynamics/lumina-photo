@@ -1,5 +1,10 @@
 import type { AlbumNode, FolderAlbumNode, LibraryFolderTree } from './types';
 
+export function hasUnlockedFolders(trees: LibraryFolderTree[]): boolean {
+  const unlocked = (node: FolderAlbumNode): boolean => !!node.isUnlocked || node.children.some(unlocked);
+  return trees.some(tree => !!tree.isUnlocked || tree.children.some(unlocked));
+}
+
 export function formatFolderKey(libraryId: number, folderPath: string): string {
   return `${libraryId}::${folderPath}`;
 }

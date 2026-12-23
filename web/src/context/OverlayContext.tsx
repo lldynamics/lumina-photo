@@ -135,6 +135,9 @@ function useOverlayController() {
       void sharedSmallThumbCache.clearAll();
       clearRecentFolders();
       clearAllUploadReceipts();
+      setFolderPrivacyTarget(null);
+      setSmartAlbumModalState(null);
+      setImportModal(null);
       setRevealMedia(null);
       s.clearSelectionAndCaches();
       setLightboxId(null);

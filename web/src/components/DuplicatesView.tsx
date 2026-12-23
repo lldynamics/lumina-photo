@@ -39,10 +39,10 @@ const DupGroupItemsGrid: React.FC<{
   <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[58rem]:grid-cols-6 gap-3">
     {items.map((item, idx) => (
       <div key={item.id} className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-50 dark:bg-zinc-800/40">
-        <div onClick={() => onOpenLightbox(item, items)} className="aspect-square bg-zinc-200 dark:bg-zinc-800 cursor-pointer relative overflow-hidden">
+        <button type="button" aria-label={'预览 ' + item.filename} onClick={() => onOpenLightbox(item, items)} className="block w-full aspect-square bg-zinc-200 dark:bg-zinc-800 cursor-pointer relative overflow-hidden">
           <img src={mediaThumbSmUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} className="w-full h-full object-cover" />
           {idx === 0 && <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px]">{keepLabel}</span>}
-        </div>
+        </button>
         <div className="p-2 space-y-1">
           <div className="text-[11px] font-medium truncate">{item.filename}</div>
           {showDimensions && <div className="text-[10px] text-zinc-500 tabular-nums">{item.width}×{item.height} · {formatBytes(item.fileSize)}</div>}

@@ -72,6 +72,7 @@ export const ShareModal: React.FC<{
     e.preventDefault();
     if (!target) return;
     void act.run(async () => {
+      if (passcode.trim() && Array.from(passcode.trim()).length < 4) throw new Error('分享口令至少需要 4 个字符');
       const res = await api.createShare({
         title: title.trim() || '我的共享相册',
         shareType: target.shareType,
@@ -83,6 +84,7 @@ export const ShareModal: React.FC<{
         allowDownload, stripExif,
         expiresInHours: expiresInHours === 'never' ? null : Number(expiresInHours),
       });
+      setPasscode('');
       setCreatedShare(res.share);
       await loadExisting();
     });
@@ -151,7 +153,7 @@ export const ShareModal: React.FC<{
             </Field>
             <div className="grid grid-cols-2 gap-3">
               <Field label="访问口令（可选）">
-                <input value={passcode} onChange={(e) => setPasscode(e.target.value)} placeholder="留空则免密访问" className={`${INPUT_CLS} focus:border-indigo-500`} />
+                <input value={passcode} onChange={(e) => setPasscode(e.target.value)} type="password" autoComplete="new-password" placeholder="至少 4 个字符，留空则免密访问" className={`${INPUT_CLS} focus:border-indigo-500`} />
               </Field>
               <Field label="有效期">
                 <select value={expiresInHours} onChange={(e) => setExpiresInHours(e.target.value)} className={INPUT_CLS}>

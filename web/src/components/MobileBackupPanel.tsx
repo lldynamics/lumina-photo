@@ -143,9 +143,12 @@ export const MobileBackupPanel: React.FC<{
     const controller = new AbortController();
     watcherRequest.current = controller;
     if (!silent) setLoading(true);
-    const res = silent
-      ? await api.getIngestWatchers(controller.signal).catch(() => null)
-      : await act.run(() => api.getIngestWatchers(controller.signal), '加载自动收件箱失败');
+    const res = await api.getIngestWatchers(controller.signal).catch((error: unknown) => {
+      if (!silent && !controller.signal.aborted && (error as Error).name !== 'AbortError') {
+        act.setError((error as Error).message || '加载自动收件箱失败');
+      }
+      return null;
+    });
     if (controller.signal.aborted) return;
     watcherRequest.current = null;
     if (res) {
@@ -153,7 +156,7 @@ export const MobileBackupPanel: React.FC<{
       if (!silent && res.watchers.length === 0) setShowCreateForm(true);
     }
     if (!silent) setLoading(false);
-  }, [act.run]);
+  }, [act.setError]);
 
   useEffect(() => { void loadWatchers(); }, [loadWatchers]);
   useEffect(() => { if (step === 'inbox' && showCreateForm && !browse) void loadDir(); }, [step, showCreateForm, browse, loadDir]);

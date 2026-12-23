@@ -187,20 +187,31 @@ export const AdminSecurityModal: React.FC<{
   const isAdmin = getUserPermissions(authStatus).isGlobalAdmin;
   const needCurrentPasscode = Boolean(authStatus?.hasPasscode);
 
+  const [usersError, setUsersError] = useState(false);
+  const userRequest = React.useRef<AbortController | null>(null);
   const loadUsers = useCallback(async () => {
     if (!isAdmin) return;
+    userRequest.current?.abort();
+    const ctrl = userRequest.current = new AbortController();
     setLoadingUsers(true);
-    try { setUsers((await api.getUsers()).users); }
-    catch { /* non-admin */ }
-    finally { setLoadingUsers(false); }
+    setUsersError(false);
+    try {
+      const result = await api.getUsers(ctrl.signal);
+      if (!ctrl.signal.aborted) setUsers(result.users);
+    } catch { if (!ctrl.signal.aborted) setUsersError(true); }
+    finally { if (!ctrl.signal.aborted) setLoadingUsers(false); }
   }, [isAdmin]);
 
   useEffect(() => {
-    if (!open) return;
-    setCurrentPasscode(''); setNewPasscode('');
-    act.clearError(); setSuccess(null);
-    if (isAdmin) void loadUsers();
-  }, [open, authStatus?.currentUser?.id, isAdmin, loadUsers, act.clearError]);
+    setUsers([]); setUsersError(false); setEditingUserId(null);
+    setCurrentPasscode(''); setNewPasscode(''); setNewUserPasscode(''); setEditPasscode('');
+    setNewUsername(''); setNewDisplayName(''); setEditDisplayName('');
+    setNewRole('viewer'); setEditRole('viewer');
+    setRestrictLibs(false); setSelectedLibIds([]); setEditRestrictLibs(false); setEditSelectedLibIds([]);
+    act.clearError(); editAct.clearError(); setSuccess(null);
+    if (open && isAdmin) void loadUsers();
+    return () => userRequest.current?.abort();
+  }, [open, authStatus?.currentUser?.id, authStatus?.currentUser?.username, isAdmin, loadUsers, act.clearError, editAct.clearError]);
 
   useEffect(() => {
     if (open) setRequireOnLoopback(authStatus?.requireOnLoopback ?? false);
@@ -379,9 +390,11 @@ export const AdminSecurityModal: React.FC<{
             </form>
 
             <div className="space-y-2">
-              <div className="font-medium text-zinc-500">已配置成员 ({users.length})</div>
+              <div className="font-medium text-zinc-500">已配置成员{!usersError && !loadingUsers && <> ({users.length})</>}</div>
               {loadingUsers ? (
                 <div className="py-6 text-center text-zinc-400">加载中...</div>
+              ) : usersError ? (
+                <p role="alert">读取成员失败。<button type="button" className="underline" onClick={() => void loadUsers()}>重试</button></p>
               ) : users.length === 0 ? (
                 <EmptyState compact title="暂无独立家庭成员账号，可在上方添加" className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800" />
               ) : (
@@ -408,7 +421,7 @@ export const AdminSecurityModal: React.FC<{
                               type="button" title="编辑成员权限或重置口令"
                               className="p-1.5 rounded-lg text-zinc-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
                               onClick={() => {
-                                if (isEditing) { setEditingUserId(null); return; }
+                                if (isEditing) { setEditingUserId(null); setEditPasscode(""); return; }
                                 setEditingUserId(u.id); setEditDisplayName(u.displayName); setEditRole(u.role);
                                 setEditPasscode(''); setEditRestrictLibs(u.allowedLibraryIds !== null);
                                 setEditSelectedLibIds(u.allowedLibraryIds ?? []);

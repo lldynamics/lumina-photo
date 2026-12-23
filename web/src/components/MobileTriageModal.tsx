@@ -8,7 +8,7 @@ import { PickProgress } from './PickProgress';
 import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { api } from '../lib/api';
-import { flattenFolderTrees } from '../lib/folderTree';
+import { flattenFolderTrees, hasUnlockedFolders } from '../lib/folderTree';
 import {
   formatCaptureDate, formatDuration, mediaLiveVideoUrl,
   mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl, type VideoQualityTier,
@@ -58,7 +58,8 @@ function cardSelection(item: MediaItem) {
 export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   open, account, filter, folderTrees, onClose, onTrashed, onClearFilters, backHandler, reviewBackHandler, onChanged, onMoveToFolder, onCreateFolderAlbum, onNotify, defaultVideoQuality = 'original',
 }) => {
-  const picks = usePickDraft(open,account,filter);
+  const privateSession = useMemo(() => hasUnlockedFolders(folderTrees), [folderTrees]);
+  const picks = usePickDraft(open,account,filter,privateSession);
   const { draft, pending, next1, next2, mark, undo, loading, error } = picks;
   const [unconfirmedMoves, setUnconfirmedMoves] = useState(0);
   const [reviewOpen, setReviewOpen] = useState(false);

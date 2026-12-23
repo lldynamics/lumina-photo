@@ -242,6 +242,9 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   const mainImgRef = useRef<HTMLImageElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const trashedIds = useRef(new Set<number>());
   const trashingIdsRef = useRef<Set<number>>(new Set());
   const zoomTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const scaleRef = useRef(scale);
@@ -484,17 +487,22 @@ export const Lightbox: React.FC<LightboxProps> = ({
       if (!currentItem || shareToken || readOnly || trashingIdsRef.current.has(currentItem.id)) return;
       const targetId = currentItem.id;
       if (action === 'trash') trashingIdsRef.current.add(targetId);
-      const nextItem = action === 'trash' ? items[currentIndex + 1] ?? items[currentIndex - 1] ?? null : null;
       try {
         const { res, refreshed } = await enqueueMediaEdit(editQueue.current, targetId, async () => {
           const res = await api.batchMedia({ mediaIds: [targetId], action, ...extra });
           return { res, refreshed: action === 'trash' ? null : await api.getMediaDetail(targetId) };
         });
         if (!refreshed) {
+          trashedIds.current.add(targetId);
           onItemTrashed?.(targetId);
           onMutated({ change: 'all', stats: res.stats });
           if (activeDetailId.current !== targetId) return;
-          if (nextItem && nextItem.id !== targetId) onChangeId(nextItem.id);
+          const latest = itemsRef.current;
+          const index = latest.findIndex(item => item.id === targetId);
+          const start = index < 0 ? Math.min(currentIndex, latest.length) : index + 1;
+          const available = (item: MediaItem) => !trashedIds.current.has(item.id) && !trashingIdsRef.current.has(item.id);
+          const nextItem = latest.slice(start).find(available) ?? latest.slice(0, start).reverse().find(available);
+          if (nextItem) onChangeId(nextItem.id);
           else onClose();
           return;
         }

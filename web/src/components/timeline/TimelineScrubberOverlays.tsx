@@ -95,6 +95,7 @@ export const TimelineScrubberOverlays: React.FC<{
           }}
           onPointerUp={endScrub}
           onPointerCancel={endScrub}
+          onLostPointerCapture={endScrub}
         >
           <div
             data-scrubber-thumb="true"
@@ -158,6 +159,7 @@ export const TimelineScrubberOverlays: React.FC<{
             }}
             onPointerUp={endScrub}
             onPointerCancel={endScrub}
+            onLostPointerCapture={endScrub}
             className={`absolute right-0 w-7 h-11 rounded-l-xl border border-r-0 border-zinc-200/90 dark:border-zinc-700/90 bg-white/92 dark:bg-zinc-900/92 backdrop-blur-md shadow-lg flex items-center justify-center text-zinc-600 dark:text-zinc-300 touch-none transition-opacity duration-200 -translate-y-1/2 ${
               scrubberActive || mobileThumbVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
             }`}

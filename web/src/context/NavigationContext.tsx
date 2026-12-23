@@ -13,7 +13,7 @@ import type {
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
 
-export interface ActiveFolderLockState {
+interface ActiveFolderLockState {
   libraryId: number;
   libraryName: string;
   folderPath: string;
@@ -158,10 +158,6 @@ function useNavigationController() {
         setDebouncedSearch(query.trim());
         navigate('all');
       },
-      setSection: (section: NavSection) => {
-        if (section !== 'semantic') latestRef.current.semantic.reset();
-        setNav((prev) => ({ ...prev, section }));
-      },
       setActiveFolder: (activeFolder: ActiveFolderSelection | null) =>
         setNav((prev) => ({ ...prev, activeFolder })),
       setActivePersonId: (activePersonId: number | null) =>
@@ -213,7 +209,6 @@ function useNavigationController() {
           });
         } else navigate(s);
       },
-      requestScrollToTop: () => setScrollToTopToken((n) => n + 1),
       changeSearchMode: (nextMode: 'keyword' | 'semantic') => {
         const { searchInput: q, nav: cur } = latestRef.current;
         setSearchMode(nextMode);

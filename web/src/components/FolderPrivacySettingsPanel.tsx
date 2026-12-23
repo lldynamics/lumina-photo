@@ -28,16 +28,25 @@ export const FolderPrivacySettingsPanel: React.FC<{
     })),
   ], [folderTrees]);
 
+  const [loadError, setLoadError] = useState(false);
+  const request = React.useRef<AbortController | null>(null);
   const loadRules = useCallback(async () => {
+    request.current?.abort();
+    const ctrl = request.current = new AbortController();
     setLoading(true);
+    setLoadError(false);
     try {
-      const res = await api.getFolderPrivacyRules();
+      const res = await api.getFolderPrivacyRules(ctrl.signal);
+      if (ctrl.signal.aborted) return;
       setRules(res.rules); setUnlockedCount(res.unlockedCount);
-    } catch { /* ignore */ }
-    finally { setLoading(false); }
+    } catch { if (!ctrl.signal.aborted) setLoadError(true); }
+    finally { if (!ctrl.signal.aborted) setLoading(false); }
   }, []);
 
-  useEffect(() => { void loadRules(); }, [loadRules, refreshNonce]);
+  useEffect(() => {
+    void loadRules();
+    return () => request.current?.abort();
+  }, [loadRules, refreshNonce]);
   useEffect(() => {
     if (!selectedFolderKey && flatFolders.length > 0) setSelectedFolderKey(flatFolders[0].key);
   }, [flatFolders, selectedFolderKey]);
@@ -108,9 +117,11 @@ export const FolderPrivacySettingsPanel: React.FC<{
       </div>
 
       <div className="space-y-2">
-        <div className="font-semibold text-zinc-600 dark:text-zinc-300">已生效的隐私与排除规则 ({rules.length})</div>
+        <div className="font-semibold text-zinc-600 dark:text-zinc-300">已生效的隐私与排除规则{!loading && !loadError && <> ({rules.length})</>}</div>
         {loading ? (
           <div className="py-8 text-center text-zinc-400">加载规则列表...</div>
+        ) : loadError ? (
+          <div role="alert">读取隐私规则失败。<button type="button" className="underline" onClick={() => void loadRules()}>重试</button></div>
         ) : rules.length === 0 ? (
           <EmptyState
             compact className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800"

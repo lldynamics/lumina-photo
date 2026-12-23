@@ -14,7 +14,9 @@ const emptyFilter = {};
 const noSelection = new Set<number>();
 const noop = () => {};
 
-export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
+export const PublicShareView: React.FC<{ token: string }> = ({ token }) => <SharePage key={token} token={token} />;
+
+const SharePage: React.FC<{ token: string }> = ({ token }) => {
   const [data, setData] = useState<PublicShareResponse | null>(null);
   const [error, setError] = useState<{ message: string; page: number; retryable: boolean } | null>(null);
   const [loadingPage, setLoadingPage] = useState<number | null>(null);
@@ -132,7 +134,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
           onSubmit={(e) => {
             e.preventDefault();
             if (unlockAct.busy || !passcode.trim()) return;
-            void unlockAct.run(async () => { await api.unlockPublicShare(token, passcode); await loadShare(); });
+            void unlockAct.run(async () => { await api.unlockPublicShare(token, passcode); setPasscode(''); await loadShare(); });
           }}
           className="w-full max-w-sm rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-xl p-6 space-y-4"
         >
@@ -195,7 +197,7 @@ export const PublicShareView: React.FC<{ token: string }> = ({ token }) => {
       )}
 
       <ShareTimeline
-        key={data.page} filter={emptyFilter} density="standard" reloadToken={0} selectedIds={noSelection}
+        key={token + ":" + data.page} filter={emptyFilter} density="standard" reloadToken={0} selectedIds={noSelection}
         onToggleSelect={noop} onSelectMultiple={noop}
         onOpenLightbox={openShareLightbox}
         shareToken={token} staticItems={data.items}

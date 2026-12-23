@@ -74,6 +74,7 @@ export const MapView: React.FC<{
   const hasAutoFittedRef = useRef(false);
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const [viewportSize, setViewportSize] = useState({ width: 920, height: 420 });
+  const [dragging, setDragging] = useState(false);
   const dragRef = useRef({ pointerId: -1, active: false, moved: false, startX: 0, startY: 0, origCenterWorldX: 0, origCenterWorldY: 0 });
   const pinchRef = useRef<{
     startDist: number;
@@ -94,6 +95,7 @@ export const MapView: React.FC<{
     ro.observe(el);
     const stopObserving = observeViewportChanges(() => {
       dragRef.current.active = false;
+      setDragging(false);
       pinchRef.current = null;
     });
     return () => {
@@ -348,11 +350,12 @@ export const MapView: React.FC<{
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-slate-950 text-white overflow-hidden relative shadow-sm">
         <div
           ref={mapContainerRef}
-          className={`h-[340px] sm:h-[430px] max-h-[60dvh] w-full relative overflow-hidden select-none touch-none ${dragRef.current.active ? 'cursor-grabbing' : 'cursor-grab'} ${isLightBasemap ? 'bg-[#aad3df]' : 'bg-[#0b1220]'}`}
+          className={`h-[340px] sm:h-[430px] max-h-[60dvh] w-full relative overflow-hidden select-none touch-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'} ${isLightBasemap ? 'bg-[#aad3df]' : 'bg-[#0b1220]'}`}
           onDoubleClick={(e) => zoomAtPoint(1.2, e.clientX, e.clientY)}
           onTouchStart={(e) => {
             if (e.touches.length === 2 && mapContainerRef.current) {
               dragRef.current.active = false;
+              setDragging(false);
               const rect = mapContainerRef.current.getBoundingClientRect();
               const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left;
               const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top;
@@ -379,9 +382,11 @@ export const MapView: React.FC<{
           onTouchEnd={(e) => { if (e.touches.length < 2) pinchRef.current = null; }}
           onTouchCancel={() => { pinchRef.current = null; }}
           onPointerDown={(e) => {
+            if (!dragRef.current.active) dragRef.current.moved = false;
             if (e.button !== 0 || pinchRef.current || dragRef.current.active || (e.target as Element).closest('button,a,input')) return;
             e.currentTarget.setPointerCapture(e.pointerId);
             const cWorld = latLngToWorldPx(center.lat, center.lng, zoom);
+            setDragging(true);
             dragRef.current = { pointerId: e.pointerId, active: true, moved: false, startX: e.clientX, startY: e.clientY, origCenterWorldX: cWorld.x, origCenterWorldY: cWorld.y };
           }}
           onPointerMove={(e) => {
@@ -392,7 +397,7 @@ export const MapView: React.FC<{
             const next = worldPxToLatLng(dragRef.current.origCenterWorldX - dx, dragRef.current.origCenterWorldY - dy, zoom);
             setCenter({ lat: clampLat(next.lat), lng: next.lng });
           }}
-          onLostPointerCapture={e => { if (e.pointerId === dragRef.current.pointerId) dragRef.current.active = false; }}
+          onLostPointerCapture={e => { if (e.pointerId === dragRef.current.pointerId) { dragRef.current.active = false; setDragging(false); } }}
         >
           <svg width={viewportSize.width} height={viewportSize.height} className="absolute inset-0 pointer-events-none">
             {basemap === 'offline' && (

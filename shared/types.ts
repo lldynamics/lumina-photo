@@ -289,21 +289,6 @@ export interface MediaFilterParams {
   unlockedFolderKeys?: string[];
 }
 
-export interface FolderEntry {
-  name: string;
-  folderPath: string;
-  itemCount: number;
-  coverMediaId: number | null;
-}
-
-export interface FoldersResponse {
-  libraryId: number;
-  libraryName: string;
-  currentPath: string;
-  folders: FolderEntry[];
-  directMediaCount: number;
-}
-
 export interface AlbumNode {
   id: number;
   name: string;
