@@ -19,7 +19,7 @@ export function useModalFocus(open: boolean, onEscape?: () => void) {
     openDialogs.push(dialog);
     const isTop = () => openDialogs[openDialogs.length - 1] === dialog;
     const controls = () => Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
-      .filter(element => element.getClientRects().length > 0 && !element.closest('[inert], [aria-hidden="true"]'));
+      .filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0 && !element.closest('[inert], [aria-hidden="true"]'));
     const focusFirst = () => (controls().find(element => element.hasAttribute('autofocus')) ?? controls()[0] ?? dialog).focus();
     if (!dialog.contains(document.activeElement)) focusFirst();
     const onKeyDown = (event: KeyboardEvent) => {

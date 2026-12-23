@@ -53,7 +53,15 @@ export const PeopleView: React.FC<{
   const [includeHidden, setIncludeHidden] = useState(false);
   const [mergeMode, setMergeMode] = useState(false);
   const [mergeIds, setMergeIds] = useState<number[]>([]);
-  const visiblePeople = useMemo(() => new Set(people.filter(p => includeHidden || !p.isHidden).map(p => p.id)), [people, includeHidden]);
+  const [query, setQuery] = useState('');
+  const [names, setNames] = useState('all');
+  const filtered = useMemo(() => {
+    const term = query.trim().toLocaleLowerCase();
+    return people.filter(p => (includeHidden || !p.isHidden)
+      && (names === 'all' || (names === 'named') === Boolean(p.name?.trim()))
+      && p.displayName.toLocaleLowerCase().includes(term));
+  }, [people, includeHidden, query, names]);
+  const visiblePeople = useMemo(() => new Set(filtered.map(p => p.id)), [filtered]);
   useEffect(() => {
     setMergeIds(ids => ids.every(id => visiblePeople.has(id)) ? ids : ids.filter(id => visiblePeople.has(id)));
   }, [visiblePeople]);
@@ -144,7 +152,7 @@ export const PeopleView: React.FC<{
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-semibold truncate">{activePerson?.displayName ?? `人物 #${activePersonId}`}</span>
                   {!readOnly && (
-                    <button type="button" disabled={busy} onClick={() => { setRenamingId(activePersonId); setRenameDraft(activePerson?.name ?? ''); }} className="tool-icon" title="修改姓名">
+                    <button type="button" disabled={busy} onClick={() => { setRenamingId(activePersonId); setRenameDraft(activePerson?.name ?? ''); }} className="tool-icon" aria-label="修改姓名" title="修改姓名">
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                   )}
@@ -287,6 +295,14 @@ export const PeopleView: React.FC<{
         <Notice tone="info">请点击选择同属一人的 2 个及以上头像（第一个选中的人物将作为保留名称和主人物），然后点击「合并已选」。</Notice>
       )}
 
+      {people.length > 0 && <div className="flex flex-wrap items-center gap-2">
+        <input type="search" value={query} onChange={e => setQuery(e.target.value)} aria-label="搜索人物姓名"
+          placeholder="搜索人物姓名" className="tool-field flex-1 min-w-36 max-w-sm" />
+        <select className="tool-field" aria-label="命名状态" value={names} onChange={e => setNames(e.target.value)}>
+          <option value="all">全部人物</option><option value="named">已命名</option><option value="unnamed">未命名</option>
+        </select>
+        <span role="status" className="text-sm">{filtered.length} 组</span>
+      </div>}
       {loading && people.length === 0 ? (
         <div className="py-16 text-center text-sm text-zinc-400">加载人物列表中...</div>
       ) : people.length === 0 ? (
@@ -301,7 +317,8 @@ export const PeopleView: React.FC<{
         />
       ) : (
         <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[58rem]:grid-cols-6 gap-5">
-          {people.map((person) => {
+          {filtered.length === 0 && <p className="col-span-full py-8 text-center">没有符合条件的人物</p>}
+          {filtered.map((person) => {
             const isSelected = mergeIds.includes(person.id);
             const mergeOrder = mergeIds.indexOf(person.id);
             return (
@@ -344,7 +361,7 @@ export const PeopleView: React.FC<{
                     <div className="flex items-center justify-center gap-1">
                       <button type="button" onClick={() => onSelectPerson(person.id)} className="text-xs font-medium truncate max-w-[120px] hover:text-blue-600">{person.displayName}</button>
                       {!readOnly && (
-                        <button type="button" disabled={busy} onClick={() => { setRenamingId(person.id); setRenameDraft(person.name ?? ''); }} className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(hover:none)]:p-2 p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-opacity" title="点击命名">
+                        <button type="button" disabled={busy} onClick={() => { setRenamingId(person.id); setRenameDraft(person.name ?? ''); }} className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(hover:none)]:p-2 p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-opacity" aria-label={`为${person.displayName}命名`} title="点击命名">
                           <Pencil className="w-3 h-3" />
                         </button>
                       )}

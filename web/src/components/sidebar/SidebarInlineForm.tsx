@@ -121,13 +121,15 @@ export const SidebarInlineForm: React.FC<SidebarInlineFormProps> = ({
           onCancel();
         }
       }}
+      aria-label={placeholder || "名称"}
       placeholder={placeholder}
       className={`${inputClassName} min-w-0 ${ACCENT_BORDER_CLASS[accent]} bg-white dark:bg-zinc-900 outline-none`}
     />
     <button
       type="button"
       onClick={onCancel}
-      className="text-zinc-400 hover:text-zinc-600 p-1"
+      aria-label="取消编辑"
+      className="text-zinc-400 hover:text-zinc-600 p-1.5"
     >
       <X className="w-3.5 h-3.5" />
     </button>

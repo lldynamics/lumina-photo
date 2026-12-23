@@ -489,7 +489,7 @@ export const MobileBackupPanel: React.FC<{
             <div className="flex items-center justify-between">
               <div className="font-semibold text-zinc-700 dark:text-zinc-200">已配置的自动收件箱 ({watchers.length})</div>
               <div className="flex items-center gap-2">
-                <button type="button" onClick={() => void loadWatchers()} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500" title="刷新状态">
+                <button type="button" onClick={() => void loadWatchers()} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500" aria-label="刷新收件箱状态" title="刷新状态">
                   <RefreshCw className="w-3.5 h-3.5" />
                 </button>
                 <button type="button" onClick={() => setShowCreateForm((v) => !v)} className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-medium flex items-center gap-1">
@@ -547,7 +547,7 @@ export const MobileBackupPanel: React.FC<{
 
                           <div className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 font-mono">
                             <span className="truncate">{w.sourcePath}</span>
-                            <button type="button" onClick={() => void copy(w.sourcePath)} className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 shrink-0" title="复制收件箱路径">
+                            <button type="button" onClick={() => void copy(w.sourcePath)} className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 shrink-0" aria-label={`复制收件箱「${w.name}」的路径`} title="复制收件箱路径">
                               {copiedKey === w.sourcePath ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3 text-zinc-400" />}
                             </button>
                           </div>
@@ -628,21 +628,21 @@ export const MobileBackupPanel: React.FC<{
                           <button
                             type="button"
                             disabled={busy}
-                            title="编辑收件箱规则"
+                            aria-label={`编辑收件箱「${w.name}」规则`} title="编辑收件箱规则"
                             className={`p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-200/70 dark:hover:bg-zinc-700 ${isEditing ? 'text-blue-600 dark:text-blue-400 border-blue-400' : 'text-zinc-600 dark:text-zinc-300'}`}
                             onClick={() => openEditor(w)}
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            type="button" title={w.enabled ? '暂停自动监听' : '恢复自动监听'}
+                            type="button" aria-label={`${w.enabled ? '暂停' : '恢复'}收件箱「${w.name}」的自动监听`} title={w.enabled ? '暂停自动监听' : '恢复自动监听'}
                             className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-200/70 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300"
                             onClick={() => void patchWatcher(w, { enabled: !w.enabled }, '更新状态失败', (next) => next.enabled ? `已恢复监听「${w.name}」` : `已暂停监听「${w.name}」`)}
                           >
                             {w.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                           </button>
                           <button
-                            type="button" title="移除规则（不删除磁盘文件）"
+                            type="button" aria-label={`移除收件箱「${w.name}」的规则，保留磁盘文件`} title="移除规则（不删除磁盘文件）"
                             className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-zinc-400 hover:text-rose-600"
                             onClick={async () => {
                               if (!await ask(`确认移除自动收件箱规则「${w.name}」吗？（不会删除硬盘上的任何文件）`)) return;

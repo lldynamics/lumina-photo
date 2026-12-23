@@ -108,7 +108,7 @@ export const LanAccessModal: React.FC<{
                   <span className="text-zinc-500 mr-2">局域网友好域名:</span>
                   <span className="font-mono font-medium">{info.mdnsUrl}</span>
                 </div>
-                <button type="button" onClick={() => void copy(info.mdnsUrl!)} className="p-1.5 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700">
+                <button type="button" onClick={() => void copy(info.mdnsUrl!)} aria-label="复制局域网域名" className="p-1.5 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700">
                   {copiedUrl === info.mdnsUrl ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
                 </button>
               </div>
@@ -218,7 +218,7 @@ export const LanAccessModal: React.FC<{
               {info.localUrl ? (
                 <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-900 text-zinc-100 font-mono text-[11px] overflow-x-auto">
                   <span>cloudflared tunnel --url {info.localUrl}</span>
-                  <button type="button" onClick={() => void copy(`cloudflared tunnel --url ${info.localUrl}`)} className="p-1 rounded hover:bg-zinc-700 shrink-0" title="复制命令">
+                  <button type="button" onClick={() => void copy(`cloudflared tunnel --url ${info.localUrl}`)} className="p-1 rounded hover:bg-zinc-700 shrink-0" aria-label="复制启动命令" title="复制命令">
                     <Copy className="w-3.5 h-3.5" />
                   </button>
                 </div>

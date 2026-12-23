@@ -269,7 +269,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">照片目录 · 同步硬盘</span>
         {canEdit && createRoot && (
           <button
-            type="button" title="新建相册文件夹"
+            type="button" aria-label="新建相册文件夹" title="新建相册文件夹"
             onClick={() => { setCreatingTarget(`${createRoot.libraryId}::`); setNewFolderName(''); }}
             className="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
           >

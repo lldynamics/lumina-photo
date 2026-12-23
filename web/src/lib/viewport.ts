@@ -1,3 +1,7 @@
+export function scrollBehavior(): ScrollBehavior {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+}
+
 /** A fold can change the usable regions without firing a window resize. */
 export function observeViewportChanges(
   onChange: () => void,

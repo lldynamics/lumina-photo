@@ -139,7 +139,7 @@ export const SidebarVirtualAlbums: React.FC = React.memo(() => {
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">虚拟精选集（不移动原文件）</span>
         {canEdit && (
           <button
-            type="button" title="新建跨目录虚拟精选集"
+            type="button" aria-label="新建跨目录虚拟精选集" title="新建跨目录虚拟精选集"
             onClick={() => { setCreatingParent('root'); setNewName(''); }}
             className="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
           >

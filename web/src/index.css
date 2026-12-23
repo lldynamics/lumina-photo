@@ -30,6 +30,12 @@
   bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
   max-width: calc(100% - 2rem - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
 
+  @media (width < 30rem) {
+    top: calc(3.75rem + env(safe-area-inset-top, 0px));
+    bottom: auto;
+    right: calc(.5rem + env(safe-area-inset-right, 0px));
+  }
+
   @media (width >= 64rem) {
     bottom: max(1.25rem, env(safe-area-inset-bottom, 0px));
   }
@@ -205,5 +211,23 @@
   textarea,
   select {
     font-size: max(16px, 1em);
+  }
+}
+
+@layer utilities {
+  /* Muted text on light surfaces. Preserve dark chrome, overlays and explicit themes. */
+  :where(html:not(.dark)) .text-zinc-400:not(:where(.dark *, .photo-viewer *, .compare-panes *,
+      [class~="bg-black"] *, [class*="bg-black/"] *, [class~="bg-zinc-900"] *,
+      [class~="bg-slate-950"] *, [class~="text-white"] *)) {
+    color: var(--color-zinc-600);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

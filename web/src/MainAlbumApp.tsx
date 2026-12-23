@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { scrollBehavior } from './lib/viewport';
 import { Minimize2 } from 'lucide-react';
 import { QuickJump } from './components/QuickJump';
 import { ConfirmationProvider } from './components/shared/Confirmation';
@@ -55,12 +56,12 @@ const AppShell = () => {
     if (scrollToTopToken <= 0 || !mainRef.current) return;
     const explicit = mainRef.current.querySelector<HTMLElement>('[data-scroll-container]');
     if (explicit) {
-      explicit.scrollTo({ top: 0, behavior: 'smooth' });
+      explicit.scrollTo({ top: 0, behavior: scrollBehavior() });
       return;
     }
     for (const el of mainRef.current.querySelectorAll<HTMLElement>('*')) {
       if (el.scrollTop > 0) {
-        el.scrollTo({ top: 0, behavior: 'smooth' });
+        el.scrollTo({ top: 0, behavior: scrollBehavior() });
         break;
       }
     }

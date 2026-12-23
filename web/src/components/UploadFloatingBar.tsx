@@ -6,6 +6,13 @@ import { useOverlay } from '../context/OverlayContext';
 import { useUploadQueue } from '../context/UploadQueueContext';
 import { formatBytes } from '../lib/format';
 
+const narrowQuery = '(width < 30rem)';
+function subscribeNarrow(notify: () => void) {
+  const query = window.matchMedia(narrowQuery);
+  query.addEventListener('change', notify);
+  return () => query.removeEventListener('change', notify);
+}
+
 function formatEta(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return '';
   if (seconds < 60) return `约 ${seconds} 秒`;
@@ -19,6 +26,7 @@ export const UploadFloatingBar: React.FC = () => {
   const q = useUploadQueue();
 
   // Hide when ImportModal is visible
+  const narrow = React.useSyncExternalStore(subscribeNarrow, () => window.matchMedia(narrowQuery).matches);
   if (ov.importModal && !ov.settingsTab) return null;
 
   const isLocalRunning = q.localJob?.status === 'running';
@@ -30,6 +38,21 @@ export const UploadFloatingBar: React.FC = () => {
     Boolean(q.lastOutcome && !q.lastOutcome.aborted && !q.lastOutcome.fatalError);
 
   const openModal = () => ov.openImport();
+
+  if (narrow) {
+    const badge = q.uploading && q.progress ? `上传 ${q.progress.percent}%`
+      : isLocalRunning ? '正在导入' : !q.floatingDismissed && q.checkpoint ? '恢复上传'
+      : isPaused ? '上传已暂停' : hasFailed ? '上传失败' : hasRecentDone ? '导入完成' : null;
+    if (!badge) return null;
+    return <div className="upload-indicator flex items-center bg-blue-700 text-white rounded-full shadow-lg text-xs">
+      <button type="button" onClick={openModal} className="min-h-11 px-3 font-medium" aria-label={`${badge}，展开导入详情`}>
+        {badge}
+      </button>
+      {!q.uploading && !isLocalRunning && !isPaused && (
+        <button type="button" onClick={() => q.setFloatingDismissed(true)} aria-label="关闭上传提示" className="size-11 grid place-items-center"><X className="size-4" /></button>
+      )}
+    </div>;
+  }
 
   if (q.checkpoint && !q.uploading && !q.floatingDismissed && !isLocalRunning) {
     return (
@@ -70,7 +93,7 @@ export const UploadFloatingBar: React.FC = () => {
             <button
               type="button"
               onClick={q.pauseUpload}
-              title="暂停上传（保留已传分片，可随时续传）"
+              aria-label="暂停上传" title="暂停上传（保留已传分片，可随时续传）"
               className="p-1.5 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 text-zinc-500 hover:text-amber-600"
             >
               <Pause className="w-3.5 h-3.5" />
@@ -78,7 +101,7 @@ export const UploadFloatingBar: React.FC = () => {
             <button
               type="button"
               onClick={openModal}
-              title="展开导入详情"
+              aria-label="展开导入详情" title="展开导入详情"
               className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
             >
               <Maximize2 className="w-3.5 h-3.5" />
@@ -86,7 +109,7 @@ export const UploadFloatingBar: React.FC = () => {
             <button
               type="button"
               onClick={q.cancelUpload}
-              title="停止上传并清理临时分片"
+              aria-label="停止上传并清理临时分片" title="停止上传并清理临时分片"
               className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600"
             >
               <X className="w-3.5 h-3.5" />
@@ -124,7 +147,7 @@ export const UploadFloatingBar: React.FC = () => {
           <button
             type="button"
             onClick={() => { if (q.heldFiles.size === q.pendingFiles.length) openModal(); else void q.resumeUpload(); }}
-            title="继续断点续传"
+            aria-label="继续断点续传" title="继续断点续传"
             className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium inline-flex items-center gap-1"
           >
             <Play className="w-3 h-3" />继续
@@ -132,7 +155,7 @@ export const UploadFloatingBar: React.FC = () => {
           <button
             type="button"
             onClick={q.clearPending}
-            title="清空队列"
+            aria-label="清空队列" title="清空队列"
             className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-400 hover:text-rose-500"
           >
             <X className="w-3.5 h-3.5" />
@@ -172,7 +195,7 @@ export const UploadFloatingBar: React.FC = () => {
             type="button"
             disabled={q.localCancelling}
             onClick={() => void q.cancelLocalImportJob()}
-            title="停止本地导入"
+            aria-label="停止本地导入" title="停止本地导入"
             className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600 disabled:opacity-40 shrink-0"
           >
             <StopCircle className="w-3.5 h-3.5" />

@@ -10,7 +10,7 @@ import {
   OFFLINE_LAND_POLYGONS, worldPxToLatLng, type GeoBounds,
 } from '../lib/mapProjection';
 import { validateTileUrlTemplate, type MapBasemapMode } from '../lib/preferences';
-import { observeViewportChanges } from '../lib/viewport';
+import { observeViewportChanges, scrollBehavior } from '../lib/viewport';
 import type {
   GpsPointCluster, GridDensity, LocationsSummaryResponse, MediaFilterParams, MediaItem,
 } from '../lib/types';
@@ -250,12 +250,13 @@ export const MapView: React.FC<{
 
   useEffect(() => { onExportFilter(timelineFilter); return () => onExportFilter(null); }, [timelineFilter, onExportFilter]);
 
+  let wall: React.ReactNode = null;
   if (activeFilter) {
     const headerLabel = activeFilter.kind === 'city'
       ? activeFilter.locationName
       : `地图框选视野 (${activeFilter.bounds.minLat.toFixed(2)}°~${activeFilter.bounds.maxLat.toFixed(2)}°N, ${activeFilter.bounds.minLng.toFixed(2)}°~${activeFilter.bounds.maxLng.toFixed(2)}°E)`;
-    return (
-      <div className="flex-1 flex flex-col min-h-0">
+    wall = (
+      <div className="flex-1 min-w-0 flex flex-col min-h-0">
         <div className="px-4 sm:px-6 pt-4 pb-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
@@ -263,7 +264,7 @@ export const MapView: React.FC<{
               onClick={() => setActiveFilter(null)}
               className="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 flex items-center gap-1.5 shrink-0"
             >
-              <ArrowLeft className="w-3.5 h-3.5" />返回足迹地图
+              <ArrowLeft className="w-3.5 h-3.5" /><span className="xl:hidden">返回足迹地图</span><span className="hidden xl:inline">关闭照片墙</span>
             </button>
             <div className="flex items-center gap-1.5 text-sm font-semibold truncate">
               <MapPin className="w-4 h-4 text-emerald-500 shrink-0" /><span className="truncate">{headerLabel}</span>
@@ -292,7 +293,8 @@ export const MapView: React.FC<{
   ];
 
   return (
-    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-5">
+    <div className="flex flex-1 min-h-0 min-w-0">
+    <div className={`@container overflow-y-auto p-4 sm:p-6 pb-8 space-y-5 ${wall ? 'hidden xl:block xl:w-[44%]' : 'flex-1'}`}>
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -456,7 +458,7 @@ export const MapView: React.FC<{
                   className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 transition-transform flex items-center justify-center shadow-lg overflow-hidden ${
                     isHovered ? 'scale-125 border-emerald-300 z-20 ring-4 ring-emerald-400/35' : 'border-white/95 z-10 hover:scale-115 ring-2 ring-sky-400/30'
                   } ${pt.coverMediaId ? 'bg-slate-800' : 'bg-sky-500'}`}
-                  title={pt.locationName ? `${pt.locationName} (${pt.count} 张)` : `${pt.count} 张照片`}
+                  aria-label={`查看${pt.locationName || "此处"}的 ${pt.count} 张照片`} title={pt.locationName ? `${pt.locationName} (${pt.count} 张)` : `${pt.count} 张照片`}
                 >
                   {pt.coverMediaId && <img src={mediaThumbSmUrl(pt.coverMediaId, undefined, pt.coverMtimeMs)} alt="" draggable={false} className="w-full h-full object-cover" />}
                   {pt.count > 1 && <span className="absolute inset-0 bg-black/35 text-white text-[10px] font-bold flex items-center justify-center tabular-nums drop-shadow">{pt.count > 99 ? '99+' : pt.count}</span>}
@@ -546,10 +548,10 @@ export const MapView: React.FC<{
                   </button>
                   {hasCoords && (
                     <button
-                      type="button" title="在地图上定位此城市"
+                      type="button" aria-label={`在地图上定位${city.locationName}`} title="在地图上定位此城市"
                       onClick={() => {
                         setCenter({ lat: city.avgLat!, lng: city.avgLng! }); setZoom(9);
-                        mapContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        mapContainerRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
                       }}
                       className="absolute bottom-2 right-2 p-1 rounded-lg text-zinc-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
                     >
@@ -562,6 +564,8 @@ export const MapView: React.FC<{
           </div>
         </div>
       )}
+    </div>
+    {wall}
     </div>
   );
 };

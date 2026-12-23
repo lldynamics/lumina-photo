@@ -117,7 +117,7 @@ export const SidebarTagTree: React.FC = React.memo(() => {
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">层级标签</span>
         {canEdit && (
           <button
-            type="button" title="新建标签（支持 旅行/日本/京都）"
+            type="button" aria-label="新建标签" title="新建标签（支持 旅行/日本/京都）"
             onClick={() => { setCreatingTag(true); setNewTagName(''); }}
             className="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
           >

@@ -186,7 +186,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
                     <button type="button" onClick={() => onOpenFolderPrivacy(rule.libraryId, rule.folderPath)} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-amber-400 font-medium">
                       管理
                     </button>
-                    <button type="button" onClick={() => onJumpToFolder(rule.libraryId, rule.folderPath)} title="打开该文件夹" className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
+                    <button type="button" onClick={() => onJumpToFolder(rule.libraryId, rule.folderPath)} aria-label={`打开文件夹「${rule.folderPath || rule.libraryName}」`} title="打开该文件夹" className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">
                       <FolderOpen className="w-3.5 h-3.5" />
                     </button>
                   </div>

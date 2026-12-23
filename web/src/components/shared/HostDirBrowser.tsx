@@ -54,7 +54,7 @@ export const HostDirBrowser: React.FC<HostDirBrowserProps> = ({
             type="button"
             onClick={() => onNavigate(browse.parentPath!)}
             className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700"
-            title="返回上一级"
+            aria-label="返回上一级" title="返回上一级"
           >
             <ArrowUp className="w-3.5 h-3.5" />
           </button>

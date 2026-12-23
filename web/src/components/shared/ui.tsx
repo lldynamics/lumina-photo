@@ -5,11 +5,11 @@ import { formatFolderKey, type FlatFolderOption } from '../../lib/folderTree';
 export const INPUT_CLS =
   'w-full px-3 py-2 rounded-xl text-base sm:text-xs border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500';
 export const BTN_PRIMARY =
-  'px-4 py-2 rounded-xl text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors';
+  'tool-primary';
 export const BTN_SECONDARY =
-  'px-4 py-2 rounded-xl text-xs border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors';
+  'tool-btn border border-zinc-200 dark:border-zinc-700';
 export const BTN_DANGER =
-  'px-4 py-2 rounded-xl text-xs font-medium bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 transition-colors';
+  'tool-primary bg-red-600 hover:bg-red-700';
 
 export type NoticeTone = 'error' | 'success' | 'warn' | 'info' | 'purple';
 

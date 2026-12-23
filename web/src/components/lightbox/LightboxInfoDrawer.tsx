@@ -167,13 +167,13 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                   <span key={a.id} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-500/20 text-indigo-300">
                     {a.name}
                     {!readOnly && (
-                      <button type="button" onClick={() => void onApplyBatch('removeFromAlbum', { albumId: a.id })} className="hover:text-white"><X className="w-3 h-3" /></button>
+                      <button type="button" aria-label={`从精选集「${a.name}」移出`} onClick={() => void onApplyBatch('removeFromAlbum', { albumId: a.id })} className="p-1.5 -my-1.5 hover:text-white"><X className="w-3 h-3" /></button>
                     )}
                   </span>
                 ))}
               </div>
               {!readOnly && flatAlbums.length > 0 && (
-                <select value="" onChange={(e) => { const val = Number(e.target.value); if (val) void onApplyBatch('addToAlbum', { albumId: val }); }} className={DARK_FIELD}>
+                <select aria-label="加入虚拟精选集" value="" onChange={(e) => { const val = Number(e.target.value); if (val) void onApplyBatch('addToAlbum', { albumId: val }); }} className={DARK_FIELD}>
                   <option value="">+ 加入虚拟精选集...</option>
                   {flatAlbums.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
                 </select>
@@ -189,7 +189,7 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                   <span key={t.id} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300">
                     <Tag className="w-3 h-3" />{t.path}
                     {!readOnly && (
-                      <button type="button" onClick={() => void onApplyBatch('removeTag', { tagPath: t.path })} className="hover:text-white"><X className="w-3 h-3" /></button>
+                      <button type="button" aria-label={`移除标签「${t.path}」`} onClick={() => void onApplyBatch('removeTag', { tagPath: t.path })} className="p-1.5 -my-1.5 hover:text-white"><X className="w-3 h-3" /></button>
                     )}
                   </span>
                 ))}
@@ -205,11 +205,11 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                   }}
                   className="flex gap-1.5"
                 >
-                  <input list="lumina-tag-suggestions" value={tagInput} onChange={(e) => setTagInput(e.target.value)} placeholder="添加标签 (如 旅行/京都)" className={`${DARK_FIELD} flex-1 focus:border-emerald-500`} />
+                  <input aria-label="新标签" list="lumina-tag-suggestions" value={tagInput} onChange={(e) => setTagInput(e.target.value)} placeholder="添加标签 (如 旅行/京都)" className={`${DARK_FIELD} flex-1 focus:border-emerald-500`} />
                   <datalist id="lumina-tag-suggestions">
                     {tags.map((t) => <option key={t.id} value={t.path} />)}
                   </datalist>
-                  <button type="submit" className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center">
+                  <button type="submit" aria-label="添加标签" className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center">
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 </form>
@@ -344,7 +344,7 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                         </button>
                         {!readOnly && (
                           <button
-                            type="button" title="纠错：重新指定该人脸所属人物" className="pr-2.5 pl-1 py-1.5 text-zinc-400 hover:text-blue-400 rounded-r-full"
+                            type="button" aria-label="重新指定该人脸所属人物" title="纠错：重新指定该人脸所属人物" className="pr-2.5 pl-1 py-1.5 text-zinc-400 hover:text-blue-400 rounded-r-full"
                             onClick={() => {
                               if (editingFaceId === face.id) { onChangeEditingFaceId(null); return; }
                               onChangeEditingFaceId(face.id); setReassignTargetId('__new__'); setReassignNewName('');
