@@ -1,3 +1,4 @@
+import { edgeScroll } from '../../lib/tileNavigation';
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { computeJustifiedLayout } from '../../lib/justifiedLayout';
@@ -30,6 +31,7 @@ function setsEqual(a: Set<number>, b: Set<number>): boolean {
 }
 
 export function useTimelineMarquee({
+  scrollRef,
   canvasRef,
   canvasOffsetRef,
   shareToken,
@@ -39,6 +41,7 @@ export function useTimelineMarquee({
   skeletonRef,
   fallbackPositionsRef,
 }: {
+  scrollRef: React.RefObject<HTMLDivElement | null>;
   canvasRef: React.RefObject<HTMLDivElement | null>;
   canvasOffsetRef: React.RefObject<number>;
   shareToken?: string;
@@ -63,12 +66,14 @@ export function useTimelineMarquee({
       if (!canvas) return;
       const target = e.target as HTMLElement | null;
       if (
-        target?.closest('button, a, input, textarea, select') ||
+        (target?.closest('button, a, input, textarea, select') && !(e.altKey && target.closest('[data-media-tile]'))) ||
         (target?.closest('[data-media-tile="true"]') && !e.altKey)
       ) {
         return;
       }
 
+      // Alt-drag starts on a photo. Suppress the browser's competing native file drag.
+      if (e.altKey) e.preventDefault();
       marqueeCleanupRef.current?.();
       const startRect = canvas.getBoundingClientRect();
       const startX = e.clientX - startRect.left;
@@ -89,6 +94,15 @@ export function useTimelineMarquee({
         const curY = ev.clientY - rect.top + canvasOffsetRef.current;
         if (!activated && Math.hypot(curX - startX, curY - startY) < 6) return;
         activated = true;
+        const scroller = scrollRef.current;
+        if (scroller) {
+          const bounds = scroller.getBoundingClientRect();
+          const edge = Math.min(64, bounds.height / 4);
+          const delta = edgeScroll(ev.clientY, bounds.top, bounds.bottom, edge);
+          const before = scroller.scrollTop;
+          if (delta) scroller.scrollTop += delta;
+          if (before !== scroller.scrollTop) rafId = window.requestAnimationFrame(processMove);
+        }
 
         const minX = Math.min(startX, curX);
         const maxX = Math.max(startX, curX);
@@ -153,7 +167,7 @@ export function useTimelineMarquee({
       window.addEventListener('mouseup', onMouseUp);
       window.addEventListener('blur', onMouseUp);
     },
-    [canvasRef, canvasOffsetRef, fallbackPositionsRef, fullLayoutRef, onReplaceSelectionRef, selectedIdsRef, shareToken, skeletonRef],
+    [scrollRef, canvasRef, canvasOffsetRef, fallbackPositionsRef, fullLayoutRef, onReplaceSelectionRef, selectedIdsRef, shareToken, skeletonRef],
   );
 
   return { marqueeRect, handleMouseDownMarquee };

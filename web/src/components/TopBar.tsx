@@ -260,7 +260,7 @@ export const TopBar: React.FC = () => {
       <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-2 min-[20rem]:px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center justify-between w-full lg:w-auto gap-1 min-[20rem]:gap-3 max-[20rem]:flex-wrap">
           <div className="flex items-center gap-1 min-[20rem]:gap-3 min-w-0">
-            <button type="button" onClick={sel.handleClearSelection} title="取消选择 (Esc)" className="max-lg:size-11 max-lg:grid max-lg:place-items-center lg:p-1.5 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
+            <button type="button" onClick={sel.handleClearSelection} aria-label="取消选择" title="取消选择 (Esc)" className="max-lg:size-11 max-lg:grid max-lg:place-items-center lg:p-1.5 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
               <X className="w-4 h-4" />
             </button>
             <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5 truncate">
@@ -309,7 +309,7 @@ export const TopBar: React.FC = () => {
               )}
             </>
           ) : (
-            <SelectionActions />
+            <SelectionActions desktop />
           )}
         </div>}
         <BackgroundTasks />

@@ -38,6 +38,7 @@ export const MapView: React.FC<{
   selectedIds: Set<number>;
   selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
+  onSelectionKey?: (key: string, items: MediaItem[], run: MediaItem[]) => void;
   basemap?: MapBasemapMode;
   customTileUrl?: string;
   onChangeBasemap?: (mode: MapBasemapMode) => void;
@@ -54,7 +55,7 @@ export const MapView: React.FC<{
   onTotalCountChange?: (total: number) => void;
 }> = ({
   onExportFilter, baseFilter, density, reloadToken, inlineMutation, selectedIds, selectionModeOverride = false,
-  keyboardSelectionEnabled = true, basemap = 'offline', customTileUrl = '',
+  keyboardSelectionEnabled = true, onSelectionKey, basemap = 'offline', customTileUrl = '',
   onChangeBasemap, onOpenMapSettings, onToggleSelect, onSelectMultiple,
   onReplaceSelection, onClearSelection, onLoadedItemsChange, onOrderedIdsChange, onOpenLightbox,
   onBucketsLoaded, onContextMenuTile, onTotalCountChange,
@@ -271,7 +272,7 @@ export const MapView: React.FC<{
         </div>
         <VirtualTimeline
           filter={timelineFilter} density={density} reloadToken={reloadToken} inlineMutation={inlineMutation}
-          selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} keyboardSelectionEnabled={keyboardSelectionEnabled}
+          selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} onSelectionKey={onSelectionKey} keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}
           onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
           onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded} onContextMenuTile={onContextMenuTile}

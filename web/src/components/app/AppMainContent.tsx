@@ -4,6 +4,7 @@ import { useCatalog } from '../../context/CatalogContext';
 import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../../context/SelectionContext';
+import { resolveSelectionFavoriteAction } from '../../lib/mobileOrganize';
 import { api } from '../../lib/api';
 import type { MediaItem } from '../../lib/types';
 import { ErrorBoundary } from '../ErrorBoundary';
@@ -30,7 +31,7 @@ const LazyView: React.FC<{ label: string; children: React.ReactNode }> = ({ labe
 export const AppMainContent: React.FC = () => {
   const catalog = useCatalog();
   const nav = useNavigation();
-  const { selectedIds, mobileSelectMode, inlineMutation } = useSelection();
+  const { selectedIds, mobileSelectMode, inlineMutation, batchBusy } = useSelection();
   const selectingInbox = nav.section === 'inbox' && (mobileSelectMode || selectedIds.size > 0);
   const sel = useSelectionActions();
   const ov = useOverlay();
@@ -58,6 +59,25 @@ export const AppMainContent: React.FC = () => {
     selectedIds,
     selectionModeOverride: mobileSelectMode,
     keyboardSelectionEnabled: !ov.anyOverlayOpen,
+    onSelectionKey: (key: string, items: MediaItem[], run: MediaItem[]) => {
+      if (batchBusy) return;
+      const item = items[0];
+      const editable = catalog.canEdit && nav.section !== 'trash';
+      if (key === 'enter' || (key === 'c' && editable)) {
+        if (!item) return catalog.showToast('请先滚动到选中的照片');
+        if (key === 'c' && (selectedIds.size !== 1 || item.mediaType !== 'photo' || item.isMissing)) {
+          return catalog.showToast('请选择一张可编辑的照片进行裁剪');
+        }
+        ov.openLightbox(item, run, { boundary: true, crop: key === 'c' });
+      } else if (editable && key === 'f') {
+        const loaded = new Map(items.map(it => [it.id, it]));
+        void sel.handleBatchAction(resolveSelectionFavoriteAction(selectedIds, loaded, nav.section));
+      } else if (editable && key === 'x') {
+        void sel.handleBatchAction('trash');
+      } else if (editable && /^[0-5]$/.test(key)) {
+        void sel.handleBatchAction('rate', { rating: Number(key) });
+      }
+    },
     onBucketsLoaded: nav.rememberTimeline,
     onToggleSelect: sel.handleToggleSelect,
     onSelectMultiple: sel.handleSelectMultiple,

@@ -1,4 +1,5 @@
 import React from 'react';
+import { adjacentTile } from '../../lib/tileNavigation';
 import type { JustifiedRow } from '../../lib/justifiedLayout';
 import type { BucketLayoutSpan, MaterializedTileBox } from '../../lib/timelineLayoutEngine';
 import type { MediaItem, TimelineSkeletonData } from '../../lib/types';
@@ -55,6 +56,7 @@ interface TimelineCanvasProps {
   useBatchThumbCache: boolean;
   isDayGranularity: boolean;
   shareToken?: string;
+  viewportTop: number;
   minVisibleY: number;
   maxVisibleY: number;
   hasContextMenu: boolean;
@@ -87,6 +89,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   useBatchThumbCache,
   isDayGranularity,
   shareToken,
+  viewportTop,
   minVisibleY,
   maxVisibleY,
   hasContextMenu,
@@ -97,6 +100,16 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   onContextMenuTile,
   onDragStartItem,
 }) => {
+  const [focusedId, setFocusedId] = React.useState<number>();
+  const entries = visibleFallbackEntries.map(bp => ({
+    ...bp, visibleRows: bp.layout ? sliceVisibleRows(bp.layout.rows, bp.top + bp.headerHeight, minVisibleY, maxVisibleY) : [],
+  }));
+  const boxes = isFullSkeletonMode ? renderedSkeletonRows.filter(box => itemsById.has(box.id))
+    : entries.flatMap(bp => bp.visibleRows.flatMap(row => row.boxes.map(box => ({
+      id: box.item.id, left: box.left, top: bp.top + bp.headerHeight + row.top, width: box.width, height: row.height,
+    }))));
+  const tabStop = boxes.find(box => box.id === focusedId)?.id
+    ?? boxes.find(box => box.top + box.height > viewportTop)?.id ?? boxes[0]?.id;
   const renderTile = (
     item: MediaItem,
     left: number,
@@ -112,6 +125,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       top={top}
       width={width}
       height={height}
+      tabStop={item.id === tabStop}
       isSelected={selectedIds.has(item.id)}
       isHighlighted={highlightedId === item.id}
       selectionMode={selectionMode}
@@ -125,7 +139,22 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   );
 
   return (
-    <div ref={canvasRef} className="relative w-full"
+    <div ref={canvasRef} className="relative w-full" role="group" aria-label="时间线照片"
+      onFocus={event => {
+        const id = (event.target as HTMLElement).dataset.tileId;
+        if (id) setFocusedId(Number(id));
+      }}
+      onKeyDown={event => {
+        if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        const id = (event.target as HTMLElement).dataset.tileId;
+        if (!id || !event.key.startsWith('Arrow')) return;
+        event.preventDefault();
+        const next = adjacentTile(boxes, Number(id), event.key);
+        if (next === undefined) return;
+        const button = event.currentTarget.querySelector<HTMLButtonElement>(`[data-tile-id="${next}"]`);
+        button?.focus({ preventScroll: true });
+        button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }}
       style={{ height: `${totalCanvasHeight}px`, overflow: compressed ? 'clip' : undefined }}>
       {marqueeRect && marqueeRect.width > 2 && marqueeRect.height > 2 && (
         <div
@@ -181,15 +210,13 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           })}
         </>
       ) : (
-        visibleFallbackEntries.map((bp) => {
+        entries.map((bp) => {
           const { items, layout } = bp;
           const monthIds =
             fallbackMonthSelectionsRef.current.get(bp.bucket.bucket) ??
             (items?.length === bp.bucket.count ? items.map((it) => it.id) : []);
           const allBucketSelected = monthIds.length > 0 && monthIds.every((id) => selectedIds.has(id));
-          const visibleRows = layout
-            ? sliceVisibleRows(layout.rows, bp.top + bp.headerHeight, minVisibleY, maxVisibleY)
-            : [];
+          const { visibleRows } = bp;
 
           return (
             <section

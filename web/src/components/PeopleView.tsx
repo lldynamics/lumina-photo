@@ -23,6 +23,7 @@ export const PeopleView: React.FC<{
   selectedIds: Set<number>;
   selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
+  onSelectionKey?: (key: string, items: MediaItem[], run: MediaItem[]) => void;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection: (ids: Set<number>) => void;
@@ -40,7 +41,7 @@ export const PeopleView: React.FC<{
   isAdmin?: boolean;
 }> = ({
   aiStatus, activePersonId, onSelectPerson, baseFilter, density, reloadToken,
-  inlineMutation, selectedIds, selectionModeOverride = false, keyboardSelectionEnabled = true, onToggleSelect,
+  inlineMutation, selectedIds, selectionModeOverride = false, keyboardSelectionEnabled = true, onSelectionKey, onToggleSelect,
   onSelectMultiple, onReplaceSelection, onClearSelection, onLoadedItemsChange, onOrderedIdsChange,
   onOpenLightbox, onBucketsLoaded, onContextMenuTile, onTotalCountChange,
   onOpenAiModal, onNotify, onRefreshAiStatus, readOnly = false, isAdmin = true,
@@ -187,7 +188,7 @@ export const PeopleView: React.FC<{
         <VirtualTimeline
           emptyState={<TimelineEmptyState />}
           filter={{ ...baseFilter, personId: activePersonId }} density={density} reloadToken={reloadToken}
-          inlineMutation={inlineMutation} selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} keyboardSelectionEnabled={keyboardSelectionEnabled}
+          inlineMutation={inlineMutation} selectedIds={selectedIds} selectionModeOverride={selectionModeOverride} onSelectionKey={onSelectionKey} keyboardSelectionEnabled={keyboardSelectionEnabled}
           onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}
           onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
           onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded}

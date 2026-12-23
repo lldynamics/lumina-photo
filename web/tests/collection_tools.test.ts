@@ -21,7 +21,7 @@ const video = { ...photo, id: 10, mediaType: 'video' } as MediaItem;
 test('single choice exposes only the open action while a multi-select tile still has a pressed state', () => {
   const tile = {
     item: { ...photo, filename: '湖畔.jpg' }, left: 0, top: 0, width: 80, height: 80,
-    isSelected: false, selectionMode: false, useBatchThumbCache: false, onOpen: () => {},
+    tabStop: true, isSelected: false, selectionMode: false, useBatchThumbCache: false, onOpen: () => {},
   };
   const single = renderToStaticMarkup(createElement(MediaTile, tile));
   assert.match(single, /aria-label="打开 湖畔.jpg"/);
@@ -34,6 +34,11 @@ test('single choice exposes only the open action while a multi-select tile still
   const available = renderToStaticMarkup(createElement(MediaTile,{...tile,onSelect:()=>{}}));
   assert.match(available,/aria-label="打开 湖畔.jpg"/);
   assert.match(available,/aria-label="选择 湖畔.jpg"/);
+  assert.equal(available.match(/tabindex="0"/gi)?.length, 1);
+  assert.equal(available.match(/tabindex="-1"/gi)?.length, 1);
+  assert.match(available, /aria-keyshortcuts="Space"/);
+  const next = renderToStaticMarkup(createElement(MediaTile, { ...tile, tabStop: false, onSelect: () => {} }));
+  assert.equal(next.match(/tabindex="-1"/gi)?.length, 2);
 });
 
 test('fields label native controls, keep existing ids and distinguish repeated form rows', () => {

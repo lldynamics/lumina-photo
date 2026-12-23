@@ -21,6 +21,7 @@ export interface MediaTileProps {
   width: number;
   height: number;
   isSelected: boolean;
+  tabStop: boolean;
   isHighlighted?: boolean;
   selectionMode: boolean;
   useBatchThumbCache: boolean;
@@ -69,6 +70,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
     width,
     height,
     isSelected,
+    tabStop,
     isHighlighted = false,
     selectionMode,
     useBatchThumbCache,
@@ -208,6 +210,14 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       >
         <button
           type="button"
+          data-tile-id={item.id}
+          tabIndex={tabStop ? 0 : -1}
+          aria-keyshortcuts={onSelect ? 'Space' : undefined}
+          onKeyDown={event => {
+            if (event.key !== ' ' || !onSelect || event.altKey || event.ctrlKey || event.metaKey) return;
+            event.preventDefault();
+            if (!event.repeat) onSelect(item.id, event.shiftKey);
+          }}
           aria-label={`${selectionMode && onSelect ? '选择' : '打开'} ${item.filename}`}
           aria-pressed={selectionMode && onSelect ? isSelected : undefined}
           className="absolute inset-0 h-full w-full focus-visible:outline focus-visible:outline-4 focus-visible:outline-offset-[-4px] focus-visible:outline-blue-500"
@@ -265,6 +275,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
         {onSelect && !selectionMode && (
           <button
             type="button"
+            tabIndex={-1}
             aria-label={`选择 ${item.filename}`}
             aria-pressed={isSelected}
             onClick={(e) => {

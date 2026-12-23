@@ -88,6 +88,7 @@ export interface VirtualTimelineProps {
   selectionModeOverride?: boolean;
   browseOnly?: boolean;
   keyboardSelectionEnabled?: boolean;
+  onSelectionKey?: (key: string, items: MediaItem[], run: MediaItem[]) => void;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection?: (ids: Set<number>) => void;
@@ -182,6 +183,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   selectionModeOverride = false,
   browseOnly = false,
   keyboardSelectionEnabled = false,
+  onSelectionKey,
   onToggleSelect,
   onSelectMultiple,
   onReplaceSelection,
@@ -1053,27 +1055,6 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
     }
   }, [apiGroupBy, handleLocked]);
 
-  useEffect(() => {
-    if (!keyboardSelectionEnabled || shareToken || browseOnly) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable="true"]')) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && buckets.length) {
-        e.preventDefault();
-        if (e.repeat) return;
-        if (isFullSkeletonMode && skeleton) onSelectMultiple(Array.from(skeleton.ids), true);
-        else void collectFallbackSelection(null, (ids) => onSelectMultiple(ids, true));
-      } else if (e.key === 'Escape') {
-        selectionRequestRef.current?.abort();
-        if (selectedIds.size) {
-          e.preventDefault();
-          onClearSelection?.();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [keyboardSelectionEnabled, shareToken, browseOnly, buckets.length, isFullSkeletonMode, skeleton, collectFallbackSelection, selectedIds.size, onSelectMultiple, onClearSelection]);
-
   const getContiguousLoadedRun = useCallback(
     (item: MediaItem): MediaItem[] => {
       if (staticItems) return staticItems;
@@ -1105,6 +1086,37 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
 
   const orderedLoadedItemsRef = useRef(orderedLoadedItems);
   orderedLoadedItemsRef.current = orderedLoadedItems;
+
+  useEffect(() => {
+    if (!keyboardSelectionEnabled || shareToken || browseOnly) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (e.isComposing || e.defaultPrevented || target?.isContentEditable || target?.closest('input, textarea, select, [role="textbox"]') ||
+          document.querySelector('[role="dialog"], [role="menu"]')) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && buckets.length) {
+        e.preventDefault();
+        if (e.repeat) return;
+        if (isFullSkeletonMode && skeleton) onSelectMultiple(Array.from(skeleton.ids), true);
+        else void collectFallbackSelection(null, (ids) => onSelectMultiple(ids, true));
+      } else if (onSelectionKey && selectedIds.size && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey &&
+          /^(f|[0-5]|x|c|enter)$/i.test(e.key)) {
+        const key = e.key.toLowerCase();
+        if (key === 'enter' && !target?.closest('[data-media-tile]') && target?.closest('button, a, [role="button"]')) return;
+        e.preventDefault();
+        if (e.repeat) return;
+        const items = orderedLoadedItemsRef.current.filter(item => selectedIds.has(item.id));
+        onSelectionKey(key, items, items.length ? getContiguousLoadedRun(items[0]) : []);
+      } else if (e.key === 'Escape') {
+        selectionRequestRef.current?.abort();
+        if (selectedIds.size) {
+          e.preventDefault();
+          onClearSelection?.();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [keyboardSelectionEnabled, shareToken, browseOnly, buckets.length, isFullSkeletonMode, skeleton, collectFallbackSelection, selectedIds, onSelectionKey, getContiguousLoadedRun, onSelectMultiple, onClearSelection]);
 
   const loadSelectionOrder = useCallback<SelectionOrderLoader>(async (signal,selected) => {
     const known = orderedLoadedItemsRef.current.filter(item => selected.has(item.id));
@@ -1342,7 +1354,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
   onReplaceSelectionRef.current = canSelect ? onReplaceSelection : undefined;
 
   const { marqueeRect, handleMouseDownMarquee } = useTimelineMarquee({
-    canvasRef, canvasOffsetRef, shareToken, selectedIdsRef, onReplaceSelectionRef, fullLayoutRef, skeletonRef, fallbackPositionsRef,
+    scrollRef, canvasRef, canvasOffsetRef, shareToken, selectedIdsRef, onReplaceSelectionRef, fullLayoutRef, skeletonRef, fallbackPositionsRef,
   });
 
   const handleDragStartItem = useCallback((e: React.DragEvent, id: number) => {
@@ -1498,6 +1510,7 @@ export const VirtualTimeline: React.FC<VirtualTimelineProps> = ({
             useBatchThumbCache={useBatchThumbCache}
             isDayGranularity={activeGranularity === 'day'}
             shareToken={shareToken}
+            viewportTop={canvasScrollTop}
             minVisibleY={minVisibleY}
             maxVisibleY={maxVisibleY}
             hasContextMenu={Boolean(onContextMenuTile)}

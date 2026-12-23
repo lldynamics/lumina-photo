@@ -21,9 +21,87 @@ const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-zinc-200 dark:bord
 const MAX_NATIVE_SHARE_ITEMS = 10;
 const MAX_NATIVE_SHARE_BYTES = 150 * 1024 * 1024;
 
+function MovePicker({ variant, close }: { variant: 'sheet' | 'popover'; close: () => void }) {
+  const catalog = useCatalog();
+  const nav = useNavigation();
+  const sel = useSelectionActions();
+  const { batchBusy } = useSelection();
+  const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
+  const defaultCreateLib = useMemo(
+    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? null,
+    [catalog.folderTrees],
+  );
+  const recentFolders = useMemo(
+    () => resolveRecentFolders(loadRecentFolderKeys(), flatFolders),
+    [flatFolders],
+  );
+
+  return (
+    <FolderTargetPickerContent
+      variant={variant}
+      flatFolders={flatFolders}
+      recentFolders={recentFolders}
+      canCreate={Boolean(defaultCreateLib)}
+      createPlaceholder="新建目录，如 旅行/京都"
+      createLabel="新建"
+      onSelectFolder={async (libId, fp, mode) => {
+        if (batchBusy) return;
+        close();
+        await sel.moveSelectionToFolder(libId, fp, mode);
+      }}
+      onCreateFolderAndMove={defaultCreateLib ? async (name, mode) => {
+        if (batchBusy) return;
+        close();
+        await sel.createFolderAndMoveSelection(
+          nav.activeFolder?.libraryId ?? defaultCreateLib.libraryId,
+          nav.activeFolder?.folderPath ?? '',
+          name,
+          mode,
+        );
+      } : undefined}
+    />
+  );
+}
+
+const tools = [['move', '移目录', FolderInput], ['tag', '标签', Tag], ['rate', '评分', Star]] as const;
+
+function DesktopPickers({ button }: { button: string }) {
+  const catalog = useCatalog();
+  const sel = useSelectionActions();
+  const { batchBusy } = useSelection();
+  const [active, setActive] = useState<typeof tools[number][0] | null>(null);
+  const host = React.useRef<HTMLDivElement>(null);
+  const close = () => setActive(null);
+  const dialog = useModalFocus(active !== null, close);
+  useEffect(() => {
+    if (!active) return;
+    const wide = window.matchMedia('(min-width: 80rem)');
+    const outside = (event: PointerEvent) => {
+      if (!host.current?.contains(event.target as Node)) close();
+    };
+    document.addEventListener('pointerdown', outside);
+    wide.addEventListener('change', close);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      wide.removeEventListener('change', close);
+    };
+  }, [active]);
+  return <div ref={host} className="hidden xl:flex relative items-center">
+    {tools.map(([id, label, Icon]) => <button key={id} type="button" className={button} disabled={batchBusy}
+      aria-haspopup="dialog" aria-expanded={active === id}
+      onClick={() => setActive(active === id ? null : id)}><Icon />{label}</button>)}
+    {active && <div role="dialog" ref={dialog} tabIndex={-1} aria-label={tools.find(([id]) => id === active)?.[1]}
+      className="absolute top-full left-1/2 -translate-x-1/2 mt-2 z-40 w-80 max-h-[min(65dvh,30rem)] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-3 text-sm">
+      {active === 'move' && <MovePicker variant="popover" close={close} />}
+      {active === 'rate' && <RatingPicker variant="popover" onSelectRating={rating => { close(); void sel.handleBatchAction('rate', { rating }); }} />}
+      {active === 'tag' && <TagPickerContent variant="popover" tags={catalog.tags} onApplyTag={(action, tagPath) => { close(); void sel.handleBatchAction(action, { tagPath }); }} />}
+    </div>}
+  </div>;
+}
+
 // The same actions and permission checks drive the desktop header and the
 // mobile bottom bar. Pickers live outside the sticky header for viewport sizing.
-export const SelectionActions: React.FC = () => {
+export const SelectionActions: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
   const nav = useNavigation();
   const ov = useOverlay();
   const sel = useSelectionActions();
@@ -39,6 +117,7 @@ export const SelectionActions: React.FC = () => {
     <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction(favorite)} className={button}>
       {favorite === 'unfavorite' ? <HeartOff /> : <Heart />}<span>{favorite === 'unfavorite' ? '取消收藏' : '收藏'}</span>
     </button>
+    {desktop && <DesktopPickers button={button} />}
     {canCompare && <button type="button" disabled={batchBusy} onClick={ov.openCompareSelection} title="并排对比 2–4 张照片" className={button}>
       <Columns2 /><span>对比</span>
     </button>}
@@ -98,17 +177,6 @@ export const MobileSelectionBar: React.FC = () => {
   const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(Boolean(sheet && !batchBusy), () => setSheet(null));
   const canNativeShare = useMemo(() => supportsWebFileShare(), []) && !nav.isViewingLockedFolder;
   const sheetModalRef = useModalFocus(Boolean(sheet), () => { if (!batchBusy) setSheet(null); });
-
-  const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
-  const defaultCreateLib = useMemo(
-    () => catalog.folderTrees.find((t) => !t.isLocked || t.isUnlocked) ?? null,
-    [catalog.folderTrees],
-  );
-  const recentFolders = useMemo(
-    () => resolveRecentFolders(loadRecentFolderKeys(), flatFolders),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [flatFolders, sheet],
-  );
 
   useEffect(() => {
     if (selectedCount <= 0 && sheet !== null) setSheet(null);
@@ -232,31 +300,7 @@ export const MobileSelectionBar: React.FC = () => {
 
             <div className="overflow-y-auto p-4 space-y-4 text-xs">
               {sheet === 'album' && <CollectionPicker close={() => setSheet(null)} />}
-              {sheet === 'move' && (
-                <FolderTargetPickerContent
-                  variant="sheet"
-                  flatFolders={flatFolders}
-                  recentFolders={recentFolders}
-                  canCreate={Boolean(defaultCreateLib)}
-                  createPlaceholder="新建目录，如 旅行/京都"
-                  createLabel="新建"
-                  onSelectFolder={async (libId, fp, mode) => {
-                    if (batchBusy) return;
-                    setSheet(null);
-                    await sel.moveSelectionToFolder(libId, fp, mode);
-                  }}
-                  onCreateFolderAndMove={defaultCreateLib ? async (name, mode) => {
-                    if (batchBusy) return;
-                    setSheet(null);
-                    await sel.createFolderAndMoveSelection(
-                      nav.activeFolder?.libraryId ?? defaultCreateLib.libraryId,
-                      nav.activeFolder?.folderPath ?? '',
-                      name,
-                      mode,
-                    );
-                  } : undefined}
-                />
-              )}
+              {sheet === 'move' && <MovePicker variant="sheet" close={() => setSheet(null)} />}
 
               {sheet === 'organize' && (
                 <>

@@ -19,6 +19,7 @@ export const TrashView: React.FC<{
   selectedIds: Set<number>;
   selectionModeOverride?: boolean;
   keyboardSelectionEnabled?: boolean;
+  onSelectionKey?: (key: string, items: MediaItem[], run: MediaItem[]) => void;
   onToggleSelect: (id: number, shiftKey: boolean, orderedIds: number[]) => void;
   onSelectMultiple: (ids: number[], selected: boolean) => void;
   onReplaceSelection?: (ids: Set<number>) => void;
@@ -38,7 +39,7 @@ export const TrashView: React.FC<{
   isAdmin?: boolean;
 }> = ({
   stats, baseFilter, density, reloadToken, inlineMutation, selectedIds, selectionModeOverride = false,
-  keyboardSelectionEnabled = true, onToggleSelect, onSelectMultiple, onReplaceSelection,
+  keyboardSelectionEnabled = true, onSelectionKey, onToggleSelect, onSelectMultiple, onReplaceSelection,
   onClearSelection, onLoadedItemsChange, onOrderedIdsChange, onOpenLightbox, onBucketsLoaded,
   onContextMenuTile, onTotalCountChange, onRestoreAll, onPurgeConfirm, onTrashChanged,
   purgeTarget, onSetPurgeTarget, userRole = 'admin', isAdmin: isAdminProp,
@@ -62,7 +63,7 @@ export const TrashView: React.FC<{
       <VirtualTimeline
         filter={{ ...baseFilter, trashedOnly: true }} density={density} reloadToken={reloadToken}
         inlineMutation={inlineMutation} selectedIds={selectedIds} selectionModeOverride={selectionModeOverride}
-        keyboardSelectionEnabled={keyboardSelectionEnabled && purgeTarget === null}
+        onSelectionKey={onSelectionKey} keyboardSelectionEnabled={keyboardSelectionEnabled && purgeTarget === null}
         onToggleSelect={onToggleSelect} onSelectMultiple={onSelectMultiple} onReplaceSelection={onReplaceSelection}
         onClearSelection={onClearSelection} onLoadedItemsChange={onLoadedItemsChange} onOrderedIdsChange={onOrderedIdsChange}
         onOpenLightbox={onOpenLightbox} onBucketsLoaded={onBucketsLoaded}

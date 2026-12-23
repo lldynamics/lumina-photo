@@ -38,12 +38,36 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    const previous = document.activeElement;
+    const menu = menuRef.current!;
+    (menu.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? menu).focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement && (document.activeElement === document.body || menu.contains(document.activeElement))) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [x, y]);
+
+  useEffect(() => {
     const handleMouseDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         onClose();
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Tab') { onClose(); return; }
+      if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+        const controls = Array.from(menuRef.current!.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'));
+        if (!controls.length) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const i = controls.indexOf(document.activeElement as HTMLElement);
+        const next = e.key === 'Home' ? 0 : e.key === 'End' ? controls.length - 1
+          : (i + (e.key === 'ArrowDown' ? 1 : -1) + controls.length) % controls.length;
+        controls[next].focus({ preventScroll: true });
+        controls[next].scrollIntoView({ block: 'nearest' });
+        return;
+      }
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -70,7 +94,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   return (
     <div
-      ref={menuRef}
+      ref={menuRef} role="menu" tabIndex={-1} aria-label={header || "照片操作"}
       onContextMenu={(e) => e.preventDefault()}
       style={{
         // Percentages in translate refer to the menu itself, even after it wraps.
@@ -91,7 +115,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         if (entry.type === 'divider') {
           return (
             <div
-              key={`div-${idx}`}
+              role="separator" key={`div-${idx}`}
               className="my-1 border-t border-zinc-100 dark:border-zinc-800"
             />
           );
@@ -103,7 +127,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           <button
             key={`${entry.label}-${idx}`}
             type="button"
-            disabled={entry.disabled}
+            role="menuitem" tabIndex={-1} disabled={entry.disabled}
             onClick={() => {
               onClose();
               entry.onClick();

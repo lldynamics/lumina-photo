@@ -222,7 +222,7 @@ export function buildContextMenuView(args: BuildContextMenuArgs): { header: stri
           <div className="flex items-center gap-0.5">
             {[1, 2, 3, 4, 5].map((star) => (
               <button
-                key={star} type="button" title={`${star} 星`} className="p-0.5 hover:scale-110 transition-transform"
+                key={star} type="button" role="menuitem" tabIndex={-1} aria-label={`评分 ${star} 星`} title={`${star} 星`} className="p-0.5 hover:scale-110 transition-transform"
                 onClick={() => { args.onCloseMenu(); void args.onRunBatch(targetIds, 'rate', { rating: !isMulti && item.rating === star ? 0 : star }); }}
               >
                 <Star className={`w-3.5 h-3.5 ${!isMulti && star <= item.rating ? 'text-amber-400 fill-amber-400' : 'text-zinc-400'}`} />
