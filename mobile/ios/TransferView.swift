@@ -185,7 +185,24 @@ struct QRScannerView: UIViewControllerRepresentable {
 
 struct QRPairingSheet: View {
     @Environment(\.dismiss) private var dismiss
+    var onGallery: (String) -> Void
     var onPaired: (PairingPayload) -> Void
+    @State private var showHTTPS = false
+    @State private var scannerID = UUID()
+
+    private func scan(_ code: String) {
+        guard pendingPair == nil else { return }
+        feedback = ""
+        showHTTPS = code.lowercased().contains("http:") || code.lowercased().contains("http%3a")
+        if let payload = parsePairingString(code) {
+            pendingPair = payload
+        } else if !showHTTPS, let origin = GallerySession.parseScannedOrigin(code) {
+            onGallery(origin)
+            dismiss()
+        } else {
+            feedback = "请使用 Lumina 相册地址或有效的备份配对码。"
+        }
+    }
     @State private var pendingPair: PairingPayload?
     @State private var feedback = ""
 
@@ -195,15 +212,13 @@ struct QRPairingSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            ScrollView {
+              VStack(spacing: 16) {
+                Text("用 Lumina 相册浏览照片或备份原件。扫码后会自动识别相册地址或接收端配对码，两项授权相互独立。")
+                    .font(.callout).padding(.horizontal)
                 if cameraAvailable {
-                    QRScannerView { code in
-                        if let payload = parsePairingString(code) {
-                            if pendingPair == nil { pendingPair = payload }
-                        } else {
-                            feedback = "二维码格式无效，请扫描 Lumina 上传助手配对码。"
-                        }
-                    }
+                    QRScannerView(onFound: scan)
+                    .id(scannerID)
                     .frame(maxWidth: .infinity, maxHeight: 360)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                     .padding(.horizontal)
@@ -216,26 +231,26 @@ struct QRPairingSheet: View {
                 }
 
                 Button {
-                    if let text = UIPasteboard.general.string, let payload = parsePairingString(text) {
-                        pendingPair = payload
-                    } else {
-                        feedback = "剪贴板中未找到有效的 HTTPS 配对链接或 JSON。"
-                    }
+                    scan(UIPasteboard.general.string ?? "")
                 } label: {
-                    Label("从剪贴板导入配对信息", systemImage: "doc.on.clipboard")
+                    Label("从剪贴板导入地址或配对码", systemImage: "doc.on.clipboard")
                 }
                 .galleryPrimaryAction()
 
                 if !feedback.isEmpty {
                     Text(feedback).font(.footnote).foregroundStyle(.red).padding(.horizontal)
                 }
-                Spacer()
+                if showHTTPS { HTTPSHelp().padding(.horizontal) }
+                if cameraAvailable && !feedback.isEmpty {
+                    Button("重新扫码") { feedback = ""; showHTTPS = false; scannerID = UUID() }
+                }
+              }
             }
             .padding(.top)
-            .navigationTitle("扫码 / 剪贴板配对")
+            .navigationTitle("连接 NAS")
             .alert("确认连接这台接收器？", isPresented: Binding(get: { pendingPair != nil }, set: { if !$0 { pendingPair = nil } }), presenting: pendingPair) { payload in
                 Button("连接") { onPaired(payload); dismiss() }
-                Button("取消", role: .cancel) { pendingPair = nil }
+                Button("取消", role: .cancel) { pendingPair = nil; scannerID = UUID() }
             } message: { payload in Text("请核对接收照片的服务器地址。\n" + payload.endpoint) }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -343,6 +358,9 @@ struct BackupStatusGrid: View {
 struct TransferView: View {
     var reviewIDs: Set<String>? = nil
     var startAt: TransferTab?
+    var confirmedPair: PairingPayload?
+    @State private var appliedPair = false
+    @State private var scannedOrigin = ""
     var followUpIDs = Set<String>()
     @State private var routed = false
     @Environment(\.dismiss) private var dismissReview
@@ -495,6 +513,10 @@ struct TransferView: View {
                 do { token = try CredentialStore.readToken(); editToken = token }
                 catch { manager.diagnostics = "无法读取钥匙串，请解锁设备后重试。"; return }
             }
+            if !appliedPair, let confirmedPair {
+                appliedPair = true
+                connect(confirmedPair)
+            }
             if manager.rules.automatic.enabled {
                 let plan = manager.rules.automatic
                 exclusions = plan
@@ -529,17 +551,13 @@ struct TransferView: View {
         .onChange(of: work.selectedAlbumIDs) { _, _ in work.preflight = nil }
         .onChange(of: selection) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
         .onChange(of: exclusions) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
-        .sheet(item: $sheet) { item in
+        .sheet(item: $sheet, onDismiss: {
+            if !scannedOrigin.isEmpty { navigate(.home); nasLogin = true }
+        }) { item in
             switch item {
             case .albums: AlbumPickerSheet(work: work)
             case .pairing:
-                QRPairingSheet { payload in
-                    editURL = payload.endpoint
-                    editToken = payload.token
-                    editWeb = payload.gallery ?? ""
-                    navigate(.home)
-                    saveConnection()
-                }
+                QRPairingSheet(onGallery: { scannedOrigin = $0 }, onPaired: connect)
             }
         }
     }
@@ -569,6 +587,14 @@ struct TransferView: View {
         connectionSaveIssue = nil
         connectionExpanded = true
         work.serverStatus = nil; work.statusError = nil
+    }
+
+    private func connect(_ payload: PairingPayload) {
+        editURL = payload.endpoint
+        editToken = payload.token
+        editWeb = payload.gallery ?? ""
+        navigate(.home)
+        saveConnection()
     }
 
     private func saveConnection() {
@@ -918,19 +944,7 @@ struct TransferView: View {
                             .disabled(busy)
                         }
                     } else {
-                        BackupStatusGrid(counts: BackupCounts(queue: work.queue, results: work.results)) { state in
-                            queueLimit = 60
-                            queueFilter = state
-                            navigate(.queue)
-                        } showReceipts: { stage in
-                            minSize = 0
-                            shotYear = 0
-                            videosOnly = false
-                            receiptFilter = .forStage(stage)
-                            navigate(.receipts)
-                        }
-                        Text("队列和已载入的回执分别统计，同一原件重试时可能同时出现在两处。独立备份仍需在清理前复核。")
-                            .font(.caption).foregroundStyle(.secondary)
+                        backupPipeline
                         if work.running && work.progressTotal > 0 {
                             ProgressView(value: Double(work.progressDone), total: Double(work.progressTotal)) {
                                 Text("已处理 \(work.progressDone) / \(work.progressTotal) 项").monospacedDigit()
@@ -1006,7 +1020,7 @@ struct TransferView: View {
             if !work.history.isEmpty { DisclosureGroup("最近任务") { recentHistory } }
         }
         .galleryOLEDBackground()
-        .navigationDestination(isPresented: $nasLogin) { NASManager().environment(GalleryStore.shared) }
+        .navigationDestination(isPresented: $nasLogin) { NASManager(suggestedAddress: scannedOrigin).environment(GalleryStore.shared).onDisappear { scannedOrigin = "" } }
         .refreshable {
             manager.foreground()
             if !busy && !endpoint.isEmpty { await work.testConnection(endpoint: endpoint, token: token) }
@@ -1197,6 +1211,9 @@ struct TransferView: View {
                         } label: {
                             HStack { Text(key); Spacer(); if key == endpoint { Image(systemName: "checkmark") } }
                         }
+                    }
+                    if [editURL, editWeb].contains(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("http:") }) {
+                        HTTPSHelp()
                     }
                     TextField("接收端 HTTPS 地址", text: $editURL)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
@@ -1640,11 +1657,49 @@ struct TransferView: View {
         .disabled(busy)
     }
 
+    private var backupPipeline: some View {
+        let counts = BackupCounts(queue: work.queue, results: work.results)
+        let queue = counts.tasks, records = counts.receipts
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("上传 → 入库 → 独立双备份", systemImage: "externaldrive.badge.checkmark").font(.headline)
+            LabeledContent("上传", value: "等待 \(queue[.waiting, default: 0]) · 进行中 \(queue[.active, default: 0])")
+            LabeledContent("入库", value: "等待 \(records[.ingest, default: 0])")
+            LabeledContent("独立双备份", value: "待完成 \(records[.pendingBackup, default: 0]) · 已核验 \(records[.verified, default: 0])")
+            if queue[.failed] != nil || queue[.paused] != nil {
+                Button("上传失败 \(queue[.failed, default: 0]) · 暂停 \(queue[.paused, default: 0])") {
+                    queueFilter = .all
+                    navigate(.queue)
+                }.tint(.orange)
+            }
+            Button("入库或核验失败 \(records[.ingestFailed, default: 0]) · 待核验 \(records[.unconfirmed, default: 0]) ›") {
+                navigate(.receipts)
+            }.tint(records[.ingestFailed] == nil ? Color.accentColor : .orange)
+            Text("按当前队列和已载入回执分别统计。移除本机原件前仍需复核。").font(.caption).foregroundStyle(.secondary)
+        }.font(.subheadline).buttonStyle(.borderless)
+    }
+
     private var receiptPage: some View {
         let verifiedReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .verified }
         let pendingBackupReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .pendingBackup }
         let capacityColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
         return List {
+            if reviewIDs == nil {
+                Section("按队列与回执筛选") {
+                    BackupStatusGrid(counts: BackupCounts(queue: work.queue, results: work.results)) { state in
+                        queueLimit = 60
+                        queueFilter = state
+                        navigate(.queue)
+                    } showReceipts: { stage in
+                        minSize = 0
+                        shotYear = 0
+                        videosOnly = false
+                        receiptFilter = .forStage(stage)
+                        navigate(.receipts)
+                    }
+                    Text("队列和已载入的回执分别统计，同一原件重试时可能同时出现在两处。独立备份仍需在清理前复核。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if let reviewIDs {
                 Section("智能整理 · 待复核 \(reviewIDs.count) 项") {
                     Button("读取并核验这些照片的回执", systemImage: "checkmark.shield") {

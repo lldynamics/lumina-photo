@@ -1103,7 +1103,7 @@ private struct AccountHome: View {
                 }
                 if let message = store.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             } header: { Text("NAS 相册") } footer: {
-                Text(store.api == nil ? "使用网页相册的地址和口令。上传接收端请在「照片备份」中单独配对。" :
+                Text(store.api == nil ? "「连接 NAS」可识别相册地址和备份配对码。浏览和备份分别授权。" :
                      "开启后在本机保留已加载的列表和看过的缩略图，离线时可能显示上次的内容。关闭会清除离线预览。")
             }
             Section("日常管理") {

@@ -99,43 +99,14 @@ final class LANPhotoBrowser {
     }
 }
 
-private struct NASQRScanSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let onFound: (String) -> Void
-    @State private var feedback = ""
-
-    private var cameraAvailable: Bool {
-        AVCaptureDevice.default(for: .video) != nil
-    }
-
+struct HTTPSHelp: View {
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                if cameraAvailable {
-                    QRScannerView { code in
-                        if let origin = GallerySession.parseScannedOrigin(code) {
-                            onFound(origin)
-                            dismiss()
-                        } else {
-                            feedback = "未识别到有效的 HTTPS 相册地址，请扫描 Lumina 网页端局域网访问或配对二维码。"
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: 360)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .padding(.horizontal)
-                } else {
-                    ContentUnavailableView("当前设备无可用相机", systemImage: "qrcode.viewfinder",
-                        description: Text("请手动输入 HTTPS 地址，或从局域网发现列表选择。"))
-                }
-                Text(feedback.isEmpty ? "对准网页相册「局域网访问」或「手机备份配对」二维码即可自动填入地址。" : feedback)
-                    .font(.footnote).foregroundStyle(feedback.isEmpty ? Color.secondary : Color.orange)
-                    .multilineTextAlignment(.center).padding(.horizontal)
-                Spacer()
-            }
-            .padding(.top)
-            .navigationTitle("扫码填入 NAS 地址").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-        }
+        VStack(alignment: .leading, spacing: 6) {
+            Label("连接需要 HTTPS", systemImage: "lock.shield").font(.headline)
+            Text("1. 让手机和 NAS 加入同一 Tailscale 网络，为相册或接收端配置 HTTPS。")
+            Text("2. 若使用自建证书，先向管理员核对根证书指纹。安装后在「设置 → 通用 → 关于本机 → 证书信任设置」中仅信任已核实的根证书。")
+            Text("3. 用 Safari 打开与证书匹配的 HTTPS 域名，确认没有证书警告后重新扫码或输入地址。")
+        }.font(.footnote).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -149,6 +120,13 @@ struct NetworkSettingsButton: View {
 }
 
 struct NASManager: View {
+    var suggestedAddress = ""
+    private struct Receiver: Identifiable {
+        let id = UUID()
+        let payload: PairingPayload
+    }
+    @State private var receiverToPair: Receiver?
+    @State private var scanned: PairingPayload?
     @Environment(GalleryStore.self) private var store
     @State private var address = ""
     @State private var username = ""
@@ -167,8 +145,13 @@ struct NASManager: View {
                 if let api = store.api { currentAddress = api.session.origin.absoluteString }
                 proxy.scrollTo("nas.summary", anchor: .top)
             }
-            .sheet(isPresented: $scanningQR) {
-                NASQRScanSheet { origin in address = origin }
+            .sheet(isPresented: $scanningQR, onDismiss: {
+                if let scanned { receiverToPair = Receiver(payload: scanned); self.scanned = nil }
+            }) {
+                QRPairingSheet(onGallery: { address = $0; passcode = "" }, onPaired: { scanned = $0 })
+            }
+            .sheet(item: $receiverToPair) { receiver in
+                TransferView(startAt: .home, confirmedPair: receiver.payload)
             }
             .navigationDestination(isPresented: $openControlCenter) {
                 NASControlCenterView()
@@ -219,13 +202,14 @@ struct NASManager: View {
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button { scanningQR = true } label: {
                         Image(systemName: "qrcode.viewfinder").font(.title3)
-                    }.buttonStyle(.borderless).accessibilityLabel("扫码填入地址")
+                    }.buttonStyle(.borderless).accessibilityLabel("扫码连接相册或备份接收端")
                 }
                 if address.isEmpty, let receiverOrigin = GallerySession.parseScannedOrigin(receiver) {
                     Button("使用已配对主机：\(receiverOrigin)", systemImage: "arrow.turn.down.right") {
                         address = receiverOrigin
                     }.font(.footnote)
                 }
+                if address.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("http:") { HTTPSHelp() }
                 TextField("相册账号", text: $username)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.username)
                 SecureField("相册密码", text: $passcode).textContentType(.password)
@@ -247,8 +231,8 @@ struct NASManager: View {
                 Text("支持手动输入 HTTPS 地址、扫描网页端二维码，或从上方局域网自动发现列表点选。切换相册不会变更「备份」中配对的接收端。")
             }
         }
-        .navigationTitle("NAS 管理")
-        .onAppear { if store.api == nil && address.isEmpty { address = currentAddress } }
+        .navigationTitle("连接 NAS")
+        .onAppear { if address.isEmpty { address = suggestedAddress.isEmpty && store.api == nil ? currentAddress : suggestedAddress } }
         .alert("切换浏览的图库？",
             isPresented: Binding(get: { changing != nil }, set: { if !$0 { changing = nil } }),
             presenting: changing) { session in
