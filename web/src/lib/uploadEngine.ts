@@ -413,6 +413,7 @@ export interface RunUploadQueueParams {
   tagPaths?: readonly string[];
   autoIndexAi?: boolean;
   signal: AbortSignal;
+  persistReceipts?: boolean;
   cleanupServerSessionsOnAbort?: boolean;
   shouldCleanupServerSessions?: () => boolean;
   onProgress: (state: UploadProgressState) => void;
@@ -975,7 +976,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           tagPaths,
           group.map((file, i) => [sourceKey(file), file.size, file.lastModified, manifests[i].fingerprint]),
         ]);
-        const previous = loadUploadReceipt(receiptKey);
+        const previous = params.persistReceipts === false ? null : loadUploadReceipt(receiptKey);
         const forget = () => removeUploadReceipt(receiptKey);
         const completeOpts = { albumId, tagPaths, autoIndexAi, holdNameConflicts };
 
@@ -1113,7 +1114,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
 
         signal.throwIfAborted();
         params.onChunkTask?.(null);
-        saveUploadReceipt(receiptKey, { sessions: unitSessions, operationId });
+        if (params.persistReceipts !== false && !signal.aborted) saveUploadReceipt(receiptKey, { sessions: unitSessions, operationId });
         emitProgress(
           {
             percent: uploadPct(completedBytesBefore),

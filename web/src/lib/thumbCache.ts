@@ -542,6 +542,7 @@ export class SmallThumbCache {
                 write();
               }
             }
+            return undefined;
           })
           .catch(() => {
             // On transient network error (non-abort), fall back temporarily to direct single-image loading

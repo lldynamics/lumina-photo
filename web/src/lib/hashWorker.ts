@@ -102,6 +102,7 @@ async function quickAndFullHash(file: Blob, id: number): Promise<{ quickHash: st
 }
 
 async function chunkManifest(file: Blob, chunkSize: number, id: number): Promise<{ chunkHashes: string[]; fingerprint: string }> {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new RangeError('分片大小无效');
   const chunkHashes: string[] = [];
   const identity = sha256.create();
   let lastReport = 0;

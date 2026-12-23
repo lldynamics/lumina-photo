@@ -16,6 +16,7 @@ import {
   type UploadProgressState,
   type UploadRunOutcome,
 } from '../lib/uploadEngine';
+import { hasUnlockedFolders } from '../lib/folderTree';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
 
@@ -98,7 +99,8 @@ function useUploadQueueController() {
   const initialPrefs = useMemo(() => loadUploadPrefs(), []);
 
   const scope = catalog.authScope;
-  const [checkpoint, setCheckpoint] = useState(() => readUploadCheckpoint(scope));
+  const privateSession = React.useMemo(() => hasUnlockedFolders(catalog.folderTrees), [catalog.folderTrees]);
+  const [checkpoint, setCheckpoint] = useState(() => privateSession ? null : readUploadCheckpoint(scope));
   const [checkpointError, setCheckpointError] = useState(false);
   const [heldFiles, setHeldFiles] = useState<Set<File>>(new Set());
   const [holdNameConflicts, setHoldNameConflicts] = useState(false);
@@ -278,13 +280,13 @@ function useUploadQueueController() {
   // Once a task has started or been restored, edits made while paused or after
   // partial failure must also be reflected in the next reload.
   useEffect(() => {
-    if (uploading || uploadAbortRef.current || restorableScope.current !== scope || !lastTarget || !pendingFiles.length) return;
+    if (privateSession || uploading || uploadAbortRef.current || restorableScope.current !== scope || !lastTarget || !pendingFiles.length) return;
     const settings = {
       target: parseFolderKey(chosenTargetKey) ?? lastTarget, structureMode, skipDuplicates,
       autoIndexAi, holdNameConflicts, albumId: assignAlbumId, tagPaths: assignTagPaths,
     };
     setCheckpointError(!saveUploadCheckpoint(scope, settings, pendingFiles, undefined, heldFiles));
-  }, [scope, uploading, lastTarget, chosenTargetKey, pendingFiles, heldFiles, structureMode,
+  }, [scope, privateSession, uploading, lastTarget, chosenTargetKey, pendingFiles, heldFiles, structureMode,
     skipDuplicates, autoIndexAi, holdNameConflicts, assignAlbumId, assignTagPaths]);
 
   const unmountedRef = useRef(false);
@@ -356,7 +358,7 @@ function useUploadQueueController() {
   }, [checkpoint, discardRecovery]);
 
   const restoreSelection = useCallback(() => {
-    const saved = readUploadCheckpoint(scope);
+    const saved = privateSession ? null : readUploadCheckpoint(scope);
     if (!saved || uploadAbortRef.current) return;
     const match = matchUploadCheckpoint(saved, pendingFilesRef.current);
     if (match.ambiguous) {
@@ -386,7 +388,7 @@ function useUploadQueueController() {
     setCheckpoint(null);
     const hint = saved.skipDuplicates ? '继续时会重新查重并校验分片' : '此任务已关闭查重，如上次传输结果不明确，建议开启查重后继续';
     setSelectionHint(`已匹配 ${match.files.length} 个待传文件，略过 ${match.unrelated} 个无关文件。请核对目标和原文件，${hint}。`);
-  }, [scope]);
+  }, [scope, privateSession]);
 
   const manageFile = useCallback((file: File, action: 'remove' | 'hold' | 'first') => {
     const queued = !!uploadAbortRef.current;
@@ -454,7 +456,7 @@ function useUploadQueueController() {
     const persist = () => {
       if (uploadAbortRef.current !== controller) return;
       const files = [...outstanding, ...queuedFilesRef.current];
-      setCheckpointError(!saveUploadCheckpoint(scope, settings, files, undefined, runHeld));
+      if (!privateSession) setCheckpointError(!saveUploadCheckpoint(scope, settings, files, undefined, runHeld));
       lastSaved = Date.now();
     };
     persistActive.current = persist;
@@ -503,6 +505,7 @@ function useUploadQueueController() {
         const { runUploadQueue } = await import('../lib/uploadEngine');
         controller.signal.throwIfAborted();
         const outcome = await runUploadQueue({
+          persistReceipts: !privateSession,
           files: activeFiles,
           initialSkippedUnsupported: activeSkipped,
           libraryId: target.libraryId,
@@ -614,7 +617,7 @@ function useUploadQueueController() {
         setUploading(false);
       }
     }
-  }, [scope, heldFiles, selecting, discardRecovery]);
+  }, [scope, privateSession, heldFiles, selecting, discardRecovery]);
 
   const startUpload = useCallback(async (target: ActiveFolderSelection) => {
     await executeUpload(pendingFilesRef.current, target, {

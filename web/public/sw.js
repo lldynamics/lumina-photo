@@ -2,12 +2,14 @@ const CACHE_NAME = 'lumina-shell-v6';
 const SHARE_TARGET_CACHE = 'lumina-share-target-v1';
 const MAX_SHARE_BYTES = 512 * 1024 ** 2;
 const MAX_SHARE_FILES = 100;
+// One bounded parser and at most three 512 MiB handoffs, including the active one.
+let receivingShare = false;
 const MAX_ASSET_CACHE_ENTRIES = 80;
 
 function expiredShare(name) {
   if (!name.startsWith(SHARE_TARGET_CACHE + '-')) return false;
   const match = /^(\d{13})-[a-f0-9-]{36}$/.exec(name.slice(SHARE_TARGET_CACHE.length + 1));
-  return match && Date.now() - Number(match[1]) > 24 * 3600_000;
+  return match && Date.now() - Number(match[1]) > 3600_000;
 }
 
 function isHtml(response) {
@@ -72,23 +74,45 @@ self.addEventListener('fetch', (event) => {
       event.respondWith(
         (async () => {
           const launch = `${self.location.origin}/?action=share-target&handoff=`;
-          let cacheName;
+          if (receivingShare) return new Response(null, { status: 429 });
+          receivingShare = true;
+          let cacheName, tooLarge = false;
           try {
             const origin = req.headers?.get('origin');
-            if (origin && origin !== 'null' && origin !== self.location.origin) return new Response(null, { status: 403 });
+            if (origin && origin !== self.location.origin) return new Response(null, { status: 403 });
             const limit = MAX_SHARE_BYTES + 1024 ** 2;
             if (Number(req.headers?.get('content-length')) > limit) return new Response(null, { status: 413 });
             // Bound parsing even when the sender did not supply Content-Length.
-            let body = req;
-            if (req.body && typeof TransformStream !== 'undefined') {
-              let received = 0;
+            if (!req.body) return new Response(null, { status: 400 });
+            const expired = (await caches.keys()).filter(expiredShare);
+            await Promise.allSettled(expired.map(name => caches.delete(name)));
+            const waiting = (await caches.keys()).filter(name => name.startsWith(SHARE_TARGET_CACHE + '-'));
+            if (waiting.length >= 3) return new Response(null, { status: 429 });
+            let received = 0;
+            const check = chunk => {
+              received += chunk.byteLength;
+              if (received > limit) { tooLarge = true; throw new Error('Share too large'); }
+            };
+            let body;
+            if (typeof TransformStream !== 'undefined') {
               body = new Response(req.body.pipeThrough(new TransformStream({
-                transform(chunk, controller) {
-                  received += chunk.byteLength;
-                  if (received > limit) throw new Error('Share too large');
-                  controller.enqueue(chunk);
-                },
+                transform(chunk, controller) { check(chunk); controller.enqueue(chunk); },
               })), { headers: req.headers });
+            } else {
+              const reader = req.body.getReader();
+              const parts = [];
+              try {
+                for (;;) {
+                  const {done, value} = await reader.read();
+                  if (done) break;
+                  check(value);
+                  parts.push(value);
+                }
+              } finally { if (tooLarge) await reader.cancel().catch(() => {}); }
+              const bytes = new Uint8Array(received);
+              let offset = 0;
+              for (const part of parts) { bytes.set(part, offset); offset += part.byteLength; }
+              body = new Response(bytes, {headers:req.headers});
             }
             const formData = await body.formData();
             const shared = formData
@@ -102,8 +126,6 @@ self.addEventListener('fetch', (event) => {
             // when another share arrives. Never replace another batch.
             const handoff = `${Date.now()}-${crypto.randomUUID()}`;
             cacheName = SHARE_TARGET_CACHE + '-' + handoff;
-            const expired = (await caches.keys()).filter(expiredShare);
-            await Promise.allSettled(expired.map(name => caches.delete(name)));
             const cache = await caches.open(cacheName);
             const manifest = [];
             for (let i = 0; i < shared.length; i++) {
@@ -126,8 +148,9 @@ self.addEventListener('fetch', (event) => {
           } catch {
             // Storage can be unavailable altogether, including during cleanup.
             try { if (cacheName) await caches.delete(cacheName); } catch { /* best effort */ }
+            if (tooLarge) return new Response(null, { status: 413 });
             return Response.redirect(launch + 'failed', 303);
-          }
+          } finally { receivingShare = false; }
         })(),
       );
       return;

@@ -155,14 +155,11 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
 
     const onFetch = listeners.get('fetch')!;
     const sharedFile = new File(['hello-jpg'], 'shared.jpg', { type: 'image/jpeg', lastModified: 42 });
-    const fakeFormData = { getAll: (name: string) => (name === 'media' ? [sharedFile] : []) };
+    const form = new FormData();
+    form.append('media', sharedFile);
     const resPromise = Promise.withResolvers<Response>();
     onFetch({
-      request: {
-        method: 'POST',
-        url: `${origin}/?action=share-target`,
-        formData: async () => fakeFormData,
-      },
+      request: new Request(origin + '/?action=share-target', { method: 'POST', body: form }),
       respondWith: resPromise.resolve,
     });
     const redirectRes = await resPromise.promise;

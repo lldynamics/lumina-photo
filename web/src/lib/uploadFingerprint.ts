@@ -15,6 +15,7 @@ export async function fingerprintUpload(
   signal?: AbortSignal,
   onProgress?: (doneBytes: number, totalBytes: number) => void,
 ) {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new RangeError('分片大小无效');
   const chunkHashes: string[] = [];
   const identity = sha256.create();
   let lastReport = 0;
@@ -125,6 +126,7 @@ export async function computeClientQuickAndFullHash(
 // --- Optional Web Worker pool (runs large hashes off the UI main thread in browsers) ---
 
 interface PendingJob {
+  worker: Worker;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   onProgress?: (doneBytes: number, totalBytes: number) => void;
@@ -139,24 +141,30 @@ class HashWorkerPool {
   private workers: Array<{ worker: Worker; active: number }> = [];
   private jobs = new Map<number, PendingJob>();
   private nextId = 1;
-  private disabled = false;
+  private failures = 0;
+  private retryAfter = 0;
   private readonly maxWorkers = 2;
 
-  private disable(): void {
-    this.disabled = true;
-    for (const { worker } of this.workers.splice(0)) {
-      try { worker.terminate(); } catch { /* already closed */ }
+  private failed(worker?: Worker): void {
+    if (worker) {
+      const index = this.workers.findIndex(slot => slot.worker === worker);
+      if (index < 0) return;
+      this.workers.splice(index, 1);
+      worker.terminate();
+      for (const [id, job] of this.jobs) {
+        if (job.worker !== worker) continue;
+        this.jobs.delete(id);
+        job.cleanupAbort?.();
+        job.reject(new Error('WORKER_UNAVAILABLE'));
+      }
     }
-    for (const job of this.jobs.values()) {
-      job.cleanupAbort?.();
-      job.reject(new Error('WORKER_UNAVAILABLE'));
-    }
-    this.jobs.clear();
+    if (++this.failures >= 3) this.retryAfter = Date.now() + 30_000;
   }
 
   private ensureWorker(): { worker: Worker; active: number } | null {
-    if (this.disabled || typeof Worker === 'undefined' || typeof window === 'undefined') return null;
-    if (this.workers.length < this.maxWorkers) {
+    if (typeof Worker === 'undefined' || typeof window === 'undefined') return null;
+    if (Date.now() < this.retryAfter && !this.workers.length) return null;
+    if (this.workers.length < this.maxWorkers && Date.now() >= this.retryAfter) {
       const idle = this.workers.find((w) => w.active === 0);
       if (idle) return idle;
       try {
@@ -175,6 +183,7 @@ class HashWorkerPool {
           slot.active = Math.max(0, slot.active - 1);
           job.cleanupAbort?.();
           if (msg.type === 'result') {
+            this.failures = 0;
             job.resolve(msg.result);
           } else {
             const err = new Error(msg.message || '哈希计算失败');
@@ -183,12 +192,12 @@ class HashWorkerPool {
           }
         });
         this.workers.push(slot);
-        worker.addEventListener('error', () => this.disable());
-        worker.addEventListener('messageerror', () => this.disable());
+        worker.addEventListener('error', () => this.failed(worker));
+        worker.addEventListener('messageerror', () => this.failed(worker));
         return slot;
       } catch {
-        this.disable();
-        return null;
+        this.failed();
+        return this.workers[0] ?? null;
       }
     }
     return this.workers.reduce((best, cur) => (cur.active < best.active ? cur : best), this.workers[0]);
@@ -224,6 +233,7 @@ class HashWorkerPool {
         cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
       this.jobs.set(id, {
+        worker: slot.worker,
         resolve: resolve as (v: unknown) => void,
         reject,
         onProgress,
@@ -232,7 +242,7 @@ class HashWorkerPool {
       try {
         slot.worker.postMessage({ ...payload, id } as HashWorkerRequest);
       } catch {
-        this.disable();
+        this.failed(slot.worker);
       }
     });
   }
@@ -291,6 +301,7 @@ export function fingerprintUploadOffThread(
   signal?: AbortSignal,
   onProgress?: (doneBytes: number, totalBytes: number) => void,
 ): Promise<{ chunkHashes: string[]; fingerprint: string }> {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) return Promise.reject(new RangeError('分片大小无效'));
   return withWorkerFallback(
     () => workerPool.run<{ chunkHashes: string[]; fingerprint: string }>({ type: 'chunkManifest', file, chunkSize }, signal, onProgress),
     () => fingerprintUpload(file, chunkSize, signal, onProgress),

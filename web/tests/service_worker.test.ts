@@ -154,9 +154,43 @@ test('system shares reject foreign origins and oversized bodies before staging',
   assert.equal((await share('https://other.test',1)).status,403);
   assert.equal((await share(origin,101)).status,413);
   assert.equal((await share(origin,1,1024**3)).status,413);
-  for (const from of [null,'null',origin]) {
+  assert.equal((await share('null',1)).status,403);
+  for (const from of [null,origin]) {
     const res = await share(from,1);
     assert.equal(res.status,303);
     assert.match(res.headers.get('location')!,/handoff=\d{13}-/);
   }
+});
+
+test('system share handoffs serialize staging, expire old batches and stop after three active batches', async () => {
+  const worker = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+  const origin = 'https://lumina.test';
+  const listeners = new Map<string, (event: unknown) => void>();
+  const prefix = 'lumina-share-target-v1-';
+  const expired = prefix + (Date.now() - 3700_000) + '-' + crypto.randomUUID();
+  const keys = new Set([expired, 'another-cache']);
+  runInNewContext(worker, {
+    self: { location: { origin }, addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb) },
+    URL, Response, crypto,
+    caches: {
+      keys: async () => Array.from(keys),
+      delete: async (name: string) => keys.delete(name),
+      open: async (name: string) => { keys.add(name); return {put:async () => {}}; },
+    },
+  });
+  const share = () => {
+    const form = new FormData();
+    form.append('media',new File(['x'],'x.jpg'));
+    const result = Promise.withResolvers<Response>();
+    const request = new Request(origin+'/?action=share-target',{method:'POST',body:form});
+    listeners.get('fetch')!({request,respondWith:result.resolve});
+    return result.promise;
+  };
+  const first = share();
+  assert.equal((await share()).status,429);
+  assert.equal((await first).status,303);
+  assert.ok(!keys.has(expired) && keys.has('another-cache'));
+  for (let i=0; i<2; i++) assert.equal((await share()).status,303);
+  assert.equal((await share()).status,429);
+  assert.equal(Array.from(keys).filter(key => key.startsWith(prefix)).length,3);
 });
