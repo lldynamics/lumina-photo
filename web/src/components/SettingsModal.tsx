@@ -4,6 +4,7 @@ import {
   Activity, AlertTriangle, ArrowDownCircle, CheckCircle2, ChevronLeft, ChevronRight, Cpu, DatabaseBackup, Film, FolderSync, Globe2, HardDrive, Lock,
   Monitor, Moon, Palette, Play, RefreshCw, ScanFace, Search, Settings, Share2, ShieldCheck, Sun, Trash2, Wifi, X, XCircle,
 } from 'lucide-react';
+import { serverEnvExample } from '../lib/serverEnv';
 import { settingsGroups, type SettingsTab } from '../lib/settingsGroups';
 import { EmbeddedCloseContext } from './shared/ModalShell';
 import { useModalFocus } from '../hooks/useModalFocus';
@@ -16,6 +17,7 @@ import {
 import type {
   AiStatusResponse, AuthStatusResponse, GridDensity, Library, LibraryFolderTree, SystemDiagnostics, UserRole,
 } from '../lib/types';
+import { ConfigSnippet } from './shared/ConfigSnippet';
 import { DensitySelector } from './shared/DensitySelector';
 import { INPUT_CLS, SegmentedControl } from './shared/ui';
 
@@ -402,13 +404,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ))}
                     </div>
 
-                    {diagnostics.trashDir && (
-                      <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-800/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                        <span className="text-zinc-500 shrink-0">LUMINA_TRASH_DIR</span>
-                        <span className="font-mono text-zinc-800 dark:text-zinc-200 truncate">{diagnostics.trashDir}</span>
-                      </div>
-                    )}
-
                     <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
                       <div className="font-semibold text-zinc-900 dark:text-zinc-100">媒体解码与硬件加速工具自检</div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -421,7 +416,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             detail: diagnostics.mediaTools.hwEncoder
                               ? `已启用 (${diagnostics.mediaTools.hwEncoder})`
                               : diagnostics.platform === 'linux' && !diagnostics.mediaTools.vaapiDeviceAvailable
-                                ? 'CPU 软编（未挂载 /dev/dri）'
+                                ? 'CPU 软编（未检测到渲染设备）'
                                 : 'CPU 软编 (libx264)',
                           },
                           ...(diagnostics.platform === 'darwin'
@@ -488,16 +483,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {(() => {
                       const hints: string[] = [];
                       if (diagnostics.inContainer && diagnostics.trashMode === 'os-trash') {
-                        hints.push('容器环境建议设置 LUMINA_TRASH_DIR 指向与照片库同卷的独立目录，避免彻底删除写入容器可写层或跨盘拷贝。');
+                        hints.push('建议把回收站设在与图库同卷的独立目录，避免删除时跨盘复制或占用容器空间。');
                       }
                       if (diagnostics.platform === 'linux' && !diagnostics.mediaTools.hwEncoder && !diagnostics.mediaTools.vaapiDeviceAvailable) {
-                        hints.push('未检测到 /dev/dri 渲染设备，当前使用 CPU 软编转码；若宿主机有 Intel/AMD 核显，可在 docker-compose.yml 挂载 /dev/dri 开启硬件加速。');
+                        hints.push('当前由 CPU 转码。如果主机有支持硬件加速的显卡，请检查相册能否访问它。');
                       }
                       if (diagnostics.inContainer && diagnostics.scanIntervalMin === 0) {
-                        hints.push('容器内若挂载了 SMB/NFS 网络盘，建议设置 LUMINA_SCAN_INTERVAL_MIN=60 开启定时增量补扫，防止内核丢监听事件。');
+                        hints.push('使用网络盘时，建议每小时补扫一次，避免遗漏新增的照片。');
                       }
                       if (diagnostics.inContainer && diagnostics.autoBackupIntervalHours === 0) {
-                        hints.push('建议在环境变量设置 LUMINA_AUTO_BACKUP_INTERVAL_HOURS=24（默认保留 7 份），让 NAS 每日自动备份整理元数据。');
+                        hints.push('建议每天自动备份一次整理元数据。照片和视频原件需要另外备份。');
                       }
                       if (hints.length === 0) return null;
                       return (
@@ -511,6 +506,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       );
                     })()}
+                    <details className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3.5 space-y-2.5 leading-relaxed break-words">
+                      <summary className="cursor-pointer font-medium">高级配置 · 主相册服务</summary>
+                      <p>示例沿用已开启的周期，未开启时建议每小时补扫、每天备份元数据。按需合并到主相册的 .env 文件，复制不会更改运行中的服务。</p>
+                      <ConfigSnippet value={serverEnvExample(diagnostics)} label="复制主相册 .env 片段" onNotify={onNotify} />
+                      <p>回收站示例默认注释。请先确认同卷的独立目录可写，再替换路径并去掉行首的 #。</p>
+                      {diagnostics.trashDir && <p className="break-all">当前回收站目录 <code>{diagnostics.trashDir}</code></p>}
+                      <p>请让启动程序加载文件并重启服务。使用 Docker Compose 时，检查 <code>env_file</code> 或 <code>environment</code> 是否传入配置，显式设置的值会覆盖文件配置。</p>
+                      {diagnostics.platform === 'linux' && !diagnostics.mediaTools.vaapiDeviceAvailable && (
+                        <p>使用 Intel 或 AMD 核显时，请检查 <code>/dev/dri</code> 是否可访问。容器部署还需在 <code>docker-compose.yml</code> 中映射设备。</p>
+                      )}
+                    </details>
                   </>
                 ) : (
                   <div className="py-10 text-center text-zinc-400">正在检测服务端运行环境...</div>

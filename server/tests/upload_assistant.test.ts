@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import { after, test } from 'node:test';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
@@ -771,6 +772,26 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
   assert.ok(body.envSnippet.includes('LUMINA_TRANSFER_EXPORT_DIR='));
   assert.ok(body.envSnippet.includes(body.exportDir));
   assert.match(body.envSnippet, /LUMINA_TRANSFER_TARGET_ID='[a-f0-9]{64}'/);
+  const env = parseEnv(body.envFile);
+  assert.equal(env.LUMINA_TRANSFER_EXPORT_DIR, body.exportDir);
+  assert.equal(env.LUMINA_TRANSFER_TOKEN, body.token);
+  assert.equal(env.LUMINA_TRANSFER_INBOX, '');
+  assert.equal(env.LUMINA_TRANSFER_BACKUP, '');
+  assert.equal(env.LUMINA_TRANSFER_TARGET_ID, body.envSnippet.match(/LUMINA_TRANSFER_TARGET_ID='([a-f0-9]{64})'/)?.[1]);
+  assert.doesNotMatch(body.envFile, /node nas\/server|\\\n/);
+  const withToken = async (token: string) => (await ownerApp.inject({
+    method: 'POST', url: '/api/ingest/transfer-pairing',
+    payload: { endpoint: 'https://nas.example.com:18370/', token },
+  })).json();
+  const quoted = "test'#" + 'x'.repeat(32);
+  const custom = await withToken(quoted);
+  assert.equal(parseEnv(custom.envFile).LUMINA_TRANSFER_TOKEN, quoted);
+  assert.equal(parseEnv(custom.envFile).LUMINA_TRANSFER_TARGET_ID, undefined);
+  const bothQuotes = quoted + '"';
+  assert.equal(parseEnv((await withToken(bothQuotes)).envFile).LUMINA_TRANSFER_TOKEN, bothQuotes);
+  const shellOnly = await withToken(bothQuotes + '`');
+  assert.equal(shellOnly.envFile, undefined);
+  assert.match(shellOnly.envSnippet, /node nas\/server/);
 
   const pair = (galleryOrigin: string, id?: number) => ownerApp.inject({
     method: 'POST', url: '/api/ingest/transfer-pairing',

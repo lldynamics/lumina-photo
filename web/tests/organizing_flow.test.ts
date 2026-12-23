@@ -5,6 +5,8 @@ import { ruleLabels, inheritedScope, ruleScope } from '../src/lib/smartRules.ts'
 import { intersectToolbarFilter } from '../src/lib/timelineFilter.ts';
 import { reviewedVersions, REVIEW_LIMIT } from '../src/lib/trashReview.ts';
 import { receiptProgress } from '../src/lib/backupCleanup.ts';
+import { parseEnv } from 'node:util';
+import { serverEnvExample } from '../src/lib/serverEnv.ts';
 import { settingsGroups, SETTINGS_GROUPS } from '../src/lib/settingsGroups.ts';
 import type { MediaItem } from '../src/lib/types.ts';
 
@@ -82,5 +84,28 @@ describe('collection browsing and review', () => {
       assert.equal(settingsGroups(all, query)[0].items[0].id, target);
     }
     assert.deepEqual(settingsGroups(all.filter(x => x.id === 'appearance'), '配对'), []);
+    assert.deepEqual(settingsGroups(all, '.env').flatMap(g => g.items.map(x => x.id)), ['mobileBackup', 'diagnostics']);
+    assert.deepEqual(settingsGroups(all.filter(x => x.id === 'appearance'), '高级配置'), []);
   });
+  it('copies only valid schedule values, keeping host-specific paths out of the sample', () => {
+    const current = { scanIntervalMin: 30, autoBackupIntervalHours: 72, autoBackupKeep: 5, trashDir: '/private/path' };
+    const file = serverEnvExample(current);
+    assert.ok(!file.includes(current.trashDir));
+    assert.deepEqual({ ...parseEnv(file) }, {
+      LUMINA_SCAN_INTERVAL_MIN: '30', LUMINA_AUTO_BACKUP_INTERVAL_HOURS: '72', LUMINA_AUTO_BACKUP_KEEP: '5',
+    });
+    const sample = serverEnvExample({ scanIntervalMin: 0, autoBackupIntervalHours: 0, autoBackupKeep: 51 });
+    assert.deepEqual({ ...parseEnv(sample) }, {
+      LUMINA_SCAN_INTERVAL_MIN: '60', LUMINA_AUTO_BACKUP_INTERVAL_HOURS: '24', LUMINA_AUTO_BACKUP_KEEP: '7',
+    });
+  });
+});
+
+it('intersects temporary advanced conditions without widening the original date range', () => {
+  const saved = { dateFrom: '2025-03-01', dateTo: '2025-08-01', hasLivePhotoOnly: true };
+  const narrowed = intersectToolbarFilter(saved, { dateFrom: '2025-01-01', dateTo: '2025-06-01',
+    groupPhotosOnly: true, city: '杭州', outsideAlbumsOnly: true });
+  assert.deepEqual(narrowed, { ...saved, dateTo: '2025-06-01', groupPhotosOnly: true, city: '杭州', outsideAlbumsOnly: true });
+  assert.ok(intersectToolbarFilter(saved, { dateFrom: '2025-09-01' }).matchNone);
+  assert.equal(saved.dateTo, '2025-08-01');
 });

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import type { AutoIngestManager } from '../media/autoIngest.js';
@@ -40,6 +41,21 @@ function validateTransferEndpoint(raw: unknown): string | null {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+// A shell assignment and a Node environment file have different quoting rules.
+// Leave storage paths empty so the receiver requires an explicit choice of disks.
+function receiverEnvFile(values: Record<string, string>): string | undefined {
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(values)) {
+    if (/[\0\r\n]/.test(value)) return undefined;
+    const quote = ["'", '"', '`'].find(q => !value.includes(q));
+    if (!quote) return undefined;
+    lines.push(`${name}=${quote}${value}${quote}`);
+  }
+  const file = lines.join('\n') + '\n';
+  const parsed = parseEnv(file);
+  return Object.entries(values).every(([k, v]) => parsed[k] === v) ? file : undefined;
 }
 
 function galleryUrl(raw: unknown): URL | null {
@@ -232,14 +248,18 @@ export function registerIngestRoutes(
     }
     const qrSvg = await QRCode.toString(pairingUri, { type: 'svg', margin: 1, width: 220 });
 
-    const envLines = [
-      `LUMINA_TRANSFER_TOKEN=${shellQuote(token)}`,
-      `LUMINA_TRANSFER_INBOX='/path/to/transfer-inbox'`,
-      `LUMINA_TRANSFER_BACKUP='/path/to/independent-backup'`,
-      ...(exportDir ? [`LUMINA_TRANSFER_EXPORT_DIR=${shellQuote(exportDir)}`] : []),
-      ...(targetId ? [`LUMINA_TRANSFER_TARGET_ID=${shellQuote(targetId)}`] : []),
-      'node nas/server.mjs',
-    ];
+    const values = {
+      LUMINA_TRANSFER_TOKEN: token,
+      LUMINA_TRANSFER_INBOX: '',
+      LUMINA_TRANSFER_BACKUP: '',
+      ...(exportDir ? { LUMINA_TRANSFER_EXPORT_DIR: exportDir } : {}),
+      ...(targetId ? { LUMINA_TRANSFER_TARGET_ID: targetId } : {}),
+    };
+    const envLines = Object.entries({
+      ...values, LUMINA_TRANSFER_INBOX: '/path/to/transfer-inbox',
+      LUMINA_TRANSFER_BACKUP: '/path/to/independent-backup',
+    }).map(([name, value]) => `${name}=${shellQuote(value)}`);
+    envLines.push('node nas/server.mjs');
 
     const payload: TransferPairingResponse = {
       endpoint,
@@ -247,6 +267,7 @@ export function registerIngestRoutes(
       pairingUri,
       qrSvg,
       exportDir,
+      envFile: receiverEnvFile(values),
       envSnippet: envLines.join(' \\\n  '),
     };
     return reply.header('Cache-Control', 'private, no-store').send(payload);

@@ -334,10 +334,17 @@ export const AdminSecurityModal: React.FC<{
             <Notice tone={authStatus?.hasPasscode ? 'success' : 'warn'}>
               {authStatus?.hasPasscode
                 ? authStatus.envManaged
-                  ? '已通过环境变量 LUMINA_ADMIN_PASSCODE 强制启用口令保护。'
+                  ? '管理员口令由服务端统一管理，请在服务端修改。'
                   : '当前已启用管理员口令保护：公开分享链接 /s/... 独立受控，局域网设备访问主相册需先验证口令。'
                 : '尚未设置管理员口令。局域网设备访问主相册需要管理员口令或家庭成员账号。'}
             </Notice>
+
+            {isAdmin && authStatus?.envManaged && (
+              <details className="space-y-2 break-words">
+                <summary className="cursor-pointer font-medium">高级配置 · 管理员口令</summary>
+                <p>口令由 <code>LUMINA_ADMIN_PASSCODE</code> 设置，更新后请重启相册服务。</p>
+              </details>
+            )}
 
             {isAdmin && !authStatus?.envManaged && (
               <form onSubmit={handleSavePasscode} className="space-y-3.5">

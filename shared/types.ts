@@ -1175,4 +1175,6 @@ export interface TransferPairingResponse {
   qrSvg: string;
   exportDir: string | null;
   envSnippet: string;
+  /** Node --env-file input. Older versions supply only the shell command. */
+  envFile?: string;
 }

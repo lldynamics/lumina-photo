@@ -175,7 +175,7 @@ export const LanAccessModal: React.FC<{
             )}
 
             <Notice tone="info" icon={<Smartphone className="w-4 h-4 text-blue-500" />} className="p-3 border-none">
-              此处的二维码用于浏览相册。备份照片请在「设备与备份」中设置 iPhone 备份。手机浏览器打开后，点击浏览器菜单「添加到主屏幕」，即可作为独立全屏 App 使用，支持系统手势返回与双指缩放。
+              iPhone 上的「Lumina 相册」既能看图也能备份。打开「连接 NAS」扫描这里的 HTTPS 地址登录看图，扫描「设备与备份」里的接收端配对码备份原件。HTTP 地址仅供浏览器使用。手机浏览器打开后，点击浏览器菜单「添加到主屏幕」，即可作为独立全屏 App 使用，支持系统手势返回与双指缩放。
             </Notice>
           </>
         ) : (
