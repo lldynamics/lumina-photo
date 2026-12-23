@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   DownloadCloud, Lock, LogOut, Pencil, Plus, ShieldCheck, Trash2, UserCheck, Users,
@@ -172,6 +173,7 @@ export const AdminSecurityModal: React.FC<{
   onUpdated: (status: AuthStatusResponse) => void;
   embedded?: boolean;
 }> = ({ open, authStatus, libraries = [], onLogout, onOpenAiSettings, onClose, onUpdated, embedded = false }) => {
+  const ask = useConfirm(open);
   const [tab, setTab] = useState<'passcode' | 'users'>('passcode');
   const [currentPasscode, setCurrentPasscode] = useState('');
   const [newPasscode, setNewPasscode] = useState('');
@@ -258,7 +260,7 @@ export const AdminSecurityModal: React.FC<{
     const msg = users.length > 0 || authStatus?.hasUsers
       ? '确认清除独立管理员口令吗？局域网设备将只能使用家庭成员账号登录。'
       : '确认清除管理员口令吗？重新设置口令或添加家庭成员前，只有本机可以访问主相册。';
-    if (!confirm(msg)) return;
+    if (!await ask(msg)) return;
     setSuccess(null);
     const res = await act.run(() => api.updateAdminPasscode({
       newPasscode: null, requireOnLoopback: false,
@@ -430,7 +432,7 @@ export const AdminSecurityModal: React.FC<{
 
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
-                              type="button" title="编辑成员权限或重置口令"
+                              type="button" aria-label={`编辑成员「${u.username}」的权限或重置口令`} title="编辑成员权限或重置口令"
                               className="p-1.5 rounded-lg text-zinc-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
                               onClick={() => {
                                 if (isEditing) { setEditingUserId(null); setEditPasscode(""); return; }
@@ -450,12 +452,12 @@ export const AdminSecurityModal: React.FC<{
                               {u.isActive ? '停用' : '启用'}
                             </button>
                             <button
-                              type="button" title="删除成员"
+                              type="button" aria-label={`删除成员「${u.username}」`} title="删除成员"
                               className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                              onClick={() => {
+                              onClick={async () => {
                                 const count = u.ownedAlbumIds?.length ?? 0;
                                 const transfer = count ? `其创建的 ${count} 个家庭相册将转给当前管理员，保留照片关联和评论。\n` : '';
-                                if (!confirm(`确认删除成员「${u.displayName}」？\n${transfer}其分享链接将撤销，个人同步记录将删除。需要保留账号数据时请选择停用。`)) return;
+                                if (!await ask(`确认删除成员「${u.displayName}」？\n${transfer}其分享链接将撤销，个人同步记录将删除。需要保留账号数据时请选择停用。`)) return;
                                 void act.run(async () => {
                                   await api.deleteUser(u.id, u.ownedAlbumIds);
                                   if (editingUserId === u.id) setEditingUserId(null);

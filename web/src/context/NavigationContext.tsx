@@ -1,3 +1,4 @@
+import { useConfirm } from '../components/shared/Confirmation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ExportTarget } from '../components/ExportModal';
 import { useSemanticSearch, type SemanticSearchTarget } from '../hooks/useSemanticSearch';
@@ -82,6 +83,7 @@ function remapCurrentFolder(cur: NavDestination, fromId: number, from: string, t
 }
 
 function useNavigationController() {
+  const ask = useConfirm();
   const catalog = useCatalog();
   const [sidebarCompact, setSidebarCompact] = useState(() => {
     try { return localStorage.getItem('lumina.sidebar.compact') === '1'; } catch { return false; }
@@ -276,7 +278,7 @@ function useNavigationController() {
         } catch (err) { cat.showToast((err as Error).message); }
       },
       deleteAlbum: async (albumId: number) => {
-        if (!confirm('确认删除此虚拟精选集吗？（不会删除硬盘上的任何照片文件）')) return;
+        if (!await ask('确认删除此虚拟精选集吗？（不会删除硬盘上的任何照片文件）')) return;
         const { catalog: cat } = latestRef.current;
         try {
           cat.setAlbums((await api.deleteAlbum(albumId)).albums);

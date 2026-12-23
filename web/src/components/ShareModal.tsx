@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Check, Copy, Link2, Lock, Share2, ShieldCheck, Trash2 } from 'lucide-react';
 import { useAsyncAction, useCopyText } from '../hooks/useAsync';
@@ -25,6 +26,7 @@ export const ShareModal: React.FC<{
   onOpenSecurity: () => void;
   onClose: () => void;
 }> = ({ open, embedded, target, authStatus, onOpenSecurity, onClose }) => {
+  const ask = useConfirm(open);
   const [title, setTitle] = useState('');
   const [passcode, setPasscode] = useState('');
   const [allowDownload, setAllowDownload] = useState(true);
@@ -198,13 +200,13 @@ export const ShareModal: React.FC<{
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    <button type="button" onClick={() => void copy(fullShareUrl(s), `share-${s.id}`)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800" title="复制链接">
+                    <button type="button" onClick={() => void copy(fullShareUrl(s), `share-${s.id}`)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800" aria-label={`复制「${s.title}」分享链接`} title="复制链接">
                       {copiedKey === `share-${s.id}` ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Link2 className="w-3.5 h-3.5" />}
                     </button>
                     <button
-                      type="button" title="撤销分享" disabled={act.busy}
-                      onClick={() => {
-                        if (!confirm(`确定撤销分享「${s.title}」？原有链接和二维码将立即失效。`)) return;
+                      type="button" aria-label={`撤销「${s.title}」的分享`} title="撤销分享" disabled={act.busy}
+                      onClick={async () => {
+                        if (!await ask(`确定撤销分享「${s.title}」？原有链接和二维码将立即失效。`)) return;
                         void act.run(async () => {
                           await api.deleteShare(s.id);
                           setCreatedShare((current) => current?.id === s.id ? null : current);

@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, Loader2, RefreshCw, ShieldCheck, Trash2, X,
@@ -30,6 +31,7 @@ export const SourceCleanupPanel: React.FC<{
   onExecute,
   onClose,
 }) => {
+  const ask = useConfirm(preview);
   const [opts, setOpts] = useState<CleanupSelection>({
     cleanDuplicates: true,
     cleanRetained: true,
@@ -44,7 +46,7 @@ export const SourceCleanupPanel: React.FC<{
   const summary = preview ? summarizeCleanupPreview(preview) : null;
   const canRun = Boolean(preview?.planId && !loading && !executing && hasSelectedCleanupWork(preview, opts));
 
-  const handleConfirm = () => {
+  const handleConfirm = async () => {
     if (!preview || !canRun) return;
     const actions: string[] = [];
     if (opts.cleanDuplicates && preview.verifiedDuplicateCount > 0) {
@@ -60,7 +62,7 @@ export const SourceCleanupPanel: React.FC<{
       `确认执行源目录安全清理？\n\n` +
       actions.map((a) => `• ${a}`).join('\n') +
       `\n\n仅清理本次预览范围。预览 15 分钟内有效，执行前会再次核验正式图库原文件完整性。未入库的新照片、未核验留底与非媒体文件将全部保留。`;
-    if (!window.confirm(msg)) return;
+    if (!await ask(msg)) return;
     onExecute(opts);
   };
 

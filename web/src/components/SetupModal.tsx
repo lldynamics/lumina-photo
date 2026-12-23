@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useEffect, useState } from 'react';
 import { FolderPlus, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
@@ -17,6 +18,7 @@ export const SetupModal: React.FC<{
   embedded?: boolean;
   onView?: (libraryId: number) => void;
 }> = ({ open, libraries, onClose, onChanged, embedded = false, onView }) => {
+  const ask = useConfirm(open);
   const { scan } = useCatalog();
   const [added, setAdded] = useState<Library | null>(null);
   const heading = React.useRef<HTMLHeadingElement>(null);
@@ -99,8 +101,8 @@ export const SetupModal: React.FC<{
                     {!!lib.missingCount && lib.isOnline && (
                       <button
                         type="button" disabled={act.busy} className="text-xs text-amber-700"
-                        onClick={() => {
-                          if (confirm(`确认清理「${lib.name}」中仍缺失的原文件索引及其整理记录？请先确认硬盘已完整挂载。`)) {
+                        onClick={async () => {
+                          if (await ask(`确认清理「${lib.name}」中仍缺失的原文件索引及其整理记录？请先确认硬盘已完整挂载。`)) {
                             void act.run(async () => { await api.scanLibrary(lib.id, true); onChanged(); }, '清理缺失索引失败');
                           }
                         }}
@@ -110,18 +112,18 @@ export const SetupModal: React.FC<{
                     )}
                     <button type="button" disabled={act.busy || lib.isOnline === false}
                       className="text-xs text-blue-600 disabled:opacity-50"
-                      onClick={() => {
-                        if (confirm(`核验「${lib.name}」的快速摘要并修正不一致的副本尺寸？会额外读取每个文件，大图库可能耗时较长。`)) {
+                      onClick={async () => {
+                        if (await ask(`核验「${lib.name}」的快速摘要并修正不一致的副本尺寸？会额外读取每个文件，大图库可能耗时较长。`)) {
                           void act.run(async () => { await api.verifyLibraryIndex(lib.id); onChanged(); }, '触发索引核验失败');
                         }
                       }}>核验索引</button>
-                    <button type="button" disabled={act.busy || lib.isOnline === false} title="增量扫描" onClick={() => void act.run(async () => { await api.scanLibrary(lib.id); onChanged(); }, '触发扫描失败')} className="p-2 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300">
+                    <button type="button" disabled={act.busy || lib.isOnline === false} aria-label={`增量扫描「${lib.name}」`} title="增量扫描" onClick={() => void act.run(async () => { await api.scanLibrary(lib.id); onChanged(); }, '触发扫描失败')} className="p-2 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300">
                       <RefreshCw className="w-4 h-4" />
                     </button>
                     <button
-                      type="button" disabled={act.busy} title="仅移除索引（不删硬盘文件）"
-                      onClick={() => {
-                        if (confirm(`确认移除图库「${lib.name}」？可见的 ${lib.itemCount} 条索引中有 ${lib.originalCount ?? 0} 条编辑母版关联。移除会清除该图库的整理记录和关联，磁盘文件保留。请先备份整理数据及原片。`)) {
+                      type="button" disabled={act.busy} aria-label={`移除「${lib.name}」的索引，保留磁盘文件`} title="仅移除索引（不删硬盘文件）"
+                      onClick={async () => {
+                        if (await ask(`确认移除图库「${lib.name}」？可见的 ${lib.itemCount} 条索引中有 ${lib.originalCount ?? 0} 条编辑母版关联。移除会清除该图库的整理记录和关联，磁盘文件保留。请先备份整理数据及原片。`)) {
                           void act.run(async () => { await api.deleteLibrary(lib.id); onChanged(); }, '移除图库失败');
                         }
                       }}

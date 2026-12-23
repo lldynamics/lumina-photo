@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, Cable, Check, CheckCircle2, Clock, Copy, Cpu, FolderOpen, FolderSync, Inbox, KeyRound,
@@ -63,6 +64,7 @@ export const MobileBackupPanel: React.FC<{
   onJumpToFolder?: (libraryId: number, folderPath: string) => void;
   onOpenInbox?: () => void;
 }> = ({ folderTrees, onIngested, onNotify, onOpenLan, onOpenLibraries, onJumpToFolder, onOpenInbox }) => {
+  const ask = useConfirm();
   const [step, setStep] = useState<SetupStep>('summary');
   const [receiveOnly, setReceiveOnly] = useState(false);
   const scrollArea = useRef<HTMLDivElement>(null);
@@ -391,7 +393,7 @@ export const MobileBackupPanel: React.FC<{
   };
 
   const handleRunNow = async (w: IngestWatcher) => {
-    if (!window.confirm(`请确认「${w.name}」中的文件都已传输完毕。立即入库会移动新原件并清理已核验的转移留底。${DUPLICATE_LABELS[w.duplicateAction]}。继续吗？`)) return;
+    if (!await ask(`请确认「${w.name}」中的文件都已传输完毕。立即入库会移动新原件并清理已核验的转移留底。${DUPLICATE_LABELS[w.duplicateAction]}。继续吗？`)) return;
     if (cleanupWatcherId === w.id) closeCleanupPanel();
     setRunningIds((prev) => new Set(prev).add(w.id));
     act.clearError();
@@ -642,8 +644,8 @@ export const MobileBackupPanel: React.FC<{
                           <button
                             type="button" title="移除规则（不删除磁盘文件）"
                             className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-zinc-400 hover:text-rose-600"
-                            onClick={() => {
-                              if (!window.confirm(`确认移除自动收件箱规则「${w.name}」吗？（不会删除硬盘上的任何文件）`)) return;
+                            onClick={async () => {
+                              if (!await ask(`确认移除自动收件箱规则「${w.name}」吗？（不会删除硬盘上的任何文件）`)) return;
                               if (cleanupWatcherId === w.id) closeCleanupPanel();
                               if (editingWatcherId === w.id) setEditingWatcherId(null);
                               void act.run(async () => {

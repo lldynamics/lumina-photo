@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useRef, useState } from 'react';
 import {
   AlertCircle, CheckCircle2, Cpu, DownloadCloud, HardDrive, Loader2,
@@ -37,6 +38,7 @@ export const AiCenterModal: React.FC<{
   isAdmin?: boolean;
   embedded?: boolean;
 }> = ({ open, status, onClose, onStatusUpdated, onNotify, onChanged, userRole = 'viewer', isAdmin: isAdminProp, embedded = false }) => {
+  const ask = useConfirm(open);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const pending = useRef(false);
   const isAdmin = isAdminProp ?? userRole === 'admin';
@@ -154,9 +156,9 @@ export const AiCenterModal: React.FC<{
                   </button>
                   {(cm?.sizeBytes ?? 0) > 0 && !cm?.downloading && (
                     <button
-                      type="button" disabled={busyKey !== null} title="清理本地 SigLIP2 模型缓存文件"
-                      onClick={() => {
-                        if (confirm('确认清理本地 SigLIP2 模型缓存文件吗？（已生成的照片语义向量不会丢失，可随时重新下载）')) {
+                      type="button" disabled={busyKey !== null} aria-label="清理本地 SigLIP2 模型缓存" title="清理本地 SigLIP2 模型缓存文件"
+                      onClick={async () => {
+                        if (await ask('确认清理本地 SigLIP2 模型缓存文件吗？（已生成的照片语义向量不会丢失，可随时重新下载）')) {
                           void runAction('clear-clip-cache', () => api.clearClipModelCache(), '已清理本地 SigLIP2 模型缓存');
                         }
                       }}
@@ -260,8 +262,8 @@ export const AiCenterModal: React.FC<{
                         </button>
                       )}
                       {!task?.running && processed > 0 && (
-                        <button type="button" disabled={busyKey !== null} title="清空此引擎记录并重新扫描全部照片" onClick={() => {
-                          if (confirm(`确定清空「${card.title}」的索引记录并重新扫描全部照片？`)) {
+                        <button type="button" disabled={busyKey !== null} aria-label={`清空「${card.title}」记录并重新扫描全部照片`} title="清空此引擎记录并重新扫描全部照片" onClick={async () => {
+                          if (await ask(`确定清空「${card.title}」的索引记录并重新扫描全部照片？`)) {
                             void runAction(`reindex-${card.key}`, () => api.startAiTask(card.key, true), '已重置并重新启动索引');
                           }
                         }} className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300">

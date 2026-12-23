@@ -14,7 +14,7 @@ import { MediaPicker } from '../shared/MediaPicker';
 import { ErrorBanner } from '../shared/ModalShell';
 import { FamilyActivity } from './FamilyActivity';
 import { MemberModal } from './MemberModal';
-import { confirmDiscardCut, FamilyPicks } from './FamilyPicks';
+import { useConfirmDiscardCut, FamilyPicks } from './FamilyPicks';
 import { familyNotice } from '../../lib/familyPicks';
 
 function CreateModal({ created }: { created: (id: number) => void }) {
@@ -118,8 +118,9 @@ function AlbumDetail({ album, reload, dirty, setDirty }: {
   album: FamilyAlbum; reload: () => void; dirty: boolean; setDirty: (changed: boolean) => void;
 }) {
   const [tab, setTab] = useState<'photos' | 'activity' | 'picks' | 'years'>('photos');
-  const switchTab = (next: typeof tab) => {
-    if (next === tab || (dirty && !confirmDiscardCut())) return;
+  const confirmDiscardCut = useConfirmDiscardCut(album.id);
+  const switchTab = async (next: typeof tab) => {
+    if (next === tab || (dirty && !await confirmDiscardCut())) return;
     setDirty(false);
     setTab(next);
   };
@@ -173,6 +174,7 @@ function AlbumDetail({ album, reload, dirty, setDirty }: {
 export default function FamilyView() {
   const { authStatus, reloadToken } = useCatalog();
   const { activeAlbumId, selectFamily } = useNavigation();
+  const confirmDiscardCut = useConfirmDiscardCut(activeAlbumId ?? 0);
   const { toolDialog, setToolDialog } = useOverlay();
   // Re-sign private lazy thumbnail URLs when the session proof rotates in place.
   useSyncExternalStore(subscribeSessionProofVersion, getSessionProofVersion, getSessionProofVersion);
@@ -197,7 +199,7 @@ export default function FamilyView() {
   return (
     <>
       <CollectionHeader title={album?.name ?? '家庭相册'} busy={loading} reload={reload}
-        back={activeAlbumId ? () => { if (!dirty || confirmDiscardCut()) selectFamily(null); } : undefined}>
+        back={activeAlbumId ? async () => { if (!dirty || await confirmDiscardCut()) selectFamily(null); } : undefined}>
         {album && album.role !== 'read' ? (
           <button type="button" className="tool-primary" onClick={() => setToolDialog({ kind: 'addPhotos' })}><Plus />添加</button>
         ) : !activeAlbumId && data?.canCreate && (

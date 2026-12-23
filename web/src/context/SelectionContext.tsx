@@ -1,3 +1,4 @@
+import { useConfirm } from '../components/shared/Confirmation';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TimelineInlineMutation } from '../components/VirtualTimeline';
 import { api, buildFilterQuery } from '../lib/api';
@@ -38,6 +39,7 @@ function useSelectionActionsController(deps: {
   setBatchBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setInlineMutation: React.Dispatch<React.SetStateAction<TimelineInlineMutation | null>>;
 }) {
+  const ask = useConfirm();
   const catalog = useCatalog();
   const nav = useNavigation();
   const latestRef = useRef({ catalog, nav });
@@ -293,7 +295,7 @@ function useSelectionActionsController(deps: {
         } catch (err) {
           const msg = (err as Error).message;
           if (msg.includes('非相册文件') || msg.includes('已上锁') || msg.includes('已加密')) return cat.showToast(msg);
-          if (confirm(`${msg}\n\n确认将该相册文件夹里的照片移入软件回收站吗？（原文件可在回收站恢复）`)) {
+          if (await ask(`${msg}\n\n确认将该相册文件夹里的照片移入软件回收站吗？（原文件可在回收站恢复）`)) {
             try {
               const res = await api.deleteFolderAlbum(libraryId, folderPath, 'trash_contents');
               cat.setFolderTrees(res.libraries);

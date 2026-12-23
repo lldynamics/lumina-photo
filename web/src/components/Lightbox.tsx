@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
@@ -138,6 +139,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 }) => {
   const currentIndex = useMemo(() => items.findIndex((it) => it.id === currentId), [items, currentId]);
   const currentItem = items[currentIndex];
+  const ask = useConfirm(currentItem?.id);
 
   const [loadedDetail, setLoadedDetail] = useState<MediaDetail | null>(null);
   const [detailFailed, setDetailFailed] = useState(false);
@@ -584,7 +586,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   const handleRevertOriginal = useCallback(async () => {
     if (!detail?.hasOriginalBackup || editBusy || shareToken || readOnly) return;
-    if (!window.confirm('确认将该照片无损还原为首次旋转/裁剪前的最初原图吗？')) return;
+    if (!await ask('确认将该照片无损还原为首次旋转/裁剪前的最初原图吗？')) return;
     await runImageEdit('transform', (id) => api.revertMediaOriginal(id), (res, _id, isCurrent) => {
       if (isCurrent) resetZoom();
       applyEditedResult(res.media, isCurrent);
@@ -594,7 +596,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.isComposing || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || document.querySelector('[data-confirmation]')) return;
       const target = e.target as HTMLElement | null;
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return;
 
@@ -818,7 +820,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                     className="px-2.5 py-1.5 rounded-full text-xs bg-white/10 hover:bg-white/20 disabled:opacity-50"
                     onClick={async () => {
                       if (trashingIdsRef.current.has(currentItem.id)) return;
-                      if (!window.confirm('将照片和视频分开显示？两个原文件都会保留，重新扫描后也会保持独立。')) return;
+                      if (!await ask('将照片和视频分开显示？两个原文件都会保留，重新扫描后也会保持独立。')) return;
                       setSplittingLive(true);
                       try {
                         const res = await enqueueMediaEdit(editQueue.current, currentItem.id, () => api.splitLivePhoto(currentItem.id));

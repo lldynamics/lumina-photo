@@ -1,3 +1,4 @@
+import { useConfirm } from '../shared/Confirmation';
 import { useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, Film, RefreshCw, Trophy, X } from 'lucide-react';
 import { useAsyncAction } from '../../hooks/useAsync';
@@ -99,13 +100,15 @@ function Editor({cut, ballot, update, close, save, busy}: {
   </section>;
 }
 
-export function confirmDiscardCut(): boolean {
-  return window.confirm('放弃尚未保存的编排？已保存的家庭作品会保留。');
+export function useConfirmDiscardCut(albumId: number) {
+  const ask = useConfirm(albumId);
+  return () => ask('放弃尚未保存的编排？已保存的家庭作品会保留。', '放弃编排');
 }
 
 export function FamilyPicks({album, dirty, setDirty}: {
   album: FamilyAlbum; dirty: boolean; setDirty: (changed: boolean) => void;
 }) {
+  const confirmDiscardCut = useConfirmDiscardCut(album.id);
   const {data, loading, error, reload} = useResource('picks/' + album.id, async signal => {
     const ballot = await family.picks(album.id, signal);
     return { ballot, received: Date.now() };
@@ -158,8 +161,8 @@ export function FamilyPicks({album, dirty, setDirty}: {
     {issue && <ErrorBanner message={issue} />}
     {notice && <p role="status" className="text-sm">{notice}</p>}
     {cut ? <Editor cut={cut} ballot={ballot} update={value => {setDirty(true); update(value);}} busy={blocked}
-      close={() => {
-        if (dirty && !confirmDiscardCut()) return;
+      close={async () => {
+        if (dirty && !await confirmDiscardCut()) return;
         setDirty(false); update(null); clearError();
       }} save={() => act(async () => {
         await family.save(album.id,cut); setDirty(false); update(null);

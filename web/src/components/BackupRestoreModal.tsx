@@ -3,7 +3,7 @@ import { ArchiveRestore, CheckCircle2, DatabaseBackup, Download, HardDrive, Plus
 import { useAsyncAction } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { formatBytes, formatFullDateTime } from '../lib/format';
-import { confirmRemoval, describeCoverage } from '../lib/backupReview';
+import { confirmRemoval, deletionMessage, describeCoverage } from '../lib/backupReview';
 import { galleryReadUrl, sessionProof } from '../lib/gallerySession';
 import type { BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
@@ -19,7 +19,7 @@ export const BackupRestoreModal: React.FC<{
   const [summary, setSummary] = useState<BackupSummaryResponse | null>(null);
   const [coverage, setCoverage] = useState<string | null>(null);
   const [review, setReview] = useState<{
-    archive: BackupSummaryResponse['backups'][number]; session: string | null; ready: boolean;
+    archive: BackupSummaryResponse['backups'][number]; session: string | null; ready: boolean; warning: string;
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -279,13 +279,14 @@ export const BackupRestoreModal: React.FC<{
                       <ArchiveRestore className="w-3 h-3" />预览合并
                     </button>
                     {review?.archive === b ? (
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p role="alert" className="w-full break-all whitespace-pre-line text-rose-600 dark:text-rose-400">{review.warning}</p>
                         <button type="button" className="px-2 py-2" onClick={() => setReview(null)}>取消</button>
                         <button type="button" className="px-2 py-2 text-rose-600 disabled:opacity-60"
                           disabled={!review.ready || busy || pending?.source === b.filename}
                           onClick={() => {
                             setReview(null);
-                            if (!confirmRemoval(review, summary.backups, sessionProof, message => window.confirm(message))) return;
+                            if (!confirmRemoval(review, summary.backups, sessionProof, message => message === review.warning)) return;
                             void act.run(async () => applySummary((await api.deleteBackup(b.filename)).summary), '删除备份文件失败');
                           }}>
                           {review.ready ? '确认删除' : '请等待 3 秒'}
@@ -295,7 +296,7 @@ export const BackupRestoreModal: React.FC<{
                       <button
                         type="button" title="删除此备份文件" aria-label={`删除备份 ${b.filename}`}
                         disabled={busy || pending?.source === b.filename || !!review}
-                        onClick={() => setReview({ archive: b, session: sessionProof(), ready: false })}
+                        onClick={() => setReview({ archive: b, session: sessionProof(), ready: false, warning: deletionMessage(b, summary.backups) })}
                         className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

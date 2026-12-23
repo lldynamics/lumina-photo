@@ -1,3 +1,4 @@
+import { useConfirm } from './shared/Confirmation';
 import React, { useEffect, useState } from 'react';
 import { CheckSquare, Film, HardDrive, PieChart, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -26,6 +27,7 @@ export const StorageView: React.FC<{
   onNotify?: (msg: string) => void;
   onReloadRequest?: () => void;
 }> = ({ reloadToken, onTrashIds, onOpenLightbox, onExportIds, onTotalCountChange, readOnly = false, isAdmin = false, onNotify, onReloadRequest }) => {
+  const ask = useConfirm();
   const [tab, setTab] = useState<StorageTab>('videos');
   const [data, setData] = useState<StorageBreakdownResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -162,7 +164,7 @@ export const StorageView: React.FC<{
             <button
               type="button" disabled={cleaningRetained || loading || !data?.retainedPlanId}
               onClick={async () => {
-                if (!data?.retainedPlanId || !confirm(`将本次核验的 ${data.retainedDirCount} 个留底目录移入系统废纸篓吗？执行时会再次核对文件。`)) return;
+                if (!data?.retainedPlanId || !await ask(`将本次核验的 ${data.retainedDirCount} 个留底目录移入系统废纸篓吗？执行时会再次核对文件。`)) return;
                 setCleaningRetained(true);
                 try {
                   const res = await api.cleanRetainedBackups(data.retainedPlanId);

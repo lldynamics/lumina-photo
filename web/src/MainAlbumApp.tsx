@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Minimize2 } from 'lucide-react';
+import { ConfirmationProvider } from './components/shared/Confirmation';
 import { AdminLoginGate } from './components/AdminAuthModal';
 import { AppMainContent } from './components/app/AppMainContent';
 import { AlbumFileDrop } from './components/app/AlbumFileDrop';
@@ -131,15 +132,17 @@ const MainAlbumGate = () => {
           }}
         />
       ) : (
-        <NavigationProvider key={catalog.authScope}>
-          <SelectionProvider>
-            <UploadQueueProvider>
-              <OverlayProvider>
-                <AppShell />
-              </OverlayProvider>
-            </UploadQueueProvider>
-          </SelectionProvider>
-        </NavigationProvider>
+        <ConfirmationProvider key={catalog.authScope}>
+          <NavigationProvider>
+            <SelectionProvider>
+              <UploadQueueProvider>
+                <OverlayProvider>
+                  <AppShell />
+                </OverlayProvider>
+              </UploadQueueProvider>
+            </SelectionProvider>
+          </NavigationProvider>
+        </ConfirmationProvider>
       )}
       {catalog.toastState && (
         <div
