@@ -107,7 +107,8 @@ async function run(mode, timeline = db) {
     const path = req.url.split('?')[0];
     if (mode === 'legacy' && path === '/api/timeline/wall') return reply.code(404).send({});
     const purge = mode === 'purge' && ['/api/media/purge/preview', '/api/media/purge'].includes(path);
-    if (!purge && !path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
+    const hdr = mode === 'current' && path === '/api/media/1/hdr';
+    if (!purge && !hdr && !path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
         !['/api/mobile/search-conditions', '/api/mobile/pick-draft', '/api/media/batch', '/api/media/batch-date'].includes(path)) {
       return reply.code(404).send({});
     }
@@ -163,6 +164,7 @@ try {
   const face = db.prepare("INSERT INTO media_faces(media_id,box_x,box_y,box_w,box_h,embedding,created_at) VALUES(?,1,1,1,1,X'01','')");
   for (const n of [1, 1, 2, 2, 3]) face.run(n);
   await run('legacy');
+  db.exec('UPDATE media SET is_hdr = (id=1) WHERE id IN (1,2)');
   await run('current');
   await run('handoff');
   assert.equal(db.prepare('SELECT count(*) n FROM pick_drafts').get().n, 0);

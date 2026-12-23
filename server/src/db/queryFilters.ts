@@ -344,6 +344,7 @@ export function mapMediaRow(row: Record<string, unknown>): MediaItem {
     rating: toNumber(row.rating),
     isOrganized: toNumber(row.is_organized) === 1,
     isScreenshot: toNumber(row.is_screenshot) === 1,
+    ...(row.media_type === 'photo' && row.is_hdr != null ? { isHDR: toNumber(row.is_hdr) === 1 } : {}),
     fileSize: toNumber(row.file_size),
     mtimeMs: row.mtime_ms === undefined ? undefined : toNumber(row.mtime_ms),
     locationName: row.location_name === null || row.location_name === undefined ? null : String(row.location_name),
@@ -352,7 +353,7 @@ export function mapMediaRow(row: Record<string, unknown>): MediaItem {
 }
 
 export const MEDIA_ITEM_SELECT =
-  'm.id, m.library_id, m.filename, m.media_type, m.width, m.height, m.duration_ms, m.taken_at, m.taken_at_ts, m.month_bucket, m.estimated_period, m.day_bucket, m.thumbhash, m.thumb_ready, m.missing_since, m.live_photo_rel_path, m.is_favorite, m.rating, m.is_organized, m.is_screenshot, m.file_size, m.mtime_ms, m.location_name, m.deleted_at';
+  'm.id, m.library_id, m.filename, m.media_type, m.width, m.height, m.duration_ms, m.taken_at, m.taken_at_ts, m.month_bucket, m.estimated_period, m.day_bucket, m.thumbhash, m.thumb_ready, m.missing_since, m.live_photo_rel_path, m.is_favorite, m.rating, m.is_organized, m.is_screenshot, m.is_hdr, m.file_size, m.mtime_ms, m.location_name, m.deleted_at';
 
 const TRUE_FLAG_KEYS = ['matchNone', 'favoriteOnly', 'inboxOnly', 'screenshotsOnly', 'rawOnly', 'hasLivePhotoOnly', 'namedLocationOnly'] as const;
 const BOOL_KEYS = ['includeSubAlbums', 'includeSubfolders'] as const;

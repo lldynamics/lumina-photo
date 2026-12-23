@@ -20,6 +20,7 @@ export interface ExtractedMetadata {
   height: number;
   orientation: number;
   durationMs: number | null;
+  isHDR?: boolean;
   cameraMake: string | null;
   cameraModel: string | null;
   lensModel: string | null;
@@ -169,6 +170,23 @@ export async function isLikelyLivePhotoPair(photoPath: string, moviePath: string
 const photoCaptureDate = (tags: { DateTimeOriginal?: unknown; CreationDate?: unknown; CreateDate?: unknown; MediaCreateDate?: unknown }) =>
   parseExifDate(tags.DateTimeOriginal) ?? parseExifDate(tags.CreationDate) ?? parseExifDate(tags.CreateDate) ?? parseExifDate(tags.MediaCreateDate);
 
+// Positive metadata only. A HEIC extension, wide gamut, a high bit depth or
+// an HDR capture mode alone does not identify the dynamic range of the file.
+export function photoIsHDR(tags: Record<string, unknown>): boolean {
+  const aux = [tags.AuxiliaryImageType].flat();
+  if (aux.some(type => typeof type === 'string' && /(?:^|[:/])(?:hdrgainmap|iso:ts:21496:-1:aux:gainmap)$/i.test(type))) return true;
+  // ISO 21496-1 JPEGs produced by ImageIO expose a URN and a second image,
+  // not the Adobe gain-map fields. An ordinary multi-picture JPEG is still SDR.
+  if (tags.UniformResourceName === 'urn:iso:std:iso:ts:21496:-1' && Number(tags.NumberOfImages) > 1) return true;
+  if (tags.GainMapImage || (tags.GainMapMax != null && Number(tags.HDRCapacityMax) > 0)) return true;
+  const transfer = String(tags.TransferCharacteristics ?? '').trim();
+  return /^(?:16|18|PQ|HLG|SMPTE ST 2084(?:, ITU BT\.2100 PQ)?|BT\.2100 HLG(?:, ARIB STD-B67)?)$/i.test(transfer);
+}
+
+export async function readPhotoHDR(filePath: string): Promise<boolean> {
+  return photoIsHDR(await exiftool.read(safeExifToolPath(filePath)) as unknown as Record<string, unknown>);
+}
+
 export async function readPhotoDateForMigration(filePath: string) {
   const date = photoCaptureDate(await exiftool.read(safeExifToolPath(filePath)));
   return date ? formatBucketsFromDate(date.date, date) : null;
@@ -228,6 +246,7 @@ export async function extractMediaMetadata(
     height: height || 0,
     orientation,
     durationMs: probe?.durationMs ?? null,
+    isHDR: mediaType === 'photo' && Object.keys(tags).length ? photoIsHDR(tags) : undefined,
     cameraMake: strOrNull(tags.Make),
     cameraModel: strOrNull(tags.Model),
     lensModel: mediaType === 'video' ? strOrNull(tags.LensModel) : (strOrNull(tags.LensModel) ?? strOrNull(tags.LensID)),

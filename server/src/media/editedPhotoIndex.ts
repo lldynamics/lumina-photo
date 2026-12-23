@@ -121,7 +121,7 @@ export async function refreshEditedPhotoIndex(
     `).run(now, faceTransform ? 0 : 1, id);
     db.prepare(`
       UPDATE media
-      SET width = ?, height = ?, orientation = ?, file_size = ?, mtime_ms = ?,
+      SET width = ?, height = ?, orientation = ?, file_size = ?, mtime_ms = ?, is_hdr = NULL,
           quick_hash = ?, full_hash = ?, indexed_file_key = COALESCE(?, indexed_file_key),
           indexed_file_revision = COALESCE(?, indexed_file_revision),
           thumbhash = ?, phash = ?, thumb_ready = ?, updated_at = ?

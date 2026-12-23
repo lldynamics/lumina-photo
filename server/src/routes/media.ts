@@ -50,6 +50,7 @@ import {
   serveVideoOrLiveStream,
 } from './routeUtils.js';
 import { computeFullHash } from '../media/dedup.js';
+import { readPhotoHDR } from '../media/metadata.js';
 import { refreshEditedPhotoIndex } from '../media/editedPhotoIndex.js';
 import { acquireActiveStagingPath, transferMediaFiles } from '../media/fileTransfer.js';
 import {
@@ -138,6 +139,47 @@ export function registerMediaRoutes(
     const detail = getMediaDetail(db, access.id, access.allowed, getUnlockedFolderKeys(req));
     if (!detail) return reply.code(404).send({ error: '未找到该照片或视频' });
     return detail;
+  });
+
+  // Older catalogs have no HDR bit. Fill it for a single viewed photo, never
+  // by re-reading every original on upgrade, a timeline query or a thumbnail hit.
+  app.get<{ Params: { id: string } }>('/api/media/:id/hdr', async (req, reply) => {
+    const access = resolveMediaRequest(req, reply);
+    if (!access) return;
+    const { id, allowed, check } = access;
+    const current = () => getMediaItemsByIds(db, [id], {
+      allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
+      includeUnlockedForSync: true,
+    }, false, true)[0];
+    const photo = current();
+    if (!photo || photo.isMissing || photo.mediaType !== 'photo') return reply.code(404).send({ error: '照片不可用' });
+    reply.header('Cache-Control', 'private, no-store');
+    if (photo.isHDR != null) return photo;
+    if (!rootAvailable(check.rootPath, check.rootIdentity)) return reply.code(404).send({ error: '图库离线' });
+    const file = await resolveOnlineMediaFile(reply, check.rootPath, check.relPath, '原文件不存在');
+    if (!file) return;
+    const revision = async () => {
+      const stat = await fsPromises.lstat(file, { bigint: true }).catch(() => null);
+      return stat?.isFile() ? fileRevision(stat) : null;
+    };
+    const previous = await revision();
+    const indexed = db.prepare('SELECT indexed_file_revision FROM media WHERE id=?').get(id);
+    if (!previous || previous !== indexed?.indexed_file_revision) {
+      return reply.code(409).send({ error: '原件已变化，请刷新图库' });
+    }
+    assertCurrentAccess(req, id);
+    const isHDR = await readPhotoHDR(file).catch(() => undefined);
+    const unchanged = await revision() === previous;
+    assertCurrentAccess(req, id);
+    const latest = current();
+    if (!unchanged || !latest || latest.isMissing || latest.sourceVersion !== photo.sourceVersion) {
+      return reply.code(409).send({ error: '原件已变化，请刷新图库' });
+    }
+    if (isHDR != null) {
+      db.prepare('UPDATE media SET is_hdr=? WHERE id=? AND indexed_file_revision=? AND is_hdr IS NULL')
+        .run(Number(isHDR), id, previous);
+    }
+    return { ...latest, isHDR };
   });
 
   app.post<{ Params: { id: string } }>('/api/media/:id/split-live', async (req, reply) => {

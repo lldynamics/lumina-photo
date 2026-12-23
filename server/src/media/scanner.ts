@@ -1029,7 +1029,7 @@ export class ScanManager extends EventEmitter {
     // stale hash and dimensions. Repair these without invalidating named faces.
     const repairIndex = opts?.verifyIndex ? this.db.prepare(`
       UPDATE media SET quick_hash=?, full_hash=NULL, width=COALESCE(?,width),
-        height=COALESCE(?,height), orientation=COALESCE(?,orientation), updated_at=?
+        height=COALESCE(?,height), orientation=COALESCE(?,orientation), is_hdr=?, updated_at=?
       WHERE id=? AND library_id=? AND rel_path=? AND indexed_file_revision=?
         AND updated_at=? AND deleted_at IS NULL`) : null;
     const legacyDates: Array<{ id: number; file: DiscoveredFile }> = [];
@@ -1194,8 +1194,9 @@ export class ScanManager extends EventEmitter {
                   const current = await fsPromises.lstat(f.absPath, { bigint: true }).catch(() => null);
                   if (!meta || !current?.isFile() || fileRevision(current) !== revision || !stillMounted()) continue;
                   const now = new Date().toISOString();
-                  if (repairIndex.run(actual, meta.width, meta.height, meta.orientation, now,
-                      prev.id, libraryId, f.relPath, revision, prev.updatedAt).changes) {
+                  if (repairIndex.run(actual, meta.width, meta.height, meta.orientation,
+                      meta.isHDR == null ? null : Number(meta.isHDR), now, prev.id, libraryId,
+                      f.relPath, revision, prev.updatedAt).changes) {
                     prev.updatedAt = now;
                     this.state.updatedFiles++;
                   }
@@ -1498,7 +1499,7 @@ export class ScanManager extends EventEmitter {
         lens_model = ?, focal_length = ?, aperture = ?, shutter_speed = ?, iso = ?,
         video_codec = ?, audio_codec = ?, gps_lat = ?, gps_lng = ?,
         location_name = CASE WHEN manual_location THEN location_name ELSE COALESCE(?, location_name) END,
-        is_screenshot = ?, updated_at = ?, indexed_file_key = ?, indexed_file_revision = ?, legacy_date_check = 0
+        is_screenshot = ?, is_hdr = ?, updated_at = ?, indexed_file_key = ?, indexed_file_revision = ?, legacy_date_check = 0
       WHERE id = ? AND library_id = ? AND rel_path = ? AND updated_at = ? AND deleted_at IS NULL
     `);
     const pathTaken = this.db.prepare('SELECT 1 FROM media WHERE library_id = ? AND rel_path = ?');
@@ -1664,6 +1665,7 @@ export class ScanManager extends EventEmitter {
               meta.gpsLng,
               meta.locationName,
               f.classified.isScreenshot ? 1 : 0,
+              meta.isHDR == null ? null : Number(meta.isHDR),
               nowIso,
               `${f.stat.dev}:${f.stat.ino}`,
               revision,

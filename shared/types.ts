@@ -91,6 +91,7 @@ export interface MediaItem {
   rating: number;
   isOrganized: boolean;
   isScreenshot: boolean;
+  isHDR?: boolean;
   fileSize: number;
   mtimeMs?: number;
   locationName?: string | null;

@@ -28,6 +28,9 @@ struct CaptureInfo: Sendable {
         }
         if CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
             hasGainMap = true
+        } else if #available(iOS 18, macOS 15, *),
+                  CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil {
+            hasGainMap = true
         }
         guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { return }
         if let depth = info[kCGImagePropertyDepth as String] as? Int, depth > 0 {

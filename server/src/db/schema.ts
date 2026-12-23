@@ -180,6 +180,7 @@ export function initSchema(db: DatabaseSync): void {
       ['indexed_file_key', 'TEXT'],
       ['indexed_file_revision', 'TEXT'],
       ['source_epoch', 'TEXT'],
+      ['is_hdr', 'INTEGER'],
     ] as const) addColumn('media', col, def);
     if (!hasColumn('media', 'legacy_date_check')) {
       db.exec(`ALTER TABLE media ADD COLUMN legacy_date_check INTEGER NOT NULL DEFAULT 0;

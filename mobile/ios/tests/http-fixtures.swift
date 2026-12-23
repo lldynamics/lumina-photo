@@ -40,6 +40,11 @@ enum GalleryHTTPFixture {
                 }
             }
             precondition(Set(items.map(\.id)) == Set(1...1530) && items.count == 1530)
+            let nasHDR = items.first { $0.id == 1 }!
+            precondition(nasHDR.isHDR == (legacy ? nil : true))
+            precondition(GalleryItem(local: nil, remote: nasHDR).isHDR == !legacy)
+            precondition(items.first { $0.id == 2 }?.isHDR == (legacy ? nil : false))
+            precondition(items.first { $0.id == 3 }?.isHDR == nil)
             let feed = WallFeed.build(items.map { GalleryItem(local: nil, remote: $0) }, order: index.order,
                                       phone: false, records: [:], catalog: index)
             precondition(feed.stops.allSatisfy { $0.missing == 0 } && feed.items.count == 1530)
@@ -52,6 +57,9 @@ enum GalleryHTTPFixture {
             print("HTTP \(order.rawValue), legacy=\(legacy): both directions, first 256 and all 510 favorites passed")
         }
         if !legacy {
+            let hdr: RemotePhoto = try await api.get("media/1/hdr")
+            precondition(hdr.id == 1 && hdr.isHDR == true && hdr.sourceVersion != nil)
+            print("HTTP NAS photo: HDR, SDR, unknown and versioned lookup passed")
             try await familyAndEdits(api)
             try await tripAndPicking(api)
         }

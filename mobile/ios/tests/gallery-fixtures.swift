@@ -608,6 +608,13 @@ enum GalleryFixtures {
         {"id":99,"filename":"A7M4_001.ARW","mediaType":"photo","takenAtTs":1710000000000,"fileSize":48000000,"hasLivePhoto":false,"isFavorite":false}
         """
         let remoteRAW = try JSONDecoder().decode(RemotePhoto.self, from: Data(remoteRAWJSON.utf8))
+        precondition(remoteRAW.isHDR == nil && !GalleryItem(local: nil, remote: remoteRAW).isHDR)
+        var nasPhoto = remoteRAW
+        nasPhoto.isHDR = true
+        let saved = try JSONDecoder().decode(RemotePhoto.self, from: JSONEncoder().encode(nasPhoto))
+        precondition(GalleryItem(local: nil, remote: saved).isHDR)
+        nasPhoto.isHDR = false
+        precondition(!GalleryItem(local: nil, remote: nasPhoto).isHDR)
         let itemMerged = GalleryItem(local: localHDRRaw, remote: remoteRAW)
         precondition(itemMerged.rawBadge == "ARW" && itemMerged.isHDR && itemMerged.isRAW)
 

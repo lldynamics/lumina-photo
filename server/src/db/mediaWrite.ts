@@ -41,6 +41,7 @@ interface MediaInsertRecord {
   gpsLng?: number | null;
   locationName?: string | null;
   isScreenshot?: number | boolean;
+  isHDR?: boolean;
   isFavorite?: number | boolean;
   rating?: number;
   notes?: string | null;
@@ -73,7 +74,7 @@ function getInsertMediaStmt(db: DatabaseSync): StatementSync {
         width, height, orientation, duration_ms, thumb_ready,
         live_photo_rel_path, live_photo_size, camera_make, camera_model, lens_model,
         focal_length, aperture, shutter_speed, iso, video_codec, audio_codec,
-        gps_lat, gps_lng, location_name, is_screenshot, is_favorite, rating, notes,
+        gps_lat, gps_lng, location_name, is_screenshot, is_hdr, is_favorite, rating, notes,
         is_organized, manual_organized, manual_location, live_split, estimated_period, estimate_basis, scan_date,
         created_at, updated_at
       ) VALUES (
@@ -83,7 +84,7 @@ function getInsertMediaStmt(db: DatabaseSync): StatementSync {
         ?, ?, ?, ?, 0,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?
       )
@@ -138,6 +139,7 @@ export function insertMediaRecord(
     rec.gpsLng ?? null,
     rec.locationName ?? null,
     flag(rec.isScreenshot),
+    rec.isHDR == null ? null : flag(rec.isHDR),
     flag(rec.isFavorite),
     rec.rating ?? 0,
     rec.notes ?? null,
@@ -198,6 +200,7 @@ export function cloneMediaRow(
       gpsLng: optNum(row.gps_lng),
       locationName: optStr(row.location_name),
       isScreenshot: toNumber(row.is_screenshot),
+      isHDR: row.is_hdr == null ? undefined : toNumber(row.is_hdr) === 1,
       isFavorite: toNumber(row.is_favorite),
       rating: toNumber(row.rating),
       notes: optStr(row.notes),

@@ -69,6 +69,7 @@ struct RemotePhoto: Codable, Identifiable, Sendable {
     let contentKey: String?
     let isMissing: Bool?
     var isScreenshot: Bool?
+    var isHDR: Bool?
     var width: Int?
     var height: Int?
     var libraryId: Int?
@@ -238,7 +239,9 @@ struct GalleryItem: Identifiable, Sendable {
     var live: Bool { local?.live ?? (remote?.hasLivePhoto == true) }
     var favorite: Bool { local?.favorite == true || remote?.isFavorite == true }
     var duration: Double { local?.duration ?? Double(remote?.durationMs ?? 0) / 1000 }
-    var isHDR: Bool { local?.isHDR == true }
+    var isHDR: Bool {
+        !video && (local?.isHDR == true || (remote?.isHDR == true && remote?.isMissing != true))
+    }
     var rawBadge: String? { remote?.rawLabel ?? (local?.isRAW == true ? "RAW" : nil) }
     var isRAW: Bool { rawBadge != nil }
     var revision: String { "\(id):\(local?.modified ?? 0):\(remote?.revision ?? "")" }

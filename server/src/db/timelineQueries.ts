@@ -388,7 +388,7 @@ export function getTimelineSelection(
   return { buckets };
 }
 
-// Reading 24 named SQLite properties per item dominates short pages. Only use
+// Reading 25 named SQLite properties per item dominates short pages. Only use
 // array mode for the exact MEDIA_ITEM_SELECT projection, in its column order.
 function readMediaItems(stmt: StatementSync, params: SQLInputValue[]): MediaItem[] {
   if (typeof stmt.setReturnArrays !== 'function') return timed('pageSql', () => stmt.all(...params)).map(mapMediaRow);
@@ -397,11 +397,11 @@ function readMediaItems(stmt: StatementSync, params: SQLInputValue[]): MediaItem
   return rows.map(([
     id, library_id, filename, media_type, width, height, duration_ms, taken_at, taken_at_ts,
     month_bucket, estimated_period, day_bucket, thumbhash, thumb_ready, missing_since, live_photo_rel_path,
-    is_favorite, rating, is_organized, is_screenshot, file_size, mtime_ms, location_name, deleted_at,
+    is_favorite, rating, is_organized, is_screenshot, is_hdr, file_size, mtime_ms, location_name, deleted_at,
   ]) => mapMediaRow({
     id, library_id, filename, media_type, width, height, duration_ms, taken_at, taken_at_ts,
     month_bucket, estimated_period, day_bucket, thumbhash, thumb_ready, missing_since, live_photo_rel_path,
-    is_favorite, rating, is_organized, is_screenshot, file_size, mtime_ms, location_name, deleted_at,
+    is_favorite, rating, is_organized, is_screenshot, is_hdr, file_size, mtime_ms, location_name, deleted_at,
   }));
 }
 

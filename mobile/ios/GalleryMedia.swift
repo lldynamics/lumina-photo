@@ -697,6 +697,14 @@ struct GalleryViewer: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             items = snapshot.items
+            // A page fetched before the HDR lookup may still have an unknown flag.
+            // Keep the result only for a matching scan or a verified identical original.
+            if let prior = anchor.remote, let known = prior.isHDR,
+               let fresh = items[next].remote, fresh.isHDR == nil, fresh.isMissing != true, fresh.deletedAt == nil,
+               prior.sourceVersion == fresh.sourceVersion, prior.sameMetadata(as: fresh),
+               prior.sourceVersion != nil || prior.canRepresent(fresh) {
+                items[next].remote?.isHDR = known
+            }
             pageCenter = min(items.count - 1, max(0, pageCenter + shift))
             index = next
         }
@@ -953,6 +961,7 @@ struct GalleryViewer: View {
             }
             .onDisappear { pageRequest = UUID(); pageJob?.cancel(); pageJob = nil; neighborCache.stop() }
             .modifier(DisplayControls(owner: screenOwner, current: current, confirm: $confirmScreen, notice: $notice))
+            .task(id: current.remote?.isHDR == nil ? current.revision : nil) { await resolveHDR() }
             .task(id: current.revision) {
                 guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { neighborCache.stop(); return }
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
@@ -1121,6 +1130,37 @@ struct GalleryViewer: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    private func resolveHDR() async {
+        guard !previewOnly, !current.video, !current.isHDR, let remote = current.remote,
+              remote.isMissing != true, remote.deletedAt == nil, remote.isHDR == nil,
+              let api = store.api else { return }
+        // Older servers and offline catalogs may not have indexed this field.
+        // Never download an original just to draw the badge.
+        do {
+            try await Task.sleep(for: .milliseconds(400))
+            guard api.matchesAccess(store.api), remote.revision == current.remote?.revision else { return }
+            var hasHDR: Bool?
+            if let file = await OfflineFiles.shared.file(remote, session: api.session) {
+                let gainMap = await Task.detached(priority: .utility) {
+                    CaptureInfo(CGImageSourceCreateWithURL(file as CFURL, nil)).hasGainMap
+                }.value
+                if gainMap { hasHDR = true }
+            }
+            if hasHDR == nil && !store.offline {
+                try Task.checkCancellation()
+                let fresh: RemotePhoto = try await api.get("media/\(remote.id)/hdr")
+                guard fresh.sameMetadata(as: remote), fresh.isMissing != true, fresh.deletedAt == nil,
+                      remote.sourceVersion == nil || fresh.sourceVersion == remote.sourceVersion else { return }
+                hasHDR = fresh.isHDR
+            }
+            guard !Task.isCancelled, api.matchesAccess(store.api), remote.revision == current.remote?.revision,
+                  current.remote?.isHDR == nil, let hasHDR else { return }
+            items[index].remote?.isHDR = hasHDR
+        } catch {
+            if !Task.isCancelled { await store.handle(error, scope: api.session.scope) }
         }
     }
 
@@ -1454,6 +1494,7 @@ struct PhotoDetails: View {
         var colorSpace: String?
         var bitDepth: Int?
         var hasGainMap: Bool?
+        var isHDR: Bool?
         var formatLabel: String?
         mutating func update(_ info: CaptureInfo) {
             cameraModel = info.camera ?? cameraModel
@@ -1507,14 +1548,14 @@ struct PhotoDetails: View {
                             .lineLimit(2)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
-                        if (item.rawBadge ?? detail.formatLabel) != nil || item.isHDR || detail.hasGainMap == true {
+                        if (item.rawBadge ?? detail.formatLabel) != nil || item.isHDR || detail.isHDR == true || detail.hasGainMap == true {
                             HStack(spacing: 6) {
                                 if let badge = item.rawBadge ?? detail.formatLabel {
                                     Text(badge).font(.caption2.bold())
                                         .padding(.horizontal, 6).padding(.vertical, 2)
                                         .background(.secondary.opacity(0.16), in: Capsule())
                                 }
-                                if item.isHDR || detail.hasGainMap == true {
+                                if item.isHDR || detail.isHDR == true || detail.hasGainMap == true {
                                     Text("HDR").font(.caption2.bold())
                                         .padding(.horizontal, 6).padding(.vertical, 2)
                                         .background(.yellow.opacity(0.22), in: Capsule())
@@ -1737,7 +1778,8 @@ struct PhotoDetails: View {
         if let badge = item.rawBadge ?? detail.formatLabel { parts.append(badge) }
         if let cs = detail.colorSpace { parts.append(cs) }
         if let depth = detail.bitDepth { parts.append("\(depth)-bit") }
-        if item.isHDR || detail.hasGainMap == true { parts.append("HDR Gain Map") }
+        if detail.hasGainMap == true { parts.append("HDR Gain Map") }
+        else if item.isHDR || detail.isHDR == true { parts.append("HDR") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
