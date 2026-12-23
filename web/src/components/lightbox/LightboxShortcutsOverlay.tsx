@@ -4,7 +4,9 @@ import { useModalFocus } from '../../hooks/useModalFocus';
 
 const BROWSE_SHORTCUTS: Array<[string, string]> = [
   ['← / →', '上一张 / 下一张'],
-  ['Space', '幻灯片播放 / 暂停'],
+  ['Space', '视频或幻灯片播放 / 暂停'],
+  ['J / L', '视频后退 / 前进 10 秒'],
+  ['K / M', '视频播放暂停 / 静音开关'],
   ['+ / -', '放大 / 缩小照片'],
   ['Z / 双击', '2× 缩放 / 还原'],
   ['Esc', '关闭面板 / 退出灯箱'],

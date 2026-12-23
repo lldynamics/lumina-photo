@@ -46,6 +46,7 @@ import {
 import { clampPanOffset, computeFocalZoomPan, isDoubleTap, resizePanOffset, supportsWebFileShare } from '../lib/mobileOrganize';
 import { observeViewportChanges } from '../lib/viewport';
 import type { SlideshowIntervalSec } from '../lib/preferences';
+import { Filmstrip } from './lightbox/Filmstrip';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import type {
   AlbumNode,
@@ -182,14 +183,29 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const [transcodeStartSec, setTranscodeStartSec] = useState(0);
   const [playheadOffsetSec, setPlayheadOffsetSec] = useState(0);
   const [transcodeDraftSec, setTranscodeDraftSec] = useState<number | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [paused, setPaused] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [rate, setRate] = useState(1);
+  const isTranscodingActive = transcodeVideo || videoQuality !== 'original';
+  const togglePlayback = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) void video.play().catch(() => setPaused(true));
+    else video.pause();
+  }, []);
   const seekDraft = useRef<number | null>(null);
   const commitSeek = useCallback(() => {
     if (seekDraft.current === null) return;
+    if (seekDraft.current === transcodeStartSec && videoRef.current) {
+      // A transcoded stream is not natively seekable. Reload this segment.
+      videoRef.current.load();
+    }
     setTranscodeStartSec(seekDraft.current);
     setPlayheadOffsetSec(0);
     seekDraft.current = null;
     setTranscodeDraftSec(null);
-  }, []);
+  }, [transcodeStartSec]);
   const [videoError, setVideoError] = useState(false);
   const [videoRetryKey, setVideoRetryKey] = useState(0);
   const [splittingLive, setSplittingLive] = useState(false);
@@ -375,6 +391,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
     setTranscodeDraftSec(null);
     setVideoError(false);
     setVideoRetryKey(0);
+    setPaused(false);
     setPlayingLive(false);
     setLiveTranscode(false);
     setLiveDownloadOpen(false);
@@ -640,6 +657,24 @@ export const Lightbox: React.FC<LightboxProps> = ({
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
+      } else if (currentItem?.mediaType === 'video' && videoRef.current && [' ', 'k', 'j', 'l', 'm'].includes(key)) {
+        if (key === ' ' && target?.closest('button:focus-visible, a:focus-visible')) return;
+        e.preventDefault();
+        const video = videoRef.current;
+        // After a keyboard transport command, Space belongs to the player.
+        if (target !== video) video.focus({ preventScroll: true });
+        if (key === 'j' || key === 'l') {
+          const duration = (currentItem.durationMs ?? 0) / 1000 || video.duration;
+          if (!Number.isFinite(duration) || duration <= 0) return;
+          const position = Math.max(0, Math.min(duration - 1, transcodeStartSec + video.currentTime + (key === 'j' ? -10 : 10)));
+          if (isTranscodingActive) {
+            seekDraft.current = Math.floor(position);
+            commitSeek();
+          } else video.currentTime = position;
+        } else if (!e.repeat) {
+          if (key === 'm') video.muted = !video.muted;
+          else togglePlayback();
+        }
       } else if (e.key === ' ' && currentItem?.mediaType !== 'video') {
         if (target?.closest('button, a, video, [role="button"]')) return;
         e.preventDefault();
@@ -691,7 +726,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [
     cropModeOpen, infoOpen, transformBusy, editBusy, liveDownloadOpen, shortcutsOpen, onClose, goPrev, goNext,
     items.length, shareToken, readOnly, applySingleUpdate, applyBatch, handleRotate, openCropEditor,
-    adjustZoom, resetZoom, isFav, detail?.faces, currentItem?.mediaType,
+    adjustZoom, resetZoom, isFav, detail?.faces, currentItem?.mediaType, currentItem?.durationMs, transcodeStartSec, isTranscodingActive, commitSeek, togglePlayback,
   ]);
 
   const modalRef = useModalFocus(Boolean(currentItem));
@@ -781,7 +816,6 @@ export const Lightbox: React.FC<LightboxProps> = ({
       onVideoQualityChange?.(nextQuality);
     }
   };
-  const isTranscodingActive = transcodeVideo || videoQuality !== 'original';
 
   return (
     <div
@@ -866,7 +900,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 {[[-0.5, '缩小', ZoomOut], [0.5, '放大', ZoomIn]].map(([delta, label, Icon]) => {
                   const IconComp = Icon as typeof ZoomOut;
                   return (
-                    <button key={label as string} type="button" onClick={() => adjustZoom(delta as number)} className={`hidden sm:block ${ICON_BTN}`} title={label as string}>
+                    <button key={label as string} type="button" data-keep-open aria-label={label as string} onClick={() => adjustZoom(delta as number)} className={ICON_BTN} title={label as string}>
                       <IconComp className="w-4 h-4" />
                     </button>
                   );
@@ -875,7 +909,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 {!shareToken && !readOnly && (
                   <>
                     {!currentItem.hasLivePhoto && ([[270, '逆时针旋转 90° (Shift+R)', RotateCcw], [90, '顺时针旋转 90° (R)', RotateCw]] as const).map(([angle, title, Icon]) => (
-                      <button key={angle} type="button" disabled={editBusy} onClick={() => void handleRotate(angle)} className={`${ICON_BTN} disabled:opacity-40`} title={title}>
+                      <button key={angle} type="button" data-keep-open aria-label={title} disabled={editBusy} onClick={() => void handleRotate(angle)} className={`${ICON_BTN} disabled:opacity-40`} title={title}>
                         <Icon className="w-4 h-4" />
                       </button>
                     ))}
@@ -897,7 +931,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                         disabled={editBusy}
                         onClick={() => void handleRevertOriginal()}
                         className="px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/35 text-amber-200 transition-colors disabled:opacity-40"
-                        title="无损恢复至首次旋转/裁剪前的最初原图"
+                        aria-label="无损恢复至首次旋转/裁剪前的最初原图" title="无损恢复至首次旋转/裁剪前的最初原图"
                       >
                         <History className="w-3.5 h-3.5" />
                         <span>还原原图</span>
@@ -907,7 +941,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 )}
 
                 {scale > 1 && (
-                  <button type="button" onClick={resetZoom} className={ICON_BTN} title="还原尺寸">
+                  <button type="button" onClick={resetZoom} data-keep-open className={ICON_BTN} aria-label="还原尺寸" title="还原尺寸">
                     <Maximize2 className="w-4 h-4" />
                   </button>
                 )}
@@ -916,10 +950,10 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
             {!shareToken && !readOnly && (
               <>
-                <button type="button" onClick={() => void applySingleUpdate({ isFavorite: !isFav })} className={`hidden lg:block ${ICON_BTN}`} title="收藏 (F)">
+                <button type="button" onClick={() => void applySingleUpdate({ isFavorite: !isFav })} className={`hidden lg:block ${ICON_BTN}`} aria-label="收藏" title="收藏 (F)">
                   <Heart className={`w-4 h-4 ${isFav ? 'text-rose-500 fill-rose-500' : 'text-white'}`} />
                 </button>
-                <button type="button" onClick={() => void applyBatch('trash')} className="hidden lg:block p-2 rounded-full bg-white/10 hover:bg-rose-600 transition-colors" title="移入回收站 (X)">
+                <button type="button" onClick={() => void applyBatch('trash')} className="hidden lg:block p-2 rounded-full bg-white/10 hover:bg-rose-600 transition-colors" aria-label="移入回收站" title="移入回收站 (X)">
                   <Trash2 className="w-4 h-4" />
                 </button>
               </>
@@ -933,6 +967,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors text-white ${
                     slideshowPlaying ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-white/10 hover:bg-white/20'
                   }`}
+                  aria-label={slideshowPlaying ? '暂停幻灯片' : '开始幻灯片自动播放'}
                   title={slideshowPlaying ? '暂停幻灯片 (Space)' : '开始幻灯片自动播放 (Space)'}
                 >
                   {slideshowPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
@@ -962,6 +997,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 type="button"
                 onClick={() => setShowFaceBoxes((v) => !v)}
                 className={`p-2 rounded-full transition-colors text-white ${showFaceBoxes ? 'bg-sky-600' : 'bg-white/10 hover:bg-white/20'}`}
+                aria-label={showFaceBoxes ? '隐藏人脸框' : '显示人脸框'}
                 title={showFaceBoxes ? '隐藏原图人脸框 (B)' : `显示原图人脸框 (${detail.faces.length} 张脸, 快捷键 B)`}
               >
                 <ScanFace className="w-4 h-4" />
@@ -974,7 +1010,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 disabled={nativeSharing}
                 onClick={() => void handleNativeShare()}
                 className="px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 bg-white/10 hover:bg-white/20 text-white transition-colors disabled:opacity-50"
-                title="调用系统分享面板（存到手机相册 / 发送给好友）"
+                aria-label="调用系统分享面板" title="调用系统分享面板（存到手机相册 / 发送给好友）"
               >
                 <Share2 className="w-3.5 h-3.5" />
                 <span>{nativeSharing ? '准备中…' : '存相册/分享'}</span>
@@ -989,7 +1025,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1 transition-colors text-white ${
                     liveDownloadOpen ? 'bg-white/25' : 'bg-white/10 hover:bg-white/20'
                   }`}
-                  aria-expanded={liveDownloadOpen} title="下载实况照片（支持打包原图+视频套装）"
+                  aria-expanded={liveDownloadOpen} aria-label="下载实况照片" title="下载实况照片（支持打包原图+视频套装）"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">下载实况</span>
@@ -1033,7 +1069,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 href={originalHref}
                 {...(shareToken ? {} : { download: currentItem.filename })}
                 className={ICON_BTN}
-                title="下载原文件"
+                aria-label="下载原文件" title="下载原文件"
               >
                 <Download className="w-4 h-4" />
               </a>
@@ -1043,7 +1079,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
               type="button"
               onClick={() => setShortcutsOpen((v) => !v)}
               className={`hidden sm:block p-2 rounded-full transition-colors text-white ${shortcutsOpen ? 'bg-white/25' : 'bg-white/10 hover:bg-white/20'}`}
-              title="快捷键速查 (?)"
+              aria-label="快捷键速查" title="快捷键速查 (?)"
             >
               <Keyboard className="w-4 h-4" />
             </button>
@@ -1053,7 +1089,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 type="button"
                 onClick={() => setInfoOpen((v) => !v)}
                 className={`${readOnly ? '' : 'hidden lg:block'} p-2 rounded-full transition-colors ${infoOpen ? 'bg-blue-600 text-white' : 'bg-white/10 hover:bg-white/20'}`}
-                title="照片信息与整理 (I)"
+                aria-label="照片信息与整理" title="照片信息与整理 (I)"
               >
                 <Info className="w-4 h-4" />
               </button>
@@ -1248,13 +1284,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
           )}
 
           {!cropModeOpen && currentIndex > 0 && (
-            <button type="button" onClick={goPrev} className={`${NAV_BTN} left-4`} title="上一张 (←)">
+            <button type="button" onClick={goPrev} className={`${NAV_BTN} left-4`} aria-label="上一张" title="上一张 (←)">
               <ChevronLeft className="w-6 h-6" />
             </button>
           )}
 
           {currentItem.mediaType === 'video' ? (
-            <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-3">
+            <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-3 bg-black">
               {videoError ? (
                 <div className="max-w-sm rounded-2xl bg-zinc-900/90 border border-white/10 px-6 py-5 text-center space-y-3">
                   <div className="text-sm font-medium text-white">视频加载或转码播放失败</div>
@@ -1279,7 +1315,19 @@ export const Lightbox: React.FC<LightboxProps> = ({
                   key={`${currentItem.id}-${isTranscodingActive}-${videoQuality}-${transcodeStartSec}-${videoRetryKey}`}
                   src={mediaVideoUrl(currentItem.id, isTranscodingActive, shareToken, isTranscodingActive ? transcodeStartSec : undefined, videoQuality)}
                   poster={mediaThumbLgUrl(currentItem.id, shareToken, effectiveMtime)}
-                  controls autoPlay playsInline
+                  ref={videoRef}
+                  tabIndex={0} autoFocus
+                  aria-label="视频播放器"
+                  controls={!isTranscodingActive} autoPlay={!paused} playsInline muted={muted}
+                  onPlay={() => setPaused(false)} onPause={() => setPaused(true)}
+                  onVolumeChange={e => setMuted(e.currentTarget.muted)}
+                  onRateChange={e => setRate(e.currentTarget.playbackRate)}
+                  onLoadedMetadata={e => { e.currentTarget.playbackRate = rate; }}
+                  onCanPlay={e => {
+                    const video = e.currentTarget;
+                    if (!paused && video.paused) void video.play().catch(() => setPaused(true));
+                  }}
+                  onClick={isTranscodingActive ? togglePlayback : undefined}
                   controlsList={!allowDownload ? 'nodownload' : undefined}
                   onTimeUpdate={(e) => isTranscodingActive && setPlayheadOffsetSec(e.currentTarget.currentTime || 0)}
                   onEnded={() => slideshowPlaying && advanceSlideshow()}
@@ -1308,13 +1356,28 @@ export const Lightbox: React.FC<LightboxProps> = ({
                       onBlur={commitSeek}
                       onKeyUp={commitSeek}
                       aria-label="转码流定位进度"
-                      className="flex-1 accent-blue-500 cursor-pointer"
+                      className="flex-1 min-w-0 accent-blue-500 cursor-pointer"
                     />
                     <span className="tabular-nums shrink-0 text-zinc-400">{formatDuration(currentItem.durationMs)}</span>
                   </div>
                 );
               })()}
 
+              {!videoError && <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
+                {isTranscodingActive && <>
+                  <button type="button" className="px-3 min-h-10 rounded-full bg-white/10" onClick={togglePlayback}>{paused ? '播放' : '暂停'}</button>
+                  <button type="button" className="px-3 min-h-10 rounded-full bg-white/10" onClick={() => setMuted(!muted)}>{muted ? '取消静音' : '静音'}</button>
+                  <button type="button" className="px-3 min-h-10 rounded-full bg-white/10" onClick={() => {
+                    const stage = videoRef.current?.parentElement;
+                    if (document.fullscreenElement) void document.exitFullscreen();
+                    else void stage?.requestFullscreen?.().catch(() => {});
+                  }}>全屏</button>
+                </>}
+                <select aria-label="播放倍速" className="rounded-xl bg-zinc-800 p-2" value={rate}
+                  onChange={e => { if (videoRef.current) videoRef.current.playbackRate = Number(e.target.value); }}>
+                  {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(speed => <option key={speed} value={speed}>{speed}×</option>)}
+                </select>
+              </div>}
               <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
                 {([
                   { id: 'native', label: '原画直播', active: !isTranscodingActive, onClick: () => resetVideoState(false, 'original', true) },
@@ -1420,12 +1483,15 @@ export const Lightbox: React.FC<LightboxProps> = ({
           )}
 
           {!cropModeOpen && currentIndex < items.length - 1 && (
-            <button type="button" onClick={goNext} className={`${NAV_BTN} right-4`} title="下一张 (→)">
+            <button type="button" onClick={goNext} className={`${NAV_BTN} right-4`} aria-label="下一张" title="下一张 (→)">
               <ChevronRight className="w-6 h-6" />
             </button>
           )}
         </div>
 
+        {!shareToken && !cropModeOpen && !chromeHidden && !slideshowPlaying && items.length > 1 && (
+          <Filmstrip items={items} index={currentIndex} choose={onChangeId} />
+        )}
         {!shareToken && (
           <div className={`@container px-3 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300 transition-opacity duration-200 ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>
             <div className="flex items-center gap-1 max-lg:@max-[26rem]:mx-auto">
@@ -1436,7 +1502,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
                     type="button"
                     onClick={() => void applySingleUpdate({ rating: rating === star ? 0 : star })}
                     className="size-10 sm:size-auto sm:p-1 flex items-center justify-center hover:scale-110 transition-transform"
-                    title={`设为 ${star} 星 (快捷键 ${star})`}
+                    aria-label={`设为 ${star} 星`} title={`设为 ${star} 星 (快捷键 ${star})`}
                   >
                     <Star className={`w-5 h-5 sm:w-4 sm:h-4 ${star <= rating ? 'text-amber-400 fill-amber-400' : 'text-zinc-600'}`} />
                   </button>
@@ -1478,7 +1544,7 @@ export const Lightbox: React.FC<LightboxProps> = ({
 
             <div className="hidden lg:@min-[45rem]:flex items-center gap-4 text-[11px] text-zinc-400">
               <span>←/→ 切换</span>
-              {items.length > 1 && <span>Space 幻灯片</span>}
+              {currentItem.mediaType === 'video' ? <span>Space / K 播放暂停 · J / L 跳转 · M 静音</span> : items.length > 1 && <span>Space 幻灯片</span>}
               {!readOnly && (
                 <>
                   <span>1-5 打星</span>
