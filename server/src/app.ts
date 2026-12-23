@@ -71,7 +71,7 @@ const COMPRESS_MIN_BYTES = 1024;
 
 const VIEWER_FORBIDDEN_EXACT = new Set(['/api/system/browse-dirs', '/api/system/diagnostics', '/api/system/clear-cache', '/api/shares', '/api/folder-privacy/rule', '/api/folder-privacy/rules']);
 const VIEWER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/'];
-const VIEWER_ALLOWED_MUTATIONS = new Set(['/api/export/prepare', '/api/folder-privacy/unlock', '/api/folder-privacy/lock']);
+const VIEWER_ALLOWED_MUTATIONS = new Set(['/api/auth/renew', '/api/export/prepare', '/api/folder-privacy/unlock', '/api/folder-privacy/lock']);
 
 const MEMBER_FORBIDDEN_EXACT = new Set([
   '/api/media/purge',

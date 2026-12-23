@@ -391,7 +391,7 @@ enum GalleryError: LocalizedError {
         case .login: return "请先登录 NAS 相册。"
         case .credentials: return "相册账号或密码不正确。已设置管理员账号时，请填写完整账号。"
         case .incompleteSession: return "未收到完整的登录会话，请检查相册地址和 HTTPS 代理设置。"
-        case .expired, .loginRejected: return "登录已失效，请在「我的」重新登录。"
+        case .expired, .loginRejected: return "NAS 已锁定，请在「我的」重新验证身份。"
         case .differentAccount: return "账号、图库权限或登录状态已变化，无法沿用原有离线内容。请检查账号和访问权限。"
         case .noExtension: return "服务没有延长有效期，请稍后再试。原到期时间不变。"
         case .unavailable(429): return "请求过于频繁，请稍后再试。"
@@ -414,6 +414,13 @@ struct GallerySession: Codable, Sendable, Equatable {
     var username: String?
     var role: String?
     var account: NASAccount?
+
+    var isLocked: Bool { cookie.isEmpty || expires <= Date() }
+
+    var locked: Self {
+        Self(origin: origin, displayName: displayName, cookie: "", proof: "", expires: expires,
+             scope: scope, username: username, role: role, account: account)
+    }
 
     var isGlobalAdmin: Bool {
         guard role == "admin" else { return false }
@@ -473,7 +480,7 @@ struct GallerySession: Codable, Sendable, Equatable {
     }
 
     func request(_ path: String, query: [String: String] = [:], extraCookie: String? = nil) throws -> URLRequest {
-        guard expires > Date() else { throw GalleryError.expired }
+        guard !isLocked else { throw GalleryError.expired }
         var url = origin.appending(path: "api/" + path)
         if !query.isEmpty {
             url.append(queryItems: query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) })

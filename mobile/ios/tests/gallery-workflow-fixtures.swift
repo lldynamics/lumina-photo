@@ -157,7 +157,7 @@ enum GalleryWorkflowFixtures {
         let time = Date(timeIntervalSince1970: 1_800_000_000)
         let account = NASAccount(id: 3, username: "tester", displayName: "合成", role: "member", allowedLibraryIds: [2, 1])
         func session(_ account: NASAccount, age: TimeInterval = 100, url: URL? = nil) -> GallerySession {
-            GallerySession(origin: url ?? root, displayName: account.displayName, cookie: UUID().uuidString, proof: "",
+            GallerySession(origin: url ?? root, displayName: account.displayName, cookie: UUID().uuidString, proof: "fixture",
                            expires: time.addingTimeInterval(age), scope: UUID(), username: account.username,
                            role: account.role, account: account)
         }
@@ -187,6 +187,15 @@ enum GalleryWorkflowFixtures {
         do { try book.renew(original, confirmed: account, fresh: fresh, now: time); preconditionFailure("stale") }
         catch GalleryError.expired {}
         let admin = NASAccount(id: nil, username: "admin", displayName: "管理员", role: "admin", allowedLibraryIds: nil)
+        let locked = original.locked
+        precondition(locked.isLocked && locked.scope == original.scope && locked.cookie.isEmpty && locked.proof.isEmpty)
+        var retained = NASProfiles(sessions: [locked], selected: original.scope)
+        for other in [session(wrong), session(restricted), session(viewer), session(account, url: URL(string: "https://other.invalid")!)] {
+            do { _ = try retained.unlock(locked, fresh: other, now: time); preconditionFailure("wrong unlock") }
+            catch GalleryError.differentAccount {}
+        }
+        let restored = try retained.unlock(locked, fresh: fresh, now: time)
+        precondition(restored.scope == original.scope && restored.cookie == fresh.cookie && retained.active == restored)
         let originalAdmin = session(admin)
         var administrator = NASProfiles(sessions: [originalAdmin], selected: originalAdmin.scope)
         let renewed = try administrator.renew(originalAdmin, confirmed: admin, fresh: session(admin, age: 600), now: time)

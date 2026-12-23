@@ -292,3 +292,29 @@ test('concurrent multipart streams share the available space and release their r
   assert.equal((await first).statusCode,200);
   assert.equal((await upload('yellow')).statusCode,200);
 });
+
+test('active mobile session rotates once on the final day and keeps viewer permissions', async t => {
+  const { app } = await setup(t);
+  const username = 'reader', passcode = 'fixture-reader';
+  const result = await app.inject({ method: 'POST', url: '/api/users', payload: { username, role: 'viewer', passcode } });
+  assert.equal(result.statusCode, 201, result.body);
+  const start = Date.now(), day = 86_400_000;
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', remoteAddress, payload: { username, passcode } });
+  assert.equal(login.statusCode, 200, login.body);
+  const cookie = sessionCookie(login.headers['set-cookie']);
+  const renew = (value: string) => app.inject({ method: 'POST', url: '/api/auth/renew', remoteAddress, headers: { cookie: value } });
+  assert.equal((await renew(cookie)).statusCode, 409);
+  now += 29.5 * day;
+  const response = await renew(cookie);
+  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(response.json().status.currentUser.role, 'viewer');
+  assert.equal((await renew(cookie)).statusCode, 401);
+  const next = sessionCookie(response.headers['set-cookie']);
+  assert.notEqual(cookie, next);
+  now += 29.5 * day;
+  assert.equal((await renew(next)).statusCode, 409);
+  now += day;
+  assert.equal((await renew(next)).statusCode, 401);
+});

@@ -95,7 +95,7 @@ extension LibrarySignal {
         case .matched: "原件内容一致，未取得独立备份凭据。请保留本机原件。"
         case .phone: "当前没有上传记录或已匹配的 NAS 照片。可前往备份页上传。"
         case .nas: "未匹配本机原件。可以下载到系统相册或保存为离线相册。"
-        case .offline: "登录有效期内可离线查看。退出登录或到期后会清除离线副本。"
+        case .offline: "登录有效期内可离线查看。到期后锁定，退出登录时清除离线副本。"
         }
     }
 }
@@ -153,7 +153,7 @@ struct StatusSheet: View {
                     LabeledContent("上次回执核验", value: current.local?.checkedAt?.formatted() ?? "暂无可用记录")
                 }
                 Section("离线查看") {
-                    Text("离线副本用于在 App 内查看，退出账号或登录到期后会清除，不能用于核验独立备份。")
+                    Text("离线副本用于在 App 内查看，到期锁定，退出账号时清除，不能用于核验独立备份。")
                         .font(.footnote).foregroundStyle(.secondary)
                     if store.hasOfflineCopy(current.remote), let expires = store.api?.session.expires {
                         LabeledContent("保留至", value: expires.formatted())

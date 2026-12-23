@@ -645,6 +645,32 @@ export function registerAuthRoutes(
     },
   );
 
+  // Only a current, proof-bound login can rotate once, in its last day.
+  // Re-evaluate synchronously with rotation so logout and permission changes win.
+  app.post('/api/auth/renew', { bodyLimit: 1024 }, async (req, reply) => {
+    const status = evaluateAdminAuth(req, cfg, db, adminSecret);
+    const user = req.cookies[USER_COOKIE_NAME];
+    const admin = req.cookies[ADMIN_COOKIE_NAME];
+    if (!status.authenticated || !status.currentUser || !!user === !!admin) {
+      return reply.code(401).send({ error: '请重新验证身份' });
+    }
+    const prefix = user ? 'user' : 'admin-v2';
+    const previous = verifySignedToken<{ exp: number; renewed?: boolean; fp?: string; uid?: number; h?: string; e?: number }>(
+      user || admin, prefix, db, adminSecret,
+    );
+    if (!previous) return reply.code(401).send({ error: '请重新验证身份' });
+    if (previous.renewed || previous.exp - Date.now() > 86_400_000) {
+      return reply.code(409).send({ error: '当前登录不满足自动续期条件' });
+    }
+    const claims = user ? { uid: previous.uid, h: previous.h, e: previous.e } : { r: 'admin', fp: previous.fp };
+    const next = signSignedToken(prefix, { ...claims, renewed: true }, adminSecret);
+    const options = cookieOptions(req, cfg);
+    revokePriorSessionsAndUnlocks(req, reply, options.secure, []);
+    setSessionCookie(reply, user ? USER_COOKIE_NAME : ADMIN_COOKIE_NAME, next.token, options, adminSecret);
+    reply.header('Cache-Control', 'no-store');
+    return { ok: true, status: clientStatus(status) };
+  });
+
   app.post('/api/auth/logout', { bodyLimit: 1024 }, async (req, reply) => {
     const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
     revokePriorSessionsAndUnlocks(req, reply, isSecureRequest(req, cfg), [ADMIN_COOKIE_NAME, USER_COOKIE_NAME], {

@@ -43,12 +43,24 @@ struct NASProfiles: Codable, Sendable {
     @discardableResult
     mutating func renew(_ old: GallerySession, confirmed: NASAccount, fresh: GallerySession,
                         now: Date = Date()) throws -> GallerySession {
-        guard let index = sessions.firstIndex(of: old), old.expires > now else { throw GalleryError.expired }
+        guard !old.cookie.isEmpty, old.expires > now else { throw GalleryError.expired }
+        return try replace(old, confirmed: confirmed, fresh: fresh, now: now)
+    }
+
+    mutating func unlock(_ old: GallerySession, fresh: GallerySession, now: Date = Date()) throws -> GallerySession {
+        guard old.cookie.isEmpty, let account = old.account else { throw GalleryError.differentAccount }
+        return try replace(old, confirmed: account, fresh: fresh, now: now)
+    }
+
+    private mutating func replace(_ old: GallerySession, confirmed: NASAccount, fresh: GallerySession,
+                                  now: Date) throws -> GallerySession {
+        guard let index = sessions.firstIndex(of: old), fresh.expires > now,
+              !fresh.cookie.isEmpty, !fresh.proof.isEmpty else { throw GalleryError.expired }
         guard old.origin == fresh.origin, old.username == confirmed.username, old.role == confirmed.role,
               old.account?.corresponds(to: confirmed) != false,
               let account = fresh.account, confirmed.corresponds(to: account),
               fresh.username == account.username, fresh.role == account.role else { throw GalleryError.differentAccount }
-        guard fresh.expires > old.expires else { throw GalleryError.noExtension }
+        guard old.cookie.isEmpty || fresh.expires > old.expires else { throw GalleryError.noExtension }
         let next = GallerySession(origin: old.origin, displayName: fresh.displayName, cookie: fresh.cookie,
                                   proof: fresh.proof, expires: fresh.expires, scope: old.scope,
                                   username: fresh.username, role: fresh.role, account: account)
@@ -198,6 +210,16 @@ struct GalleryAPI: Sendable {
         let (data, response) = try await GalleryTransport.login.galleryData(for: req, limit: 1024 * 1024)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
         return try loginResponse(url: url, data: data, http: http)
+    }
+
+    func renewSession() async throws -> GallerySession {
+        var request = try session.request("auth/renew")
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        let (data, response) = try await GalleryTransport.login.galleryData(for: request, limit: 1024 * 1024)
+        try check(response)
+        guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
+        return try Self.loginResponse(url: session.origin, data: data, http: http)
     }
 
     static func loginResponse(url: URL, data: Data, http: HTTPURLResponse) throws -> GallerySession {

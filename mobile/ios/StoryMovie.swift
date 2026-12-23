@@ -292,7 +292,7 @@ struct StoryExportPage: View {
             Button("放弃未保存的修改并关闭", role: .destructive) { discard = true }
           }
         } else if !frozen {
-          Label(saving || saved != settings ? "正在保存草稿…" : (deviceOnly ? "本机草稿已保存，退出账号仍可继续" : "账号草稿已保存，到期前请续期或导出成片"),
+          Label(saving || saved != settings ? "正在保存草稿…" : (deviceOnly ? "本机草稿已保存，退出账号仍可继续" : "账号草稿已保存"),
                 systemImage: saving || saved != settings ? "clock" : "checkmark.circle")
             .font(.footnote).foregroundStyle(.secondary)
         }

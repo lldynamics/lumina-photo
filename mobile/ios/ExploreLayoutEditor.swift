@@ -53,7 +53,7 @@ struct ExploreLayoutEditor: View {
                     Button("清空当前最近记录", role: .destructive) { clear = true }
                     if let issue { Text(issue).foregroundStyle(.red).font(.callout) }
                 } footer: {
-                    Text("最近记录和草稿仅在本机保存，按登录账号分开。退出或到期后会移除该账号的记录与草稿。")
+                    Text("最近记录和草稿仅在本机保存，按登录账号分开。到期锁定，退出时移除该账号的记录与草稿。")
                 }
                 Button("恢复默认布局") { order = ""; hidden = ""; pins = "" }
             }

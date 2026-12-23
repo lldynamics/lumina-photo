@@ -456,11 +456,22 @@ final class GalleryStore {
         restoreProfiles()
     }
 
+    private func readProfiles() throws -> NASProfiles {
+        var book = try GalleryKeychain.read()
+        for index in book.sessions.indices {
+            let session = book.sessions[index]
+            if UserDefaults.standard.bool(forKey: "gallery.locked." + session.scope.uuidString) {
+                book.sessions[index] = session.locked
+            }
+        }
+        return book
+    }
+
     private func restoreProfiles() {
         do {
-            profiles = try GalleryKeychain.read()
+            profiles = try readProfiles()
             keychainPending = false
-            if let saved = profiles.active, saved.expires > Date() { connect(saved) }
+            if let saved = profiles.active, !saved.isLocked { connect(saved) }
             message = nil
         } catch {
             keychainPending = true
@@ -486,7 +497,7 @@ final class GalleryStore {
     func removeExpiredProfiles() async {
         retentionDate = Date()
         if keychainPending { restoreProfiles() }
-        for session in profiles.sessions where session.expires <= Date() {
+        for session in profiles.sessions where !session.cookie.isEmpty && session.expires <= Date() {
             await forget(session, expired: true)
         }
     }
@@ -719,19 +730,12 @@ final class GalleryStore {
             let account = username.trimmingCharacters(in: .whitespacesAndNewlines)
             let origin = try GallerySession.origin(address)
             if let existing = profiles.sessions.first(where: {
-                $0.origin == origin && $0.username == (account.isEmpty ? "admin" : account) && $0.expires > Date()
+                $0.origin == origin && $0.username == (account.isEmpty ? "admin" : account)
             }) {
-                do {
-                    try await renewCredentials(existing, passcode: passcode)
-                    guard let updated = profiles.sessions.first(where: { $0.scope == existing.scope }) else { throw GalleryError.expired }
-                    if visibleScope != updated.scope { try await switchTo(updated) }
-                    return
-                } catch where existing.invalidated(by: error) {
-                    // A revoked session cannot authorize reusing its offline files.
-                    await forget(existing, expired: true)
-                    guard !keychainPending, !profiles.sessions.contains(existing) else { throw error }
-                    try Task.checkCancellation()
-                }
+                try await renewCredentials(existing, passcode: passcode)
+                guard let updated = profiles.sessions.first(where: { $0.scope == existing.scope }) else { throw GalleryError.expired }
+                if visibleScope != updated.scope { try await switchTo(updated) }
+                return
             }
             let session = try await GalleryAPI.login(address: address, username: account, passcode: passcode)
             do { try await switchTo(session) }
@@ -748,20 +752,62 @@ final class GalleryStore {
     }
 
     func renew(_ session: GallerySession, passcode: String) async throws {
-        guard !signingIn, profiles.sessions.contains(session), session.expires > Date() else { throw GalleryError.expired }
+        guard !signingIn, profiles.sessions.contains(session) else { throw GalleryError.expired }
         signingIn = true
         defer { signingIn = false }
         try await renewCredentials(session, passcode: passcode)
+        if session.isLocked, let updated = profiles.sessions.first(where: { $0.scope == session.scope }) {
+            try await switchTo(updated)
+        }
+    }
+
+    func renewIfNeeded() async {
+        guard !signingIn else { return }
+        signingIn = true
+        defer { signingIn = false }
+        await renewCurrentProfileIfNeeded()
+    }
+
+    private func renewCurrentProfileIfNeeded() async {
+        guard let current = api, !current.session.isLocked,
+              current.session.expires.timeIntervalSinceNow <= 86400, current.session.account != nil else { return }
+        let session = current.session
+        do {
+            let fresh = try await current.renewSession()
+            // The server has retired the old cookie, even if local validation or storage fails.
+            do { try await installCredentials(session, confirmed: session.account, fresh: fresh) }
+            catch { await forget(session, expired: true) }
+        } catch {
+            // Older servers, an offline NAS and the hard renewal limit leave the deadline intact.
+            if session.invalidated(by: error) { await forget(session, expired: true) }
+        }
     }
 
     private func renewCredentials(_ session: GallerySession, passcode: String) async throws {
-        let previous = GalleryAPI(session: session)
-        let access: NASAccess = try await previous.get("auth/status")
-        guard access.authenticated else { throw GalleryError.loginRejected(session.scope, session.expires) }
-        guard let account = access.currentUser, let username = account.username,
-              account.username == session.username, account.role == session.role,
-              session.account?.corresponds(to: account) != false else { throw GalleryError.differentAccount }
-        let fresh = try await GalleryAPI.login(address: session.origin.absoluteString, username: username, passcode: passcode)
+        var old = session
+        var confirmed = session.account
+        if !session.isLocked {
+            do {
+                let access: NASAccess = try await GalleryAPI(session: session).get("auth/status")
+                guard access.authenticated else { throw GalleryError.loginRejected(session.scope, session.expires) }
+                confirmed = access.currentUser
+            } catch where session.invalidated(by: error) {
+                await forget(session, expired: true)
+                old = session.locked
+            }
+        } else if !session.cookie.isEmpty {
+            await forget(session, expired: true)
+            old = session.locked
+        }
+        guard profiles.sessions.contains(old), let account = confirmed, let username = account.username,
+              username == old.username, account.role == old.role,
+              old.account?.corresponds(to: account) != false else { throw GalleryError.differentAccount }
+        let fresh = try await GalleryAPI.login(address: old.origin.absoluteString, username: username, passcode: passcode)
+        try await installCredentials(old, confirmed: account, fresh: fresh)
+        if !old.isLocked && old.cookie != fresh.cookie { await GalleryAPI(session: old).logout() }
+    }
+
+    private func installCredentials(_ session: GallerySession, confirmed: NASAccount?, fresh: GallerySession) async throws {
         do {
             try Task.checkCancellation()
             let albums = try await OfflineFiles.shared.list(session.scope)
@@ -771,11 +817,17 @@ final class GalleryStore {
                 guard ids.isSubset(of: Set(allowed.ids)) else { throw GalleryError.differentAccount }
             }
             try Task.checkCancellation()
-            var book = try GalleryKeychain.read()
-            let updated = try book.renew(session, confirmed: account, fresh: fresh)
+            var book = try readProfiles()
+            guard profiles.sessions.contains(session), let account = confirmed else { throw GalleryError.expired }
+            let updated = try session.cookie.isEmpty ? book.unlock(session, fresh: fresh)
+                : book.renew(session, confirmed: account, fresh: fresh)
             try GalleryKeychain.save(book)
             profiles = book
             keychainPending = false
+            if session.cookie.isEmpty {
+                UserDefaults.standard.removeObject(forKey: "gallery.locked." + session.scope.uuidString)
+                await OfflineFiles.shared.unlock(session.scope)
+            }
             if visibleScope == session.scope {
                 if let current = api { applyFolderUnlockCookie(nil, from: current) }
                 api = GalleryAPI(session: updated)
@@ -786,20 +838,23 @@ final class GalleryStore {
             if fresh.cookie != session.cookie { await GalleryAPI(session: fresh).logout() }
             throw error
         }
-        if fresh.cookie != session.cookie { await previous.logout() }
     }
 
     func selectProfile(_ session: GallerySession) async {
         guard !signingIn, profiles.sessions.contains(session) else { return }
         signingIn = true
         defer { signingIn = false }
-        do { try await switchTo(session) }
-        catch { message = error.localizedDescription }
+        do {
+            try await switchTo(session)
+            // Switching profiles in an active scene does not trigger another foreground event.
+            if api?.session == session && !offline { await renewCurrentProfileIfNeeded() }
+        } catch { message = error.localizedDescription }
     }
 
     private func switchTo(_ session: GallerySession) async throws {
-        guard session.expires > Date() else { throw GalleryError.expired }
-        var book = try GalleryKeychain.read()
+        guard !session.isLocked else { throw GalleryError.expired }
+        var book = try readProfiles()
+        guard !book.sessions.contains(where: { $0.scope == session.scope && $0 != session }) else { throw GalleryError.expired }
         book.activate(session)
         try GalleryKeychain.save(book)
         profiles = book
@@ -863,21 +918,40 @@ final class GalleryStore {
         guard profiles.sessions.contains(session) else { return }
         let scope = session.scope
         let active = scope == visibleScope
+        if expired {
+            guard !session.cookie.isEmpty else { return }
+            if active { disconnect() }
+            // Keep the identity and storage scope, never a usable credential.
+            guard let index = profiles.sessions.firstIndex(of: session) else { return }
+            profiles.sessions[index] = session.locked
+            UserDefaults.standard.set(true, forKey: "gallery.locked." + scope.uuidString)
+            if active { message = GalleryError.expired.localizedDescription }
+            do {
+                var book = try GalleryKeychain.read()
+                guard let i = book.sessions.firstIndex(of: session) else { throw GalleryError.expired }
+                book.sessions[i] = session.locked
+                try GalleryKeychain.save(book)
+            } catch { message = "NAS 已锁定，无法更新钥匙串，请解锁设备后重试。" }
+            await OfflineFiles.shared.lock(scope)
+            return
+        }
         let oldCache = active ? cache : GalleryCache(scope: scope, enabled: false)
         do {
-            var next = try GalleryKeychain.read()
+            var next = try readProfiles()
+            guard next.sessions.contains(session) else { throw GalleryError.expired }
             next.remove(scope)
             try GalleryKeychain.save(next)
             profiles = next
             keychainPending = false
         } catch {
             message = "无法更新钥匙串，请解锁设备后重试。"
-            if !expired { return }
+            return
         }
         if active {
             disconnect()
-            message = expired ? GalleryError.expired.localizedDescription : nil
+            message = nil
         }
+        UserDefaults.standard.removeObject(forKey: "gallery.locked." + scope.uuidString)
         SearchJournal.erase(scope)
         do { try await PickShelf.shared.erase(scope) }
         catch { message = "该账号的挑片和旅行草稿清除失败，请检查设备存储。" }
@@ -905,7 +979,7 @@ final class GalleryStore {
         catch { message = "下载记录清除失败，请检查设备存储。" }
         do { try await OfflineFiles.shared.erase(scope) }
         catch { message = "离线副本清除失败，请检查设备存储。" }
-        if !expired { await GalleryAPI(session: session).logout() }
+        if !session.isLocked { await GalleryAPI(session: session).logout() }
     }
 
     func handle(_ error: Error, scope: UUID) async {

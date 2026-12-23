@@ -77,10 +77,17 @@ actor OfflineFiles {
   private var active = Set<UUID>()
   private var indexed = [UUID: [Int: (SavedAlbum.Entry, URL, Date)]]()
   private var invalidated = Set<UUID>()
+  private var locked = Set<UUID>()
+  func lock(_ scope: UUID) {
+    locked.insert(scope)
+    indexed[scope] = nil
+  }
+  func unlock(_ scope: UUID) { locked.remove(scope) }
   private func folder(_ scope: UUID) -> URL {
     directory.appending(path: "SavedAlbums").appending(path: scope.uuidString)
   }
   func erase(_ scope: UUID) throws {
+    locked.remove(scope)
     invalidated.insert(scope)
     indexed[scope] = nil
     let url = folder(scope)
@@ -133,7 +140,7 @@ actor OfflineFiles {
     }
   }
   func catalog(_ scope: UUID) throws -> [Int: RemotePhoto] {
-    guard !invalidated.contains(scope) else { return [:] }
+    guard !locked.contains(scope), !invalidated.contains(scope) else { return [:] }
     var result = [Int: RemotePhoto]()
     var paths = [Int: (SavedAlbum.Entry, URL, Date)]()
     let marks = (try? notes(scope)) ?? [:]
@@ -158,7 +165,7 @@ actor OfflineFiles {
   }
 
   func file(_ photo: RemotePhoto, session: GallerySession, motion: Bool = false, thumbnail: Bool = false) -> URL? {
-    guard session.expires > Date(), !invalidated.contains(session.scope),
+    guard !session.isLocked, !locked.contains(session.scope), !invalidated.contains(session.scope),
       let (entry, directory, _) = indexed[session.scope]?[photo.id], entry.matches(photo)
     else { return nil }
     let name = thumbnail ? "thumb" : motion ? entry.motion : entry.original
@@ -251,7 +258,7 @@ actor OfflineFiles {
 
   func check(_ session: GallerySession) throws {
     try Task.checkCancellation()
-    guard !invalidated.contains(session.scope), session.expires > Date() else { throw GalleryError.expired }
+    guard !session.isLocked, !locked.contains(session.scope), !invalidated.contains(session.scope) else { throw GalleryError.expired }
   }
 
   func verified(_ photo: RemotePhoto, api: any OfflineService) async throws -> RemotePhoto {

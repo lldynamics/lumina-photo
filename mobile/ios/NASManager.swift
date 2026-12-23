@@ -298,7 +298,7 @@ private struct NASDevice: View {
             LabeledContent("最近刷新图库", value: last?.formatted(date: .abbreviated, time: .shortened) ?? "尚未刷新")
             let sync = UserDefaults.standard.object(forKey: "sync.last." + session.scope.uuidString) as? Date
             LabeledContent("最近跨设备同步", value: sync?.formatted(date: .abbreviated, time: .shortened) ?? "尚未同步")
-            if let info {
+            if !session.isLocked, let info {
                 LabeledContent("图库 · \(info.stats.totalMedia) 项", value: size(info.stats.totalBytes))
                 if let total = capacity?.total, let free = capacity?.free, total > 0 {
                     ProgressView(value: Double(max(0, total - free)), total: Double(total)).tint(.teal)
@@ -315,11 +315,11 @@ private struct NASDevice: View {
             let actions = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout())
             actions {
-                if !current { Button("切换", action: change) }
+                if !current && !session.isLocked { Button("切换", action: change) }
                 if current {
                     Button("控制台", action: openControl)
                 }
-                Button("连接诊断") { Task { await check() } }
+                if !session.isLocked { Button("连接诊断") { Task { await check() } } }
                 if !typeSize.isAccessibilitySize { Spacer() }
                 Button("退出", role: .destructive, action: forget).tint(.red)
             }.buttonStyle(.bordered).disabled(store.signingIn || checking)

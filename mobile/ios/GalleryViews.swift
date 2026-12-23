@@ -153,6 +153,7 @@ struct GalleryRoot: View {
                 .navigationSplitViewStyle(.balanced)
             } else { pages }
         }
+        .id(store.visibleScope)
         .sheet(item: $gallery.backupPage) { TransferView(startAt: $0) }
         .sheet(item: $spotlightAlbum) { link in
             NavigationStack {
@@ -241,10 +242,19 @@ struct GalleryRoot: View {
             store.downloads.attach(store)
             await store.reloadOffline()
         }
+        .task(id: store.api?.session) {
+            guard let session = store.api?.session, session.account != nil else { return }
+            let delay = session.expires.timeIntervalSinceNow - 86400
+            guard delay > 0 else { return } // Foreground handling covers the final day.
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, session == store.api?.session, scene == .active else { return }
+            await store.renewIfNeeded()
+        }
         .task(id: store.profiles.sessions) {
+            // A slow renewal must never delay the lock for this or another NAS.
             let sessions = store.profiles.sessions
-            store.retentionDate = Date()
-            let deadlines = sessions.flatMap { [$0.expires.addingTimeInterval(-86400), $0.expires] }
+            await store.removeExpiredProfiles()
+            let deadlines = sessions.filter { !$0.cookie.isEmpty }.map(\.expires)
             for deadline in Set(deadlines).sorted() where deadline > store.retentionDate {
                 do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
                 guard !Task.isCancelled, sessions == store.profiles.sessions else { return }
@@ -262,6 +272,7 @@ struct GalleryRoot: View {
         .task(id: scene) {
             if scene == .active {
                 await store.removeExpiredProfiles()
+                await store.renewIfNeeded()
                 store.downloads.foreground()
                 TransferAutomation.shared.foreground()
                 async let remote: Void = store.refreshRemote()
@@ -505,9 +516,6 @@ private struct PhotosHome: View {
                 MatchSuggestion(scope: scope).id(scope)
             }
             noticeStrip
-            if let api = store.api {
-                ExpiryNotice(session: api.session, compact: true).padding(.horizontal)
-            }
             BackupStrip(suppressed: BackupAccessory.supported && !tablet) { store.backupPage = .home }
             if !store.canRead && store.source != .nas &&
                 ((store.remote.isEmpty && store.savedOriginals.isEmpty) || store.source == .phone) {
@@ -1077,6 +1085,9 @@ private struct AccountHome: View {
             AccountBackupSection()
             Section {
                 ConnectionSummary(showsReceiver: false)
+                if store.api == nil, let locked = store.profiles.active, locked.isLocked {
+                    ExpiryNotice(session: locked)
+                }
                 Button(store.api == nil ? "连接 NAS 相册" : "管理 NAS 与连接诊断", systemImage: "externaldrive.connected.to.line.below") { nasManager = true }
                 if let api = store.api {
                     NavigationLink {

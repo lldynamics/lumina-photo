@@ -22,7 +22,7 @@ private actor FixtureService: OfflineService {
 
     init(_ scope: UUID) {
         session = GallerySession(origin: URL(string: "https://offline.example")!, displayName: "Offline",
-                                 cookie: "", proof: "", expires: Date().addingTimeInterval(600), scope: scope)
+                                 cookie: "synthetic=1", proof: "fixture", expires: Date().addingTimeInterval(600), scope: scope)
     }
     func configure(_ ids: [Int], changed: [Int] = [], interrupt: Bool = false, slow: Bool = false) {
         self.ids = ids

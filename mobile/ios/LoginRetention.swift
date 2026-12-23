@@ -35,7 +35,6 @@ struct ExpiryNotice: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.colorScheme) private var theme
     let session: GallerySession
-    var compact = false
     @State private var drafts: Int?
     @State private var draftIssue = false
     @State private var footprint: OfflineFootprint?
@@ -52,7 +51,14 @@ struct ExpiryNotice: View {
     var body: some View {
         Group {
             let soon = session.expires.timeIntervalSince(store.retentionDate) <= 24 * 3600
-            if soon || !compact {
+            if session.isLocked {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("已锁定，需重新验证身份", systemImage: "lock.fill")
+                    Text("离线相册和草稿已保留。退出账号将清除这些资料。").font(.footnote)
+                    Button("重新验证", systemImage: "person.badge.key") { renewing = true }
+                        .buttonStyle(.bordered).disabled(store.signingIn)
+                }
+            } else {
                 VStack(alignment: .leading, spacing: 5) {
                     let date = session.expires.formatted(date: .abbreviated, time: .shortened)
                     Label((soon ? "登录即将到期 · " : "登录有效至 ") + date,
@@ -60,10 +66,10 @@ struct ExpiryNotice: View {
                         .foregroundStyle(soon ? (theme == .dark ? Color.orange : Color(red: 0.65, green: 0.29, blue: 0.03)) : Color.secondary)
                     Text(impact).fontWeight(.medium)
                     if let drafts, drafts > 0 {
-                        Text("有 \(drafts) 份账号草稿受影响。请在「探索」导出成片，或把编辑方案保存到文件。").fontWeight(.medium)
+                        Text("有 \(drafts) 份账号草稿。").fontWeight(.medium)
                     }
                     if draftIssue { Text("部分草稿无法读取，请在「探索」核对可用的编辑方案。").foregroundStyle(.orange) }
-                    Text("到期或退出将清除本账号的离线内容、最近记录和账号草稿。纯本机草稿会保留。").foregroundStyle(.secondary)
+                    Text("到期后锁定，重新验证即可继续使用。退出账号会清除其离线资料。").foregroundStyle(.secondary)
                     Button("提前续期", systemImage: "arrow.clockwise.circle") { renewing = true }
                         .font(.subheadline.weight(.semibold)).buttonStyle(.bordered)
                         .disabled(store.signingIn || store.retentionDate >= session.expires)
@@ -104,9 +110,9 @@ private struct RenewLogin: View {
                     LabeledContent("账号", value: session.username ?? session.displayName)
                     LabeledContent("图库", value: ConnectionSummary.destination(session.origin.absoluteString))
                     LabeledContent("当前有效至", value: session.expires.formatted(date: .abbreviated, time: .shortened))
-                    Text(impact)
+                    if !session.isLocked { Text(impact) }
                 } footer: {
-                    Text("请在到期前验证同一账号。续期成功后保留离线相册、下载任务和回忆草稿，不会切换备份接收端。")
+                    Text("请验证同一账号。续期成功后保留离线相册、下载任务和回忆草稿，不会切换备份接收端。")
                 }
                 Section {
                     SecureField("当前账号的访问口令", text: $password).textContentType(.password)
@@ -119,7 +125,7 @@ private struct RenewLogin: View {
                     }.disabled(password.isEmpty || running)
                 }.disabled(running)
             }
-            .navigationTitle("提前续期").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(session.isLocked ? "重新验证" : "提前续期").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(running) } }
         }.interactiveDismissDisabled(running)
     }
