@@ -7,7 +7,16 @@ struct StarRatingControl: View {
     let onChange: (Int) -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) { stars; clear }
+            VStack(alignment: .leading, spacing: 0) { stars; clear }
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    private var stars: some View {
+        HStack(spacing: 0) {
             ForEach(1...5, id: \.self) { star in
                 Button {
                     onChange(rating == star ? 0 : star)
@@ -15,20 +24,24 @@ struct StarRatingControl: View {
                     Image(systemName: star <= rating ? "star.fill" : "star")
                         .font(.title3)
                         .foregroundStyle(star <= rating ? .yellow : .secondary)
-                        .frame(minWidth: 32, minHeight: 32)
+                        .minimumScaleFactor(0.5)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(disabled)
                 .accessibilityLabel("\(star) 星")
                 .accessibilityAddTraits(star <= rating ? .isSelected : [])
             }
-            if rating > 0 {
-                Button("清除") { onChange(0) }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .disabled(disabled)
-            }
+        }
+    }
+
+    @ViewBuilder private var clear: some View {
+        if rating > 0 {
+            Button { onChange(0) } label: {
+                Text("清除").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("清除评分")
         }
     }
 }
@@ -579,13 +592,13 @@ struct BatchTagAndRateSheet: View {
                             .font(.footnote)
                     }
                     Section("批量星级评分（\(remoteIDs.count) 项）") {
-                        HStack {
+                        VStack(alignment: .leading, spacing: 8) {
                             StarRatingControl(rating: rating, disabled: busy) { value in
                                 rating = value
                             }
-                            Spacer()
                             Button("应用评分") { Task { await applyRating() } }
                                 .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
                                 .disabled(busy)
                         }
                     }

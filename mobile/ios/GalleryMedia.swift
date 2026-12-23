@@ -663,7 +663,9 @@ struct GalleryViewer: View {
     @State private var copying = false
     @State private var dragOffset = CGSize.zero
     @State private var pullUpAmount: CGFloat = 0
-    @State private var holdingLive = false
+    @GestureState private var heldItem: String?
+    private var holdingLive: Bool { heldItem == current.id }
+    private var playingLive: Bool { motion || holdingLive }
     @State private var scrubOrigin: Int?
     private let album: AlbumLink?
     private let moved: (String)->Void
@@ -771,7 +773,7 @@ struct GalleryViewer: View {
             Color.black
         } else if active && page.item.video {
             MoviePage(item: page.item, immersive: !chrome) { withAnimation(transition) { chrome.toggle() } }
-        } else if active && motion {
+        } else if active && playingLive {
             if let local = page.item.local { LivePlayback(id: local.id) }
             else { MoviePage(item: page.item, motion: true) }
         } else {
@@ -792,7 +794,7 @@ struct GalleryViewer: View {
         dragOffset.height > 0 ? min(1, dragOffset.height / 240) : 0
     }
     private var draggingDown: Bool { dragOffset.height > 4 }
-    private var visible: Bool { (chrome || locked) && !draggingDown && !holdingLive }
+    private var visible: Bool { (chrome || locked) && !draggingDown }
     private var transition: Animation? { reduced ? nil : .easeInOut(duration: 0.22) }
 
     private var interactiveDismissGesture: some Gesture {
@@ -843,22 +845,32 @@ struct GalleryViewer: View {
             }
     }
 
-    private var liveHoldGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.32)
+    // The photo itself belongs to VisionKit for text selection and subject lift.
+    // Only this control can start a press-and-hold preview. GestureState also
+    // resets on cancellation, including interruption and page changes.
+    private var liveControl: some View {
+        let hold = LongPressGesture(minimumDuration: 0.32)
             .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { phase in
-                guard current.live, !current.video, !zoomed, !locked else { return }
-                if case .second(true, _) = phase, !holdingLive {
-                    holdingLive = true
-                    motion = true
-                }
+        return Label(playingLive ? "停止实况" : "实况", systemImage: playingLive ? "stop.circle" : "livephoto")
+            .font(.caption.weight(.semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(.black.opacity(0.65), in: Capsule())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .onTapGesture { motion.toggle() }
+            .simultaneousGesture(hold.updating($heldItem) { phase, value, _ in
+                if case .second(true, _) = phase { value = current.id }
+            })
+            .onChange(of: holdingLive) { _, holding in
+                if holding { motion = false }
             }
-            .onEnded { _ in
-                if holdingLive {
-                    holdingLive = false
-                    motion = false
-                }
-            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(playingLive ? "停止实况" : "播放实况")
+            .accessibilityHint("轻点切换播放，或按住播放、松开停止。长按照片可选择文字或主体。")
+            .accessibilityAction { motion.toggle() }
+            .accessibilityIdentifier("viewer.live")
+            .id(current.id)
     }
 
     var body: some View {
@@ -869,14 +881,8 @@ struct GalleryViewer: View {
                 .offset(dragOffset)
                 .scaleEffect(reduced ? 1 : max(0.76, 1 - dismissProgress * 0.22))
                 .overlay(alignment: .topLeading) {
-                    if holdingLive || (current.live && motion) {
-                        Label("实况", systemImage: "livephoto")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.leading, 16).padding(.top, 10)
-                            .allowsHitTesting(false)
+                    if current.live && !current.video && !locked && (visible || playingLive) {
+                        liveControl.padding(.leading, 12).padding(.top, 4)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -897,7 +903,6 @@ struct GalleryViewer: View {
             .persistentSystemOverlays(visible ? .automatic : .hidden)
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .onKeyPress(.escape) { guard !locked else { return .ignored }; closeViewer(); return .handled }
-            .simultaneousGesture(current.live ? liveHoldGesture : nil)
             .onChange(of:vertical,initial:true) { _, next in chrome = next != .compact }
             .focusable()
             .focusEffectDisabled()
@@ -953,7 +958,7 @@ struct GalleryViewer: View {
                 priorID = current.id
             }
             .onChange(of: current.id) { _, _ in
-                zoomed = false; motion = false; holdingLive = false; pullUpAmount = 0
+                zoomed = false; motion = false; pullUpAmount = 0
                 moved(current.id)
             }
             .onChange(of: paging?.snapshot().revision) { _, _ in
@@ -997,16 +1002,11 @@ struct GalleryViewer: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("完成") { closeViewer() }.disabled(locked)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if locked { ProgressView() }
-                    else if current.live {
-                        Button(motion ? "停止实况" : "播放实况", systemImage: motion ? "stop.circle" : "livephoto") {
-                            motion.toggle()
-                        }
-                    }
+                if locked {
+                    ToolbarItem(placement: .topBarTrailing) { ProgressView() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    AirPlayButton().frame(width: 30, height: 30).accessibilityLabel("隔空播放")
+                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("隔空播放")
                 }
             }
             .removalSheet($removal, onChange: closeViewer)
@@ -1167,7 +1167,7 @@ struct GalleryViewer: View {
     private var statusPill: some View {
         let signal = store.signal(current, work: work)
         // Reduced preview quality is worth a word; full detail stays one tap away in the status sheet.
-        let preview = !current.video && !motion && fullIndex != index
+        let preview = !current.video && !playingLive && fullIndex != index
             && current.local == nil && !store.hasOfflineCopy(current.remote)
         return HStack(spacing: 6) {
             Button { showStatus = true } label: {
@@ -1261,7 +1261,7 @@ struct GalleryViewer: View {
                             let selected = index == i
                             Button { index = i } label: {
                                 GalleryImage(item: items[i])
-                                    .frame(width: selected ? 44 : 34, height: 42)
+                                    .frame(width: selected ? 50 : 44, height: 44)
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     .overlay {
                                         if selected {
@@ -1588,9 +1588,8 @@ struct PhotoDetails: View {
             }
             if canEditNAS {
                 Section("评分、备注与标签") {
-                    HStack {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("评分")
-                        Spacer()
                         StarRatingControl(rating: detail.rating ?? 0, disabled: savingMeta) { next in
                             Task { await saveRating(next) }
                         }

@@ -293,7 +293,7 @@ struct StoryPlayer: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) {
-                    AirPlayButton().frame(width: 30, height: 30).accessibilityLabel("隔空播放")
+                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("隔空播放")
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("全部 \(story.items.count) 张") { paused = true; gallery = true }
