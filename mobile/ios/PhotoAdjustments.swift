@@ -5,6 +5,7 @@ struct Adjustments: Codable, Equatable, Sendable {
     var turn = 0
     var exposure = 0.0
     var crop = 1.0
+    var cropHeight: Double?
     var x = 0.5
     var y = 0.5
     var ratio = "原比例"
@@ -33,6 +34,7 @@ struct Adjustments: Codable, Equatable, Sendable {
         turn = try values.decode(Int.self, forKey: .turn)
         exposure = try values.decode(Double.self, forKey: .exposure)
         crop = try values.decode(Double.self, forKey: .crop)
+        cropHeight = try values.decodeIfPresent(Double.self, forKey: .cropHeight)
         x = try values.decode(Double.self, forKey: .x)
         y = try values.decode(Double.self, forKey: .y)
         ratio = try values.decode(String.self, forKey: .ratio)
@@ -55,7 +57,8 @@ struct Adjustments: Codable, Equatable, Sendable {
               (-45...45).contains(angle), (0...1).contains(sharpness), (0...1).contains(vignette),
               [brightness, warmth, horizontal, vertical, highlights, shadows].allSatisfy({ (-1...1).contains($0) }),
               ["原色", "黑白", "鲜明", "怀旧", "冷调"].contains(filter),
-              ["原比例", "方形", "横幅", "竖幅"].contains(ratio) else { throw GalleryError.invalid }
+              (0.25...1).contains(cropHeight ?? crop),
+              ["原比例", "自由", "方形", "横幅", "竖幅"].contains(ratio) else { throw GalleryError.invalid }
     }
 
     func colors(from source: Self) -> Self {
@@ -77,7 +80,9 @@ struct Adjustments: Codable, Equatable, Sendable {
         guard imageWidth > 0, imageHeight > 0 else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
         var w = imageWidth * crop
         var h = imageHeight * crop
-        if ratio != "原比例" {
+        if ratio == "自由" {
+            h = imageHeight * (cropHeight ?? crop)
+        } else if ratio != "原比例" {
             let targetRatio: CGFloat = ratio == "方形" ? 1 : ratio == "横幅" ? 16 / 9 : 3 / 4
             w = min(w, h * targetRatio)
             h = w / targetRatio
@@ -87,6 +92,31 @@ struct Adjustments: Codable, Equatable, Sendable {
         let nx = (1 - nw) * x
         let ny = (1 - nh) * y
         return CGRect(x: nx, y: ny, width: nw, height: nh)
+    }
+
+    func resizeCorner(in size: CGSize, translation: CGSize, left: Bool, top: Bool) -> Self {
+        guard size.width > 0, size.height > 0 else { return self }
+        let rect = normalizedCropBox(imageWidth: size.width, imageHeight: size.height)
+        let ax = left ? rect.maxX : rect.minX, ay = top ? rect.maxY : rect.minY
+        let maxW = left ? ax : 1 - ax, maxH = top ? ay : 1 - ay
+        let dx = (left ? -1 : 1) * translation.width / size.width
+        let dy = (top ? -1 : 1) * translation.height / size.height
+        var next = self
+        if ratio == "自由" {
+            next.crop = max(0.25, min(maxW, rect.width + dx))
+            next.cropHeight = max(0.25, min(maxH, rect.height + dy))
+        } else {
+            let limit = min(maxW / rect.width, maxH / rect.height)
+            let factor = 1 + (dx / rect.width + dy / rect.height) / 2
+            next.crop = min(1, max(0.25, crop * min(limit, factor)))
+        }
+        let resized = next.normalizedCropBox(imageWidth: size.width, imageHeight: size.height)
+        func offset(_ origin: CGFloat, _ length: CGFloat) -> Double {
+            length >= 1 ? 0.5 : min(1, max(0, origin / (1 - length)))
+        }
+        next.x = offset(left ? ax - resized.width : ax, resized.width)
+        next.y = offset(top ? ay - resized.height : ay, resized.height)
+        return next
     }
 
     func store(_ key: String, defaults: UserDefaults = .standard, origin: EditVersion.Origin = .manual) throws {
@@ -231,5 +261,37 @@ struct BatchAdjustments: Sendable, Identifiable {
         for (key, old) in previous where Adjustments.read(key, defaults: defaults) == applied[key] {
             try old.store(key, defaults: defaults, origin: .undo)
         }
+    }
+}
+
+// Keep the in-progress edit separate from persistent saved versions.
+struct AdjustmentHistory {
+    private(set) var past = [Adjustments]()
+    private(set) var future = [Adjustments]()
+    private var start: Adjustments?
+
+    mutating func gesture(_ active: Bool, current: Adjustments) {
+        if active { start = start ?? current }
+        else if let initial = start {
+            start = nil
+            record(initial, current)
+        }
+    }
+    mutating func record(_ old: Adjustments, _ new: Adjustments) {
+        guard start == nil, old != new else { return }
+        if past.count >= 80 { past.removeFirst() }
+        past.append(old)
+        future.removeAll()
+    }
+    mutating func step(_ current: Adjustments, forward: Bool) -> Adjustments {
+        gesture(false, current: current)
+        if forward {
+            guard let next = future.popLast() else { return current }
+            past.append(current)
+            return next
+        }
+        guard let previous = past.popLast() else { return current }
+        future.append(current)
+        return previous
     }
 }

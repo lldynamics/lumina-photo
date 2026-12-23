@@ -187,6 +187,11 @@ struct PhotoStudio: View {
     @State private var includeFrame = false
     @State private var confirmBatch = false
     @State private var edit = Adjustments()
+    @State private var history = AdjustmentHistory()
+    private var draft: Binding<Adjustments> {
+        Binding(get: { edit }, set: { next in history.record(edit, next); edit = next })
+    }
+    private func adjusting(_ active: Bool) { history.gesture(active, current: edit) }
     @State private var category = 0
     @State private var input: UIImage?
     @State private var output: UIImage?
@@ -238,7 +243,7 @@ struct PhotoStudio: View {
             } else if comparing, let input {
                 EditWipe(before: aligned ?? input, after: output, matchingCrop: aligned != nil)
             } else if category == 2, let full = uncroppedOutput ?? output as UIImage? {
-                InteractiveCropCanvas(image: full, edit: $edit)
+                InteractiveCropCanvas(image: full, edit: draft, changing: adjusting)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Image(uiImage: output).resizable().allowedDynamicRange(hdrDisplay ? .high : .standard)
@@ -306,8 +311,8 @@ struct PhotoStudio: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         Divider()
                         VStack(spacing: 10) {
-                            StudioControls(edit: $edit, framing: $includeFrame, category: $category,
-                                           count: batch.count, filterPreviews: filterPreviews, sidePanel: true)
+                            StudioControls(edit: draft, changing: adjusting, framing: $includeFrame, category: $category,
+                                           count: batch.count, filterPreviews: filterPreviews)
                             Spacer(minLength: 0)
                             footerActions
                         }
@@ -318,7 +323,7 @@ struct PhotoStudio: View {
                     VStack(spacing: 8) {
                         previewCanvas
                         if !original {
-                            StudioControls(edit: $edit, framing: $includeFrame, category: $category,
+                            StudioControls(edit: draft, changing: adjusting, framing: $includeFrame, category: $category,
                                            count: batch.count, filterPreviews: filterPreviews)
                                 .frame(maxWidth: 640)
                             footerActions
@@ -337,6 +342,12 @@ struct PhotoStudio: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(original ? "关闭" : "取消") { dismiss() } }
                 if !original {
+                    ToolbarItemGroup(placement: .topBarLeading) {
+                        Button("撤销", systemImage: "arrow.uturn.backward") { edit = history.step(edit, forward: false) }
+                            .disabled(history.past.isEmpty).accessibilityIdentifier("studio.undo")
+                        Button("重做", systemImage: "arrow.uturn.forward") { edit = history.step(edit, forward: true) }
+                            .disabled(history.future.isEmpty).accessibilityIdentifier("studio.redo")
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button(showHistogram ? "隐藏直方图" : "直方图", systemImage: "chart.bar.xaxis") {
                             withAnimation(.easeInOut(duration: 0.18)) { showHistogram.toggle() }
@@ -367,7 +378,7 @@ struct PhotoStudio: View {
             .sheet(isPresented: $showingVersions) {
                 if let editingKey, let input {
                     VersionStudio(key: editingKey, image: input, draft: edit, batch: !batch.isEmpty) { value, colorsOnly in
-                        edit = value
+                        draft.wrappedValue = value
                         if colorsOnly { includeFrame = false }
                     }
                 }
@@ -551,9 +562,10 @@ struct PhotoStudio: View {
 private struct InteractiveCropCanvas: View {
     let image: UIImage
     @Binding var edit: Adjustments
+    let changing: (Bool) -> Void
     @State private var panStart: (x: Double, y: Double)?
-    @State private var pinchStart: Double?
-    @State private var cornerStart: (crop: Double, x: Double, y: Double)?
+    @State private var pinchStart: Adjustments?
+    @State private var cornerStart: Adjustments?
 
     private enum Corner: CaseIterable { case topLeft, topRight, bottomLeft, bottomRight }
 
@@ -591,14 +603,14 @@ private struct InteractiveCropCanvas: View {
                     .gesture(
                         DragGesture(minimumDistance: 2)
                             .onChanged { value in
-                                if panStart == nil { panStart = (edit.x, edit.y) }
+                                if panStart == nil { changing(true); panStart = (edit.x, edit.y) }
                                 guard let start = panStart else { return }
                                 let availX = max(1, fitted.width - cropRect.width)
                                 let availY = max(1, fitted.height - cropRect.height)
                                 edit.x = min(1, max(0, start.x + Double(value.translation.width / availX)))
                                 edit.y = min(1, max(0, start.y + Double(value.translation.height / availY)))
                             }
-                            .onEnded { _ in panStart = nil }
+                            .onEnded { _ in panStart = nil; changing(false) }
                     )
 
                 ForEach(Corner.allCases, id: \.self) { corner in
@@ -613,27 +625,26 @@ private struct InteractiveCropCanvas: View {
                         .gesture(
                             DragGesture(minimumDistance: 1)
                                 .onChanged { value in
-                                    if cornerStart == nil { cornerStart = (edit.crop, edit.x, edit.y) }
+                                    if cornerStart == nil { changing(true); cornerStart = edit }
                                     guard let start = cornerStart else { return }
-                                    let signX: CGFloat = (corner == .topLeft || corner == .bottomLeft) ? -1 : 1
-                                    let signY: CGFloat = (corner == .topLeft || corner == .topRight) ? -1 : 1
-                                    let deltaX = (value.translation.width * signX) / max(1, fitted.width)
-                                    let deltaY = (value.translation.height * signY) / max(1, fitted.height)
-                                    let delta = (deltaX + deltaY) * 0.65
-                                    edit.crop = min(1.0, max(0.25, start.crop + Double(delta)))
+                                    edit = start.resizeCorner(in: fitted.size, translation: value.translation,
+                                        left: corner == .topLeft || corner == .bottomLeft,
+                                        top: corner == .topLeft || corner == .topRight)
                                 }
-                                .onEnded { _ in cornerStart = nil }
+                                .onEnded { _ in cornerStart = nil; changing(false) }
                         )
                 }
             }
             .simultaneousGesture(
                 MagnifyGesture()
                     .onChanged { value in
-                        if pinchStart == nil { pinchStart = edit.crop }
+                        if pinchStart == nil { changing(true); pinchStart = edit }
                         guard let start = pinchStart else { return }
-                        edit.crop = min(1.0, max(0.25, start / max(0.2, value.magnification)))
+                        let scale = max(0.2, value.magnification)
+                        edit.crop = min(1, max(0.25, start.crop / scale))
+                        if edit.ratio == "自由" { edit.cropHeight = min(1, max(0.25, (start.cropHeight ?? start.crop) / scale)) }
                     }
-                    .onEnded { _ in pinchStart = nil }
+                    .onEnded { _ in pinchStart = nil; changing(false) }
             )
         }
     }
@@ -673,11 +684,32 @@ private struct InteractiveCropCanvas: View {
 
 private struct StudioControls: View {
     @Binding var edit: Adjustments
+    let changing: (Bool) -> Void
     @Binding var framing: Bool
     @Binding var category: Int
     let count: Int
     let filterPreviews: [String: UIImage]
-    var sidePanel = false
+    @State private var selected = 0
+    private struct Parameter {
+        let title: String
+        let key: WritableKeyPath<Adjustments, Double>
+        let range: ClosedRange<Double>
+        init(_ title: String, _ key: WritableKeyPath<Adjustments, Double>, _ range: ClosedRange<Double> = -1...1) {
+            self.title = title
+            self.key = key
+            self.range = range
+        }
+    }
+    private var parameters: [Parameter] {
+        switch category {
+        case 0: [.init("曝光", \.exposure, -2...2), .init("高光", \.highlights), .init("阴影", \.shadows),
+                 .init("亮度", \.brightness), .init("对比度", \.contrast, 0...2)]
+        case 1: [.init("饱和度", \.saturation, 0...2), .init("白平衡", \.warmth),
+                 .init("锐化", \.sharpness, 0...1), .init("暗角", \.vignette, 0...1)]
+        case 2: [.init("拉直", \.angle, -45...45)]
+        default: [.init("垂直", \.vertical), .init("水平", \.horizontal)]
+        }
+    }
     private let filterNames = ["原色", "黑白", "鲜明", "怀旧", "冷调"]
 
     var body: some View {
@@ -691,85 +723,79 @@ private struct StudioControls: View {
                 }.pickerStyle(.segmented)
                 Button("还原") { edit = Adjustments() }.padding(.leading, 6)
             }
-            ScrollView {
-                VStack(spacing: 6) {
-                    switch category {
-                    case 0:
-                        control("曝光", $edit.exposure, -2...2)
-                        control("高光", $edit.highlights)
-                        control("阴影", $edit.shadows)
-                        control("亮度", $edit.brightness)
-                        control("对比度", $edit.contrast, 0...2, normal: 1)
-                    case 1:
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 10) {
-                                ForEach(filterNames, id: \.self) { name in
-                                    let active = edit.filter == name
-                                    Button { edit.filter = name } label: {
-                                        VStack(spacing: 4) {
-                                            Group {
-                                                if let preview = filterPreviews[name] {
-                                                    Image(uiImage: preview).resizable().scaledToFill()
-                                                } else {
-                                                    Color.secondary.opacity(0.25)
-                                                }
-                                            }
-                                            .frame(width: 58, height: 58)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                            .overlay {
-                                                if active {
-                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                        .strokeBorder(Color(red: 0.29, green: 0.85, blue: 0.8), lineWidth: 2.5)
-                                                }
-                                            }
-                                            Text(name)
-                                                .font(.caption2.weight(active ? .semibold : .regular))
-                                                .foregroundStyle(active ? Color(red: 0.29, green: 0.85, blue: 0.8) : .secondary)
+            .onChange(of: category) { selected = 0 }
+            if category == 1 {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 10) {
+                        ForEach(filterNames, id: \.self) { name in
+                            let active = edit.filter == name
+                            Button { edit.filter = name } label: {
+                                VStack(spacing: 4) {
+                                    Group {
+                                        if let preview = filterPreviews[name] {
+                                            Image(uiImage: preview).resizable().scaledToFill()
+                                        } else {
+                                            Color.secondary.opacity(0.25)
                                         }
-                                    }.buttonStyle(.plain)
+                                    }
+                                    .frame(width: 58, height: 58)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay {
+                                        if active {
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color(red: 0.29, green: 0.85, blue: 0.8), lineWidth: 2.5)
+                                        }
+                                    }
+                                    Text(name)
+                                        .font(.caption2.weight(active ? .semibold : .regular))
+                                        .foregroundStyle(active ? Color(red: 0.29, green: 0.85, blue: 0.8) : .secondary)
                                 }
-                            }.padding(.vertical, 2)
-                        }.scrollIndicators(.hidden)
-                        control("饱和度", $edit.saturation, 0...2, normal: 1)
-                        control("白平衡", $edit.warmth)
-                        control("锐化", $edit.sharpness, 0...1, normal: 0)
-                        control("暗角", $edit.vignette, 0...1, normal: 0)
-                    case 2:
-                        HStack(spacing: 8) {
-                            Button { edit.turn = (edit.turn + 3) % 4 } label: {
-                                Image(systemName: "rotate.left")
-                            }.buttonStyle(.bordered).accessibilityLabel("向左旋转")
-                            Button { edit.turn = (edit.turn + 1) % 4 } label: {
-                                Image(systemName: "rotate.right")
-                            }.buttonStyle(.bordered).accessibilityLabel("向右旋转")
-                            Button { edit.flipH.toggle() } label: {
-                                Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(edit.flipH ? .teal : .secondary)
-                            .accessibilityLabel("水平翻转")
-                            Button { edit.flipV.toggle() } label: {
-                                Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(edit.flipV ? .teal : .secondary)
-                            .accessibilityLabel("垂直翻转")
-                            Spacer(minLength: 0)
+                            }.buttonStyle(.plain)
                         }
-                        Picker("裁剪比例", selection: $edit.ratio) {
-                            ForEach(["原比例", "方形", "横幅", "竖幅"], id: \.self) { Text($0) }
-                        }.pickerStyle(.segmented)
-                        control("拉直", $edit.angle, -45...45, normal: 0, suffix: "°", fraction: 1)
-                        Text("可直接在上方画面拖动裁剪框或四角缩放，也可双指捏合。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    default:
-                        control("垂直", $edit.vertical)
-                        control("水平", $edit.horizontal)
-                        Text("拖动滑块校正倾斜的建筑或画面，点右侧数字复位。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                    }.padding(.vertical, 2)
+                }.scrollIndicators(.hidden).fixedSize(horizontal: false, vertical: true)
+            } else if category == 2 {
+                HStack(spacing: 8) {
+                    Button { edit.turn = (edit.turn + 3) % 4 } label: {
+                        Image(systemName: "rotate.left")
+                    }.buttonStyle(.bordered).accessibilityLabel("向左旋转")
+                    Button { edit.turn = (edit.turn + 1) % 4 } label: {
+                        Image(systemName: "rotate.right")
+                    }.buttonStyle(.bordered).accessibilityLabel("向右旋转")
+                    Button { edit.flipH.toggle() } label: {
+                        Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
                     }
+                    .buttonStyle(.bordered)
+                    .tint(edit.flipH ? .teal : .secondary)
+                    .accessibilityLabel("水平翻转")
+                    Button { edit.flipV.toggle() } label: {
+                        Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(edit.flipV ? .teal : .secondary)
+                    .accessibilityLabel("垂直翻转")
+                    Spacer(minLength: 0)
                 }
-            }.frame(maxHeight: sidePanel ? .infinity : 168)
+                Picker("裁剪比例", selection: $edit.ratio) {
+                    ForEach(["原比例", "自由", "方形", "横幅", "竖幅"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented)
+            }
+            let list = parameters
+            let index = min(selected, list.count - 1)
+            if list.count > 1 {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(list.indices, id: \.self) { i in
+                            Button(list[i].title) { selected = i }
+                                .buttonStyle(.bordered).tint(i == index ? .accentColor : .secondary)
+                        }
+                    }
+                }.scrollIndicators(.hidden).fixedSize(horizontal: false, vertical: true)
+            }
+            let p = list[index]
+            control(p.title, $edit[dynamicMember: p.key], p.range, normal: Adjustments()[keyPath: p.key],
+                    suffix: category == 2 ? "°" : "", fraction: category == 2 ? 1 : 2)
+                .id(p.title)
             if count > 0 {
                 Toggle("同时套用裁剪、旋转与透视", isOn: $framing).font(.footnote)
                     .accessibilityHint("关闭时仅套用调色，每张照片保留自己的构图。")
@@ -784,7 +810,7 @@ private struct StudioControls: View {
                          normal: Double = 0, suffix: String = "", fraction: Int = 2) -> some View {
         HStack {
             Text(title).font(.subheadline).frame(minWidth: 52, alignment: .leading)
-            Slider(value: value, in: range, step: fraction == 1 ? 0.5 : 0.01).accessibilityLabel(title)
+            Slider(value: value, in: range, step: fraction == 1 ? 0.5 : 0.01, onEditingChanged: changing).accessibilityLabel(title)
             Button { value.wrappedValue = normal } label: {
                 Text(value.wrappedValue.formatted(.number.precision(.fractionLength(fraction))) + suffix)
                     .font(.footnote.monospacedDigit()).frame(minWidth: 52, minHeight: 36)
