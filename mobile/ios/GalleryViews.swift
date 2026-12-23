@@ -297,6 +297,61 @@ struct GalleryRoot: View {
     }
 }
 
+private struct MatchSuggestion: View {
+    @Environment(GalleryStore.self) private var store
+    @EnvironmentObject private var work: UploadModel
+    @SceneStorage("gallery.dismissedMatchScope") private var dismissed = ""
+    @State private var overlap: UUID?
+    @State private var confirming = false
+    let scope: UUID
+
+    var body: some View {
+        let active = store.matching != nil || store.analysis.request == .match
+        if dismissed != scope.uuidString {
+            Group {
+                if overlap == scope {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(store.matching ?? "本机与 NAS 可能有相同照片")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Button(active ? "停止匹配" : "匹配原件，合并重复显示") {
+                                if active { store.matchLocal() } else { confirming = true }
+                            }
+                            .frame(minHeight: 44)
+                            .disabled(!active && (work.running || store.loadingLocal || store.analysis.request != .idle))
+                            .accessibilityIdentifier("gallery.match")
+                        }
+                        Spacer()
+                        Button { dismissed = scope.uuidString } label: {
+                            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                        }.accessibilityLabel("关闭匹配建议")
+                    }
+                    .padding(.horizontal)
+                    .alert("在本机比对原件？", isPresented: $confirming) {
+                        Button("取消", role: .cancel) {}
+                        Button("开始匹配") {
+                            guard store.visibleScope == scope, !store.offline, !work.running,
+                                  store.analysis.request == .idle, store.matching == nil else { return }
+                            store.matchLocal()
+                        }
+                    } message: {
+                        Text("仅合并指纹一致的照片显示，不删除或上传照片，也不下载 iCloud 原件。比对需要时间，NAS 会按需读取候选原件。")
+                    }
+                } else {
+                    Color.clear.frame(height: 0).accessibilityHidden(true)
+                }
+            }
+            .task(id: "\(store.revision)-\(active)") {
+                guard !active else { return }
+                guard let found = await WallComputation.run({ [local = store.local, remote = store.remote] in
+                    GalleryItem.mayOverlap(local: local, remote: remote)
+                }), store.visibleScope == scope else { return }
+                overlap = found ? scope : nil
+            }
+        }
+    }
+}
+
 private struct PhotosHome: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -426,7 +481,7 @@ private struct PhotosHome: View {
                 Label(item.text, systemImage: item.icon).font(.caption.weight(.semibold)).foregroundStyle(item.tint)
             }.buttonStyle(.plain)
         case "localSpace":
-            NavigationLink { SpaceRecommendations() } label: {
+            NavigationLink { SpacePanel() } label: {
                 Label(item.text, systemImage: item.icon).font(.caption.weight(.medium)).foregroundStyle(item.tint)
             }.buttonStyle(.plain)
         case "downloads":
@@ -445,6 +500,9 @@ private struct PhotosHome: View {
         } : nil) {
             if store.canRead || store.api != nil {
                 PhotoFilters(source: $gallery.source, favorites: $favorites, filter: $filter)
+            }
+            if store.source == .all, store.canRead, !store.offline, let scope = store.visibleScope {
+                MatchSuggestion(scope: scope).id(scope)
             }
             noticeStrip
             if let api = store.api {
@@ -488,21 +546,18 @@ private struct PhotosHome: View {
         .animation(.snappy(duration: 0.22), value: choice.count)
         .navigationTitle("照片")
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(CompactTitleRemoval(active: sizeClass == .compact))
         .refreshable { await refresh() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                HStack(spacing: 10) {
-                    TaskCenterButton(presented: $showingTasks)
-                    BackupAvatar { store.backupPage = .home }
-                }
+                TaskCenterButton(presented: $showingTasks)
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("搜索", systemImage: "magnifyingglass") {
-                    // iOS 26 keeps one search: the Explore tab's field docked in the tab bar.
-                    if ExploreSearch.native { store.openSearch() } else { searching = true }
-                }.keyboardShortcut("f")
-                    .accessibilityIdentifier("gallery.search")
+                if !ExploreSearch.native || tablet {
+                    Button("搜索", systemImage: "magnifyingglass") {
+                        if ExploreSearch.native { store.openSearch() } else { searching = true }
+                    }.keyboardShortcut("f")
+                        .accessibilityIdentifier("gallery.search")
+                }
                 if store.canRead || store.api != nil {
                     PhotoFilterMenu(source: $gallery.source, favorites: $favorites, filter: $filter, order: order,
                                     newer: choice.pagesNAS ? newer : 0, legacy: store.catalog?.legacy != nil) {
@@ -694,17 +749,6 @@ private struct TabSearch: ViewModifier {
                     }
                 }
         } else { content }
-    }
-}
-
-/// On iPhone the photos bar carries the task center, backup, search, filter, select and options
-/// controls. The selected tab already names the page, so give the space to the controls instead
-/// of a truncated title. The title stays set for accessibility and the iPad split view.
-private struct CompactTitleRemoval: ViewModifier {
-    let active: Bool
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *), active { content.toolbar(removing: .title) }
-        else { content }
     }
 }
 
@@ -1070,7 +1114,7 @@ private struct AccountHome: View {
             PhotoWidgetSettings()
             Section("图库与空间") {
                 NavigationLink { OrganizationCenter() } label: { Label("整理工作台", systemImage: "sparkles.rectangle.stack") }
-                NavigationLink { SpacePanel() } label: { Label("空间管理", systemImage: "internaldrive") }
+                NavigationLink { SpacePanel() } label: { Label("空间与释放", systemImage: "internaldrive") }
                 if let free = work.serverStatus?.primaryFreeBytes { LabeledContent("NAS 可用空间", value: formatByteSize(free)) }
                 if let free = work.serverStatus?.backupFreeBytes { LabeledContent("独立备份可用空间", value: formatByteSize(free)) }
             }

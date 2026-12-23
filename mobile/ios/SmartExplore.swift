@@ -23,11 +23,6 @@ struct SmartExplore: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: GalleryStyle.inset) {
-            NavigationLink {
-                OrganizationCenter()
-            } label: {
-                shortcut("整理工作台", "square.stack.3d.up.fill", "重复、画质、空间与备份", .indigo)
-            }.buttonStyle(.plain).accessibilityIdentifier("gallery.organize")
             ForEach(layout.visible) { section in
                 switch section {
                 case .viewed, .edits, .drafts:

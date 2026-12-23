@@ -407,12 +407,12 @@ struct LibraryShortcuts: View {
     case travel = "旅行足迹"
     case year = "年度照片报告"
     case smart = "智能相册"
-    case insights = "智能整理"
+    case insights = "整理工作台"
     case offline = "下载与离线"
     case privateAlbum = "私密相册"
     case family = "家庭共享"
     case people = "人物管理"
-    case space = "空间管理"
+    case space = "空间与释放"
     case trash = "回收站"
     var id: String { rawValue }
     var icon: String {
@@ -436,7 +436,7 @@ struct LibraryShortcuts: View {
       case .travel: TravelAlbum(nas: false)
       case .year: YearInPhotos()
       case .smart: SmartAlbums()
-      case .insights: InsightPanel()
+      case .insights: OrganizationCenter()
       case .offline: OfflinePage()
       case .privateAlbum: PrivatePhotos()
       case .family: FamilyPage()

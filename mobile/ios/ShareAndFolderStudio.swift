@@ -179,7 +179,7 @@ struct SharesManagerView: View {
                 }
             }
         }
-        .navigationTitle("分享链接管理")
+        .navigationTitle("公开外链")
         .refreshable { await reload() }
         .task { await reload() }
         .galleryToast($toast)

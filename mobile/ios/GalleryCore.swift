@@ -243,6 +243,33 @@ struct GalleryItem: Identifiable, Sendable {
     var isRAW: Bool { rawBadge != nil }
     var revision: String { "\(id):\(local?.modified ?? 0):\(remote?.revision ?? "")" }
 
+    // Capture time is a hint for offering verification, never a key for merging.
+    static func mayOverlap(local: [LocalPhoto], remote: [RemotePhoto]) -> Bool {
+        guard !local.isEmpty, !remote.isEmpty else { return false }
+        struct Capture: Hashable {
+            let second: Double
+            let video: Bool
+            let live: Bool
+        }
+        var candidates: [Capture: Bool] = [:]
+        for (i, photo) in remote.enumerated() {
+            if i.isMultiple(of: 256) && Task.isCancelled { return false }
+            guard photo.isMissing != true, photo.deletedAt == nil,
+                  photo.takenAtTs.isFinite, photo.takenAtTs > 0 else { continue }
+            let key = Capture(second: (photo.takenAtTs / 1000).rounded(.down),
+                              video: photo.mediaType == "video", live: photo.hasLivePhoto)
+            candidates[key] = candidates[key] == true || photo.contentKey == nil
+        }
+        for (i, photo) in local.enumerated() {
+            if i.isMultiple(of: 256) && Task.isCancelled { return false }
+            guard photo.identity != nil || photo.modified != nil else { continue }
+            let key = Capture(second: photo.date.timeIntervalSince1970.rounded(.down),
+                              video: photo.video, live: photo.live)
+            if let needsVerification = candidates[key], needsVerification || photo.identity == nil { return true }
+        }
+        return false
+    }
+
     // One-to-one matching preserves intentional copies in either library.
     static func merged(local: [LocalPhoto], remote: [RemotePhoto]) -> [Self] {
         combined(local: local, remote: remote, sort: true, check: {})

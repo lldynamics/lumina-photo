@@ -35,14 +35,22 @@ struct TaskCenterButton: View {
             (store.sync.enabled && !store.sync.conflicts.isEmpty) || !store.familyNews.isEmpty ||
             store.downloads.jobs.contains { $0.phase == .failed } ||
             store.profiles.sessions.contains { $0.expires > store.retentionDate && $0.expires.timeIntervalSince(store.retentionDate) <= 86400 }
-        Button { presented = true } label: {
-            Image(systemName: news ? "bell.badge.fill" : "bell")
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(news ? .red : Color.accentColor, Color.accentColor)
+        Menu {
+            Button("照片备份", systemImage: "icloud.and.arrow.up") { store.backupPage = .home }
+                .accessibilityIdentifier("gallery.backup")
+            Button("待处理中心", systemImage: "tray.full") { presented = true }
+                .keyboardShortcut("j", modifiers: [.command, .shift])
+        } label: {
+            BackupRing(size: 28, idleSymbol: "icloud.and.arrow.up")
+                .overlay(alignment: .topTrailing) {
+                    if news { Circle().fill(.red).frame(width: 9, height: 9) }
+                }
+                .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .accessibilityIdentifier("gallery.tasks")
-        .accessibilityLabel("待处理中心").accessibilityValue(news ? "有新动态" : "暂无提醒")
-        .keyboardShortcut("j", modifiers: [.command, .shift])
+        .accessibilityLabel("备份与待处理")
+        .accessibilityValue([work.running ? "备份中" : "", news ? "有新动态" : "暂无提醒"]
+            .filter { !$0.isEmpty }.joined(separator: "，"))
     }
 }
 
@@ -124,7 +132,6 @@ struct TaskCenter: View {
                     transfer = .queue
                 }
                 NavigationLink("NAS 管理与诊断") { NASManager() }
-                if store.api != nil { NavigationLink("下载与离线相册") { OfflinePage() } }
             } footer: {
                 Text("按当前设备的任务、已加载的图库和回执统计。登录到期提醒包含所有已登录账号。")
             }

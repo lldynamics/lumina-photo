@@ -380,6 +380,15 @@ struct PhotoTriageSheet: View {
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel("第 \(deck.cursor + 1) 项，\(current.wallMediaLabel)")
                             .accessibilityIdentifier("triage.card")
+                            .accessibilityHint("待删项目仅加入复核列表，结束整理后再确认。")
+                            .accessibilityAction(named: "保留") { commit(.keep) }
+                            .accessibilityAction(named: "收藏") { commit(.favorite) }
+                            .accessibilityAction(named: "加入待删") { commit(.trash) }
+                            .accessibilityAction(named: "跳过") { commit(.skip) }
+                            .accessibilityAction(named: "添加到相册") { addToAlbumItem = current }
+                            .accessibilityActions {
+                                if deck.canUndo { Button("撤销上一步") { undo() } }
+                            }
                             .offset(drag)
                             .rotationEffect(.degrees(Double(drag.width / 22)))
                             .gesture(

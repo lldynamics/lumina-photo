@@ -57,7 +57,6 @@ struct AlbumChoice: Identifiable, Hashable, Sendable {
 
 enum ReceiptFilter: String, CaseIterable, Identifiable {
     case all = "全部"
-    case cleanable = "可清理"
     case ingest = "等待入库", pendingBackup = "待独立备份", verified = "已独立备份"
     case ingestFailed = "入库或核验失败", unconfirmed = "待核验"
 
@@ -795,20 +794,22 @@ final class UploadModel: ObservableObject {
     }
 
     func testConnection(endpoint: String, token: String) async {
+        guard !checkingStatus else { return }
+        let generation = queueGeneration
         checkingStatus = true
         statusError = nil
         defer { checkingStatus = false }
         do {
             let client = try NASClient(endpoint: endpoint, token: token)
-            let generation = queueGeneration
             let status = try await client.fetchStatus()
             guard generation == queueGeneration else { return }
             let scope = client.scope(for: status)
             serverStatus = status
             cachedCount = scope.stable ? try store.count(scope: scope.key) : 0
         } catch {
+            guard generation == queueGeneration else { return }
             serverStatus = nil
-            statusError = error.localizedDescription
+            statusError = TransferRules.connectionError(error)
         }
     }
 

@@ -286,7 +286,7 @@ struct LuminaTransferApp: App {
 }
 
 enum TransferTab: String, Identifiable {
-    case home = "备份", upload = "上传", queue = "任务", settings = "备份设置"
+    case home = "备份", upload = "上传", queue = "任务", settings = "备份设置", receipts = "回执与核验"
     var id: String { rawValue }
 }
 private enum Sheet: String, Identifiable {
@@ -353,7 +353,13 @@ struct TransferView: View {
     @Environment(\.openURL) private var openURL
     @ObservedObject private var manager = TransferAutomation.shared
     @ObservedObject private var work = TransferAutomation.shared.work
-    @State private var tab: TransferTab = .home
+    @State private var path: [TransferTab] = []
+
+    private func navigate(_ page: TransferTab) {
+        if page == .home { path.removeAll() }
+        else if let index = path.firstIndex(of: page) { path = Array(path.prefix(through: index)) }
+        else { path.append(page) }
+    }
     @State private var confirmUnlink = false
     @State private var sheet: Sheet?
     @State private var exclusions = BackupPlanSettings()
@@ -378,10 +384,11 @@ struct TransferView: View {
     @State private var minSize = 0
     @State private var videosOnly = false
     @State private var shotYear = 0
-    @State private var keepRecent = true
     @State private var offeredEndpoint: String?
     @State private var discoveryScope: UUID?
     @State private var pairMessage = ""
+    @State private var connectionExpanded = false
+    @State private var connectionSaveIssue: String?
     @State private var pairing = false
     @State private var discoveryAttempt = 0
     @State private var nasLogin = false
@@ -399,12 +406,8 @@ struct TransferView: View {
     @State private var refreshing: Task<Void, Never>?
     @State private var receiptFilter: ReceiptFilter = .all
     @State private var visibleLimit = 80
-    @State private var selectedCleanupIDs: Set<String> = []
     @State private var receiptInfo: Receipt?
     @State private var showBackupSample = false
-    @State private var confirm: Receipt?
-    @State private var confirmBatchCleanup = false
-    @State private var openReceiptPage = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
 
@@ -419,35 +422,12 @@ struct TransferView: View {
         }
     }
     private var historicalCandidates: [Receipt] {
-        let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
-        return scopedReceipts.filter {
-            $0.fromLocalCache && !$0.syntheticOnly && $0.receiptId != nil &&
-                (!keepRecent || !$0.retainedForSafety(since: cutoff))
-        }
-    }
-
-    private var cleanableReceipts: [Receipt] {
-        let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
-        return scopedReceipts.filter { $0.verifiedBackup && (!keepRecent || !$0.retainedForSafety(since: cutoff)) }
-    }
-
-    private var homeCleanableReceipts: [Receipt] {
-        let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
-        return work.results.filter { $0.verifiedBackup && (!keepRecent || !$0.retainedForSafety(since: cutoff)) }
-    }
-
-    private var selectedCleanableReceipts: [Receipt] {
-        cleanableReceipts.filter { selectedCleanupIDs.contains($0.id) }
-    }
-
-    private var selectedCleanupBytes: Int64 {
-        selectedCleanableReceipts.reduce(Int64(0)) { $0 + Int64($1.totalBytes) }
+        scopedReceipts.filter { $0.fromLocalCache && !$0.syntheticOnly && $0.receiptId != nil }
     }
 
     private var filteredReceipts: [Receipt] {
         switch receiptFilter {
         case .all: return scopedReceipts
-        case .cleanable: return cleanableReceipts
         case .ingest, .pendingBackup, .verified, .ingestFailed, .unconfirmed:
             return scopedReceipts.filter { ReceiptFilter.forStage(.category($0)) == receiptFilter }
         case .skipped: return scopedReceipts.filter { $0.reused || $0.fromLocalCache }
@@ -473,44 +453,41 @@ struct TransferView: View {
     }
 
 
-    var body: some View {
-        NavigationStack {
-            Group {
-                if reviewIDs != nil { receiptPage }
-                else { switch tab {
-                case .home: home
-                case .upload: upload
-                case .queue: tasks
-                case .settings: settings
-                } }
-            }
-            .navigationTitle(reviewIDs == nil ? (automaticSetup && tab == .upload ? "开启自动备份" : tab.rawValue) : "待复核回执")
-            .onChange(of: tab) { _, value in if value != .upload { automaticSetup = false } }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if startAt != nil {
-                    ToolbarItem(placement: .confirmationAction) { Button("完成") { dismissReview() } }
-                }
-                if reviewIDs != nil {
-                    ToolbarItem(placement: .topBarLeading) { Button("完成") { dismissReview() } }
-                } else if tab != .home {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("备份概览", systemImage: "chevron.backward") { tab = .home }.accessibilityIdentifier("backup.home")
-                    }
-                }
-                if reviewIDs == nil {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button("选择上传范围", systemImage: "photo.stack") { tab = .upload }
-                        Button("任务与回执", systemImage: "list.bullet") { tab = .queue }
-                        Button("备份设置", systemImage: "gearshape") { tab = .settings }
-                    } label: { Label("备份功能", systemImage: "ellipsis") }
-                }
-                }
+    @ViewBuilder private func page(_ destination: TransferTab) -> some View {
+        Group {
+            switch destination {
+            case .home: home
+            case .upload: upload
+            case .queue: tasks
+            case .settings: settings
+            case .receipts: receiptPage
             }
         }
+        .navigationTitle(automaticSetup && destination == .upload ? "开启自动备份" : destination.rawValue)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if startAt != nil {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismissReview() } }
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            if reviewIDs != nil {
+                receiptPage.navigationTitle("待复核回执")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismissReview() } } }
+            } else {
+                page(.home)
+                    .navigationDestination(for: TransferTab.self) { page($0) }
+            }
+        }
+        .onChange(of: path) { _, value in
+            if !value.contains(.upload) { automaticSetup = false }
+        }
         .onAppear {
-            if let startAt, !routed { tab = startAt; routed = true }
+            if let startAt, !routed { navigate(startAt); routed = true }
         }
         .task {
             editWeb = manager.rules.webLinks[endpoint] ?? ""
@@ -544,12 +521,14 @@ struct TransferView: View {
             }
         }
         .onChange(of: mode) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
+        .onChange(of: work.statusError) { _, error in
+            if error != nil { connectionExpanded = true }
+        }
         .onChange(of: work.mediaKindFilter) { _, _ in refreshCounts() }
         .onChange(of: work.dateRangeFilter) { _, _ in refreshCounts() }
         .onChange(of: work.selectedAlbumIDs) { _, _ in work.preflight = nil }
         .onChange(of: selection) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
         .onChange(of: exclusions) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
-        .onChange(of: work.running) { _, active in if active { selectedCleanupIDs.removeAll() } }
         .sheet(item: $sheet) { item in
             switch item {
             case .albums: AlbumPickerSheet(work: work)
@@ -558,7 +537,7 @@ struct TransferView: View {
                     editURL = payload.endpoint
                     editToken = payload.token
                     editWeb = payload.gallery ?? ""
-                    tab = .settings
+                    navigate(.home)
                     saveConnection()
                 }
             }
@@ -572,7 +551,7 @@ struct TransferView: View {
 
     private func useClient(_ action: (NASClient) -> Void) {
         do { try action(NASClient(endpoint: endpoint, token: token)) }
-        catch { work.message = error.localizedDescription; tab = .settings }
+        catch { work.message = error.localizedDescription; navigate(.settings) }
     }
 
     private func unlinkReceiver() {
@@ -587,32 +566,42 @@ struct TransferView: View {
         CredentialStore.saveEndpoint("")
         endpoint = ""; token = ""; editToken = ""; editURL = ""; editWeb = ""
         devices = nil; deviceMessage = ""
+        connectionSaveIssue = nil
+        connectionExpanded = true
         work.serverStatus = nil; work.statusError = nil
     }
 
     private func saveConnection() {
-        guard !busy && !work.checkingStatus else { return }
+        func failed(_ message: String) {
+            manager.diagnostics = message
+            connectionSaveIssue = message
+            connectionExpanded = true
+        }
+        guard !busy && !work.checkingStatus else {
+            failed("当前任务尚未结束，配对信息未保存。请稍后在连接设置中重试。")
+            return
+        }
         do {
             let client = try NASClient(endpoint: editURL, token: editToken)
             let key = client.base.absoluteString
             if !editWeb.isEmpty && TransferRules.webURL(editWeb) == nil {
-                manager.diagnostics = "请填写有效的 HTTPS 网页相册地址。"
+                failed("请填写有效的 HTTPS 网页相册地址。")
                 return
             }
             if !endpoint.isEmpty && !token.isEmpty {
                 guard CredentialStore.saveToken(token, account: endpoint) else {
-                    manager.diagnostics = "无法保留原账户的钥匙串记录，请解锁后重试。"
+                    failed("无法保留原账户的钥匙串记录，请解锁后重试。")
                     return
                 }
                 if !manager.rules.endpoints.contains(endpoint) { manager.rules.endpoints.append(endpoint) }
             }
             guard CredentialStore.saveToken(client.token, account: key),
                   CredentialStore.loadToken(account: key) == client.token else {
-                manager.diagnostics = "无法保存到钥匙串，请解锁后重试。"
+                failed("无法保存到钥匙串，请解锁后重试。")
                 return
             }
             guard CredentialStore.saveToken(client.token), CredentialStore.loadToken() == client.token else {
-                manager.diagnostics = "无法切换钥匙串账户。"
+                failed("无法切换钥匙串账户。")
                 return
             }
             if !manager.rules.endpoints.contains(key) { manager.rules.endpoints.append(key) }
@@ -635,10 +624,11 @@ struct TransferView: View {
                 UserDefaults.standard.set(parts.string, forKey: "gallery.address")
             }
             manager.diagnostics = ""
-            selectedCleanupIDs.removeAll()
+            connectionSaveIssue = nil
+            pairMessage = ""
             work.restore(endpoint: key)
             Task { await work.testConnection(endpoint: key, token: client.token) }
-        } catch { manager.diagnostics = error.localizedDescription }
+        } catch { failed(error.localizedDescription) }
     }
 
     private func perform(inspection: Bool? = nil, automatic: Bool = false, approved: ManualReview? = nil) {
@@ -666,7 +656,7 @@ struct TransferView: View {
                         manager.rules.automatic = plan
                         manager.foreground()
                         manager.enqueueAutomatic(delay: 1)
-                        tab = .home
+                        navigate(.home)
                         return
                     }
                     let snapshot = plan
@@ -711,10 +701,9 @@ struct TransferView: View {
                     if let inspection {
                         await work.inspect(targets: targets, client: client, accurate: inspection)
                     } else {
-                        selectedCleanupIDs.removeAll()
                         work.transferConcurrency = manager.rules.maxParallel
                         work.start(targets: targets, client: client)
-                        tab = .queue
+                        navigate(.queue)
                     }
                 } catch { work.message = error.localizedDescription }
             }
@@ -765,7 +754,6 @@ struct TransferView: View {
             editToken = result.token
             pairing = false
             saveConnection()
-            pairMessage = manager.diagnostics
         } catch GalleryError.unavailable(507) {
             pairMessage = "相册服务器空间不足，写入已暂停。请释放空间后重试配对。"
         } catch TransferError.insufficientStorage {
@@ -871,7 +859,6 @@ struct TransferView: View {
     }
 
     private var home: some View {
-        let cleanableBytesText = bytes(homeCleanableReceipts)
         return List {
             Section {
                 VStack(alignment: .leading, spacing: 14) {
@@ -881,10 +868,18 @@ struct TransferView: View {
                             Text(manager.phase.rawValue).font(.title3.bold()).accessibilityIdentifier("backup.phase")
                             Text(endpoint.isEmpty ? "通过相册登录授权，或扫描配对码" : clientTitle)
                                 .font(.subheadline).foregroundStyle(.secondary)
-                            if !endpoint.isEmpty {
-                                BackupConnection(work: work, fallback: "等待连接").font(.caption)
-                            }
                         }
+                    }
+                    if let connectionSaveIssue {
+                        Label(connectionSaveIssue, systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline).foregroundStyle(.orange)
+                    } else if !endpoint.isEmpty {
+                        BackupConnection(work: work, fallback: "等待验证连接")
+                            .font(.subheadline).accessibilityIdentifier("backup.connection")
+                    }
+                    if connectionSaveIssue != nil || work.statusError != nil {
+                        Button("检查连接设置") { connectionExpanded = true; navigate(.settings) }
+                            .buttonStyle(.bordered)
                     }
                     if endpoint.isEmpty {
                         if let url = offeredEndpoint {
@@ -912,7 +907,7 @@ struct TransferView: View {
                         }
                         .galleryPrimaryAction()
                         .controlSize(.regular)
-                        .disabled(busy)
+                        .disabled(busy || work.checkingStatus)
                         if GalleryStore.shared.api == nil {
                             // Login-based pairing only appears after signing in; make that path visible.
                             Button { nasLogin = true } label: {
@@ -926,14 +921,13 @@ struct TransferView: View {
                         BackupStatusGrid(counts: BackupCounts(queue: work.queue, results: work.results)) { state in
                             queueLimit = 60
                             queueFilter = state
-                            tab = .queue
+                            navigate(.queue)
                         } showReceipts: { stage in
                             minSize = 0
                             shotYear = 0
                             videosOnly = false
-                            selectedCleanupIDs.removeAll()
                             receiptFilter = .forStage(stage)
-                            openReceiptPage = true
+                            navigate(.receipts)
                         }
                         Text("队列和已载入的回执分别统计，同一原件重试时可能同时出现在两处。独立备份仍需在清理前复核。")
                             .font(.caption).foregroundStyle(.secondary)
@@ -943,7 +937,7 @@ struct TransferView: View {
                             }
                             if let eta = manager.estimate() { Text(eta).font(.footnote) }
                         }
-                        if let reason = manager.problem ?? work.statusError ?? manager.holdReason, !work.running, manager.phase != .paused {
+                        if let reason = manager.problem ?? manager.holdReason, !work.running, manager.phase != .paused {
                             Text(reason).font(.subheadline).foregroundStyle(.secondary)
                             if TransferRules.isPermissionHint(reason) { NetworkSettingsButton() }
                         }
@@ -953,9 +947,9 @@ struct TransferView: View {
                         if work.running && work.activeTask != nil {
                             Button("暂停备份") { pauseBackup() }
                         } else if !work.queue.isEmpty && !manager.rules.automatic.enabled {
-                            Button("继续处理 \(work.queue.count) 项") { tab = .queue }
+                            Button("继续处理 \(work.queue.count) 项") { navigate(.queue) }
                         } else if !manager.rules.automatic.enabled {
-                            Button { mode = .allLibrary; automaticSetup = true; tab = .upload } label: {
+                            Button { mode = .allLibrary; automaticSetup = true; navigate(.upload) } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "icloud.and.arrow.up")
                                     Text("开启自动备份")
@@ -990,38 +984,28 @@ struct TransferView: View {
                         Button("暂停自动备份", systemImage: "pause.circle") { manager.setSuspended(true) }
                             .accessibilityIdentifier("backup.pause")
                     }
-                    Button { tab = .queue } label: {
-                        LabeledContent("任务与回执", value: taskSummary)
-                    }.accessibilityLabel("任务与回执").accessibilityValue(taskSummary).accessibilityIdentifier("backup.tasks")
                     releasePhotosLink
-                    NavigationLink { receiptPage } label: {
-                        HStack {
-                            Label("回执与高级核验", systemImage: "internaldrive")
-                            Spacer()
-                            if !homeCleanableReceipts.isEmpty {
-                                Text(cleanableBytesText)
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(.teal)
-                            }
-                        }
-                    }
-                        .accessibilityIdentifier("backup.storage")
+                    NavigationLink(value: TransferTab.receipts) {
+                        Label("回执与高级核验", systemImage: "checklist")
+                    }.accessibilityIdentifier("backup.storage")
                     NavigationLink { health } label: { Label("备份健康报告", systemImage: "heart.text.square") }
                         .accessibilityIdentifier("backup.health")
                 } footer: { Text("仅统计已载入的回执。上传后还需核验独立备份，自动备份不会删除原件。") }
             }
             Section {
-                Button { tab = .settings } label: { Label("备份设置", systemImage: "gearshape") }
+                NavigationLink(value: TransferTab.queue) {
+                    LabeledContent("任务与回执", value: taskSummary)
+                }.accessibilityLabel("任务与回执").accessibilityValue(taskSummary).accessibilityIdentifier("backup.tasks")
+                NavigationLink(value: TransferTab.settings) { Label("备份设置", systemImage: "gearshape") }
                     .accessibilityIdentifier("backup.settings")
                 if !endpoint.isEmpty {
-                    Button { tab = .upload } label: { Label("选择范围或手动上传", systemImage: "photo.stack") }
+                    NavigationLink(value: TransferTab.upload) { Label("选择范围或手动上传", systemImage: "photo.stack") }
                     if let gallery { Link("打开网页相册", destination: gallery) }
                 }
             }
             if !work.history.isEmpty { DisclosureGroup("最近任务") { recentHistory } }
         }
         .galleryOLEDBackground()
-        .navigationDestination(isPresented: $openReceiptPage) { receiptPage }
         .navigationDestination(isPresented: $nasLogin) { NASManager().environment(GalleryStore.shared) }
         .refreshable {
             manager.foreground()
@@ -1198,7 +1182,7 @@ struct TransferView: View {
     private var settings: some View {
         Form {
             Section {
-                DisclosureGroup("连接与高级设置") {
+                DisclosureGroup("连接与高级设置", isExpanded: $connectionExpanded) {
                     ForEach(manager.rules.endpoints, id: \.self) { key in
                         Button {
                             editURL = key
@@ -1233,8 +1217,9 @@ struct TransferView: View {
                     Button("添加另一台 NAS") { editURL = ""; editToken = ""; editWeb = "" }
                     Button("测速（上传 1 MiB 测试数据）") { useClient { client in Task { await manager.speedTest(client: client) } } }
                         .disabled(endpoint.isEmpty)
-                    if work.checkingStatus { ProgressView() }
-                    if let error = work.statusError { Text(error).foregroundStyle(.red) }
+                    if !endpoint.isEmpty, connectionSaveIssue == nil {
+                        BackupConnection(work: work, fallback: "等待验证连接")
+                    }
                     if let status = work.serverStatus {
                         LabeledContent("主盘剩余", value: status.primaryFreeBytes.map(formatByteSize) ?? "未知")
                         LabeledContent("备份卷剩余", value: status.backupFreeBytes.map(formatByteSize) ?? "未知")
@@ -1243,6 +1228,10 @@ struct TransferView: View {
                     }
                     if !manager.diagnostics.isEmpty { Text(manager.diagnostics).font(.footnote) }
                     Text("令牌存入本机钥匙串。切换目标后需重新开启自动备份。").font(.footnote).foregroundStyle(.secondary)
+                }.onAppear {
+                    if endpoint.isEmpty || work.statusError != nil || connectionSaveIssue != nil || !manager.diagnostics.isEmpty {
+                        connectionExpanded = true
+                    }
                 }
             }.disabled(busy || work.checkingStatus)
             Section("自动备份条件") {
@@ -1254,7 +1243,7 @@ struct TransferView: View {
                     Button(manager.rules.suspended == true ? "恢复自动备份" : "立即检查新增项目") { manager.setSuspended(false) }.disabled(busy)
                     Button("关闭自动备份", role: .destructive) { manager.rules.automatic = BackupPlanSettings() }
                 } else {
-                    Button("前往上传页选择备份范围") { tab = .upload }
+                    Button("前往上传页选择备份范围") { navigate(.upload) }
                 }
                 Toggle("允许使用蜂窝数据", isOn: Binding(get: { manager.rules.useMobile == true }, set: { manager.rules.useMobile = $0 }))
                     .disabled(!manager.rules.ssid.isEmpty || busy)
@@ -1317,7 +1306,7 @@ struct TransferView: View {
                         Button("停止预检") { work.cancelInspection() }
                     }
                     if !work.queue.isEmpty {
-                        Button("先处理未完成的 \(work.queue.count) 项") { tab = .queue }
+                        Button("先处理未完成的 \(work.queue.count) 项") { navigate(.queue) }
                     } else {
                         Button(uploadButtonTitle) { perform() }.disabled(!canStartUpload)
                     }
@@ -1536,7 +1525,7 @@ struct TransferView: View {
             }
             if !work.results.isEmpty || !work.failures.isEmpty {
                 Section {
-                    NavigationLink("核验结果与空间清理") { receiptPage }
+                    NavigationLink("回执与核验", value: TransferTab.receipts)
                 }
             }
             if !work.history.isEmpty { recentHistory }
@@ -1552,7 +1541,7 @@ struct TransferView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        Button { tab = .upload } label: {
+                        NavigationLink(value: TransferTab.upload) {
                             HStack(spacing: 6) {
                                 Image(systemName: "photo.stack")
                                 Text("选择上传范围")
@@ -1654,7 +1643,7 @@ struct TransferView: View {
     private var receiptPage: some View {
         let verifiedReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .verified }
         let pendingBackupReceipts = scopedReceipts.filter { ReceiptStage.category($0) == .pendingBackup }
-        let capacityColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 1 : 3)
+        let capacityColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
         return List {
             if let reviewIDs {
                 Section("智能整理 · 待复核 \(reviewIDs.count) 项") {
@@ -1671,12 +1660,8 @@ struct TransferView: View {
                 Text(scopedReceipts.isEmpty ? "备份照片或读取历史回执后，可从独立副本抽样恢复。" : "使用临时目录核对独立副本，不影响照片和清理资格。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            Section("释放设备空间") {
+            Section("历史回执") {
                 if reviewIDs == nil && !endpoint.isEmpty { releasePhotosLink }
-                Text("此处保留收藏。需要调整收藏保护时，请使用「管理存储与释放空间」。").font(.caption).foregroundStyle(.secondary)
-                Toggle("保留最近 30 天", isOn: $keepRecent).accessibilityIdentifier("backup.keepRecent")
-                    .onChange(of: keepRecent) { selectedCleanupIDs.removeAll() }
-                Text("开启后也保留日期未知的原件。启用 iCloud 照片时，系统删除会同步到其他设备。").font(.footnote)
                 if !historicalCandidates.isEmpty {
                     Button("复核历史原件（\(historicalCandidates.count) 项）") {
                         let candidates = historicalCandidates
@@ -1692,10 +1677,9 @@ struct TransferView: View {
                 LazyVGrid(columns: capacityColumns, spacing: 8) {
                     capacityMetricTile(title: "已核验备份", size: bytes(verifiedReceipts), count: verifiedReceipts.count, tint: .green)
                     capacityMetricTile(title: "待独立备份", size: bytes(pendingBackupReceipts), count: pendingBackupReceipts.count, tint: .orange)
-                    capacityMetricTile(title: "可清理原件", size: bytes(cleanableReceipts), count: cleanableReceipts.count, tint: .teal)
                 }
                 .padding(.vertical, 2)
-                Text("原件合计与手机实际可释放空间可能不同。缓存记录和测试数据不参与清理。").font(.footnote).foregroundStyle(.secondary)
+                Text("回执用于排查上传和备份状态。释放手机空间前，需在空间释放中心重新核验。").font(.footnote).foregroundStyle(.secondary)
                 Picker("原件大小", selection: $minSize) {
                     Text("全部").tag(0)
                     ForEach([10, 100, 500, 1024], id: \.self) { size in Text("至少 \(size) MiB").tag(size) }
@@ -1705,46 +1689,11 @@ struct TransferView: View {
                     ForEach(years, id: \.self) { year in Text(String(year)).tag(year) }
                 }
                 Toggle("仅视频", isOn: $videosOnly)
-                Button("查看可清理的大视频") { minSize = 100; videosOnly = true; receiptFilter = .cleanable }
             }
             if !work.message.isEmpty { Text(work.message).font(.footnote) }
             receiptList
         }
         .galleryOLEDBackground()
-        .navigationTitle("回执与清理")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !selectedCleanableReceipts.isEmpty {
-                VStack(spacing: 0) {
-                    Divider()
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("已选 \(selectedCleanableReceipts.count) 项")
-                                .font(.subheadline.weight(.semibold))
-                                .monospacedDigit()
-                            Text("原件约 \(formatByteSize(selectedCleanupBytes))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        Spacer(minLength: 8)
-                        Button("清空") { selectedCleanupIDs.removeAll() }
-                            .buttonStyle(.bordered)
-                            .disabled(busy)
-                        Button(role: .destructive) {
-                            confirmBatchCleanup = true
-                        } label: {
-                            Label("复核并清理", systemImage: "trash")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .disabled(busy)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial)
-                }
-            }
-        }
         .sheet(isPresented: $showBackupSample) {
             let endpoint = self.endpoint, token = self.token
             BackupSampleView(receipts: scopedReceipts) { receipt in
@@ -1761,7 +1710,7 @@ struct TransferView: View {
                         LabeledContent("1  上传接收", value: historical ? "仅有历史记录" : receipt.reused ? "NAS 已有原件" : "已上传")
                         LabeledContent("2  正式图库", value: historical ? "请重新核验" : ingestLabel(receipt.ingestStatus))
                         LabeledContent("3  独立备份", value: receipt.independentlyBacked ? "已核验" : "尚未核验")
-                        LabeledContent("4  释放空间", value: receipt.releaseStatus(retainingSince: keepRecent ? cutoff : nil))
+                        LabeledContent("4  释放空间", value: receipt.releaseStatus(retainingSince: cutoff))
                     }
                     LabeledContent("上次远端核验", value: receipt.lastVerified?.formatted() ?? "无准确时间记录")
                     LabeledContent("NAS 原件", value: receipt.originalStatus)
@@ -1772,45 +1721,15 @@ struct TransferView: View {
                     }
                     Text(state.advice)
                     if receipt.fromLocalCache {
-                        Text("历史回执不可直接清理。请在存储管理中复核本机原件。")
+                        Text("历史回执不可直接清理。请在空间释放中心复核本机原件。")
                     }
                 }.navigationTitle("备份状态").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("完成") { receiptInfo = nil } }
             }.presentationDetents([.medium, .large])
         }
-        .onChange(of: minSize) { selectedCleanupIDs.removeAll() }
-        .onChange(of: videosOnly) { selectedCleanupIDs.removeAll() }
-        .onChange(of: shotYear) { selectedCleanupIDs.removeAll() }
-        .onChange(of: receiptFilter) { selectedCleanupIDs.removeAll() }
-        .alert("从系统照片图库移除这一项？", isPresented: Binding(
-            get: { confirm != nil }, set: { if !$0 { confirm = nil } }
-        ), presenting: confirm) { r in
-            Button("取消", role: .cancel) { confirm = nil }
-            Button("重新核验并请求系统删除", role: .destructive) {
-                do {
-                    let client = try NASClient(endpoint: endpoint, token: token)
-                    Task { _ = await work.removeVerified([r], client: client, keepRecent: keepRecent) }
-                } catch { work.message = error.localizedDescription }
-            }
-        } message: { r in
-            Text("只处理「" + r.label + "」。若已启用 iCloud 照片，删除会同步至 iCloud 和其他设备。NAS 文件不会被删除。")
-        }
-        .alert("复核并批量清理 \(selectedCleanableReceipts.count) 项？", isPresented: $confirmBatchCleanup) {
-            Button("取消", role: .cancel) {}
-            Button("逐项复核并请求系统删除", role: .destructive) {
-                let chosen = selectedCleanableReceipts
-                do {
-                    let client = try NASClient(endpoint: endpoint, token: token)
-                    Task {
-                        let removed = await work.removeVerified(chosen, client: client, keepRecent: keepRecent)
-                        selectedCleanupIDs.subtract(removed)
-                    }
-                } catch { work.message = error.localizedDescription }
-            }
-        } message: {
-            Text("原件合计约 \(formatByteSize(selectedCleanupBytes))。清理前将逐项重新校验本地原件与 NAS 独立备份，仅对全部复核通过的项目发起一次系统删除确认。若已启用 iCloud 照片，删除将同步到 iCloud，NAS 文件不受影响。")
-        }
-
+        .onChange(of: minSize) { visibleLimit = 80 }
+        .onChange(of: videosOnly) { visibleLimit = 80 }
+        .onChange(of: shotYear) { visibleLimit = 80 }
     }
 
     private var years: [Int] {
@@ -1828,46 +1747,12 @@ struct TransferView: View {
                 .pickerStyle(.menu)
                 .onChange(of: receiptFilter) { _, _ in
                     visibleLimit = 80
-                    selectedCleanupIDs.removeAll()
                 }
                 if [.pendingBackup, .ingest, .ingestFailed, .unconfirmed].contains(receiptFilter), !filteredReceipts.isEmpty {
                     Button("重新核验此组回执（\(filteredReceipts.count) 项）") {
                         let ids = Set(filteredReceipts.map(\.id))
                         useClient { client in Task { await work.refreshReceipts(client: client, limitedTo: ids) } }
                     }.disabled(busy)
-                }
-            }
-
-            if !cleanableReceipts.isEmpty && [.all, .cleanable].contains(receiptFilter) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        let allCleanSelected = selectedCleanableReceipts.count == cleanableReceipts.count
-                        Button(allCleanSelected ? "取消全选可清理" : "全选可清理（\(cleanableReceipts.count)）") {
-                            if allCleanSelected {
-                                selectedCleanupIDs.removeAll()
-                            } else {
-                                selectedCleanupIDs = Set(cleanableReceipts.map(\.id))
-                            }
-                        }
-                        .font(.footnote)
-                        .disabled(busy)
-
-                        Spacer()
-
-                        if !selectedCleanableReceipts.isEmpty {
-                            Text("原件合计 \(formatByteSize(selectedCleanupBytes))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if !selectedCleanableReceipts.isEmpty {
-                        Button(role: .destructive) {
-                            confirmBatchCleanup = true
-                        } label: {
-                            Label("复核并批量清理（\(selectedCleanableReceipts.count) 项 · \(formatByteSize(selectedCleanupBytes))）", systemImage: "trash")
-                        }
-                        .disabled(busy)
-                    }
                 }
             }
 
@@ -1894,24 +1779,7 @@ struct TransferView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(shown) { r in
-                    let isCleanable = r.verifiedBackup && (!keepRecent || !r.retainedForSafety(since: Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()))
-                    let isChecked = selectedCleanupIDs.contains(r.id)
                     HStack(alignment: .top, spacing: 10) {
-                        if isCleanable {
-                            Button {
-                                if isChecked { selectedCleanupIDs.remove(r.id) }
-                                else { selectedCleanupIDs.insert(r.id) }
-                            } label: {
-                                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(isChecked ? "取消选择 \(r.label)" : "选择清理 \(r.label)")
-                            .disabled(busy)
-                        }
                         AssetThumbnailView(assetID: r.id)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -1943,12 +1811,6 @@ struct TransferView: View {
                             Text(r.resourceSummary).font(.caption)
                                 .foregroundStyle(r.hasCompleteInventory ? Color.secondary : .orange)
                             Text(ingestLabel(r.ingestStatus)).font(.caption).foregroundStyle(.secondary)
-                            if isCleanable {
-                                Button("核验并清理此项", role: .destructive) { confirm = r }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                    .disabled(busy)
-                            }
                         }
                     }
                     .font(.subheadline)
@@ -2094,15 +1956,17 @@ struct BackupConnection: View {
     let fallback: String
 
     var body: some View {
-        if let error = work.statusError {
-            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+        if work.checkingStatus {
+            ProgressView("正在验证接收端连接…")
+        } else if let error = work.statusError {
+            Label(work.serverStatus == nil ? "连接验证失败 · " + error : error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         } else if let status = work.serverStatus {
             if status.syntheticOnly {
-                Label("测试模式 · 禁止清理", systemImage: "testtube.2")
+                Label("已连接 · 测试模式，禁止清理", systemImage: "testtube.2")
             } else if status.backupMounted {
-                Label("独立备份卷在线", systemImage: "checkmark.circle").foregroundStyle(.teal)
+                Label("已连接 · 独立备份卷在线", systemImage: "checkmark.circle").foregroundStyle(.teal)
             } else {
-                Label("等待独立备份卷", systemImage: "externaldrive.badge.exclamationmark").foregroundStyle(.orange)
+                Label("已连接 · 等待独立备份卷", systemImage: "externaldrive.badge.exclamationmark").foregroundStyle(.orange)
             }
         } else {
             Label(fallback, systemImage: "externaldrive").foregroundStyle(.secondary)
@@ -2197,18 +2061,6 @@ private struct BackupAccessoryBar: View {
         .accessibilityLabel("照片备份")
         .accessibilityValue(manager.phase.rawValue + (counting ? " \(work.progressDone) / \(work.progressTotal)" : ""))
         .accessibilityIdentifier("gallery.backup.accessory")
-    }
-}
-
-struct BackupAvatar: View {
-    @ObservedObject private var manager = TransferAutomation.shared
-    @ObservedObject private var work = TransferAutomation.shared.work
-    let open: () -> Void
-    var body: some View {
-        Button(action: open) { BackupRing(size: 28).frame(width: 36, height: 36) }
-            .accessibilityLabel("照片备份")
-            .accessibilityValue(manager.phase.rawValue + (work.running ? " \(work.progressDone) / \(work.progressTotal)" : ""))
-            .accessibilityIdentifier("gallery.backup")
     }
 }
 

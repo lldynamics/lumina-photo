@@ -212,14 +212,14 @@ struct OrganizeBrowser: View {
         case duplicates = "重复照片"
         case similar = "相似照片"
         case large = "大文件"
-        case shared = "共享相册"
+        case shared = "公开外链"
         var id: String { rawValue }
         var icon: String {
             switch self {
             case .duplicates: "square.on.square"
             case .similar: "rectangle.on.rectangle.angled"
             case .large: "externaldrive"
-            case .shared: "person.2"
+            case .shared: "link"
             }
         }
     }

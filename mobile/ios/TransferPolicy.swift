@@ -47,6 +47,18 @@ struct TransferRules: Codable, Equatable, Sendable {
         }
     }
 
+    static func connectionError(_ error: Error) -> String {
+        guard let urlError = error as? URLError else { return error.localizedDescription }
+        switch urlError.code {
+        case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+             .serverCertificateHasUnknownRoot:
+            return "HTTPS 证书验证失败，请检查 NAS 证书、域名和有效期。"
+        case .secureConnectionFailed:
+            return "无法建立 HTTPS 连接，请检查 NAS 证书和服务配置。"
+        default: return error.localizedDescription
+        }
+    }
+
     static func isLocalDestination(_ url: URL) -> Bool {
         guard url.scheme == "https", url.user == nil, url.password == nil,
               let host = url.host(percentEncoded: false)?.lowercased() else { return false }

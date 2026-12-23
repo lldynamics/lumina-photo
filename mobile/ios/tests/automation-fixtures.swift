@@ -5,6 +5,8 @@ import Network
 struct AutomationFixtures {
     static func main() async throws {
         let local = URL(string: "https://192.168.5.10:443")!
+        precondition(TransferRules.connectionError(URLError(.serverCertificateUntrusted)).contains("证书验证失败"))
+        precondition(TransferRules.connectionError(URLError(.timedOut)) == URLError(.timedOut).localizedDescription)
         let denied = TransferRules.permissionHint(status: .unsatisfied, reason: .localNetworkDenied)!
         precondition(TransferRules.isPermissionHint(denied))
         precondition(!TransferRules.isPermissionHint("等待 Wi-Fi 连接"))

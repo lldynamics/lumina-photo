@@ -334,6 +334,33 @@ struct InsightPanel: View {
   }
 }
 
+private struct SpaceReleaseEntry: View {
+  @Environment(GalleryStore.self) private var store
+  @ObservedObject private var manager = TransferAutomation.shared
+  @ObservedObject private var work = TransferAutomation.shared.work
+
+  var body: some View {
+    let endpoint = CredentialStore.loadEndpoint()
+    let token = CredentialStore.loadToken()
+    Section {
+      if !endpoint.isEmpty && !token.isEmpty {
+        NavigationLink {
+          PhotoSpaceView(work: work, endpoint: endpoint, token: token)
+        } label: {
+          Label("空间释放中心", systemImage: "checkmark.shield")
+        }
+        .disabled(work.running || work.preflighting || work.preparingQueue || manager.autoRunning || manager.shareBusy)
+        .accessibilityIdentifier("space.release")
+      } else {
+        Button("配置照片备份", systemImage: "icloud.and.arrow.up") { store.backupPage = .home }
+          .accessibilityIdentifier("space.configure")
+      }
+    } footer: {
+      Text("空间释放中心只处理已核验的备份，移除本机原件前可逐项复核。")
+    }
+  }
+}
+
 struct SpacePanel: View {
   @Environment(GalleryStore.self) var store
   struct Sizes: Decodable { var totalBytes, photoBytes, videoBytes, trashBytes: Int64 }
@@ -353,6 +380,7 @@ struct SpacePanel: View {
       result + group.estimate(keeping: store.review.choices.keeper(group)?.id ?? "", records: index.records).bytes
     }
     List {
+      SpaceReleaseEntry()
       Section("本机") {
         if let total = volume?.volumeTotalCapacity, let free = volume?.volumeAvailableCapacity {
           ProgressView(value: Double(total - free), total: Double(max(1, total))).tint(.teal)
@@ -364,10 +392,10 @@ struct SpacePanel: View {
         NavigationLink {
           SpaceRecommendations()
         } label: {
-          Label("智能整理建议", systemImage: "sparkles.rectangle.stack")
+          Label("空间清理建议", systemImage: "sparkles.rectangle.stack")
         }.accessibilityIdentifier("space.recommendations")
         NavigationLink("按月和类型查看 · 超大视频") { StorageLedger(nas: false) }
-        NavigationLink("分析本机照片") { InsightPanel() }
+        NavigationLink("前往整理工作台") { OrganizationCenter() }
         Text(
           "已测量 \(local?.measured ?? index.records.values.filter{$0.bytes>0}.count) 项。只计算完全重复组保留一份后的原件大小，系统优化存储和磁盘共享可能让实际释放量更小。"
         ).font(.footnote).foregroundStyle(.secondary)
@@ -389,7 +417,7 @@ struct SpacePanel: View {
         }
       }
       if store.api != nil { PreviewStorage() }
-    }.navigationTitle("空间管理")
+    }.navigationTitle("空间与释放")
     .task(id: "\(store.localGeneration)-\(store.insights.revision)-\(store.canRead)") {
       guard store.canRead else { local = nil; return }
       let value = try? await OriginalStorage.shared.report(store.local, index: store.insights.records)

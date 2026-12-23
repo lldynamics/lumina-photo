@@ -533,13 +533,13 @@ struct AlbumsHome: View {
             }
         case .utilities:
             Text(group.rawValue).galleryHeading()
-            LibraryShortcuts(links: [.insights, .space, .offline, .privateAlbum, .trash], list: true)
+            LibraryShortcuts(links: [.insights, .space, .privateAlbum], list: true)
         case .network:
             Text(group.rawValue).galleryHeading()
             if store.api != nil {
                     LibraryShortcuts(links: [.family, .people])
                     CollectionGrid(links:([favorites]+store.albums).filter { !showPins || !nasIDs.contains($0.id) },pins:$nasPins)
-                    Text("NAS 整理与外链").font(.title3.bold())
+                    Text("标签与公开外链").font(.title3.bold())
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:145), spacing: 10)], spacing: 10) {
                         NavigationLink { TagsManagerView() } label: {
                             HStack(spacing: 8) {
@@ -551,7 +551,7 @@ struct AlbumsHome: View {
                             .padding(.horizontal, 12).padding(.vertical, 11)
                             .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         }.buttonStyle(.plain).disabled(store.offline)
-                        ForEach(OrganizeBrowser.Kind.allCases) { kind in
+                        ForEach([OrganizeBrowser.Kind.shared]) { kind in
                             NavigationLink { OrganizeBrowser(kind:kind) } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: kind.icon).font(.callout.weight(.semibold)).foregroundStyle(.tint)

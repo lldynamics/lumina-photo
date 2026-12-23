@@ -59,7 +59,6 @@ struct OrganizationCenter: View {
                 }
                 Section("整理记录") {
                     NavigationLink("待复核列表 · \(book.choices.pending.count) 项") { PendingReview() }
-                    NavigationLink("释放空间建议") { SpaceRecommendations() }
                     UndoReview()
                     let ignored = book.choices.hidden.count + (book.choices.ignoredSuggestions?.count ?? 0)
                     if ignored > 0 {
@@ -73,13 +72,14 @@ struct OrganizationCenter: View {
             }
             if let scope = store.visibleScope {
                 Section("NAS") {
+                    NavigationLink("NAS 重复照片") { OrganizeBrowser(kind: .duplicates) }
+                    NavigationLink("NAS 相似照片") { OrganizeBrowser(kind: .similar) }
                     NavigationLink("超大视频") {
                         ExploreHome(searchOnly: true, smartSearch: SearchPreset(text: "1GB以上 视频", mode: 1), smartScope: scope)
                     }
                     NavigationLink("未归入相册") {
                         ExploreHome(searchOnly: true, smartSearch: SearchPreset(text: "未加入相册", mode: 1), smartScope: scope)
                     }
-                    NavigationLink("NAS 空间分布") { StorageLedger(nas: true) }
                 }
             }
         }

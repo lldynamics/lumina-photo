@@ -13,6 +13,16 @@ enum GalleryWorkflowFixtures {
                         mtimeMs: 20, hasLivePhoto: false, isFavorite: true, durationMs: nil,
                         locationName: "城市\(id)", contentKey: String(repeating: "a", count: 64), isMissing: missing)
         }
+        var candidate = LocalPhoto(id: "candidate", date: remote(1).date, modified: 1, video: false,
+                                   live: false, duration: 0, favorite: false)
+        precondition(!GalleryItem.mayOverlap(local: [], remote: [remote(1)]))
+        precondition(!GalleryItem.mayOverlap(local: [candidate], remote: [remote(1, missing: true)]))
+        precondition(!GalleryItem.mayOverlap(local: [photo("later").local!], remote: [remote(1)]))
+        precondition(GalleryItem.mayOverlap(local: [candidate], remote: [remote(1)]))
+        precondition(GalleryItem.merged(local: [candidate], remote: [remote(1)]).count == 2)
+        candidate.identity = remote(1).identity
+        precondition(!GalleryItem.mayOverlap(local: [candidate], remote: [remote(1)]))
+        precondition(GalleryItem.merged(local: [candidate], remote: [remote(1)]).count == 1)
         var target = AlbumLink(id: "album", title: "Test", count: 0, symbol: "folder", localID: "one")
         precondition(!target.acceptsDrop(online: true))
         target.editable = true

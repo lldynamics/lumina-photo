@@ -1580,26 +1580,32 @@ struct GalleryWall<Header: View, Footer: View>: View {
             if !selecting {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button("放大缩略图", systemImage: "plus.magnifyingglass") { resize(-1) }.disabled(columns <= 2)
-                        Button("缩小缩略图", systemImage: "minus.magnifyingglass") { resize(1) }.disabled(columns >= 7)
-                        if home { homeOptions }
-                        Toggle("原比例瀑布流", isOn:$useMasonry)
-                        if home { Toggle("按拍摄日期分组", isOn: $groupDays).disabled(masonry) }
-                        if sizeClass == .regular {
-                            Button(inspect ? "关闭信息栏" : "显示信息栏",systemImage:"sidebar.right") {
-                                if focusID == nil { focusID = rows.first?.id }
-                                inspect.toggle()
-                                preferInspector = inspect
-                            }.keyboardShortcut("i").disabled(!inspectorFits)
-                            if multiwindow, let focusID, let i = grid.index[focusID] {
-                                Button("在新窗口打开", systemImage: "macwindow.badge.plus") { separate(rows[i]) }
-                                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                        Menu("布局与缩略图", systemImage: "square.grid.3x3") {
+                            Button("放大缩略图", systemImage: "plus.magnifyingglass") { resize(-1) }.disabled(columns <= 2)
+                            Button("缩小缩略图", systemImage: "minus.magnifyingglass") { resize(1) }.disabled(columns >= 7)
+                            Toggle("原比例瀑布流", isOn:$useMasonry)
+                            if home { Toggle("按拍摄日期分组", isOn: $groupDays).disabled(masonry) }
+                            Picker("缩略图状态", selection: $marker) {
+                                ForEach(MarkerStyle.allCases, id: \.self) { Text($0.rawValue) }
                             }
-                            Toggle("显示相册拖放栏", isOn: $dropShelf)
-                            Button("框选照片",systemImage:"rectangle.dashed") { selecting = true; scale = .all; boxMode = true }
                         }
-                        Picker("缩略图状态", selection: $marker) {
-                            ForEach(MarkerStyle.allCases, id: \.self) { Text($0.rawValue) }
+                        if home {
+                            Menu("时间与分组", systemImage: "calendar") { homeOptions }
+                        }
+                        if sizeClass == .regular {
+                            Menu("iPad 工具", systemImage: "sidebar.right") {
+                                Button(inspect ? "关闭信息栏" : "显示信息栏",systemImage:"sidebar.right") {
+                                    if focusID == nil { focusID = rows.first?.id }
+                                    inspect.toggle()
+                                    preferInspector = inspect
+                                }.keyboardShortcut("i").disabled(!inspectorFits)
+                                if multiwindow, let focusID, let i = grid.index[focusID] {
+                                    Button("在新窗口打开", systemImage: "macwindow.badge.plus") { separate(rows[i]) }
+                                        .keyboardShortcut("o", modifiers: [.command, .shift])
+                                }
+                                Toggle("显示相册拖放栏", isOn: $dropShelf)
+                                Button("框选照片",systemImage:"rectangle.dashed") { selecting = true; scale = .all; boxMode = true }
+                            }
                         }
                         Button("滑卡快速整理", systemImage: "rectangle.portrait.on.rectangle.portrait.angled") {
                             triageOpen = true
