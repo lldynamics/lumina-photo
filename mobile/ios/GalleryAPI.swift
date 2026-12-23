@@ -96,6 +96,27 @@ enum GalleryKeychain {
     }
 }
 
+extension URLSession {
+    // Only JSON and small previews travel through this path. Originals stream to files.
+    func galleryData(for request: URLRequest, limit: Int = 64 * 1024 * 1024) async throws -> (Data, URLResponse) {
+        let (stream, response) = try await bytes(for: request)
+        guard response.expectedContentLength <= Int64(limit) else {
+            stream.task.cancel()
+            throw GalleryError.invalid
+        }
+        var data = [UInt8]()
+        data.reserveCapacity(min(limit, max(0, Int(response.expectedContentLength))))
+        for try await byte in stream {
+            if data.count >= limit {
+                stream.task.cancel()
+                throw GalleryError.invalid
+            }
+            data.append(byte)
+        }
+        return (Data(data), response)
+    }
+}
+
 final class GalleryTransport: NSObject, URLSessionTaskDelegate, Sendable {
     static let shared = makeSession(forLogin: false)
     static let login = makeSession(forLogin: true)
@@ -107,6 +128,7 @@ final class GalleryTransport: NSObject, URLSessionTaskDelegate, Sendable {
             config.waitsForConnectivity = true
             config.timeoutIntervalForResource = 30
         }
+        if !forLogin { config.timeoutIntervalForResource = 1800 }
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
@@ -146,6 +168,16 @@ struct GalleryAPI: Sendable {
     let session: GallerySession
     var wifiOnly = false
     var unlockCookie: String?
+    private(set) var unlockEpoch = UUID()
+
+    mutating func rotateUnlock(_ value: String?) {
+        unlockCookie = value?.isEmpty == false ? value : nil
+        unlockEpoch = UUID()
+    }
+
+    func matchesAccess(_ other: GalleryAPI?) -> Bool {
+        session == other?.session && unlockEpoch == other?.unlockEpoch && unlockCookie == other?.unlockCookie
+    }
 
     func authorizedRequest(_ path: String, query: [String: String] = [:]) throws -> URLRequest {
         try session.request(path, query: query, extraCookie: unlockCookie)
@@ -163,7 +195,7 @@ struct GalleryAPI: Sendable {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["username": username, "passcode": passcode])
-        let (data, response) = try await GalleryTransport.login.data(for: req)
+        let (data, response) = try await GalleryTransport.login.galleryData(for: req, limit: 1024 * 1024)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
         return try loginResponse(url: url, data: data, http: http)
     }
@@ -210,7 +242,7 @@ struct GalleryAPI: Sendable {
         request.timeoutInterval = 180
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(batch)
-        let (data, response) = try await GalleryTransport.shared.data(for: request)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: request)
         return try trashResponse(data, response: response, action: batch.action)
     }
 
@@ -263,7 +295,7 @@ struct GalleryAPI: Sendable {
         request.httpMethod = "PATCH"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(Mark(isFavorite: value, expectedSourceVersion: sourceVersion))
-        let (_, response) = try await GalleryTransport.shared.data(for: request)
+        let (_, response) = try await GalleryTransport.shared.galleryData(for: request)
         try check(response, mutation: true)
     }
 
@@ -295,32 +327,21 @@ struct GalleryAPI: Sendable {
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(body)
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
         return data
-    }
-
-    func allItems(_ query: [String:String]) async throws -> [RemotePhoto] {
-        var page = try await selection(query)
-        var photos = [RemotePhoto]()
-        while page.remaining > 0 {
-            try Task.checkCancellation()
-            photos += try await items(page)
-            page.cursor += page.next.count
-        }
-        return photos
     }
 
     func logout() async {
         guard var req = try? session.request("auth/logout") else { return }
         req.httpMethod = "POST"
         req.timeoutInterval = 6
-        _ = try? await GalleryTransport.shared.data(for: req)
+        _ = try? await GalleryTransport.shared.galleryData(for: req)
     }
 
     func get<T: Decodable>(_ path: String, _ query: [String: String] = [:]) async throws -> T {
         let req = try downloadRequest(path, query: query)
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try check(response)
         try Task.checkCancellation()
         do { return try JSONDecoder().decode(T.self, from: data) }
@@ -328,11 +349,6 @@ struct GalleryAPI: Sendable {
     }
 
     // Read only the first bucket for automatic covers, including collages.
-    func cover(_ filter: [String: String], preferred: Int?) async throws -> (RemotePhoto?, Int) {
-        let (items, count) = try await covers(filter, preferred: preferred, count: 1)
-        return (items.first, count)
-    }
-
     func covers(_ filter: [String: String], preferred: Int?, count: Int) async throws -> ([RemotePhoto], Int) {
         struct Summary: Decodable {
             struct Bucket: Decodable { let bucket: String }
@@ -369,7 +385,7 @@ struct GalleryAPI: Sendable {
         struct Batch: Decodable { let items: [RemotePhoto] }
         var req = try downloadRequest("timeline/items", query: ["ids": String(photo.id), "contentKey": "verify", "searchTags": "1"])
         req.timeoutInterval = 180
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try check(response)
         let batch = try JSONDecoder().decode(Batch.self, from: data)
         guard batch.items.count == 1, let match = batch.items.first, photo.acceptsVerification(match),
@@ -395,7 +411,7 @@ struct GalleryAPI: Sendable {
 
     func thumbnailData(_ photo: RemotePhoto, large: Bool) async throws -> (data: Data, persistAllowed: Bool) {
         let req = try downloadRequest("media/\(photo.id)/thumb/" + (large ? "lg" : "sm"))
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try check(response)
         guard response.mimeType?.hasPrefix("image/") == true else { throw GalleryError.invalid }
         let http = response as? HTTPURLResponse
@@ -408,7 +424,7 @@ struct GalleryAPI: Sendable {
         let unique = Array(ids.prefix(48))
         guard !unique.isEmpty else { return ThumbBatchResult(items: [:], persistAllowed: unlockCookie == nil) }
         let req = try downloadRequest("media/thumbs/sm-batch", query: ["ids": unique.map(String.init).joined(separator: ",")])
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try check(response)
         let http = response as? HTTPURLResponse
         let noStore = http?.value(forHTTPHeaderField: "Cache-Control")?.lowercased().contains("no-store") == true
@@ -915,7 +931,12 @@ struct PublicShareRecord: Codable, Identifiable, Equatable, Sendable {
     var qrBaseUrl: String?
 
     func resolvedURL(origin: URL) -> URL {
-        if let base = qrBaseUrl, let url = URL(string: base + sharePath) { return url }
+        if let base = qrBaseUrl, let url = URL(string: base),
+           url.scheme?.lowercased() == "https", url.host?.lowercased() == origin.host?.lowercased(),
+           (url.port ?? 443) == (origin.port ?? 443), url.user == nil, url.password == nil,
+           url.query == nil, url.fragment == nil {
+            return url.appending(path: sharePath.hasPrefix("/") ? String(sharePath.dropFirst()) : sharePath)
+        }
         return origin.appending(path: sharePath.hasPrefix("/") ? String(sharePath.dropFirst()) : sharePath)
     }
 }
@@ -984,7 +1005,7 @@ extension GalleryAPI {
     func deleteShare(id: Int) async throws {
         var req = try authorizedRequest("shares/\(id)")
         req.httpMethod = "DELETE"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
     }
 
@@ -997,9 +1018,10 @@ extension GalleryAPI {
     }
 
     func deleteAlbum(albumId: String) async throws {
+        guard let id = Int(albumId), id > 0, String(id) == albumId else { throw GalleryError.invalid }
         var req = try authorizedRequest("albums/\(albumId)")
         req.httpMethod = "DELETE"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
     }
 
@@ -1015,7 +1037,7 @@ extension GalleryAPI {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, newName: newName))
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
         guard let http = response as? HTTPURLResponse else { return nil }
         return Self.extractFolderUnlockCookie(from: http, url: session.origin)
@@ -1076,8 +1098,12 @@ extension GalleryAPI {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, passcode: passcode))
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
+        if http.statusCode == 401,
+           (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["authRequired"] as? Bool == true {
+            throw GalleryError.expired
+        }
         if [401, 409, 429].contains(http.statusCode) {
             let fallback = http.statusCode == 429 ? "密码错误次数过多，请稍后再试。" : "文件夹密码不正确。"
             let msg = (try? JSONDecoder().decode(Reply.self, from: data))?.error ?? fallback
@@ -1100,7 +1126,7 @@ extension GalleryAPI {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, all: libraryId == nil))
-        let (_, response) = try await GalleryTransport.shared.data(for: req)
+        let (_, response) = try await GalleryTransport.shared.galleryData(for: req)
         try check(response, mutation: true)
         guard let http = response as? HTTPURLResponse else { return nil }
         let extracted = Self.extractFolderUnlockCookie(from: http, url: session.origin)
@@ -1176,7 +1202,7 @@ extension GalleryAPI {
         struct Response: Decodable { let tags: [MediaTag] }
         var req = try authorizedRequest("tags/\(id)")
         req.httpMethod = "DELETE"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
         return try JSONDecoder().decode(Response.self, from: data).tags
     }
@@ -1521,14 +1547,14 @@ extension GalleryAPI {
         if forcePrune { query["forcePrune"] = "1" }
         var req = try authorizedRequest("libraries/\(id)/scan", query: query)
         req.httpMethod = "POST"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
     }
 
     func scanAllLibraries() async throws {
         var req = try authorizedRequest("libraries/scan-all")
         req.httpMethod = "POST"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
     }
 
@@ -1551,7 +1577,7 @@ extension GalleryAPI {
     func fetchDiagnostics(refresh: Bool = false) async throws -> NASSystemDiagnostics {
         var req = try authorizedRequest("system/diagnostics", query: refresh ? ["refresh": "1"] : [:])
         req.httpMethod = "GET"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
         return try JSONDecoder().decode(NASSystemDiagnostics.self, from: data)
     }
@@ -1599,7 +1625,7 @@ extension GalleryAPI {
         req.httpBody = try JSONEncoder().encode(
             Body(libraryId: libraryId, folderPath: folderPath, targetLibraryId: targetLibraryId, targetParentPath: targetParentPath)
         )
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
         guard let http = response as? HTTPURLResponse else { return nil }
         return Self.extractFolderUnlockCookie(from: http, url: session.origin)
@@ -1636,7 +1662,7 @@ extension GalleryAPI {
         struct Response: Decodable { let rules: [NASFolderPrivacyRule] }
         var req = try authorizedRequest("folder-privacy/rules")
         req.httpMethod = "GET"
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         try checkMutation(response, data: data)
         return try JSONDecoder().decode(Response.self, from: data).rules
     }
@@ -1651,7 +1677,7 @@ extension GalleryAPI {
         req.httpMethod = "PUT"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(patch)
-        let (data, response) = try await GalleryTransport.shared.data(for: req)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         if let http = response as? HTTPURLResponse, http.statusCode == 401 {
             if let msg = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error,
                msg.contains("密码") {

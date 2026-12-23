@@ -9,7 +9,9 @@ final class ResourceStream: @unchecked Sendable {
     private let lock = NSLock()
     private var request: PHAssetResourceDataRequestID?
     private var stopped = false
-    // These fields are confined to the request's serial delivery queue.
+    // Serialize file and digest state with completion, independently of cancellation.
+    private let delivery = NSLock()
+    private var finished = false
     private var size = 0
     private var nextCapacityCheck = 0
     private var digest = SHA256()
@@ -21,7 +23,9 @@ final class ResourceStream: @unchecked Sendable {
     }
 
     private func consume(_ bytes: Data, file: FileHandle?, url: URL?) {
-        guard failure == nil, !lock.withLock({ stopped }) else { return }
+        delivery.lock()
+        defer { delivery.unlock() }
+        guard !finished, failure == nil, !lock.withLock({ stopped }) else { return }
         do {
             if let file, let url {
                 if size + bytes.count >= nextCapacityCheck {
@@ -36,7 +40,7 @@ final class ResourceStream: @unchecked Sendable {
             size += bytes.count
         } catch {
             failure = error
-            stop()
+            DispatchQueue.global().async { self.stop() }
         }
     }
 
@@ -56,6 +60,9 @@ final class ResourceStream: @unchecked Sendable {
                     self.consume(bytes, file: handle, url: destination)
                 } completionHandler: { @Sendable error in
                     do {
+                        self.delivery.lock()
+                        defer { self.delivery.unlock() }
+                        self.finished = true
                         try handle?.close()
                         if let failure = self.failure { throw failure }
                         if self.lock.withLock({ self.stopped }) { throw CancellationError() }
@@ -297,8 +304,6 @@ extension UploadModel {
             }
         }
     }
-
-    func cancel() { pause() }
 
     func pause() {
         guard activeTask != nil else { return }
@@ -660,7 +665,9 @@ extension UploadModel {
             let receipt = Receipt(id: id, label: stage.label, parts: parts, totalBytes: parts.reduce(0) { $0 + $1.bytes },
                                   reused: !uploaded, fromLocalCache: false, cleanupAllowedByAsset: stage.cleanupAllowed,
                                   backupVerified: verified.backupVerified && verified.items.allSatisfy(\.backed),
-                                  serverEligible: scope.stable && verified.cleanupEligible,
+                                  serverEligible: scope.stable && verified.cleanupEligible && verified.complete &&
+                                      verified.backupVerified && stage.cleanupAllowed && !status.syntheticOnly &&
+                                      !verified.syntheticOnly && status.backupMounted && commit.receiptId?.isEmpty == false,
                                   syntheticOnly: status.syntheticOnly || verified.syntheticOnly,
                                   ingestStatus: commit.ingestStatus, receiptId: commit.receiptId,
                                   createdAt: asset.creationDate, isVideo: asset.mediaType == .video, scope: scope.key,
@@ -903,9 +910,14 @@ extension UploadModel {
                     var receipt = results[index]
                     receipt.backupVerified = verdict.complete && verdict.backupVerified &&
                         verdict.items.allSatisfy { $0.present && $0.backed }
-                    receipt.serverEligible = scope.stable && verdict.cleanupEligible
+                    let expectedID = try status.targetId.map {
+                        try PhotoReleasePlan.receiptID(target: $0, device: NASClient.deviceId, parts: receipt.parts)
+                    }
+                    receipt.serverEligible = scope.stable && verdict.cleanupEligible && receipt.backupVerified &&
+                        receipt.cleanupAllowedByAsset && receipt.hasCompleteInventory && status.backupMounted &&
+                        !status.syntheticOnly && !verdict.syntheticOnly && expectedID != nil && expectedID == receipt.receiptId
                     receipt.syntheticOnly = status.syntheticOnly || verdict.syntheticOnly
-                    if let id = receipt.receiptId {
+                    if let id = receipt.receiptId, NASClient.isHexSHA256(id) {
                         do { receipt.ingestStatus = try await client.fetchReceipt(id).ingestStatus }
                         catch TransferError.rejected(404) { receipt.ingestStatus = "unknown" }
                     }

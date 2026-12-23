@@ -299,8 +299,21 @@ final class TransferStore: @unchecked Sendable {
             } else {
                 let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                       appropriateFor: nil, create: true)
-                let dir = root.appendingPathComponent("LuminaTransfer", isDirectory: true)
+                var dir = root.appendingPathComponent("LuminaTransfer", isDirectory: true)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                var flags = URLResourceValues()
+                flags.isExcludedFromBackup = true
+                try dir.setResourceValues(flags)
+                #if os(iOS)
+                let protection = [FileAttributeKey.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+                try FileManager.default.setAttributes(protection, ofItemAtPath: dir.path)
+                for name in ["transfer-v2.sqlite", "transfer-v2.sqlite-wal", "transfer-v2.sqlite-shm"] {
+                    let path = dir.appendingPathComponent(name).path
+                    if FileManager.default.fileExists(atPath: path) {
+                        try FileManager.default.setAttributes(protection, ofItemAtPath: path)
+                    }
+                }
+                #endif
                 file = dir.appendingPathComponent("transfer-v2.sqlite")
             }
             var handle: OpaquePointer?

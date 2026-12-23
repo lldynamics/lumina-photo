@@ -25,6 +25,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
     private var pending: [TaskKey: PendingUpload] = [:]
     private var finishHandlers: [@Sendable () -> Void] = []
     private let sessionLock = NSLock()
+    private let launchID = UUID().uuidString
 
     private lazy var bgSession: URLSession = {
         let cfg = URLSessionConfiguration.background(withIdentifier: Self.identifier)
@@ -36,7 +37,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
         cfg.isDiscretionary = false
         cfg.sessionSendsLaunchEvents = true
         cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 3600
+        cfg.timeoutIntervalForResource = 900
         return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }()
 
@@ -54,7 +55,20 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
 
     func reconnect(completion: @escaping @Sendable () -> Void) {
         lock.withLock { finishHandlers.append(completion) }
-        _ = sessionLock.withLock { bgSession }
+        reconcile()
+    }
+
+    // The durable upload queue is authoritative. A task left by a terminated
+    // process has no continuation. Re-probe its chunks instead of accepting a
+    // late HTTP completion as a receipt or running two writers for one part.
+    func reconcile() {
+        let session = sessionLock.withLock { bgSession }
+        session.getAllTasks { [weak self] tasks in
+            guard let self else { return }
+            for task in tasks where task.taskDescription != self.launchID {
+                task.cancel()
+            }
+        }
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -75,6 +89,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
     ) async throws -> (Data, URLResponse) {
         let session = sessionLock.withLock { useBackground ? bgSession : fgSession }
         let task = session.uploadTask(with: request, fromFile: fileURL)
+        task.taskDescription = launchID
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()

@@ -115,6 +115,7 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     var connection=""
     var holdReason:String?,problem:String?
     var retryAttempt=0
+    var waitingForIdle = false
     var automaticActivity: ChunkUploadActivity?
     var deferred: Task<Void,Never>?
     var networkBlock: String?

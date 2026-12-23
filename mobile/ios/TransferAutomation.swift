@@ -86,9 +86,17 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
 
     @Published var diagnostics = ""
     @Published var pendingShares = [URL]()
-    @Published var shareBusy = false
-    @Published var autoRunning = false
-    var userPreparing = false
+    @Published var shareBusy = false { didSet { resumeWhenIdle() } }
+    @Published var autoRunning = false { didSet { resumeWhenIdle() } }
+    var userPreparing = false { didSet { resumeWhenIdle() } }
+    private var waitingForIdle = false
+
+    private func resumeWhenIdle() {
+        guard waitingForIdle, !autoRunning, !work.running, !work.preparingQueue, !work.preflighting,
+              !userPreparing, !shareBusy else { return }
+        waitingForIdle = false
+        enqueueAutomatic(delay: 1)
+    }
     private var policyTimer: Task<Void, Never>?
     private var latestRunStart: Date?
     func estimate() -> String? {
@@ -104,6 +112,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
     private var deferred: Task<Void, Never>?
     private var observed = false
     private var lastActivity = Date.distantPast
+    private var activityUpdate: Task<Void, Never>?
     private var lastWidget = Date.distantPast
     private var interrupted = false
     private var updating = false
@@ -119,6 +128,18 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
     func activate() {
         guard !started else { return }
         started = true
+        BackgroundUploadRunner.shared.reconcile()
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let dirs = (try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            for dir in dirs where dir.lastPathComponent.hasPrefix("lumina-stage-") {
+                guard UUID(uuidString: String(dir.lastPathComponent.dropFirst("lumina-stage-".count))) != nil,
+                      let info = try? dir.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey]),
+                      info.isDirectory == true, info.isSymbolicLink == false,
+                      let modified = info.contentModificationDate, modified.timeIntervalSinceNow < -86400 else { continue }
+                try? fm.removeItem(at: dir)
+            }
+        }
         if rules.automatic.enabled && rules.automatic.identity == nil { rules.automatic.identity = UUID().uuidString }
         UIDevice.current.isBatteryMonitoringEnabled = true
         path.pathUpdateHandler = { [weak self] _ in
@@ -131,6 +152,10 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
                 Task { @MainActor in self?.conditionsChanged() }
             }.store(in: &subscription)
         }
+        work.objectWillChange.sink { [weak self] _ in
+            guard self?.waitingForIdle == true else { return }
+            Task { @MainActor in self?.resumeWhenIdle() }
+        }.store(in: &subscription)
         work.objectWillChange.merge(with: work.meter.speedSampled).sink { [weak self] _ in
             guard let self, Date().timeIntervalSince(self.lastActivity) > 3 else { return }
             self.lastActivity = Date()
@@ -260,7 +285,8 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard !Task.isCancelled else { return }
             deferred = nil
-            if autoRunning || work.running || work.preparingQueue || work.preflighting || userPreparing || shareBusy { enqueueAutomatic(delay: 20); return }
+            waitingForIdle = autoRunning || work.running || work.preparingQueue || work.preflighting || userPreparing || shareBusy
+            if waitingForIdle { return }
             automaticActivity = pending ?? ChunkUploadActivity(name: "自动备份")
             pending = nil
             defer {
@@ -437,7 +463,11 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
         }
         let show = rules.live && state.running
         let foreground = UIApplication.shared.applicationState == .active
-        Task.detached {
+        let previous = activityUpdate
+        previous?.cancel()
+        activityUpdate = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
             let content = ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 300))
             if !show {
                 for activity in Activity<UploadActivity>.activities {

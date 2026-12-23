@@ -96,7 +96,7 @@ enum BackupSample {
         let root = fm.temporaryDirectory.appending(path: "LuminaSample-" + UUID().uuidString, directoryHint: .isDirectory)
         let bytes = receipt.parts.reduce(0) { $0 + $1.bytes }
         if let free = try fm.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            .volumeAvailableCapacityForImportantUsage, free < Int64(bytes) + 512 * 1024 * 1024 { throw Issue.storage }
+            .volumeAvailableCapacityForImportantUsage, free < Int64(bytes) + Int64(receipt.parts.map(\.bytes).max() ?? 0) + 512 * 1024 * 1024 { throw Issue.storage }
         try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let result: Result<String, Error>
         do {
@@ -113,7 +113,10 @@ enum BackupSample {
             try Task.checkCancellation()
             result = .success("\(files.count) 个资源读回一致 · " + details)
         } catch { result = .failure(error) }
-        do { try fm.removeItem(at: root) } catch { throw Issue.cleanup }
+        do { try fm.removeItem(at: root) } catch {
+            if case .failure(let primary) = result { throw primary }
+            throw Issue.cleanup
+        }
         return try result.get()
     }
 

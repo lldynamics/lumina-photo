@@ -154,6 +154,10 @@ enum CredentialStore {
     }
 
     static func loadToken(account: String = CredentialStore.account) -> String {
+        (try? readToken(account: account)) ?? ""
+    }
+
+    static func readToken(account: String = CredentialStore.account) throws -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -163,8 +167,9 @@ enum CredentialStore {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return "" }
         guard status == errSecSuccess, let data = item as? Data, let str = String(data: data, encoding: .utf8) else {
-            return ""
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
         return str
     }
@@ -212,8 +217,8 @@ enum CredentialStore {
 final class ChunkUploadActivity {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
 
-    init(name: String) {
-        guard UIApplication.shared.applicationState != .background else { return }
+    init(name: String, allowBackground: Bool = false) {
+        guard allowBackground || UIApplication.shared.applicationState != .background else { return }
         identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
             self?.end()
         }
@@ -301,14 +306,16 @@ struct NASClient: Sendable {
             default: return false
             }
         }
-        return true
+        guard let network = error as? URLError else { return false }
+        return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                .dnsLookupFailed, .notConnectedToInternet].contains(network.code)
     }
 
     private func send(_ req: URLRequest) async throws -> Data {
         for attempt in 0...2 {
             try Task.checkCancellation()
             do {
-                let (data, response) = try await GalleryTransport.shared.data(for: req)
+                let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
                 try validate(response)
                 return data
             } catch {
@@ -920,9 +927,11 @@ final class UploadModel: ObservableObject {
                 message = "正在核对本机原件 \(offset + 1) / \(candidates.count)"
                 do {
                     guard let i = resultIndexes[old.id], results[i].fromLocalCache,
-                          !old.syntheticOnly, old.receiptId != nil else { continue }
+                          !old.syntheticOnly, let target = status.targetId, status.backupMounted, status.exportEnabled != nil,
+                          let rid = old.receiptId,
+                          rid == (try PhotoReleasePlan.receiptID(target: target, device: NASClient.deviceId, parts: old.parts)) else { continue }
                     let current = try Self.asset(old.id)
-                    let staged = try await Self.stage(current, allowNetwork: false, requireExactCleanupPolicy: true)
+                    let staged = try await Self.stage(current, allowNetwork: false, requireExactCleanupPolicy: true, hashOnly: true)
                     defer { try? FileManager.default.removeItem(at: staged.dir) }
                     let parts = staged.items.map(\.part)
                     guard staged.cleanupAllowed, !parts.isEmpty, parts.count == old.parts.count,
@@ -952,129 +961,16 @@ final class UploadModel: ObservableObject {
         } catch { message = error.localizedDescription }
     }
 
-    func remove(_ receipt: Receipt, client: NASClient) async {
-        guard !running && !preflighting && !preparingQueue && receipt.verifiedBackup && receipt.cleanupAllowedByAsset && !receipt.fromLocalCache else { return }
-        running = true
-        defer { running = false; rebuildIndexes() }
+    func removeVerified(_ receipts: [Receipt], client: NASClient, keepRecent: Bool) async -> Set<String> {
         do {
-            let status = try await client.fetchStatus()
-            let scope = client.scope(for: status)
-            guard !status.syntheticOnly, scope.stable, scope.key == receipt.scope else { throw TransferError.changedTarget }
-            try await Self.recheckIngest(receipt, client: client, status: status)
-            let current = try Self.asset(receipt.id)
-            let staged = try await Self.stage(current, allowNetwork: false, requireExactCleanupPolicy: true)
-            defer { try? FileManager.default.removeItem(at: staged.dir) }
-            guard staged.cleanupAllowed else { throw TransferError.wrongReceipt }
-            let parts = staged.items.map(\.part)
-            guard parts.count == receipt.parts.count,
-                  zip(parts, receipt.parts).allSatisfy({ $0.0.sha256 == $0.1.sha256 && $0.0.bytes == $0.1.bytes && $0.0.role == $0.1.role }) else {
-                throw TransferError.wrongReceipt
+            let plan = try await releaseReceipts(receipts, client: client, keepRecent: keepRecent) { progress in
+                self.progressDone = progress.done
+                self.progressTotal = progress.total
+                self.message = "清理前复核 \(progress.done) / \(progress.total)，提交前将再次核对双盘。"
             }
-            let result = try await client.verify(parts)
-            guard result.complete && result.backupVerified && result.cleanupEligible &&
-                    !result.syntheticOnly && result.items.allSatisfy({ $0.present && $0.backed }) else {
-                throw TransferError.wrongReceipt
-            }
-            try Task.checkCancellation()
-            // Only after the user explicitly confirms one exact item and a fresh check.
-            let last = try Self.asset(receipt.id)
-            guard let stamp = current.modificationDate, last.modificationDate == stamp else { throw TransferError.wrongReceipt }
-            _ = try Self.supportedResources(last, requireExactCleanupPolicy: true)
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets([last] as NSArray)
-            }
-            results.removeAll { $0.id == receipt.id }
-            message = "系统已确认从此设备的照片图库移除。NAS 没有改动。"
-        } catch { message = error.localizedDescription }
-    }
-
-    func removeBatch(_ batch: [Receipt], client: NASClient) async -> Set<String> {
-        let previousIdle = UIApplication.shared.isIdleTimerDisabled
-        let eligible = batch.filter { $0.verifiedBackup && $0.cleanupAllowedByAsset && !$0.fromLocalCache }
-        guard !running && !preflighting && !preparingQueue && !eligible.isEmpty else { return [] }
-        running = true
-        if keepScreenAwake { UIApplication.shared.isIdleTimerDisabled = true }
-        progressDone = 0
-        progressTotal = eligible.count
-        defer {
-            running = false
-            UIApplication.shared.isIdleTimerDisabled = previousIdle
-            rebuildIndexes()
-        }
-
-        let status: ServerStatus
-        do {
-            status = try await client.fetchStatus()
-            let scope = client.scope(for: status)
-            guard !status.syntheticOnly, scope.stable, eligible.allSatisfy({ $0.scope == scope.key }) else { throw TransferError.changedTarget }
+            return Set(plan.items.map(\.receipt.id))
         } catch {
-            message = error.localizedDescription
-            return []
-        }
-        var verifiedAssets: [PHAsset] = []
-        var verifiedIDs: [String] = []
-        var rejectedCount = 0
-
-        for (index, receipt) in eligible.enumerated() {
-            if Task.isCancelled {
-                message = "已取消批量清理复核，未删除任何照片。"
-                return []
-            }
-            message = "批量清理前复核（\(index + 1) / \(eligible.count)）：\(receipt.label)"
-            do {
-                try await Self.recheckIngest(receipt, client: client, status: status)
-                let current = try Self.asset(receipt.id)
-                let staged = try await Self.stage(current, allowNetwork: false, requireExactCleanupPolicy: true)
-                defer { try? FileManager.default.removeItem(at: staged.dir) }
-                guard staged.cleanupAllowed else { throw TransferError.wrongReceipt }
-                let parts = staged.items.map(\.part)
-                guard parts.count == receipt.parts.count,
-                      zip(parts, receipt.parts).allSatisfy({ $0.0.sha256 == $0.1.sha256 && $0.0.bytes == $0.1.bytes && $0.0.role == $0.1.role }) else {
-                    throw TransferError.wrongReceipt
-                }
-                let verdict = try await client.verify(parts)
-                guard verdict.complete && verdict.backupVerified && verdict.cleanupEligible &&
-                        !verdict.syntheticOnly && verdict.items.allSatisfy({ $0.present && $0.backed }) else {
-                    throw TransferError.wrongReceipt
-                }
-                let latest = try Self.asset(receipt.id)
-                guard let stamp = current.modificationDate, latest.modificationDate == stamp else {
-                    throw TransferError.wrongReceipt
-                }
-                _ = try Self.supportedResources(latest, requireExactCleanupPolicy: true)
-                verifiedAssets.append(latest)
-                verifiedIDs.append(receipt.id)
-            } catch {
-                rejectedCount += 1
-            }
-            progressDone = index + 1
-        }
-
-        guard !verifiedAssets.isEmpty else {
-            message = "复核未通过（\(rejectedCount) 项状态已变化或未完成独立备份），未删除任何照片。"
-            return []
-        }
-
-        do {
-            // A previous asset could have been edited while the remaining originals were staged.
-            try Task.checkCancellation()
-            for original in verifiedAssets {
-                let latest = try Self.asset(original.localIdentifier)
-                guard let stamp = original.modificationDate, stamp == latest.modificationDate else {
-                    throw TransferError.changedAsset
-                }
-                _ = try Self.supportedResources(latest, requireExactCleanupPolicy: true)
-            }
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets(verifiedAssets as NSArray)
-            }
-            let removedSet = Set(verifiedIDs)
-            results.removeAll { removedSet.contains($0.id) }
-            let skipHint = rejectedCount > 0 ? "；另有 \(rejectedCount) 项复核未通过已保留" : ""
-            message = "系统已确认从本机移除 \(verifiedIDs.count) 项\(skipHint)。NAS 文件未改动。"
-            return removedSet
-        } catch {
-            message = "批量清理已取消或未完成：\(error.localizedDescription)"
+            message = "未完成清理，请重新核验。\(error.localizedDescription)"
             return []
         }
     }
@@ -1141,9 +1037,13 @@ final class UploadModel: ObservableObject {
     ) async throws -> (label: String, dir: URL, cleanupAllowed: Bool, items: [(part: AssetPart, file: URL)]) {
         let (all, plan) = try Self.supportedResources(asset, requireExactCleanupPolicy: requireExactCleanupPolicy)
         let selected = plan.entries.map { (all[$0.index], $0.role) }
-        let dir = FileManager.default.temporaryDirectory.appending(path: "lumina-stage-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        var dir = FileManager.default.temporaryDirectory.appending(path: "lumina-stage-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+            attributes: [.protectionKey: FileProtectionType.completeUnlessOpen])
         do {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try dir.setResourceValues(values)
             var out: [(AssetPart, URL)] = []
             let access = AssetReadCheck(id: asset.localIdentifier, omitHidden: omitHidden, modified: asset.modificationDate)
             for (index, item) in selected.enumerated() {

@@ -315,14 +315,6 @@ struct SpaceReleaseScanResult: Sendable {
     let skipBuckets: [SpaceReleaseSkipBucket]
 
     var totalSkipped: Int { skipBuckets.reduce(0) { $0 + $1.count } }
-    var totalSkippedBytes: Int64 { skipBuckets.reduce(0) { $0 + $1.bytes } }
-    var totalBytes: Int64 { candidates.reduce(0) { $0 + $1.bytes } }
-    var photoCount: Int { candidates.filter { $0.mediaKind == .photo }.count }
-    var liveCount: Int { candidates.filter { $0.mediaKind == .livePhoto }.count }
-    var videoCount: Int { candidates.filter { $0.mediaKind == .video }.count }
-    var photoBytes: Int64 { candidates.filter { $0.mediaKind == .photo }.reduce(0) { $0 + $1.bytes } }
-    var liveBytes: Int64 { candidates.filter { $0.mediaKind == .livePhoto }.reduce(0) { $0 + $1.bytes } }
-    var videoBytes: Int64 { candidates.filter { $0.mediaKind == .video }.reduce(0) { $0 + $1.bytes } }
 }
 
 struct SpaceReleaseVerifyProgress: Sendable {
@@ -356,50 +348,12 @@ struct SpaceReleaseVerifyResult: Sendable {
 }
 
 struct PhotoReleasePlan: Sendable {
-    let generation: UUID
-    let scope: String
-    let cutoff: Date?
     let scanned: Int
     let items: [CachedSyncRecord]
     let photoCount: Int
     let liveCount: Int
     let videoCount: Int
     let skipBuckets: [SpaceReleaseSkipBucket]
-
-    init(
-        generation: UUID,
-        scope: String,
-        cutoff: Date?,
-        scanned: Int,
-        items: [CachedSyncRecord],
-        photoCount: Int? = nil,
-        liveCount: Int? = nil,
-        videoCount: Int? = nil,
-        skipBuckets: [SpaceReleaseSkipBucket] = []
-    ) {
-        self.generation = generation
-        self.scope = scope
-        self.cutoff = cutoff
-        self.scanned = scanned
-        self.items = items
-        if let photoCount, let liveCount, let videoCount {
-            self.photoCount = photoCount
-            self.liveCount = liveCount
-            self.videoCount = videoCount
-        } else {
-            var p = 0, l = 0, v = 0
-            for record in items {
-                let roles = record.receipt.parts.map(\.role)
-                if record.receipt.isVideo || roles == ["video"] { v += 1 }
-                else if roles == ["live-photo", "live-video"] { l += 1 }
-                else { p += 1 }
-            }
-            self.photoCount = p
-            self.liveCount = l
-            self.videoCount = v
-        }
-        self.skipBuckets = skipBuckets
-    }
 
     var bytes: Int64 { items.reduce(0) { $0 + Int64($1.receipt.totalBytes) } }
 
@@ -413,14 +367,35 @@ struct PhotoReleasePlan: Sendable {
 }
 
 enum PhotoReleaseError: LocalizedError {
+    case expired
     case unavailable, changed, busy, background
     var errorDescription: String? {
         switch self {
         case .unavailable: "需要连接正式 NAS，并确认独立备份盘已挂载。"
         case .changed: "照片、备份目标或授权已变化，请重新检查。"
+        case .expired: "本批核验时间过长，请减少选择数量后重新核验。"
         case .busy: "正在处理其他任务，请稍后重新检查。"
         case .background: "请回到前台重新检查。"
         }
+    }
+}
+
+@MainActor private final class ReleaseForeground {
+    private var interrupted = false
+    private var observer: NSObjectProtocol?
+    init() {
+        #if os(iOS)
+        observer = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                                           object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.interrupted = true }
+        }
+        #endif
+    }
+    func check() throws {
+        guard !interrupted, UIApplication.shared.applicationState == .active else { throw PhotoReleaseError.background }
+    }
+    func stop() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 }
 
@@ -532,6 +507,34 @@ extension UploadModel {
               asset.creationDate == receipt.createdAt, cutoff.map({ !receipt.retainedForSafety(since: $0) }) ?? true,
               libraryQueue[receipt.id] == nil, workers[receipt.id] == nil else { throw PhotoReleaseError.changed }
         return asset
+    }
+
+    // The receipt screen must use the same exact local version and commit guards
+    // as the space manager. Resolve only the explicitly confirmed asset IDs.
+    func releaseReceipts(_ receipts: [Receipt], client: NASClient, keepRecent: Bool,
+                         progress: (SpaceReleaseVerifyProgress) -> Void = { _ in }) async throws -> PhotoReleasePlan {
+        let ids = Set(receipts.map(\.id))
+        guard !ids.isEmpty, ids.count == receipts.count, receipts.allSatisfy(\.verifiedBackup),
+              let scope = receipts.first?.scope else { throw PhotoReleaseError.changed }
+        let generation = queueGeneration
+        let status = try await releaseTarget(client, generation: generation, scope: scope)
+        guard let target = status.targetId, let exports = status.exportEnabled else { throw PhotoReleaseError.changed }
+        let filter = SpaceReleaseFilter(retention: keepRecent ? .days30 : .unlimited)
+        let candidates = try receipts.map { receipt -> SpaceReleaseCandidate in
+            guard receipt.scope == scope, let kind = Self.mediaKind(for: receipt),
+                  let cached = try store.cached(receipt.id, scope: scope),
+                  cached.receipt.receiptId == receipt.receiptId, cached.receipt.parts == receipt.parts,
+                  cached.receipt.createdAt == receipt.createdAt,
+                  libraryQueue[receipt.id] == nil, workers[receipt.id] == nil else { throw PhotoReleaseError.changed }
+            return SpaceReleaseCandidate(record: cached, mediaKind: kind, duration: 0,
+                                         favorite: cached.favorite, createdAt: receipt.createdAt, precheckVerified: false)
+        }
+        let scan = SpaceReleaseScanResult(generation: generation, scope: scope, targetId: target,
+            exportEnabled: exports, precheckUsed: false, filter: filter, cutoff: filter.retention.cutoff(now: Date()),
+            scanned: ids.count, candidates: candidates, availableYears: [], skipBuckets: [])
+        let result = try await verifySpaceRelease(client: client, scan: scan, selectedIDs: ids, progress: progress)
+        guard result.allPassed else { throw PhotoReleaseError.changed }
+        return try await commitSpaceRelease(client: client, result: result)
     }
 
     // Stage 1: Fast read-only preview scan (local SQLite + PhotoKit metadata pre-filter
@@ -886,24 +889,12 @@ extension UploadModel {
                         done: doneCount, total: totalRequested, passed: passed.count,
                         passedBytes: passedBytes, skipped: skippedTotal, currentLabel: first.record.receipt.label
                     ))
-                    let t1 = Task { @MainActor in
-                        try await self.hashCandidateLocally(first, cutoff: scan.cutoff, keepFavorites: scan.filter.keepFavorites)
-                    }
-                    let t2 = second.map { item in
-                        Task { @MainActor in
-                            try await self.hashCandidateLocally(item, cutoff: scan.cutoff, keepFavorites: scan.filter.keepFavorites)
-                        }
-                    }
-                    let r1: LocalHashOutcome
+                    async let firstResult = hashCandidateLocally(first, cutoff: scan.cutoff, keepFavorites: scan.filter.keepFavorites)
                     let r2: LocalHashOutcome?
-                    do {
-                        r1 = try await t1.value
-                        if let t2 { r2 = try await t2.value } else { r2 = nil }
-                    } catch {
-                        t1.cancel()
-                        t2?.cancel()
-                        throw error
-                    }
+                    if let second {
+                        r2 = try await hashCandidateLocally(second, cutoff: scan.cutoff, keepFavorites: scan.filter.keepFavorites)
+                    } else { r2 = nil }
+                    let r1 = try await firstResult
                     switch r1 {
                     case .matched(let parts): locallyVerified.append((first, parts))
                     case .skipped(let reason): recordSkip(reason, bytes: first.bytes); doneCount += 1
@@ -987,7 +978,6 @@ extension UploadModel {
         guard !running, !preflighting, !preparingQueue, !restoreFailed else { throw PhotoReleaseError.busy }
         guard !result.passed.isEmpty else {
             return PhotoReleasePlan(
-                generation: result.generation, scope: result.scope, cutoff: result.cutoff,
                 scanned: result.requestedCount, items: [], photoCount: 0, liveCount: 0, videoCount: 0,
                 skipBuckets: result.skippedBuckets
             )
@@ -997,13 +987,47 @@ extension UploadModel {
         running = true
         defer { running = false }
 
+        let foreground = ReleaseForeground()
+        defer { foreground.stop() }
         let latest = try await releaseTarget(client, generation: result.generation, scope: result.scope)
-        guard latest.exportEnabled == result.exportEnabled else { throw PhotoReleaseError.changed }
+        guard let target = latest.targetId, latest.exportEnabled == result.exportEnabled,
+              Set(result.passed.map(\.id)).count == result.passed.count else { throw PhotoReleaseError.changed }
+
+        // A paused/resumed review may span days. Never reuse its remote proofs.
+        // Bound the age of the oldest *new* proof, not the end of the whole job.
+        var oldestProof: ContinuousClock.Instant?
+        for slice in Self.verificationSlices(result.passed, bytesOf: \.bytes) {
+            try Task.checkCancellation()
+            try foreground.check()
+            let ids = try slice.map { candidate -> String in
+                let receipt = candidate.record.receipt
+                guard receipt.hasCompleteInventory, receipt.cleanupAllowedByAsset, !receipt.syntheticOnly,
+                      receipt.scope == result.scope, let id = receipt.receiptId,
+                      id == (try PhotoReleasePlan.receiptID(target: target, device: NASClient.deviceId, parts: receipt.parts))
+                else { throw PhotoReleaseError.changed }
+                return id
+            }
+            let proofs = try await client.verifyBatch(slice.map(\.record.receipt.parts), supported: latest.verifyBatchSupported == true)
+            if oldestProof == nil { oldestProof = .now }
+            let states = try await client.fetchReceiptStatuses(ids, supported: latest.receiptBatchSupported == true)
+            guard proofs.count == slice.count else { throw PhotoReleaseError.changed }
+            for (index, proof) in proofs.enumerated() {
+                let parts = slice[index].record.receipt.parts
+                guard !proof.syntheticOnly, proof.complete, proof.backupVerified, proof.cleanupEligible,
+                      proof.items.count == parts.count,
+                      zip(proof.items, parts).allSatisfy({ $0.present && $0.backed && $0.sha256 == $1.sha256 && $0.role == $1.role }),
+                      Self.isValidIngest(states[ids[index]], exportEnabled: result.exportEnabled)
+                else { throw PhotoReleaseError.changed }
+            }
+        }
+        let final = try await releaseTarget(client, generation: result.generation, scope: result.scope)
+        guard final.exportEnabled == result.exportEnabled, final.targetId == target else { throw PhotoReleaseError.changed }
 
         var local: [LocalPhoto] = []
         local.reserveCapacity(result.passed.count)
         for candidate in result.passed {
             let record = candidate.record
+            guard libraryQueue[candidate.id] == nil, workers[candidate.id] == nil else { throw PhotoReleaseError.changed }
             let asset = try releaseAsset(record, cutoff: result.cutoff, keepFavorites: result.keepFavorites)
             _ = try Self.supportedResources(asset, requireExactCleanupPolicy: true)
             local.append(LocalPhoto(
@@ -1019,6 +1043,8 @@ extension UploadModel {
 
         try Task.checkCancellation()
         guard UIApplication.shared.applicationState == .active else { throw PhotoReleaseError.background }
+        try foreground.check()
+        guard let oldestProof, oldestProof.duration(to: .now) < .seconds(600) else { throw PhotoReleaseError.expired }
         try await SystemPhotoRemoval.delete(local)
 
         let removed = Set(local.map(\.id))
@@ -1037,9 +1063,6 @@ extension UploadModel {
         await refreshLibrary(requestAccess: false)
 
         return PhotoReleasePlan(
-            generation: result.generation,
-            scope: result.scope,
-            cutoff: result.cutoff,
             scanned: result.requestedCount,
             items: result.passed.map(\.record),
             photoCount: photoCount,
@@ -1047,54 +1070,6 @@ extension UploadModel {
             videoCount: videoCount,
             skipBuckets: result.skippedBuckets
         )
-    }
-
-    // Backward-compatible two-call helper built on the upgraded engine.
-    func reviewPhotoSpace(client: NASClient, keepRecent: Bool, confirmed: PhotoReleasePlan? = nil,
-                          progress: (Int, Int) -> Void) async throws -> PhotoReleasePlan {
-        let retention: SpaceReleaseRetention = keepRecent ? .days30 : .unlimited
-        let filter = SpaceReleaseFilter(retention: retention, keepFavorites: false, media: .all, minBytes: .any, year: nil, sort: .largestFirst)
-        if let confirmed {
-            let candidates = confirmed.items.compactMap { record -> SpaceReleaseCandidate? in
-                guard let kind = Self.mediaKind(for: record.receipt) else { return nil }
-                return SpaceReleaseCandidate(
-                    record: record, mediaKind: kind, duration: 0, favorite: record.favorite,
-                    createdAt: record.receipt.createdAt, precheckVerified: false
-                )
-            }
-            let status = try await releaseTarget(client, generation: confirmed.generation, scope: confirmed.scope)
-            guard let targetId = status.targetId, let exportEnabled = status.exportEnabled else {
-                throw PhotoReleaseError.unavailable
-            }
-            let syntheticScan = SpaceReleaseScanResult(
-                generation: confirmed.generation, scope: confirmed.scope, targetId: targetId,
-                exportEnabled: exportEnabled, precheckUsed: false, filter: filter, cutoff: confirmed.cutoff,
-                scanned: confirmed.items.count, candidates: candidates, availableYears: [], skipBuckets: []
-            )
-            let verified = try await verifySpaceRelease(
-                client: client, scan: syntheticScan, selectedIDs: Set(candidates.map(\.id)),
-                progress: { p in progress(p.done, p.total) }
-            )
-            guard !verified.passed.isEmpty else {
-                return PhotoReleasePlan(
-                    generation: confirmed.generation, scope: confirmed.scope, cutoff: confirmed.cutoff,
-                    scanned: confirmed.items.count, items: [], skipBuckets: verified.skippedBuckets
-                )
-            }
-            return try await commitSpaceRelease(client: client, result: verified)
-        } else {
-            let scan = try await scanSpaceRelease(client: client, filter: filter, progress: progress)
-            let verified = try await verifySpaceRelease(
-                client: client, scan: scan, selectedIDs: Set(scan.candidates.map(\.id)),
-                progress: { p in progress(p.done, p.total) }
-            )
-            return PhotoReleasePlan(
-                generation: scan.generation, scope: scan.scope, cutoff: scan.cutoff,
-                scanned: scan.scanned, items: verified.passed.map(\.record),
-                photoCount: verified.photoCount, liveCount: verified.liveCount, videoCount: verified.videoCount,
-                skipBuckets: scan.skipBuckets + verified.skippedBuckets
-            )
-        }
     }
 }
 
@@ -1143,14 +1118,6 @@ struct PhotoSpaceSummary: Sendable {
     }
 
     var moved: Bool { stage == .finished && count > 0 }
-
-    var mediaBreakdown: String? {
-        var segments: [String] = []
-        if photoCount > 0 { segments.append("\(photoCount) 张照片") }
-        if liveCount > 0 { segments.append("\(liveCount) 张实况") }
-        if videoCount > 0 { segments.append("\(videoCount) 段视频") }
-        return segments.isEmpty ? nil : segments.joined(separator: " · ")
-    }
 
     private var subjectUnit: String {
         if videoCount > 0 && photoCount == 0 && liveCount == 0 { return "\(count) 段视频" }

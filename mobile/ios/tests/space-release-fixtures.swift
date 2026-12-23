@@ -261,7 +261,8 @@ struct LocalPhoto {
         // Candidates: clip-big (150MB), clip-small (50MB), live (40B), first (13B), cloud-only (13B), hash-mismatch (13B)
         precondition(scan1.candidates.count == 6)
         precondition(scan1.candidates[0].id == "clip-big" && scan1.candidates[1].id == "clip-small")
-        precondition(scan1.videoCount == 2 && scan1.liveCount == 1 && scan1.photoCount == 3)
+        let allCandidates = PhotoSpaceSummary(scan: scan1, selectedIDs: Set(scan1.candidates.map(\.id)))
+        precondition(allCandidates.videoCount == 2 && allCandidates.liveCount == 1 && allCandidates.photoCount == 3)
         precondition(scan1.availableYears.contains(2022) && scan1.availableYears.contains(2023))
 
         let skipMap = Dictionary(uniqueKeysWithValues: scan1.skipBuckets.map { ($0.reason, $0.count) })
@@ -425,6 +426,21 @@ struct LocalPhoto {
         UploadModel.assets["clip-big"]?.modificationDate = Date(timeIntervalSince1970: 123)
         precondition(SystemPhotoRemoval.calls.isEmpty)
 
+        // A mounted but changed backup must invalidate an already reviewed batch.
+        client.missingBackupHashes.insert(photo.sha256)
+        do {
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass)
+            throw TransferError.wrongReceipt
+        } catch PhotoReleaseError.changed {}
+        client.missingBackupHashes.removeAll()
+        client.receiptStatusByID[key] = "failed"
+        do {
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass)
+            throw TransferError.wrongReceipt
+        } catch PhotoReleaseError.changed {}
+        client.receiptStatusByID.removeValue(forKey: key)
+        precondition(SystemPhotoRemoval.calls.isEmpty)
+
         // Commit exact passed set (photo + live + 2 videos)
         work.results = fullPass.passed.map { $0.record.receipt }
         let committedPlan = try await work.commitSpaceRelease(client: client, result: fullPass)
@@ -432,23 +448,39 @@ struct LocalPhoto {
         precondition(SystemPhotoRemoval.calls.count == 1 && Set(SystemPhotoRemoval.calls[0]) == cleanSelection)
         precondition(SystemPhotoRemoval.lastBatch.filter(\.video).count == 2)
         precondition(SystemPhotoRemoval.lastBatch.filter(\.live).count == 1)
-        precondition(work.results.isEmpty && work.message.contains("段视频") && work.message.contains("张实况"))
+        precondition(work.results.isEmpty && work.message.contains("1 张照片、1 张实况、2 段视频"))
         print("PASS commitSpaceRelease safety guards and multi-media deletion (photos + Live + videos)")
+
+        try save("receipt-screen", [photo], changeReceipt: {
+            $0.serverEligible = true; $0.backupVerified = true; $0.ingestStatus = "imported"
+        })
+        let row = try store.cached("receipt-screen", scope: scope)!.receipt
+        var stale = row
+        stale.receiptId = "unexpected"
+        do {
+            _ = try await work.releaseReceipts([stale], client: client, keepRecent: true)
+            preconditionFailure("stale selection")
+        } catch PhotoReleaseError.changed {}
+        precondition(SystemPhotoRemoval.calls.count == 1)
+        _ = try await work.releaseReceipts([row], client: client, keepRecent: true)
+        precondition(SystemPhotoRemoval.calls.count == 2 && SystemPhotoRemoval.calls.last == ["receipt-screen"])
 
         // 7. Test PhotoSpaceSummary titles, breakdowns, and states
         let mixedFinished = PhotoSpaceSummary(committedPlan, stage: .finished)
-        precondition(mixedFinished.moved && mixedFinished.title.contains("4 项原件") && mixedFinished.mediaBreakdown == "1 张照片 · 1 张实况 · 2 段视频")
+        precondition(mixedFinished.moved && mixedFinished.title.contains("4 项原件"))
+        precondition(mixedFinished.photoCount == 1 && mixedFinished.liveCount == 1 && mixedFinished.videoCount == 2)
         precondition(mixedFinished.actualStatus == "无法单独测量" && mixedFinished.detail.contains("NAS 原件已保留"))
 
         let videoOnlyPlan = PhotoReleasePlan(
-            generation: UUID(), scope: scope, cutoff: nil, scanned: 1,
-            items: [fullPass.passed[0].record], photoCount: 0, liveCount: 0, videoCount: 1
+            scanned: 1, items: [fullPass.passed[0].record],
+            photoCount: 0, liveCount: 0, videoCount: 1, skipBuckets: []
         )
         let videoSummary = PhotoSpaceSummary(videoOnlyPlan, stage: .finished)
         precondition(videoSummary.moved && videoSummary.title == "已将 1 段视频移入「最近删除」")
 
-        let emptyPlan = PhotoReleasePlan(generation: UUID(), scope: scope, cutoff: nil, scanned: 5, items: [])
+        let emptyPlan = PhotoReleasePlan(scanned: 5, items: [], photoCount: 0, liveCount: 0, videoCount: 0, skipBuckets: [])
         let emptyPreview = PhotoSpaceSummary(emptyPlan, stage: .preview)
+        precondition(emptyPreview.skipped == 5)
         precondition(!emptyPreview.moved && emptyPreview.actualStatus == "未移除原件" && emptyPreview.title == "暂无可释放的原件")
 
         let scanPreview = PhotoSpaceSummary(scan: scan1, selectedIDs: ["clip-big"])

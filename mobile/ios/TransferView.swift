@@ -186,6 +186,7 @@ struct QRScannerView: UIViewControllerRepresentable {
 struct QRPairingSheet: View {
     @Environment(\.dismiss) private var dismiss
     var onPaired: (PairingPayload) -> Void
+    @State private var pendingPair: PairingPayload?
     @State private var feedback = ""
 
     private var cameraAvailable: Bool {
@@ -198,8 +199,7 @@ struct QRPairingSheet: View {
                 if cameraAvailable {
                     QRScannerView { code in
                         if let payload = parsePairingString(code) {
-                            onPaired(payload)
-                            dismiss()
+                            if pendingPair == nil { pendingPair = payload }
                         } else {
                             feedback = "二维码格式无效，请扫描 Lumina 上传助手配对码。"
                         }
@@ -217,8 +217,7 @@ struct QRPairingSheet: View {
 
                 Button {
                     if let text = UIPasteboard.general.string, let payload = parsePairingString(text) {
-                        onPaired(payload)
-                        dismiss()
+                        pendingPair = payload
                     } else {
                         feedback = "剪贴板中未找到有效的 HTTPS 配对链接或 JSON。"
                     }
@@ -234,6 +233,10 @@ struct QRPairingSheet: View {
             }
             .padding(.top)
             .navigationTitle("扫码 / 剪贴板配对")
+            .alert("确认连接这台接收器？", isPresented: Binding(get: { pendingPair != nil }, set: { if !$0 { pendingPair = nil } }), presenting: pendingPair) { payload in
+                Button("连接") { onPaired(payload); dismiss() }
+                Button("取消", role: .cancel) { pendingPair = nil }
+            } message: { payload in Text("请核对接收照片的服务器地址。\n" + payload.endpoint) }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -351,6 +354,7 @@ struct TransferView: View {
     @ObservedObject private var manager = TransferAutomation.shared
     @ObservedObject private var work = TransferAutomation.shared.work
     @State private var tab: TransferTab = .home
+    @State private var confirmUnlink = false
     @State private var sheet: Sheet?
     @State private var exclusions = BackupPlanSettings()
     @State private var selecting = false
@@ -510,6 +514,10 @@ struct TransferView: View {
         }
         .task {
             editWeb = manager.rules.webLinks[endpoint] ?? ""
+            if !endpoint.isEmpty {
+                do { token = try CredentialStore.readToken(); editToken = token }
+                catch { manager.diagnostics = "无法读取钥匙串，请解锁设备后重试。"; return }
+            }
             if manager.rules.automatic.enabled {
                 let plan = manager.rules.automatic
                 exclusions = plan
@@ -565,6 +573,21 @@ struct TransferView: View {
     private func useClient(_ action: (NASClient) -> Void) {
         do { try action(NASClient(endpoint: endpoint, token: token)) }
         catch { work.message = error.localizedDescription; tab = .settings }
+    }
+
+    private func unlinkReceiver() {
+        guard !busy, !work.checkingStatus, !endpoint.isEmpty else { return }
+        guard CredentialStore.deleteToken(account: endpoint), CredentialStore.deleteToken() else {
+            manager.diagnostics = "钥匙串移除未完成，请解锁后重试。"
+            return
+        }
+        manager.rules.automatic = BackupPlanSettings()
+        manager.rules.endpoints.removeAll { $0 == endpoint }
+        manager.rules.webLinks[endpoint] = nil
+        CredentialStore.saveEndpoint("")
+        endpoint = ""; token = ""; editToken = ""; editURL = ""; editWeb = ""
+        devices = nil; deviceMessage = ""
+        work.serverStatus = nil; work.statusError = nil
     }
 
     private func saveConnection() {
@@ -1179,7 +1202,12 @@ struct TransferView: View {
                     ForEach(manager.rules.endpoints, id: \.self) { key in
                         Button {
                             editURL = key
-                            editToken = CredentialStore.loadToken(account: key)
+                            do { editToken = try CredentialStore.readToken(account: key) }
+                            catch {
+                                editToken = ""
+                                manager.diagnostics = "无法读取钥匙串，请解锁后重试。"
+                                return
+                            }
                             editWeb = manager.rules.webLinks[key] ?? ""
                             saveConnection()
                         } label: {
@@ -1193,6 +1221,15 @@ struct TransferView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     Button("保存并测试连接") { saveConnection() }
                     Button("扫码配对") { sheet = .pairing }
+                    if !endpoint.isEmpty {
+                        Button("解除本机配对", role: .destructive) { confirmUnlink = true }
+                            .disabled(busy || work.checkingStatus)
+                            .confirmationDialog("解除配对并移除本机保存的令牌？", isPresented: $confirmUnlink) {
+                                Button("解除配对", role: .destructive) { unlinkReceiver() }
+                            } message: {
+                                Text("自动备份将停止。保留传输记录与所有照片。其他设备和服务器上的授权不变。")
+                            }
+                    }
                     Button("添加另一台 NAS") { editURL = ""; editToken = ""; editWeb = "" }
                     Button("测速（上传 1 MiB 测试数据）") { useClient { client in Task { await manager.speedTest(client: client) } } }
                         .disabled(endpoint.isEmpty)
@@ -1636,6 +1673,7 @@ struct TransferView: View {
             }
             Section("释放设备空间") {
                 if reviewIDs == nil && !endpoint.isEmpty { releasePhotosLink }
+                Text("此处保留收藏。需要调整收藏保护时，请使用「管理存储与释放空间」。").font(.caption).foregroundStyle(.secondary)
                 Toggle("保留最近 30 天", isOn: $keepRecent).accessibilityIdentifier("backup.keepRecent")
                     .onChange(of: keepRecent) { selectedCleanupIDs.removeAll() }
                 Text("开启后也保留日期未知的原件。启用 iCloud 照片时，系统删除会同步到其他设备。").font(.footnote)
@@ -1751,7 +1789,7 @@ struct TransferView: View {
             Button("重新核验并请求系统删除", role: .destructive) {
                 do {
                     let client = try NASClient(endpoint: endpoint, token: token)
-                    Task { await work.remove(r, client: client) }
+                    Task { _ = await work.removeVerified([r], client: client, keepRecent: keepRecent) }
                 } catch { work.message = error.localizedDescription }
             }
         } message: { r in
@@ -1764,7 +1802,7 @@ struct TransferView: View {
                 do {
                     let client = try NASClient(endpoint: endpoint, token: token)
                     Task {
-                        let removed = await work.removeBatch(chosen, client: client)
+                        let removed = await work.removeVerified(chosen, client: client, keepRecent: keepRecent)
                         selectedCleanupIDs.subtract(removed)
                     }
                 } catch { work.message = error.localizedDescription }

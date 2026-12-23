@@ -137,7 +137,11 @@ struct ReplicaState: Codable, Sendable, Equatable {
     }
     func persist(_ id: UUID) throws {
         try FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
-        try JSONEncoder().encode(self).write(to: Self.file(id), options: [.atomic, .completeFileProtection])
+        var destination = Self.file(id)
+        try JSONEncoder().encode(self).write(to: destination, options: [.atomic, .completeFileProtection])
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try destination.setResourceValues(flags)
     }
     static func erase(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
 }
