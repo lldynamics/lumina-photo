@@ -110,6 +110,7 @@ private final class ShareStageModel {
         inbox: URL,
         captureThumb: Bool
     ) async -> StagedPreviewItem? {
+        let remaining = Int64(8) * 1024 * 1024 * 1024 - totalBytes
         let typeID = type.identifier
         let preferredExt = type.preferredFilenameExtension
         let cancellation = Progress(totalUnitCount: 1)
@@ -120,13 +121,16 @@ private final class ShareStageModel {
                 guard let source, !cancellation.isCancelled else { continuation.resume(returning: nil); return }
                 let fm = FileManager.default
                 let id = UUID().uuidString
-                let staging = inbox.appending(path: "." + id)
+                var staging = inbox.appending(path: "." + id)
                 do {
-                    try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.complete])
+                    var flags = URLResourceValues()
+                    flags.isExcludedFromBackup = true
+                    try staging.setResourceValues(flags)
                     let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
                     let free = try inbox.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                     guard info.isRegularFile == true, info.isSymbolicLink != true,
-                          let bytes = info.fileSize, bytes > 0,
+                          let bytes = info.fileSize, bytes > 0, Int64(bytes) <= remaining,
                           let capacity = free.volumeAvailableCapacityForImportantUsage,
                           Int64(bytes) <= capacity - 64 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
                     let invalid = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\"))
@@ -136,15 +140,18 @@ private final class ShareStageModel {
                         name = id + "." + (preferredExt ?? "bin")
                     }
                     if !name.hasPrefix(id + "."), source.pathExtension.isEmpty, let ext = preferredExt { name += "." + ext }
+                    guard let content = UTType(filenameExtension: (name as NSString).pathExtension),
+                          content.conforms(to: isVideo ? .movie : .image) else { throw CocoaError(.fileReadCorruptFile) }
                     let stagedFile = staging.appending(component: name)
                     try fm.copyItem(at: source, to: stagedFile)
-                    try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagedFile.path)
+                    try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagedFile.path)
                     let size = Int64((try? stagedFile.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    guard size == Int64(bytes), size <= remaining else { throw CocoaError(.fileReadCorruptFile) }
                     let finalDir = inbox.appending(path: id)
                     guard !cancellation.isCancelled, size == Int64(bytes) else { throw CancellationError() }
                     try fm.moveItem(at: staging, to: finalDir)
                     let finalFile = finalDir.appending(component: name)
-                    let thumb: UIImage? = captureThumb ? Self.makeThumbnail(url: finalFile, isVideo: isVideo) : nil
+                    let thumb: UIImage? = captureThumb && bytes <= 64 * 1024 * 1024 ? Self.makeThumbnail(url: finalFile, isVideo: isVideo) : nil
                     continuation.resume(returning: StagedPreviewItem(
                         id: id, name: name, isVideo: isVideo, bytes: size, thumbnail: thumb
                     ))

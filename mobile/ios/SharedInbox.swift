@@ -53,7 +53,14 @@ extension TransferAutomation {
     func refreshShares() {
         guard let inbox = TransferSnapshot.inbox else { pendingShares = []; return }
         let fm = FileManager.default
-        let folders = (try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+        let folders = (try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for dir in folders where dir.lastPathComponent.hasPrefix(".") {
+            guard UUID(uuidString: String(dir.lastPathComponent.dropFirst())) != nil,
+                  let info = try? dir.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey]),
+                  info.isDirectory == true, info.isSymbolicLink == false,
+                  let date = info.contentModificationDate, date.timeIntervalSinceNow < -86400 else { continue }
+            try? fm.removeItem(at: dir)
+        }
         pendingShares = folders.compactMap { dir -> URL? in
             guard UUID(uuidString: dir.lastPathComponent) != nil,
                   let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil), files.count == 1,
