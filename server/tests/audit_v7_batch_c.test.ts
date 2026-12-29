@@ -15,18 +15,12 @@ import { ScanManager } from '../src/media/scanner.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { planPeople, restorePeopleAndFaces } from '../src/services/restorePeople.js';
 import { buildApp } from './fixtures/ownerApp.js';
+import { createTrashTestRoot } from './fixtures/trashRoot.js';
 
 after(() => exiftool.end());
 
 test('Batch C: 7-chunk MIH finds exact distance-12/13 pairs (C1), exact dedup backfills full_hash (C2), and revert-original records cleanable backups (C3)', async (t) => {
-  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-batch-c-1-'));
-  const oldTrash = process.env.LUMINA_TRASH_DIR;
-  process.env.LUMINA_TRASH_DIR = path.join(root, 'os-trash');
-  t.after(async () => {
-    if (oldTrash === undefined) delete process.env.LUMINA_TRASH_DIR;
-    else process.env.LUMINA_TRASH_DIR = oldTrash;
-    await fsPromises.rm(root, { recursive: true, force: true });
-  });
+  const root = await createTrashTestRoot(t, 'lumina-batch-c-1-');
 
   const dataDir = path.join(root, 'data');
   const libDir = path.join(root, 'library');

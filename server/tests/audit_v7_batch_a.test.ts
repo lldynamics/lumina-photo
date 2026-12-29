@@ -14,6 +14,7 @@ import { ScanManager } from '../src/media/scanner.js';
 import { createBackupArchive, restoreFromBackupZipFile } from '../src/services/backupService.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { buildApp } from './fixtures/ownerApp.js';
+import { createTrashTestRoot } from './fixtures/trashRoot.js';
 
 after(() => exiftool.end());
 
@@ -29,14 +30,7 @@ async function createLargeJpeg(filePath: string, width = 900, height = 900): Pro
 }
 
 test('Batch A: trashed media previews succeed (A1), missing trashed files purge cleanly (A4), and dev-change preserves AI/faces (A2)', async (t) => {
-  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lumina-batch-a-1-'));
-  const oldTrash = process.env.LUMINA_TRASH_DIR;
-  process.env.LUMINA_TRASH_DIR = path.join(root, 'os-trash');
-  t.after(async () => {
-    if (oldTrash === undefined) delete process.env.LUMINA_TRASH_DIR;
-    else process.env.LUMINA_TRASH_DIR = oldTrash;
-    await fsPromises.rm(root, { recursive: true, force: true });
-  });
+  const root = await createTrashTestRoot(t, 'lumina-batch-a-1-');
 
   const dataDir = path.join(root, 'data');
   const libDir = path.join(root, 'library');
