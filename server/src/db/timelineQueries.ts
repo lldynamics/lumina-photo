@@ -489,16 +489,25 @@ function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], scop
 }
 
 const monthDayPattern = (date: Date) => `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const readMemoriesCache = catalogSummaryCache<MemoriesResponse>(['media', 'privacy'], 16);
 
 export function getOnThisDayMemoriesWithFallback(
   db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null, allPhotosView = false,
 ): MemoriesResponse {
   const scope = buildWhereClause(db, { allowedLibraryIds: allowedLibraryIds ?? undefined, allPhotosView });
-  const exact = getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], scope);
-  if (exact.length) return { memories: exact, isNearbyFallback: false };
-  const patterns = [-3, -2, -1, 1, 2, 3].map((offset) => monthDayPattern(new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() + offset)));
-  const earliest = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() - 3);
-  const cutoff = earliest.getFullYear() < refDate.getFullYear() ? `${earliest.getFullYear()}-${monthDayPattern(earliest)}` : undefined;
-  const memories = getMemoryYears(db, refDate.getFullYear(), patterns, scope, cutoff);
-  return { memories, isNearbyFallback: memories.length > 0 };
+  const dayKey = `${refDate.getFullYear()}-${monthDayPattern(refDate)}`;
+  const scopeKey = JSON.stringify([dayKey, scope.sql, scope.params]);
+  const cached = readMemoriesCache(db, scopeKey, () => {
+    const exact = getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], scope);
+    if (exact.length) return { memories: exact, isNearbyFallback: false };
+    const patterns = [-3, -2, -1, 1, 2, 3].map((offset) => monthDayPattern(new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() + offset)));
+    const earliest = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() - 3);
+    const cutoff = earliest.getFullYear() < refDate.getFullYear() ? `${earliest.getFullYear()}-${monthDayPattern(earliest)}` : undefined;
+    const memories = getMemoryYears(db, refDate.getFullYear(), patterns, scope, cutoff);
+    return { memories, isNearbyFallback: memories.length > 0 };
+  });
+  return {
+    memories: cached.memories.map((group) => ({ ...group, items: [...group.items] })),
+    isNearbyFallback: cached.isNearbyFallback,
+  };
 }

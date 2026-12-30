@@ -1,0 +1,382 @@
+import Photos
+import SwiftUI
+
+struct StarRatingControl: View {
+    let rating: Int
+    var disabled = false
+    let onChange: (Int) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) { stars; clear }
+            VStack(alignment: .leading, spacing: 0) { stars; clear }
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .sensoryFeedback(.selection, trigger: rating)
+    }
+
+    private var stars: some View {
+        HStack(spacing: 0) {
+            ForEach(1...5, id: \.self) { star in
+                Button {
+                    onChange(rating == star ? 0 : star)
+                } label: {
+                    Image(systemName: star <= rating ? "star.fill" : "star")
+                        .font(.title3)
+                        .foregroundStyle(star <= rating ? .yellow : .secondary)
+                        .minimumScaleFactor(0.5)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(star) 星")
+                .accessibilityAddTraits(star <= rating ? .isSelected : [])
+            }
+        }
+    }
+
+    @ViewBuilder private var clear: some View {
+        if rating > 0 {
+            Button { onChange(0) } label: {
+                Text("清除").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("清除评分")
+        }
+    }
+}
+
+struct PhotoNotesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var text: String
+    let saving: Bool
+    let onSave: (String) async -> String?
+    @State private var issue: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextEditor(text: $text)
+                        .frame(minHeight: 130)
+                } header: { Text("备注") } footer: {
+                    Text("备注保存在 NAS 图库，并参与全文检索。清空后保存可删除备注。")
+                }
+                if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
+                if busy || saving { ProgressView("正在保存…") }
+            }
+            .navigationTitle("编辑备注").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        busy = true
+                        issue = nil
+                        Task {
+                            defer { busy = false }
+                            if let err = await onSave(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                issue = err
+                            } else {
+                                dismiss()
+                            }
+                        }
+                    }.disabled(busy || saving)
+                }
+            }
+        }
+    }
+}
+
+enum EstimateSeason: String, CaseIterable, Identifiable {
+    case none = ""
+    case spring = "spring"
+    case summer = "summer"
+    case autumn = "autumn"
+    case winter = "winter"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: "不指定"
+        case .spring: "春季"
+        case .summer: "夏季"
+        case .autumn: "秋季"
+        case .winter: "冬季"
+        }
+    }
+}
+
+struct SingleDateEditorSheet: View {
+    @Environment(GalleryStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicType
+    let item: GalleryItem
+    let initialEstimate: CaptureEstimate?
+    let initialBasis: String?
+    let onSaved: () -> Void
+
+    @State private var mode = 0 // 0 = exact, 1 = historical estimate (NAS only)
+    @State private var date: Date
+    @State private var startYearText = ""
+    @State private var endYearText = ""
+    @State private var season: EstimateSeason = .none
+    @State private var basis = ""
+    @State private var clearEstimate = false
+    @State private var busy = false
+    @State private var issue: String?
+
+    private var canNAS: Bool { item.remote != nil && store.api != nil && !store.offline }
+    private var canLocal: Bool { item.local != nil && store.canRead }
+
+    init(item: GalleryItem, initialEstimate: CaptureEstimate?, initialBasis: String?, onSaved: @escaping () -> Void) {
+        self.item = item
+        self.initialEstimate = initialEstimate
+        self.initialBasis = initialBasis
+        self.onSaved = onSaved
+        let base = item.date == .distantPast ? Date() : item.date
+        _date = State(initialValue: base)
+        if let est = initialEstimate {
+            _mode = State(initialValue: 1)
+            _startYearText = State(initialValue: est.startYear.map(String.init) ?? "")
+            _endYearText = State(initialValue: est.endYear.map(String.init) ?? "")
+            _season = State(initialValue: EstimateSeason(rawValue: est.season ?? "") ?? .none)
+            _basis = State(initialValue: initialBasis ?? "")
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if canNAS {
+                    Picker("日期模式", selection: $mode) {
+                        Text("精确拍摄时间").tag(0)
+                        Text("老照片大致年代").tag(1)
+                    }.pickerStyle(.segmented)
+                }
+                if mode == 0 {
+                    Section {
+                        DatePicker("拍摄时间", selection: $date, displayedComponents: [.date, .hourAndMinute])
+                    } footer: {
+                        if canLocal && canNAS {
+                            Text("将同时更新系统相册与 NAS 图库的拍摄时间。")
+                        } else if canLocal {
+                            Text("将更新系统相册中该照片的拍摄时间。")
+                        } else {
+                            Text("将更新 NAS 图库中记录的拍摄时间。")
+                        }
+                    }
+                } else {
+                    Section {
+                        Toggle("清除大致年代", isOn: $clearEstimate)
+                        if !clearEstimate {
+                            if dynamicType.isAccessibilitySize {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    TextField("起始年份（如 1996）", text: $startYearText).keyboardType(.numberPad)
+                                    TextField("结束年份（可选）", text: $endYearText).keyboardType(.numberPad)
+                                }
+                            } else {
+                                HStack {
+                                    TextField("起始年份（如 1996）", text: $startYearText).keyboardType(.numberPad)
+                                    Text("–").foregroundStyle(.secondary)
+                                    TextField("结束年份（可选）", text: $endYearText).keyboardType(.numberPad)
+                                }
+                            }
+                            Picker("季节", selection: $season) {
+                                ForEach(EstimateSeason.allCases) { Text($0.title).tag($0) }
+                            }
+                            TextField("判断依据（如相片背面字迹）", text: $basis)
+                        }
+                    } header: { Text("大致拍摄年代（NAS）") } footer: {
+                        Text("可只填起始年份表示约某年，或填起止年份范围，也可仅选季节。")
+                    }
+                }
+                if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
+                if busy { ProgressView("正在更新拍摄时间…") }
+            }
+            .navigationTitle("调整拍摄时间").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { Task { await save() } }.disabled(busy)
+                }
+            }
+            .interactiveDismissDisabled(busy)
+        }
+    }
+
+    private func buildEstimate() throws -> HistoricalEstimatePayload? {
+        if clearEstimate { return nil }
+        return try HistoricalEstimatePayload.validated(
+            startText: startYearText,
+            endText: endYearText,
+            season: season == .none ? nil : season.rawValue,
+            basis: basis
+        )
+    }
+
+    private func save() async {
+        guard !busy else { return }
+        busy = true
+        issue = nil
+        defer { busy = false }
+        let api = store.api
+        do {
+            if mode == 0 {
+                if let localID = item.local?.id, store.canRead {
+                    let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+                    if let asset = assets.firstObject {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            PHAssetChangeRequest(for: asset).creationDate = date
+                        }
+                        store.scheduleRefresh(work: TransferAutomation.shared.work)
+                    }
+                }
+                if let remote = item.remote, let api, !store.offline {
+                    let iso = date.ISO8601Format()
+                    try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(takenAt: iso, expectedSourceVersion: remote.sourceVersion))
+                    await store.refreshRemote()
+                }
+            } else if let remote = item.remote, let api, !store.offline {
+                let est = try buildEstimate()
+                try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(estimatedDate: .some(est), expectedSourceVersion: remote.sourceVersion))
+                await store.refreshRemote()
+            } else {
+                throw TransferError.unavailable
+            }
+            onSaved()
+            dismiss()
+        } catch {
+            if let api { await store.handle(error, scope: api.session.scope) }
+            issue = error.localizedDescription
+        }
+    }
+}
+
+struct TagPickerSheet: View {
+    @Environment(GalleryStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let targets: [RemotePhoto]
+    private var mediaIDs: [Int] { targets.map(\.id) }
+    @State var selectedPaths: Set<String>
+    let onChanged: (Set<String>) -> Void
+
+    @State private var allTags = [MediaTag]()
+    @State private var filterText = ""
+    @State private var newTagText = ""
+    @State private var loading = true
+    @State private var busy = false
+    @State private var issue: String?
+
+    private var visibleTags: [MediaTag] {
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return allTags }
+        return allTags.filter { $0.path.localizedStandardContains(query) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("新建并添加标签") {
+                    HStack {
+                        TextField("支持多级路径，如 旅行/日本", text: $newTagText)
+                            .textInputAutocapitalization(.never)
+                        Button("添加") { Task { await addNewTag() } }
+                            .disabled(newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    }
+                }
+                if let issue {
+                    Text(issue).foregroundStyle(.red).font(.footnote)
+                }
+                Section("现有标签") {
+                    if loading {
+                        ProgressView("正在载入标签…")
+                    } else if allTags.isEmpty {
+                        Text("暂无标签，可在上方新建。").foregroundStyle(.secondary)
+                    } else if visibleTags.isEmpty {
+                        Text("没有匹配的标签。").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(visibleTags) { tag in
+                            let active = selectedPaths.contains(tag.path)
+                            Button {
+                                Task { await toggle(tag.path, currentlyActive: active) }
+                            } label: {
+                                HStack {
+                                    Label(tag.path, systemImage: "tag")
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    if let count = tag.itemCount {
+                                        Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                    Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(active ? Color.accentColor : .secondary)
+                                }
+                            }.disabled(busy)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("管理标签").navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $filterText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选标签")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+            .task { await reload() }
+        }
+    }
+
+    private func reload() async {
+        guard let api = store.api, !store.offline else { loading = false; issue = "未连接到 NAS。"; return }
+        loading = true
+        defer { loading = false }
+        do {
+            let fresh = try await api.fetchTags()
+            guard api.matchesAccess(store.api) else { return }
+            allTags = fresh
+            issue = nil
+        } catch {
+            issue = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+
+    private func addNewTag() async {
+        let clean = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let api = store.api, !store.offline else { return }
+        busy = true
+        issue = nil
+        defer { busy = false }
+        do {
+            let pages = try await api.checkMetadataTargets(targets)
+            guard api.matchesAccess(store.api) else { return }
+            try await api.batchTag(mediaIDs, tagPath: clean, remove: false, expectedEditPages: pages)
+            guard api.matchesAccess(store.api) else { return }
+            selectedPaths.insert(clean)
+            newTagText = ""
+            onChanged(selectedPaths)
+            allTags = (try? await api.fetchTags()) ?? allTags
+        } catch {
+            issue = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+
+    private func toggle(_ path: String, currentlyActive: Bool) async {
+        guard let api = store.api, !store.offline else { return }
+        busy = true
+        issue = nil
+        defer { busy = false }
+        do {
+            let pages = try await api.checkMetadataTargets(targets)
+            guard api.matchesAccess(store.api) else { return }
+            try await api.batchTag(mediaIDs, tagPath: path, remove: currentlyActive, expectedEditPages: pages)
+            guard api.matchesAccess(store.api) else { return }
+            if currentlyActive { selectedPaths.remove(path) } else { selectedPaths.insert(path) }
+            onChanged(selectedPaths)
+            allTags = (try? await api.fetchTags()) ?? allTags
+        } catch {
+            issue = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+        }
+    }
+}

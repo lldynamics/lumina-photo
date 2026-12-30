@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import { browserAddressForListener, reusableRuntimeUrl } from '../server/src/services/listenerAddress.mjs';
 import { assertPrivateWindowsDataDirectory } from '../server/src/services/windowsDataDirectory.mjs';
 import crypto from 'node:crypto';
@@ -13,6 +14,8 @@ import { buildDesktop, findExecutableInPath, findMacosSwiftc } from './build-des
 import { requireSupportedRuntime } from './check-runtime.mjs';
 import { resolveMacosTrayBundle } from './desktop-paths.mjs';
 import { prepareBundledRuntime } from './bundled-runtime.mjs';
+
+const debugFallback = debuglog('lumina');
 
 const PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -141,6 +144,7 @@ function rotateLogIfNeeded(logPath) {
     }
   } catch {
     // ignore missing or locked log
+    debugFallback('start.rotateLog');
   }
 }
 
@@ -285,12 +289,13 @@ function forceKillChildTree(child) {
       });
     } catch {
       // ignore and fall back to direct kill
+      debugFallback('start.killProcessGroup');
     }
   }
   try {
     child.kill('SIGKILL');
   } catch {
-    // ignore
+    debugFallback('start.killChild');
   }
 }
 
@@ -303,6 +308,7 @@ function requestGracefulServerStop(child) {
         return;
       } catch {
         // fall through to force kill if IPC channel is already broken
+        debugFallback('start.requestStop');
       }
     }
     forceKillChildTree(child);
@@ -311,7 +317,7 @@ function requestGracefulServerStop(child) {
   try {
     child.kill('SIGTERM');
   } catch {
-    // ignore
+    debugFallback('start.stopChild');
   }
 }
 
@@ -382,6 +388,7 @@ async function main() {
       logStream.write(chunk);
     } catch {
       // ignore log errors
+      debugFallback('start.writeLog');
     }
   };
 
@@ -468,6 +475,7 @@ async function main() {
         process.stdout.write(line);
       } catch {
         // ignore broken stdout pipe
+        debugFallback('start.publishState');
       }
       return;
     }
@@ -476,6 +484,7 @@ async function main() {
         trayChild.stdin.write(line);
       } catch {
         // ignore broken tray pipe
+        debugFallback('start.updateTray');
       }
     }
   };
@@ -510,6 +519,7 @@ async function main() {
         fs.rmSync(tmp, { force: true });
       } catch {
         // ignore cleanup failure
+        debugFallback('start.removeStagedRuntimeFile');
       }
     }
   };
@@ -529,12 +539,14 @@ async function main() {
       }
     } catch {
       // ignore missing or non-regular runtime file
+      debugFallback('start.readOwnership');
     } finally {
       if (fd !== undefined) {
         try {
           fs.closeSync(fd);
         } catch {
           // ignore close failure
+          debugFallback('start.closeRuntimeFile');
         }
       }
     }
@@ -543,6 +555,7 @@ async function main() {
         fs.rmSync(runtimeFile, { force: true });
       } catch {
         // ignore removal failure
+        debugFallback('start.removeRuntimeFile');
       }
     }
   };
@@ -554,14 +567,14 @@ async function main() {
     try {
       tray.stdin?.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
     } catch {
-      // ignore
+      debugFallback('start.endTrayInput');
     }
     await new Promise((r) => setTimeout(r, 150));
     if (tray.exitCode === null && tray.signalCode === null) {
       try {
         tray.kill('SIGTERM');
       } catch {
-        // ignore
+        debugFallback('start.stopTray');
       }
       await waitForChildExit(tray, 1500);
     }
@@ -666,6 +679,7 @@ async function main() {
       });
     } catch {
       // Ignore malformed input.
+      debugFallback('start.parseTrayInput');
     }
   };
 
@@ -997,7 +1011,7 @@ async function main() {
     writeLog(`[supervisor] shutting down (${reason})...\n`);
     if (runtimePreparation) {
       installController.abort();
-      await runtimePreparation.catch(() => {});
+      await runtimePreparation.catch(() => debugFallback('start.finishPreparation'));
     }
 
     const activeBuild = buildChild;
@@ -1013,7 +1027,7 @@ async function main() {
         try {
           activeBuild.kill('SIGTERM');
         } catch {
-          // ignore
+          debugFallback('start.stopBuild');
         }
       }
       await waitForChildExit(activeBuild, 4000);

@@ -50,7 +50,7 @@ export function registerPickDrafts(app: FastifyInstance, db: DatabaseSync,
   const header = (id: number) => db.prepare(
     'SELECT revision, saved_ms, item_count, seen_count FROM pick_drafts WHERE account=?'
   ).get(id);
-  app.get<{Querystring: {summary?:string}}>(path, async (req,reply) => {
+  app.get<{Querystring: {summary?:string}}>(path, { config: { minRole: 'viewer' } }, async (req,reply) => {
     reply.header('Cache-Control','private, no-store');
     const user = account(req);
     if (user.readonly) return reply.code(403).send({error:'账号只读'});
@@ -72,7 +72,7 @@ export function registerPickDrafts(app: FastifyInstance, db: DatabaseSync,
   });
 
   type Write = { revision: string | null; draft: TriageSnapshot | null; summary?: boolean };
-  app.post<{Body: Write}>(path, { bodyLimit: 12 * 1024 * 1024 }, async (req,reply) => {
+  app.post<{Body: Write}>(path, { config: { minRole: 'member' }, bodyLimit: 12 * 1024 * 1024 }, async (req,reply) => {
     reply.header('Cache-Control','private, no-store');
     const user = account(req);
     if (user.readonly) return reply.code(403).send({error:'账号只读'});

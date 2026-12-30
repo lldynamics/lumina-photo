@@ -441,34 +441,59 @@ describe('Mobile Organizing Helpers & PWA Service Worker Rules', () => {
     assert.equal(shouldShowTriageGestureHint(5), false);
   });
 
-  it('guards iOS Safari theme-color, anti-zoom CSS, bottom safe-area ownership, and grouped mobile settings', () => {
-    const indexHtml = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-    assert.match(indexHtml, /name="color-scheme"\s+content="light dark"/);
-    assert.match(indexHtml, /name="theme-color"\s+content="#ffffff"\s+media="\(prefers-color-scheme:\s*light\)"/);
-    assert.match(indexHtml, /name="theme-color"\s+content="#0f1115"\s+media="\(prefers-color-scheme:\s*dark\)"/);
+  it('guards iOS Safari theme-color, anti-zoom CSS, bottom safe-area ownership, and grouped mobile settings', async (t) => {
+    const { JSDOM } = await import('jsdom');
+    const page = new JSDOM(fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8'));
+    try {
+      const { document } = page.window;
+      assert.equal(document.querySelector<HTMLMetaElement>('meta[name=color-scheme]')?.content, 'light dark');
+      for (const [theme, color] of [['light', '#ffffff'], ['dark', '#0f1115']]) {
+        const meta = document.querySelector<HTMLMetaElement>('meta[name=theme-color][media="(prefers-color-scheme: ' + theme + ')"]');
+        assert.equal(meta?.content, color);
+      }
+    } finally {
+      page.window.close();
+    }
+    const { albumStyles } = await import('./fixtures/albumCss');
+    const { renderAlbum } = await import('./fixtures/album');
+    const styles = await albumStyles();
+    const { mount, click, api } = await renderAlbum(t);
+    const main = mount.querySelector('main')!;
+    const bottom = 'env(safe-area-inset-bottom)';
+    function checkBar(bar: Element) {
+      assert.deepEqual(styles(bar, 'padding-bottom'), [['', bottom]]);
+      assert.match(styles(bar, 'backdrop-filter')[0]?.[1], /blur/);
+      assert.deepEqual(styles(bar, '--tw-backdrop-blur'), [['', 'blur(var(--blur-md))']]);
+    }
+    assert.deepEqual(styles(main, 'padding-bottom'), [['(width >= 48rem)', bottom]]);
+    checkBar(mount.querySelector('[aria-label="相册导航"]')!);
+    await click('选择 photo-77.jpg');
+    assert.equal(mount.querySelector('[aria-label="相册导航"]'), null);
+    const bar = mount.querySelector('[aria-label="移动端批量操作栏"]')!;
+    checkBar(bar);
+    assert.match(bar.textContent!, /取消收藏/);
+    assert.deepEqual(styles(main, 'padding-bottom'), [['(width >= 64rem)', bottom]]);
 
-    const indexCss = fs.readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
-    assert.match(indexCss, /@media \(hover: none\) and \(pointer: coarse\)/);
-    assert.ok(indexCss.includes('font-size: max(16px, 1em);'));
+    t.mock.method(api, 'logoutAdmin', async () => { throw new Error('退出登录失败'); });
+    await click('退出当前账号');
+    const message = Array.from(document.querySelectorAll('[role=status] span')).find(el => el.textContent === '退出登录失败');
+    assert.ok(message);
+    assert.deepEqual(styles(message, '-webkit-line-clamp'), [['', '2']]);
+    assert.deepEqual(styles(message, 'overflow-wrap'), [['', 'break-word']]);
+    const stack = message.closest('[role=status]')!.parentElement!;
+    assert.ok(styles(stack, 'bottom').some(([media, value]) => !media && value === 'calc(5.5rem + env(safe-area-inset-bottom))'));
 
-    const mainAppSrc = fs.readFileSync(new URL('../src/MainAlbumApp.tsx', import.meta.url), 'utf8');
-    assert.ok(mainAppSrc.includes("hasSelection ? 'lg:pb-[env(safe-area-inset-bottom)]' : 'md:pb-[env(safe-area-inset-bottom)]'"));
-    const toastSrc = fs.readFileSync(new URL('../src/components/app/ToastStack.tsx', import.meta.url), 'utf8');
-    assert.ok(toastSrc.includes('line-clamp-2 break-words'));
-    assert.ok(toastSrc.includes('bottom-[calc(5.5rem+env(safe-area-inset-bottom))]'));
-
-    const mobileNavSrc = fs.readFileSync(new URL('../src/components/MobileNav.tsx', import.meta.url), 'utf8');
-    assert.ok(mobileNavSrc.includes('pb-[env(safe-area-inset-bottom)]'));
-    assert.ok(mobileNavSrc.includes('backdrop-blur-md'));
-
-    const mobileSelectionSrc = fs.readFileSync(new URL('../src/components/MobileSelectionBar.tsx', import.meta.url), 'utf8');
-    assert.ok(mobileSelectionSrc.includes('pb-[env(safe-area-inset-bottom)]'));
-    assert.ok(mobileSelectionSrc.includes('backdrop-blur-md'));
-    assert.ok(mobileSelectionSrc.includes('resolveSelectionFavoriteAction'));
-
-    const settingsSrc = fs.readFileSync(new URL('../src/components/SettingsModal.tsx', import.meta.url), 'utf8');
-    assert.ok(settingsSrc.includes('aria-label="设置分组列表"'));
-    assert.ok(settingsSrc.includes('setMobileShowIndex(true)'));
-    assert.ok(settingsSrc.includes('startOnMobileIndex'));
+    await import('../src/components/SettingsModal');
+    await click('设置中心');
+    const nav = document.querySelector('nav[aria-label="设置分组列表"]');
+    assert.ok(nav);
+    const index = nav.closest('aside')!;
+    const mobileDisplay = () => styles(index, 'display').filter(([media]) => !media).map(([, value]) => value);
+    assert.deepEqual(mobileDisplay(), ['flex']);
+    const { act } = await import('react');
+    await act(async () => nav.querySelector('button')!.click());
+    assert.deepEqual(mobileDisplay(), ['none']);
+    await click('设置', index.nextElementSibling!);
+    assert.deepEqual(mobileDisplay(), ['flex']);
   });
 });

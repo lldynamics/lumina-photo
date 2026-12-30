@@ -84,6 +84,17 @@ test('low space protects mutations, retains reads and cancellation, and resumes 
   assert.equal((await create()).statusCode, 507);
   assert.equal((await app.inject('/api/system/info')).json().diskLevel, 'blocked');
   assert.equal((await app.inject('/api/timeline/skeleton')).statusCode, 200);
+  const preview = await app.inject({ method: 'POST', url: '/api/media/purge/preview', payload: { mediaIds: 'all_trashed' } });
+  assert.equal(preview.statusCode, 200, preview.body);
+  assert.equal(preview.json().count, 0);
+  const datePreview = await app.inject({ method: 'POST', url: '/api/media/batch-date/preview', payload: { mediaIds: [] } });
+  assert.equal(datePreview.statusCode, 400);
+  assert.match(datePreview.json().error, /所选项目/);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/media/batch-date', payload: {} })).statusCode, 507);
+  const check = await app.inject({ method: 'POST', url: '/api/import/check-duplicates', payload: { items: Array(501).fill({}) } });
+  assert.equal(check.statusCode, 400);
+  assert.match(check.json().error, /500/);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/media/purge', payload: {} })).statusCode, 507);
   assert.equal((await app.inject({ method: 'POST', url: '/api/backup/cancel' })).statusCode, 200);
   volume.free = GiB;
   assert.equal((await create()).statusCode, 507);
@@ -94,6 +105,33 @@ test('low space protects mutations, retains reads and cancellation, and resumes 
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM albums').get()?.n, 1);
 });
 
+test('read-only selection POSTs finish while another SQLite writer holds the lock', async t => {
+  const { db, cfg, app, root } = await fixture(t);
+  const library = path.join(root, 'library');
+  await fs.mkdir(library);
+  db.prepare("INSERT INTO libraries (id,name,root_path,root_identity,created_at) VALUES (1,'test',?,?,'')").run(library, rootIdentity(library));
+  const date = '2026-01-01T12:00:00Z';
+  db.prepare(`INSERT INTO media (id, library_id, rel_path, folder_path, filename, ext, media_type, mime_type, file_size,
+    mtime_ms, taken_at, taken_at_ts, month_bucket, day_bucket, created_at, updated_at)
+    VALUES (1,1,'one.jpg','','one.jpg','jpg','photo','image/jpeg',10,1,?,?,'2026-01','2026-01-01',?,?)`)
+    .run(date, Date.parse(date), date, date);
+  const writer = openDatabase(cfg.dbPath);
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    const check = await app.inject({ method: 'POST', url: '/api/import/check-duplicates', payload: { libraryId: 1, items: [] } });
+    assert.equal(check.statusCode, 200, check.body);
+    assert.deepEqual(check.json().duplicates, []);
+    const preview = await app.inject({ method: 'POST', url: '/api/media/purge/preview', payload: { mediaIds: 'all_trashed' } });
+    assert.equal(preview.statusCode, 200, preview.body);
+    assert.equal(preview.json().count, 0);
+    const dates = await app.inject({ method: 'POST', url: '/api/media/batch-date/preview', payload: { mediaIds: [1] } });
+    assert.equal(dates.statusCode, 200, dates.body);
+    assert.equal(dates.json().sampleItem.id, 1);
+  } finally {
+    writer.close();
+  }
+});
+
 test('disk-full errors engage protection immediately even if free space is stale', async t => {
   const { app, space } = await fixture(t);
   const volume = simulate(t);
@@ -102,7 +140,7 @@ test('disk-full errors engage protection immediately even if free space is stale
   assert(isDiskFull({ code: 'EDQUOT' }));
   assert(isDiskFull({ code: 'ERR_SQLITE_ERROR', errcode: 13 }));
   assert(!isDiskFull({ code: 'ERR_SQLITE_ERROR', errcode: 10 }));
-  app.get('/api/test-full', () => { throw Object.assign(new Error('fixture'), { code: 'ENOSPC' }); });
+  app.get('/api/test-full', { config: { minRole: 'admin' } }, () => { throw Object.assign(new Error('fixture'), { code: 'ENOSPC' }); });
   assert.equal((await app.inject('/api/test-full')).statusCode, 507);
   assert.equal(await space.check(true), 'blocked');
   now += 10_001;
@@ -213,7 +251,7 @@ test('SQLite full rolls back the write and blocks the next mutation', async t =>
   db.exec('CREATE TABLE filled (bytes BLOB)');
   const pages = Number(db.prepare('PRAGMA page_count').get()?.page_count);
   db.exec(`PRAGMA max_page_count = ${pages}`);
-  app.post('/api/test-write', () => db.prepare('INSERT INTO filled VALUES (zeroblob(8388608))').run());
+  app.post('/api/test-write', { config: { minRole: 'admin' } }, () => db.prepare('INSERT INTO filled VALUES (zeroblob(8388608))').run());
   assert.equal((await app.inject({ method: 'POST', url: '/api/test-write' })).statusCode, 507);
   assert.equal(space.blocked, true);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM filled').get()?.n, 0);

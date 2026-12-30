@@ -1,3 +1,4 @@
+import { debugFallback } from './services/logger.js';
 import { parseAllowedRoots } from './services/allowedRoots.mjs';
 import { assertPrivateWindowsDataDirectory } from './services/windowsDataDirectory.mjs';
 import fs from 'node:fs';
@@ -236,7 +237,7 @@ export function ensurePrivateDataRoot(dataDir: string): string {
   try {
     defaultRealDir = fs.realpathSync.native(defaultPath);
   } catch {
-    // ignore
+    debugFallback('config.resolveDataDirectory');
   }
   const fd = fs.openSync(realDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   try {
@@ -292,10 +293,11 @@ export function cleanStaleTempFiles(tmpDir: string, backupsDir?: string): void {
               }
             } catch {
               // ignore transient file races
+              debugFallback('config.cleanUpSession');
             }
           }
         } catch {
-          // ignore
+          debugFallback('config.inspectSessions');
         }
         continue;
       }
@@ -307,6 +309,7 @@ export function cleanStaleTempFiles(tmpDir: string, backupsDir?: string): void {
         }
       } catch {
         // ignore transient file races
+        debugFallback('config.cleanUpStage');
       }
     }
     if (backupsDir) {
@@ -320,13 +323,16 @@ export function cleanStaleTempFiles(tmpDir: string, backupsDir?: string): void {
             }
           } catch {
             // ignore transient file races
+            debugFallback('config.cleanUpBackup');
           }
         }
       } catch {
         // ignore backupsDir scan errors
+        debugFallback('config.inspectBackups');
       }
     }
   } catch {
     // ignore cleanup errors
+    debugFallback('config.inspectStaging');
   }
 }

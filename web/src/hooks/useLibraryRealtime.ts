@@ -1,10 +1,12 @@
+import { debugFallback } from '../lib/debug';
 import { clearSessionProof, galleryReadUrl, sessionProof, watchSessionProof } from '../lib/gallerySession';
 import { clearRecentFolders, clearSharedTargetCache } from '../lib/mobileOrganize';
 import { ResourceRefresh } from '../lib/resourceRefresh';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { clearAllUploadReceipts } from '../lib/uploadReceipts';
 import { SCOPE_KEY } from '../lib/uploadRecovery';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSignalStore } from './useSignalStore';
 import { api, ApiHttpError } from '../lib/api';
 import { catalogResources, type CatalogChange, type CatalogRefreshOptions, type CatalogResource } from '../lib/catalogRefresh';
 import type {
@@ -51,6 +53,7 @@ function hasAnyUnlockedLockedFolder(trees: LibraryFolderTree[]): boolean {
 
 function authScope(status: AuthStatusResponse | null): string {
   const user = status?.currentUser;
+  if (!user && status?.authenticated) return 'legacy-admin';
   return JSON.stringify([user?.id, user?.role, user?.allowedLibraryIds?.slice().sort((a, b) => a - b)]);
 }
 
@@ -69,10 +72,12 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const [tags, setTags] = useState<TagItem[]>([]);
   const [memories, setMemories] = useState<MemoryYearGroup[]>([]);
   const [memoriesFallback, setMemoriesFallback] = useState(false);
-  const [scan, setScan] = useState<ScanProgressEvent>(IDLE_SCAN);
+  const scanStore = useSignalStore<ScanProgressEvent>(IDLE_SCAN);
+  const setScan = scanStore.set;
   const [diskLevel, setDiskLevel] = useState<DiskLevel>('unknown');
   const diskEvent = useRef(0);
-  const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
+  const aiStore = useSignalStore<AiStatusResponse | null>(null);
+  const setAiStatus = aiStore.set;
   const systemReconnectRef = useRef<((force?: boolean) => boolean) | null>(null);
   const aiReconnectRef = useRef<((force?: boolean) => boolean) | null>(null);
 
@@ -143,7 +148,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setScan(IDLE_SCAN);
     setDiskLevel('unknown');
     setAiStatus(null);
-  }, [requests]);
+  }, [requests, setScan, setAiStatus]);
 
   const loseAccess = useCallback((status?: AuthStatusResponse, expectedProof?: string | null) => {
     if (expectedProof === undefined || expectedProof === sessionProof()) {
@@ -285,7 +290,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         onDataReloadRef.current();
         return undefined;
     }
-  }, [requests, makeRefreshErrorHandler, scope]);
+  }, [requests, makeRefreshErrorHandler, scope, setScan, setAiStatus]);
 
   const refreshCatalog = useCallback((change: CatalogChange, options?: CatalogRefreshOptions) => {
     if (options?.invalidatePending) requests.cancelAll();
@@ -303,7 +308,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       try {
         resumed = !checkedInitialUploadScope.current && localStorage.getItem(SCOPE_KEY) === scope;
         localStorage.setItem(SCOPE_KEY, scope);
-      } catch { /* default to clearing old receipts */ }
+      } catch { /* default to clearing old receipts */ debugFallback('useLibraryRealtime.clearReceipts'); }
       if (!resumed) {
         clearAllUploadReceipts();
         clearRecentFolders();
@@ -393,6 +398,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       const nextEs = new EventSource(galleryReadUrl('/api/system/events'));
       es = nextEs;
       nextEs.onopen = () => {
+        if (closedByCleanup || es !== nextEs) return;
         retryAttempt = 0;
         if (openedOnce) {
           refreshCatalog('all');
@@ -410,7 +416,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         handleSseAccessChanged(() => closedByCleanup || es !== nextEs, connect);
       });
       nextEs.addEventListener('disk', (ev) => {
-        if (closedByCleanup) return;
+        if (closedByCleanup || es !== nextEs) return;
         try {
           const level = JSON.parse(ev.data);
           if (level === 'ok' || level === 'warning' || level === 'blocked' || level === 'unknown') {
@@ -419,12 +425,15 @@ export function useLibraryRealtime(onDataReload: () => void) {
           }
         } catch {
           /* Ignore malformed events. */
+          debugFallback('useLibraryRealtime.parseDiskEvent');
         }
       });
       nextEs.addEventListener('ingest', () => {
+        if (closedByCleanup || es !== nextEs) return;
         refreshCatalog('files');
       });
       nextEs.addEventListener('progress', (ev) => {
+        if (closedByCleanup || es !== nextEs) return;
         try {
           const data = JSON.parse((ev as MessageEvent).data) as ScanProgressEvent;
           scanEvent.current++;
@@ -439,6 +448,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
           }
         } catch {
           // ignore parse errors
+          debugFallback('useLibraryRealtime.parseScanEvent');
         }
       });
     };
@@ -461,7 +471,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         es = null;
       }
     };
-  }, [checked, scope, refreshCatalog, handleSseAccessChanged, verifyAuthAndMaybeRetry]);
+  }, [checked, scope, refreshCatalog, handleSseAccessChanged, verifyAuthAndMaybeRetry, setScan]);
 
   useEffect(() => {
     if (!checked) return;
@@ -501,6 +511,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       const nextEs = new EventSource(galleryReadUrl('/api/ai/events'));
       es = nextEs;
       nextEs.onopen = () => {
+        if (closedByCleanup || es !== nextEs) return;
         retryAttempt = 0;
         if (openedOnce) {
           refreshResource('ai');
@@ -518,6 +529,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         handleSseAccessChanged(() => closedByCleanup || es !== nextEs, connect);
       });
       nextEs.addEventListener('status', (ev) => {
+        if (closedByCleanup || es !== nextEs) return;
         try {
           const next = JSON.parse((ev as MessageEvent).data) as AiStatusResponse;
           aiEvent.current++;
@@ -532,6 +544,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
           previousAiRunning = nowRunning;
         } catch {
           // ignore parse errors
+          debugFallback('useLibraryRealtime.parseAIEvent');
         }
       });
     };
@@ -554,9 +567,9 @@ export function useLibraryRealtime(onDataReload: () => void) {
         es = null;
       }
     };
-  }, [checked, scope, refreshCatalog, refreshResource, handleSseAccessChanged, verifyAuthAndMaybeRetry]);
+  }, [checked, scope, refreshCatalog, refreshResource, handleSseAccessChanged, verifyAuthAndMaybeRetry, setAiStatus]);
 
-  return {
+  return useMemo(() => ({
     authScope: scope,
     authStatus,
     setAuthStatus,
@@ -578,10 +591,14 @@ export function useLibraryRealtime(onDataReload: () => void) {
     memories,
     memoriesFallback,
     diskLevel,
-    scan,
-    aiStatus,
+    scanStore,
+    aiStore,
     setAiStatus,
     refreshCatalog,
     resetRealtimeState,
-  };
+  }), [
+    scope, authStatus, authChecked, authError, checkAuthStatus, libraries, librariesLoaded, folderTrees, stats,
+    albums, smartAlbums, tags, memories, memoriesFallback, diskLevel, scanStore, aiStore, setAiStatus,
+    refreshCatalog, resetRealtimeState,
+  ]);
 }

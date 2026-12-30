@@ -4,10 +4,15 @@ import Foundation
 @main
 enum GalleryFixtures {
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--movie-fixture" {
+            try await PlaybackFixtures.loopback()
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--loopback-fixture" {
             try await GalleryHTTPFixture.run()
             return
         }
+        try PlaybackFixtures.run()
         try await DraftFixtures.run()
         try await FourthRound.run()
         let a = String(repeating: "a", count: 64)

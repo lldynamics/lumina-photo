@@ -122,11 +122,11 @@ export function registerFolderAlbumRoutes(
     writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookie);
   }
 
-  app.get('/api/folder-albums/tree', async (req) => ({ libraries: await getScopedTrees(req) }));
+  app.get('/api/folder-albums/tree', { config: { minRole: 'viewer' } }, async (req) => ({ libraries: await getScopedTrees(req) }));
 
   app.post<{ Body: { libraryId: number; parentPath?: string; name: string } }>(
     '/api/folder-albums/create',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的图库 ID');
       if (!libraryId) return;
       if (!isLibraryAllowed(req, libraryId)) return reply.code(403).send({ error: '无权操作该图库目录' });
@@ -145,7 +145,7 @@ export function registerFolderAlbumRoutes(
 
   app.post<{ Body: { libraryId: number; folderPath: string; newName: string } }>(
     '/api/folder-albums/rename',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
         libError: '无权操作该图库目录',
         lockError: '该文件夹（或其子目录）已上锁，请先解锁后再重命名',
@@ -164,7 +164,7 @@ export function registerFolderAlbumRoutes(
 
   app.post<{ Body: { libraryId: number; folderPath: string; targetLibraryId?: number; targetParentPath?: string } }>(
     '/api/folder-albums/move-folder',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const targetLibRaw = req.body?.targetLibraryId ?? req.body?.libraryId;
       const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的源图库 ID');
       if (!libraryId) return;
@@ -202,7 +202,7 @@ export function registerFolderAlbumRoutes(
 
   app.post<{ Body: { libraryId: number; folderPath: string; coverMediaId: number | null } }>(
     '/api/folder-albums/cover',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
         libError: '无权操作该图库目录',
         lockError: '该文件夹已上锁，请先解锁后再设置封面',
@@ -228,7 +228,7 @@ export function registerFolderAlbumRoutes(
 
   app.post<{ Body: { libraryId: number; folderPath: string; mode?: 'empty_only' | 'trash_contents' } }>(
     '/api/folder-albums/delete',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
         libError: '无权操作该图库目录',
         lockError: '该文件夹（或其子目录）已上锁，请先解锁后再删除',
@@ -247,7 +247,7 @@ export function registerFolderAlbumRoutes(
 
   app.post<{ Body: { mediaIds: number[]; targetLibraryId: number; targetFolderPath?: string; mode?: 'move' | 'copy'; expected?: Record<string, string>; markOrganized?: boolean } }>(
     '/api/media/move-to-folder',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const auth = resolveAuthorizedFolder(req, reply, req.body?.targetLibraryId, req.body?.targetFolderPath, {
         libError: '无权移动到目标图库目录',
         lockError: '目标文件夹已上锁，请先解锁后再移动或复制文件进去',

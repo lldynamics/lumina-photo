@@ -1,3 +1,4 @@
+import { debugFallback } from '../../lib/debug';
 import React, { useEffect, useState } from 'react';
 import {
   ChevronDown, ChevronRight, Download, EyeOff, Folder, FolderOpen,
@@ -19,8 +20,8 @@ function renderFolderIcon(isLocked?: boolean, isUnlocked?: boolean, isRoot?: boo
   }
   if (isRoot) return <HardDrive className="w-3.5 h-3.5 text-zinc-500 shrink-0" />;
   return isOpen
-    ? <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-    : <Folder className="w-3.5 h-3.5 text-blue-500/80 shrink-0" />;
+    ? <FolderOpen className="w-3.5 h-3.5 text-[var(--lumina-accent-text)] shrink-0" />
+    : <Folder className="w-3.5 h-3.5 text-teal-600/80 dark:text-teal-400/80 shrink-0" />;
 }
 
 export const SidebarFolderTree: React.FC = React.memo(() => {
@@ -79,7 +80,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
           await nav.moveFolderAlbum(src.libraryId, src.folderPath, libraryId, folderPath);
           setExpandedFolders((prev) => new Set(prev).add(`${libraryId}::${folderPath}`));
         }
-      } catch { /* ignore */ }
+      } catch { debugFallback('SidebarFolderTree.dropFolder'); }
       return;
     }
     const raw = e.dataTransfer.getData('application/x-lumina-media-ids');
@@ -87,7 +88,7 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
     try {
       const ids = JSON.parse(raw) as number[];
       if (Array.isArray(ids) && ids.length > 0) await sel.moveMediaToFolder(ids, libraryId, folderPath, 'move');
-    } catch { /* ignore */ }
+    } catch { debugFallback('SidebarFolderTree.dropMedia'); }
   };
 
   const submitCreate = async (e: React.FormEvent, libraryId: number, parentPath: string) => {
@@ -166,12 +167,12 @@ export const SidebarFolderTree: React.FC = React.memo(() => {
           style={opts.isRoot ? undefined : { paddingLeft: `${6 + Math.min(depth, 5) * 12}px` }}
           className={`flex items-center min-w-0 ${opts.isRoot ? 'gap-1.5 font-medium' : 'gap-1'} rounded-lg pl-2 pr-1 py-0.5 text-[13px] cursor-pointer transition-colors ${
             dragOverKey === key
-              ? 'bg-blue-100 ring-2 ring-blue-500 text-blue-800 dark:bg-blue-500/30 dark:text-blue-200'
+              ? 'bg-[var(--lumina-accent-soft)] ring-2 ring-[var(--lumina-accent)] text-[var(--lumina-accent-text)]'
               : isSelected
-                ? 'bg-blue-50 text-blue-700 font-medium dark:bg-blue-500/15 dark:text-blue-300'
+                ? 'bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] font-medium'
                 : opts.isRoot
-                  ? 'text-zinc-800 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800/70'
-                  : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
+                  ? 'text-zinc-800 hover:bg-zinc-200/60 dark:text-zinc-200 dark:hover:bg-zinc-800/70'
+                  : 'text-zinc-700 hover:bg-zinc-200/60 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
           }`}
         >
           {!opts.isRoot && (

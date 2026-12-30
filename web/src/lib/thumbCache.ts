@@ -1,3 +1,4 @@
+import { debugFallback } from './debug';
 import type { DecodedThumbBatchItem } from '../../../shared/timelineBinary';
 import { api } from './api';
 import {
@@ -78,6 +79,12 @@ export class SmallThumbCache {
 
   private inFlightIds = new Set<number>();
   private activeFlights = new Set<ActiveBatchFlight>();
+  private pendingNetQueue: Array<{
+    flight: ActiveBatchFlight;
+    start: () => void;
+  }> = [];
+  private activeNetworkFetches = 0;
+  private static readonly MAX_CONCURRENT_NETWORK_FETCHES = 3;
   private pendingById = new Map<number, { mtimeMs: number | null; expiresAt: number }>();
   private deniedById = new Map<number, number | null>();
   private seenDirectUrls = new Set<string>();
@@ -93,9 +100,8 @@ export class SmallThumbCache {
     this.createObjectUrl =
       opts.createObjectUrl ??
       ((bytes) => {
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        return URL.createObjectURL(new Blob([copy], { type: 'image/webp' }));
+        const view = new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+        return URL.createObjectURL(new Blob([view], { type: 'image/webp' }));
       });
     this.revokeObjectUrl =
       opts.revokeObjectUrl ?? ((url) => URL.revokeObjectURL(url));
@@ -300,14 +306,21 @@ export class SmallThumbCache {
     return objectUrl;
   }
 
-  invalidateMedia(id: number): void {
+  rejectBlob(id: number, mtimeMs: number | undefined, url: string): void {
+    // A late decode error must not invalidate a newer batch or a denied item.
+    if (this.getObjectUrl(id, mtimeMs) !== url) return;
+    this.invalidateMedia(id, { mtimeMs });
+  }
+
+  invalidateMedia(id: number, fallback?: { mtimeMs: number | undefined }): void {
     // Membership is per flight. A replacement request may start immediately,
     // and an older flight can neither publish nor clear the newer request.
     for (const flight of this.activeFlights) flight.ids.delete(id);
     this.inFlightIds.delete(id);
     const prevKey = this.idToKey.get(id);
     const removed = prevKey ? this.removeKey(prevKey) : null;
-    this.pendingById.delete(id);
+    if (fallback) this.markPending(id, fallback.mtimeMs);
+    else this.pendingById.delete(id);
     this.deniedById.delete(id);
     if (this.persistentStore && this.scopeKey) {
       void this.persistentStore.delete(this.scopeKey, id);
@@ -323,6 +336,7 @@ export class SmallThumbCache {
       this.revokeObjectUrl(url);
     } catch {
       // ignore revoke errors
+      debugFallback('thumbCache.revokeObjectURL');
     }
   }
 
@@ -424,6 +438,8 @@ export class SmallThumbCache {
         for (const id of flight.ids) this.inFlightIds.delete(id);
       }
     }
+    this.pendingNetQueue = this.pendingNetQueue.filter((q) => this.activeFlights.has(q.flight) && !q.flight.controller.signal.aborted);
+    this.drainNetworkQueue();
   }
 
   abortAllInFlight(): void {
@@ -432,6 +448,37 @@ export class SmallThumbCache {
       for (const id of flight.ids) this.inFlightIds.delete(id);
     }
     this.activeFlights.clear();
+    this.pendingNetQueue = [];
+  }
+
+  private drainNetworkQueue(): void {
+    while (
+      this.activeNetworkFetches < SmallThumbCache.MAX_CONCURRENT_NETWORK_FETCHES &&
+      this.pendingNetQueue.length > 0
+    ) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      const center = this.viewportCenterIndex;
+      for (let i = 0; i < this.pendingNetQueue.length; i++) {
+        const f = this.pendingNetQueue[i].flight;
+        if (!this.activeFlights.has(f) || f.controller.signal.aborted) {
+          this.pendingNetQueue.splice(i, 1);
+          i--;
+          continue;
+        }
+        const mid = (f.minIndex + f.maxIndex) * 0.5;
+        const dist = Math.abs(mid - center);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      if (this.pendingNetQueue.length === 0) break;
+      const [next] = this.pendingNetQueue.splice(bestIdx, 1);
+      if (this.activeFlights.has(next.flight) && !next.flight.controller.signal.aborted) {
+        next.start();
+      }
+    }
   }
 
   requestBatch(items: ThumbBatchRequestItem[], opts?: { persist?: boolean }): void {
@@ -497,66 +544,85 @@ export class SmallThumbCache {
           finishFlight();
           return;
         }
-        const netSlice = slice.filter((s) => netIds.includes(s.id));
-        void this.fetchBatch(netIds, controller.signal)
-          .then((decoded) => {
-            if (myEpoch !== this.epoch || controller.signal.aborted) return;
-            const changedIds: number[] = [];
-            const toPersist: PersistedThumbRecord[] = [];
-            let addedAny = false;
-            for (const res of decoded) {
-              if (!flight.ids.has(res.id)) continue;
-              const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
-              const requestedMtime = reqMtimeById.get(res.id);
-              if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
-                this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true, requestedMtimeMs: requestedMtime });
-                addedAny = true;
-                changedIds.push(res.id);
-                if (canWritePersist && decoded.persistAllowed !== false && activeScope === this.scopeKey) {
-                  toPersist.push({ id: res.id, mtimeMs: res.mtimeMs, bytes: res.bytes });
+        const runNetworkFetch = () => {
+          const activeNetIds = netIds.filter((id) => flight.ids.has(id));
+          if (myEpoch !== this.epoch || controller.signal.aborted || activeNetIds.length === 0) {
+            finishFlight();
+            this.drainNetworkQueue();
+            return;
+          }
+          const netSlice = slice.filter((s) => activeNetIds.includes(s.id));
+          this.activeNetworkFetches += 1;
+          void this.fetchBatch(activeNetIds, controller.signal)
+            .then((decoded) => {
+              if (myEpoch !== this.epoch || controller.signal.aborted) return;
+              const changedIds: number[] = [];
+              const toPersist: PersistedThumbRecord[] = [];
+              let addedAny = false;
+              for (const res of decoded) {
+                if (!flight.ids.has(res.id)) continue;
+                const idx = indexById.get(res.id) ?? this.viewportCenterIndex;
+                const requestedMtime = reqMtimeById.get(res.id);
+                if (res.status === 'ok' && res.bytes && res.bytes.byteLength > 0) {
+                  this.put(res.id, res.mtimeMs, res.bytes, idx, { deferEvict: true, requestedMtimeMs: requestedMtime });
+                  addedAny = true;
+                  changedIds.push(res.id);
+                  if (canWritePersist && decoded.persistAllowed !== false && activeScope === this.scopeKey) {
+                    toPersist.push({ id: res.id, mtimeMs: res.mtimeMs, bytes: res.bytes });
+                  }
+                } else if (res.status === 'pending') {
+                  this.markPending(res.id, requestedMtime ?? res.mtimeMs);
+                  changedIds.push(res.id);
+                } else {
+                  this.markDenied(res.id, requestedMtime);
+                  changedIds.push(res.id);
                 }
-              } else if (res.status === 'pending') {
-                this.markPending(res.id, requestedMtime ?? res.mtimeMs);
-                changedIds.push(res.id);
-              } else {
-                this.markDenied(res.id, requestedMtime);
-                changedIds.push(res.id);
               }
-            }
-            if (addedAny) {
-              this.evictIfNeeded();
-            }
-            if (changedIds.length > 0) {
+              if (addedAny) {
+                this.evictIfNeeded();
+              }
+              if (changedIds.length > 0) {
+                this.notifyIds(changedIds);
+              }
+              if (toPersist.length > 0 && this.persistenceAllowed && this.persistentStore && activeScope && activeScope === this.scopeKey && myEpoch === this.epoch) {
+                const write = () => {
+                  if (this.persistenceAllowed && this.persistentStore && activeScope === this.scopeKey && myEpoch === this.epoch) {
+                    const current = toPersist.filter(rec => flight.ids.has(rec.id));
+                    if (current.length) void this.persistentStore.putMany(activeScope, current);
+                  }
+                };
+                if (ensurePromise) {
+                  return ensurePromise.then((ok) => { if (ok) write(); });
+                } else {
+                  write();
+                }
+              }
+              return undefined;
+            })
+            .catch(() => {
+              // On transient network error (non-abort), fall back temporarily to direct single-image loading
+              if (myEpoch !== this.epoch || controller.signal.aborted) return;
+              const changedIds: number[] = [];
+              const expiresAt = Date.now() + SmallThumbCache.TRANSIENT_PENDING_TTL_MS;
+              for (const s of netSlice) {
+                if (!flight.ids.has(s.id)) continue;
+                this.markPending(s.id, s.mtimeMs, expiresAt);
+                changedIds.push(s.id);
+              }
               this.notifyIds(changedIds);
-            }
-            if (toPersist.length > 0 && this.persistenceAllowed && this.persistentStore && activeScope && activeScope === this.scopeKey && myEpoch === this.epoch) {
-              const write = () => {
-                if (this.persistenceAllowed && this.persistentStore && activeScope === this.scopeKey && myEpoch === this.epoch) {
-                  const current = toPersist.filter(rec => flight.ids.has(rec.id));
-                  if (current.length) void this.persistentStore.putMany(activeScope, current);
-                }
-              };
-              if (ensurePromise) {
-                return ensurePromise.then((ok) => { if (ok) write(); });
-              } else {
-                write();
-              }
-            }
-            return undefined;
-          })
-          .catch(() => {
-            // On transient network error (non-abort), fall back temporarily to direct single-image loading
-            if (myEpoch !== this.epoch || controller.signal.aborted) return;
-            const changedIds: number[] = [];
-            const expiresAt = Date.now() + SmallThumbCache.TRANSIENT_PENDING_TTL_MS;
-            for (const s of netSlice) {
-              if (!flight.ids.has(s.id)) continue;
-              this.markPending(s.id, s.mtimeMs, expiresAt);
-              changedIds.push(s.id);
-            }
-            this.notifyIds(changedIds);
-          })
-          .finally(finishFlight);
+            })
+            .finally(() => {
+              this.activeNetworkFetches = Math.max(0, this.activeNetworkFetches - 1);
+              finishFlight();
+              this.drainNetworkQueue();
+            });
+        };
+
+        if (this.activeNetworkFetches < SmallThumbCache.MAX_CONCURRENT_NETWORK_FETCHES) {
+          runNetworkFetch();
+        } else {
+          this.pendingNetQueue.push({ flight, start: runNetworkFetch });
+        }
       };
 
       if (canReadPersist && this.persistentStore && activeScope) {

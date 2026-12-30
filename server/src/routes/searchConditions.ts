@@ -13,7 +13,7 @@ export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync,
     album?: string; family?: string; group?: string; city?: string; person?: string; night?: string;
     timeZone?: string; minBytes?: string; unfavorited?: string; screenshotsOrChat?: string;
   };
-  app.get<{Querystring:Query}>('/api/mobile/search-conditions', async (req,reply) => {
+  app.get<{Querystring:Query}>('/api/mobile/search-conditions', { config: { minRole: 'viewer' } }, async (req,reply) => {
     const auth = getRequestAuth(req);
     const user = auth?.currentUser;
     if (!auth?.authenticated || !user) return reply.code(401).send({error:'请登录'});

@@ -3,7 +3,7 @@ import { Ellipsis, X } from 'lucide-react';
 import { useModalFocus } from '../../hooks/useModalFocus';
 
 const ACCENT_BORDER_CLASS: Record<'blue' | 'indigo' | 'emerald', string> = {
-  blue: 'border-blue-400',
+  blue: 'border-[var(--lumina-accent)]',
   indigo: 'border-indigo-400',
   emerald: 'border-emerald-400',
 };
@@ -55,11 +55,11 @@ export const SidebarMenu: React.FC<{ name: string; children: React.ReactNode }> 
     <div className="shrink-0" onClick={e => e.stopPropagation()} onContextMenu={e => e.stopPropagation()}>
       <button ref={trigger} type="button" title={`${name} · 更多操作`} aria-label={`${name} · 更多操作`}
         aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}
-        className="size-8 [@media(hover:none)]:size-10 grid place-items-center rounded-lg text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700 focus-visible:ring-2 focus-visible:ring-blue-500">
+        className="size-8 [@media(hover:none)]:size-10 grid place-items-center rounded-lg text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700 focus-visible:ring-2 focus-visible:ring-[var(--lumina-accent)]">
         <Ellipsis className="size-4" />
       </button>
       {open && <div ref={panel} role="dialog" tabIndex={-1} aria-label={`${name}的操作`}
-        className="fixed z-[65] max-h-[calc(100dvh-1rem)] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain p-1.5 rounded-2xl bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100 font-normal shadow-xl border border-zinc-200 dark:border-zinc-700"
+        className="lumina-popover-in fixed z-[65] max-h-[calc(100dvh-1rem)] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain p-1.5 rounded-2xl bg-[var(--lumina-surface)]/95 backdrop-blur-xl text-zinc-800 dark:text-zinc-100 font-normal shadow-xl border border-[var(--lumina-border)]"
         onKeyDown={e => {
           if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
           e.preventDefault();

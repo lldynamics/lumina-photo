@@ -1,6 +1,6 @@
 import { ArrowLeft, Menu, RefreshCw } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
-import { useNavigation } from '../../context/NavigationContext';
+import { useNavigationActions } from '../../context/NavigationContext';
 import { useCatalog } from '../../context/CatalogContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { ModalShell } from './ModalShell';
@@ -8,7 +8,7 @@ import { ModalShell } from './ModalShell';
 export function CollectionHeader({ title, back, reload, busy, children }: {
   title: string; back?: () => void; reload: () => void; busy?: boolean; children?: ReactNode;
 }) {
-  const nav = useNavigation();
+  const nav = useNavigationActions();
   return (
     <header className="shrink-0 flex items-center gap-1 pl-2 pr-3 sm:px-5 pb-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] border-b border-zinc-200 dark:border-zinc-800">
       {back ? (

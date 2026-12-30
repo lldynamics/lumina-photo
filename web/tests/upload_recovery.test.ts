@@ -154,6 +154,32 @@ describe('Upload planning, recovery and item receipts', () => {
     assert.equal(legacy.failed.length, 2);
   });
 
+  it('discards a late duplicate response after the user cancels the precheck', async t => {
+    const controller = new AbortController();
+    const probe = t.mock.method(api, 'checkImportDuplicates', async ({ items }: Parameters<typeof api.checkImportDuplicates>[0]) => {
+      controller.abort();
+      return {
+        duplicates: items.map(({ key, filename, fileSize }) => ({
+          key, filename, fileSize, existingMediaId: 99, existingLibrary: '主图库', existingPath: filename,
+        })),
+        needFullHashKeys: [],
+      };
+    });
+    const upload = t.mock.method(api, 'uploadImportWithProgress', async () => partialResult);
+    const acknowledged: File[] = [];
+    const result = await runUploadQueue({
+      files: [create('cancelled.jpg')], libraryId: 4, targetFolderPath: '', structureMode: 'flat',
+      skipDuplicates: true, signal: controller.signal, onProgress() {},
+      onAcknowledged: files => acknowledged.push(...files),
+    });
+    assert.equal(probe.mock.callCount(), 1);
+    assert.equal(result.aborted, true);
+    assert.deepEqual(acknowledged, []);
+    assert.deepEqual(result.succeededFiles, []);
+    assert.equal(result.precheckSkippedCount, 0);
+    assert.equal(upload.mock.callCount(), 0);
+  });
+
   it('only acknowledges queue duplicates after the original is confirmed in the gallery', async t => {
     const first = create('first.jpg', 'same');
     const copy = create('copy.jpg', 'same');

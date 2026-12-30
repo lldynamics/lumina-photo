@@ -1,27 +1,10 @@
 import { useState } from 'react';
-import { apiGet, apiPost } from '../../lib/api';
-import { useResource } from '../../hooks/useResource';
-import { encodeEntry, initialAdjustments, validateReceipt, valueFor, type Entry, type Receipt } from '../../lib/mobileSync';
-import type { MediaItem } from '../../lib/types';
+import { apiPost } from '../../lib/api';
+import { encodeEntry, initialAdjustments, validateReceipt, valueFor, type Receipt } from '../../lib/mobileSync';
 import { AdjustEditor, AdjustPreview } from '../insights/AdjustEditor';
+import { usePhotoAdjustments, type AdjustmentSnapshot as Snapshot } from './usePhotoAdjustments';
 
-type Snapshot = { photo: MediaItem; entry?: Entry; readonly: boolean };
-
-export function usePhotoAdjustments(item?: MediaItem) {
-  const key = item?.mediaType === 'photo' && !item.isMissing
-    ? [item.id, item.mtimeMs, item.fileSize, item.sourceVersion, item.contentKey].join('/') : null;
-  return useResource(key, async signal => {
-    const snapshot = await apiGet<Snapshot>('/api/mobile/adjust/' + item!.id, signal);
-    const { photo, entry } = snapshot;
-    if (!photo.sourceVersion || photo.id !== item!.id || photo.mtimeMs !== item!.mtimeMs ||
-        photo.fileSize !== item!.fileSize || (item!.sourceVersion && item!.sourceVersion !== photo.sourceVersion) ||
-        (item!.contentKey && photo.contentKey !== item!.contentKey) ||
-        (entry && (entry.item !== photo.id || entry.kind !== 'adjust'))) {
-      throw new Error('原件已变化，请刷新后再编辑');
-    }
-    return { ...snapshot, value: valueFor(entry, 'adjust') };
-  });
-}
+export { usePhotoAdjustments };
 
 type EditActions = { busy: boolean; setBusy: (saving: boolean) => void; cancel: () => void; saved: () => void };
 
@@ -71,7 +54,7 @@ function Draft({ snapshot, cancel, saved, busy, setBusy }: { snapshot: Snapshot 
       {error && <p role="alert" className="px-4 text-sm text-red-600 dark:text-red-300">{error}</p>}
       <div className="flex gap-3 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-zinc-500/20">
         <button type="button" disabled={busy} onClick={cancel} className="px-3">取消</button>
-        <button type="button" disabled={busy || base.readonly} onClick={save} className="flex-1 bg-blue-600 text-white rounded-xl min-h-11">
+        <button type="button" disabled={busy || base.readonly} onClick={save} className="flex-1 bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white rounded-xl min-h-11 font-medium transition-colors">
           {busy ? '保存中…' : '保存无损调整'}
         </button>
       </div>

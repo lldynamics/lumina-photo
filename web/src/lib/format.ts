@@ -150,6 +150,49 @@ export function mediaVideoUrl(
   return galleryReadUrl(`${base}?${qs.toString()}`);
 }
 
+export function supportsNativeHls(
+  video?: Pick<HTMLVideoElement, 'canPlayType'> | null,
+): boolean {
+  const probe = video ?? (typeof document !== 'undefined' ? document.createElement('video') : null);
+  if (!probe || typeof probe.canPlayType !== 'function') return false;
+  return Boolean(
+    probe.canPlayType('application/vnd.apple.mpegurl') ||
+    probe.canPlayType('application/x-mpegURL'),
+  );
+}
+
+export function supportsMseHls(): boolean {
+  if (typeof globalThis === 'undefined') return false;
+  const mse = (globalThis as { MediaSource?: { isTypeSupported?: (mime: string) => boolean }; ManagedMediaSource?: { isTypeSupported?: (mime: string) => boolean } }).MediaSource
+    ?? (globalThis as { ManagedMediaSource?: { isTypeSupported?: (mime: string) => boolean } }).ManagedMediaSource;
+  if (!mse || typeof mse.isTypeSupported !== 'function') return false;
+  try {
+    return mse.isTypeSupported('video/mp4; codecs="avc1.42E01E,mp4a.40.2"');
+  } catch {
+    return false;
+  }
+}
+
+export function mediaHlsUrl(
+  id: number,
+  quality: VideoQualityTier = '1080',
+  shareToken?: string,
+): string {
+  const base = shareToken
+    ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/hls/index.m3u8`
+    : `/api/media/${id}/hls/index.m3u8`;
+  const qs = new URLSearchParams({ quality });
+  if (!shareToken) qs.set('access', '2');
+  return galleryReadUrl(`${base}?${qs.toString()}`);
+}
+
+export function mediaHlsMasterUrl(id: number, shareToken?: string): string {
+  const base = shareToken
+    ? `/api/public/shares/${encodeURIComponent(shareToken)}/media/${id}/hls/master.m3u8`
+    : `/api/media/${id}/hls/master.m3u8`;
+  return galleryReadUrl(shareToken ? base : `${base}?access=2`);
+}
+
 export function mediaLiveVideoUrl(
   id: number,
   shareToken?: string,

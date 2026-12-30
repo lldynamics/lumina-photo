@@ -47,11 +47,11 @@ export class ErrorBoundary extends React.Component<
       <div
         className={`flex flex-col items-center justify-center text-center p-6 ${
           compact ? 'flex-1 min-h-[260px]' : onReset
-            ? 'fixed inset-0 z-[300] bg-black/45' : 'h-screen bg-white dark:bg-[#0f1115]'
+            ? 'fixed inset-0 z-[300] bg-black/45 backdrop-blur-xs' : 'h-screen lumina-mesh-bg'
         }`}
       >
-        <div className="max-w-md w-full rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/80 p-6 space-y-4 shadow-sm">
-          <div className="w-11 h-11 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+        <div className="lumina-modal-in max-w-md w-full rounded-3xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)]/95 backdrop-blur-xl p-6 space-y-4 shadow-xl">
+          <div className="w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
             <AlertTriangle className="w-5 h-5" />
           </div>
           <div className="space-y-1">
@@ -66,7 +66,7 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={this.handleReset}
-              className="px-3.5 py-2 rounded-xl text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white inline-flex items-center gap-1.5"
+              className="px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white inline-flex items-center gap-1.5 transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               {onReset && !compact ? '返回' : '重试此视图'}

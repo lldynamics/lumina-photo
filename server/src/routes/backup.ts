@@ -17,8 +17,25 @@ import {
   SAFE_BACKUP_NAME_RE,
 } from '../services/backupService.js';
 import { diskSpace, isDiskFull, isSpaceError } from '../services/diskSpace.js';
+import { SNAPSHOT_CREATE_SCHEMA, SNAPSHOT_REVIEW_SCHEMA } from '../services/apiContract.js';
+import { backupHealth, recordRehearsal } from '../services/backupHealth.js';
+import { startSnapshotSchedule } from '../services/snapshotSchedule.js';
+import { recordAuditLog } from '../services/auditLog.js';
+import {
+  createDatabaseSnapshot,
+  deleteDatabaseSnapshot,
+  listDatabaseSnapshots,
+  rehearseDatabaseRestore,
+  verifyDatabaseSnapshots,
+  snapshotInProgress,
+} from '../services/dbSnapshotService.js';
+import { createLogger, debugFallback } from '../services/logger.js';
 import type { BackupProgress } from '../types.js';
+import { getRequestAuth } from './auth.js';
+import { extractClientIp } from '../services/cryptoAuth.js';
 import { isTruthyQueryFlag, sendCheckedFileStream } from './routeUtils.js';
+
+const log = createLogger('backup');
 
 export { extractZipEntryToFile } from '../services/zipExtractor.js';
 export { createBackupArchive, restoreFromBackupZipFile } from '../services/backupService.js';
@@ -44,19 +61,22 @@ export function registerBackupRoutes(
   let closed = false;
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
   let autoBackupPromise: Promise<unknown> | null = null;
+  const snapshotSchedule = startSnapshotSchedule(cfg, db, () => Boolean(currentJob));
+  const snapshotBusy = () => snapshotSchedule.running() || snapshotInProgress(cfg);
+  const nextDelay = (due: number) => Math.min(3600_000, Math.max(1, due - Date.now()));
 
   if (cfg.autoBackupIntervalHours > 0) {
     // Use the archive's completion time, not the phase of the startup clock.
     // Recheck at least hourly for removed archives and retry busy jobs in a minute.
     const schedule = (nextDueAt?: number) => {
       if (closed) return;
-      const delay = nextDueAt === undefined ? 60_000 : Math.min(3600_000, Math.max(1, nextDueAt - Date.now()));
+      const delay = nextDueAt === undefined ? 60_000 : nextDelay(nextDueAt);
       autoTimer = setTimeout(triggerAutoBackup, delay);
       autoTimer.unref?.();
     };
     const triggerAutoBackup = () => {
       if (closed) return;
-      if (currentJob) return schedule();
+      if (currentJob || snapshotBusy()) return schedule();
       let nextDueAt: number | undefined;
       const job = {
         mode: 'backup' as const,
@@ -70,7 +90,7 @@ export function registerBackupRoutes(
       })
         .then(result => { nextDueAt = result.nextDueAt; })
         .catch((err) => {
-          if (!job.controller.signal.aborted) console.warn('[backup] scheduled auto-backup failed:', (err as Error).message);
+          if (!job.controller.signal.aborted) log.warn('scheduled auto-backup failed', { err });
         })
         .finally(() => {
           if (currentJob === job) currentJob = null;
@@ -86,12 +106,15 @@ export function registerBackupRoutes(
   app.addHook('preClose', async () => {
     closed = true;
     clearTimeout(autoTimer);
+    snapshotSchedule.stop();
     currentJob?.controller.abort(new Error('服务正在关闭'));
   });
   app.addHook('onClose', async () => {
     closed = true;
+    snapshotSchedule.stop();
     currentJob?.controller.abort(new Error('服务正在关闭'));
-    if (autoBackupPromise) await autoBackupPromise.catch(() => {});
+    if (autoBackupPromise) await autoBackupPromise.catch(() => debugFallback('backup.finishAutoBackup'));
+    await snapshotSchedule.drain();
   });
 
   const resolveLocalBackupPath = (name: string, reply: FastifyReply, requireExists = false): string | null => {
@@ -107,17 +130,101 @@ export function registerBackupRoutes(
     return fullPath;
   };
 
-  app.get('/api/backup/progress', async () => currentJob?.progress ?? { active: false, phase: 'preparing', done: 0, total: 0 });
-  app.post('/api/backup/cancel', async () => {
+  app.get('/api/backup/snapshots', { config: { minRole: 'admin' } }, async (req, reply) => {
+    assertAllowed(req);
+    reply.header('Cache-Control', 'private, no-store');
+    const [items, health] = await Promise.all([listDatabaseSnapshots(cfg), backupHealth(cfg, db, snapshotSchedule.status())]);
+    assertAllowed(req);
+    return { items, health };
+  });
+
+  app.post<{ Body?: { label?: string } }>(
+    '/api/backup/snapshots',
+    { config: { minRole: 'admin' }, schema: SNAPSHOT_CREATE_SCHEMA },
+    async (req, reply) => {
+      assertAllowed(req);
+      if (currentJob || snapshotBusy()) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
+      const created = await createDatabaseSnapshot(cfg, db, { label: req.body?.label });
+      snapshotSchedule.created();
+      assertAllowed(req);
+      const actor = getRequestAuth(req)?.currentUser;
+      recordAuditLog(db, {
+        actorUserId: actor?.id ?? null,
+        actorUsername: actor?.username ?? 'admin',
+        actorRole: actor?.role ?? 'admin',
+        action: 'backup.snapshot_create',
+        target: created.name,
+        ip: extractClientIp(req, cfg),
+        detail: { sizeBytes: created.sizeBytes, schemaVersion: created.schemaVersion },
+      });
+      return reply.code(201).send(created);
+    },
+  );
+
+  app.post('/api/backup/snapshots/verify', { config: { minRole: 'admin' } }, async (req, reply) => {
+    assertAllowed(req);
+    if (currentJob || snapshotBusy()) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
+    const items = await verifyDatabaseSnapshots(cfg);
+    assertAllowed(req);
+    return { items };
+  });
+
+  type SnapshotReview = { Params: { name: string }; Body: { revision: string } };
+  app.post<SnapshotReview>(
+    '/api/backup/snapshots/:name/rehearse',
+    { config: { minRole: 'admin' }, schema: SNAPSHOT_REVIEW_SCHEMA },
+    async (req, reply) => {
+      assertAllowed(req);
+      if (currentJob || snapshotBusy()) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
+      const { revision } = req.body;
+      let result;
+      try {
+        result = await rehearseDatabaseRestore(cfg, req.params.name, revision);
+      } catch (err) {
+        if ((err as { statusCode?: number }).statusCode === 409) throw err;
+        recordRehearsal(db, revision, false);
+        if (isSpaceError(err)) return reply.code(507).send({ error: '备份卷空间不足，无法演练' });
+        log.warn('database rehearsal failed', { err });
+        return reply.code(422).send({ error: '隔离恢复演练失败，请重新核验快照和备份卷' });
+      }
+      recordRehearsal(db, revision, true);
+      assertAllowed(req);
+      return result;
+    },
+  );
+
+  app.delete<SnapshotReview>(
+    '/api/backup/snapshots/:name',
+    { config: { minRole: 'admin' }, schema: SNAPSHOT_REVIEW_SCHEMA },
+    async (req, reply) => {
+      assertAllowed(req);
+      if (currentJob || snapshotBusy()) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
+      const removed = await deleteDatabaseSnapshot(cfg, req.params.name, req.body.revision, () => assertAllowed(req));
+      if (!removed) return reply.code(404).send({ error: '数据库快照不存在' });
+      const actor = getRequestAuth(req)?.currentUser;
+      recordAuditLog(db, {
+        actorUserId: actor?.id ?? null,
+        actorUsername: actor?.username ?? 'admin',
+        actorRole: actor?.role ?? 'admin',
+        action: 'backup.snapshot_delete',
+        target: req.params.name,
+        ip: extractClientIp(req, cfg),
+      });
+      return { ok: true };
+    },
+  );
+
+  app.get('/api/backup/progress', { config: { minRole: 'admin' } }, async () => currentJob?.progress ?? { active: false, phase: 'preparing', done: 0, total: 0 });
+  app.post('/api/backup/cancel', { config: { minRole: 'admin' } }, async () => {
     if (currentJob) {
       currentJob.controller.abort(new Error(currentJob.mode === 'restore' ? '已取消恢复' : '已取消备份'));
     }
     return { ok: true };
   });
-  app.get('/api/backup/summary', summary);
+  app.get('/api/backup/summary', { config: { minRole: 'admin' } }, summary);
 
-  app.post('/api/backup/create', async (req, reply) => {
-    if (currentJob) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
+  app.post('/api/backup/create', { config: { minRole: 'admin' } }, async (req, reply) => {
+    if (currentJob || snapshotBusy()) return reply.code(409).send({ error: '已有备份或恢复正在进行' });
     const job = {
       mode: 'backup' as const,
       controller: new AbortController(),
@@ -138,7 +245,7 @@ export function registerBackupRoutes(
     }
   });
 
-  app.get<{ Params: { filename: string } }>('/api/backup/download/:filename', async (req, reply) => {
+  app.get<{ Params: { filename: string } }>('/api/backup/download/:filename', { config: { minRole: 'admin' } }, async (req, reply) => {
     const fullPath = resolveLocalBackupPath(req.params.filename, reply, true);
     if (!fullPath) return;
     return sendCheckedFileStream(reply, fullPath, {
@@ -150,7 +257,7 @@ export function registerBackupRoutes(
     });
   });
 
-  app.delete<{ Params: { filename: string } }>('/api/backup/:filename', async (req, reply) => {
+  app.delete<{ Params: { filename: string } }>('/api/backup/:filename', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (currentJob?.mode === 'restore') return reply.code(409).send({ error: '合并期间无法删除备份' });
     const fullPath = resolveLocalBackupPath(req.params.filename, reply);
     if (!fullPath) return;
@@ -158,8 +265,8 @@ export function registerBackupRoutes(
     return { ok: true, summary: await summary(req) };
   });
 
-  app.post('/api/backup/restore', async (req, reply) => {
-    if (currentJob) return reply.code(409).send({ error: '正在执行备份或恢复操作，请稍后重试' });
+  app.post('/api/backup/restore', { config: { minRole: 'admin' } }, async (req, reply) => {
+    if (currentJob || snapshotBusy()) return reply.code(409).send({ error: '正在执行备份或恢复操作，请稍后重试' });
     const job = {
       mode: 'restore' as const,
       controller: new AbortController(),
@@ -182,7 +289,7 @@ export function registerBackupRoutes(
           if (Number.isFinite(availBytes) && availBytes < 128 * 1024 * 1024) {
             return reply.code(507).send({ error: '临时目录可用磁盘空间不足，无法上传备份文件' });
           }
-        } catch { /* ignore if statfs unsupported on volume */ }
+        } catch { /* ignore if statfs unsupported on volume */ debugFallback('backup.queryFreeSpace'); }
         let fileCount = 0;
         for await (const part of req.parts()) {
           if (part.type === 'field') {
@@ -251,7 +358,7 @@ export function registerBackupRoutes(
       return reply.code(code).send({ error: msg });
     } finally {
       if (currentJob === job) currentJob = null;
-      if (uploadedTmpZip) await fsPromises.rm(uploadedTmpZip, { force: true }).catch(() => {});
+      if (uploadedTmpZip) await fsPromises.rm(uploadedTmpZip, { force: true }).catch(() => debugFallback('backup.removeTemporaryZip'));
     }
   });
 }

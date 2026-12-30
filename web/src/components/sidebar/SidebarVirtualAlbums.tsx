@@ -1,8 +1,9 @@
+import { debugFallback } from '../../lib/debug';
 import React, { useState } from 'react';
 import { Album, ChevronDown, ChevronRight, Pencil, Plus, Share2, Trash2 } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
 import { useNavigation } from '../../context/NavigationContext';
-import { useOverlay } from '../../context/OverlayContext';
+import { useOverlayActions } from '../../context/OverlayContext';
 import { useSelectionActions } from '../../context/SelectionContext';
 import type { AlbumNode } from '../../lib/types';
 import { PinAction } from './SidebarPins';
@@ -12,7 +13,7 @@ export const SidebarVirtualAlbums: React.FC = React.memo(() => {
   const { albums, canEdit, canShareAlbum, createAlbum, renameAlbum } = useCatalog();
   const nav = useNavigation();
   const sel = useSelectionActions();
-  const ov = useOverlay();
+  const ov = useOverlayActions();
 
   const [expandedAlbums, setExpandedAlbums] = useState<Set<number>>(new Set());
   const [creatingParent, setCreatingParent] = useState<number | 'root' | null>(null);
@@ -36,7 +37,7 @@ export const SidebarVirtualAlbums: React.FC = React.memo(() => {
     try {
       const ids = JSON.parse(raw) as number[];
       if (Array.isArray(ids) && ids.length > 0) await sel.addMediaToAlbum(albumId, ids);
-    } catch { /* ignore */ }
+    } catch { debugFallback('SidebarVirtualAlbums.dropMedia'); }
   };
 
   const submitCreate = async (e: React.FormEvent, parentId: number | null) => {

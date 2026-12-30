@@ -4,30 +4,32 @@ import {
 } from 'lucide-react';
 import { aiProgress } from '../../lib/backgroundTasks';
 import { ScanProgress } from '../shared/ScanProgress';
-import { useCatalog } from '../../context/CatalogContext';
-import { useOverlay } from '../../context/OverlayContext';
+import { useAiStatus, useCatalog, useScanProgress } from '../../context/CatalogContext';
+import { useOverlayActions } from '../../context/OverlayContext';
 
-const FOOTER_ICON = 'p-1.5 rounded-xl border transition-colors shrink-0';
-const FOOTER_IDLE = 'bg-white dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700';
+const FOOTER_ICON = 'p-1.5 max-md:size-10 max-md:grid max-md:place-items-center rounded-xl border transition-colors shrink-0';
+const FOOTER_IDLE = 'bg-[var(--lumina-surface)] border-[var(--lumina-border)] hover:bg-[var(--lumina-surface-muted)]';
 
 export const SidebarFooter: React.FC = React.memo(() => {
-  const { scan, aiStatus, authStatus, isAdmin, darkMode, toggleDarkMode } = useCatalog();
-  const ov = useOverlay();
+  const scan = useScanProgress();
+  const aiStatus = useAiStatus();
+  const { authStatus, isAdmin, darkMode, toggleDarkMode } = useCatalog();
+  const ov = useOverlayActions();
 
   const aiBusy = aiProgress(aiStatus);
 
   return (
-    <div className="max-h-[42dvh] overflow-y-auto p-3 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
+    <div className="max-h-[42dvh] overflow-y-auto p-3 border-t border-[var(--lumina-border)] space-y-2">
       {scan.watchWarnings?.map((w) => (
         <div key={w.libraryId} role="status" className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-500/30 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200">
           图库 {w.libraryId}：{w.message}
         </div>
       ))}
       {scan.status !== 'idle' && (
-        <div role="status" className="rounded-xl bg-blue-50 dark:bg-blue-500/10 px-3 py-2 text-xs text-blue-700 dark:text-blue-300">
+        <div role="status" className="rounded-xl bg-[var(--lumina-accent-soft)] px-3 py-2 text-xs text-[var(--lumina-accent-text)]">
           <ScanProgress scan={scan} />
           {scan.currentFile && (
-            <div className="truncate text-[11px] text-blue-600/80 dark:text-blue-300/70 mt-1">{scan.currentFile}</div>
+            <div className="truncate text-[11px] opacity-80 mt-1">{scan.currentFile}</div>
           )}
         </div>
       )}
@@ -44,15 +46,15 @@ export const SidebarFooter: React.FC = React.memo(() => {
           <button
             type="button" onClick={() => ov.openSettings()}
             title="系统设置中心（AI 与 SigLIP2 模型 / 图库 / 安全 / 局域网 / 备份 / 外观）"
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap border transition-colors ${
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 max-md:min-h-10 rounded-xl text-xs font-medium whitespace-nowrap border transition-colors ${
               aiBusy
-                ? 'bg-indigo-50 border-indigo-300 text-indigo-700 dark:bg-indigo-500/20 dark:border-indigo-500/40 dark:text-indigo-300'
-                : 'bg-white dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700'
+                ? 'bg-violet-50 border-violet-300 text-violet-700 dark:bg-violet-500/20 dark:border-violet-500/40 dark:text-violet-300'
+                : 'bg-[var(--lumina-surface)] border-[var(--lumina-border)] text-zinc-700 dark:text-zinc-200 hover:bg-[var(--lumina-surface-muted)]'
             }`}
           >
             <Settings className="w-3.5 h-3.5 shrink-0" />
             <span>设置中心</span>
-            {aiBusy && <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-ping" title={aiBusy} />}
+            {aiBusy && <span className="w-1.5 h-1.5 rounded-full bg-violet-500 motion-safe:animate-ping" title={aiBusy} />}
           </button>
           <button
             type="button" onClick={() => ov.openSettings('ai')} aria-label="本地离线 AI 与模型下载" title="本地离线 AI 与 SigLIP2 模型下载"
@@ -83,7 +85,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
         <div className="flex items-center gap-1">
           <button
             type="button" onClick={() => ov.openSettings('security')} title="访问安全与家庭成员权限"
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap border transition-colors ${
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 max-md:min-h-10 rounded-xl text-[11px] font-medium whitespace-nowrap border transition-colors ${
               authStatus?.hasPasscode || authStatus?.hasUsers
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-300'
                 : `${FOOTER_IDLE} text-zinc-600 dark:text-zinc-300`
@@ -99,7 +101,7 @@ export const SidebarFooter: React.FC = React.memo(() => {
           {authStatus?.authRequired && (
             <button
               type="button" onClick={() => void ov.handleLogout()} aria-label="退出当前账号" title="退出当前账号"
-              className={`${FOOTER_ICON} bg-white dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/30 text-zinc-500`}
+              className={`${FOOTER_ICON} bg-[var(--lumina-surface)] border-[var(--lumina-border)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/30 text-zinc-500`}
             >
               <LogOut className="w-3.5 h-3.5" />
             </button>

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, HeartHandshake, Plus } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
-import { useNavigation } from '../../context/NavigationContext';
+import { useNavigationState } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../../context/SelectionContext';
 import { useAsyncAction } from '../../hooks/useAsync';
@@ -14,7 +14,7 @@ import { LoadNotice, ToolModal } from '../shared/CollectionTools';
 export default function AddSelectionModal() {
   const { selectedIds } = useSelection();
   const { handleClearSelection, selectedIdsRef } = useSelectionActions();
-  const { isViewingLockedFolder } = useNavigation();
+  const { isViewingLockedFolder } = useNavigationState();
   const { showToast, canEdit } = useCatalog();
   const allowed = canEdit && !isViewingLockedFolder;
   const { setToolDialog } = useOverlay();

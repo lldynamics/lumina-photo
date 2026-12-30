@@ -161,7 +161,7 @@ describe('Folder-Backed Tree Albums, Physical File Move, Dedup Import & Export',
       brandNewBuf,
     );
 
-    cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2 });
+    cfg = createConfig({ dataDir, allowedRoots: [rootDir], port: 0, scanConcurrency: 2 });
     ensureDataDirs(cfg);
     db = openDatabase(cfg.dbPath);
     initSchema(db);

@@ -2,6 +2,7 @@ import { X509Certificate } from 'node:crypto';
 import fs from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import Fastify, {
@@ -15,7 +16,7 @@ import fastifyStatic from '@fastify/static';
 import type { DatabaseSync } from 'node:sqlite';
 import { AiManager, AiPermissionError } from './ai/aiManager.js';
 import { createConfig, type AppConfig } from './config.js';
-import { toNumber } from './db/connection.js';
+import { isDatabaseBusy, toNumber, withTransactionWhenReady } from './db/connection.js';
 import { AutoIngestManager } from './media/autoIngest.js';
 import { FolderOperationError } from './media/folderAlbums.js';
 import { recoverFolderMoves } from './media/folderMoveRecovery.js';
@@ -62,6 +63,8 @@ import { registerTimelineRoutes } from './routes/timeline.js';
 import { getOrCreateHmacSecret, trustedProxyPeer, SECURITY_RESPONSE_HEADERS } from './services/cryptoAuth.js';
 import type { LanDiscoveryService } from './services/lanDiscovery.js';
 import { startPerformanceMonitor } from './services/performanceMonitor.js';
+import { allowsRole } from './services/routePolicy.js';
+import { attachRouteRecorder } from './services/apiContract.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull, isSpaceError } from './services/diskSpace.js';
 import type { AuthStatusResponse } from './types.js';
 
@@ -69,34 +72,21 @@ const brotliCompressAsync = promisify(zlib.brotliCompress);
 const gzipAsync = promisify(zlib.gzip);
 const COMPRESS_MIN_BYTES = 1024;
 
-const VIEWER_FORBIDDEN_EXACT = new Set(['/api/system/browse-dirs', '/api/system/diagnostics', '/api/system/clear-cache', '/api/shares', '/api/folder-privacy/rule', '/api/folder-privacy/rules']);
-const VIEWER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/'];
-const VIEWER_ALLOWED_MUTATIONS = new Set(['/api/auth/renew', '/api/export/prepare', '/api/folder-privacy/unlock', '/api/folder-privacy/lock']);
-
-const MEMBER_FORBIDDEN_EXACT = new Set([
-  '/api/media/purge',
-  '/api/media/purge/preview',
-  '/api/timeline/storage/clean-retained',
-  '/api/auth/passcode',
-  '/api/system/browse-dirs',
-  '/api/system/diagnostics',
-  '/api/system/clear-cache',
-  '/api/export/local',
-  '/api/ai/settings',
-  '/api/folder-privacy/rule',
-  '/api/folder-privacy/rules',
-  '/api/people/recluster',
-]);
-const MEMBER_FORBIDDEN_PREFIXES = ['/api/users', '/api/backup', '/api/ingest', '/api/import/local/', '/api/ai/models/'];
-const PUBLIC_API_EXACT = new Set(['/api/health', '/api/auth/status', '/api/auth/login', '/api/auth/logout', '/api/auth/setup']);
 const LOW_SPACE_EXCEPTIONS = new Set([
-  'POST /api/backup/cancel', 'DELETE /api/backup/:filename', 'POST /api/ai/stop',
+  // Read-only POSTs use a body for selections. Keep authorization and grant rechecks.
+  'POST /api/import/check-duplicates', 'POST /api/media/purge/preview', 'POST /api/media/batch-date/preview',
+  'POST /api/backup/cancel', 'DELETE /api/backup/:filename', 'DELETE /api/backup/snapshots/:name', 'POST /api/ai/stop',
   'DELETE /api/ai/models/clip/cache', 'POST /api/timeline/storage/clean-retained',
   'POST /api/system/clear-cache', 'DELETE /api/import/chunked/:uploadId',
   'POST /api/import/local/jobs/:jobId/cancel',
   'POST /api/ingest/watchers/:id/cancel',
   'POST /api/folder-privacy/lock', 'POST /api/folder-privacy/unlock', 'POST /api/export/prepare',
+  'DELETE /api/auth/sessions/:tokenHash', 'POST /api/auth/sessions/revoke-others',
 ]);
+
+function requiresWriteCapacity(method: string, route: string) {
+  return !['GET', 'HEAD', 'OPTIONS'].includes(method) && !LOW_SPACE_EXCEPTIONS.has(`${method} ${route}`);
+}
 
 function isCompressibleResponse(url: string, contentTypeHeader: unknown): boolean {
   const ct = String(contentTypeHeader ?? '').split(';')[0].trim().toLowerCase();
@@ -107,7 +97,7 @@ function isCompressibleResponse(url: string, contentTypeHeader: unknown): boolea
   return ct === 'application/octet-stream' && url.startsWith('/api/timeline/skeleton');
 }
 
-function chooseCompressionEncoding(acceptEncodingHeader: unknown): 'br' | 'gzip' | null {
+export function chooseCompressionEncoding(acceptEncodingHeader: unknown): 'br' | 'gzip' | null {
   if (typeof acceptEncodingHeader !== 'string' || !acceptEncodingHeader) return null;
   const lowered = acceptEncodingHeader.toLowerCase();
   const allows = (enc: string) => {
@@ -195,6 +185,7 @@ export async function buildApp(
   const app = (
     https ? Fastify({ ...baseServerOptions, http2: true, https: { ...https, allowHTTP1: true } }) : Fastify(baseServerOptions)
   ) as unknown as FastifyInstance;
+  attachRouteRecorder(app);
 
   app.addHook('onSend', async (req, reply, payload) => {
     const route = req.routeOptions.url ?? req.url.split('?')[0];
@@ -222,8 +213,23 @@ export async function buildApp(
     else if (!existingVary.toLowerCase().includes('accept-encoding')) reply.header('Vary', `${existingVary}, Accept-Encoding`);
 
     const encoding = chooseCompressionEncoding(req.headers['accept-encoding']);
+    if (!encoding) return payload;
+    if (payload instanceof Readable) {
+      const contentLength = Number(reply.getHeader('content-length'));
+      if (Number.isFinite(contentLength) && contentLength < COMPRESS_MIN_BYTES) return payload;
+      const compressor =
+        encoding === 'br'
+          ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+          : zlib.createGzip({ level: 6 });
+      reply.header('Content-Encoding', encoding);
+      reply.removeHeader('content-length');
+      const existingEtag = reply.getHeader('etag');
+      if (typeof existingEtag === 'string' && existingEtag.startsWith('"')) reply.header('ETag', `W/${existingEtag}`);
+      payload.on('error', (err) => compressor.destroy(err));
+      return payload.pipe(compressor);
+    }
     const raw = Buffer.isBuffer(payload) ? payload : typeof payload === 'string' ? Buffer.from(payload, 'utf8') : null;
-    if (!encoding || !raw || raw.byteLength < COMPRESS_MIN_BYTES) return payload;
+    if (!raw || raw.byteLength < COMPRESS_MIN_BYTES) return payload;
 
     try {
       const compressed =
@@ -242,6 +248,9 @@ export async function buildApp(
   });
 
   app.setErrorHandler((error, _req, reply) => {
+    if (isDatabaseBusy(error)) {
+      return reply.header('Retry-After', '1').code(503).send({ error: '图库正在写入，请稍后重试' });
+    }
     if (isDiskFull(error)) {
       space.reportFull();
       return reply.code(507).send({ error: DISK_MESSAGE });
@@ -313,12 +322,10 @@ export async function buildApp(
       return reply.code(403).send({ error: '跨站请求已被安全策略拦截 (Untrusted Origin)' });
     }
 
-    if (urlPath.startsWith('/api/public/shares/') || urlPath.startsWith('/api/system/pwa-icon/') || PUBLIC_API_EXACT.has(urlPath)) {
-      return;
-    }
+    const minimum = req.routeOptions.config?.minRole;
+    if (minimum === 'public') return;
 
-    const write = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
-      !LOW_SPACE_EXCEPTIONS.has(`${req.method} ${urlPath}`);
+    const write = requiresWriteCapacity(req.method, urlPath);
     const blocked = write && await space.check(true) === 'blocked';
     const rev = getDbRevision();
     let expiresAt = Infinity;
@@ -328,39 +335,23 @@ export async function buildApp(
     if (!auth.authenticated) {
       return reply.code(401).send({ error: '需要输入管理员访问口令才能访问主相册', authRequired: true });
     }
+    if (!req.routeOptions.url) return reply.code(404).send({ error: 'API 接口不存在' });
+    if (!allowsRole(minimum, auth)) {
+      const error = auth.currentUser?.role === 'viewer'
+        ? '当前为只读成员账号，仅支持浏览与下载导出' : '需要管理员权限才能执行此操作';
+      return reply.code(403).send({ error });
+    }
     const unlocked = parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(auth.currentUser?.id, req), { onExpiry });
     setRequestUnlockedFolders(req, unlocked);
     if (getDbRevision() === rev) {
       accessSnapshotCache.set(req, { rev, expiresAt, auth, sameAsInitial: true, unlocked, rules: null, hasLocks: false });
     }
 
-    const role = auth.currentUser?.role ?? 'admin';
-    const method = req.method.toUpperCase();
-    if (role === 'viewer') {
-      if (
-        VIEWER_FORBIDDEN_EXACT.has(urlPath) ||
-        VIEWER_FORBIDDEN_PREFIXES.some((p) => urlPath.startsWith(p)) ||
-        (method !== 'GET' && method !== 'HEAD' && !VIEWER_ALLOWED_MUTATIONS.has(urlPath))
-      ) {
-        return reply.code(403).send({ error: '当前为只读成员账号，仅支持浏览与下载导出' });
-      }
-    } else if (role === 'member' || auth.currentUser?.allowedLibraryIds != null) {
-      if (
-        MEMBER_FORBIDDEN_EXACT.has(urlPath) ||
-        MEMBER_FORBIDDEN_PREFIXES.some((p) => urlPath.startsWith(p)) ||
-        (method === 'POST' && urlPath === '/api/libraries') ||
-        (method === 'DELETE' && urlPath.startsWith('/api/libraries/'))
-      ) {
-        return reply.code(403).send({ error: '需要管理员权限才能执行此操作' });
-      }
-    }
     if (blocked) return reply.code(507).send({ error: DISK_MESSAGE });
   });
 
   const onScannerRemoved = (ids: number[]) => aiManager.removeMediaVectors(ids);
   scanner.on('mediaRemoved', onScannerRemoved);
-
-  registerAuthRoutes(app, cfg, db, adminSecret);
 
   const getCurrentAccessSnapshot = (req: FastifyRequest, loadRules = true): CachedAccessSnapshot & { rules: FolderPrivacyRule[] } => {
     const rev = getDbRevision();
@@ -385,6 +376,24 @@ export async function buildApp(
   };
 
   const sessionStillCurrent = (req: FastifyRequest) => getCurrentAccessSnapshot(req, false).sameAsInitial;
+  // Wait for existing writers before dispatch, while no handler has touched
+  // files or read a selection. A later race is a 503, never a replay.
+  app.addHook('preHandler', async (req, reply) => {
+    const role = req.routeOptions.config?.minRole;
+    if (!role || role === 'public') return;
+    if (requiresWriteCapacity(req.method, req.routeOptions.url ?? '')) {
+      await withTransactionWhenReady(db, () => undefined);
+      if (req.raw.aborted || reply.raw.destroyed) return reply;
+    }
+    // Even read-only requests can outlive a grant during validation. Reuse
+    // the initial snapshot only if both its revision and expiry still match.
+    const current = getCurrentAccessSnapshot(req, false);
+    if (!current.sameAsInitial || !allowsRole(role, current.auth)) {
+      return reply.code(403).send({ error: '访问权限已变化，请重新登录' });
+    }
+    setRequestUnlockedFolders(req, current.unlocked);
+  });
+  registerAuthRoutes(app, cfg, db, adminSecret);
   const readCurrentUnlocks = (req: FastifyRequest) => getCurrentAccessSnapshot(req, false).unlocked;
   const selectSingleMediaScopeStmt = db.prepare('SELECT library_id, folder_path FROM media WHERE id = ? AND (? OR deleted_at IS NULL)');
   const rowAccessible = (snap: CachedAccessSnapshot & { rules: FolderPrivacyRule[] }, libId: number, folderPath: string) => {
@@ -448,6 +457,9 @@ export async function buildApp(
 
   await app.register(async (shares) => {
     shares.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
+      if (isDatabaseBusy(err)) {
+        return reply.header('Retry-After', '1').code(503).send({ error: '图库正在写入，请稍后重试' });
+      }
       if (isDiskFull(err)) {
         space.reportFull();
         return reply.code(507).send({ error: req.url.startsWith('/api/public/shares/') ? '分享内容暂时无法生成，请稍后重试' : DISK_MESSAGE });
@@ -485,8 +497,10 @@ export async function buildApp(
 
   await app.register(fastifyStatic, { serve: false, root: cfg.webDistDir, dotfiles: 'ignore', index: false });
   const assetsDir = path.join(cfg.webDistDir, 'assets');
-  app.get<{ Params: { '*': string } }>('/assets/*', (req, reply) => reply.sendFile(req.params['*'], assetsDir));
-  for (const file of ['icon.svg', 'manifest.webmanifest', 'sw.js']) {
+  app.get<{ Params: { '*': string } }>('/assets/*', (req, reply) =>
+    reply.sendFile(req.params['*'], assetsDir, { maxAge: '1y', immutable: true }),
+  );
+  for (const file of ['icon.svg', 'favicon.svg', 'icon-maskable.svg', 'manifest.webmanifest', 'sw.js']) {
     app.get(`/${file}`, (_req, reply) => reply.sendFile(file));
   }
   for (const page of ['/s', '/s/']) {

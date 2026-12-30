@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { isActiveVideoCacheFile } from '../media/videoPipeline.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -18,6 +19,8 @@ import { probeMediaTools } from '../media/videoPipeline.js';
 import type { LanDiscoveryService } from '../services/lanDiscovery.js';
 import { diskSpace } from '../services/diskSpace.js';
 import { createUpdateChecker, UpdateCheckError } from '../services/softwareUpdates.js';
+import { AUDIT_LOG_QUERY_SCHEMA, buildOpenApiDocument } from '../services/apiContract.js';
+import { listAuditLogs } from '../services/auditLog.js';
 import type { ClearCacheResult, ClearCacheTarget, DirBrowseEntry, DirBrowseResponse, ScanProgressEvent, SystemDiagnostics } from '../types.js';
 import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
 import { openSseStream } from './routeUtils.js';
@@ -52,15 +55,18 @@ async function purgeCacheDirectoryFiles(rootDir: string): Promise<{ freedBytes: 
       }
       if (!st.isFile()) continue;
       if (isActiveVideoCacheFile(fullPath)) continue;
-      if ((ent.name.endsWith('.tmp') || ent.name.endsWith('.tmp.mp4')) && now - st.mtimeMs < ACTIVE_TMP_GRACE_MS) continue;
+      if (
+        (ent.name.endsWith('.tmp') || ent.name.endsWith('.tmp.mp4') || ent.name.endsWith('.tmp.ts')) &&
+        now - st.mtimeMs < ACTIVE_TMP_GRACE_MS
+      ) continue;
       try {
         await fsPromises.unlink(fullPath);
         freedBytes += st.size;
         removedFiles++;
-      } catch { /* ignore concurrent unlink */ }
+      } catch { /* ignore concurrent unlink */ debugFallback('system.unlinkCacheEntry'); }
     }
     if (!isRoot) {
-      await fsPromises.rmdir(dir).catch(() => {});
+      await fsPromises.rmdir(dir).catch(() => debugFallback('system.pruneCacheDirectory'));
     }
   };
 
@@ -128,57 +134,37 @@ function getQuickRoots(allowedRoots: string[]): DirBrowseEntry[] {
     { name: '桌面 (Desktop)', path: path.join(home, 'Desktop') },
     { name: '下载 (Downloads)', path: path.join(home, 'Downloads') },
   ];
-  if (process.platform === 'darwin') {
-    candidates.push({ name: '外接磁盘 (/Volumes)', path: '/Volumes' });
-  } else if (process.platform === 'win32') {
-    for (let code = 67; code <= 90; code++) {
-      const letter = String.fromCharCode(code);
-      if (isDirReadable(`${letter}:\\`)) candidates.push({ name: `磁盘 (${letter}:)`, path: `${letter}:\\` });
-    }
-  } else {
-    if (isRunningInContainer()) {
-      candidates.unshift(
-        { name: '照片挂载 (/photos)', path: '/photos' },
-        { name: '数据目录 (/data)', path: '/data' },
-        { name: '存储卷 (/volumes)', path: '/volumes' },
-      );
-    }
-    candidates.push({ name: '挂载目录 (/mnt)', path: '/mnt' }, { name: '媒体目录 (/media)', path: '/media' });
-  }
-  const seen = new Set<string>();
   return candidates
-    .filter((c) => {
-      const norm = path.resolve(c.path);
-      if (seen.has(norm) || !isDirReadable(norm)) return false;
-      seen.add(norm);
-      return true;
-    })
-    .map((c) => ({ ...c, isReadable: true }));
+    .filter(c => isPathWithinAllowedRoots(c.path, allowedRoots, true) && isDirReadable(c.path))
+    .map(c => ({ ...c, isReadable: true }));
 }
 
 const FALLBACK_ICON_SVG = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#131b32" /><stop offset="52%" stop-color="#253466" /><stop offset="100%" stop-color="#4d3273" />
+    <linearGradient id="bg" x1="8%" y1="4%" x2="92%" y2="96%">
+      <stop offset="0%" stop-color="#0a1628" /><stop offset="48%" stop-color="#0f3149" /><stop offset="100%" stop-color="#135d66" />
     </linearGradient>
-    <linearGradient id="sky" x1="12%" y1="0%" x2="88%" y2="100%">
-      <stop offset="0%" stop-color="#2b2878" /><stop offset="45%" stop-color="#7c3aed" /><stop offset="80%" stop-color="#f97316" /><stop offset="100%" stop-color="#fde68a" />
+    <radialGradient id="glow" cx="84%" cy="82%" r="64%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.56" /><stop offset="100%" stop-color="#135d66" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="sky" x1="16%" y1="0%" x2="86%" y2="100%">
+      <stop offset="0%" stop-color="#0c2d48" /><stop offset="40%" stop-color="#155e75" /><stop offset="72%" stop-color="#e07a38" /><stop offset="100%" stop-color="#fde68a" />
     </linearGradient>
-    <linearGradient id="badge" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#fcd34d" /><stop offset="100%" stop-color="#ea580c" />
+    <linearGradient id="spark" x1="18%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#fef08a" /><stop offset="100%" stop-color="#d97706" />
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="116" fill="url(#bg)" />
-  <g transform="rotate(4 252 248)">
-    <rect x="115" y="100" width="278" height="306" rx="36" fill="#ffffff" />
-    <rect x="136" y="122" width="236" height="206" rx="22" fill="url(#sky)" />
-    <circle cx="298" cy="192" r="25" fill="#fde047" />
-    <path d="M 136 296 L 198 232 L 254 278 L 308 238 L 372 300 L 372 328 L 136 328 Z" fill="#161d38" />
+  <rect width="512" height="512" fill="url(#bg)" />
+  <rect width="512" height="512" fill="url(#glow)" />
+  <g transform="translate(256 256) scale(0.84) translate(-256 -256)">
+    <g transform="rotate(3.5 256 256)">
+      <rect x="112" y="106" width="288" height="296" rx="46" fill="#ffffff" />
+      <rect x="134" y="128" width="244" height="222" rx="28" fill="url(#sky)" />
+      <circle cx="300" cy="206" r="30" fill="#fef08a" />
+      <path d="M 134 316 L 208 242 L 266 292 L 324 252 L 378 308 L 378 350 L 134 350 Z" fill="#0c2033" />
+    </g>
+    <path d="M 384 328 C 387 356, 396 365, 424 368 C 396 371, 387 380, 384 408 C 381 380, 372 371, 344 368 C 372 365, 381 356, 384 328 Z" fill="url(#spark)" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" />
   </g>
-  <circle cx="378" cy="378" r="56" fill="url(#badge)" stroke="#ffffff" stroke-width="6.5" />
-  <path d="M 361 374 V 362 C 361 352.2 368.6 344.5 378 344.5 C 387.4 344.5 395 352.2 395 362 V 374" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" />
-  <rect x="352" y="372" width="52" height="39" rx="10.5" fill="#ffffff" />
-  <circle cx="378" cy="388.5" r="5" fill="#ea580c" />
 </svg>`);
 
 export function registerSystemRoutes(
@@ -190,37 +176,44 @@ export function registerSystemRoutes(
   sessionStillCurrent: (req: FastifyRequest) => boolean,
   autoIngest?: AutoIngestManager,
 ): void {
-  const iconCache = new Map<number, Buffer>();
+  const iconCache = new Map<string, Buffer>();
   const eventStreams = new Map<ServerResponse, number | null>();
   app.addHook('preClose', async () => {
     for (const stream of eventStreams.keys()) stream.end();
   });
 
-  const loadIconSvg = (): Buffer => {
-    for (const candidate of [path.join(cfg.webDistDir, 'icon.svg'), path.resolve(cfg.webDistDir, '../public/icon.svg')]) {
-      try {
-        if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
-      } catch { /* fall through */ }
+  const loadIconSvg = (maskable: boolean): Buffer => {
+    const names = maskable ? ['icon-maskable.svg', 'icon.svg'] : ['icon.svg'];
+    for (const name of names) {
+      for (const candidate of [path.join(cfg.webDistDir, name), path.resolve(cfg.webDistDir, '../public', name)]) {
+        try {
+          if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
+        } catch { /* fall through */ debugFallback('system.readIcon'); }
+      }
     }
     return FALLBACK_ICON_SVG;
   };
 
-  app.get<{ Params: { size: string } }>('/api/system/pwa-icon/:size', async (req, reply) => {
+  app.get<{ Params: { size: string }; Querystring: { maskable?: string } }>('/api/system/pwa-icon/:size', { config: { minRole: 'public' } }, async (req, reply) => {
     const raw = Number(req.params.size.replace(/\.png$/i, ''));
     const size = raw === 180 || raw === 192 || raw === 512 ? raw : 192;
-    let buf = iconCache.get(size);
+    // iOS apple-touch-icon (180px) always clips corners and fills transparency with black,
+    // so it always uses the full-bleed maskable artwork.
+    const maskable = size === 180 || req.query.maskable === '1';
+    const cacheKey = `${size}:${maskable ? 'm' : 'a'}`;
+    let buf = iconCache.get(cacheKey);
     if (!buf) {
-      buf = await sharp(loadIconSvg(), { density: 300 }).resize(size, size).png().toBuffer();
-      iconCache.set(size, buf);
+      buf = await sharp(loadIconSvg(maskable), { density: 300 }).resize(size, size).png().toBuffer();
+      iconCache.set(cacheKey, buf);
     }
     return reply.code(200).header('Content-Type', 'image/png').header('Content-Length', buf.length).header('Cache-Control', 'public, max-age=31536000, immutable').send(buf);
   });
 
-  app.get('/api/health', async (_req, reply) => {
+  app.get('/api/health', { config: { minRole: 'public' } }, async (_req, reply) => {
     return reply.code(200).header('Cache-Control', 'no-store').send({ status: 'ok' });
   });
 
-  app.get('/api/system/info', async (req) => {
+  app.get('/api/system/info', { config: { minRole: 'viewer' } }, async (req) => {
     const diskLevel = await diskSpace(cfg).check();
     const allowed = getAllowedLibraryIds(req);
     const globalAdmin = isGlobalAdmin(req);
@@ -237,7 +230,7 @@ export function registerSystemRoutes(
     };
   });
 
-  app.get('/api/system/network', async (req, reply) => {
+  app.get('/api/system/network', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可访问主机网络信息')) return;
     return lan.getNetworkInfo(cfg.port, cfg.host, {
       tlsEnabled: Boolean(cfg.tlsCertPath),
@@ -252,11 +245,11 @@ export function registerSystemRoutes(
     installation: isRunningInContainer() ? 'container'
       : process.platform === 'darwin' && process.env.LUMINA_BUNDLED_RUNTIME === '1' ? 'macos' : 'source',
   });
-  app.get('/api/system/updates', async (req, reply) => {
+  app.get('/api/system/updates', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看软件更新')) return;
     return updates.status();
   });
-  app.post('/api/system/updates/check', async (req, reply) => {
+  app.post('/api/system/updates/check', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可检查软件更新')) return;
     try {
       return await updates.check();
@@ -266,7 +259,7 @@ export function registerSystemRoutes(
     }
   });
 
-  app.get<{ Querystring: { refresh?: string } }>('/api/system/diagnostics', async (req, reply): Promise<SystemDiagnostics | void> => {
+  app.get<{ Querystring: { refresh?: string } }>('/api/system/diagnostics', { config: { minRole: 'admin' } }, async (req, reply): Promise<SystemDiagnostics | void> => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看运行诊断信息')) return;
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const [mediaTools, thumbsSm, thumbsLg, videoPreviews] = await Promise.all([
@@ -298,7 +291,7 @@ export function registerSystemRoutes(
     };
   });
 
-  app.post<{ Body: { targets?: ClearCacheTarget[] } }>('/api/system/clear-cache', async (req, reply): Promise<ClearCacheResult | void> => {
+  app.post<{ Body: { targets?: ClearCacheTarget[] } }>('/api/system/clear-cache', { config: { minRole: 'admin' } }, async (req, reply): Promise<ClearCacheResult | void> => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可清理运行缓存')) return;
     const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : ['thumbsLg', 'videoPreviews'];
     const targets = Array.from(
@@ -319,7 +312,27 @@ export function registerSystemRoutes(
     return { freedBytes, removedFiles, targets };
   });
 
-  app.get<{ Querystring: { path?: string } }>('/api/system/browse-dirs', async (req, reply): Promise<DirBrowseResponse> => {
+  app.get('/api/system/openapi.json', { config: { minRole: 'admin' } }, async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看 OpenAPI 接口契约')) return;
+    reply.header('Cache-Control', 'private, no-store');
+    return buildOpenApiDocument(app, cfg.version);
+  });
+
+  app.get<{ Querystring: { limit?: number; beforeId?: number; action?: string } }>(
+    '/api/system/audit-logs',
+    { config: { minRole: 'admin' }, schema: AUDIT_LOG_QUERY_SCHEMA },
+    async (req, reply) => {
+      if (!requireGlobalAdmin(req, reply, '仅全局管理员可查看安全审计日志')) return;
+      reply.header('Cache-Control', 'private, no-store');
+      return listAuditLogs(db, {
+        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        beforeId: req.query.beforeId ? Number(req.query.beforeId) : undefined,
+        action: req.query.action,
+      });
+    },
+  );
+
+  app.get<{ Querystring: { path?: string } }>('/api/system/browse-dirs', { config: { minRole: 'admin' } }, async (req, reply): Promise<DirBrowseResponse> => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可浏览宿主机目录')) return undefined as unknown as DirBrowseResponse;
     const quickRoots = getQuickRoots(cfg.allowedRoots);
     if (req.query.path !== undefined && typeof req.query.path !== 'string') {
@@ -327,16 +340,12 @@ export function registerSystemRoutes(
     }
     const rawPath = req.query.path?.trim();
     if (!rawPath) {
-      if (cfg.allowedRoots.length > 0) {
-        const first = quickRoots[0]?.path;
-        return first ? await listDirResponse(first, quickRoots, cfg.allowedRoots) : { currentPath: null, parentPath: null, quickRoots: [], entries: [] };
-      }
-      const home = os.homedir();
-      return await listDirResponse(isDirReadable(home) ? home : quickRoots[0]?.path ?? '/', quickRoots, cfg.allowedRoots);
+      const first = quickRoots[0]?.path;
+      return first ? await listDirResponse(first, quickRoots, cfg.allowedRoots) : { currentPath: null, parentPath: null, quickRoots: [], entries: [] };
     }
 
     const resolved = path.resolve(rawPath);
-    if (!isPathWithinAllowedRoots(resolved, cfg.allowedRoots)) {
+    if (!isPathWithinAllowedRoots(resolved, cfg.allowedRoots, true)) {
       return reply.code(403).send({ error: '该目录不在允许访问的根目录白名单内' }) as unknown as DirBrowseResponse;
     }
     if (!isDirReadable(resolved)) {
@@ -345,7 +354,7 @@ export function registerSystemRoutes(
     return await listDirResponse(resolved, quickRoots, cfg.allowedRoots);
   });
 
-  app.get('/api/system/events', (req, reply) => {
+  app.get('/api/system/events', { config: { minRole: 'viewer' } }, (req, reply) => {
     const allowed = getAllowedLibraryIds(req);
     const globalAdmin = isGlobalAdmin(req);
     const initial = scanner.getState();
@@ -415,6 +424,6 @@ async function listDirResponse(dirPath: string, quickRoots: DirBrowseEntry[], al
   }
   entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
   const parent = path.dirname(dirPath);
-  const canNavigateParent = parent !== dirPath && isPathWithinAllowedRoots(parent, allowedRoots);
+  const canNavigateParent = parent !== dirPath && isPathWithinAllowedRoots(parent, allowedRoots, true);
   return { currentPath: dirPath, parentPath: canNavigateParent ? parent : null, quickRoots, entries };
 }

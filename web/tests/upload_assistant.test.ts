@@ -142,7 +142,7 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
         location: { origin },
         addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb),
       },
-      URL, Response, crypto,
+      URL, Response, ReadableStream, crypto,
       caches: {
         keys: async () => [],
         open: async (name: string) => {
@@ -184,6 +184,8 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     put(prefix + first, 'one.jpg');
     put(prefix + second, 'two.jpg');
     put(prefix + expired, 'expired.jpg');
+    const hourOld = (Date.now() - 3700_000) + '-' + crypto.randomUUID();
+    put(prefix + hourOld, 'stale.jpg');
     put(SHARE_TARGET_CACHE_NAME, 'legacy.jpg');
     stores.get(prefix + second)!.delete('/1');
     const previous = Object.getOwnPropertyDescriptor(globalThis, 'caches');
@@ -195,6 +197,8 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     try {
       assert.deepEqual(await consumeSharedTargetFiles('failed'), []);
       assert.deepEqual(await consumeSharedTargetFiles(expired), []);
+      assert.deepEqual(await consumeSharedTargetFiles(hourOld), []);
+      assert.equal(stores.has(prefix + hourOld), false);
       assert.equal(stores.has(prefix + expired), false);
       assert.deepEqual(await consumeSharedTargetFiles(second), []);
       assert.equal(stores.has(prefix + second), false);
@@ -569,19 +573,99 @@ describe('Upload Assistant Core Utilities & PWA Share Target', () => {
     }
   });
 
-  it('guards ImportModal drop/paste effect stability and MobileSelectionBar overlay wiring', () => {
-    const importSrc = fs.readFileSync(new URL('../src/components/ImportModal.tsx', import.meta.url), 'utf8');
-    assert.equal(importSrc.includes('[pendingDrop, open, folderTrees.length, q]'), false);
-    assert.ok(importSrc.includes('[pendingDrop, open, folderTrees.length, addFiles, setError]'));
-    assert.equal(importSrc.includes('[open, tab, q, pendingDrop]'), false);
-    assert.ok(importSrc.includes('[open, tab, addFiles, pendingDrop]'));
+  it('guards ImportModal drop/paste effect stability and MobileSelectionBar overlay wiring', async (t) => {
+    const { setupAlbum, renderAlbum } = await import('./fixtures/album');
+    const { act, createElement: h } = await import('react');
+    await t.test('an in-flight drop survives queue changes and paste is subscribed exactly once', async (ctx) => {
+      const { root, mount, window, library, requests } = await setupAlbum(ctx);
+      const { CatalogProvider } = await import('../src/context/CatalogContext');
+      const { UploadQueueProvider, useUploadQueue } = await import('../src/context/UploadQueueContext');
+      const { ImportModal } = await import('../src/components/ImportModal');
+      const added = ctx.mock.method(window, 'addEventListener');
+      const removed = ctx.mock.method(window, 'removeEventListener');
+      let reads = 0;
+      let finish!: (file: File) => void;
+      const entry = {
+        name: 'Drop.jpg', isFile: true, isDirectory: false,
+        file(deliver: (file: File) => void) { reads++; finish = deliver; },
+      } as FileSystemFileEntry;
+      const initialDrop = [entry];
+      let queue!: ReturnType<typeof useUploadQueue>;
+      function Dialog() {
+        queue = useUploadQueue();
+        return h(ImportModal, {
+          open: true, isAdmin: false, folderTrees: [library], initialDrop,
+          onClose() {}, onImported() { assert.fail('selection must not import'); }, onOpenSetup() {},
+        });
+      }
+      const paste = () => {
+        const event = new Event('paste', { bubbles: true, cancelable: true });
+        const clip = new File(['paste'], 'Clip.png', { type: 'image/png' });
+        Object.defineProperty(event, 'clipboardData', { value: {
+          items: [{ kind: 'file', getAsFile: () => clip }],
+        } });
+        window.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      await act(async () => {
+        root.render(h(CatalogProvider, { children: h(UploadQueueProvider, { children: h(Dialog) }) }));
+      });
+      assert.equal(reads, 1);
+      assert.equal(paste(), false, 'paste must wait for the drop');
+      await act(async () => queue.setError('temporary'));
+      assert.equal(reads, 1, 'queue re-render must not read the same file handle again');
+      await act(async () => finish(new File(['drop'], 'Drop.jpg', { type: 'image/jpeg' })));
+      assert.match(mount.textContent!, /待传列表（1 项）/);
+      await act(async () => queue.setError('another update'));
+      await act(async () => { assert.equal(paste(), true); });
+      assert.deepEqual(queue.pendingFiles.map(file => file.name), ['Drop.jpg', 'Clip.png']);
+      assert.equal(added.mock.calls.filter(c => c.arguments[0] === 'paste').length, 1);
+      assert.equal(removed.mock.calls.filter(c => c.arguments[0] === 'paste').length, 0);
+      await act(async () => root.render(null));
+      assert.equal(removed.mock.calls.filter(c => c.arguments[0] === 'paste').length, 1);
+      assert.equal(paste(), false);
+      assert.deepEqual(requests, []);
+    });
 
-    const mobileBarSrc = fs.readFileSync(new URL('../src/components/MobileSelectionBar.tsx', import.meta.url), 'utf8');
-    assert.ok(mobileBarSrc.includes('ov.mobileSelectionSheet'));
-    assert.ok(mobileBarSrc.includes('ov.setMobileSelectionSheet'));
-    const overlaySrc = fs.readFileSync(new URL('../src/context/OverlayContext.tsx', import.meta.url), 'utf8');
-    assert.ok(overlaySrc.includes('mobileSelectionSheet !== null'));
-    assert.ok(overlaySrc.includes('clearAllUploadReceipts()'));
-    assert.ok(overlaySrc.includes('clearSharedTargetCache()'));
+    await t.test('browser back closes the sheet, logout clears receipts and handoffs only after success', async (ctx) => {
+      const { click, define, window, api } = await renderAlbum(ctx);
+      await click('选择 photo-77.jpg');
+      await click('更多', document.querySelector('[aria-label="移动端批量操作栏"]')!);
+      assert.ok(document.querySelector('[aria-label="批量操作面板"]'));
+      assert.equal(history.state.overlayOpen, true);
+      await act(async () => {
+        const popped = new Promise<void>((resolve) => window.addEventListener('popstate', () => resolve(), { once: true }));
+        history.back();
+        await popped;
+      });
+      assert.equal(history.state.overlayOpen, false);
+      assert.equal(document.querySelector('[aria-label="批量操作面板"]'), null);
+      const receipt = 'lumina.upload.v2.synthetic';
+      for (const store of [localStorage, sessionStorage]) {
+        store.setItem(receipt, 'test');
+        store.setItem('unrelated', 'keep');
+      }
+      const handoff = SHARE_TARGET_CACHE_NAME + '-1712345678901-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+      const deleted: string[] = [];
+      define('caches', {
+        keys: async () => [handoff, 'unrelated'],
+        delete: async (name: string) => { deleted.push(name); return true; },
+      });
+      let attempts = 0;
+      ctx.mock.method(api, 'logoutAdmin', async () => {
+        if (++attempts === 1) throw new Error('退出登录失败');
+        return { status: { authRequired: true, authenticated: false } };
+      });
+      await click('退出当前账号');
+      assert.deepEqual(deleted, []);
+      for (const store of [localStorage, sessionStorage]) assert.equal(store.getItem(receipt), 'test');
+      await click('退出当前账号');
+      assert.equal(attempts, 2);
+      assert.deepEqual(deleted, [SHARE_TARGET_CACHE_NAME, handoff]);
+      for (const store of [localStorage, sessionStorage]) {
+        assert.equal(store.getItem(receipt), null);
+        assert.equal(store.getItem('unrelated'), 'keep');
+      }
+    });
   });
 });

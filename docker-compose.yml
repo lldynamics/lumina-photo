@@ -24,7 +24,9 @@ services:
       LUMINA_ALLOWED_ROOTS: "/photos"
       # NAS 独立回收目录（推荐挂载与照片库同一存储卷的独立目录如 /trash，或使用点目录 /photos/.lumina-trash）
       LUMINA_TRASH_DIR: "/photos/.lumina-trash"
-      # 先按 README 的 NAS 步骤准备三个变量和两个 PEM 文件。
+      # 默认永久保留。仅当确定要永久删除到期的已核验回收文件时才设置天数。
+      # LUMINA_TRASH_RETENTION_DAYS: "90"
+      # 先按 docs/nas.md 准备三个变量和两个 PEM 文件。
       LUMINA_PUBLIC_ORIGIN: "${LUMINA_PUBLIC_ORIGIN:?请设置证书覆盖的 HTTPS 访问地址，含端口}"
       LUMINA_TLS_CERT: "/app/certs/fullchain.pem"
       LUMINA_TLS_KEY: "/app/certs/private-key.pem"
@@ -37,6 +39,11 @@ services:
       # NAS 定时自动元数据备份（间隔小时数，0 关闭；自动轮转仅清理自动备份，不影响手动备份）
       # LUMINA_AUTO_BACKUP_INTERVAL_HOURS: "24"
       # LUMINA_AUTO_BACKUP_KEEP: "7"
+      # Pass through only when configured so private file pairing still works.
+      LUMINA_TRANSFER_ENDPOINT:
+      LUMINA_TRANSFER_PAIRING_KEY:
+      LUMINA_AUTO_SNAPSHOT_INTERVAL_HOURS: "${LUMINA_AUTO_SNAPSHOT_INTERVAL_HOURS:-0}"
+      LUMINA_AUTO_SNAPSHOT_KEEP: "${LUMINA_AUTO_SNAPSHOT_KEEP:-5}"
       # 视频硬件转码：auto（默认自动检测 VA-API / QSV / NVENC）| vaapi | qsv | nvenc | off
       LUMINA_VIDEO_HWACCEL: "auto"
       # LUMINA_VAAPI_DEVICE: "/dev/dri/renderD128"
@@ -74,3 +81,49 @@ services:
     # group_add:
     #   - "render"
     #   - "video"
+
+  # 可选：iPhone 独立上传接收器 sidecar（使用 `docker compose --profile backup up -d` 启动）
+  # 主存储 (/transfer-primary) 与独立备份 (/transfer-backup) 必须挂载自不同物理文件系统，
+  # 本文件仅接收。原有自动入库部署升级时必须同时加载 docker-compose.ingest.yml。
+  lumina-transfer:
+    profiles: ["backup"]
+    build:
+      context: .
+      dockerfile: Dockerfile.transfer
+    image: lumina-transfer:latest
+    container_name: lumina-transfer
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "127.0.0.1:18370:18370"
+    environment:
+      LUMINA_TRANSFER_HOST: "0.0.0.0"
+      LUMINA_TRANSFER_PORT: "18370"
+      # Compose interpolates variables before selecting profiles. The receiver
+      # rejects a missing/short token before opening storage or listening.
+      LUMINA_TRANSFER_TOKEN: "${LUMINA_TRANSFER_TOKEN:-}"
+      LUMINA_TRANSFER_INBOX: "/transfer-primary"
+      LUMINA_TRANSFER_BACKUP: "/transfer-backup"
+      # Fail closed if an automatic target was supplied without the shared mount.
+      LUMINA_TRANSFER_EXPORT_EXPECTED: "${LUMINA_TRANSFER_EXPORT_HOST_DIR:+1}"
+      LUMINA_TRANSFER_TARGET_ID: "${LUMINA_TRANSFER_TARGET_ID:-}"
+      LUMINA_TRANSFER_PAIRING_KEY: "${LUMINA_TRANSFER_PAIRING_KEY:-}"
+    volumes:
+      - type: bind
+        source: "${LUMINA_TRANSFER_PRIMARY_DIR:-./transfer-primary}"
+        target: /transfer-primary
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${LUMINA_TRANSFER_BACKUP_DIR:-./transfer-backup}"
+        target: /transfer-backup
+        bind:
+          create_host_path: false

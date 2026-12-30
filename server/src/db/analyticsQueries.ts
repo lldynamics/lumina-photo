@@ -17,6 +17,10 @@ import { buildAllowedLibraryCondition, buildScopedMediaFilter, buildWhereClause,
 type StorageSummarySnapshot = Omit<StorageBreakdownResponse, 'largestItems'>;
 const storageSummaryCache = new WeakMap<DatabaseSync, { rev: string; byScope: Map<string, StorageSummarySnapshot> }>();
 const locationsSummaryCache = new WeakMap<DatabaseSync, { rev: string; byScope: Map<string, LocationsSummaryResponse> }>();
+const readViewportClustersCache = catalogSummaryCache<{ points: GpsPointCluster[]; totalInView: number; cellDeg: number }>(
+  ['media', 'privacy'],
+  32,
+);
 
 function getCoverMtimeMap(db: DatabaseSync, coverIds: Array<number | null>): Map<number, number> {
   const uniqueIds = Array.from(new Set(coverIds.filter((id): id is number => id !== null && id > 0)));
@@ -140,55 +144,63 @@ export function getViewportLocationClusters(
   const scope = buildScopedMediaFilter(db, '', opts.allowedLibraryIds);
   const lngCond = minLng <= maxLng ? 'gps_lng >= ? AND gps_lng <= ?' : '(gps_lng >= ? OR gps_lng <= ?)';
   const boundsParams = [minLat, maxLat, minLng, maxLng];
+  const scopeKey = JSON.stringify([minLat, maxLat, minLng, maxLng, cellDeg, scope.andSql, scope.params]);
 
-  const rows = db
-    .prepare(
-      `SELECT CAST(FLOOR(gps_lat / ?) AS INTEGER) AS lat_idx,
-              CAST(FLOOR(gps_lng / ?) AS INTEGER) AS lng_idx,
-              AVG(gps_lat) AS avg_lat, AVG(gps_lng) AS avg_lng,
-              MIN(gps_lat) AS min_lat, MAX(gps_lat) AS max_lat,
-              COALESCE(MIN(gps_lng) FILTER (WHERE gps_lng >= ?), MIN(gps_lng)) AS min_lng,
-              COALESCE(MAX(gps_lng) FILTER (WHERE gps_lng <= ?), MAX(gps_lng)) AS max_lng,
-              COUNT(*) AS cnt, MAX(location_name) AS loc_name, MAX(id) AS cover_id
-       FROM media
-       WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
-         AND gps_lat >= ? AND gps_lat <= ? AND ${lngCond} ${scope.andSql}
-       GROUP BY lat_idx, lng_idx
-       ORDER BY cnt DESC
-       LIMIT 250`,
-    )
-    .all(cellDeg, cellDeg, minLng, maxLng, ...boundsParams, ...scope.params) as Array<Record<string, unknown>>;
+  const cached = readViewportClustersCache(db, scopeKey, () => {
+    const rows = db
+      .prepare(
+        `SELECT CAST(FLOOR(gps_lat / ?) AS INTEGER) AS lat_idx,
+                CAST(FLOOR(gps_lng / ?) AS INTEGER) AS lng_idx,
+                AVG(gps_lat) AS avg_lat, AVG(gps_lng) AS avg_lng,
+                MIN(gps_lat) AS min_lat, MAX(gps_lat) AS max_lat,
+                COALESCE(MIN(gps_lng) FILTER (WHERE gps_lng >= ?), MIN(gps_lng)) AS min_lng,
+                COALESCE(MAX(gps_lng) FILTER (WHERE gps_lng <= ?), MAX(gps_lng)) AS max_lng,
+                COUNT(*) AS cnt, MAX(location_name) AS loc_name, MAX(id) AS cover_id
+         FROM media
+         WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
+           AND gps_lat >= ? AND gps_lat <= ? AND ${lngCond} ${scope.andSql}
+         GROUP BY lat_idx, lng_idx
+         ORDER BY cnt DESC
+         LIMIT 250`,
+      )
+      .all(cellDeg, cellDeg, minLng, maxLng, ...boundsParams, ...scope.params) as Array<Record<string, unknown>>;
 
-  const optId = (v: unknown) => (v === null ? null : toNumber(v));
-  const mtimeMap = getCoverMtimeMap(db, rows.map((r) => optId(r.cover_id)));
-  const points: GpsPointCluster[] = rows.map((r) => {
-    const coverId = optId(r.cover_id);
-    return {
-      key: `${cellDeg}:${r.lat_idx},${r.lng_idx}`,
-      bounds: clusterBounds(r),
-      lat: Number(r.avg_lat),
-      lng: Number(r.avg_lng),
-      count: toNumber(r.cnt),
-      locationName: r.loc_name === null ? null : String(r.loc_name),
-      coverMediaId: coverId,
-      coverMtimeMs: coverId !== null ? mtimeMap.get(coverId) : undefined,
-    };
+    const optId = (v: unknown) => (v === null ? null : toNumber(v));
+    const mtimeMap = getCoverMtimeMap(db, rows.map((r) => optId(r.cover_id)));
+    const points: GpsPointCluster[] = rows.map((r) => {
+      const coverId = optId(r.cover_id);
+      return {
+        key: `${cellDeg}:${r.lat_idx},${r.lng_idx}`,
+        bounds: clusterBounds(r),
+        lat: Number(r.avg_lat),
+        lng: Number(r.avg_lng),
+        count: toNumber(r.cnt),
+        locationName: r.loc_name === null ? null : String(r.loc_name),
+        coverMediaId: coverId,
+        coverMtimeMs: coverId !== null ? mtimeMap.get(coverId) : undefined,
+      };
+    });
+    const totalInView =
+      points.length < 250
+        ? points.reduce((sum, p) => sum + p.count, 0)
+        : toNumber(
+            (
+              db
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM media
+                   WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
+                     AND gps_lat >= ? AND gps_lat <= ? AND ${lngCond} ${scope.andSql}`,
+                )
+                .get(...boundsParams, ...scope.params) as { cnt: number | bigint }
+            ).cnt,
+          );
+    return { points, totalInView, cellDeg };
   });
-  const totalInView =
-    points.length < 250
-      ? points.reduce((sum, p) => sum + p.count, 0)
-      : toNumber(
-          (
-            db
-              .prepare(
-                `SELECT COUNT(*) AS cnt FROM media
-                 WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL
-                   AND gps_lat >= ? AND gps_lat <= ? AND ${lngCond} ${scope.andSql}`,
-              )
-              .get(...boundsParams, ...scope.params) as { cnt: number | bigint }
-          ).cnt,
-        );
-  return { points, totalInView, cellDeg };
+  return {
+    points: cached.points.map((p) => ({ ...p, bounds: { ...p.bounds } })),
+    totalInView: cached.totalInView,
+    cellDeg: cached.cellDeg,
+  };
 }
 
 export function getStorageBreakdown(
@@ -360,6 +372,7 @@ export function getLibraryStats(
   const trashScope = buildScopedMediaFilter(db, '', allowedLibraryIds, { kind: 'locked_only', unlockedKeys });
   const visible = buildAllPhotosVisibilitySql(db, '');
   const scopeKey = JSON.stringify([activeScope.andSql, activeScope.params, trashScope.andSql, trashScope.params, visible]);
+  const activeWhere = Array.isArray(allowedLibraryIds) ? 'deleted_at IS NULL' : '+deleted_at IS NULL';
   const result = readStats(db, scopeKey, () => {
     const activeRow = db
       .prepare(
@@ -368,7 +381,7 @@ export function getLibraryStats(
                 COUNT(CASE WHEN media_type = 'video' THEN 1 END) AS video_count, COUNT(CASE WHEN is_favorite = 1 THEN 1 END) AS favorite_count,
                 COUNT(CASE WHEN is_organized = 0 THEN 1 END) AS inbox_count,
                 COALESCE(SUM(file_size + COALESCE(live_photo_size, 0)), 0) AS total_bytes
-         FROM media WHERE deleted_at IS NULL ${activeScope.andSql}`,
+         FROM media WHERE ${activeWhere} ${activeScope.andSql}`,
       )
       .get(...visible.params, ...activeScope.params) as Record<string, unknown>;
     const trashRow = db

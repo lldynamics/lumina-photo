@@ -103,7 +103,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           clamp(8px + env(safe-area-inset-top), ${y}px, 100dvh - 100% - 8px - env(safe-area-inset-bottom))
         )`,
       }}
-      className="fixed top-0 left-0 z-50 min-w-52 max-w-68 max-h-[calc(100dvh-1rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto overscroll-contain py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border border-zinc-200/90 dark:border-zinc-700/80 shadow-2xl text-xs select-none"
+      className="fixed top-0 left-0 z-50 min-w-52 max-w-68 max-h-[calc(100dvh-1rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto overscroll-contain py-1.5 rounded-2xl bg-[var(--lumina-surface)]/95 backdrop-blur-xl border border-[var(--lumina-border)] shadow-2xl text-xs select-none"
     >
       {header && (
         <div className="px-3 py-1.5 text-[11px] font-medium text-zinc-400 truncate border-b border-zinc-100 dark:border-zinc-800 mb-1">

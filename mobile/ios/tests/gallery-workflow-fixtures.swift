@@ -1,7 +1,56 @@
 import Foundation
+import SQLite3
 
 enum GalleryWorkflowFixtures {
+    private static func viewerSwipes() {
+        let down = CGSize(width: 3, height: 120), up = CGSize(width: 4, height: -105)
+        let across = CGSize(width: -210, height: 128)
+        func swipe(_ start: CGSize, blocked: Bool = false, native: Bool = false, preview: Bool = false) -> ViewerSwipe {
+            var drag = ViewerSwipe()
+            drag.update(start, item: "first", blocked: blocked, nativeDismiss: native, previewOnly: preview)
+            return drag
+        }
+        func finish(_ drag: ViewerSwipe, _ end: CGSize, prediction: CGSize? = nil,
+                    item: String = "first", blocked: Bool = false) -> ViewerSwipe.Action? {
+            drag.finish(end, predicted: prediction ?? end, item: item, blocked: blocked)
+        }
+        var paging = swipe(CGSize(width: -17, height: 5))
+        precondition(finish(paging, across) == nil)
+        let reverse = CGSize(width: 210, height: 128)
+        let small = CGSize(width: -30, height: 5)
+        precondition(finish(swipe(reverse), reverse) == nil && finish(paging, reverse) == nil)
+        precondition(finish(paging, across, item: "second") == nil && finish(paging, across, blocked: true) == nil)
+        precondition(finish(swipe(CGSize(width: -15, height: 15)), down) == nil)
+        paging.update(across, item: "first", blocked: false, nativeDismiss: false, previewOnly: false)
+        precondition(finish(paging, small, prediction: across) == nil && finish(paging, small, prediction: reverse) == nil)
+        precondition(finish(paging, CGSize(width: -191, height: 4)) == nil)
+        paging.update(down, item: "first", blocked: false, nativeDismiss: false, previewOnly: false)
+        precondition(paging.offset == .zero && finish(paging, down) == nil && finish(paging, up) == nil)
+        let dismiss = swipe(down), details = swipe(up)
+        precondition(dismiss.offset.height == 120 && finish(dismiss, down) == .dismiss)
+        precondition(details.readyForDetails && finish(details, up) == .details)
+        let threshold = CGSize(width: 0, height: -75)
+        precondition(!swipe(threshold).readyForDetails && finish(details, threshold) == nil)
+        precondition(finish(dismiss, across) == nil && finish(dismiss, up) == nil && finish(details, down) == nil)
+        precondition(finish(details, CGSize(width: 60, height: -90)) == nil)
+        let short = CGSize(width: 4, height: 45)
+        precondition(finish(dismiss, short) == nil)
+        precondition(finish(dismiss, short, prediction: CGSize(width: 15, height: 222)) == .dismiss)
+        precondition(finish(dismiss, short, prediction: CGSize(width: 260, height: 222)) == nil)
+        precondition(finish(swipe(down, native: true), down) == nil && finish(swipe(up, native: true), up) == .details)
+        precondition(finish(swipe(up, preview: true), up) == nil && finish(swipe(down, preview: true), down) == .dismiss)
+        precondition(finish(swipe(down, blocked: true), down) == nil && finish(details, up, blocked: true) == nil)
+        precondition(finish(dismiss, down, item: "second") == nil && finish(ViewerSwipe(), down) == nil)
+        var interrupted = dismiss
+        interrupted.interrupt()
+        interrupted.update(down, item: "first", blocked: false, nativeDismiss: false, previewOnly: false)
+        precondition(interrupted.offset == .zero && finish(interrupted, down) == nil)
+        print("PASS viewer swipes: paging, drift, flick, direction reversal, zoom/live interruption and read-only preview")
+    }
+
     static func run() async throws {
+        viewerSwipes()
+        try receiptRecovery()
         let calendar = WallDate.calendar
         let first = calendar.date(from: DateComponents(year: 2025, month: 3, day: 1))!
         func photo(_ id: String, age: Int = 0, video: Bool = false) -> GalleryItem {
@@ -53,6 +102,31 @@ enum GalleryWorkflowFixtures {
         precondition(mixedDay.mapTarget(source: .all) == .phone(31.1,121.4) && mixedDay.mapTarget(source: .nas) == .nas(1))
         precondition(mixedDay.mapTarget(source: .phone) == .phone(31.1,121.4))
         let lost = GalleryItem(local: nil, remote: remote(2, missing: true))
+        guard case .available(let found) = OriginalCheck.resolve(lost.remote!, found: remote(2)),
+              case .missing = OriginalCheck.resolve(lost.remote!, found: lost.remote),
+              case .notVisible = OriginalCheck.resolve(lost.remote!, found: nil),
+              case .changed = OriginalCheck.resolve(lost.remote!, found: remote(3))
+        else { preconditionFailure("missing, restored, invisible and changed items need distinct outcomes") }
+        precondition(found.id == 2 && !lost.remote!.acceptsVerification(found))
+        var before = remote(2, missing: true), replacement = found
+        before.wallDay = "2025-03-01"
+        before.wallOrder = "taken"
+        before.wallTime = 1234
+        guard case .available(let restored) = OriginalCheck.resolve(before, found: replacement),
+              restored.wallDay == before.wallDay, restored.wallOrder == before.wallOrder,
+              restored.wallTime == before.wallTime else { preconditionFailure("lost wall position") }
+        before.sourceVersion = "first"
+        replacement.sourceVersion = "replacement"
+        guard case .changed = OriginalCheck.resolve(before, found: replacement) else { preconditionFailure("scan changed") }
+        replacement.sourceVersion = "first"
+        before.libraryId = 7
+        replacement.libraryId = 8
+        guard case .changed = OriginalCheck.resolve(before, found: replacement) else { preconditionFailure("library changed") }
+        replacement.deletedAt = "now"
+        guard case .notVisible = OriginalCheck.resolve(before, found: replacement) else { preconditionFailure("deleted row") }
+        let unhashed = RemotePhoto(id: 2, filename: "2.heic", mediaType: "photo", takenAtTs: 1000, fileSize: 24,
+            mtimeMs: 20, hasLivePhoto: false, isFavorite: true, durationMs: nil, locationName: nil, contentKey: nil, isMissing: false)
+        guard case .unverified = OriginalCheck.resolve(lost.remote!, found: unhashed) else { preconditionFailure("no proof") }
         let clip = LocalPhoto(id: "short", date: first, modified: 1, video: true, live: false, duration: 63.9, favorite: false)
         precondition(GalleryItem(local: clip).wallDuration == "1:03")
         precondition(GalleryItem(local: clip).wallMediaLabel == "视频 1 分 3 秒" && a.wallMediaLabel == "照片")
@@ -157,6 +231,154 @@ enum GalleryWorkflowFixtures {
         print("Wall filters, backup dimensions, day boundaries, keyboard rows, mixed selection, query recovery and layout passed")
         try renewal()
         try await studio([a, b, nas], movie: photo("clip", video: true))
+    }
+
+    private static func receiptRecovery() throws {
+        let folder = URL.temporaryDirectory.appending(path: "gallery-receipts-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appending(path: "queue.sqlite")
+        let db = TransferStore(url: url)
+        let scope = "receiver-a"
+        let part = AssetPart(sha256: String(repeating: "a", count: 64), bytes: 12, role: "photo", filename: "a.jpg")
+        let date = Date(timeIntervalSince1970: 900)
+        func write(_ id: String) throws {
+            let receipt = Receipt(id: id, label: "fixture", parts: [part], totalBytes: 12, reused: false, fromLocalCache: false,
+                cleanupAllowedByAsset: true, backupVerified: true, serverEligible: true, syntheticOnly: false, ingestStatus: "imported",
+                receiptId: "fixture", isVideo: false, scope: scope)
+            let record = CachedSyncRecord(modificationTime: 1, albumPaths: [], favorite: false, syncedAt: date, receipt: receipt)
+            try db.finish(id, endpoint: "fixture", record: record)
+        }
+        let ids = ["0001", "0002", "0512", "0513", "0514"]
+        for id in ids.dropLast() { try write(id) }
+        let offsets = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
+        func read(_ store: TransferStore, history: [LocalPhoto] = [], modified: Double = 1,
+                  source: GalleryReceipts.Source? = nil) -> (Bool, [LocalPhoto]) {
+            var items = ids.map { LocalPhoto(id: $0, date: date, modified: modified, video: false, live: false, duration: 0, favorite: false) }
+            var keys = [String: LocalFingerprint]()
+            let ok = GalleryReceipts.read(scope: source ?? .receiver(scope), transfers: store,
+                                          photos: &items, offsets: offsets, keys: &keys) { id in
+                history.first { $0.id == id }
+            }
+            return (ok, items)
+        }
+        let (initial, old) = read(db)
+        precondition(initial && old.prefix(4).allSatisfy(\.backed) && !old[4].uploaded)
+        var photos = old, keys = [String: LocalFingerprint]()
+        var changes = TransferGalleryChanges()
+        func patch(_ source: GalleryReceipts.Source) -> Bool {
+            guard let updated = GalleryReceipts.applying(changes, scope: source, transfers: db,
+                                                          photos: photos, offsets: offsets, keys: keys) else { return false }
+            photos = updated.photos
+            keys = updated.keys
+            return true
+        }
+        guard var replaced = try db.cached("0002", scope: scope) else { throw QueueStorageError.unavailable }
+        replaced.receipt.ingestStatus = "failed"
+        replaced.receipt.backupVerified = false
+        try db.updateRecord(replaced)
+        changes.record("0002", scope: scope)
+        var other = TransferGalleryChanges()
+        other.record("inaccessible", scope: scope)
+        changes.merge(other)
+        precondition(!patch(.receiver("another")) && !patch(.unresolved) && photos[1].backed && keys.isEmpty)
+        precondition(patch(.receiver(scope)) && !photos[1].backed && !photos[1].uploaded && photos[1].ingestFailed)
+        precondition(photos[0].backed && photos[2].backed && photos[3].backed && !photos[4].uploaded)
+        precondition(Set(keys.keys) == ["0002"] && changes.receiptIDs.count == 2)
+        try write("0002")
+        changes.record("0514", scope: scope)
+        precondition(!patch(.receiver(scope)) && photos[1].ingestFailed) // no partial changes on missing row
+        changes = .init()
+        changes.record("0002", scope: scope)
+        replaced.modificationTime = 2
+        try db.updateRecord(replaced)
+        precondition(!patch(.receiver(scope)) && photos[1].ingestFailed)
+        try write("0002")
+        precondition(patch(.receiver(scope)) && photos[1].backed && !photos[1].ingestFailed)
+        other.record("another", scope: "other-target")
+        changes.merge(other)
+        precondition(changes.reloadReceipts && changes.receiptIDs.isEmpty && !patch(.receiver(scope)))
+        changes = .init()
+        for i in 0..<TransferGalleryChanges.incrementalLimit { changes.record(String(i), scope: scope) }
+        precondition(!changes.reloadReceipts)
+        changes.record("overflow", scope: scope)
+        precondition(changes.reloadReceipts && changes.receiptIDs.isEmpty)
+        print("Gallery patches: same-count replacement, invisible ID, mixed scopes, missing row, edit and bounded fallback passed")
+        let endpoint = "https://receiver.invalid"
+        func source(_ saved: String, _ server: String?, _ target: String?) -> GalleryReceipts.Source {
+            .init(endpoint: saved, queueEndpoint: endpoint, serverId: server, targetId: target)
+        }
+        let expected = TransferScope(endpoint: endpoint, serverId: "a", targetId: "b")
+        precondition(source(endpoint, "a", "b") == .receiver(expected.key))
+        precondition(source("https://other.invalid", "a", "b") == .unresolved)
+        precondition(source(endpoint, "a", nil) == .unresolved)
+        let (paired, unknown) = read(db, history: old, source: source(endpoint, nil, nil))
+        precondition(!paired && unknown.allSatisfy {
+            $0.receiptIssue == .receiver && !$0.backed && !$0.uploaded && $0.historicalReceipt == nil &&
+            !BackupFilter.new.allows(GalleryItem(local: $0), failedIDs: [], running: [])
+        })
+        let (unpaired, local) = read(db, history: old, source: source("", "a", "b"))
+        precondition(unpaired && local.allSatisfy { LibrarySignal.resolve(GalleryItem(local: $0)) == .phone })
+        var handle: OpaquePointer?
+        guard sqlite3_open(url.path, &handle) == SQLITE_OK else { throw QueueStorageError.unavailable }
+        defer { sqlite3_close(handle) }
+        let damage = """
+            UPDATE records SET payload=payload || char(0) || 'garbage' WHERE asset='0002';
+            UPDATE records SET payload=json_set(payload,'$.receipt.totalBytes',999) WHERE asset='0512';
+            """
+        guard sqlite3_exec(handle, damage, nil, nil, nil) == SQLITE_OK else { throw QueueStorageError.unavailable }
+        let (intact, damaged) = read(db, history: old)
+        guard !intact, damaged[0].backed, damaged[3].backed,
+              damaged[1...2].allSatisfy({ $0.receiptUnavailable && !$0.backed && $0.historicalReceipt == .verified }) else {
+            print("FAIL truncated or inconsistent backup receipt was trusted")
+            exit(1)
+        }
+        for id in ["0002", "0512"] {
+            let hit = try? db.cached(id, scope: scope)
+            precondition(hit == nil)
+            try write(id)
+        }
+        // Damage the last payload on the first page, and put a valid receipt
+        // under the wrong asset key. Neither must hide the next page.
+        let sql = """
+            WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM n WHERE i<511)
+            INSERT INTO records(scope,asset,payload)
+            SELECT scope,printf('%04d',i),json_set(payload,'$.receipt.id',printf('%04d',i))
+            FROM n,records WHERE asset='0001';
+            UPDATE records SET payload='broken' WHERE asset='0512';
+            UPDATE records SET payload=(SELECT payload FROM records WHERE asset='0001') WHERE asset='0002';
+            """
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw QueueStorageError.unavailable }
+        for id in ["0002", "0512"] {
+            changes = .init()
+            changes.record(id, scope: scope)
+            precondition(!patch(.receiver(scope)))
+        }
+        let (complete, partial) = read(db, history: old)
+        precondition(!complete && partial[0].backed && partial[3].backed && !partial[4].receiptUnavailable)
+        for entry in [partial[1], partial[2]] {
+            precondition(entry.receiptUnavailable && entry.historicalReceipt == .verified && entry.checkedAt == date)
+            precondition(!entry.uploaded && !entry.backed && entry.identity == nil)
+            let row = GalleryItem(local: entry)
+            precondition(LibrarySignal.resolve(row) == .receiptUnavailable && LibrarySignal.resolve(row, queue: .active) == .sending)
+            precondition(!BackupFilter.new.allows(row, failedIDs: [], running: []) && !BackupFilter.verified.allows(row, failedIDs: [], running: []))
+            for status in [true, false] {
+                var conditions = SearchConditions()
+                conditions.backup = status
+                precondition(!conditions.includes(entry, nil, membership: nil))
+            }
+            precondition(PhotoAvailability(row, queue: nil, saved: false).backup == "暂时无法确认")
+        }
+        let unavailable = TransferStore(url: folder.appending(path: "absent/queue.sqlite"))
+        let (readable, failed) = read(unavailable, history: partial)
+        precondition(!readable && failed.allSatisfy(\.receiptUnavailable) && failed[2].historicalReceipt == .verified)
+        let (_, edited) = read(unavailable, history: old, modified: 2)
+        precondition(edited.allSatisfy { $0.checkedAt == nil && $0.historicalReceipt == nil })
+        try write("0512")
+        try write("0002")
+        let (recovered, fresh) = read(db, history: failed)
+        precondition(recovered && fresh.prefix(4).allSatisfy(\.backed) && !fresh.contains(where: \.receiptUnavailable))
+        print("Gallery receipts: unresolved receiver, unpaired, damaged page boundary, wrong asset, history, I/O failure and retry passed")
     }
 
     private static func renewal() throws {
@@ -435,6 +657,31 @@ enum GalleryWorkflowFixtures {
         try await next.erase(collision)
         let check = try await next.visibleList(nil).items
         precondition(check.count == duplicates.count && check.allSatisfy(\.deviceOnly))
+        // LAN/WAN dual-origin failover: LAN preferred, WAN fallback, canonical scope & origin preserved across renewal.
+        let wanURL = URL(string: "https://photos.example.com")!
+        let lanURL = URL(string: "https://192.168.1.50:8443")!
+        let acc = NASAccount(id: 1, username: "alice", displayName: "Alice", role: "admin", allowedLibraryIds: nil)
+        let baseSession = GallerySession(origin: wanURL, displayName: "Alice", cookie: "lumina_admin_session=abc",
+                                         proof: "p1", expires: Date().addingTimeInterval(3600), scope: UUID(),
+                                         username: "alice", role: "admin", account: acc)
+        var book = NASProfiles(sessions: [baseSession], selected: baseSession.scope)
+        let withAlt = try book.updateAlternateOrigin(lanURL, for: baseSession.scope)
+        precondition(withAlt.scope == baseSession.scope && withAlt.origin == wanURL)
+        precondition(withAlt.preferredOrigins == [lanURL, wanURL])
+        let chosenLAN = await GalleryAPI.pickPreferredOrigin(candidates: withAlt.preferredOrigins) { $0 == lanURL }
+        precondition(chosenLAN == lanURL)
+        let chosenWAN = await GalleryAPI.pickPreferredOrigin(candidates: withAlt.preferredOrigins) { $0 == wanURL }
+        precondition(chosenWAN == wanURL)
+        let activeLAN = book.setActiveOrigin(lanURL, for: baseSession.scope)!
+        precondition(activeLAN.effectiveOrigin == lanURL && activeLAN.isUsingAlternateOrigin)
+        let lanReq = try activeLAN.request("auth/status")
+        precondition(lanReq.url?.host == "192.168.1.50" && activeLAN.origin == wanURL)
+        // Renewal preserves alternateOrigin and activeOrigin without changing scope.
+        let renewedSource = GallerySession(origin: wanURL, displayName: "Alice", cookie: "lumina_admin_session=xyz",
+                                           proof: "p2", expires: Date().addingTimeInterval(7200), scope: UUID(),
+                                           username: "alice", role: "admin", account: acc)
+        let renewed = try book.renew(activeLAN, confirmed: acc, fresh: renewedSource)
+        precondition(renewed.scope == baseSession.scope && renewed.alternateOrigin == lanURL && renewed.activeOrigin == lanURL)
         print("Draft recovery: unreadable legacy record preserved, remaining local drafts and same-ID music migrated")
         print("Recent activity, scope isolation, movie reopen, cover, music, missing assets, atomic replacement and deletion passed")
     }

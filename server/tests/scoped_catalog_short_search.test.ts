@@ -172,7 +172,7 @@ test('old FTS data stays searchable during resumable backfill, with the same sho
       .run('vault', 'fixture-lock', date);
     syncMediaFtsBatch(db, Array.from({ length: 520 }, (_, index) => index + 1));
   });
-  db.exec('DROP TRIGGER lumina_remove_short_search; DROP TABLE media_fts_short; DROP TABLE media_fts_short_state');
+  db.exec('DROP TRIGGER lumina_remove_short_search; DROP TABLE media_fts_short; DROP TABLE media_fts_short_state; PRAGMA user_version = 0');
   initSchema(db);
   assert(!shortSearchReady(db));
 
@@ -666,6 +666,7 @@ test('startup seeks pending GPS rows after migration and preserves manual locati
     UPDATE media SET deleted_at='removed' WHERE id=5;
     INSERT OR REPLACE INTO app_settings (key,value,updated_at) VALUES ('offline_geocode_cursor','1','now');
     DROP INDEX IF EXISTS idx_media_pending_geocode;
+    PRAGMA user_version = 0;
   `);
   const prepare = db.prepare.bind(db);
   let probes = 0;

@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -10,7 +11,8 @@ import { isCaseInsensitiveDirectory } from './folderPrivacy.js';
 
 // BSD device numbers are recycled on eject. A newly attached disk gets a new
 // devfs node even when both its BSD name and the filesystem's root inode are reused.
-const macDevices = new Map<bigint, { path: string; inode: bigint; volume: string }>();
+type MacDevice = { path: string; inode: bigint; volume: string };
+const macDevices = new Map<bigint, MacDevice>();
 const NONBLOCK_SOFT_TTL_MS = 1500;
 const NONBLOCK_HARD_TTL_MS = 10_000;
 const macNonBlockDevices = new Map<
@@ -105,7 +107,7 @@ function macVolume(root: string, device: bigint): string {
   try {
     info = execFileSync('/usr/sbin/diskutil', ['info', '-plist', target.node],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
-  } catch { /* A device without a UUID can still be identified for this attachment. */ }
+  } catch { /* A device without a UUID can still be identified for this attachment. */ debugFallback('libraryRoots.readVolumeIdentity'); }
   return rememberMacVolume(device, target, info);
 }
 
@@ -219,7 +221,7 @@ function refreshLinuxNonBlockAsync(root: string, device: bigint, expectedMount: 
     } catch {
       invalidate();
     } finally {
-      await handle?.close().catch(() => {});
+      await handle?.close().catch(() => debugFallback('libraryRoots.closeDevice'));
       linuxRefreshInFlight.delete(device);
     }
   })();
@@ -293,6 +295,29 @@ export function rootIdentity(root: string): string | null {
 export function rootAvailable(root: string, expected: unknown): boolean {
   const identity = rootIdentity(root);
   return identity !== null && expected === identity;
+}
+
+// A cold diskutil query can time out in only one thread. Share the original
+// mapping, never a path grant. The worker must verify both the root and the
+// exact same devfs attachment before using a cached volume ID.
+export function macRootDevices(identity: string | null): Map<bigint, MacDevice> | undefined {
+  if (process.platform !== 'darwin' || !identity) return undefined;
+  const devices = new Map<bigint, MacDevice>();
+  for (const [dev, entry] of macDevices) {
+    if (identity.startsWith(entry.volume + ':')) devices.set(dev, entry);
+  }
+  return devices.size ? devices : undefined;
+}
+
+export function workerRootAvailable(root: string, expected: string | null, devices?: Map<bigint, MacDevice>): boolean {
+  if (!devices) return rootAvailable(root, expected);
+  try {
+    const stat = fs.statSync(root, { bigint: true });
+    const device = devices.get(stat.dev);
+    if (!stat.isDirectory() || !device || device.volume + ':' + stat.ino !== expected) return false;
+    const node = fs.statSync(device.path, { bigint: true });
+    return node.rdev === stat.dev && node.ino === device.inode;
+  } catch { return false; }
 }
 
 /** A remount of the same volume still needs a new filesystem watcher. */

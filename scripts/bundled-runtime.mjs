@@ -1,7 +1,10 @@
+import { debuglog } from 'node:util';
 import { runChild } from './run-child.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+
+const debugFallback = debuglog('lumina');
 
 async function isInstalled(directory) {
   try {
@@ -69,7 +72,7 @@ export async function prepareBundledRuntime(projectDir, dataDir, { signal, onOut
   await fs.mkdir(runtimeRoot, { recursive: true, mode: 0o700 });
   if (!(await fs.lstat(runtimeRoot)).isDirectory()) throw new Error('运行时目录不安全');
   if (await isInstalled(installDir)) {
-    await trimVersions(runtimeRoot, installDir).catch(() => {});
+    await trimVersions(runtimeRoot, installDir).catch(() => debugFallback('bundled-runtime.trimRuntime'));
     return installDir;
   }
   const stage = await fs.mkdtemp(path.join(runtimeRoot, '.install-'));
@@ -102,18 +105,18 @@ export async function prepareBundledRuntime(projectDir, dataDir, { signal, onOut
     } catch (error) {
       if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
       if (await isInstalled(installDir)) {
-        await trimVersions(runtimeRoot, installDir).catch(() => {});
+        await trimVersions(runtimeRoot, installDir).catch(() => debugFallback('bundled-runtime.trimRuntime'));
         return installDir;
       }
       const saved = path.join(runtimeRoot, '.incomplete-' + randomUUID());
       await fs.rename(installDir, saved);
       try { await fs.rename(stage, installDir); }
       catch (publishError) {
-        await fs.rename(saved, installDir).catch(() => {});
+        await fs.rename(saved, installDir).catch(() => debugFallback('bundled-runtime.rollBackRuntime'));
         throw publishError;
       }
     }
-    await trimVersions(runtimeRoot, installDir).catch(() => {});
+    await trimVersions(runtimeRoot, installDir).catch(() => debugFallback('bundled-runtime.trimRuntime'));
     return installDir;
   } finally {
     await fs.rm(stage, { recursive: true, force: true });

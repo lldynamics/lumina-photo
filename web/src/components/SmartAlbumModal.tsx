@@ -54,6 +54,7 @@ export const SmartAlbumModal: React.FC<{
   const [location, setLocation] = useState('');
   const [search, setSearch] = useState('');
   const act = useAsyncAction('保存失败');
+  const { clearError } = act;
 
   useEffect(() => {
     if (!open) return;
@@ -70,9 +71,8 @@ export const SmartAlbumModal: React.FC<{
     setRecentDays(f.recentDays ? String(f.recentDays) : '');
     setDateFrom(f.dateFrom ?? ''); setDateTo(f.dateTo ?? '');
     setTagPath(f.tagPath ?? ''); setLocation(f.location ?? ''); setSearch(f.search ?? '');
-    act.clearError();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editing, initialFilter]);
+    clearError();
+  }, [clearError, open, editing, initialFilter, initialScope]);
 
   const buildRule = () => {
     const filter = ruleScope(scope, seed, includeSubfolders);

@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { statSync, type BigIntStats } from 'node:fs';
@@ -141,13 +142,13 @@ export async function trashMedia(db: DatabaseSync, ids: number[], now: string, a
           const current = await fileIdentity(file);
           if (Number(current.stat.size) === row.file_size && Math.round(Number(current.stat.mtimeNs) / 1e6) === row.mtime_ms &&
               (!row.quick_hash || await computeQuickHash(file, row.file_size) === row.quick_hash)) primary = current.hash;
-        } catch { /* Offline items may be soft-deleted, but an unverifiable file cannot be purged. */ }
+        } catch { /* Offline items may be soft-deleted, but an unverifiable file cannot be purged. */ debugFallback('trashIdentity.verifyPrimary'); }
       }
       if (row.live_photo_rel_path && !motion) {
         try {
           const current = await fileIdentity(resolveSafeMediaPath(root, row.live_photo_rel_path));
           if (Number(current.stat.size) === row.live_photo_size) motion = current.hash;
-        } catch { /* The absent companion remains protected. */ }
+        } catch { /* The absent companion remains protected. */ debugFallback('trashIdentity.verifyCompanion'); }
       }
     }
     snapshots.push({ row, primary, motion, files });

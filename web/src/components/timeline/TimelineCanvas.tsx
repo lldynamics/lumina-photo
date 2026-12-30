@@ -68,7 +68,7 @@ interface TimelineCanvasProps {
   onDragStartItem: (e: React.DragEvent, id: number) => void;
 }
 
-export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
+export const TimelineCanvas: React.FC<TimelineCanvasProps> = React.memo(({
   canvasRef,
   totalCanvasHeight,
   canvasOffset,
@@ -138,8 +138,25 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     />
   );
 
+  const handleToggleSkeletonBucket = React.useCallback(
+    (_bucket: string, allSelected: boolean, itemStart?: number, itemEnd?: number) => {
+      if (!skeleton || itemStart === undefined || itemEnd === undefined) return;
+      onSelectMultiple(Array.from(skeleton.ids.subarray(itemStart, itemEnd)), !allSelected);
+    },
+    [skeleton, onSelectMultiple],
+  );
+
+  const handleToggleFallbackBucket = React.useCallback(
+    (bucket: string) => {
+      void onCollectFallbackSelection([bucket], (ids) =>
+        onSelectMultiple(ids, !ids.every((id) => selectedIdsRef.current.has(id))),
+      );
+    },
+    [onCollectFallbackSelection, onSelectMultiple, selectedIdsRef],
+  );
+
   return (
-    <div ref={canvasRef} className="relative w-full" role="group" aria-label="时间线照片"
+    <div ref={canvasRef} className="relative w-full [contain:layout_style]" role="group" aria-label="时间线照片"
       onFocus={event => {
         const id = (event.target as HTMLElement).dataset.tileId;
         if (id) setFocusedId(Number(id));
@@ -158,7 +175,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       style={{ height: `${totalCanvasHeight}px`, overflow: compressed ? 'clip' : undefined }}>
       {marqueeRect && marqueeRect.width > 2 && marqueeRect.height > 2 && (
         <div
-          className="absolute z-30 border-2 border-blue-500 bg-blue-500/15 rounded-xs pointer-events-none"
+          className="absolute z-30 border-2 border-[var(--lumina-accent)] bg-teal-500/15 rounded-xs pointer-events-none"
           style={{
             left: `${marqueeRect.left}px`,
             top: `${marqueeRect.top - canvasOffset}px`,
@@ -183,13 +200,13 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 count={span.bucket.count}
                 headerHeight={headerHeight}
                 top={span.top - canvasOffset}
+                itemStart={span.itemStart}
+                itemEnd={span.itemEnd}
                 showSelectButton={!!onSelectTile && count > 0}
                 allSelected={allSelected}
                 selectionMode={selectionMode}
                 isDayGranularity={isDayGranularity}
-                onToggleSelect={() =>
-                  onSelectMultiple(Array.from(skeleton.ids.subarray(span.itemStart, span.itemEnd)), !allSelected)
-                }
+                onToggleSelect={handleToggleSkeletonBucket}
               />
             );
           })}
@@ -201,8 +218,8 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               <div
                 key={box.id}
                 data-media-tile="true"
-                className={`absolute overflow-hidden rounded-lg bg-zinc-200/80 dark:bg-zinc-800/80 ${
-                  selectedIds.has(box.id) ? 'ring-3 ring-blue-500 scale-[0.97]' : ''
+                className={`absolute overflow-hidden rounded-[var(--lumina-tile-radius)] lumina-skeleton ${
+                  selectedIds.has(box.id) ? 'ring-3 ring-[var(--lumina-accent)] scale-[0.96]' : ''
                 }`}
                 style={{ left: `${box.left}px`, top: `${box.top - canvasOffset}px`, width: `${box.width}px`, height: `${box.height}px` }}
               />
@@ -233,11 +250,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                   allSelected={allBucketSelected}
                   selectionMode={selectionMode}
                   isDayGranularity={isDayGranularity}
-                  onToggleSelect={() =>
-                    void onCollectFallbackSelection([bp.bucket.bucket], (ids) =>
-                      onSelectMultiple(ids, !ids.every((id) => selectedIdsRef.current.has(id))),
-                    )
-                  }
+                  onToggleSelect={handleToggleFallbackBucket}
                 />
               )}
 
@@ -248,9 +261,9 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 opacity-40">
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 opacity-60">
                   {Array.from({ length: Math.min(10, bp.bucket.count) }).map((_, i) => (
-                    <div key={i} className="aspect-[4/3] rounded-lg bg-zinc-200 dark:bg-zinc-800" />
+                    <div key={i} className="aspect-[4/3] rounded-[var(--lumina-tile-radius)] lumina-skeleton" />
                   ))}
                 </div>
               )}
@@ -260,4 +273,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       )}
     </div>
   );
-};
+});
+
+TimelineCanvas.displayName = 'TimelineCanvas';

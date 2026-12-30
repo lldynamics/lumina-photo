@@ -143,7 +143,7 @@ export function collectMissingIdChunks(
   ids: Uint32Array,
   startIdx: number,
   endIdx: number,
-  loadedItems: ReadonlyMap<number, MediaItem>,
+  loadedItems: Pick<ReadonlyMap<number, MediaItem>, 'has'>,
   inFlightIds: ReadonlySet<number>,
   chunkSize = METADATA_CHUNK_SIZE,
 ): number[][] {

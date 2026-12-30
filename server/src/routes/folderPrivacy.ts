@@ -105,7 +105,7 @@ export function registerFolderPrivacyRoutes(
     writeFolderUnlockCookie(reply, isSecureRequest(req, cfg), cookieVal);
   }
 
-  app.get('/api/folder-privacy/rules', async (req, reply) => {
+  app.get('/api/folder-privacy/rules', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可管理隐私与排除文件夹规则')) return;
     const rules = buildRuleItems(db, getUnlockedFolderKeys(req), null);
     return { rules, unlockedCount: rules.filter((r) => r.isUnlocked).length };
@@ -122,7 +122,7 @@ export function registerFolderPrivacyRoutes(
       newPasscode?: string;
       forceAdminReset?: boolean;
     };
-  }>('/api/folder-privacy/rule', { bodyLimit: 8 * 1024 }, async (req, reply) => {
+  }>('/api/folder-privacy/rule', { config: { minRole: 'admin' }, bodyLimit: 8 * 1024 }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可设置相册访问锁或排除显示')) return;
     const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的图库 ID');
     if (!libraryId) return;
@@ -254,7 +254,7 @@ export function registerFolderPrivacyRoutes(
 
   app.post<{ Body: { libraryId: number; folderPath?: string; passcode: string } }>(
     '/api/folder-privacy/unlock',
-    { bodyLimit: 8 * 1024 },
+    { config: { minRole: 'viewer' }, bodyLimit: 8 * 1024 },
     async (req, reply) => {
       const libraryId = requirePositiveId(req.body?.libraryId, reply, '无效的图库 ID');
       if (!libraryId) return;
@@ -318,7 +318,7 @@ export function registerFolderPrivacyRoutes(
 
   app.post<{ Body?: { libraryId?: number; folderPath?: string; all?: boolean } }>(
     '/api/folder-privacy/lock',
-    async (req, reply) => {
+    { config: { minRole: 'viewer' } }, async (req, reply) => {
       const unlocked = new Set(getUnlockedFolderKeys(req));
       if (req.body?.all || req.body?.libraryId === undefined) {
         unlocked.clear();

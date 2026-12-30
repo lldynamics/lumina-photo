@@ -9,6 +9,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { debuglog } from 'node:util';
 import {
   buildLinuxAutostartDesktop,
   buildMacosPlist,
@@ -131,12 +132,59 @@ function fetchOwnerInfo(dataDir: string, port: number) {
   });
 }
 
-function terminateChildIfAlive(child: ChildProcess | null | undefined): void {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+// The disposable project must compile both bundles on its first launch.
+// Budget that phase separately and fail immediately on supervisor errors.
+const buildBudgetMs = 180_000;
+const startupBudgetMs = 60_000;
+function waitForTrayReady(child: ChildProcess, lines: readline.Interface, startupMs = startupBudgetMs) {
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    let timer: NodeJS.Timeout;
+    let phase = '';
+    function cleanup() {
+      clearTimeout(timer);
+      lines.off('line', onLine);
+      child.off('exit', onExit);
+      child.off('error', fail);
+    }
+    function fail(error: Error) { cleanup(); reject(error); }
+    function onExit(code: number | null, signal: NodeJS.Signals | null) {
+      fail(new Error(`Supervisor exited during ${phase} (${signal ?? code})`));
+    }
+    function startPhase(next: string, budget: number) {
+      if (phase === next) return;
+      phase = next;
+      clearTimeout(timer);
+      timer = setTimeout(() => fail(new Error(`Tray ${phase} exceeded ${budget}ms`)), budget);
+    }
+    function onLine(line: string) {
+      try {
+        const state = JSON.parse(line) as Record<string, unknown>;
+        if (state.status === 'running') { cleanup(); resolve(state); }
+        else if (state.status === 'error') fail(new Error(String(state.error || 'Tray startup failed')));
+        else if (state.status === 'building') startPhase('build', buildBudgetMs);
+        else if (state.status === 'starting') startPhase('startup', startupMs);
+      } catch (err) { fail(err as Error); }
+    }
+    startPhase('startup', startupMs);
+    child.once('error', fail);
+    child.once('exit', onExit);
+    lines.on('line', onLine);
+  });
+}
+
+const debugFallback = debuglog('lumina');
+
+function terminateChildIfAlive(child: ChildProcess | number | null | undefined): void {
+  if (!child) return;
   try {
-    child.kill('SIGKILL');
-  } catch {
-    // ignore
+    if (typeof child === 'number') {
+      if (Number.isSafeInteger(child) && child > 0) process.kill(child, 'SIGKILL');
+    } else if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+  } catch (error) {
+    // An exit between checking and signalling is normal. Keep cleaning up the other children.
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') debugFallback('desktop-tray.cleanupChild');
   }
 }
 
@@ -440,10 +488,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       messages.push(parsed);
     });
 
-    const running1 = await waitFor(
-      () => messages.find((m) => m.status === 'running'),
-      60000,
-    );
+    const running1 = await waitForTrayReady(child, rl);
     assert.equal(running1.port, port);
     assert.equal(running1.localUrl, `http://127.0.0.1:${port}`);
     assert.equal(running1.autostart, false);
@@ -515,12 +560,9 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     });
 
     // Restart via IPC
-    const beforeRestartLen = messages.length;
+    const restarted = waitForTrayReady(child, rl, 20_000);
     child.stdin!.write(`${JSON.stringify({ action: 'restart' })}\n`);
-    const running2 = await waitFor(
-      () => messages.slice(beforeRestartLen).find((m) => m.status === 'running'),
-      20000,
-    );
+    const running2 = await restarted;
     assert.equal(running2.port, port);
     const infoRes2 = await fetchOwnerInfo(dataDir, port);
     assert.equal(infoRes2.status, 200);
@@ -570,7 +612,8 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     const states: Record<string, unknown>[] = [];
     const output = readline.createInterface({ input: child.stdout! });
     output.on('line', line => states.push(JSON.parse(line)));
-    const running = await waitFor(() => states.find(s => s.status === 'running'), 60_000);
+    child.stderr!.resume();
+    const running = await waitForTrayReady(child, output);
     assert.equal(running.trayLoginAvailable, true);
     assert.equal(states.some(s => 'trayLoginCopied' in s), false);
     child.stdin!.write(JSON.stringify({ action: 'copyTrayLogin' }) + '\n');
@@ -601,10 +644,14 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
     });
     spawned.push(child);
 
-    await waitFor(
-      () => fs.existsSync(path.join(dataDir, 'tray-runtime.json')),
-      60000,
-    );
+    child.stdout!.resume();
+    child.stderr!.resume();
+    await waitFor(() => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`Headless launcher exited before readiness (${child.signalCode ?? child.exitCode})`);
+      }
+      return fs.existsSync(path.join(dataDir, 'tray-runtime.json'));
+    }, buildBudgetMs + startupBudgetMs);
 
     const res = await fetchOwnerInfo(dataDir, port);
     assert.equal(res.status, 200);
@@ -887,19 +934,15 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
         }
       }, 3000, 50);
       assert.equal(buildGone, true);
+      // A confirmed exit releases this PID for reuse by unrelated processes.
+      buildPid = 0;
 
       if (process.platform !== 'win32') {
         const logStat = fs.statSync(path.join(miniDataDir, 'logs', 'server.log'));
         assert.equal(logStat.mode & 0o777, 0o600);
       }
     } finally {
-      if (buildPid > 0) {
-        try {
-          process.kill(buildPid, 'SIGKILL');
-        } catch {
-          // already terminated
-        }
-      }
+      terminateChildIfAlive(buildPid);
     }
   });
 

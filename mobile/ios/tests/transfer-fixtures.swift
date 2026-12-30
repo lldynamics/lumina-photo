@@ -4,7 +4,7 @@ import Foundation
 // All external effects and the body of the transfer worker are replaced by fakes.
 enum MediaKindFilter:String {case all}
 enum DateRangeFilter:String {case all}
-enum TransferError:Error { case changedTarget, permission, inaccessibleAsset, changedAsset }
+enum TransferError:Error { case unavailable, changedTarget, permission, inaccessibleAsset, changedAsset }
 enum Access {case readWrite}
 enum Auth {case authorized,limited}
 enum PHPhotoLibrary {
@@ -43,29 +43,42 @@ struct ServerStatus: Sendable {
 struct NASClient:Sendable {
     static func isRetryable(_ error:Error)->Bool {false}
     var base:URL
-    init(endpoint:String,token:String)throws {base=URL(string:endpoint)!}
+    let token:String
+    var canonicalEndpoint:String
+    init(endpoint:String,token:String,canonicalEndpoint:String? = nil)throws {
+        self.token = token
+        base=URL(string:endpoint)!
+        self.canonicalEndpoint = canonicalEndpoint ?? base.absoluteString
+    }
     @MainActor static var answers:[String]=[]
-    @MainActor func fetchStatus() async throws-> ServerStatus {
+    @MainActor static var probes: [String] = []
+    @MainActor func fetchStatus(timeout: TimeInterval = 15) async throws-> ServerStatus {
+        Self.probes.append(base.absoluteString)
         guard let first=Self.answers.first else {throw TransferError.changedTarget}
         Self.answers.removeFirst()
         if first == "offline" { throw URLError(.networkConnectionLost) }
+        if first == "dns" { throw URLError(.cannotFindHost) }
+        if first == "cancelled" { throw URLError(.cancelled) }
+        if first == "different-server" { return ServerStatus(serverId: "S2", targetId: "A") }
+        if first == "unstable" { return ServerStatus(serverId: nil, targetId: "A") }
         return ServerStatus(targetId:first)
     }
     func scope(for status: ServerStatus) -> TransferScope {
-        TransferScope(endpoint: base.absoluteString, serverId: status.serverId, targetId: status.targetId)
+        TransferScope(endpoint: canonicalEndpoint, serverId: status.serverId, targetId: status.targetId)
     }
 }
 struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
 
 @MainActor final class UploadModel {
-    var wifiAvailable=true,networkGeneration=0,confirmedCount=0,transientFailure=false
+    var wifiAvailable=true,networkGeneration=0,transientFailure=false
     func refreshReceipts(client:NASClient,limitedTo:Set<String>) async {}
     var message="",queueEndpoint=CredentialStore.loadEndpoint()
     var running=false,preflighting=false,preparingQueue=false,paused=false,restoreFailed=false
     var queueGeneration=UUID(), checkingStatus=false
     var activeTask:Task<Void,Never>?
     var workers=[String:Task<Void,Never>]()
-    var queue=ArraySlice<QueueEntry>()
+    var queue = IndexedUploadQueue()
+    var receiptCounts = ReceiptCounts()
     var history=[TransferHistory]()
     var failures=[String]()
     var results=[Receipt]()
@@ -73,17 +86,22 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     var resultIndexes=[String:Int]()
     var runID=UUID()
     var progressDone=0,progressTotal=0,skippedRemoteCount=0,skippedCacheCount=0,uploadedItemCount=0
-    var loadedHistoryOffset=0,cachedCount=0,libraryGeneration=0,transferConcurrency=1,width=1
+    var historyCursor: TransferStore.HistoryCursor?
+    var cachedCount=0,libraryGeneration=0,transferConcurrency=1,width=1
+    var galleryChanges = TransferGalleryChanges()
+    var galleryRevision = 0
     var uploadedBytes:Int64=0,bytesPerSecond:Double=0
     var speedSample:(Date,Int64)=(Date(),0)
     var keepScreenAwake=false,incrementalOnly=false,allowICloudDownload=false
     var iCloudDownloadProgress:Double?
     var serverStatus:ServerStatus?
     var statusError:String?
+    var activeEndpoint:String?
     var authStatus=Auth.authorized
-    var libraryQueue=[String:QueueState]()
     var lastSuccess:Date?
     var workerTargets=[String]()
+    var useBackgroundSession = true
+    var sessionChoices = [Bool]()
     var mode="normal"
     let store=TransferStore(url:URL(fileURLWithPath: CommandLine.arguments[1]).appending(path:"review-queue-"+UUID().uuidString+".sqlite"))
     func restore(endpoint:String){preconditionFailure("unexpected endpoint")}
@@ -91,7 +109,8 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     nonisolated static func includingAlbums(_ items:[AssetUploadTarget])->[AssetUploadTarget]{items}
     nonisolated static func fetchAllLibraryAssetIDs(kind:MediaKindFilter,dateRange:DateRangeFilter,includeHidden:Bool)->[String]{PHAsset.visible.keys.sorted()}
     nonisolated static func fetchAssetTargets(forAlbumIDs:[String],kind:MediaKindFilter,dateRange:DateRangeFilter,includeHidden:Bool)->[AssetUploadTarget]{[]}
-    func process(_ item:QueueEntry,client:NASClient,hub:VerificationHub,scope:TransferScope,status:ServerStatus)async {
+    func process(_ item:QueueEntry,client:NASClient,hub:VerificationHub,scope:TransferScope,status:ServerStatus,useBackground:Bool)async {
+        sessionChoices.append(useBackground)
         precondition(item.scope == scope.key && status.targetId == "A")
         workerTargets.append(item.id)
         if mode == "failing" || mode == "paused" {
@@ -105,7 +124,7 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
             return
         } else {
             try! store.finish(item.id, endpoint: queueEndpoint, record: nil)
-            queue.removeAll(where:{$0.id==item.id})
+            if let i = queue.position(of: item.id) { queue.complete(at: i) }
         }
         progressDone+=1
     }
@@ -254,12 +273,141 @@ struct TransferFixtures {
         print("Single backup: 15 cases including Live, no plan, permissions, exclusions, busy queue, cancellation, persisted versions and changed target passed")
     }
 
+    @MainActor static func galleryUpdates() {
+        let model = UploadModel()
+        model.uploadedItemCount = 99
+        model.running = true
+        model.running = false
+        model.reconcileCachedCount(0)
+        model.publishGalleryChanges()
+        precondition(model.galleryRevision == 0 && model.galleryChanges.isEmpty)
+
+        model.galleryChanges.record("one", scope: "A")
+        model.galleryChanges.record("one", scope: "A")
+        model.publishGalleryChanges()
+        let changed = model.galleryChanges.take()
+        precondition(model.galleryRevision == 1 && changed.receiptIDs == ["one"] && !changed.remoteChanged)
+        model.publishGalleryChanges()
+        precondition(model.galleryRevision == 1 && model.galleryChanges.isEmpty)
+        model.galleryChanges.remoteChanged = true
+        model.publishGalleryChanges()
+        let remote = model.galleryChanges.take()
+        precondition(model.galleryRevision == 2 && remote.remoteChanged && !remote.hasReceipts)
+        model.reconcileCachedCount(5)
+        precondition(model.galleryRevision == 3 && model.galleryChanges.take().reloadReceipts)
+        print("Gallery updates: read-only, repeated IDs, NAS-only and external count changes passed")
+    }
+
+    @MainActor static func receiverStatusTransitions() async throws {
+        let model = UploadModel()
+        let primary = model.queueEndpoint
+        let client = try NASClient(endpoint: primary, token: CredentialStore.loadToken())
+        let alternate = try NASClient(endpoint: "https://nas.local", token: client.token, canonicalEndpoint: primary)
+        let generation = model.queueGeneration
+        NASClient.probes = []
+        NASClient.answers = ["A", "dns", "A", "cancelled", "A"]
+        _ = try await model.fetchReceiverStatus(alternate)
+        precondition(model.activeEndpoint == alternate.base.absoluteString && model.serverStatus?.targetId == "A")
+        do {
+            _ = try await model.fetchReceiverStatus(alternate)
+            preconditionFailure("A DNS failure must not leave the previous success on screen")
+        } catch let failure as URLError { precondition(failure.code == .cannotFindHost) }
+        precondition(model.activeEndpoint == nil && model.serverStatus == nil && !model.checkingStatus)
+        precondition(model.statusError?.contains("DNS") == true)
+
+        _ = try await model.fetchReceiverStatus(client)
+        precondition(model.statusError == nil && model.activeEndpoint == primary && model.serverStatus?.targetId == "A")
+        do {
+            _ = try await model.fetchReceiverStatus(client)
+            preconditionFailure("Expected a cancelled connection attempt")
+        } catch let failure as URLError { precondition(failure.code == .cancelled) }
+        model.receiverFailed(CancellationError(), endpoint: primary, generation: generation)
+        model.receiverFailed(URLError(.dnsLookupFailed), endpoint: "https://other.invalid", generation: generation)
+        precondition(!model.checkingStatus && model.serverStatus != nil && model.statusError == nil)
+
+        // A failing verify batch comes after a successful status check.
+        model.receiverFailed(URLError(.dnsLookupFailed), endpoint: primary, generation: generation)
+        precondition(model.activeEndpoint == nil && model.serverStatus == nil && model.statusError?.contains("DNS") == true)
+        model.queueGeneration = UUID()
+        model.receiverConnected(alternate, status: ServerStatus(targetId: "old"), generation: generation)
+        precondition(model.serverStatus == nil && model.statusError != nil)
+        _ = try await model.fetchReceiverStatus(client)
+        model.receiverFailed(URLError(.cannotFindHost), endpoint: primary, generation: generation)
+        precondition(model.activeEndpoint == primary && model.serverStatus?.targetId == "A" && model.statusError == nil)
+        let other = try NASClient(endpoint: "https://other.invalid", token: client.token)
+        do {
+            _ = try await model.fetchReceiverStatus(other)
+            preconditionFailure("A different pairing must be rejected before any probe")
+        } catch TransferError.changedTarget {}
+        precondition(NASClient.probes.count == 5 && !model.checkingStatus && model.statusError == nil)
+        print("Receiver DNS failure, cancellation, recovery, verify failure and stale pairing checks passed")
+    }
+
+    @MainActor static func receiverFailover(_ plan: BackupPlanSettings) async throws {
+        let primary = plan.endpoint, lan = "https://nas.local"
+        let client = try NASClient(endpoint: primary, token: CredentialStore.loadToken())
+        let automation = TransferAutomation()
+        automation.rules.alternateEndpoints[primary] = lan
+        NASClient.probes = []
+        NASClient.answers = ["A"]
+        _ = try await NASClient.resolve(primary: primary, alternate: automation.rules.verifiedAlternates[primary], token: client.token)
+        precondition(NASClient.probes == [primary])
+        for other in ["B", "different-server", "unstable"] {
+            NASClient.answers = ["A", other]
+            do {
+                _ = try await client.verifyAlternate(lan)
+                preconditionFailure("An unverified secondary must not be saved")
+            } catch TransferError.changedTarget {}
+        }
+        NASClient.probes = []
+        NASClient.answers = ["unstable"]
+        do {
+            _ = try await client.verifyAlternate(lan)
+            preconditionFailure("The primary must identify the server and target first")
+        } catch TransferError.changedTarget {}
+        precondition(NASClient.probes == [primary])
+        NASClient.probes = []
+        NASClient.answers = ["A", "A"]
+        let route = try await client.verifyAlternate(lan)
+        precondition(NASClient.probes == [primary, lan] && route.scope == plan.scope)
+        NASClient.probes = []
+        NASClient.answers = ["A"]
+        let stale = VerifiedAlternate(endpoint: lan, scope: "previous-target")
+        _ = try await NASClient.resolve(primary: primary, alternate: stale, token: client.token, expectedScope: plan.scope)
+        precondition(NASClient.probes == [primary])
+        for wrong in ["B", "different-server", "offline"] {
+            NASClient.probes = []
+            NASClient.answers = [wrong, "A"]
+            let fallback = try await NASClient.resolve(primary: primary, alternate: route, token: client.token)
+            precondition(NASClient.probes == [lan, primary] && fallback.client.base.absoluteString == primary)
+        }
+        automation.rules.automatic = plan
+        automation.rules.verifiedAlternates[primary] = route
+        let model = automation.work
+        model.mode = "paused"
+        PHAsset.visible = ["photo": PHAsset(localIdentifier: "photo")]
+        NASClient.answers = ["A", "A"]
+        _ = await automation.runAutomatic(useBackgroundSession: false)
+        precondition(model.useBackgroundSession && model.sessionChoices == [false])
+        precondition(model.activeEndpoint == lan && model.queueEndpoint == primary && model.workerTargets == ["photo"])
+        let queue = try model.store.loadQueue(endpoint: primary)
+        let history = try model.store.history(endpoint: primary)
+        let otherQueue = try model.store.loadQueue(endpoint: lan)
+        let otherHistory = try model.store.history(endpoint: lan)
+        precondition(queue.count == 1 && queue.first?.scope == plan.scope && history.count == 1)
+        precondition(otherQueue.isEmpty && otherHistory.isEmpty)
+        print("Receiver identity, rejected stale routes and canonical SQLite queue/history passed")
+    }
+
     @MainActor static func main() async throws {
+        galleryUpdates()
+        try await receiverStatusTransitions()
         try await singleBackup()
         try selection()
         let endpoint = CredentialStore.loadEndpoint()
         let scope = TransferScope(endpoint: endpoint, serverId: "S", targetId: "A").key
         let plan = BackupPlanSettings(identity: "test-plan", endpoint: endpoint, scope: scope, allLibrary: true)
+        try await receiverFailover(plan)
         let app = UIApplication.shared
         for mode in ["cancel","expire","longBackoff","recover"] {
             let automation = TransferAutomation()
@@ -314,6 +462,7 @@ struct TransferFixtures {
                 continue
             }
             precondition(work.workerTargets == ["photo"] && success == (mode == "normal"))
+            precondition(work.sessionChoices == [true])
             if mode == "normal" { continue }
             precondition(work.queue.first?.automaticID == plan.identity && work.queue.first?.target.omitHidden == true)
             work.mode = "normal"

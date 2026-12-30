@@ -1,5 +1,5 @@
 import React, { lazy, Suspense } from 'react';
-import { useCatalog } from '../../context/CatalogContext';
+import { useAiStatus, useCatalog } from '../../context/CatalogContext';
 import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelectionActions } from '../../context/SelectionContext';
@@ -7,13 +7,13 @@ import { api } from '../../lib/api';
 import { ToastStack } from './ToastStack';
 import { ContextMenu } from '../ContextMenu';
 import { ErrorBoundary } from '../ErrorBoundary';
-import { FolderPrivacyModal } from '../FolderPrivacyModal';
 
 const BatchDateModal = lazy(() => import('../BatchDateModal').then((m) => ({ default: m.BatchDateModal })));
 const AddSelectionModal = lazy(() => import('../family/AddSelectionModal'));
 const CompareModal = lazy(() => import('../CompareModal').then((m) => ({ default: m.CompareModal })));
 const ExportModal = lazy(() => import('../ExportModal').then((m) => ({ default: m.ExportModal })));
 const FolderPickerModal = lazy(() => import('../FolderPickerModal').then((m) => ({ default: m.FolderPickerModal })));
+const FolderPrivacyModal = lazy(() => import('../FolderPrivacyModal').then((m) => ({ default: m.FolderPrivacyModal })));
 const ImportModal = lazy(() => import('../ImportModal').then((m) => ({ default: m.ImportModal })));
 const Lightbox = lazy(() => import('../Lightbox').then((m) => ({ default: m.Lightbox })));
 const MobileTriageModal = lazy(() => import('../MobileTriageModal').then((m) => ({ default: m.MobileTriageModal })));
@@ -30,6 +30,7 @@ export const AppOverlays: React.FC = () => {
   const nav = useNavigation();
   const sel = useSelectionActions();
   const ov = useOverlay();
+  const aiStatus = useAiStatus(ov.settingsTab !== null);
 
   return (
     <>
@@ -134,6 +135,7 @@ export const AppOverlays: React.FC = () => {
               defaultSlideshowIntervalSec={catalog.preferences.slideshowIntervalSec}
               defaultShowFaceBoxes={catalog.preferences.showFaceBoxesDefault}
               defaultVideoQuality={catalog.preferences.defaultVideoQuality}
+              ambientBackdrop={catalog.preferences.ambientLightbox}
               onSlideshowIntervalChange={(sec) => catalog.updatePreferences({ slideshowIntervalSec: sec })}
               onVideoQualityChange={(q) => catalog.updatePreferences({ defaultVideoQuality: q })}
             />
@@ -145,7 +147,7 @@ export const AppOverlays: React.FC = () => {
             <SettingsModal
               open initialTab={ov.settingsTab} startOnMobileIndex={ov.settingsStartOnIndex} onClose={() => ov.setSettingsTab(null)}
               isAdmin={catalog.isAdmin} userRole={catalog.userRole} authStatus={catalog.authStatus}
-              libraries={catalog.libraries} folderTrees={catalog.folderTrees} aiStatus={catalog.aiStatus}
+              libraries={catalog.libraries} folderTrees={catalog.folderTrees} aiStatus={aiStatus}
               density={nav.density} preferences={catalog.preferences}
               privacyRefreshNonce={catalog.privacyRefreshNonce}
               onUpdatePreferences={catalog.updatePreferences} onDensityChange={nav.setDensity}
@@ -289,18 +291,20 @@ export const AppOverlays: React.FC = () => {
             />
           </ErrorBoundary>
         )}
-      </Suspense>
 
-      {ov.folderPrivacyTarget && (
-        <FolderPrivacyModal
-          open target={ov.folderPrivacyTarget} onClose={() => ov.setFolderPrivacyTarget(null)}
-          onUpdated={({ libraries: nextLibraries, displayOnly }) => {
-            ov.refreshAfterPrivacyChange(nextLibraries, displayOnly);
-            catalog.bumpPrivacyRefresh();
-          }}
-          onNotify={catalog.showToast}
-        />
-      )}
+        {ov.folderPrivacyTarget && (
+          <ErrorBoundary title="文件夹隐私设置加载失败" onReset={() => ov.setFolderPrivacyTarget(null)}>
+            <FolderPrivacyModal
+              open target={ov.folderPrivacyTarget} onClose={() => ov.setFolderPrivacyTarget(null)}
+              onUpdated={({ libraries: nextLibraries, displayOnly }) => {
+                ov.refreshAfterPrivacyChange(nextLibraries, displayOnly);
+                catalog.bumpPrivacyRefresh();
+              }}
+              onNotify={catalog.showToast}
+            />
+          </ErrorBoundary>
+        )}
+      </Suspense>
 
       {ov.contextMenu && ov.contextMenuView && (
         <ContextMenu

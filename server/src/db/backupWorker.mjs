@@ -27,6 +27,8 @@ try {
     DELETE FROM family_albums;
     DELETE FROM folder_move_journal;
     DELETE FROM superseded_edits;
+    DELETE FROM user_sessions;
+    DELETE FROM audit_logs;
     DELETE FROM users;
     DELETE FROM shares;
     DELETE FROM revoked_sessions;
@@ -39,6 +41,7 @@ try {
     DELETE FROM folder_privacy WHERE is_excluded = 0;
     DELETE FROM app_settings
     WHERE key IN ('admin_passcode_hash', 'admin_require_on_loopback', 'admin_username', 'admin_setup_pending')
+       OR key LIKE 'snapshot_%'
        OR key LIKE '%passcode%'
        OR key LIKE '%secret%'
        OR key LIKE '%session%';

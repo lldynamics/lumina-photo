@@ -1,9 +1,12 @@
+import { debugFallback } from '../lib/debug';
 import { useConfirm } from '../components/shared/Confirmation';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import type { ExportTarget } from '../components/ExportModal';
 import { useSemanticSearch, type SemanticSearchTarget } from '../hooks/useSemanticSearch';
 import { api } from '../lib/api';
 import { findAlbumById, findFolderNode } from '../lib/folderTree';
+import { decodeNavFromSearch } from '../lib/navUrl';
 import type { TimelineGranularity } from '../lib/preferences';
 import { intersectToolbarFilter, type AdvancedFilter } from '../lib/timelineFilter';
 import type { ViewportAnchor } from '../lib/timelineLayoutEngine';
@@ -57,7 +60,7 @@ function readInitialNavFromHistory(authScope: string): NavDestination {
       activeTagPath?: string | null;
     } | null;
     if (!st?.luminaNav || st.authScope !== authScope || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
-      return INITIAL_NAV;
+      return decodeNavFromSearch(window.location.search) ?? INITIAL_NAV;
     }
     return {
       section: st.section,
@@ -92,7 +95,7 @@ function useNavigationController() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [nav, setNav] = useState<NavDestination>(() => readInitialNavFromHistory(catalog.authScope));
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
-  const [searchInput, setSearchInput] = useState('');
+  const searchDraft = useSignalStore('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword');
   const [mediaTypeFilter, setMediaTypeFilter] = useState<'photo' | 'video' | undefined>(undefined);
@@ -105,14 +108,17 @@ function useNavigationController() {
   const [mapPhotosVisible, setMapPhotosVisible] = useState(false);
   const [scrollToTopToken, setScrollToTopToken] = useState(0);
 
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedSearch(searchInput.trim()), 250);
-    return () => clearTimeout(t);
-  }, [searchInput]);
+  const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const setSearchInput = useCallback((next: React.SetStateAction<string>) => {
+    searchDraft.set(next);
+    clearTimeout(debounce.current);
+    debounce.current = setTimeout(() => setDebouncedSearch(searchDraft.getSnapshot().trim()), 250);
+  }, [searchDraft]);
+  useEffect(() => () => clearTimeout(debounce.current), []);
 
   const semantic = useSemanticSearch();
   useEffect(() => {
-    try { localStorage.setItem('lumina.sidebar.compact', sidebarCompact ? '1' : '0'); } catch { /* optional */ }
+    try { localStorage.setItem('lumina.sidebar.compact', sidebarCompact ? '1' : '0'); } catch { /* optional */ debugFallback('NavigationContext.restoreNavigation'); }
   }, [sidebarCompact]);
   useEffect(() => {
     setImmersive(false);
@@ -127,8 +133,8 @@ function useNavigationController() {
   }>({ buckets: [], groupBy: 'month', filter: {}, prefetching: new Set() });
   const viewExportRef = useRef<Pick<ExportTarget, 'scope' | 'mediaIds' | 'filter'> | null>(null);
 
-  const latestRef = useRef({ catalog, nav, searchInput, semantic, includeSubfolders });
-  latestRef.current = { catalog, nav, searchInput, semantic, includeSubfolders };
+  const latestRef = useRef({ catalog, nav, semantic, includeSubfolders });
+  latestRef.current = { catalog, nav, semantic, includeSubfolders };
 
   const actions = useMemo(() => {
     const navigate = (section: NavSection, patch: Partial<NavDestination> = {}) => {
@@ -216,7 +222,8 @@ function useNavigationController() {
         } else navigate(s);
       },
       changeSearchMode: (nextMode: 'keyword' | 'semantic') => {
-        const { searchInput: q, nav: cur } = latestRef.current;
+        const { nav: cur } = latestRef.current;
+        const q = searchDraft.getSnapshot();
         setSearchMode(nextMode);
         if (nextMode === 'semantic') {
           setNav((prev) => ({ ...prev, section: 'semantic' }));
@@ -329,7 +336,7 @@ function useNavigationController() {
         cat.showToast('已保存智能相册规则');
       },
     };
-  }, []);
+  }, [ask, searchDraft, setSearchInput]);
 
   const activeSmartAlbum = useMemo(
     () => catalog.smartAlbums.find((s) => s.id === nav.activeSmartAlbumId) ?? null,
@@ -379,8 +386,7 @@ function useNavigationController() {
       return prev.key === countKey && prev.count === count ? prev : { key: countKey, count };
     });
   }, [countKey]);
-  const countReady = result.key === countKey && (searchMode !== 'keyword' || searchInput.trim() === debouncedSearch);
-  const totalCount = countReady ? result.count : 0;
+  const reportedCount = result.key === countKey ? result.count : null;
   const hasFilters = Boolean(Object.values(advanced).some(Boolean) || mediaTypeFilter || minRating || screenshotsOnly || (searchMode === 'keyword' && debouncedSearch));
 
   const currentFolderInfo = useMemo(
@@ -452,32 +458,70 @@ function useNavigationController() {
   const showOnboarding = catalog.librariesLoaded && catalog.libraries.length === 0 &&
     !['trash', 'duplicates', 'map', 'storage', 'people', 'semantic', 'family', 'insights'].includes(nav.section);
 
-  return useMemo(() => ({
-    ...nav, ...actions, countReady, hasFilters, inboxHeaderHidden, setInboxHeaderHidden,
-    mobileMenuOpen, setMobileMenuOpen, includeSubfolders, sidebarCompact, setSidebarCompact, immersive, setImmersive,
-    searchInput, setSearchInput, debouncedSearch, searchMode, setSearchMode,
-    mediaTypeFilter, setMediaTypeFilter, minRating, setMinRating,
-    advanced, setAdvanced, screenshotsOnly, setScreenshotsOnly, density, setDensity, setTotalCount, mapPhotosVisible, scrollToTopToken,
-    totalCount: nav.section === 'semantic' ? semantic.search.result?.items.length ?? 0 : totalCount,
+  const commands = useMemo(() => ({
+    ...actions, setInboxHeaderHidden, setMobileMenuOpen, setSidebarCompact, setImmersive,
+    setSearchInput, setSearchMode, setMediaTypeFilter, setMinRating, setAdvanced, setScreenshotsOnly, setDensity,
+    patchSemanticMedia: semantic.patchMedia, removeSemanticMedia: semantic.removeMedia,
+    resetSemanticSearch: semantic.reset, setRestoredAnchor,
+  }), [actions, setSearchInput, semantic.patchMedia, semantic.removeMedia, semantic.reset]);
+
+  const state = useMemo(() => ({
+    ...nav, hasFilters, inboxHeaderHidden, mobileMenuOpen, includeSubfolders, sidebarCompact, immersive,
+    debouncedSearch, searchMode, mediaTypeFilter, minRating, advanced, screenshotsOnly, density,
+    // The reporter must stay bound to the filter that requested the count.
+    reportedCount, setTotalCount, mapPhotosVisible, scrollToTopToken,
     semanticQuery: semantic.search.query, semanticSourceItem: semantic.search.source,
     semanticResult: semantic.search.result, semanticLoading: semantic.search.loading,
-    semanticError: semantic.search.error, patchSemanticMedia: semantic.patchMedia,
-    removeSemanticMedia: semantic.removeMedia, resetSemanticSearch: semantic.reset,
-    activeNavEntryIdRef, savedAnchorsByEntryRef, restoredAnchor, setRestoredAnchor,
+    semanticError: semantic.search.error, activeNavEntryIdRef, savedAnchorsByEntryRef, restoredAnchor,
     timelineBucketsRef, viewExportRef, activeSmartAlbum, baseFilter,
     currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   }), [
-    nav, actions, setTotalCount, countReady, hasFilters, inboxHeaderHidden, mobileMenuOpen, sidebarCompact, immersive, includeSubfolders, searchInput, debouncedSearch, searchMode,
-    advanced, mediaTypeFilter, minRating, screenshotsOnly, density, totalCount, mapPhotosVisible, scrollToTopToken, semantic, restoredAnchor,
-    activeSmartAlbum, baseFilter, currentFolderInfo, currentAlbumNode, sectionTitle,
-    isViewingLockedFolder, activeFolderLockState, showOnboarding,
+    nav, hasFilters, inboxHeaderHidden, mobileMenuOpen, sidebarCompact, immersive, includeSubfolders, debouncedSearch, searchMode,
+    advanced, mediaTypeFilter, minRating, screenshotsOnly, density, reportedCount, setTotalCount, mapPhotosVisible,
+    scrollToTopToken, semantic.search, restoredAnchor, activeSmartAlbum, baseFilter, currentFolderInfo,
+    currentAlbumNode, sectionTitle, isViewingLockedFolder, activeFolderLockState, showOnboarding,
   ]);
+  return { state, commands, searchDraft };
 }
 
-const [NavigationCtx, useNavigation] = createAppContext<ReturnType<typeof useNavigationController>>('useNavigation');
-export { useNavigation };
+type Navigation = ReturnType<typeof useNavigationController>;
+const [NavigationState, useNavigationState] = createAppContext<Navigation['state']>('useNavigationState');
+const [NavigationActions, useNavigationActions] = createAppContext<Navigation['commands']>('useNavigationActions');
+const [SearchDraft, useSearchDraft] = createAppContext<Navigation['searchDraft']>('useSearchDraft');
+export { useNavigationActions, useNavigationState };
 
-export const NavigationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <NavigationCtx.Provider value={useNavigationController()}>{children}</NavigationCtx.Provider>
-);
+export function useNavigation() {
+  const state = useNavigationState();
+  const actions = useNavigationActions();
+  return useMemo(() => ({ ...state, ...actions }), [state, actions]);
+}
+
+export function useSearchInput() {
+  return useSnapshot(useSearchDraft());
+}
+
+/** Hide stale totals immediately. Only notify count readers when the draft
+ * crosses the boundary between the committed search and a pending search. */
+export function useNavigationWithCount() {
+  const nav = useNavigation();
+  const draft = useSearchDraft();
+  const matches = () => nav.searchMode !== 'keyword' || draft.getSnapshot().trim() === nav.debouncedSearch;
+  const current = useSyncExternalStore(draft.subscribe, matches, matches);
+  return useMemo(() => ({
+    ...nav,
+    countReady: current && nav.reportedCount !== null,
+    totalCount: nav.section === 'semantic' ? nav.semanticResult?.items.length ?? 0 : current ? nav.reportedCount ?? 0 : 0,
+  }), [nav, current]);
+}
+
+export const NavigationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { commands, state, searchDraft } = useNavigationController();
+  return (
+    <NavigationActions.Provider value={commands}>
+      <SearchDraft.Provider value={searchDraft}>
+        <NavigationState.Provider value={state}>{children}</NavigationState.Provider>
+      </SearchDraft.Provider>
+    </NavigationActions.Provider>
+  );
+};

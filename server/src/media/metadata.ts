@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import path from 'node:path';
 import type { Stats } from 'node:fs';
 import { ExifDateTime } from 'exiftool-vendored';
@@ -87,7 +88,7 @@ function parseExifDate(val: unknown): ParsedWallDate | null {
       if (d instanceof Date && !Number.isNaN(d.getTime()) && d.getFullYear() >= 1) {
         return withWallBuckets(d, obj.year, obj.month, obj.day);
       }
-    } catch { /* ignore */ }
+    } catch { debugFallback('metadata.parseExifDate'); }
     return null;
   }
   if (typeof val === 'string') {
@@ -234,7 +235,7 @@ export async function extractMediaMetadata(
         width = meta.width ?? width;
         height = meta.height ?? height;
         orientation = meta.orientation ?? orientation;
-      } catch { /* ignore */ }
+      } catch { debugFallback('metadata.readImageSize'); }
     }
     if (orientation >= 5 && orientation <= 8 && width > 0 && height > 0) [width, height] = [height, width];
   }

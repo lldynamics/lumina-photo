@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useCatalog } from '../../context/CatalogContext';
+import { useCatalog, useToasts } from '../../context/CatalogContext';
 import { latestTrashUndo, type ToastState } from '../../lib/toastQueue';
 
 function ToastRow({ item, run }: { item: ToastState; run: () => void }) {
@@ -16,11 +16,11 @@ function ToastRow({ item, run }: { item: ToastState; run: () => void }) {
     <div role="status" onMouseEnter={() => { hovered.current = true; sync(); }}
       onMouseLeave={() => { hovered.current = false; sync(); }}
       onFocus={() => { focused.current = true; sync(); }} onBlur={() => { focused.current = false; sync(); }}
-      className="pointer-events-auto flex items-center gap-2.5 max-w-[min(30rem,calc(100vw-1.5rem))] px-4 py-2.5 rounded-2xl bg-zinc-900/95 text-white dark:bg-zinc-100/95 dark:text-zinc-900 backdrop-blur-md text-xs font-medium shadow-xl leading-snug">
+      className="lumina-popover-in pointer-events-auto flex items-center gap-2.5 max-w-[min(30rem,calc(100vw-1.5rem))] px-4 py-2.5 rounded-2xl bg-zinc-900/95 text-white dark:bg-zinc-100/95 dark:text-zinc-900 backdrop-blur-md text-xs font-medium shadow-xl leading-snug">
       <span className="line-clamp-2 break-words">{item.message}</span>
       {item.action && <button type="button" onClick={run}
         aria-keyshortcuts={item.action.shortcut === 'trashUndo' ? 'Meta+Z Control+Z' : undefined}
-        className="shrink-0 min-h-11 px-3 -my-2 rounded-lg bg-white/15 dark:bg-black/10 hover:bg-white/25 dark:hover:bg-black/20 text-blue-300 dark:text-blue-600 font-semibold">
+        className="shrink-0 min-h-11 px-3 -my-2 rounded-lg bg-white/15 dark:bg-black/10 hover:bg-white/25 dark:hover:bg-black/20 text-teal-300 dark:text-teal-700 font-semibold">
         {item.action.label}
       </button>}
     </div>
@@ -28,7 +28,8 @@ function ToastRow({ item, run }: { item: ToastState; run: () => void }) {
 }
 
 export function ToastStack({ allowUndo, viewer = false }: { allowUndo: boolean; viewer?: boolean }) {
-  const { toasts, dismissToast } = useCatalog();
+  const { dismissToast } = useCatalog();
+  const toasts = useToasts();
   const stack = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!allowUndo || !toasts.some(item => item.action?.shortcut === 'trashUndo')) return;
@@ -51,7 +52,7 @@ export function ToastStack({ allowUndo, viewer = false }: { allowUndo: boolean; 
 
   if (!toasts.length) return null;
   return (
-    <div ref={stack} className={`pointer-events-none fixed inset-x-3 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] ${viewer ? 'lg:bottom-24' : 'lg:bottom-6'} z-60 flex flex-col items-center gap-2`}>
+    <div ref={stack} className={`pointer-events-none fixed inset-x-3 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] ${viewer ? 'lg:bottom-24' : 'lg:bottom-16'} z-60 flex flex-col items-center gap-2`}>
       {toasts.map(item => <ToastRow key={item.id} item={item} run={() => {
         dismissToast(item.id);
         item.action?.onClick();

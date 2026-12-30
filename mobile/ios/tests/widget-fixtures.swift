@@ -17,6 +17,12 @@ import Foundation
         let later = CardSchedule(now: noon, expires: midnight.addingTimeInterval(100), calendar: calendar)
         precondition(local.visible && local.hide == nil && local.refresh == midnight)
         precondition(later.refresh == midnight && later.hide == midnight.addingTimeInterval(100))
+        let freshSnap = TransferSnapshot(done: 1, total: 5, running: true, date: Date())
+        let staleSnap = TransferSnapshot(done: 1, total: 5, running: true, date: Date(timeIntervalSinceNow: -600))
+        let idleSnap = TransferSnapshot(done: 5, total: 5, running: false, date: Date(timeIntervalSinceNow: -600))
+        precondition(!freshSnap.isStale && staleSnap.isStale && !idleSnap.isStale)
+        let inlineCard = PhotoCard(day: start, title: "Test", data: Data([1, 2, 3]))
+        precondition(inlineCard.resolvedImageData == Data([1, 2, 3]))
         print("Widget expiry, placeholder scheduling, local cards and DST midnight passed")
     }
 }

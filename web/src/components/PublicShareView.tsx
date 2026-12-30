@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Image as ImageIcon, Lock } from 'lucide-react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, Lock, Moon, Sun } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
 import { api, ApiHttpError } from '../lib/api';
-import { loadUserPreferences, resolveThemeIsDark } from '../lib/preferences';
+import { debugFallback } from '../lib/debug';
+import { loadUserPreferences, resolveTheme, resolveThemeIsDark } from '../lib/preferences';
 import { isUnencryptedRemoteUrl } from '../lib/shareUrl';
 import type { MediaItem, PublicShareResponse } from '../lib/types';
-import { Lightbox } from './Lightbox';
+import { OfflineServiceIllustration } from './shared/Illustrations';
 import { Notice } from './shared/ui';
 import { VirtualTimeline } from './VirtualTimeline';
+
+const Lightbox = lazy(() => import('./Lightbox').then((m) => ({ default: m.Lightbox })));
 
 const ShareTimeline = React.memo(VirtualTimeline);
 const emptyFilter = {};
@@ -73,15 +76,51 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
   }, []);
 
+  const [darkOverride, setDarkOverride] = useState<boolean | null>(() => {
+    try {
+      const saved = localStorage.getItem('lumina_share_theme_v1');
+      if (saved === 'dark') return true;
+      if (saved === 'light') return false;
+    } catch {
+      debugFallback('PublicShareView.readThemeOverride');
+    }
+    return null;
+  });
+  const [resolvedDark, setResolvedDark] = useState(false);
+
+  const toggleShareTheme = () => {
+    const next = !resolvedDark;
+    setDarkOverride(next);
+    try {
+      localStorage.setItem('lumina_share_theme_v1', next ? 'dark' : 'light');
+    } catch {
+      debugFallback('PublicShareView.saveThemeOverride');
+    }
+  };
+
   useEffect(() => {
     const prefs = loadUserPreferences();
     const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
-    const apply = (sysDark: boolean) => document.documentElement.classList.toggle('dark', resolveThemeIsDark(prefs.themeMode, sysDark));
+    const apply = (sysDark: boolean) => {
+      const isDark = darkOverride ?? resolveThemeIsDark(prefs.themeMode, sysDark);
+      const preferredLight = prefs.themeMode === 'paper' ? 'paper' : 'light';
+      const preferredDark = prefs.themeMode === 'oled' ? 'oled' : 'dark';
+      const resolved = darkOverride === null
+        ? resolveTheme(prefs.themeMode, sysDark)
+        : (darkOverride ? preferredDark : preferredLight);
+      const root = document.documentElement;
+      root.classList.toggle('dark', isDark);
+      root.dataset.theme = resolved;
+      root.dataset.tileStyle = prefs.tileStyle;
+      setResolvedDark(isDark);
+      const color = resolved === 'oled' ? '#000000' : resolved === 'dark' ? '#0f1115' : resolved === 'paper' ? '#faf8f4' : '#ffffff';
+      document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', color));
+    };
     apply(mq?.matches ?? false);
     const onChange = (e: MediaQueryListEvent) => apply(e.matches);
     mq?.addEventListener?.('change', onChange);
     return () => mq?.removeEventListener?.('change', onChange);
-  }, []);
+  }, [darkOverride]);
 
   const httpWarning = isUnencryptedRemoteUrl(window.location.href) && (
     <Notice tone="warn" role="note" className="rounded-none border-x-0">
@@ -107,15 +146,19 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
     }
   }, [token]);
 
-  useEffect(() => { void loadShare(); return () => { requestId.current++; }; }, [loadShare]);
+  const invalidateRequests = useCallback(() => { requestId.current++; }, []);
+  useEffect(() => {
+    void loadShare();
+    return invalidateRequests;
+  }, [loadShare, invalidateRequests]);
 
   if (error && !data) {
     return (
-      <div className="min-h-dvh safe-card flex flex-col items-center justify-center text-center bg-zinc-50 dark:bg-[#0f1115]">
-        <ImageIcon className="w-12 h-12 text-zinc-400 mb-3" />
+      <div className="min-h-dvh safe-card flex flex-col items-center justify-center text-center lumina-mesh-bg gap-2">
+        <OfflineServiceIllustration className="w-24 h-20 mb-1" />
         <div role="alert" className="text-base font-semibold">{error.message}</div>
         {error.retryable ? (
-          <button type="button" className="mt-2 text-sm underline" onClick={() => void loadShare(error.page)}>重试</button>
+          <button type="button" className="mt-2 px-5 py-2.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white text-xs font-medium shadow-sm transition-colors" onClick={() => void loadShare(error.page)}>重新加载</button>
         ) : (
           <div className="text-xs text-zinc-500 mt-1">请联系分享者确认链接是否在有效期内</div>
         )}
@@ -124,22 +167,27 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
   }
 
   if (!data) {
-    return <div className="min-h-dvh flex items-center justify-center text-sm text-zinc-500">正在加载共享相册...</div>;
+    return (
+      <div role="status" className="min-h-dvh safe-card flex flex-col items-center justify-center lumina-mesh-bg gap-3">
+        <img src="/icon.svg?v=3" alt="" className="w-12 h-12 rounded-2xl shadow-md motion-safe:animate-pulse" />
+        <div className="text-sm text-zinc-600 dark:text-zinc-300">正在加载共享相册…</div>
+      </div>
+    );
   }
 
   if (data.requiresPasscode && !data.unlocked) {
     return (
-      <div className="min-h-dvh safe-card flex items-center justify-center bg-zinc-50 dark:bg-[#0f1115]">
+      <div className="min-h-dvh safe-card flex items-center justify-center lumina-mesh-bg">
         <form
           onSubmit={(e) => {
             e.preventDefault();
             if (unlockAct.busy || !passcode.trim()) return;
             void unlockAct.run(async () => { await api.unlockPublicShare(token, passcode); setPasscode(''); await loadShare(); });
           }}
-          className="w-full max-w-sm rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-xl p-6 space-y-4"
+          className="lumina-modal-in w-full max-w-sm rounded-3xl bg-[var(--lumina-surface)]/92 backdrop-blur-xl border border-[var(--lumina-border)] shadow-2xl p-6 space-y-4"
         >
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-full bg-indigo-50 dark:bg-indigo-500/15 flex items-center justify-center text-indigo-600 dark:text-indigo-300">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-[var(--lumina-accent-soft)] flex items-center justify-center text-[var(--lumina-accent-text)] shrink-0">
               <Lock className="w-5 h-5" />
             </div>
             <div>
@@ -154,12 +202,12 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
           <input
             type="password" aria-label="分享访问口令" autoFocus value={passcode} onChange={(e) => setPasscode(e.target.value)}
             placeholder="输入访问口令..."
-            className="w-full px-3.5 py-2.5 rounded-xl text-sm border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-indigo-500"
+            className="w-full px-3.5 py-2.5 rounded-xl text-sm border border-[var(--lumina-border)] bg-[var(--lumina-surface-muted)] focus:border-[var(--lumina-accent)] transition-colors"
           />
 
           {(unlockAct.error || error) && <div role="alert" className="text-xs text-red-500">{unlockAct.error || error?.message}</div>}
 
-          <button type="submit" disabled={unlockAct.busy || !passcode.trim()} className="w-full py-2.5 rounded-xl text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+          <button type="submit" disabled={unlockAct.busy || !passcode.trim()} className="w-full py-2.5 rounded-xl text-sm font-medium bg-[var(--lumina-accent)] text-white hover:bg-[var(--lumina-accent-hover)] shadow-sm transition-colors disabled:opacity-50">
             {unlockAct.busy ? '正在验证...' : '解锁查看'}
           </button>
         </form>
@@ -168,24 +216,52 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
   }
 
   return (
-    <div className="h-dvh safe-inline pb-[env(safe-area-inset-bottom)] flex flex-col bg-white dark:bg-[#0f1115]">
-      <header className="border-b border-zinc-200 dark:border-zinc-800 px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="min-w-0">
-          <h1 className="text-base font-semibold truncate">{data.title}</h1>
-          <div className="text-xs text-zinc-500">Lumina 相册 局域网共享 · {data.itemCount} 项</div>
+    <div className="h-dvh safe-inline pb-[env(safe-area-inset-bottom)] flex flex-col bg-[var(--lumina-bg)]">
+      <header className="border-b border-[var(--lumina-border)] bg-[var(--lumina-bg)]/90 backdrop-blur-md px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img src="/icon.svg?v=3" alt="" className="w-8 h-8 rounded-xl shadow-xs shrink-0" />
+          <div className="min-w-0">
+            <h1 className="text-base font-semibold truncate">{data.title}</h1>
+            <div className="text-xs text-zinc-500">Lumina 相册 局域网共享 · {data.itemCount} 项</div>
+          </div>
         </div>
-        {data.pageCount > 1 && (
-          <nav aria-label="分享相册分页" aria-busy={loadingPage !== null} className="flex items-center gap-3 text-sm">
-            <button disabled={loadingPage !== null || data.page <= 1} onClick={() => void loadShare(data.page - 1)}>上一页</button>
-            <span>{data.page} / {data.pageCount}</span>
-            <button disabled={loadingPage !== null || data.page >= data.pageCount} onClick={() => void loadShare(data.page + 1)}>下一页</button>
-          </nav>
-        )}
-        {data.allowDownload && data.items.length > 0 && (
-          <a href={`/api/public/shares/${encodeURIComponent(token)}/download-zip`} className="px-3.5 py-2 rounded-xl text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1.5 shrink-0">
-            <Download className="w-3.5 h-3.5" />打包下载全部
-          </a>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {data.pageCount > 1 && (
+            <nav aria-label="分享相册分页" aria-busy={loadingPage !== null} className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--lumina-surface-muted)] border border-[var(--lumina-border)] text-xs">
+              <button
+                type="button"
+                disabled={loadingPage !== null || data.page <= 1}
+                onClick={() => void loadShare(data.page - 1)}
+                className="min-h-9 sm:min-h-7 px-2.5 rounded-full inline-flex items-center gap-1 hover:bg-[var(--lumina-surface)] disabled:opacity-40 transition-colors"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />上一页
+              </button>
+              <span className="px-2 font-medium tabular-nums text-zinc-600 dark:text-zinc-300">{data.page} / {data.pageCount}</span>
+              <button
+                type="button"
+                disabled={loadingPage !== null || data.page >= data.pageCount}
+                onClick={() => void loadShare(data.page + 1)}
+                className="min-h-9 sm:min-h-7 px-2.5 rounded-full inline-flex items-center gap-1 hover:bg-[var(--lumina-surface)] disabled:opacity-40 transition-colors"
+              >
+                下一页<ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </nav>
+          )}
+          <button
+            type="button"
+            onClick={toggleShareTheme}
+            aria-label={resolvedDark ? '切换浅色外观' : '切换深色外观'}
+            title={resolvedDark ? '切换浅色外观' : '切换深色外观'}
+            className="size-10 sm:size-9 rounded-xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] hover:bg-[var(--lumina-surface-muted)] flex items-center justify-center text-zinc-600 dark:text-zinc-300 transition-colors"
+          >
+            {resolvedDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+          {data.allowDownload && data.items.length > 0 && (
+            <a href={`/api/public/shares/${encodeURIComponent(token)}/download-zip`} className="min-h-10 sm:min-h-9 px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--lumina-accent)] text-white hover:bg-[var(--lumina-accent-hover)] shadow-xs transition-colors flex items-center gap-1.5 shrink-0">
+              <Download className="w-3.5 h-3.5" />打包下载全部
+            </a>
+          )}
+        </div>
       </header>
 
       {httpWarning}
@@ -204,7 +280,9 @@ const SharePage: React.FC<{ token: string }> = ({ token }) => {
       />
 
       {lightboxId !== null && (
-        <Lightbox items={lightboxItems} currentId={lightboxId} onClose={closeShareLightbox} onChangeId={setLightboxId} onMutated={noop} onNotify={notify} shareToken={token} allowDownload={data.allowDownload} />
+        <Suspense fallback={<div className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center text-xs text-zinc-400">正在打开大图…</div>}>
+          <Lightbox items={lightboxItems} currentId={lightboxId} onClose={closeShareLightbox} onChangeId={setLightboxId} onMutated={noop} onNotify={notify} shareToken={token} allowDownload={data.allowDownload} ambientBackdrop />
+        </Suspense>
       )}
 
       {toast && (

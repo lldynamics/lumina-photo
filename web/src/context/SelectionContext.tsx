@@ -51,7 +51,8 @@ function useSelectionActionsController(deps: {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  useLayoutEffect(() => () => rangeRequest.current?.abort(), [buildFilterQuery(nav.baseFilter), nav.section]);
+  const filterKey = buildFilterQuery(nav.baseFilter);
+  useLayoutEffect(() => () => rangeRequest.current?.abort(), [filterKey, nav.section]);
 
   return useMemo(() => {
     const withBatchLock = createBatchLock(deps.batchBusyRef, deps.setBatchBusy);
@@ -370,7 +371,7 @@ function useSelectionActionsController(deps: {
         deps.orderedIdsRef.current = [];
       },
     };
-  }, [deps.selectedIdsRef, deps.lastClickedIdRef, deps.loadedItemMapRef, deps.orderedIdsRef, deps.mutationSeqRef, deps.batchBusyRef, deps.setSelectedIds, deps.setMobileSelectMode, deps.setBatchBusy, deps.setInlineMutation]);
+  }, [ask, deps]);
 }
 
 export interface SelectionStateValue {
@@ -429,10 +430,11 @@ export const SelectionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [nav.section, nav.semanticLoading, nav.semanticResult]);
 
-  const actions = useSelectionActionsController({
+  const actionDependencies = useMemo(() => ({
     selectedIdsRef, lastClickedIdRef, loadedItemMapRef, orderedIdsRef, mutationSeqRef, batchBusyRef,
     setSelectedIds, setMobileSelectMode, setBatchBusy, setInlineMutation,
-  });
+  }), []);
+  const actions = useSelectionActionsController(actionDependencies);
   const stateValue = useMemo(
     () => ({ selectedIds, mobileSelectMode, batchBusy, inlineMutation }),
     [selectedIds, mobileSelectMode, batchBusy, inlineMutation],

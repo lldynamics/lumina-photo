@@ -169,7 +169,7 @@ export function buildWhereClause(
     params.push(`·${city}·`, `·${city}市·`);
   }
   if (filter.screenshotsOnly) clauses.push('m.is_screenshot = 1');
-  if (filter.minRating && filter.minRating > 0) { clauses.push('m.rating >= ?'); params.push(filter.minRating); }
+  if (filter.minRating && filter.minRating > 0) { clauses.push('m.rating > 0 AND m.rating >= ?'); params.push(filter.minRating); }
   if (filter.minFileSizeBytes && filter.minFileSizeBytes > 0) { clauses.push('(m.file_size + COALESCE(m.live_photo_size, 0)) >= ?'); params.push(filter.minFileSizeBytes); }
   if (filter.maxFileSizeBytes && filter.maxFileSizeBytes > 0) { clauses.push('(m.file_size + COALESCE(m.live_photo_size, 0)) <= ?'); params.push(filter.maxFileSizeBytes); }
   if (filter.rawOnly) {

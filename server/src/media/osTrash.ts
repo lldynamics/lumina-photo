@@ -1,13 +1,14 @@
+import { debugFallback } from '../services/logger.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import trash from 'trash';
-import { canonicalTarget, canonicalTargetBestEffort } from './canonicalPath.js';
+import { canonicalTarget, canonicalTargetAsync, canonicalTargetBestEffort } from './canonicalPath.js';
 import type { AppConfig } from '../config.js';
 import { isCaseInsensitiveDirectory } from './folderPrivacy.js';
-import { moveDirectoryAndRecord, transferMediaFiles } from './fileTransfer.js';
+import { customTrashPath, moveToCustomTrash } from './customTrash.js';
 import { atomicFileOps } from './atomicFile.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
 
@@ -40,18 +41,50 @@ function isInside(root: string, target: string, exact: boolean): boolean {
 export function assertRealPathInsideRoot(rootPath: string, targetPath: string, allowExactRoot = false): void {
   try {
     if (isInside(canonicalTarget(rootPath), canonicalTarget(targetPath), allowExactRoot)) return;
-  } catch { /* An unverifiable path cannot authorize a read or write. */ }
+  } catch { /* An unverifiable path cannot authorize a read or write. */ debugFallback('osTrash.verifyRoot'); }
+  throw new UnsafePathError(`Unable to verify path inside library root: ${targetPath}`);
+}
+
+async function isInsideAsync(root: string, target: string, exact: boolean): Promise<boolean> {
+  if (target === root) return exact;
+  if (target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return true;
+  if (!isCaseInsensitiveDirectory(root)) return false;
+  const depth = (value: string) => value.slice(path.parse(value).root.length).split(path.sep).filter(Boolean).length;
+  const up = depth(target) - depth(root);
+  if (up < 0 || (!exact && up === 0)) return false;
+  let ancestor = target;
+  for (let i = 0; i < up; i++) ancestor = path.dirname(ancestor);
+  try {
+    const [expected, actual] = await Promise.all([
+      fsPromises.lstat(root, { bigint: true }),
+      fsPromises.lstat(ancestor, { bigint: true }),
+    ]);
+    return expected.ino !== 0n && expected.dev === actual.dev && expected.ino === actual.ino;
+  } catch {
+    return false;
+  }
+}
+
+async function assertRealPathInsideRootAsync(rootPath: string, targetPath: string, allowExactRoot = false): Promise<void> {
+  try {
+    const [realRoot, realTarget] = await Promise.all([
+      canonicalTargetAsync(rootPath),
+      canonicalTargetAsync(targetPath),
+    ]);
+    if (await isInsideAsync(realRoot, realTarget, allowExactRoot)) return;
+  } catch { /* An unverifiable path cannot authorize a read or write. */ debugFallback('osTrash.verifyRoot'); }
   throw new UnsafePathError(`Unable to verify path inside library root: ${targetPath}`);
 }
 
 /** A predicate for the reserved subtrees of a historical library, or null when disjoint. */
-export function appStorageExclusion(rootPath: string, cfg: AppConfig): ((relativePath: string) => boolean) | null {
+export function appStorageExclusion(rootPath: string, cfg: AppConfig, includeTrash = true): ((relativePath: string) => boolean) | null {
   const root = canonicalTargetBestEffort(rootPath);
   const caseInsensitive = isCaseInsensitiveDirectory(root);
   const fold = (p: string) => caseInsensitive ? privacyCaseFold(p) : p;
   const prefixes = new Set<string>();
   for (const reserved of [cfg.dataDir, cfg.thumbsSmDir, cfg.thumbsLgDir, cfg.facesCacheDir,
-    cfg.videoPreviewsDir, cfg.aiModelsDir, cfg.backupsDir, cfg.tmpDir, cfg.dbPath]) {
+    cfg.videoPreviewsDir, cfg.aiModelsDir, cfg.backupsDir, cfg.tmpDir, cfg.dbPath, includeTrash ? customTrashPath() : undefined]) {
+    if (!reserved) continue;
     const internal = canonicalTargetBestEffort(reserved);
     const rel = path.relative(fold(root), fold(internal));
     if (!rel) return () => true;
@@ -72,10 +105,22 @@ export function appStorageExclusion(rootPath: string, cfg: AppConfig): ((relativ
   };
 }
 
-export function isPathWithinAllowedRoots(candidatePath: string, allowedRoots: string[]): boolean {
-  if (!allowedRoots.length) return true;
+export function isPathWithinAllowedRoots(candidatePath: string, allowedRoots: string[], browseHome = false): boolean {
   try {
     const target = canonicalTarget(candidatePath);
+    const trash = customTrashPath();
+    if (trash && isInside(canonicalTarget(trash), target, true)) return false;
+    if (!allowedRoots.length) {
+      // An unconfigured desktop can browse Home, but may not register or
+      // import the whole profile (including hidden credentials and app data).
+      const home = canonicalTarget(os.homedir());
+      if (home === path.parse(home).root || !isInside(home, target, browseHome)) return false;
+      const parts = path.relative(home, target).split(path.sep);
+      if (parts.some(part => part.startsWith('.'))) return false;
+      if (process.platform === 'darwin' && parts[0]?.toLowerCase() === 'library') return false;
+      if (process.platform === 'win32' && parts[0]?.toLowerCase() === 'appdata') return false;
+      return true;
+    }
     return allowedRoots.some(root => {
       try { return isInside(canonicalTarget(root), target, true); }
       catch { return false; }
@@ -111,16 +156,56 @@ export function resolveSafeMediaPath(
   return targetResolved;
 }
 
+export async function resolveSafeMediaPathAsync(
+  libraryRoot: string,
+  relPath: string,
+): Promise<string> {
+  const rootResolved = path.resolve(libraryRoot);
+  const targetResolved = path.resolve(rootResolved, relPath);
+  if (!(await isInsideAsync(rootResolved, targetResolved, false))) {
+    throw new UnsafePathError(
+      `Refusing path outside library root: ${relPath}`,
+    );
+  }
+  let current = rootResolved;
+  for (const part of path.relative(rootResolved, targetResolved).split(path.sep)) {
+    current = path.join(current, part);
+    try {
+      if ((await fsPromises.lstat(current)).isSymbolicLink()) {
+        throw new UnsafePathError('拒绝访问图库中的符号链接媒体路径');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+      throw error;
+    }
+  }
+  await assertRealPathInsideRootAsync(rootResolved, targetResolved, false);
+  return targetResolved;
+}
+
+export function sharedFolderIdentity(root: string, folder: string): string | null {
+  try {
+    const target = folder ? resolveSafeMediaPath(root, folder) : root;
+    const stat = fs.lstatSync(target, { bigint: true });
+    return stat.isDirectory() && stat.ino !== 0n ? `v1:${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function openCheckedReadFile(file: string, libraryRoot?: string) {
-  const verifyPath = () => libraryRoot === undefined ? file :
-    resolveSafeMediaPath(libraryRoot, path.relative(libraryRoot, file));
-  const before = fs.lstatSync(verifyPath(), { bigint: true });
+  const verifyPath = () => libraryRoot === undefined
+    ? Promise.resolve(file)
+    : resolveSafeMediaPathAsync(libraryRoot, path.relative(libraryRoot, file));
+  const before = await fsPromises.lstat(await verifyPath(), { bigint: true });
   if (!before.isFile()) throw new UnsafePathError('文件不是可读取的常规文件');
   const handle = await fsPromises.open(file,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
-    const stat = await handle.stat({ bigint: true });
-    const current = fs.lstatSync(verifyPath(), { bigint: true });
+    const [stat, current] = await Promise.all([
+      handle.stat({ bigint: true }),
+      verifyPath().then((p) => fsPromises.lstat(p, { bigint: true })),
+    ]);
     const sameFile = (other: typeof stat) =>
       other.isFile() && other.dev === stat.dev && other.ino === stat.ino &&
       (libraryRoot === undefined || other.ctimeNs === stat.ctimeNs);
@@ -131,34 +216,6 @@ export async function openCheckedReadFile(file: string, libraryRoot?: string) {
   } catch (error) {
     await handle.close();
     throw error;
-  }
-}
-
-async function moveFileToDir(srcPath: string, destDir: string): Promise<void> {
-  await fsPromises.mkdir(destDir, { recursive: true });
-  const source = await fsPromises.lstat(srcPath);
-  const parsed = path.parse(srcPath);
-  for (let suffix = 0; ; suffix++) {
-    const dest = path.join(destDir, suffix ? `${parsed.name} (${suffix})${parsed.ext}` : parsed.base);
-    try {
-      if (source.isFile()) {
-        try { await atomicFileOps.renameNoReplace(srcPath, dest); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
-          await transferMediaFiles(srcPath, null, destDir, path.basename(srcPath), 'move', async () => {});
-        }
-      } else if (source.isDirectory()) {
-        await moveDirectoryAndRecord(srcPath, dest, () => {});
-      } else if (source.isSymbolicLink()) {
-        await fsPromises.symlink(await fsPromises.readlink(srcPath), dest);
-        await fsPromises.unlink(srcPath);
-      } else {
-        throw new Error('不支持此文件类型');
-      }
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
   }
 }
 
@@ -182,15 +239,15 @@ async function resolveVerifiedRealStagedPath(pinnedFile: string, realStagedPath?
     ) {
       return realStagedPath;
     }
-  } catch { /* fall back to pinned path */ }
+  } catch { /* fall back to pinned path */ debugFallback('osTrash.verifyStagedPath'); }
   return null;
 }
 
 /** The caller has already captured and verified this entry in a pinned, private staging directory. */
 export async function trashCapturedImport(file: string, originalPath?: string, realStagedPath?: string): Promise<void> {
-  const testDir = process.env.LUMINA_TRASH_DIR;
-  if (testDir) {
-    await moveFileToDir(file, path.resolve(testDir));
+  const customDir = customTrashPath();
+  if (customDir) {
+    await moveToCustomTrash(file, customDir, originalPath);
     return;
   }
   // On Linux, write XDG .trashinfo with the real original inbox path while moving via the pinned
@@ -216,11 +273,11 @@ export async function trashCapturedImport(file: string, originalPath?: string, r
           await atomicFileOps.renameNoReplace(file, destPath);
           return;
         } catch (err) {
-          await fsPromises.rm(infoPath, { force: true }).catch(() => {});
+          await fsPromises.rm(infoPath, { force: true }).catch(() => debugFallback('osTrash.removeTrashInfo'));
           if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
         }
       }
-    } catch { /* fall through to trash library with verified non-ephemeral path */ }
+    } catch { /* fall through to trash library with verified non-ephemeral path */ debugFallback('osTrash.moveToSystemTrash'); }
   }
   const verifiedReal = await resolveVerifiedRealStagedPath(file, realStagedPath);
   await trash([verifiedReal ?? file], { glob: false });
@@ -231,7 +288,7 @@ export async function moveFilesToOsTrash(
   allowedRoots: string[],
   verify?: (file: string) => Promise<void>,
   recycle: (files: string[]) => Promise<void> = files => trash(files, { glob: false }),
-): Promise<{ trashed: string[]; errors: string[] }> {
+): Promise<{ trashed: string[]; errors: string[]; retained?: string[] }> {
   const resolvedRoots = allowedRoots.map((r) => path.resolve(r));
   const validExisting: string[] = [];
   const errors: string[] = [];
@@ -260,14 +317,14 @@ export async function moveFilesToOsTrash(
     return { trashed: [], errors };
   }
 
-  const testTrashDir = process.env.LUMINA_TRASH_DIR;
-  if (testTrashDir) {
-    const resolvedTrashDir = path.resolve(testTrashDir);
+  const resolvedTrashDir = customTrashPath();
+  if (resolvedTrashDir) {
     const trashed: string[] = [];
+    const retained: string[] = [];
     for (const filePath of validExisting) {
       try {
-        await verify?.(filePath);
-        await moveFileToDir(filePath, resolvedTrashDir);
+        const result = await moveToCustomTrash(filePath, resolvedTrashDir, filePath, verify && (() => verify(filePath)));
+        if (result.retained) retained.push(filePath);
         trashed.push(filePath);
       } catch (err) {
         if (err instanceof UnsafePathError) throw err;
@@ -276,7 +333,7 @@ export async function moveFilesToOsTrash(
         );
       }
     }
-    return { trashed, errors };
+    return retained.length ? { trashed, errors, retained } : { trashed, errors };
   }
 
   const trashed: string[] = [];

@@ -39,14 +39,14 @@ export const FolderPrivacyModal: React.FC<{
   const [forceAdminReset, setForceAdminReset] = useState(false);
   const [success, setSuccess] = useState<string | null>(null);
   const act = useAsyncAction('操作失败');
+  const { clearError } = act;
 
   useEffect(() => {
     if (!open || !target) return;
     setScope(target.exclusionScope); setIsLocked(target.isLocked); setIsUnlocked(target.isUnlocked);
     setLockMode('change'); setCurrentPasscode(''); setNewPasscode(''); setConfirmPasscode('');
-    setForceAdminReset(false); act.clearError(); setSuccess(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, target]);
+    setForceAdminReset(false); clearError(); setSuccess(null);
+  }, [clearError, open, target]);
 
   if (!open || !target) return null;
 
@@ -191,7 +191,7 @@ export const FolderPrivacyModal: React.FC<{
             <form onSubmit={handleChangeOrRemoveLock} className="space-y-2.5 pt-1">
               <SegmentedControl
                 fullWidth size="sm" value={lockMode}
-                onChange={(m) => { setLockMode(m); act.clearError(); }}
+                onChange={(m) => { setLockMode(m); clearError(); }}
                 className="border border-zinc-200 dark:border-zinc-700"
                 options={[
                   { id: 'change', label: '修改密码', activeClassName: 'bg-amber-600 text-white font-medium' },

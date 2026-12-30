@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -15,6 +16,8 @@ import {
   MACOS_RELEASE_APP_BUNDLE_NAME,
   MACOS_RELEASE_BUNDLE_IDENTIFIER,
 } from './desktop-paths.mjs';
+
+const debugFallback = debuglog('lumina');
 
 export const APP_DISPLAY_NAME = '自己用的一个相册';
 export { getMacosDevBundlePath, MACOS_APP_BUNDLE_NAME };
@@ -59,7 +62,7 @@ export function findExecutableInPath(cmd) {
       }
       return full;
     } catch {
-      // ignore
+      debugFallback('build-desktop.searchPath');
     }
   }
   return null;
@@ -87,12 +90,14 @@ function computeDesktopFingerprint(projectDir, platform) {
   const inputs = [
     'package.json',
     'web/public/icon.svg',
+    'desktop/assets/tray-icon.svg',
     'desktop/macos/LuminaTray.swift',
     'desktop/linux/lumina-tray.py',
     'scripts/build-desktop.mjs',
     'scripts/desktop-paths.mjs',
     'scripts/autostart.mjs',
     'server/src/services/allowedRoots.mjs',
+    'server/src/services/listenerAddress.mjs',
   ];
 
   for (const rel of inputs) {
@@ -207,6 +212,32 @@ export function buildLinuxLauncherDesktop({
   ].join('\n');
 }
 
+function packPngBuffersToIco(entries) {
+  // Standard ICO header (6 bytes) + 16-byte directory entry per image + raw PNG payloads.
+  const count = entries.length;
+  const headerSize = 6 + count * 16;
+  let offset = headerSize;
+  const dir = Buffer.alloc(headerSize);
+  dir.writeUInt16LE(0, 0); // reserved
+  dir.writeUInt16LE(1, 2); // type = 1 (ICO)
+  dir.writeUInt16LE(count, 4);
+
+  entries.forEach(({ size, buffer }, idx) => {
+    const pos = 6 + idx * 16;
+    dir.writeUInt8(size >= 256 ? 0 : size, pos); // 0 encodes 256px
+    dir.writeUInt8(size >= 256 ? 0 : size, pos + 1);
+    dir.writeUInt8(0, pos + 2); // palette colors
+    dir.writeUInt8(0, pos + 3); // reserved
+    dir.writeUInt16LE(1, pos + 4); // color planes
+    dir.writeUInt16LE(32, pos + 6); // bits per pixel
+    dir.writeUInt32LE(buffer.length, pos + 8);
+    dir.writeUInt32LE(offset, pos + 12);
+    offset += buffer.length;
+  });
+
+  return Buffer.concat([dir, ...entries.map((e) => e.buffer)]);
+}
+
 async function generatePngAssets(projectDir) {
   const sharp = loadSharp(projectDir);
   const svgPath = path.join(projectDir, 'web', 'public', 'icon.svg');
@@ -219,10 +250,25 @@ async function generatePngAssets(projectDir) {
     .png()
     .toFile(path.join(assetsDir, 'app-icon.png'));
 
-  await sharp(svgBuffer, { density: 144 })
+  const traySvgPath = path.join(assetsDir, 'tray-icon.svg');
+  const traySource = fs.existsSync(traySvgPath) ? fs.readFileSync(traySvgPath) : svgBuffer;
+  await sharp(traySource, { density: 288 })
     .resize(64, 64)
     .png()
     .toFile(path.join(assetsDir, 'tray-icon.png'));
+
+  // Multi-resolution Windows ICO (16..256px); use crisp tray artwork at small sizes (<=32px).
+  const icoSizes = [16, 24, 32, 48, 64, 256];
+  const icoEntries = [];
+  for (const size of icoSizes) {
+    const src = size <= 32 ? traySource : svgBuffer;
+    const buffer = await sharp(src, { density: Math.max(144, Math.round((size / 64) * 144)) })
+      .resize(size, size)
+      .png()
+      .toBuffer();
+    icoEntries.push({ size, buffer });
+  }
+  fs.writeFileSync(path.join(assetsDir, 'app-icon.ico'), packPngBuffersToIco(icoEntries));
 
   return { sharp, svgBuffer };
 }
@@ -231,6 +277,29 @@ async function generateMacosIcns(sharp, svgBuffer, destIcnsPath) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-icns-'));
   const iconsetDir = path.join(tempRoot, 'AppIcon.iconset');
   fs.mkdirSync(iconsetDir, { recursive: true });
+
+  // macOS HIG squircle occupies ~82.4% (844/1024) of canvas so Dock icons match native apps.
+  const macCanvasSize = 1024;
+  const macInnerSize = 844;
+  const macOffset = Math.round((macCanvasSize - macInnerSize) / 2);
+  const innerPng = await sharp(svgBuffer, { density: 300 })
+    .resize(macInnerSize, macInnerSize)
+    .png()
+    .toBuffer();
+  const dropShadowSvg = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+      <defs>
+        <filter id="s" x="-15%" y="-15%" width="130%" height="135%">
+          <feGaussianBlur stdDeviation="20" />
+        </filter>
+      </defs>
+      <rect x="${macOffset}" y="${macOffset + 14}" width="${macInnerSize}" height="${macInnerSize}" rx="191" fill="#000000" fill-opacity="0.32" filter="url(#s)" />
+    </svg>`,
+  );
+  const macMasterPng = await sharp(dropShadowSvg)
+    .composite([{ input: innerPng, left: macOffset, top: macOffset }])
+    .png()
+    .toBuffer();
 
   const specs = [
     ['icon_16x16.png', 16],
@@ -247,7 +316,7 @@ async function generateMacosIcns(sharp, svgBuffer, destIcnsPath) {
 
   try {
     for (const [filename, size] of specs) {
-      await sharp(svgBuffer, { density: Math.max(72, Math.round((size / 512) * 300)) })
+      await sharp(macMasterPng)
         .resize(size, size)
         .png()
         .toFile(path.join(iconsetDir, filename));
@@ -289,6 +358,7 @@ export async function buildDesktop({
       }
     } catch {
       // Rebuild on missing or unreadable stamp
+      debugFallback('build-desktop.readStamp');
     }
   }
 

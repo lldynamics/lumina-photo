@@ -1,6 +1,11 @@
 .git
 .github
-mobile/
+mobile/*
+!mobile/nas
+mobile/nas/*
+!mobile/nas/server.mjs
+!mobile/nas/devices.mjs
+!mobile/nas/receipts.mjs
 .lumina-build
 dist
 desktop
@@ -20,6 +25,9 @@ web/tests
 
 # Persistent data, unpublished builds and private configuration
 data
+transfer-primary
+transfer-backup
+ingest-inbox
 .data
 release
 .lumina-photo

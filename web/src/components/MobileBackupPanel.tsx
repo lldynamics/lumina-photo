@@ -1,3 +1,4 @@
+import { ReceiverSetupCheck } from './ReceiverSetupCheck';
 import { useConfirm } from './shared/Confirmation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -140,6 +141,7 @@ export const MobileBackupPanel: React.FC<{
   const watcherRequest = useRef<AbortController | null>(null);
   useEffect(() => () => { cleanupAbortRef.current?.abort(); watcherRequest.current?.abort(); }, []);
 
+  const { setError: setWatcherError } = act;
   const loadWatchers = useCallback(async (silent = false) => {
     if (silent && watcherRequest.current) return;
     watcherRequest.current?.abort();
@@ -148,7 +150,7 @@ export const MobileBackupPanel: React.FC<{
     if (!silent) setLoading(true);
     const res = await api.getIngestWatchers(controller.signal).catch((error: unknown) => {
       if (!silent && !controller.signal.aborted && (error as Error).name !== 'AbortError') {
-        act.setError((error as Error).message || '加载自动收件箱失败');
+        setWatcherError((error as Error).message || '加载自动收件箱失败');
       }
       return null;
     });
@@ -159,7 +161,7 @@ export const MobileBackupPanel: React.FC<{
       if (!silent && res.watchers.length === 0) setShowCreateForm(true);
     }
     if (!silent) setLoading(false);
-  }, [act.setError]);
+  }, [setWatcherError]);
 
   useEffect(() => { void loadWatchers(); }, [loadWatchers]);
   useEffect(() => { if (step === 'inbox' && showCreateForm && !browse) void loadDir(); }, [step, showCreateForm, browse, loadDir]);
@@ -424,8 +426,8 @@ export const MobileBackupPanel: React.FC<{
           <span className="block mt-1 text-zinc-600 dark:text-zinc-300">扫码打开网页版，查看这台主机的图库。</span>
         </button>
         <button type="button" disabled={stepBusy} onClick={() => { setReceiveOnly(false); goTo(watchers.length === 1 && targetReady ? 'pair' : 'inbox'); }}
-          className="p-3 rounded-2xl border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/25 hover:bg-blue-100 dark:hover:bg-blue-950 text-left">
-          <span className="flex items-center gap-2 text-sm font-semibold text-blue-800 dark:text-blue-200"><Smartphone className="size-4" />设置 iPhone 备份</span>
+          className="p-3 rounded-2xl border border-[var(--lumina-accent-border)] bg-[var(--lumina-accent-soft)] hover:brightness-95 dark:hover:brightness-110 text-left transition-all">
+          <span className="flex items-center gap-2 text-sm font-semibold text-[var(--lumina-accent-text)]"><Smartphone className="size-4" />设置 iPhone 备份</span>
           <span className="block mt-1 text-zinc-600 dark:text-zinc-300">用Lumina 相册配对，把原件传到 NAS。</span>
         </button>
       </div>
@@ -434,14 +436,26 @@ export const MobileBackupPanel: React.FC<{
         <button type="button" disabled={stepBusy} onClick={() => goTo('summary')} aria-pressed={step === 'summary'}
           className="min-h-9 px-2 rounded-lg text-zinc-600 dark:text-zinc-300 aria-pressed:bg-zinc-100 dark:aria-pressed:bg-zinc-800 font-medium">概览</button>
         {SETUP_STEPS.map(s => <button key={s.id} type="button" aria-label={s.label} disabled={stepBusy} onClick={() => goTo(s.id)} aria-pressed={step === s.id}
-          className="min-h-9 px-2 rounded-lg text-zinc-700 dark:text-zinc-200 aria-pressed:bg-blue-500/10 aria-pressed:text-blue-700 dark:aria-pressed:text-blue-300 font-medium">
+          className="min-h-9 px-2 rounded-lg text-zinc-700 dark:text-zinc-200 aria-pressed:bg-[var(--lumina-accent-soft)] aria-pressed:text-[var(--lumina-accent-text)] font-medium">
           <span className="sm:hidden">{s.short}</span><span className="hidden sm:inline">{s.label}</span>
         </button>)}
       </div>
 
+      {step === 'summary' && !loading && !watchers.length && !act.error && (
+        <section className="rounded-xl border border-[var(--lumina-accent-border)] p-3 space-y-2">
+          <h3 className="font-semibold">第一次备份到 NAS</h3>
+          <ol className="list-decimal pl-5 space-y-1 leading-relaxed">
+            <li>准备主存储与独立备份卷。另行设置原件复制任务。</li>
+            <li>需要自动入库时，先让两个服务挂载同一收件箱，创建规则后再绑定目标。</li>
+            <li>配对手机，核对收件箱，上传一张样本并抽样读回。</li>
+          </ol>
+          <button type="button" className="tool-primary min-h-10" onClick={() => { setReceiveOnly(false); goTo('inbox'); }}>设置自动入库</button>
+          <button type="button" className="tool-btn min-h-10" onClick={() => { setReceiveOnly(true); goTo('pair'); }}>先仅接收</button>
+        </section>
+      )}
       {step === 'summary' && <section className="space-y-2">
         <h3 className="text-sm font-semibold flex flex-wrap gap-x-2 items-center"><FolderSync className="size-4 max-sm:hidden" />自动收件箱 · {loading ? '正在读取' : watchers.length + ' 个'}
-          <button type="button" onClick={() => goTo('inbox')} className="text-xs font-medium text-blue-700 dark:text-blue-300 min-h-8">{watchers.length ? '管理收件箱' : '新建收件箱'}</button>
+          <button type="button" onClick={() => goTo('inbox')} className="text-xs font-medium text-[var(--lumina-accent-text)] min-h-8">{watchers.length ? '管理收件箱' : '新建收件箱'}</button>
           {onOpenInbox && <button type="button" onClick={onOpenInbox} className="ml-auto text-xs inline-flex items-center gap-1 min-h-8"><Inbox className="size-4" />待整理<span className="hidden sm:inline">挑片</span></button>}
         </h3>
         {!loading && !watchers.length && !act.error && <p className="leading-relaxed text-zinc-600 dark:text-zinc-300">
@@ -850,6 +864,9 @@ export const MobileBackupPanel: React.FC<{
 
       </>}
 
+      {step === 'verify' && !receiveOnly && selectedWatcher && (
+        <ReceiverSetupCheck key={selectedWatcher.id + ':' + selectedWatcher.updatedAt} watcherId={selectedWatcher.id} />
+      )}
       {step === 'verify' && <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 space-y-2">
         <h3 className="text-sm font-semibold">先用一张照片验证</h3>
         <ol className="list-decimal pl-5 leading-relaxed space-y-1">
@@ -857,7 +874,7 @@ export const MobileBackupPanel: React.FC<{
           <li>{receiveOnly ? '仅接收模式下，请在接收端检查收到的原件和实况配对。' : '刷新后核对设备名、时间和入库回执。到目标目录打开原图，实况照片还需播放视频。'}</li>
           <li>检查独立备份核验状态，返回手机重新核验原件。任何一步不确定时都请保留手机原件。</li>
         </ol>
-        {!receiveOnly && selectedWatcher && onJumpToFolder && <button type="button" className="text-blue-700 dark:text-blue-300 min-h-9"
+        {!receiveOnly && selectedWatcher && onJumpToFolder && <button type="button" className="text-[var(--lumina-accent-text)] min-h-9"
           onClick={() => onJumpToFolder(selectedWatcher.targetLibraryId, selectedWatcher.targetFolderPath)}>打开目标目录 · {selectedWatcher.targetLibraryName} / {selectedWatcher.targetFolderPath || '根目录'}</button>}
       </div>}
       {(step === 'summary' || (step === 'verify' && !receiveOnly)) && <TransferHistoryPanel
@@ -867,13 +884,13 @@ export const MobileBackupPanel: React.FC<{
 
       {step === 'pair' && <>
 
-      <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-950/20 overflow-hidden">
-        <div className="px-4 py-3 border-b border-indigo-200/70 dark:border-indigo-500/25 flex flex-wrap items-center justify-between gap-2">
+      <div className="rounded-2xl border border-[var(--lumina-accent-border)] bg-[var(--lumina-accent-soft)] overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--lumina-accent-border)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <QrCode className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <QrCode className="w-4 h-4 text-[var(--lumina-accent-text)]" />
             <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">Lumina 相册 · 自动发现与扫码配对</span>
           </div>
-          <span className="text-[11px] text-indigo-700 dark:text-indigo-300 flex items-center gap-1">
+          <span className="text-[11px] text-[var(--lumina-accent-text)] flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5" />令牌仅内存临时生成，不落库不进备份
           </span>
         </div>
@@ -912,7 +929,7 @@ export const MobileBackupPanel: React.FC<{
                 disabled={pairingBusy}
                 onChange={(e) => { setPairing(null); setPairEndpoint(e.target.value); }}
                 placeholder="https://nas.example.com:18370"
-                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
+                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-[var(--lumina-accent)]"
               />
             </Field>
             <details className="space-y-2">
@@ -925,7 +942,7 @@ export const MobileBackupPanel: React.FC<{
                 disabled={pairingBusy}
                 onChange={(e) => { setPairing(null); setPairToken(e.target.value); }}
                 placeholder="留空自动生成，或填已有 32+ 位令牌"
-                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-indigo-500"
+                className="w-full px-2.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono outline-none focus:border-[var(--lumina-accent)]"
               />
             </Field>
             </details>
@@ -948,16 +965,16 @@ export const MobileBackupPanel: React.FC<{
               <button
                 type="submit"
                 disabled={pairingBusy || !pairEndpoint.trim() || (!receiveOnly && !targetReady)}
-                className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium flex items-center gap-1.5"
+                className="px-3.5 py-1.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] disabled:opacity-50 text-white font-medium flex items-center gap-1.5 transition-colors"
               >
-                {pairingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                {pairingBusy ? <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
                 {pairing ? '重新生成配对码' : '生成配对二维码'}
               </button>
             </div>
           </div>
 
           {pairing && (
-            <div className="mt-2 rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-white dark:bg-zinc-900 p-4 flex flex-col sm:flex-row gap-4 items-start">
+            <div className="mt-2 rounded-2xl border border-[var(--lumina-accent-border)] bg-white dark:bg-zinc-900 p-4 flex flex-col sm:flex-row gap-4 items-start">
               <div className="w-40 h-40 rounded-xl bg-white p-2 border border-zinc-200 shrink-0 self-center sm:self-start">
                 <img src={svgToDataUrl(pairing.qrSvg)} alt="Lumina 相册备份配对二维码" className="w-full h-full object-contain" />
               </div>
@@ -966,7 +983,7 @@ export const MobileBackupPanel: React.FC<{
                   <button
                     type="button"
                     onClick={() => void copyPairing(pairing.pairingUri, 'pair-uri', '已复制配对链接，可在 Lumina 相册点「从剪贴板导入地址或配对码」')}
-                    className="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium flex items-center gap-1"
+                    className="px-2.5 py-1.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white font-medium flex items-center gap-1 transition-colors"
                   >
                     {copiedKey === 'pair-uri' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}复制配对链接
                   </button>
@@ -983,6 +1000,12 @@ export const MobileBackupPanel: React.FC<{
                   <summary className="cursor-pointer font-medium py-1.5">高级配置 · NAS 接收端（含口令）</summary>
                   <p className="text-amber-800 dark:text-amber-300">配置含访问令牌，仅供受信任的接收端使用。请勿分享、截图或提交到代码库。</p>
                   <p>接收目录和独立备份目录请填写不同挂载卷的绝对路径，两者都要与自动收件箱分开。接收端只核验独立副本，请另行配置备份任务。</p>
+                  {pairing.targetLabel && (
+                    <div className="space-y-1 break-all">
+                      <p>Compose 自动入库须同时加载 <code>docker-compose.ingest.yml</code>。将此目标标识配置到接收器。</p>
+                      <ConfigSnippet value={'LUMINA_TRANSFER_TARGET_ID=' + pairing.targetLabel} label="复制入库目标标识" onNotify={onNotify} />
+                    </div>
+                  )}
                   {pairing.exportDir && (
                     <p className="break-all">
                       自动收件箱 <code>{pairing.exportDir}</code> 应与接收端的导出目录对应。
@@ -1006,13 +1029,13 @@ export const MobileBackupPanel: React.FC<{
         </form>
       </div>
 
-      <button type="button" disabled={stepBusy} onClick={() => goTo('verify')} className="px-4 min-h-10 rounded-xl bg-blue-600 text-white">已在手机配对，验证样本</button>
+      <button type="button" disabled={stepBusy} onClick={() => goTo('verify')} className="px-4 min-h-10 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white transition-colors">已在手机配对，验证样本</button>
       </>}
 
       <details className="rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
         <summary className="p-4 cursor-pointer font-medium text-sm">其他同步方式和详细指南</summary>
         <div className="px-4 py-3 bg-zinc-50 dark:bg-zinc-800/60 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-          <div className="font-semibold text-sm flex items-center gap-2"><Smartphone className="w-4 h-4 text-blue-500" />手机 / NAS 自动备份与清理指南</div>
+          <div className="font-semibold text-sm flex items-center gap-2"><Smartphone className="w-4 h-4 text-[var(--lumina-accent-text)]" />手机 / NAS 自动备份与清理指南</div>
           <SegmentedControl
             value={guideTab}
             onChange={setGuideTab}

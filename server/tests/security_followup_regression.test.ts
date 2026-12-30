@@ -147,6 +147,37 @@ test('anonymous logout creates no revocation records and environment cookies hav
   assert.equal(browser.statusCode, 403);
 });
 
+test('logout reports a failed revocation and can be retried without losing the session', async t => {
+  const { app, db, cfg } = await setup(t, 'fixture-admin', buildProductionApp);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', remoteAddress, payload: { passcode: cfg.adminPasscodeEnv } });
+  assert.equal(login.statusCode, 200);
+  const headers = { cookie: sessionCookie(login.headers['set-cookie']), 'x-lumina-session-proof': String(login.headers['x-lumina-session-proof']) };
+  const logout = () => app.inject({ method: 'POST', url: '/api/auth/logout', remoteAddress, headers });
+  const active = async () => (await app.inject({ url: '/api/auth/status', remoteAddress, headers })).json().authenticated;
+  assert.equal(await active(), true);
+  db.exec('PRAGMA query_only=ON');
+  try {
+    const failed = await logout();
+    assert.equal(failed.statusCode, 503);
+    assert.equal(failed.headers['set-cookie'], undefined);
+    assert.ok(!failed.json().ok);
+  } finally {
+    db.exec('PRAGMA query_only=OFF');
+  }
+  assert.equal(await active(), true);
+  assert.equal(db.prepare("SELECT count(*) n FROM audit_logs WHERE action='auth.logout'").get()?.n, 0);
+  // A failure after the first write must roll back the whole change.
+  db.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON user_sessions BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  assert.equal((await logout()).statusCode, 503);
+  assert.equal(db.prepare('SELECT count(*) n FROM revoked_sessions').get()?.n, 0);
+  assert.equal(await active(), true);
+  db.exec('DROP TRIGGER fail_delete');
+  assert.equal((await logout()).statusCode, 200);
+  assert.equal(await active(), false);
+  assert.equal(db.prepare('SELECT count(*) n FROM user_sessions').get()?.n, 0);
+  assert.equal(db.prepare('SELECT count(*) n FROM revoked_sessions').get()?.n, 1);
+});
+
 test('folder creation uses the same path for privacy checks and disk operations', async (t) => {
   const { app, db, library, libraryId } = await setup(t);
   const now = new Date().toISOString();

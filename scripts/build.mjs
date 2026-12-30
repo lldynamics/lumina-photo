@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { availableParallelism, totalmem } from 'node:os';
@@ -6,6 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { runChild } from './run-child.mjs';
 import { fileURLToPath } from 'node:url';
 import { requireSupportedRuntime } from './check-runtime.mjs';
+
+const debugFallback = debuglog('lumina');
 
 const DatabaseSync = await requireSupportedRuntime();
 if (process.argv.includes('--check-runtime')) process.exit(0);
@@ -99,7 +102,7 @@ async function build() {
     try {
       const previous = JSON.parse(fs.readFileSync(path.join(destinations[0], stampName), 'utf8'));
       if (previous.commit === commit && previous.sources === sources && previous.outputs === fingerprint(destinations)) return;
-    } catch { /* Missing or incomplete output needs a fresh build. */ }
+    } catch { /* Missing or incomplete output needs a fresh build. */ debugFallback('build.readBuildOutputs'); }
   }
   const npmCli = resolveNpmCli();
   const stages = [];

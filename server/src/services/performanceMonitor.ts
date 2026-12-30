@@ -1,3 +1,4 @@
+import { debugFallback } from './logger.js';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { readFile, stat, statfs } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -113,7 +114,7 @@ export function startPerformanceMonitor(dbPath: string) {
       pending = false;
     }
   }
-  const timer = setInterval(() => void sample().catch(() => {}), interval);
+  const timer = setInterval(() => void sample().catch(() => debugFallback('performanceMonitor.sample')), interval);
   timer.unref();
   return () => {
     stopped = true;

@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -115,7 +116,7 @@ async function makeTempFile(cfg: AppConfig, ext: string): Promise<string> {
 
 const tempFileResult = (filePath: string) => ({
   filePath,
-  cleanup: async () => { await fs.unlink(filePath).catch(() => {}); },
+  cleanup: async () => { await fs.unlink(filePath).catch(() => debugFallback('imagePipeline.removeSource')); },
 });
 
 async function verifyDecodedPreview(file: string) {
@@ -237,7 +238,7 @@ export async function decodeToSharpSource(
     try {
       await extractVideoPoster(inputPath, tmpPoster, durationMs, access && { ...access, tmpDir: cfg.tmpDir });
     } catch (error) {
-      await fs.unlink(tmpPoster).catch(() => {});
+      await fs.unlink(tmpPoster).catch(() => debugFallback('imagePipeline.removePoster'));
       throw error;
     }
     return tempFileResult(tmpPoster);
@@ -280,7 +281,7 @@ export async function decodeToSharpSource(
       } catch {
         // An extractor can leave a partial output that prevents the next
         // extractor from creating its file with exclusive access.
-        await fs.unlink(tmpJpg).catch(() => {});
+        await fs.unlink(tmpJpg).catch(() => debugFallback('imagePipeline.removeJPEG'));
       }
     }
     let nativeError: unknown;
@@ -303,7 +304,7 @@ export async function decodeToSharpSource(
         nativeError = err;
       }
     }
-    await fs.unlink(tmpJpg).catch(() => {});
+    await fs.unlink(tmpJpg).catch(() => debugFallback('imagePipeline.removeJPEG'));
     if (process.platform === 'linux' || process.platform === 'darwin') {
       const tiff = await makeTempFile(cfg, 'tiff');
       try {
@@ -311,7 +312,7 @@ export async function decodeToSharpSource(
         if (!(await fileExistsNonEmpty(tiff))) throw new Error('LibRaw 未生成预览');
         return tempFileResult(tiff);
       } catch (error) {
-        await fs.unlink(tiff).catch(() => {});
+        await fs.unlink(tiff).catch(() => debugFallback('imagePipeline.removeTIFF'));
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
@@ -412,7 +413,7 @@ async function runDedupedPreviewJob<T>(
       }
       return await runWithHeicFallback(ext, (force) => runAttempt(effectiveInput, attemptAccess, force, isStale));
     } finally {
-      if (staged) await staged.cleanup().catch(() => {});
+      if (staged) await staged.cleanup().catch(() => debugFallback('imagePipeline.cleanUpStage'));
       releaseSlot();
     }
   })().finally(() => {
@@ -483,7 +484,7 @@ export async function generateSmallThumbAndHash(
 
       return { thumbPath: outPath, thumbhash, phash, width: width || outInfo.width, height: height || outInfo.height };
     } catch (err) {
-      if (tmpOut) await fs.unlink(tmpOut).catch(() => {});
+      if (tmpOut) await fs.unlink(tmpOut).catch(() => debugFallback('imagePipeline.removeThumbnail'));
       throw err;
     } finally {
       await source.cleanup();
@@ -502,9 +503,12 @@ export async function ensureLargePreview(
 ): Promise<string> {
   access?.checkAccess();
   const outPath = getLargeThumbPath(cfg, mediaId);
-  if (await fileExistsNonEmpty(outPath)) {
-    const now = new Date();
-    fs.utimes(outPath, now, now).catch(() => {});
+  const existing = await fs.stat(outPath).catch(() => null);
+  if (existing && existing.isFile() && existing.size > 0) {
+    if (Date.now() - existing.mtimeMs > 10 * 60_000) {
+      const now = new Date();
+      fs.utimes(outPath, now, now).catch(() => debugFallback('imagePipeline.touchPreview'));
+    }
     return outPath;
   }
 
@@ -529,11 +533,11 @@ export async function ensureLargePreview(
 
       if (Date.now() - lastEvictAt > 60_000) {
         lastEvictAt = Date.now();
-        pruneLargeThumbCache(cfg).catch(() => {});
+        pruneLargeThumbCache(cfg).catch(() => debugFallback('imagePipeline.pruneCache'));
       }
       return outPath;
     } catch (err) {
-      if (tmpOut) await fs.unlink(tmpOut).catch(() => {});
+      if (tmpOut) await fs.unlink(tmpOut).catch(() => debugFallback('imagePipeline.removePreview'));
       throw err;
     } finally {
       await source.cleanup();
@@ -561,10 +565,10 @@ export async function deleteCachedThumbs(cfg: AppConfig, mediaId: number, faceId
   smallInFlight.delete(mediaId);
   largeInFlight.delete(mediaId);
   await Promise.all([
-    fs.unlink(getSmallThumbPath(cfg, mediaId)).catch(() => {}),
-    fs.unlink(getLargeThumbPath(cfg, mediaId)).catch(() => {}),
-    fs.unlink(path.join(cfg.videoPreviewsDir, `${mediaId}.mp4`)).catch(() => {}),
-    ...faceIds.map((fid) => fs.unlink(path.join(cfg.facesCacheDir, `${fid}.webp`)).catch(() => {})),
+    fs.unlink(getSmallThumbPath(cfg, mediaId)).catch(() => debugFallback('imagePipeline.removeSmallThumbnail')),
+    fs.unlink(getLargeThumbPath(cfg, mediaId)).catch(() => debugFallback('imagePipeline.removeLargeThumbnail')),
+    fs.unlink(path.join(cfg.videoPreviewsDir, `${mediaId}.mp4`)).catch(() => debugFallback('imagePipeline.removeVideoPreview')),
+    ...faceIds.map((fid) => fs.unlink(path.join(cfg.facesCacheDir, `${fid}.webp`)).catch(() => debugFallback('imagePipeline.removeFaceThumbnail'))),
   ]);
 }
 
@@ -601,7 +605,7 @@ export async function withFullResolutionPhoto<T>(
       }
     });
   } finally {
-    if (staged) await staged.cleanup().catch(() => {});
+    if (staged) await staged.cleanup().catch(() => debugFallback('imagePipeline.cleanUpStage'));
     release();
   }
 }

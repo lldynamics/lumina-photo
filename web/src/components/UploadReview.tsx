@@ -81,8 +81,11 @@ export function UploadReview({ folder, albums }: { folder: FlatFolderOption; alb
 
   if (!files.length) return <Notice tone="info">全部文件已单独暂停，请在待传列表中恢复。</Notice>;
   const lowSpace = review && review.freeBytes !== null && review.freeBytes < review.bytes + review.reserveBytes;
+  const capacityPct = review && review.freeBytes !== null && review.freeBytes > 0
+    ? Math.min(100, Math.round(((review.bytes + review.reserveBytes) / review.freeBytes) * 100))
+    : 0;
   return (
-    <section className="rounded-xl bg-zinc-50 dark:bg-zinc-800/60 p-3 text-xs space-y-2">
+    <section className="rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface-muted)]/75 p-3.5 text-xs space-y-2.5">
       <div className="flex flex-wrap items-center gap-2 justify-between">
         <div className="min-w-0">
           <div className="font-medium">预计上传 {files.length} 个文件 · {formatBytes(bytes)}</div>
@@ -104,7 +107,7 @@ export function UploadReview({ folder, albums }: { folder: FlatFolderOption; alb
       {progress && <div role="status">{progress}</div>}
       {error && <Notice tone="error">{error}</Notice>}
       {review && (
-        <div className="space-y-2" role="status">
+        <div className="space-y-2.5" role="status">
           <div className="grid grid-cols-2 gap-2 tabular-nums">
             <span>预检后待传 {review.newCount} 个文件</span>
             <span>预计流量 {formatBytes(review.bytes)}</span>
@@ -113,6 +116,20 @@ export function UploadReview({ folder, albums }: { folder: FlatFolderOption; alb
             <span>目标盘剩余 {review.freeBytes === null ? '未知' : formatBytes(review.freeBytes)}</span>
             <span>需保留 {formatBytes(review.reserveBytes)}</span>
           </div>
+          {review.freeBytes !== null && review.freeBytes > 0 && (
+            <div className="space-y-1">
+              <div className="h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${lowSpace ? 'bg-amber-500' : 'bg-[var(--lumina-accent)]'}`}
+                  style={{ width: `${Math.max(4, capacityPct)}%` }}
+                />
+              </div>
+              <div className="flex justify-between text-[10px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                <span>本次占用 + 安全保留约占当前剩余空间的 {capacityPct}%</span>
+                <span>剩余 {formatBytes(review.freeBytes)}</span>
+              </div>
+            </div>
+          )}
           {lowSpace && <Notice tone="warn">预计目标磁盘空间不足，请减少本次选择或释放空间。</Notice>}
           {review.conflicts === null ? (
             <div>{structureMode === 'by_month' ? '按拍摄年月归档时，上传后才能核对同名文件。' : '当前服务端将在上传时核对同名文件。'}</div>
@@ -139,7 +156,7 @@ export function AddDuplicatesToAlbum({ result, albums }: {
   const [albumId, setAlbumId] = useState(assignAlbumId);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const ids = useMemo(() => Array.from(new Set(result.duplicates.map(item => item.existingMediaId).filter(id => id > 0))), [result]);
+  const ids = useMemo(() => Array.from(new Set(result.duplicates.map(item => item.existingMediaId).filter(id => id > 0).concat(result.additionalDuplicateIds ?? []))), [result]);
   if (!ids.length || !albums.length) return null;
   const add = async () => {
     if (!albumId || busy) return;

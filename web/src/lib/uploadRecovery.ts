@@ -1,3 +1,4 @@
+import { debugFallback } from './debug';
 import type { ActiveFolderSelection, IngestStructureMode } from './types';
 import { ensureSelectionHash, fileIdentitySignature, selectionHash } from './mediaFormats';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -95,7 +96,7 @@ export function saveUploadCheckpoint(
     }
     return true;
   } catch {
-    try { (store ?? localStorage).removeItem(CHECKPOINT_KEY); } catch { /* unavailable */ }
+    try { (store ?? localStorage).removeItem(CHECKPOINT_KEY); } catch { /* unavailable */ debugFallback('uploadRecovery.saveCheckpoint'); }
     return false;
   }
 }

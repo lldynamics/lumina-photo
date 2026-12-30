@@ -1,108 +1,45 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Album, AlertTriangle, ArrowRight, ArrowUpToLine, Camera, CheckCircle2, CopyCheck, Cpu, FileUp, Film, FolderOpen,
-  HardDrive, History, Image as ImageIcon, Inbox, Loader2, Minimize2, Pause, Play, Plus, RotateCcw,
-  SearchCheck, Sparkles, StopCircle, Tag, Upload, X,
+  AlertTriangle, ArrowUpToLine, Camera, CopyCheck, FileUp, FolderOpen,
+  HardDrive, History, Loader2, Minimize2, Pause, Play, Plus, RotateCcw,
+  SearchCheck, Sparkles, StopCircle, Upload, X,
 } from 'lucide-react';
 import { useUploadQueue } from '../context/UploadQueueContext';
-import { useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { captureFileDrop, isFileDrag, readFileDrop, sourceKey, type FileDrop } from '../lib/fileDrop';
-import { flattenAlbumOptions, flattenFolderTrees, formatFolderKey, parseFolderKey } from '../lib/folderTree';
+import {
+  flattenAlbumOptions,
+  flattenFolderTrees,
+  formatFolderKey,
+  parseFolderKey,
+} from '../lib/folderTree';
 import { formatBytes } from '../lib/format';
 import {
-  classifyClientMedia, extractRelativeDir, IMPORT_FILE_ACCEPT, isPreviewableImageFile,
+  extractRelativeDir, IMPORT_FILE_ACCEPT,
 } from '../lib/mediaFormats';
 import type {
   ActiveFolderSelection,
   AlbumNode,
-  ImportResult,
   IngestDuplicateAction,
   IngestStructureMode,
   LibraryFolderTree,
-  LocalImportPreview,
-  SourceCleanupPreview,
-  SourceCleanupResult,
   TagItem,
 } from '../lib/types';
-import { type CleanupSelection } from '../lib/backupCleanup';
-import { planUploadItems, summarizeUploadFiles, type UploadPhase } from '../lib/uploadEngine';
+import { planUploadItems, summarizeUploadFiles } from '../lib/uploadEngine';
 import { HostDirBrowser } from './shared/HostDirBrowser';
 import { ModalShell } from './shared/ModalShell';
 import { SourceCleanupPanel } from './SourceCleanupPanel';
 import TransferHistoryPanel from './TransferHistoryPanel';
-import { AddDuplicatesToAlbum, UploadReview } from './UploadReview';
+import { ImportAssignment } from './ImportAssignment';
+import { ImportResults, skippedFiles, UploadPage } from './ImportResults';
+import { PendingFileThumb } from './PendingFileThumb';
+import { UploadReview } from './UploadReview';
 import {
   BTN_PRIMARY, BTN_SECONDARY, EmptyState, Field, FolderSelect, INPUT_CLS, Notice, UnderlineTabs,
 } from './shared/ui';
 
-const PHASE_LABELS: Record<UploadPhase, string> = {
-  precheck: '本地查重',
-  hashing: '校验指纹',
-  uploading: '并发上传',
-  processing: '入库处理',
-};
-
-function formatEta(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return '';
-  if (seconds < 60) return `约 ${seconds} 秒`;
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return s > 0 ? `约 ${m} 分 ${s} 秒` : `约 ${m} 分钟`;
-}
-
-function UploadPage<T>({ items, children }: {
-  items: readonly T[];
-  children: (items: readonly T[], offset: number) => React.ReactNode;
-}) {
-  const [page, setPage] = useState(0);
-  const pages = Math.ceil(items.length / 50);
-  const current = Math.max(0, Math.min(page, pages - 1));
-  const offset = current * 50;
-  return (
-    <>
-      {children(items.slice(offset, offset + 50), offset)}
-      {pages > 1 && (
-        <div className="mt-2 flex items-center justify-end gap-3 text-xs tabular-nums">
-          <button type="button" className="disabled:opacity-40" disabled={!current} onClick={() => setPage(current - 1)}>上一页</button>
-          <span>{current + 1} / {pages}</span>
-          <button type="button" className="disabled:opacity-40" disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>下一页</button>
-        </div>
-      )}
-    </>
-  );
-}
-
-const PendingFileThumb: React.FC<{ file: File; previewAllowed: boolean }> = React.memo(({ file, previewAllowed }) => {
-  const [url, setUrl] = useState<string | null>(null);
-  const mediaType = classifyClientMedia(file.name);
-
-  useEffect(() => {
-    if (!previewAllowed || !isPreviewableImageFile(file)) {
-      setUrl(null);
-      return;
-    }
-    const objUrl = URL.createObjectURL(file);
-    setUrl(objUrl);
-    return () => URL.revokeObjectURL(objUrl);
-  }, [file, previewAllowed]);
-
-  if (url) {
-    return (
-      <img
-        src={url}
-        alt=""
-        className="w-8 h-8 rounded-lg object-cover bg-zinc-200 dark:bg-zinc-800 shrink-0"
-      />
-    );
-  }
-  return (
-    <div className="w-8 h-8 rounded-lg bg-zinc-200/80 dark:bg-zinc-800 text-zinc-500 flex items-center justify-center shrink-0">
-      {mediaType === 'video' ? <Film className="w-4 h-4 text-indigo-500" /> : <ImageIcon className="w-4 h-4" />}
-    </div>
-  );
-});
-PendingFileThumb.displayName = 'PendingFileThumb';
+import { UploadProgressBanner } from './UploadProgressBanner';
+import { useImportSource } from './useImportSource';
 
 export const ImportModal: React.FC<{
   open: boolean;
@@ -145,108 +82,13 @@ export const ImportModal: React.FC<{
   const [tagDraft, setTagDraft] = useState('');
   const consumedInitialFilesRef = useRef<File[] | undefined>(undefined);
 
-  const { browse, browsing, path: sourcePath, setPath: setSourcePath, loadDir } = useHostDirBrowser(q.setLocalError);
   const isLocalRunning = q.localStarting || q.localJob?.status === 'running';
-  const [preview, setPreview] = useState<LocalImportPreview | null>(null);
-  const [previewing, setPreviewing] = useState(false);
-  const previewRequest = useRef<AbortController | null>(null);
-  const [localCleanupOpen, setLocalCleanupOpen] = useState(false);
-  const [localCleanupPreview, setLocalCleanupPreview] = useState<SourceCleanupPreview | null>(null);
-  const [localCleanupLoading, setLocalCleanupLoading] = useState(false);
-  const [localCleanupExecuting, setLocalCleanupExecuting] = useState(false);
-  const [localCleanupError, setLocalCleanupError] = useState<string | null>(null);
-  const [localCleanupResult, setLocalCleanupResult] = useState<SourceCleanupResult | null>(null);
-  const localCleanupAbort = useRef<AbortController | null>(null);
-  useEffect(() => () => {
-    previewRequest.current?.abort();
-    localCleanupAbort.current?.abort();
-  }, []);
-  const clearLocalCleanup = () => {
-    if (localCleanupExecuting) return;
-    localCleanupAbort.current?.abort();
-    localCleanupAbort.current = null;
-    setLocalCleanupExecuting(false);
-    setLocalCleanupOpen(false);
-    setLocalCleanupPreview(null);
-    setLocalCleanupLoading(false);
-    setLocalCleanupError(null);
-    setLocalCleanupResult(null);
-  };
-  React.useLayoutEffect(() => {
-    clearLocalCleanup();
-    previewRequest.current?.abort();
-    setPreviewing(false);
-    setPreview(null);
-  }, [open, sourcePath, targetKey, tab]);
-  const clearPreview = () => {
-    if (localCleanupExecuting) return;
-    previewRequest.current?.abort();
-    setPreviewing(false);
-    setPreview(null);
-    clearLocalCleanup();
-    q.clearLocalJob();
-  };
-  const [localStructureMode, setLocalStructureMode] = useState<IngestStructureMode>('flat');
-  const [transferMode, setTransferMode] = useState<'copy' | 'move'>('copy');
-  const [localDuplicateAction, setLocalDuplicateAction] = useState<IngestDuplicateAction>('keep');
-
-  const inspectLocalCleanup = async () => {
-    const trimmed = sourcePath.trim();
-    if (!trimmed) return;
-    localCleanupAbort.current?.abort();
-    const controller = new AbortController();
-    localCleanupAbort.current = controller;
-    setLocalCleanupOpen(true);
-    setLocalCleanupLoading(true);
-    setLocalCleanupError(null);
-    setLocalCleanupResult(null);
-    try {
-      const res = await api.previewLocalCleanup(trimmed, controller.signal);
-      if (!controller.signal.aborted) setLocalCleanupPreview(res);
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setLocalCleanupPreview(null);
-        setLocalCleanupError((err as Error).message || '核验源目录失败');
-      }
-    } finally {
-      if (localCleanupAbort.current === controller) {
-        localCleanupAbort.current = null;
-        setLocalCleanupLoading(false);
-      }
-    }
-  };
-
-  const runLocalCleanup = async (opts: CleanupSelection) => {
-    const trimmed = sourcePath.trim();
-    if (!trimmed) return;
-    if (localCleanupAbort.current) return;
-    const controller = new AbortController();
-    localCleanupAbort.current = controller;
-    setLocalCleanupExecuting(true);
-    setLocalCleanupError(null);
-    try {
-      const res = await api.executeLocalCleanup(trimmed, {
-        confirm: true,
-        planId: localCleanupPreview?.planId,
-        cleanDuplicates: opts.cleanDuplicates,
-        cleanRetained: opts.cleanRetained,
-        pruneEmptyDirs: opts.pruneEmptyDirs,
-      });
-      if (controller.signal.aborted) return;
-      setLocalCleanupResult(res);
-      const fresh = await api.previewLocalCleanup(trimmed, controller.signal).catch(() => null);
-      if (!controller.signal.aborted) setLocalCleanupPreview(fresh);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setLocalCleanupPreview(null);
-      setLocalCleanupError((err as Error).message || '执行源目录安全清理失败');
-    } finally {
-      if (localCleanupAbort.current === controller) {
-        localCleanupAbort.current = null;
-        setLocalCleanupExecuting(false);
-      }
-    }
-  };
+  const {
+    browse, browsing, sourcePath, setSourcePath, loadDir, preview, previewing, clearPreview, previewSource,
+    localCleanupOpen, localCleanupPreview, localCleanupLoading, localCleanupExecuting, localCleanupError,
+    localCleanupResult, clearLocalCleanup, inspectLocalCleanup, runLocalCleanup,
+    localStructureMode, setLocalStructureMode, transferMode, setTransferMode, localDuplicateAction, setLocalDuplicateAction,
+  } = useImportSource(q, open, targetKey, tab);
 
   useEffect(() => {
     const el = folderInputRef.current;
@@ -255,8 +97,8 @@ export const ImportModal: React.FC<{
     el.setAttribute('directory', '');
   }, [open, tab]);
 
-  useEffect(() => {
-    if (!open) return;
+  // Snapshot the queue when opening. Later progress must not reset the chosen target.
+  const initializeImport = React.useEffectEvent(() => {
     setShowAllDups(false);
     if (defaultTarget && !isLocalRunning && !q.paused && !q.uploading && !q.failedItems.length) {
       q.setChosenTargetKey(formatFolderKey(defaultTarget.libraryId, defaultTarget.folderPath));
@@ -267,7 +109,9 @@ export const ImportModal: React.FC<{
       if (isLocalRunning) setSourcePath(q.localSource);
       else void loadDir();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  useEffect(() => {
+    if (open) initializeImport();
   }, [open, isAdmin]);
 
   useEffect(() => {
@@ -355,16 +199,6 @@ export const ImportModal: React.FC<{
 
   if (!open) return null;
 
-  const commitTagDraft = (rawInput: string) => {
-    const parts = rawInput
-      .split(/[,，\n]+/)
-      .map((s) => s.trim().replace(/^\/+|\/+$/g, ''))
-      .filter(Boolean);
-    if (!parts.length) return;
-    q.setAssignTagPaths((prev) => Array.from(new Set([...prev, ...parts])).slice(0, 20));
-    setTagDraft('');
-  };
-
   const handleUploadSubmit = () => {
     const target = parseFolderKey(targetKey);
     if (!target || !validTarget || pendingDrop || q.pendingFiles.length === 0 || q.uploading) return;
@@ -383,195 +217,130 @@ export const ImportModal: React.FC<{
     void q.retryFailed(target);
   };
 
-  const skippedFiles = (count: number, names: string[] = []) => count > 0 && (
-    <details className="text-amber-700 dark:text-amber-300 text-[11px]">
-      <summary className="cursor-pointer select-none">
-        跳过 {count} 个不支持的文件或目录{count > names.length && names.length > 0 ? `（列出前 ${names.length} 个）` : ''}
-      </summary>
-      <ul className="mt-1 max-h-32 overflow-y-auto pl-3 list-disc space-y-0.5">
-        {names.map((name, i) => <li key={i} className="truncate">{name}</li>)}
-      </ul>
-    </details>
+  const assignment = (disabled: boolean) => (
+    <ImportAssignment {...{ disabled, flatAlbums, tags, tagDraft, setTagDraft, isAdmin }} />
   );
+  const resultProps = { flatAlbums, onNavigateFolder, onNavigateInbox, showAllDups, setShowAllDups };
 
-  const renderResultCard = (res: ImportResult, savedBytes = 0, navTarget?: ActiveFolderSelection | null, cancelled = false) => (
-    <Notice tone={cancelled || res.errorCount ? 'warn' : 'success'} className="rounded-2xl p-4 space-y-2.5">
-      <div className="flex items-center gap-2 font-semibold">
-        {cancelled || res.errorCount ? <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" /> : <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />}
-        {cancelled ? '导入已提前停止' : res.errorCount ? '导入已完成（存在异常项）' : '导入完成'}，新增 {res.importedCount} 项（{formatBytes(res.importedBytes)}），自动跳过重复 {res.duplicateCount} 项
-      </div>
-      {tab === 'upload' && savedBytes > 0 && (
-        <div className="text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          本地指纹预检已免传跳过重复文件，节省上传流量 {formatBytes(savedBytes)}
-        </div>
-      )}
-      {res.importedCount > 0 && (onNavigateFolder || onNavigateInbox) && (
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          {navTarget && onNavigateFolder && (
+  const modalFooter = folderTrees.length === 0 || tab === 'history' ? null : (
+    <div className="px-5 py-3 border-t border-[var(--lumina-border)] bg-[var(--lumina-surface)]/95 backdrop-blur-md flex flex-wrap justify-end gap-2 shrink-0">
+      {tab === 'upload' ? (
+        q.uploading ? (
+          <>
+            {q.chunkTask && (
+              <button type="button" onClick={q.chunkTask.pause} title={`暂停 ${q.chunkTask.label}`} className={BTN_SECONDARY}>
+                仅暂停当前项
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => { q.setFloatingDismissed(true); onNavigateFolder(navTarget.libraryId, navTarget.folderPath); }}
-              className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white dark:bg-zinc-900 border border-emerald-300 dark:border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 inline-flex items-center gap-1"
+              onClick={q.pauseUpload}
+              className="px-3.5 py-2 rounded-xl text-xs font-medium border border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 inline-flex items-center gap-1.5"
             >
-              <FolderOpen className="w-3 h-3" />查看目标相册<ArrowRight className="w-3 h-3" />
+              <Pause className="w-3.5 h-3.5" />暂停（保留断点）
             </button>
-          )}
-          {onNavigateInbox && (
             <button
               type="button"
-              onClick={() => { q.setFloatingDismissed(true); onNavigateInbox(); }}
-              className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1"
+              onClick={q.cancelUpload}
+              className="px-3.5 py-2 rounded-xl text-xs font-medium border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center gap-1.5"
             >
-              <Inbox className="w-3 h-3" />去待整理挑片
+              <StopCircle className="w-3.5 h-3.5" />停止并清理
             </button>
-          )}
-        </div>
-      )}
-      {skippedFiles(res.skippedUnsupported, res.unsupportedFiles)}
-      {res.duplicates.length > 0 && (
-        <div className="space-y-1">
-          <button type="button" onClick={() => setShowAllDups((v) => !v)} className="text-[11px] text-emerald-700 dark:text-emerald-300 underline">
-            {showAllDups ? '收起已跳过重复文件列表' : `查看已跳过的 ${res.duplicates.length} 个重复文件位置`}
+            <button
+              type="button"
+              onClick={handleClose}
+              className={`${BTN_PRIMARY} px-4 inline-flex items-center gap-1.5`}
+            >
+              <Minimize2 className="w-3.5 h-3.5" />最小化到后台
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" disabled={blockDismiss} onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
+            {q.paused && q.pendingFiles.length > 0 ? (
+              <button
+                type="button"
+                disabled={!!pendingDrop || !validTarget || q.selecting || !activeCount}
+                onClick={handleResumeUpload}
+                className={`${BTN_PRIMARY} px-5 inline-flex items-center gap-1.5`}
+              >
+                <Play className="w-3.5 h-3.5" />继续上传 ({activeCount})
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!!pendingDrop || !validTarget || q.selecting || !activeCount}
+                onClick={handleUploadSubmit}
+                className={`${BTN_PRIMARY} px-5`}
+              >
+                {q.skipDuplicates ? '查重并导入' : '开始导入'}{activeCount ? ` (${activeCount})` : ''}
+              </button>
+            )}
+          </>
+        )
+      ) : q.localJob?.status === 'running' ? (
+        <>
+          <button
+            type="button"
+            disabled={q.localCancelling}
+            onClick={() => void q.cancelLocalImportJob()}
+            className="px-3.5 py-2 rounded-xl text-xs font-medium border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            <StopCircle className="w-3.5 h-3.5" />{q.localCancelling ? '正在停止…' : '停止导入'}
           </button>
-          {showAllDups && (
-            <UploadPage items={res.duplicates}>{(duplicates) => (
-              <div className="max-h-36 overflow-y-auto rounded-xl bg-white/80 dark:bg-zinc-900/70 p-2 space-y-1 text-[11px]">
-                {duplicates.map((d, i) => (
-                  <div key={i} className="flex items-center justify-between gap-2">
-                    <span className="truncate font-medium">{d.filename}</span>
-                    <span className="text-zinc-500 truncate">已存在于 [{d.existingLibrary}] {d.existingPath}</span>
-                  </div>
-                ))}
-              </div>
-            )}</UploadPage>
-          )}
-        </div>
+          <button type="button" onClick={handleClose} className={`${BTN_PRIMARY} px-4 inline-flex items-center gap-1.5`}>
+            <Minimize2 className="w-3.5 h-3.5" />最小化到后台
+          </button>
+        </>
+      ) : (
+        <>
+          <button type="button" disabled={blockDismiss} onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
+          <button
+            type="button"
+            disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}
+            onClick={() => {
+              if (localCleanupOpen) clearLocalCleanup();
+              else void inspectLocalCleanup();
+            }}
+            className="px-3.5 py-2 rounded-xl text-xs font-medium border border-emerald-500 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50 flex items-center gap-1.5"
+          >
+            <Sparkles className="w-3.5 h-3.5" />核验并清理源目录
+          </button>
+          <button
+            type="button"
+            disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}
+            onClick={() => void previewSource()}
+            className="px-4 py-2 rounded-xl text-xs font-medium border border-[var(--lumina-accent)] text-[var(--lumina-accent-text)] hover:bg-[var(--lumina-accent-soft)] flex items-center gap-1.5 transition-colors"
+          >
+            <SearchCheck className="w-3.5 h-3.5" />{previewing ? '正在扫描查重...' : '第 1 步：扫描并查重'}
+          </button>
+          <button
+            type="button"
+            disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !validTarget || !sourcePath.trim()}
+            onClick={() => {
+              const target = parseFolderKey(targetKey);
+              if (!target || !validTarget || !sourcePath.trim()) return;
+              clearLocalCleanup();
+              void q.startLocalImportJob({
+                sourcePath: sourcePath.trim(),
+                targetLibraryId: target.libraryId,
+                targetFolderPath: target.folderPath,
+                structureMode: localStructureMode,
+                transferMode,
+                skipDuplicates: q.skipDuplicates,
+                duplicateAction: transferMode === 'move' ? localDuplicateAction : 'keep',
+                albumId: q.assignAlbumId,
+                tagPaths: q.assignTagPaths,
+                autoIndexAi: isAdmin && q.autoIndexAi,
+              });
+            }}
+            className={`${BTN_PRIMARY} px-5`}
+          >
+            第 2 步：确认导入
+          </button>
+        </>
       )}
-      <AddDuplicatesToAlbum result={res} albums={flatAlbums} />
-      {res.errors.length > 0 && (
-        <UploadPage items={res.errors}>{(errors) => (
-          <div className="text-[11px] text-rose-600 dark:text-rose-400 space-y-0.5 max-h-28 overflow-y-auto">
-            {errors.map((m, i) => <div key={i}>{m}</div>)}
-          </div>
-        )}</UploadPage>
-      )}
-    </Notice>
-  );
-
-  const renderPostAssignPanel = (disabled: boolean) => (
-    <details className="rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 px-3 py-2 text-xs">
-      <summary className="cursor-pointer select-none font-medium text-zinc-700 dark:text-zinc-300 flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5">
-          <Tag className="w-3.5 h-3.5 text-indigo-500" />
-          导入后自动归档与 AI 联动（可选）
-          {(q.assignAlbumId || q.assignTagPaths.length > 0 || (isAdmin && q.autoIndexAi)) && (
-            <span className="px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 text-[10px]">
-              已配置
-            </span>
-          )}
-        </span>
-      </summary>
-      <div className="mt-3 space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <Field label="同时加入虚拟精选集">
-            <div className="flex items-center gap-1.5">
-              <Album className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-              <select
-                value={q.assignAlbumId ?? ''}
-                disabled={disabled}
-                onChange={(e) => q.setAssignAlbumId(e.target.value ? Number(e.target.value) : null)}
-                className={INPUT_CLS}
-              >
-                <option value="">不加入精选集</option>
-                {flatAlbums.map((a) => (
-                  <option key={a.id} value={a.id}>{a.label}</option>
-                ))}
-              </select>
-            </div>
-          </Field>
-          <Field label="同时打标签（回车或逗号添加）">
-            <div className="flex gap-1.5">
-              <input
-                value={tagDraft}
-                disabled={disabled}
-                onChange={(e) => setTagDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ',') {
-                    e.preventDefault();
-                    commitTagDraft(tagDraft);
-                  }
-                }}
-                onBlur={() => { if (tagDraft.trim()) commitTagDraft(tagDraft); }}
-                placeholder="如 旅行/京都、家庭"
-                className={INPUT_CLS}
-              />
-              {tagDraft.trim() && (
-                <button
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => commitTagDraft(tagDraft)}
-                  className="px-2.5 rounded-xl bg-indigo-600 text-white text-[11px] font-medium shrink-0"
-                >
-                  添加
-                </button>
-              )}
-            </div>
-          </Field>
-        </div>
-
-        {(q.assignTagPaths.length > 0 || tags.length > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {q.assignTagPaths.map((tp) => (
-              <span
-                key={tp}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-200 text-[11px]"
-              >
-                #{tp}
-                {!disabled && (
-                  <button
-                    type="button"
-                    aria-label={`移除标签 ${tp}`}
-                    onClick={() => q.setAssignTagPaths((prev) => prev.filter((x) => x !== tp))}
-                    className="hover:text-rose-600"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </span>
-            ))}
-            {!disabled && tags
-              .filter((t) => !q.assignTagPaths.includes(t.path))
-              .slice(0, 8)
-              .map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => q.setAssignTagPaths((prev) => (prev.includes(t.path) ? prev : [...prev, t.path].slice(0, 20)))}
-                  className="px-2 py-0.5 rounded-full border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 text-[11px]"
-                >
-                  + {t.path}
-                </button>
-              ))}
-          </div>
-        )}
-
-        {isAdmin && (
-          <label className="flex items-center gap-2 cursor-pointer text-zinc-600 dark:text-zinc-300">
-            <input
-              type="checkbox"
-              disabled={disabled}
-              checked={q.autoIndexAi}
-              onChange={(e) => q.setAutoIndexAi(e.target.checked)}
-              className="accent-indigo-600"
-            />
-            <Cpu className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-            <span>导入完成后自动触发离线 AI 索引（OCR / 人脸 / 已缓存语义模型，遵循静默时段）</span>
-          </label>
-        )}
-      </div>
-    </details>
+    </div>
   );
 
   return (
@@ -583,7 +352,8 @@ export const ImportModal: React.FC<{
       ariaLabel="导入照片"
       title="上传与导入助手（自动精确查重）"
       subtitle="可先查重、预览归档路径，再开始上传。保持本页打开可在浏览相册时继续上传。"
-      icon={<CopyCheck className="w-5 h-5 text-blue-500" />}
+      icon={<CopyCheck className="w-5 h-5 text-[var(--lumina-accent-text)]" />}
+      footer={modalFooter}
     >
       {folderTrees.length === 0 ? (
         <EmptyState
@@ -666,7 +436,7 @@ export const ImportModal: React.FC<{
                     else fileInputRef.current?.click();
                   }}
                   className={`rounded-2xl border-2 border-dashed p-5 sm:p-6 text-center transition-colors ${pendingDrop ? 'cursor-wait opacity-75' : 'cursor-pointer'} ${
-                    dragOver ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30' : 'border-zinc-300 dark:border-zinc-700 hover:border-blue-400'
+                    dragOver ? 'border-[var(--lumina-accent)] bg-[var(--lumina-accent-soft)]' : 'border-zinc-300 dark:border-zinc-700 hover:border-[var(--lumina-accent)]/70'
                   }`}
                 >
                   <input
@@ -720,7 +490,7 @@ export const ImportModal: React.FC<{
                       e.target.value = '';
                     }}
                   />
-                  <FileUp className="w-7 h-7 text-blue-500 mx-auto mb-1.5" />
+                  <FileUp className="w-7 h-7 text-[var(--lumina-accent-text)] mx-auto mb-1.5" />
                   <div className="text-sm font-medium" role="status">
                     {pendingDrop
                       ? '正在读取拖入的文件…'
@@ -744,15 +514,15 @@ export const ImportModal: React.FC<{
                     <button
                       type="button"
                       onClick={() => folderInputRef.current?.click()}
-                      className="hidden sm:inline-flex px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium items-center gap-1.5"
+                      className="hidden sm:inline-flex px-3 py-1.5 rounded-xl border border-[var(--lumina-border)] hover:bg-[var(--lumina-surface-muted)] text-zinc-700 dark:text-zinc-200 font-medium items-center gap-1.5 transition-colors"
                     >
-                      <FolderOpen className="w-3.5 h-3.5 text-blue-500" />
+                      <FolderOpen className="w-3.5 h-3.5 text-[var(--lumina-accent-text)]" />
                       {q.uploading ? '追加整个文件夹到队列' : '选择整个文件夹'}
                     </button>
                     <button
                       type="button"
                       onClick={() => cameraInputRef.current?.click()}
-                      className="sm:hidden px-3 py-1.5 rounded-xl border border-blue-200 dark:border-blue-500/40 bg-blue-50/70 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300 font-medium inline-flex items-center gap-1.5"
+                      className="sm:hidden px-3 py-2 min-h-10 rounded-xl border border-[var(--lumina-accent-border)] bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] font-medium inline-flex items-center gap-1.5"
                     >
                       <Camera className="w-3.5 h-3.5" />拍照 / 录像直传
                     </button>
@@ -787,14 +557,14 @@ export const ImportModal: React.FC<{
                 )}
 
                 {q.queuedFiles.length > 0 && (
-                  <div className="rounded-xl border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-950/25 px-3 py-2 text-xs flex items-center justify-between gap-2">
-                    <span className="text-indigo-800 dark:text-indigo-200 font-medium">
+                  <div className="rounded-xl border border-[var(--lumina-accent-border)] bg-[var(--lumina-accent-soft)] px-3 py-2 text-xs flex items-center justify-between gap-2">
+                    <span className="text-[var(--lumina-accent-text)] font-medium">
                       后续排队中：{q.queuedFiles.length} 个文件（{formatBytes(q.queuedFiles.reduce((s, f) => s + f.size, 0))}），当前上传完成后自动衔接
                     </span>
                     <button
                       type="button"
                       onClick={q.clearQueuedFiles}
-                      className="text-[11px] text-indigo-600 dark:text-indigo-300 hover:text-rose-600 shrink-0"
+                      className="text-[11px] text-[var(--lumina-accent-text)] hover:text-rose-600 shrink-0"
                     >
                       清空排队
                     </button>
@@ -819,7 +589,7 @@ export const ImportModal: React.FC<{
                 )}
                 {q.selecting && <div className="text-xs text-zinc-500" role="status">正在核对同名文件的内容…</div>}
                 {q.selectionHint && (
-                  <div className="text-[11px] text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-500/30 rounded-xl px-3 py-1.5">
+                  <div className="text-[11px] text-[var(--lumina-accent-text)] bg-[var(--lumina-accent-soft)] border border-[var(--lumina-accent-border)] rounded-xl px-3 py-1.5">
                     {q.selectionHint}
                   </div>
                 )}
@@ -880,14 +650,14 @@ export const ImportModal: React.FC<{
                                     )}
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <span className="text-[11px] text-zinc-400 tabular-nums">{formatBytes(f.size)}</span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span className="text-[11px] text-zinc-400 tabular-nums mr-1">{formatBytes(f.size)}</span>
                                   <button type="button" title="优先上传" aria-label={`置顶 ${f.name}`}
-                                    disabled={offset + idx === 0 || q.selecting} onClick={() => q.manageFile(f, 'first')} className="p-1 disabled:opacity-30">
+                                    disabled={offset + idx === 0 || q.selecting} onClick={() => q.manageFile(f, 'first')} className="size-8 sm:size-6 grid place-items-center rounded-lg hover:bg-[var(--lumina-surface-muted)] disabled:opacity-30">
                                     <ArrowUpToLine className="size-3.5" />
                                   </button>
                                   <button type="button" title={held ? '恢复此项' : '暂停此项'} aria-label={`${held ? '恢复' : '暂停'} ${f.name}`}
-                                    disabled={q.selecting} onClick={() => q.manageFile(f, 'hold')} className="p-1">
+                                    disabled={q.selecting} onClick={() => q.manageFile(f, 'hold')} className="size-8 sm:size-6 grid place-items-center rounded-lg hover:bg-[var(--lumina-surface-muted)]">
                                     {held ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
                                   </button>
                                   <button
@@ -895,7 +665,7 @@ export const ImportModal: React.FC<{
                                     disabled={q.selecting}
                                     aria-label={`移除 ${f.name}`}
                                     onClick={() => q.manageFile(f, 'remove')}
-                                    className="p-0.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-400 hover:text-rose-500"
+                                    className="size-8 sm:size-6 grid place-items-center rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-500"
                                   >
                                     <X className="w-3.5 h-3.5" />
                                   </button>
@@ -946,61 +716,32 @@ export const ImportModal: React.FC<{
                     <option value="hold">保留原文件，新文件留在失败列表待处理</option>
                   </select>
                 </Field>
-                {renderPostAssignPanel(q.uploading)}
+                {assignment(q.uploading)}
                 {!q.uploading && targetOption && q.pendingFiles.length > 0 && <UploadReview folder={targetOption} albums={flatAlbums} />}
 
                 {q.paused && !q.uploading && activeCount > 0 && (
                   <Notice tone="info" className="rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <Pause className="w-4 h-4 text-blue-600 shrink-0" />
+                      <Pause className="w-4 h-4 text-[var(--lumina-accent-text)] shrink-0" />
                       <span>上传已暂停。继续时将核对服务器保留的分片，已过期的部分需要重新上传。</span>
                     </div>
                     <button
                       type="button"
                       disabled={!validTarget || q.selecting || !activeCount}
                       onClick={handleResumeUpload}
-                      className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1"
+                      className="px-3 py-1.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1"
                     >
                       <Play className="w-3.5 h-3.5" />继续断点续传
                     </button>
                   </Notice>
                 )}
 
-                {q.uploading && q.progress && (
-                  <div className="rounded-2xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/50 dark:bg-blue-950/20 p-3.5 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2 text-blue-700 dark:text-blue-300 font-medium">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="px-1.5 py-0.5 rounded-md bg-blue-600 text-white text-[10px] shrink-0">
-                          {PHASE_LABELS[q.progress.phase]}
-                        </span>
-                        <span className="truncate">{q.progress.detail}</span>
-                      </div>
-                      <span className="tabular-nums shrink-0">{q.progress.percent}%</span>
-                    </div>
-                    <div className="h-2 rounded-full bg-blue-200/70 dark:bg-zinc-800 overflow-hidden">
-                      <div
-                        className="h-full bg-blue-600 transition-all duration-200"
-                        style={{ width: `${q.progress.percent}%` }}
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
-                      <div className="flex items-center gap-3">
-                        {q.progress.bytesPerSec > 1024 && <span>{formatBytes(q.progress.bytesPerSec)}/s</span>}
-                        {q.progress.etaSeconds !== null && <span>剩余 {formatEta(q.progress.etaSeconds)}</span>}
-                        {q.progress.skippedPrecheckCount > 0 && (
-                          <span className="text-emerald-600 dark:text-emerald-400">
-                            免传 {q.progress.skippedPrecheckCount} 项（省 {formatBytes(q.progress.skippedPrecheckBytes)}）
-                          </span>
-                        )}
-                      </div>
-                      {q.progress.failedCount > 0 && (
-                        <span className="text-amber-600 dark:text-amber-400">已跳过异常 {q.progress.failedCount} 项</span>
-                      )}
-                    </div>
-                  </div>
-                )}
+                {q.uploading && <UploadProgressBanner />}
 
-                {q.lastOutcome && !q.uploading && !q.paused && renderResultCard(q.lastOutcome.result, q.lastOutcome.precheckSavedBytes, q.lastTarget, q.lastOutcome.aborted || !!q.lastOutcome.fatalError)}
+                {q.lastOutcome && !q.uploading && !q.paused && (
+                  <ImportResults {...resultProps} res={q.lastOutcome.result} savedBytes={q.lastOutcome.precheckSavedBytes}
+                    navTarget={q.lastTarget} cancelled={q.lastOutcome.aborted || !!q.lastOutcome.fatalError} />
+                )}
 
                 {!q.uploading && q.failedItems.length > 0 && (
                   <div className="rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/20 p-3.5 space-y-2.5 text-xs">
@@ -1025,7 +766,7 @@ export const ImportModal: React.FC<{
                             <span className="truncate font-medium">{it.label}</span>
                             <span className="text-rose-600 dark:text-rose-400 truncate" title={it.error}>{it.error}</span>
                             <button type="button" disabled={!targetOption || q.selecting || it.files.some(file => q.heldFiles.has(file))}
-                              className="shrink-0 text-blue-600 dark:text-blue-400 disabled:opacity-40"
+                              className="shrink-0 text-[var(--lumina-accent-text)] hover:underline disabled:opacity-40"
                               onClick={() => { if (targetOption) void q.retryFailed({ libraryId: targetOption.libraryId, folderPath: targetOption.folderPath }, it); }}>
                               单项重试
                             </button>
@@ -1037,62 +778,6 @@ export const ImportModal: React.FC<{
                 )}
 
                 <Notice tone="error">{q.error}</Notice>
-
-                <div className="flex flex-wrap justify-end gap-2">
-                  {q.uploading ? (
-                    <>
-                      {q.chunkTask && (
-                        <button type="button" onClick={q.chunkTask.pause} title={`暂停 ${q.chunkTask.label}`} className={BTN_SECONDARY}>
-                          仅暂停当前项
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={q.pauseUpload}
-                        className="px-3.5 py-2 rounded-xl text-xs font-medium border border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 inline-flex items-center gap-1.5"
-                      >
-                        <Pause className="w-3.5 h-3.5" />暂停（保留断点）
-                      </button>
-                      <button
-                        type="button"
-                        onClick={q.cancelUpload}
-                        className="px-3.5 py-2 rounded-xl text-xs font-medium border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center gap-1.5"
-                      >
-                        <StopCircle className="w-3.5 h-3.5" />停止并清理
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleClose}
-                        className={`${BTN_PRIMARY} px-4 inline-flex items-center gap-1.5`}
-                      >
-                        <Minimize2 className="w-3.5 h-3.5" />最小化到后台
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button type="button" disabled={blockDismiss} onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
-                      {q.paused && q.pendingFiles.length > 0 ? (
-                        <button
-                          type="button"
-                          disabled={!!pendingDrop || !validTarget || q.selecting || !activeCount}
-                          onClick={handleResumeUpload}
-                          className={`${BTN_PRIMARY} px-5 inline-flex items-center gap-1.5`}
-                        >
-                          <Play className="w-3.5 h-3.5" />继续上传 ({activeCount})
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={!!pendingDrop || !validTarget || q.selecting || !activeCount}
-                          onClick={handleUploadSubmit}
-                          className={`${BTN_PRIMARY} px-5`}
-                        >
-                          {q.skipDuplicates ? '查重并导入' : '开始导入'}{activeCount ? ` (${activeCount})` : ''}
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
               </div>
             ) : (
               <div className="space-y-4">
@@ -1103,7 +788,7 @@ export const ImportModal: React.FC<{
                       onNavigate={(p) => { clearPreview(); void loadDir(p); }}
                       pathValue={sourcePath}
                       onPathChange={(next) => { clearPreview(); setSourcePath(next); }}
-                      folderIconClass="w-3.5 h-3.5 text-blue-500"
+                      folderIconClass="w-3.5 h-3.5 text-[var(--lumina-accent-text)]"
                       listMaxHeightClass="max-h-36"
                     />
                   </Field>
@@ -1159,7 +844,7 @@ export const ImportModal: React.FC<{
                   </Field>
                 )}
 
-                {renderPostAssignPanel(isLocalRunning)}
+                {assignment(isLocalRunning)}
 
                 {preview && (
                   <Notice tone="info" className="rounded-2xl p-4 space-y-2">
@@ -1186,10 +871,10 @@ export const ImportModal: React.FC<{
                 {q.localStarting && <p role="status" className="text-xs">正在启动本地导入…</p>}
                 {q.localReconnecting && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">暂时无法获取进度，正在重新连接…</p>}
                 {q.localJob && q.localJob.status === 'running' && (
-                  <div className="rounded-2xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/50 dark:bg-blue-950/20 p-3.5 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2 text-blue-700 dark:text-blue-300 font-medium">
+                  <div className="rounded-2xl border border-[var(--lumina-accent-border)] bg-[var(--lumina-accent-soft)] p-3.5 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 text-[var(--lumina-accent-text)] font-medium">
                       <span className="flex items-center gap-1.5 truncate">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" />
                         {q.localCancelling
                           ? '正在安全停止（等待当前文件写入完成）…'
                           : q.localJob.phase === 'discovering'
@@ -1200,15 +885,15 @@ export const ImportModal: React.FC<{
                         {q.localJob.total > 0 ? Math.min(99, Math.round((q.localJob.processed / q.localJob.total) * 100)) : 5}%
                       </span>
                     </div>
-                    <div className="h-2 rounded-full bg-blue-200/70 dark:bg-zinc-800 overflow-hidden">
+                    <div className="h-2 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
                       <div
-                        className="h-full bg-blue-600 transition-all duration-200"
+                        className="h-full bg-[var(--lumina-accent)] transition-all duration-200"
                         style={{
                           width: `${q.localJob.total > 0 ? Math.min(99, Math.round((q.localJob.processed / q.localJob.total) * 100)) : 5}%`,
                         }}
                       />
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
                       <span className="truncate">{q.localJob.currentFile || '准备中…'}</span>
                       <span className="tabular-nums shrink-0">
                         新增 {q.localJob.importedCount} · 重复 {q.localJob.duplicateCount}
@@ -1219,7 +904,7 @@ export const ImportModal: React.FC<{
                 )}
 
                 {(q.localJob?.status === 'completed' || q.localJob?.status === 'cancelled') && q.localJob.result &&
-                  renderResultCard(q.localJob.result, 0, q.localTarget, q.localJob.status === 'cancelled')}
+                  <ImportResults {...resultProps} res={q.localJob.result} navTarget={q.localTarget} cancelled={q.localJob.status === 'cancelled'} />}
                 {localCleanupOpen && !isLocalRunning && (
                   <SourceCleanupPanel
                     title="源目录备份后安全核验与清理"
@@ -1234,85 +919,6 @@ export const ImportModal: React.FC<{
                   />
                 )}
                 <Notice tone="error">{q.localError}</Notice>
-
-                <div className="flex flex-wrap justify-end gap-2">
-                  {q.localJob?.status === 'running' ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={q.localCancelling}
-                        onClick={() => void q.cancelLocalImportJob()}
-                        className="px-3.5 py-2 rounded-xl text-xs font-medium border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 inline-flex items-center gap-1.5"
-                      >
-                        <StopCircle className="w-3.5 h-3.5" />{q.localCancelling ? '正在停止…' : '停止导入'}
-                      </button>
-                      <button type="button" onClick={handleClose} className={`${BTN_PRIMARY} px-4 inline-flex items-center gap-1.5`}>
-                        <Minimize2 className="w-3.5 h-3.5" />最小化到后台
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button type="button" disabled={blockDismiss} onClick={handleClose} className={BTN_SECONDARY}>关闭</button>
-                      <button
-                        type="button"
-                        disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}
-                        onClick={() => {
-                          if (localCleanupOpen) clearLocalCleanup();
-                          else void inspectLocalCleanup();
-                        }}
-                        className="px-3.5 py-2 rounded-xl text-xs font-medium border border-emerald-500 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50 flex items-center gap-1.5"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />核验并清理源目录
-                      </button>
-                      <button
-                        type="button"
-                        disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !sourcePath.trim()}
-                        onClick={async () => {
-                          if (!sourcePath.trim()) return;
-                          clearPreview();
-                          const controller = new AbortController();
-                          previewRequest.current = controller;
-                          setPreviewing(true);
-                          try {
-                            const result = await api.previewLocalImport(sourcePath.trim(), controller.signal);
-                            if (!controller.signal.aborted) setPreview(result);
-                          } catch (err) {
-                            if (!controller.signal.aborted) q.setLocalError((err as Error).message);
-                          } finally {
-                            if (!controller.signal.aborted) setPreviewing(false);
-                          }
-                        }}
-                        className="px-4 py-2 rounded-xl text-xs font-medium border border-blue-500 text-blue-600 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 flex items-center gap-1.5"
-                      >
-                        <SearchCheck className="w-3.5 h-3.5" />{previewing ? '正在扫描查重...' : '第 1 步：扫描并查重'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={q.localStarting || browsing || previewing || localCleanupExecuting || !validTarget || !sourcePath.trim()}
-                        onClick={() => {
-                          const target = parseFolderKey(targetKey);
-                          if (!target || !validTarget || !sourcePath.trim()) return;
-                          clearLocalCleanup();
-                          void q.startLocalImportJob({
-                            sourcePath: sourcePath.trim(),
-                            targetLibraryId: target.libraryId,
-                            targetFolderPath: target.folderPath,
-                            structureMode: localStructureMode,
-                            transferMode,
-                            skipDuplicates: q.skipDuplicates,
-                            duplicateAction: transferMode === 'move' ? localDuplicateAction : 'keep',
-                            albumId: q.assignAlbumId,
-                            tagPaths: q.assignTagPaths,
-                            autoIndexAi: isAdmin && q.autoIndexAi,
-                          });
-                        }}
-                        className={`${BTN_PRIMARY} px-5`}
-                      >
-                        第 2 步：确认导入
-                      </button>
-                    </>
-                  )}
-                </div>
               </div>
             )}
           </div>

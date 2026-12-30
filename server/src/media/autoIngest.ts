@@ -1,6 +1,13 @@
+import { IngestRules, normalizePollIntervalSec } from './ingestRules.js';
+export {
+  assertNotOverlappingIngestWatchers,
+  normalizePollIntervalSec,
+  pathsOverlap,
+} from './ingestRules.js';
+import { IngestRunHistory } from './ingestRunHistory.js';
+import { debugFallback } from '../services/logger.js';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import { canonicalTargetBestEffort } from './canonicalPath.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -11,7 +18,6 @@ import type { AiManager } from '../ai/aiManager.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import type {
   IngestDuplicateAction,
-  IngestRunLogItem,
   IngestRunResult,
   IngestStructureMode,
   IngestWatcher,
@@ -22,12 +28,7 @@ import type {
   SourceCleanupResult,
 } from '../types.js';
 import { FolderOperationError } from './folderAlbums.js';
-import { privacyCaseFold } from '../db/privacyCaseFold.js';
-import {
-  canonicalizeLibraryFolderPathById,
-  getBlockingLockForFolder,
-  isCaseInsensitiveDirectory,
-} from './folderPrivacy.js';
+import { getBlockingLockForFolder } from './folderPrivacy.js';
 import { ImportSource } from './importSource.js';
 import { completeInboxSnapshot, copiedSources } from './inboxDelivery.js';
 import {
@@ -36,14 +37,15 @@ import {
   handoffFileKey,
   inspectSafeSourceCleanup,
   inspectTransferActivity,
-  isActiveTransferEntry,
 } from './sourceCleanup.js';
 import {
+  answerTransferProof,
   completeTransferRequests,
   pendingTransfers,
   phoneDelivery,
   TRANSFER_QUEUE,
   TRANSFER_REQUEST_NAME_RE,
+  TRANSFER_PROOF_NAME_RE,
   watchIgnored,
   type IngestedUnit,
 } from './transferIngest.js';
@@ -56,69 +58,9 @@ import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
 import { isPathWithinAllowedRoots } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
 
-export { cleanIngestDirectories, isActiveTransferEntry };
+export { cleanIngestDirectories, isActiveTransferEntry } from './sourceCleanup.js';
 
 const MAX_AUTO_DEFER_RETRIES = 60;
-
-export function normalizePollIntervalSec(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(3600, Math.max(30, Math.trunc(n)));
-}
-
-export function pathsOverlap(aRaw: string, bRaw: string): boolean {
-  const aReal = canonicalTargetBestEffort(aRaw);
-  const bReal = canonicalTargetBestEffort(bRaw);
-  const ci = isCaseInsensitiveDirectory(aReal) || isCaseInsensitiveDirectory(bReal);
-  const a = ci ? privacyCaseFold(aReal) : aReal;
-  const b = ci ? privacyCaseFold(bReal) : bReal;
-  const relAB = path.relative(a, b);
-  if (
-    relAB === '' ||
-    (!path.isAbsolute(relAB) && relAB !== '..' && !relAB.startsWith('..' + path.sep))
-  ) {
-    return true;
-  }
-  const relBA = path.relative(b, a);
-  return (
-    relBA === '' ||
-    (!path.isAbsolute(relBA) && relBA !== '..' && !relBA.startsWith('..' + path.sep))
-  );
-}
-
-export function assertNotOverlappingIngestWatchers(
-  db: DatabaseSync,
-  candidatePath: string,
-  excludeWatcherId?: number,
-): void {
-  const rows = db
-    .prepare('SELECT id, name, source_path FROM ingest_watchers')
-    .all() as Array<{ id: number | bigint; name: string; source_path: string }>;
-  for (const row of rows) {
-    if (excludeWatcherId !== undefined && toNumber(row.id) === excludeWatcherId) {
-      continue;
-    }
-    if (pathsOverlap(candidatePath, String(row.source_path))) {
-      throw new FolderOperationError(
-        `该目录与自动收件箱「${row.name}」存在重叠或包含关系，请选择独立的目录`,
-        409,
-      );
-    }
-  }
-}
-
-function countPendingTransferFilesSync(sourcePath: string): number {
-  try {
-    const entries = fs.readdirSync(path.join(sourcePath, TRANSFER_QUEUE), { withFileTypes: true });
-    let count = 0;
-    for (const ent of entries) {
-      if (ent.isFile() && TRANSFER_REQUEST_NAME_RE.test(ent.name)) count++;
-    }
-    return count;
-  } catch {
-    return 0;
-  }
-}
 
 export interface AutoIngestEvent {
   watcherId: number;
@@ -137,6 +79,8 @@ export interface AutoIngestOptions {
 
 export class AutoIngestManager extends EventEmitter {
   private db: DatabaseSync;
+  private readonly runs: IngestRunHistory;
+  private readonly rules: IngestRules;
   private cfg: AppConfig;
   private scanner: ScanManager;
   private ai?: AiManager;
@@ -145,11 +89,13 @@ export class AutoIngestManager extends EventEmitter {
   private awaitWriteStabilityMs: number;
   private watchers = new Map<number, { close(): void | Promise<void> }>();
   private pollTimers = new Map<number, NodeJS.Timeout>();
+  private queueTimers = new Map<number, NodeJS.Timeout>();
   private debounceTimers = new Map<number, NodeJS.Timeout>();
-  private runningWatchers = new Set<number>();
+  private readonly runningWatchers = new Set<number>();
   private runningPromises = new Map<number, Promise<unknown>>();
+  private proofTasks = new Set<Promise<void>>();
   private runControllers = new Map<number, AbortController>();
-  private runProgress = new Map<number, IngestWatcherProgress>();
+  private readonly runProgress = new Map<number, IngestWatcherProgress>();
   private deferAttempts = new Map<number, number>();
   private rerunNeeded = new Set<number>();
   private mountRecoveryTimer?: NodeJS.Timeout;
@@ -167,6 +113,8 @@ export class AutoIngestManager extends EventEmitter {
   ) {
     super();
     this.db = db;
+    this.runs = new IngestRunHistory(db);
+    this.rules = new IngestRules(db, cfg, this.runs, this.runningWatchers, this.runProgress);
     this.cfg = cfg;
     this.scanner = scanner;
     this.ai = opts.ai;
@@ -175,424 +123,34 @@ export class AutoIngestManager extends EventEmitter {
     this.awaitWriteStabilityMs = opts.awaitWriteStabilityMs ?? 2500;
   }
 
-  private getRecentRuns(watcherId: number, limit = 10): IngestRunLogItem[] {
-    const rows = this.db
-      .prepare(
-        `
-        SELECT id, watcher_id, ran_at, status, imported_count, duplicate_count,
-               trashed_duplicate_count, error_count, imported_bytes, error_message
-        FROM ingest_runs
-        WHERE watcher_id = ?
-        ORDER BY id DESC
-        LIMIT ?
-        `,
-      )
-      .all(watcherId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: toNumber(r.id),
-      watcherId: toNumber(r.watcher_id),
-      ranAt: String(r.ran_at),
-      status: String(r.status),
-      importedCount: toNumber(r.imported_count),
-      duplicateCount: toNumber(r.duplicate_count),
-      trashedDuplicateCount: toNumber(r.trashed_duplicate_count),
-      errorCount: toNumber(r.error_count),
-      importedBytes: toNumber(r.imported_bytes),
-      errorMessage: r.error_message == null ? null : String(r.error_message),
-    }));
-  }
-
-  private recordRunLog(
-    watcherId: number,
-    entry: {
-      ranAt: string;
-      status: string;
-      importedCount: number;
-      duplicateCount: number;
-      trashedDuplicateCount: number;
-      errorCount: number;
-      importedBytes: number;
-      errorMessage: string | null;
-    },
-  ): void {
-    this.db
-      .prepare(
-        `
-        INSERT INTO ingest_runs (
-          watcher_id, ran_at, status, imported_count, duplicate_count,
-          trashed_duplicate_count, error_count, imported_bytes, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-      )
-      .run(
-        watcherId,
-        entry.ranAt,
-        entry.status,
-        entry.importedCount,
-        entry.duplicateCount,
-        entry.trashedDuplicateCount,
-        entry.errorCount,
-        entry.importedBytes,
-        entry.errorMessage,
-      );
-    this.db
-      .prepare(
-        `
-        DELETE FROM ingest_runs
-        WHERE watcher_id = ?
-          AND id NOT IN (
-            SELECT id FROM ingest_runs WHERE watcher_id = ? ORDER BY id DESC LIMIT 30
-          )
-        `,
-      )
-      .run(watcherId, watcherId);
-  }
-
-  private getRecentRunsByWatchers(limitPerWatcher = 10): Map<number, IngestRunLogItem[]> {
-    const rows = this.db
-      .prepare(
-        `
-        SELECT id, watcher_id, ran_at, status, imported_count, duplicate_count,
-               trashed_duplicate_count, error_count, imported_bytes, error_message
-        FROM (
-          SELECT id, watcher_id, ran_at, status, imported_count, duplicate_count,
-                 trashed_duplicate_count, error_count, imported_bytes, error_message,
-                 ROW_NUMBER() OVER (PARTITION BY watcher_id ORDER BY id DESC) AS rn
-          FROM ingest_runs
-        )
-        WHERE rn <= ?
-        ORDER BY watcher_id ASC, id DESC
-        `,
-      )
-      .all(limitPerWatcher) as Array<Record<string, unknown>>;
-    const byWatcher = new Map<number, IngestRunLogItem[]>();
-    for (const r of rows) {
-      const wid = toNumber(r.watcher_id);
-      const list = byWatcher.get(wid) ?? [];
-      list.push({
-        id: toNumber(r.id),
-        watcherId: wid,
-        ranAt: String(r.ran_at),
-        status: String(r.status),
-        importedCount: toNumber(r.imported_count),
-        duplicateCount: toNumber(r.duplicate_count),
-        trashedDuplicateCount: toNumber(r.trashed_duplicate_count),
-        errorCount: toNumber(r.error_count),
-        importedBytes: toNumber(r.imported_bytes),
-        errorMessage: r.error_message == null ? null : String(r.error_message),
-      });
-      byWatcher.set(wid, list);
-    }
-    return byWatcher;
-  }
-
-  private getKeptDuplicateCounts(): Map<number, number> {
-    const rows = this.db
-      .prepare('SELECT watcher_id, COUNT(*) AS cnt FROM ingest_kept_duplicates GROUP BY watcher_id')
-      .all() as Array<{ watcher_id: number | bigint; cnt: number | bigint }>;
-    const map = new Map<number, number>();
-    for (const r of rows) map.set(toNumber(r.watcher_id), toNumber(r.cnt));
-    return map;
-  }
-
-  private getKeptDuplicateCount(watcherId: number): number {
-    const row = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM ingest_kept_duplicates WHERE watcher_id = ?')
-      .get(watcherId) as { cnt?: number | bigint } | undefined;
-    return toNumber(row?.cnt);
-  }
-
   private setRunProgress(id: number, patch: Partial<IngestWatcherProgress>): void {
     const existing = this.runProgress.get(id);
     if (!existing) return;
     this.runProgress.set(id, { ...existing, ...patch });
   }
 
-  private mapWatcherRow(
-    row: Record<string, unknown>,
-    preloadedRuns?: IngestRunLogItem[],
-    preloadedKeptDuplicates?: number,
-  ): IngestWatcher {
-    const id = toNumber(row.id);
-    const sourcePath = String(row.source_path);
-    const targetRoot = String(row.target_root_path ?? '');
-    const targetIdentity =
-      row.target_root_identity == null ? null : String(row.target_root_identity);
-    let isSourceOnline = false;
-    try {
-      isSourceOnline = fs.statSync(sourcePath).isDirectory();
-    } catch {
-      isSourceOnline = false;
-    }
-    const isTargetOnline = Boolean(
-      targetRoot && rootAvailable(targetRoot, targetIdentity),
-    );
-    return {
-      id,
-      name: String(row.name),
-      sourcePath,
-      targetLibraryId: toNumber(row.target_library_id),
-      targetLibraryName: String(row.target_library_name ?? ''),
-      targetFolderPath: String(row.target_folder_path ?? ''),
-      structureMode: String(row.structure_mode) as IngestStructureMode,
-      duplicateAction: String(row.duplicate_action) as IngestDuplicateAction,
-      autoIndexAi: row.auto_index_ai === undefined ? true : toNumber(row.auto_index_ai) === 1,
-      pollIntervalSec: row.poll_interval_sec === undefined ? 0 : toNumber(row.poll_interval_sec),
-      enabled: toNumber(row.enabled) === 1,
-      isSourceOnline,
-      isTargetOnline,
-      isRunning: this.runningWatchers.has(id),
-      keptDuplicateCount: preloadedKeptDuplicates ?? this.getKeptDuplicateCount(id),
-      pendingTransferCount: isSourceOnline ? countPendingTransferFilesSync(sourcePath) : 0,
-      progress: this.runProgress.get(id) ?? null,
-      lastRunAt: row.last_run_at == null ? null : String(row.last_run_at),
-      lastStatus: row.last_status == null ? null : String(row.last_status),
-      lastError: row.last_error == null ? null : String(row.last_error),
-      totalImported: toNumber(row.total_imported),
-      totalDuplicates: toNumber(row.total_duplicates),
-      recentRuns: preloadedRuns ?? this.getRecentRuns(id, 10),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
-  }
-
-  private getWatcherRow(id: number): Record<string, unknown> | undefined {
-    return this.db
-      .prepare(
-        `
-        SELECT w.*, l.name AS target_library_name, l.root_path AS target_root_path, l.root_identity AS target_root_identity
-        FROM ingest_watchers w
-        JOIN libraries l ON l.id = w.target_library_id
-        WHERE w.id = ?
-        `,
-      )
-      .get(id) as Record<string, unknown> | undefined;
-  }
-
   listWatchers(): IngestWatcher[] {
-    const rows = this.db
-      .prepare(
-        `
-        SELECT w.*, l.name AS target_library_name, l.root_path AS target_root_path, l.root_identity AS target_root_identity
-        FROM ingest_watchers w
-        JOIN libraries l ON l.id = w.target_library_id
-        ORDER BY w.id ASC
-        `,
-      )
-      .all() as Array<Record<string, unknown>>;
-    const runsByWatcher = this.getRecentRunsByWatchers(10);
-    const keptByWatcher = this.getKeptDuplicateCounts();
-    return rows.map((r) => {
-      const wid = toNumber(r.id);
-      return this.mapWatcherRow(r, runsByWatcher.get(wid) ?? [], keptByWatcher.get(wid) ?? 0);
-    });
+    return this.rules.listWatchers();
   }
 
   getWatcher(id: number): IngestWatcher | null {
-    const row = this.getWatcherRow(id);
-    return row ? this.mapWatcherRow(row) : null;
+    return this.rules.getWatcher(id);
   }
 
-  private validateTarget(
-    targetLibraryId: number,
-    rawTargetFolderPath: string,
-  ): { targetLibraryId: number; canonicalFolder: string } {
-    if (!Number.isInteger(targetLibraryId) || targetLibraryId <= 0) {
-      throw new FolderOperationError('请选择目标图库目录', 400);
-    }
-    const lib = this.db
-      .prepare('SELECT id, root_path, root_identity FROM libraries WHERE id = ?')
-      .get(targetLibraryId) as
-      | { id: number | bigint; root_path: string; root_identity: string | null }
-      | undefined;
-    if (!lib) {
-      throw new FolderOperationError('目标图库不存在', 404);
-    }
-    const canonicalFolder = rawTargetFolderPath.trim()
-      ? canonicalizeLibraryFolderPathById(
-          this.db,
-          targetLibraryId,
-          rawTargetFolderPath.trim(),
-        )
-      : '';
-    if (getBlockingLockForFolder(this.db, targetLibraryId, canonicalFolder)) {
-      throw new FolderOperationError(
-        '目标文件夹已上锁，自动收件箱不支持投递到上锁目录',
-        403,
-      );
-    }
-    return { targetLibraryId, canonicalFolder };
+  receiverSetup(id: number) {
+    return this.rules.receiverSetup(id);
   }
 
   createWatcher(input: IngestWatcherCreateRequest): IngestWatcher {
-    const rawSource = String(input.sourcePath ?? '').trim();
-    if (!rawSource) {
-      throw new FolderOperationError('请提供自动收件箱目录路径', 400);
-    }
-    const resolved = path.resolve(rawSource);
-    if (!isPathWithinAllowedRoots(resolved, this.cfg.allowedRoots)) {
-      throw new FolderOperationError(
-        '该收件箱目录不在允许访问的根目录白名单内',
-        403,
-      );
-    }
-    let canonicalSource: string;
-    try {
-      const st = fs.statSync(resolved);
-      if (!st.isDirectory()) {
-        throw new FolderOperationError('该路径不是文件夹', 400);
-      }
-      fs.accessSync(resolved, fs.constants.R_OK | fs.constants.W_OK);
-      canonicalSource = fs.realpathSync.native(resolved);
-    } catch (err) {
-      if (err instanceof FolderOperationError) throw err;
-      throw new FolderOperationError('收件箱目录不存在或缺少读写权限', 400);
-    }
-    if (!isPathWithinAllowedRoots(canonicalSource, this.cfg.allowedRoots)) {
-      throw new FolderOperationError(
-        '收件箱目录的实际位置不在允许访问的根目录内',
-        403,
-      );
-    }
-
-    assertNotOverlappingRegisteredLibraries(
-      this.db,
-      canonicalSource,
-      '自动收件箱目录',
-    );
-    assertNotOverlappingIngestWatchers(this.db, canonicalSource);
-
-    const { targetLibraryId, canonicalFolder } = this.validateTarget(
-      Number(input.targetLibraryId),
-      String(input.targetFolderPath ?? ''),
-    );
-
-    const structureMode: IngestStructureMode =
-      input.structureMode === 'flat' ||
-      input.structureMode === 'preserve' ||
-      input.structureMode === 'by_month'
-        ? input.structureMode
-        : 'by_month';
-    const duplicateAction: IngestDuplicateAction =
-      input.duplicateAction === 'trash' ? 'trash' : 'keep';
-    const autoIndexAi = input.autoIndexAi !== false;
-    const pollIntervalSec = normalizePollIntervalSec(input.pollIntervalSec);
-    const enabled = input.enabled !== false;
-    const name =
-      String(input.name ?? '').trim() ||
-      path.basename(canonicalSource) ||
-      '手机照片收件箱';
-    const nowIso = new Date().toISOString();
-
-    const res = this.db
-      .prepare(
-        `
-        INSERT INTO ingest_watchers (
-          name, source_path, source_identity, target_library_id, target_folder_path,
-          structure_mode, duplicate_action, auto_index_ai, poll_interval_sec, enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-      )
-      .run(
-        name,
-        canonicalSource,
-        rootIdentity(canonicalSource),
-        targetLibraryId,
-        canonicalFolder,
-        structureMode,
-        duplicateAction,
-        autoIndexAi ? 1 : 0,
-        pollIntervalSec,
-        enabled ? 1 : 0,
-        nowIso,
-        nowIso,
-      );
-
-    const id = toNumber(res.lastInsertRowid);
-    if (enabled && !this.closed) {
-      this.watchEntry(id, canonicalSource, pollIntervalSec);
-    }
+    const { id, enabled, sourcePath, pollIntervalSec } = this.rules.create(input);
+    if (enabled && !this.closed) this.watchEntry(id, sourcePath, pollIntervalSec);
     return this.getWatcher(id)!;
   }
 
   updateWatcher(id: number, patch: IngestWatcherUpdateRequest): IngestWatcher {
-    const existing = this.getWatcherRow(id);
-    if (!existing) {
-      throw new FolderOperationError('自动收件箱规则不存在', 404);
-    }
-    const nextLibId =
-      patch.targetLibraryId !== undefined
-        ? Number(patch.targetLibraryId)
-        : toNumber(existing.target_library_id);
-    const nextRawFolder =
-      patch.targetFolderPath !== undefined
-        ? String(patch.targetFolderPath)
-        : String(existing.target_folder_path ?? '');
-    const { targetLibraryId, canonicalFolder } = this.validateTarget(
-      nextLibId,
-      nextRawFolder,
-    );
-
-    const nextName =
-      patch.name !== undefined
-        ? String(patch.name).trim() || String(existing.name)
-        : String(existing.name);
-    const nextStructure: IngestStructureMode =
-      patch.structureMode === 'flat' ||
-      patch.structureMode === 'preserve' ||
-      patch.structureMode === 'by_month'
-        ? patch.structureMode
-        : (String(existing.structure_mode) as IngestStructureMode);
-    const nextDupAction: IngestDuplicateAction =
-      patch.duplicateAction === 'trash' || patch.duplicateAction === 'keep'
-        ? patch.duplicateAction
-        : (String(existing.duplicate_action) as IngestDuplicateAction);
-    const nextAutoIndexAi =
-      patch.autoIndexAi !== undefined
-        ? Boolean(patch.autoIndexAi)
-        : existing.auto_index_ai === undefined
-          ? true
-          : toNumber(existing.auto_index_ai) === 1;
-    const nextPollIntervalSec =
-      patch.pollIntervalSec !== undefined
-        ? normalizePollIntervalSec(patch.pollIntervalSec)
-        : existing.poll_interval_sec === undefined
-          ? 0
-          : toNumber(existing.poll_interval_sec);
-    const nextEnabled =
-      patch.enabled !== undefined
-        ? Boolean(patch.enabled)
-        : toNumber(existing.enabled) === 1;
-    const nowIso = new Date().toISOString();
-
-    this.db
-      .prepare(
-        `
-        UPDATE ingest_watchers
-        SET name = ?, target_library_id = ?, target_folder_path = ?,
-            structure_mode = ?, duplicate_action = ?, auto_index_ai = ?, poll_interval_sec = ?, enabled = ?, updated_at = ?
-        WHERE id = ?
-        `,
-      )
-      .run(
-        nextName,
-        targetLibraryId,
-        canonicalFolder,
-        nextStructure,
-        nextDupAction,
-        nextAutoIndexAi ? 1 : 0,
-        nextPollIntervalSec,
-        nextEnabled ? 1 : 0,
-        nowIso,
-        id,
-      );
-
-    if (nextEnabled && !this.closed) {
-      this.watchEntry(id, String(existing.source_path), nextPollIntervalSec);
-    } else {
-      void this.unwatchEntry(id);
-    }
-
+    const { enabled, sourcePath, pollIntervalSec } = this.rules.update(id, patch);
+    if (enabled && !this.closed) this.watchEntry(id, sourcePath, pollIntervalSec);
+    else void this.unwatchEntry(id);
     return this.getWatcher(id)!;
   }
 
@@ -602,7 +160,7 @@ export class AutoIngestManager extends EventEmitter {
     this.rerunNeeded.delete(id);
     this.deferAttempts.delete(id);
     const close = this.unwatchEntry(id);
-    const task = Promise.allSettled([close, this.runningPromises.get(id)]).then(() => {
+    const task = Promise.allSettled([close, this.runningPromises.get(id), ...this.proofTasks]).then(() => {
       this.draining.delete(id);
     });
     this.draining.set(id, task);
@@ -610,7 +168,7 @@ export class AutoIngestManager extends EventEmitter {
   }
 
   async deleteWatcher(id: number): Promise<boolean> {
-    if (!this.getWatcherRow(id)) return false;
+    if (!this.rules.getWatcherRow(id)) return false;
     await this.drainWatcher(id);
     return this.db.prepare('DELETE FROM ingest_watchers WHERE id = ?').run(id).changes > 0;
   }
@@ -658,6 +216,7 @@ export class AutoIngestManager extends EventEmitter {
       }
     } catch {
       // ignore during shutdown/db close
+      debugFallback('autoIngest.recoverWatchers');
     }
   }
 
@@ -718,8 +277,50 @@ export class AutoIngestManager extends EventEmitter {
           pollInterval: Math.min(500, Math.max(50, Math.floor(this.awaitWriteStabilityMs / 5))),
         },
       });
-      const trigger = () => {
+      const queueDir = path.join(sourcePath, TRANSFER_QUEUE);
+      const proofJobs = new Set<string>();
+      const handledProofs = new Set<string>();
+      const seenRequests = new Set<string>();
+      const handleProof = (name: string) => {
         if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+        if (proofJobs.has(name) || handledProofs.has(name) || proofJobs.size >= 4) return;
+        const row = this.rules.getWatcherRow(id);
+        if (!row || !row.enabled || !row.source_identity || !isPathWithinAllowedRoots(sourcePath, this.cfg.allowedRoots)) return;
+        const target = toNumber(row.target_library_id);
+        const folder = String(row.target_folder_path ?? '');
+        const stillAllowed = () => {
+          if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return false;
+          const current = this.rules.getWatcherRow(id);
+          return Boolean(current?.enabled && current.source_path === row.source_path &&
+            current.source_identity === row.source_identity && current.target_library_id === row.target_library_id &&
+            current.target_folder_path === row.target_folder_path && rootAvailable(sourcePath, row.source_identity));
+        };
+        proofJobs.add(name);
+        const job = (async () => {
+          let source: ImportSource | undefined;
+          try {
+            if (!stillAllowed()) return;
+            source = new ImportSource(sourcePath);
+            if (source.root !== sourcePath) return;
+            const handled = await answerTransferProof(this.db, source, id, target, folder, name, stillAllowed);
+            if (handled) handledProofs.add(name);
+          } catch { /* An unavailable or malformed proof never authorizes cleanup. */ debugFallback('autoIngest.verifyProof'); }
+          finally { await source?.close().catch(() => debugFallback('autoIngest.closeProof')); proofJobs.delete(name); }
+        })();
+        this.proofTasks.add(job);
+        void job.finally(() => { this.proofTasks.delete(job); });
+      };
+      const trigger = (file?: string) => {
+        if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+        const relative = file ? path.relative(sourcePath, file) : '';
+        const name = path.basename(relative);
+        if (path.dirname(relative) === TRANSFER_QUEUE && TRANSFER_PROOF_NAME_RE.test(name)) {
+          handleProof(name);
+          return;
+        }
+        if (path.dirname(relative) === TRANSFER_QUEUE && TRANSFER_REQUEST_NAME_RE.test(name)) {
+          seenRequests.add(name);
+        }
         // Remember an arrival before the debounce timer. On a network share
         // a write finished during shutdown may never send another event.
         if (!this.debounceTimers.has(id) && !this.runningWatchers.has(id)) {
@@ -732,13 +333,56 @@ export class AutoIngestManager extends EventEmitter {
         this.deferAttempts.delete(id);
         this.scheduleWatcherRun(id);
       };
+      // Lightweight fallback for .lumina-transfer/ control files only (never
+      // sweeps ordinary user media): covers SMB/NFS mounts and dropped FSEvents,
+      // and avoids waiting awaitWriteFinish on atomically renamed proof files.
+      let queuePolling = false;
+      const pollTransferQueue = () => {
+        if (queuePolling || this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+        queuePolling = true;
+        void fs.promises.readdir(queueDir).then(
+          (entries) => {
+            if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+            const present = new Set(entries);
+            for (const name of handledProofs) { if (!present.has(name)) handledProofs.delete(name); }
+            for (const name of seenRequests) { if (!present.has(name)) seenRequests.delete(name); }
+            let hasNewRequest = false;
+            for (const name of entries) {
+              if (TRANSFER_PROOF_NAME_RE.test(name)) {
+                handleProof(name);
+              } else if (TRANSFER_REQUEST_NAME_RE.test(name) && !seenRequests.has(name)) {
+                seenRequests.add(name);
+                hasNewRequest = true;
+              }
+            }
+            if (hasNewRequest) {
+              if (this.runningWatchers.has(id)) {
+                this.rerunNeeded.add(id);
+              } else if (!this.debounceTimers.has(id)) {
+                trigger();
+              }
+            }
+          },
+          () => {
+            handledProofs.clear();
+            seenRequests.clear();
+          },
+        ).finally(() => { queuePolling = false; });
+      };
       watcher.on('add', trigger);
       watcher.on('change', trigger);
       watcher.once('ready', () => {
         if (this.closed || this.db.isOpen === false || this.watchers.get(id) !== watcher) return;
+        pollTransferQueue();
         // Never sweep pre-existing files on a newly configured watch-only inbox.
-        if (this.getWatcherRow(id)?.retry_pending || countPendingTransferFilesSync(sourcePath)) trigger();
+        if (this.rules.getWatcherRow(id)?.retry_pending && !this.debounceTimers.has(id) && !this.runningWatchers.has(id)) {
+          trigger();
+        }
       });
+      const queuePollMs = Math.min(500, Math.max(100, this.awaitWriteStabilityMs));
+      const queueTimer = setInterval(pollTransferQueue, queuePollMs);
+      queueTimer.unref();
+      this.queueTimers.set(id, queueTimer);
       const retire = () => {
         if (this.closed || this.watchers.get(id) !== watcher) return;
         void this.unwatchEntry(id);
@@ -767,6 +411,11 @@ export class AutoIngestManager extends EventEmitter {
       clearInterval(poll);
       this.pollTimers.delete(id);
     }
+    const queuePoll = this.queueTimers.get(id);
+    if (queuePoll) {
+      clearInterval(queuePoll);
+      this.queueTimers.delete(id);
+    }
     const timer = this.debounceTimers.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -776,7 +425,7 @@ export class AutoIngestManager extends EventEmitter {
     if (existing) {
       this.watchers.delete(id);
       this.attachments.delete(id);
-      const done = Promise.resolve().then(() => existing.close()).catch(() => {});
+      const done = Promise.resolve().then(() => existing.close()).catch(() => debugFallback('autoIngest.stopWatcher'));
       this.closing.add(done);
       try { await done; } finally { this.closing.delete(done); }
     }
@@ -802,7 +451,7 @@ export class AutoIngestManager extends EventEmitter {
 
   private async runWhenReady(id: number) {
     const blocked = await diskSpace(this.cfg).check() === 'blocked';
-    if (this.closed || this.draining.has(id) || !this.getWatcherRow(id)?.enabled) return;
+    if (this.closed || this.draining.has(id) || !this.rules.getWatcherRow(id)?.enabled) return;
     if (blocked) return this.scheduleWatcherRun(id, 10_000);
     try {
       await this.runWatcherNow(id, { isAutoTrigger: true });
@@ -815,7 +464,7 @@ export class AutoIngestManager extends EventEmitter {
   }
 
   cancelWatcherRun(id: number): { ok: boolean; cancelled: boolean } {
-    if (!this.getWatcherRow(id)) {
+    if (!this.rules.getWatcherRow(id)) {
       throw new FolderOperationError('自动收件箱规则不存在', 404);
     }
     const controller = this.runControllers.get(id);
@@ -829,7 +478,7 @@ export class AutoIngestManager extends EventEmitter {
     checkAllowed?: () => void,
   ): Promise<SourceCleanupPreview> {
     if (this.closed || this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
-    const row = this.getWatcherRow(id);
+    const row = this.rules.getWatcherRow(id);
     if (!row) throw new FolderOperationError('自动收件箱规则不存在', 404);
     if (this.runningWatchers.has(id)) {
       throw new FolderOperationError('该自动收件箱正在执行入库或清理，请稍候', 409);
@@ -866,7 +515,7 @@ export class AutoIngestManager extends EventEmitter {
     checkAllowed?: () => void,
   ): Promise<SourceCleanupResult & { watcher: IngestWatcher }> {
     if (this.closed || this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
-    const row = this.getWatcherRow(id);
+    const row = this.rules.getWatcherRow(id);
     if (!row) throw new FolderOperationError('自动收件箱规则不存在', 404);
     if (this.runningWatchers.has(id)) {
       throw new FolderOperationError('该自动收件箱正在执行入库或清理，请稍候', 409);
@@ -929,7 +578,7 @@ export class AutoIngestManager extends EventEmitter {
               `UPDATE ingest_watchers SET last_run_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE id = ?`,
             )
             .run(doneIso, statusText, lastError, doneIso, id);
-          this.recordRunLog(id, {
+          this.runs.recordRunLog(id, {
             ranAt: doneIso,
             status: statusText,
             importedCount: 0,
@@ -943,7 +592,7 @@ export class AutoIngestManager extends EventEmitter {
 
         const { trashedFingerprints: _ignored, ...publicResult } = res;
         this.runProgress.delete(id);
-        const updated = this.getWatcher(id) ?? this.mapWatcherRow(row);
+        const updated = this.getWatcher(id) ?? this.rules.mapWatcherRow(row);
         return {
           ...publicResult,
           watcher: { ...updated, isRunning: false, progress: null },
@@ -966,7 +615,7 @@ export class AutoIngestManager extends EventEmitter {
     opts: { isAutoTrigger?: boolean; ignoreMinAge?: boolean } = {},
   ): Promise<IngestRunResult> {
     if (this.closed || this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
-    const row = this.getWatcherRow(id);
+    const row = this.rules.getWatcherRow(id);
     if (!row) {
       throw new FolderOperationError('自动收件箱规则不存在', 404);
     }
@@ -974,7 +623,7 @@ export class AutoIngestManager extends EventEmitter {
       if (opts.isAutoTrigger) {
         this.rerunNeeded.add(id);
         return {
-          watcher: this.mapWatcherRow(row),
+          watcher: this.rules.mapWatcherRow(row),
           deferred: true,
           deferredReason: '正在执行入库，完成后将自动复检',
           totalScanned: 0,
@@ -1056,7 +705,7 @@ export class AutoIngestManager extends EventEmitter {
             }
           }
           this.runProgress.delete(id);
-          const updated = this.getWatcher(id) ?? this.mapWatcherRow(row);
+          const updated = this.getWatcher(id) ?? this.rules.mapWatcherRow(row);
           return {
             watcher: { ...updated, isRunning: false, progress: null },
             deferred: true,
@@ -1318,7 +967,7 @@ export class AutoIngestManager extends EventEmitter {
           removedEmptyDirCount > 0 ||
           wasCancelled
         ) {
-          this.recordRunLog(id, {
+          this.runs.recordRunLog(id, {
             ranAt: doneIso,
             status: statusText,
             importedCount: result.importedCount,
@@ -1347,7 +996,7 @@ export class AutoIngestManager extends EventEmitter {
         }
 
         this.runProgress.delete(id);
-        const updated = this.getWatcher(id) ?? this.mapWatcherRow(row);
+        const updated = this.getWatcher(id) ?? this.rules.mapWatcherRow(row);
         return {
           watcher: { ...updated, isRunning: false, progress: null },
           cancelled: wasCancelled,
@@ -1381,7 +1030,7 @@ export class AutoIngestManager extends EventEmitter {
               `UPDATE ingest_watchers SET last_run_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE id = ?`,
             )
             .run(errIso, partialStatus, msg, errIso, id);
-          this.recordRunLog(id, {
+          this.runs.recordRunLog(id, {
             ranAt: errIso,
             status: partialStatus,
             importedCount: completed,
@@ -1393,6 +1042,7 @@ export class AutoIngestManager extends EventEmitter {
           });
         } catch {
           // watcher may have been deleted concurrently
+          debugFallback('autoIngest.updateWatcher');
         }
         throw err;
       } finally {
@@ -1423,6 +1073,10 @@ export class AutoIngestManager extends EventEmitter {
       clearInterval(timer);
     }
     this.pollTimers.clear();
+    for (const timer of this.queueTimers.values()) {
+      clearInterval(timer);
+    }
+    this.queueTimers.clear();
     for (const timer of this.debounceTimers.values()) {
       clearTimeout(timer);
     }
@@ -1431,13 +1085,13 @@ export class AutoIngestManager extends EventEmitter {
     this.deferAttempts.clear();
     const closers: Array<Promise<void>> = [];
     for (const w of this.watchers.values()) {
-      closers.push(Promise.resolve().then(() => w.close()).catch(() => {}));
+      closers.push(Promise.resolve().then(() => w.close()).catch(() => debugFallback('autoIngest.drainWatcher')));
     }
     this.watchers.clear();
     this.attachments.clear();
     await Promise.all([...closers, ...this.closing, ...this.draining.values()]);
-    if (this.runningPromises.size > 0) {
-      await Promise.allSettled(Array.from(this.runningPromises.values()));
+    if (this.runningPromises.size > 0 || this.proofTasks.size > 0) {
+      await Promise.allSettled([...this.runningPromises.values(), ...this.proofTasks]);
     }
   }
 }

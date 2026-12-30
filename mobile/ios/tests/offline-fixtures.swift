@@ -12,6 +12,7 @@ private actor FixtureService: OfflineService {
     var modifiedInPlace = Set<Int>()
     var verified: [Int] = []
     var afterTransfer: [Int]?
+    var selections = 0
     func changeDuringTransfer(_ next: [Int]) { afterTransfer = next }
 
     func simulateInPlaceChange(_ id: Int) {
@@ -31,7 +32,10 @@ private actor FixtureService: OfflineService {
         interrupted = interrupt
         delay = slow
     }
-    func selection(_ filter: [String: String]) async throws -> GalleryPage { GalleryPage(ids: ids, filter: filter) }
+    func selection(_ filter: [String: String]) async throws -> GalleryPage {
+        selections += 1
+        return GalleryPage(ids: ids, filter: filter)
+    }
     func payload(_ id: Int, motion: Bool = false) -> Data {
         let change = modifiedInPlace.contains(id) ? 11 : 0
         return Data(repeating: UInt8(id + (motion ? 20 : 0) + (revision[id] ?? 0) + change), count: motion ? 53 : 91)
@@ -182,7 +186,71 @@ enum OfflineFixtures {
         print("Family picks: tied leaders, video exclusion, trip cover and order, shared movie order and missing slide guard passed")
     }
 
+    private static func singleItem() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "single-offline-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scope = UUID(), disk = OfflineFiles(directory: directory)
+        let api = FixtureService(scope)
+        let live = await api.record(2, includeIdentity: false)
+        let task = DownloadJob(id: UUID(), title: live.filename, source: live.offlineSource, filter: [:],
+                               total: 1, bytes: live.fileSize, offlinePhoto: live, phase: .running)
+        let job = try JSONDecoder().decode(DownloadJob.self, from: JSONEncoder().encode(task)).recovered
+        precondition(job.isAlbum && job.phase == .waiting && job.offlinePhoto?.id == 2)
+        let link = AlbumLink(id: job.source!, title: job.title, count: 1, symbol: "photo")
+        do {
+            try await disk.save(link, api: api, taskID: task.id) { _ in }
+            preconditionFailure("a damaged single-item job must not select all media")
+        } catch GalleryError.invalid {}
+        await api.configure([1, 2, 3], interrupt: true)
+        do {
+            try await disk.save(link, api: api, taskID: task.id, single: job.offlinePhoto) { _ in }
+            preconditionFailure("a partial Live Photo must not become visible")
+        } catch GalleryError.mismatch {}
+        let partial = try await disk.list(scope)
+        precondition(partial.isEmpty)
+        await api.configure([1, 2, 3])
+        try await disk.save(link, api: api, taskID: task.id, single: job.offlinePhoto) { _ in }
+        let catalog = try await disk.catalog(scope)
+        let full = await api.record(2, includeIdentity: true)
+        let transfers = await api.transfers
+        let selections = await api.selections
+        precondition(selections == 0 && transfers == ["2p", "2m"])
+        precondition(catalog.count == 1 && catalog[2]?.canRepresent(full) == true)
+        let primary = try await disk.validatedFile(full, session: api.session, motion: false)
+        let motion = try await disk.validatedFile(full, session: api.session, motion: true)
+        let other = await disk.file(full, session: FixtureService(UUID()).session)
+        precondition(primary != nil && motion != nil && other == nil)
+        await api.simulateInPlaceChange(2)
+        do {
+            try await disk.save(link, api: api, taskID: UUID(), single: full) { _ in }
+            preconditionFailure("must not replace saved content with a different version")
+        } catch GalleryError.mismatch {}
+        let preserved = try await disk.catalog(scope)
+        precondition(preserved[2]?.canRepresent(full) == true)
+        await disk.lock(scope)
+        let locked = try await disk.catalog(scope)
+        precondition(locked.isEmpty)
+        await disk.unlock(scope)
+        let restored = try await disk.catalog(scope)
+        precondition(restored[2]?.canRepresent(full) == true)
+        try await disk.erase(scope)
+        let remaining = try await disk.list(scope)
+        precondition(remaining.isEmpty && !FileManager.default.fileExists(atPath: primary!.path)
+                     && !FileManager.default.fileExists(atPath: motion!.path))
+        var legacy = DownloadJob(id: UUID(), title: "legacy", source: nil, filter: [:], total: 1, bytes: 91)
+        let old = try JSONDecoder().decode(DownloadJob.self, from: JSONEncoder().encode(legacy)).recovered
+        precondition(old.phase == .paused && old.needsConfirmation)
+        legacy.phase = .running
+        precondition(legacy.recovered.needsConfirmation && legacy.recovered.phase == .paused)
+        legacy.systemSaveConfirmed = true
+        precondition(!legacy.recovered.needsConfirmation && legacy.recovered.phase == .waiting)
+        legacy.committing = true
+        precondition(legacy.recovered.phase == .failed && !legacy.recovered.needsConfirmation)
+        print("Single offline item: exact selection, Live pair, restart, identity, lock, erase and legacy consent passed")
+    }
+
     static func check() async throws {
+        try await singleItem()
         let directory = URL.temporaryDirectory.appending(path: "offline-fixtures-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let scope = UUID(), disk = OfflineFiles(directory: directory)

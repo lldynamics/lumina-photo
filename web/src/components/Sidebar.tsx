@@ -1,3 +1,4 @@
+import { debugFallback } from '../lib/debug';
 import { aiProgress } from '../lib/backgroundTasks';
 import { useModalFocus } from '../hooks/useModalFocus';
 import React, { useEffect, useRef, useState } from 'react';
@@ -6,9 +7,9 @@ import {
   Image as ImageIcon, Inbox, MapPin, PanelLeftClose, PanelLeftOpen, Pencil, PieChart, Plus, Settings, Smartphone,
   Moon, Sun, Sparkles, Star, Trash2, Upload, Users, X,
 } from 'lucide-react';
-import { useCatalog } from '../context/CatalogContext';
-import { useNavigation } from '../context/NavigationContext';
-import { useOverlay } from '../context/OverlayContext';
+import { useAiStatus, useCatalog } from '../context/CatalogContext';
+import { useNavigationWithCount } from '../context/NavigationContext';
+import { useOverlayActions } from '../context/OverlayContext';
 import type { NavSection } from '../lib/types';
 import { observeViewportChanges } from '../lib/viewport';
 import { SidebarFolderTree } from './sidebar/SidebarFolderTree';
@@ -32,12 +33,13 @@ const TOOL_SECTIONS: NavSection[] = ['map', 'people', 'insights', 'duplicates', 
 
 export const Sidebar: React.FC = () => {
   const catalog = useCatalog();
-  const nav = useNavigation();
-  const ov = useOverlay();
+  const nav = useNavigationWithCount();
+  const { setMobileMenuOpen } = nav;
+  const ov = useOverlayActions();
 
   const onCloseMobile = () => {
     setDrawerOffsetX(0);
-    nav.setMobileMenuOpen(false);
+    setMobileMenuOpen(false);
   };
   const drawerRef = useModalFocus(nav.mobileMenuOpen, onCloseMobile);
   const [drawerOffsetX, setDrawerOffsetX] = useState(0);
@@ -50,7 +52,7 @@ export const Sidebar: React.FC = () => {
   const [smartAlbumsExpanded, setSmartAlbumsExpanded] = useState(() => {
     if (nav.section === 'smartAlbum') return true;
     try { const s = localStorage.getItem('lumina_sidebar_smart_expanded'); if (s !== null) return s === '1'; }
-    catch { /* ignore */ }
+    catch { debugFallback('Sidebar.readExpandedSections'); }
     return false;
   });
   useEffect(() => { if (nav.section === 'smartAlbum') setSmartAlbumsExpanded(true); }, [nav.section]);
@@ -66,7 +68,7 @@ export const Sidebar: React.FC = () => {
     const syncDrawer = () => {
       drawerSwipeRef.current = null;
       setDrawerOffsetX(0);
-      if (docked.matches) nav.setMobileMenuOpen(false);
+      if (docked.matches) setMobileMenuOpen(false);
     };
     syncDrawer();
     docked.addEventListener('change', syncDrawer);
@@ -75,12 +77,12 @@ export const Sidebar: React.FC = () => {
       docked.removeEventListener('change', syncDrawer);
       stopObserving();
     };
-  }, [nav.mobileMenuOpen, nav.setMobileMenuOpen]);
+  }, [nav.mobileMenuOpen, setMobileMenuOpen]);
 
   const toggleSmartAlbums = () => {
     setSmartAlbumsExpanded((prev) => {
       const next = !prev;
-      try { localStorage.setItem('lumina_sidebar_smart_expanded', next ? '1' : '0'); } catch { /* ignore */ }
+      try { localStorage.setItem('lumina_sidebar_smart_expanded', next ? '1' : '0'); } catch { debugFallback('Sidebar.saveExpandedSections'); }
       return next;
     });
   };
@@ -95,15 +97,15 @@ export const Sidebar: React.FC = () => {
         key={target} type="button"
         onClick={() => { nav.selectSection(target); onCloseMobile(); }} aria-current={active ? 'page' : undefined}
         className={`flex items-center justify-between w-full px-3 py-2 rounded-xl text-sm transition-colors ${
-          active ? 'bg-blue-100/70 dark:bg-blue-500/15 text-blue-900 dark:text-blue-200 font-medium'
-            : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
+          active ? 'bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] font-medium'
+            : 'text-zinc-700 hover:bg-zinc-200/60 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
         }`}
       >
         <span className="flex items-center gap-2.5">{icon}{label}</span>
         {badge && (
           <span className={badge.pill
-            ? `text-xs px-1.5 py-0.5 rounded-full tabular-nums ${active ? 'bg-blue-200/70 text-blue-900 dark:bg-blue-500/30 dark:text-blue-100' : 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'}`
-            : `text-xs tabular-nums ${active ? 'text-blue-800 dark:text-blue-200' : 'text-zinc-500 dark:text-zinc-400'}`}>
+            ? `text-xs px-1.5 py-0.5 rounded-full tabular-nums ${active ? 'bg-teal-600/15 text-[var(--lumina-accent-text)] dark:bg-teal-400/20 dark:text-teal-200' : 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'}`
+            : `text-xs tabular-nums ${active ? 'text-[var(--lumina-accent-text)]' : 'text-zinc-500 dark:text-zinc-400'}`}>
             {badge.text}
           </span>
         )}
@@ -111,7 +113,8 @@ export const Sidebar: React.FC = () => {
     );
   };
 
-  const { stats, aiStatus } = catalog;
+  const { stats } = catalog;
+  const aiStatus = useAiStatus();
   const aiTask = aiProgress(aiStatus);
   const railButton = 'relative size-11 shrink-0 rounded-xl grid place-items-center hover:bg-zinc-200 dark:hover:bg-zinc-800';
   const themeLabel = catalog.darkMode ? '切换浅色主题' : '切换深色主题';
@@ -125,38 +128,48 @@ export const Sidebar: React.FC = () => {
     { id: 'trash', icon: Trash2, label: '回收站' },
   ] as const;
   const content = (
-    <div className="album-sidebar flex flex-col h-full bg-zinc-50 dark:bg-[#14171d] border-r border-zinc-200/80 dark:border-zinc-800/80 w-68 md:max-lg:w-62 max-w-full select-none pb-[env(safe-area-inset-bottom)]">
-      <div className="flex items-center justify-between px-4 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 border-b border-zinc-200/70 dark:border-zinc-800/70">
+    <div className="album-sidebar flex flex-col h-full bg-[var(--lumina-sidebar)] border-r border-[var(--lumina-border)] w-68 md:max-lg:w-62 max-w-full select-none pb-[env(safe-area-inset-bottom)]">
+      <div className="flex items-center justify-between px-4 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 border-b border-[var(--lumina-border)]">
         <div className="flex items-center gap-2.5">
-          <img src="/icon.svg?v=2" alt="Lumina 相册" className="w-8 h-8 rounded-xl shadow-sm shrink-0" />
+          <img src="/icon.svg?v=3" alt="Lumina 相册" className="w-8 h-8 rounded-xl shadow-sm shrink-0" />
           <div>
-            <div className="font-semibold text-sm leading-tight">Lumina 相册</div>
+            <div className="font-semibold text-sm leading-tight tracking-tight">Lumina 相册</div>
             <div className="text-[11px] text-zinc-500 dark:text-zinc-400">纯本地隐私相册</div>
           </div>
         </div>
         <button type="button" onClick={() => nav.setSidebarCompact(true)} className="hidden md:grid place-items-center size-9 rounded-xl text-zinc-500 hover:bg-zinc-200 dark:hover:bg-zinc-800" title="收起侧栏" aria-label="收起侧栏">
           <PanelLeftClose className="size-4" />
         </button>
-        <button type="button" onClick={onCloseMobile} className="md:hidden p-1.5 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-800" aria-label="关闭侧边栏">
+        <button type="button" onClick={onCloseMobile} className="md:hidden size-11 grid place-items-center rounded-xl hover:bg-[var(--lumina-surface-muted)] transition-colors" aria-label="关闭侧边栏">
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {!nav.showOnboarding && catalog.libraries.length > 0 && <div className="px-3 pt-3 flex gap-2">
-        {catalog.canEdit && (
-          <button
-            type="button" onClick={() => { ov.openImport(); onCloseMobile(); }}
-            className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-medium bg-white text-zinc-800 dark:text-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition-colors"
-          >
-            <Upload className="w-3.5 h-3.5" />复制新照片到图库
-          </button>
-        )}
-        {nav.totalCount > 0 && !['family', 'insights'].includes(nav.section) && <button
-          type="button" onClick={() => { ov.openExportForCurrentView(); onCloseMobile(); }}
-          className={`sm:hidden ${catalog.canEdit ? 'px-3' : 'flex-1 justify-center'} py-2 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center gap-1 transition-colors`}
+      {!nav.showOnboarding && catalog.libraries.length > 0 && <div className="px-3 pt-3 space-y-2">
+        <button
+          type="button"
+          onClick={() => { onCloseMobile(); window.dispatchEvent(new Event('lumina:open-quick-jump')); }}
+          className="hidden md:flex w-full items-center justify-between px-3 py-1.5 rounded-xl text-xs text-zinc-500 dark:text-zinc-400 bg-[var(--lumina-surface)] border border-[var(--lumina-border)] hover:border-[var(--lumina-accent-border)] hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
         >
-          <Download className="w-3.5 h-3.5" />导出
-        </button>}
+          <span>快速跳转与指令…</span>
+          <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded-md bg-[var(--lumina-surface-muted)] text-zinc-500 dark:text-zinc-400">⌘K</kbd>
+        </button>
+        <div className="flex gap-2">
+          {catalog.canEdit && (
+            <button
+              type="button" onClick={() => { ov.openImport(); onCloseMobile(); }}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2 max-md:min-h-10 rounded-xl text-xs font-medium bg-[var(--lumina-surface)] text-zinc-800 dark:text-zinc-100 border border-[var(--lumina-border)] hover:bg-[var(--lumina-surface-muted)] transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5 text-[var(--lumina-accent-text)]" />复制新照片到图库
+            </button>
+          )}
+          {nav.totalCount > 0 && !['family', 'insights'].includes(nav.section) && <button
+            type="button" onClick={() => { ov.openExportForCurrentView(); onCloseMobile(); }}
+            className={`sm:hidden ${catalog.canEdit ? 'px-3' : 'flex-1 justify-center'} py-2 max-md:min-h-10 rounded-xl text-xs font-medium bg-[var(--lumina-surface)] border border-[var(--lumina-border)] hover:bg-[var(--lumina-surface-muted)] flex items-center gap-1 transition-colors`}
+          >
+            <Download className="w-3.5 h-3.5" />导出
+          </button>}
+        </div>
       </div>}
 
       <SidebarPins key={catalog.authScope}>
@@ -170,7 +183,7 @@ export const Sidebar: React.FC = () => {
           <PinnedAlbums />
           <button
             type="button" aria-expanded={toolsExpanded} onClick={() => setToolsExpanded((v) => !v)}
-            className="w-full flex items-center justify-between px-2 py-2 text-xs font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors"
           >
             探索与整理工具
             {toolsExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
@@ -265,14 +278,14 @@ export const Sidebar: React.FC = () => {
       {nav.mobileMenuOpen && (
         <div className="md:hidden fixed inset-0 bg-black/50 backdrop-blur-xs" onClick={onCloseMobile} />
       )}
-      {nav.sidebarCompact && <div className="hidden md:flex album-sidebar flex-col h-full px-2 py-3 gap-2 items-center overflow-auto bg-zinc-50 dark:bg-[#14171d] border-r border-zinc-200 dark:border-zinc-800">
-        <button type="button" title="展开侧栏" aria-label="展开侧栏" className="size-11 shrink-0 rounded-xl grid place-items-center hover:bg-zinc-200 dark:hover:bg-zinc-800"
+      {nav.sidebarCompact && <div className="hidden md:flex album-sidebar flex-col h-full px-2 py-3 gap-2 items-center overflow-auto bg-[var(--lumina-sidebar)] border-r border-[var(--lumina-border)]">
+        <button type="button" title="展开侧栏" aria-label="展开侧栏" className="size-11 shrink-0 rounded-xl grid place-items-center hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
           onClick={() => nav.setSidebarCompact(false)}><PanelLeftOpen className="size-5" /></button>
         {rail.map(({ id, icon: Icon, label }) => (
           <button key={id} type="button" title={label} aria-label={label} aria-current={id === nav.section ? 'page' : undefined}
-            className="relative size-11 shrink-0 rounded-xl grid place-items-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 aria-[current=page]:text-blue-700 dark:aria-[current=page]:text-blue-300 aria-[current=page]:bg-blue-500/10"
+            className="relative size-11 shrink-0 rounded-xl grid place-items-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 aria-[current=page]:text-[var(--lumina-accent-text)] aria-[current=page]:bg-[var(--lumina-accent-soft)]"
             onClick={() => nav.selectSection(id)}><Icon className="size-5" />
-            {id === 'inbox' && !!stats?.inboxCount && <span className="absolute top-0 right-0 rounded-full bg-rose-600 text-white px-1 text-[10px]">{stats.inboxCount > 99 ? '99+' : stats.inboxCount}</span>}
+            {id === 'inbox' && !!stats?.inboxCount && <span className="absolute top-0 right-0 rounded-full bg-amber-500 text-white px-1 text-[10px]">{stats.inboxCount > 99 ? '99+' : stats.inboxCount}</span>}
           </button>
         ))}
         {catalog.canEdit && !nav.showOnboarding && catalog.libraries.length > 0 &&

@@ -61,8 +61,7 @@ export const CompareModal: React.FC<{
     setScale(1); setPan({ x: 0, y: 0 }); setPaneTransforms({}); setSyncPanZoom(true);
   }, [open]);
 
-  const visibleItems = items.slice(0, 4);
-  const visibleIdsKey = visibleItems.map((it) => it.id).join(',');
+  const visibleItems = React.useMemo(() => items.slice(0, 4), [items]);
 
   const getPaneBounds = (itemId?: number): { width: number; height: number } => {
     const el = (itemId !== undefined ? paneElRefs.current.get(itemId) : undefined)
@@ -138,8 +137,7 @@ export const CompareModal: React.FC<{
       cleanups.push(() => el.removeEventListener('wheel', onNativeWheel));
     }
     return () => { for (const fn of cleanups) fn(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, visibleIdsKey, original]);
+  }, [open, visibleItems, original]);
 
   const modalRef = useModalFocus(open && items.length > 0, onClose);
   if (!open || items.length === 0) return null;

@@ -5,7 +5,9 @@ Pass a new output directory outside mobile/. Keep the generated bundle ID for
 preflight and cleanup under the same managed simulator lock as test execution.
 """
 from pathlib import Path
-from shutil import copytree, copyfile, ignore_patterns
+from shutil import copytree, ignore_patterns
+import base64
+import subprocess
 import sys
 import uuid
 
@@ -15,7 +17,7 @@ dst = Path(sys.argv[1]).resolve()
 if dst.exists() or src == dst or src in dst.parents:
     raise SystemExit("Specify a new directory outside mobile/")
 bundle = "org.lumina.fixture.g" + uuid.uuid4().hex[:16]
-copytree(src, dst, ignore=ignore_patterns(".git", "build", "DerivedData", "xcuserdata", "node_modules", "project.xcworkspace"))
+copytree(src, dst, ignore=ignore_patterns(".git", ".build", ".swiftpm", "build", "DerivedData", "xcuserdata", "node_modules", "project.xcworkspace"))
 (dst / "fixture.bundle").write_text(bundle + "\n")
 for path in (dst / "ios").rglob("*"):
     if "tests" in path.relative_to(dst / "ios").parts or path.suffix not in (".swift", ".plist", ".entitlements"):
@@ -30,19 +32,42 @@ for path in (dst / "ios").rglob("*"):
 
 # Intercept the fixture-only synthetic.invalid origin inside this build.
 # Real cross-language traffic is covered separately by gallery-http.mjs.
-api = dst / "ios/GalleryAPI.swift"
+api = dst / "ios/Core/Network/GalleryConnection.swift"
 configuration = "let config = URLSessionConfiguration.ephemeral"
 assert api.read_text().count(configuration) == 1
 api.write_text(api.read_text().replace(configuration, configuration + "\n        config.protocolClasses = [FixtureRequests.self]"))
-app = dst / "ios/TransferView.swift"
+app = dst / "ios/App/LuminaTransferApp.swift"
 entry = "WindowGroup { GalleryRoot() }"
 assert app.read_text().count(entry) == 1
-app.write_text(app.read_text().replace(entry, "WindowGroup { FixtureEntry() }") + "\n" + (here / "Fixture.swift").read_text())
-copyfile(here / "GalleryUITests.swift", dst / "GalleryUITests.swift")
+def combined_source(*names):
+    # Keep file-private helpers in the same translation unit in the disposable project.
+    return "\n".join((here / name).read_text() for name in names)
+
+
+fixture = combined_source("FixtureRequests.swift", "Fixture.swift", "RetentionFixture.swift")
+# Generate silent video only for this disposable build. Other UI suites
+# can still be prepared on a Mac without the server's FFmpeg dependency.
+ffmpeg = src.parent / "server/node_modules/ffmpeg-static/ffmpeg"
+if ffmpeg.is_file():
+    clip = subprocess.check_output([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi",
+        "-i", "testsrc2=size=128x96:rate=5", "-t", "12", "-an", "-c:v", "libx264",
+        "-g", "10", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+    fixture = fixture.replace("static let clip = Data()", 'static let clip = Data(base64Encoded: "' +
+                              base64.b64encode(clip).decode() + '")!')
+app.write_text(app.read_text().replace(entry, "WindowGroup { FixtureEntry() }") + "\n" + fixture)
+(dst / "GalleryUITests.swift").write_text(combined_source(
+    "GalleryUITests.swift", "ViewerUITests.swift", "OrganizingUITests.swift",
+))
 pr = dst / "LuminaTransfer.xcodeproj"
 s = (pr / "project.pbxproj").read_text().replace("com.lumina.photo", bundle)
 assert s.count("targets = (1000") == 1
-s=s.replace('targets = (1000','targets = (CC0000000000000000000001,1000').replace('children = (AB0000000000000000000000','children = (CC0000000000000000000002,AB0000000000000000000000').replace('children = (100000000000000000000008','children = (CC0000000000000000000003,100000000000000000000008')
+for marker, child in (
+    ("targets = (", "CC0000000000000000000001"),
+    ("100000000000000000000003 = {isa = PBXGroup; children = (", "CC0000000000000000000002"),
+    ("100000000000000000000004 = {isa = PBXGroup; children = (", "CC0000000000000000000003"),
+):
+    assert s.count(marker) == 1, marker
+    s = s.replace(marker, marker + child + ", ")
 extra="""
 CC0000000000000000000001 = {isa = PBXNativeTarget; buildConfigurationList = CC0000000000000000000004; buildPhases = (CC0000000000000000000005); buildRules = (); dependencies = (CC0000000000000000000006); name = GalleryUITests; productName = GalleryUITests; productReference = CC0000000000000000000003; productType = "com.apple.product-type.bundle.ui-testing"; };
 CC0000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryUITests.swift; sourceTree = "<group>"; };
@@ -55,7 +80,7 @@ CC000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 10000
 """
 for n,config in enumerate(['Debug','Release'],7):
  extra+=f'CC000000000000000000000{n} = {{isa = XCBuildConfiguration; name = {config}; buildSettings = {{GENERATE_INFOPLIST_FILE = YES; TEST_TARGET_NAME = LuminaTransfer; PRODUCT_BUNDLE_IDENTIFIER = "{bundle}.GalleryUITests"; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = "1,2"; SWIFT_VERSION = 5.0; }}; }};\n'
-assert s.count('CC0000000000000000000001,1000') == 1
+assert s.count("targets = (CC0000000000000000000001, 1000") == 1
 (pr/'project.pbxproj').write_text(s.replace('objects = {','objects = {'+extra))
 d=pr/'xcshareddata/xcschemes'
 d.mkdir(exist_ok=True,parents=True)

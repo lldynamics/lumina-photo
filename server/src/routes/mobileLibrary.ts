@@ -70,7 +70,7 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
     includeUnlockedForSync:true, allowedLibraryIds:getAllowedLibraryIds(req) ?? undefined, unlockedFolderKeys:[...getUnlockedFolderKeys(req)],
   },true);
 
-  app.get('/api/mobile/capacity', async req => {
+  app.get('/api/mobile/capacity', { config: { minRole: 'viewer' } }, async req => {
     account(req);
     const info = await statfs(dataDir).catch(()=>null);
     if (!info || info.bsize <= 0 || info.blocks <= 0) return { total:null, free:null };
@@ -80,25 +80,30 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
   const readOverview = catalogSummaryCache<{ months: object[]; devices: object[]; visits: object[] }>(['media', 'privacy'], 4);
 
   // Statistics span the full authorized collection, independently of the loaded timeline page.
-  app.get<{Querystring:{year?:string}}>('/api/mobile/overview', async (req,reply) => {
+  app.get<{Querystring:{year?:string}}>('/api/mobile/overview', { config: { minRole: 'viewer' } }, async (req,reply) => {
     account(req);
     const year = req.query.year;
     if (year !== undefined && (typeof year !== 'string' || !/^\d{4}$/.test(year))) return reply.code(400).send({error:'无效的年份'});
     const allowed = scope(req);
-    const where = `FROM media m WHERE m.deleted_at IS NULL ${allowed.andSql}` +
-      (year === undefined ? '' : ` AND ((m.estimated_period IS NULL AND m.month_bucket BETWEEN ? AND ?)
-        OR (substr(m.estimated_period,1,4) BETWEEN '0001' AND ? AND substr(m.estimated_period,6,4)>=?))`);
+    const unscopedFull = year === undefined && !Array.isArray(getAllowedLibraryIds(req));
+    const yearFilter =
+      year === undefined
+        ? ''
+        : ` AND ((m.estimated_period IS NULL AND m.month_bucket BETWEEN ? AND ?)
+        OR (substr(m.estimated_period,1,4) BETWEEN '0001' AND ? AND substr(m.estimated_period,6,4)>=?))`;
+    const whereScan = `FROM media m WHERE ${unscopedFull ? '+m.deleted_at' : 'm.deleted_at'} IS NULL ${allowed.andSql}${yearFilter}`;
+    const whereIndexed = `FROM media m WHERE m.deleted_at IS NULL ${allowed.andSql}${yearFilter}`;
     const params = [...allowed.params,...(year === undefined ? [] : [year+'-01',year+'-12',year,year])];
-    return readOverview(db, JSON.stringify([where, params]), () => {
+    return readOverview(db, JSON.stringify([whereIndexed, params]), () => {
       const months = db.prepare(`SELECT COALESCE(m.estimated_period,m.month_bucket) AS month,m.media_type AS type,COUNT(*) AS count,
-        SUM(m.file_size+COALESCE(m.live_photo_size,0)) AS bytes ${where}
+        SUM(m.file_size+COALESCE(m.live_photo_size,0)) AS bytes ${whereScan}
         GROUP BY COALESCE(m.estimated_period,m.month_bucket),m.media_type ORDER BY month DESC,type`).all(...params);
       const devices = db.prepare(`SELECT TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make)) AS name,COUNT(*) AS count
-        ${where} AND TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make,'')) <> ''
+        ${whereScan} AND TRIM(COALESCE(NULLIF(m.camera_model,''),m.camera_make,'')) <> ''
         GROUP BY name ORDER BY count DESC,name LIMIT 30`).all(...params);
       const visits = db.prepare(`SELECT COALESCE(m.estimated_period,m.day_bucket) AS day,m.location_name AS city,COUNT(*) AS count,
         AVG(m.gps_lat) AS latitude,AVG(m.gps_lng) AS longitude,MIN(m.taken_at_ts) AS taken
-        ${where} AND COALESCE(m.location_name,'')<>'' GROUP BY COALESCE(m.estimated_period,m.day_bucket),m.location_name ORDER BY taken,city`).all(...params);
+        ${whereIndexed} AND m.location_name IS NOT NULL AND m.location_name != '' GROUP BY COALESCE(m.estimated_period,m.day_bucket),m.location_name ORDER BY taken,city`).all(...params);
       return {months,devices,visits};
     });
   });
@@ -110,7 +115,7 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
   // One current version per account and key. Never send credentials, vault material,
   // local asset identifiers or a user's data to a different account.
   // A lightbox needs one account-scoped revision, never the entire sync log.
-  app.get<{Params:{id:string}}>('/api/mobile/adjust/:id', async (req, reply) => {
+  app.get<{Params:{id:string}}>('/api/mobile/adjust/:id', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const user = account(req);
     const id = Number(req.params.id);
     if (!Number.isSafeInteger(id) || id < 1) return reply.code(400).send({error:'照片编号无效'});
@@ -124,7 +129,7 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
     return { photo, entry, readonly: user.readonly };
   });
 
-  app.get<{Querystring:{after?:string}}>('/api/mobile/sync',async (req,reply) => {
+  app.get<{Querystring:{after?:string}}>('/api/mobile/sync',{ config: { minRole: 'viewer' } }, async (req,reply) => {
     const user = account(req);
     const after = Number(req.query.after ?? 0);
     if (!Number.isSafeInteger(after) || after<0) return reply.code(400).send({error:'同步位置无效'});
@@ -137,7 +142,7 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
     return {changes, more:rows.length>128, photos:items(req,changes.map(c=>Number(c.item))), readonly:user.readonly};
   });
 
-  app.post<{Body:{changes?:Change[]}}>('/api/mobile/sync',async (req,reply) => {
+  app.post<{Body:{changes?:Change[]}}>('/api/mobile/sync',{ config: { minRole: 'member' } }, async (req,reply) => {
     const user = account(req);
     if (user.readonly) return reply.code(403).send({error:'账号只读'});
     const changes = req.body?.changes;

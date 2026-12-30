@@ -43,6 +43,7 @@ export const BatchDateModal: React.FC<{
   const [applyLocation, setApplyLocation] = useState(false);
   const [locationDraft, setLocationDraft] = useState('');
   const act = useAsyncAction('保存失败');
+  const { clearError } = act;
 
   useEffect(() => {
     if (!selectionKey) { initialized.current = null; return; }
@@ -54,9 +55,8 @@ export const BatchDateModal: React.FC<{
     setExplicitDate(toDatetimeLocalValue(sampleItem?.takenAt ?? new Date().toISOString()));
     setIncrementSec(true); setApplyLocation(false);
     setLocationDraft(sampleItem?.locationName ?? '');
-    act.clearError();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectionKey, preview.data, sampleItem]);
+    clearError();
+  }, [clearError, selectionKey, preview.data, sampleItem]);
 
   const totalOffsetMinutes = days * 24 * 60 + hours * 60 + minutes;
 
@@ -221,7 +221,7 @@ export const BatchDateModal: React.FC<{
         <div className="flex items-center justify-end gap-2 pt-2">
           <button type="button" disabled={act.busy} onClick={onClose} className={BTN_SECONDARY}>取消</button>
           {act.error && <button type="button" disabled={act.busy}
-            onClick={() => { act.clearError(); preview.reload(); }} className={BTN_SECONDARY}>重新核对</button>}
+            onClick={() => { clearError(); preview.reload(); }} className={BTN_SECONDARY}>重新核对</button>}
           <button type="submit" disabled={act.busy} className={BTN_PRIMARY}>{act.busy ? '保存中...' : '应用修正'}</button>
         </div>
       </form>}

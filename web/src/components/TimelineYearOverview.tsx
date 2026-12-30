@@ -69,7 +69,7 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
         return (
           <article
             key={group.yearKey}
-            className="group relative rounded-2xl overflow-hidden border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/90 shadow-xs hover:shadow-md hover:border-blue-400/70 dark:hover:border-blue-500/50 transition-all flex flex-col"
+            className="group relative rounded-2xl overflow-hidden border border-[var(--lumina-border)] bg-[var(--lumina-surface)] shadow-xs hover:shadow-xl hover:-translate-y-0.5 hover:border-teal-500/50 transition-all duration-200 flex flex-col"
           >
             <div className="relative aspect-[16/10] w-full overflow-hidden bg-zinc-200 dark:bg-zinc-800">
               {covers.length === 0 ? (
@@ -117,17 +117,17 @@ export const TimelineYearOverview: React.FC<TimelineYearOverviewProps> = ({
             <button
               type="button"
               aria-label={`查看 ${group.label}（${group.totalCount} 项）`}
-              className="absolute inset-0 rounded-2xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500"
+              className="absolute inset-0 rounded-2xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--lumina-accent)]"
               onClick={() => onOpenYear(group)}
             />
             {group.months.length > 0 && (
-              <div className="px-3 py-2.5 flex flex-wrap gap-1.5 border-t border-zinc-100 dark:border-zinc-800/80">
+              <div className="px-3 py-2.5 flex flex-wrap gap-1.5 border-t border-[var(--lumina-border)]">
                 {group.months.map((m) => (
                   <button
                     key={m.bucket}
                     type="button"
                     onClick={() => onOpenMonth(m.bucket, m.firstMediaId)}
-                    className="relative px-2 py-0.5 rounded-lg text-[11px] font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-500/20 dark:hover:text-blue-300 text-zinc-700 dark:text-zinc-300 transition-colors tabular-nums flex items-center gap-1"
+                    className="relative px-2 py-0.5 rounded-lg text-[11px] font-medium bg-[var(--lumina-surface-muted)] hover:bg-[var(--lumina-accent-soft)] hover:text-[var(--lumina-accent-text)] text-zinc-700 dark:text-zinc-300 transition-colors tabular-nums flex items-center gap-1"
                     title={`跳转到 ${m.label}（${m.count} 项）`}
                   >
                     <span>{m.shortLabel}</span>

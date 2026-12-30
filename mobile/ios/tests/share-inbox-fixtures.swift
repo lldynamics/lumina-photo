@@ -16,11 +16,21 @@ enum TransferSnapshot {
     }
 }
 struct UploadModel {
+    struct GalleryChanges { var remoteChanged = false }
     var running=false,preflighting=false,preparingQueue=false
+    var useBackgroundSession = false
     var message=""
+    var galleryChanges = GalleryChanges()
+    var publishedCount = 0
+    mutating func publishGalleryChanges() {
+        if galleryChanges.remoteChanged {
+            publishedCount += 1
+            galleryChanges.remoteChanged = false
+        }
+    }
     static func hash(_ file:URL,role:String,filename:String)throws->String {filename}
 }
-struct State {let exportEnabled:Bool?=true;let chunkedUploadSupported:Bool?=false}
+struct State {let exportEnabled:Bool?=true;let chunkedUploadSupported:Bool?=false;let maxResourceBytes:Int64?=nil;let chunkSizeBytes:Int?=nil}
 struct Verdict {let complete=true}
 struct Reply {let ingestStatus="imported"}
 @MainActor final class NASClient {
@@ -32,8 +42,8 @@ struct Reply {let ingestStatus="imported"}
     init(_ f:@escaping ()throws->Void){didStart=f}
     func fetchStatus() async throws->State {try didStart();return State()}
     func verify(_ parts:[String])async throws->Verdict{Verdict()}
-    func uploadSmart(_ part:String,file:URL,stageDir:URL,useBackground:Bool,supportsChunked:Bool)async throws {throw TransferError.unsupported}
-    func commitItem(filename:String,albumName:String,mtimeMs:Int?,parts:[String])async throws->Reply{
+    func uploadSmart(_ part:String,file:URL,stageDir:URL,useBackground:Bool,supportsChunked:Bool,preferredChunkSize:Int?=nil)async throws {throw TransferError.unsupported}
+    func commitItem(filename:String,albumName:String,mtimeMs:Int64?,parts:[String])async throws->Reply{
         if failure { throw TransferError.unsupported }
         items.append(filename)
         return Reply()
@@ -62,6 +72,7 @@ struct Reply {let ingestStatus="imported"}
         }
         precondition(progressLog.count == 7 && progressLog.first?.0 == 0 && progressLog.first?.1 == 6 && progressLog.last?.0 == 6)
         precondition(client.items == approved.map(\.lastPathComponent))
+        precondition(model.work.publishedCount == 1)
         precondition(model.pendingShares.map(\.lastPathComponent) == ["later.jpg"])
         try TransferSnapshot.insert("skipped.jpg")
         model.refreshShares()

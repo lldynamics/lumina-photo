@@ -2,13 +2,52 @@
 
 All notable changes to **自己用的一个相册 (Lumina Photo)** will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Made session revocation transactional and declared the minimum role of every gallery API route.
+- Restored the transfer container build context and reported failures from all independent test suites.
+- Desktop autostart on macOS and Linux now preserves database snapshot intervals and retention, log settings, and the HTTPS receiver address. Pairing secrets stay out of launcher files.
+- Reserved encoding capacity for signed-in users, isolated catalog progress updates, and moved share storage checks away from the main event loop.
+- **HLS Cache Safety, Concurrency & Windows I/O**: Protected active HLS `.ts`/`.tmp.ts` files and source leases during `POST /api/system/clear-cache`; switched shared HLS segment jobs to reference-counted cancellation so one client disconnecting never aborts another viewer; added a bounded FIFO wait queue before HTTP 503; and added revision-keyed reusable input leases on Windows to avoid copying full source videos per 4-second segment.
+- **iOS `HLSLocalProxy` Background Recovery & `LuminaCore` Auto-Excludes**: Detected post-startup `NWListener` interruption in `HLSLocalProxy` and seamlessly rebuilt the loopback proxy from the saved playback timestamp when returning from background; replaced manual 80-line `exclude` lists in `mobile/Package.swift` with automatic derivation.
+
+### Changed
+- New optional share passcodes require eight characters. Existing links still accept their original passcodes.
+- New directory selections default to ordinary subdirectories of the home directory. Configure `LUMINA_ALLOWED_ROOTS` for other mounts.
+- Custom trash now records the original location. Permanent expiry requires an explicit `LUMINA_TRASH_RETENTION_DAYS` setting.
+- The web gallery and public viewer use Simplified Chinese. The partial language switch was removed.
+
+### Added
+- **Brand Icons, Maskable PWA & Desktop Tray Assets**:
+  - Redesigned the Lumina brand emblem across `web/public/icon.svg`, small-size `web/public/favicon.svg`, and full-bleed safe-zone `web/public/icon-maskable.svg` (with `/api/system/pwa-icon/:size?maskable=1` and Apple Touch Icon maskable rendering).
+  - Updated macOS `.icns` generation with HIG-compliant inset and drop shadow, added a custom monochrome template menu bar icon in `desktop/macos/LuminaTray.swift`, added a crisp `desktop/assets/tray-icon.svg` for Linux trays, and packed a 6-resolution Windows `desktop/assets/app-icon.ico` wired into `desktop/windows/lumina-tray.ps1`.
+- **Unified Web Gallery Theme, OLED/Paper Modes, Ambient Lightbox & Illustrations**:
+  - Aligned Web accent tokens (`--lumina-accent`) with the iOS optical-teal gallery palette across primary/secondary views, floating chrome, modals, and public share pages.
+  - Added Warm Paper (`paper`) and Pure OLED (`oled`) theme modes alongside Light/Dark/System, an instant thumbnail corner style toggle (`rounded` / `sharp`), toggleable Lightbox ambient backlight glow with Ken Burns slideshow motion, refreshed editorial `MemoriesStrip` cards, shimmer timeline skeletons, and 5 adaptive dual-tone SVG empty-state illustrations (`Illustrations.tsx`).
+- **iOS AppIcon & Widget Visual Polish**:
+  - Refreshed 1024px Light, Dark, and Tinted `AppIcon` assets in `mobile/ios/Assets.xcassets/AppIcon.appiconset`.
+  - Upgraded `UploadWidget`, `TransferLiveWidget`, `DownloadLiveWidget`, and `MemoryWidget` with a circular medium progress ring, ambient corner tinting, `.widgetAccentable()` StandBy/Tinted support, dark twilight Lock Screen Live Activity styling, balanced Dynamic Island layouts, and frosted memory category pills.
+- **Cross-Browser HLS, ABR Master Playlists, HDR Tone Mapping & Share HLS**:
+  - Added `GET /api/media/:id/hls/master.m3u8` adaptive-bitrate playlists (`1080p` / `720p`) and authenticated public-share HLS endpoints (`/api/public/shares/:token/media/:mediaId/hls/{master.m3u8,index.m3u8,:segment}`) with `stripMetadata`-isolated `hls-v2` cache keys.
+  - Added automatic 10-bit HDR (HLG / PQ) to SDR Hable tone-mapping (`zscale` + `tonemap=hable` with safe fallback) across streaming and HLS transcodes, plus `-c:v copy` remux fast-path for compatible H.264/AAC originals.
+  - Added lazy-loaded `hls.js` (`hls-vendor` chunk) playback in Web `Lightbox` and `MobileTriageModal` so Chrome, Edge, and Firefox use cached HLS playback alongside Safari.
+- **Video Keyframe Local AI Indexing**: Extended SigLIP2 semantic search, visual similarity, and Human WASM face detection/thumbnails to cover videos via decoded poster frames while keeping OCR scoped to photos/screenshots.
+- **Active Session Management, Security Audit Log, OpenAPI 3.1 & Full Database Snapshots**:
+  - Added explicit `PRAGMA user_version` SQLite schema migrations (`v2` adding `user_sessions` and `audit_logs`) with zero-DDL startup fast-path and downgrade protection.
+  - Added per-user active session listing and remote device revocation (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/:tokenHash`, `POST /api/auth/sessions/revoke-others`) and admin security audit logs (`GET /api/system/audit-logs`), surfaced as tabs in `AdminSecurityModal`.
+  - Added verified full SQLite database snapshot management (`GET/POST/DELETE /api/backup/snapshots`, optional `LUMINA_AUTO_SNAPSHOT_INTERVAL_HOURS` rotation) inside `BackupRestoreModal`.
+  - Added structured logging (`LUMINA_LOG_LEVEL`, `LUMINA_LOG_FORMAT`) and admin-only live OpenAPI 3.1 contract introspection (`GET /api/system/openapi.json`).
+- Web deep links now synchronize the current view with the URL (`/?view=...`) and omit locked or private folder paths.
+- **Ops, Desktop & CI Parity**: Added optional `lumina-transfer` Docker sidecar (`Dockerfile.transfer`, `docker compose --profile backup up -d`), zero-dependency Windows system tray launcher (`desktop/windows/lumina-tray.ps1`), and wired `swift test --package-path mobile`, `test_lumina_tray.py`, and `bridge-check.mjs` into GitHub Actions CI.
+
 ## [1.2.3] - 2026-12-19
 
 - Aligned the app, server, web, desktop and NAS version metadata. Desktop builds read the project version directly.
 - Preserved inbox originals, phone backup pairings and album assignments across retries. Rechecked backup merges and retained originals before applying changes.
 - Kept photo adjustments across moves, scoped undo to the current deletion and fixed selection across pages and smart album filters.
 
-## [1.2.2]
+## [1.2.2] - 2026-12-16
 
 - Added a manual software update panel in Settings for global administrators, including stable release notes, installation guidance and download links for applicable packages.
 - Added an update shortcut in the Linux tray and macOS development launcher. The Mac distribution retains its native update checker, offline runtime and snapshot before database migration.
@@ -67,7 +106,7 @@ All notable changes to **自己用的一个相册 (Lumina Photo)** will be docum
 - **Family Member Inline Editor**: Added in-place editing of family member display names, roles, passwords, and allowed library scopes inside `AdminAuthModal`.
 - **Lightbox Resilience & Transcode Seek**: Added image/video/Live Photo load-failure fallbacks with retry controls and a seek progress slider (`startSec`) for fMP4 transcoded video streams.
 - **Frontend Architecture & Resilience**: Added React `ErrorBoundary` wrapping the app shell, main workspace views, Lightbox, and Public Share view; extracted `useLibraryRealtime`, `useNavHistory`, `buildContextMenu`, `FolderAlbumHeader`, and `permissions` out of `App.tsx`.
-- **Testing, CI & Repo Hygiene**: Added backend regression suites (`repair.test.ts`, `audit_v3.test.ts`), frontend unit tests (`web/tests/frontend.test.ts`), root `typecheck`/`test:server`/`test:web` scripts, GitHub Actions CI (`.github/workflows/ci.yml`), `.editorconfig`, and `.prettierrc.json`.
+- **Testing, CI & Repo Hygiene** added backend regression suites (`repair.test.ts` and the suite now named `gallery_access_and_processing.test.ts`), frontend tests (`web/tests/frontend.test.ts`), root `typecheck`/`test:server`/`test:web` scripts, GitHub Actions CI (`.github/workflows/ci.yml`), `.editorconfig`, and `.prettierrc.json`.
 
 ### Fixed
 - **Passcode Change Self-Lockout**: Fixed `POST /api/auth/passcode` returning stale `authenticated: false` when updating the admin passcode or enabling `requireOnLoopback`.

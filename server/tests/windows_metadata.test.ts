@@ -4,6 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+test('Windows PowerShell parses the tray and exercises supervisor IPC', { skip: process.platform !== 'win32' }, () => {
+  const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = fileURLToPath(new URL('../../desktop/windows/test-lumina-tray.ps1', import.meta.url));
+  execFileSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', script], { timeout: 30_000 });
+});
 
 function setWindowsEa(file: string, value: Buffer) {
   const script = String.raw`

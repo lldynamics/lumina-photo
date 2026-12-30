@@ -1,3 +1,4 @@
+import { debugFallback } from '../../lib/debug';
 import React, {
   useCallback,
   useEffect,
@@ -90,15 +91,19 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
       getSessionProofVersion,
       getSessionProofVersion,
     );
-    const directUrl = useMemo(
-      () => mediaThumbSmUrl(item.id, shareToken, item.mtimeMs),
-      // proofVersion re-signs private galleryReadUrl() when the session proof rotates in place
-      [item.id, shareToken, item.mtimeMs, proofVersion],
+    const canHoverVideo = item.mediaType === 'video' && !shareToken;
+    const shouldUseDirectImg = !useBatchThumbCache || (!cachedBlobUrl && pendingFallback);
+    // Only compute the signed URL (which runs HMAC-SHA256) when direct <img> loading is active.
+    const direct = useMemo(
+      () => ({
+        url: shouldUseDirectImg ? mediaThumbSmUrl(item.id, shareToken, item.mtimeMs) : '',
+        proofVersion,
+      }),
+      [shouldUseDirectImg, item.id, shareToken, item.mtimeMs, proofVersion],
     );
+    const directUrl = direct.url;
     const alreadySeenDirect =
-      !useBatchThumbCache || pendingFallback
-        ? sharedSmallThumbCache.isDirectUrlLoaded(directUrl)
-        : false;
+      shouldUseDirectImg && directUrl ? sharedSmallThumbCache.isDirectUrlLoaded(directUrl) : false;
 
     const [directLoaded, setDirectLoaded] = useState(alreadySeenDirect);
     const [hoverPreview, setHoverPreview] = useState(false);
@@ -106,11 +111,16 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
     const longPressTimerRef = useRef<number | null>(null);
     const longPressStartRef = useRef<{ x: number; y: number; stopObserving: () => void } | null>(null);
     const longPressFiredRef = useRef(false);
-    const thumbHashUrl = useMemo(() => decodeThumbHashUrl(item.thumbhash), [item.thumbhash]);
+    const hasInstantImage = Boolean(cachedBlobUrl) || (shouldUseDirectImg && directLoaded);
+    // Skip synchronous 32x32 PNG ThumbHash decode whenever the cached thumbnail is already ready.
+    const thumbHashUrl = useMemo(
+      () => (hasInstantImage ? null : decodeThumbHashUrl(item.thumbhash)),
+      [hasInstantImage, item.thumbhash],
+    );
 
     useEffect(() => {
-      setDirectLoaded(sharedSmallThumbCache.isDirectUrlLoaded(directUrl));
-    }, [directUrl]);
+      setDirectLoaded(direct.url ? sharedSmallThumbCache.isDirectUrlLoaded(direct.url) : false);
+    }, [direct]);
 
     const cancelLongPress = useCallback(() => {
       if (!longPressStartRef.current) return;
@@ -126,17 +136,13 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
 
     const handleDirectImgRef = useCallback(
       (img: HTMLImageElement | null) => {
-        if (img && img.complete && img.naturalWidth > 0) {
+        if (directUrl && img && img.complete && img.naturalWidth > 0) {
           sharedSmallThumbCache.markDirectUrlLoaded(directUrl);
           setDirectLoaded(true);
         }
       },
       [directUrl],
     );
-
-    const canHoverVideo = item.mediaType === 'video' && !shareToken;
-    const shouldUseDirectImg = !useBatchThumbCache || (!cachedBlobUrl && pendingFallback);
-    const hasInstantImage = Boolean(cachedBlobUrl) || (shouldUseDirectImg && directLoaded);
 
     return (
       <div
@@ -173,7 +179,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             longPressFiredRef.current = true;
             try {
               if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(12);
-            } catch { /* ignore unsupported vibrate */ }
+            } catch { /* ignore unsupported vibrate */ debugFallback('MediaTile.vibrate'); }
             onSelect(item.id, false);
           }, 420);
         } : undefined}
@@ -188,11 +194,11 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
         } : undefined}
         onTouchEnd={onSelect ? cancelLongPress : undefined}
         onTouchCancel={onSelect ? () => { cancelLongPress(); longPressFiredRef.current = false; } : undefined}
-        className={`group absolute overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800 cursor-pointer select-none transition-transform duration-150 ${
+        className={`group absolute overflow-hidden [contain:layout_style_paint] rounded-[var(--lumina-tile-radius)] bg-zinc-200 dark:bg-zinc-800 cursor-pointer select-none transition-transform duration-150 ${
           isSelected
-            ? 'ring-3 ring-blue-500 scale-[0.97]'
+            ? 'ring-3 ring-[var(--lumina-accent)] scale-[0.96]'
             : isHighlighted
-              ? 'ring-3 ring-blue-400 shadow-lg shadow-blue-500/25 z-10'
+              ? 'ring-3 ring-teal-400 shadow-lg shadow-teal-500/25 z-10'
               : ''
         }`}
         style={{ left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` }}
@@ -220,7 +226,7 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
           }}
           aria-label={`${selectionMode && onSelect ? '选择' : '打开'} ${item.filename}`}
           aria-pressed={selectionMode && onSelect ? isSelected : undefined}
-          className="absolute inset-0 h-full w-full focus-visible:outline focus-visible:outline-4 focus-visible:outline-offset-[-4px] focus-visible:outline-blue-500"
+          className="absolute inset-0 h-full w-full focus-visible:outline focus-visible:outline-4 focus-visible:outline-offset-[-4px] focus-visible:outline-[var(--lumina-accent)]"
         >
           {thumbHashUrl && !hasInstantImage && (
             <img src={thumbHashUrl} alt="" aria-hidden="true" className="absolute inset-0 w-full h-full object-cover scale-105" />
@@ -232,8 +238,10 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
               alt={item.filename}
               data-timeline-thumb=""
               decoding="async"
-              onError={() => sharedSmallThumbCache.invalidateMedia(item.id)}
-              className="w-full h-full object-cover group-hover:brightness-95"
+              onError={() => sharedSmallThumbCache.rejectBlob(item.id, item.mtimeMs, cachedBlobUrl)}
+              className={`w-full h-full object-cover transition-transform duration-300 ease-out ${
+                isSelected ? '' : 'group-hover:scale-[1.03]'
+              }`}
             />
           ) : shouldUseDirectImg ? (
             <img
@@ -247,16 +255,28 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
                 setDirectLoaded(true);
               }}
               onError={() => setDirectLoaded(true)}
-              className={`w-full h-full object-cover group-hover:brightness-95 ${
+              className={`w-full h-full object-cover transition-[opacity,transform] duration-250 ease-out ${
+                isSelected ? '' : 'group-hover:scale-[1.03]'
+              } ${
                 alreadySeenDirect
                   ? 'opacity-100'
                   : directLoaded
-                    ? 'opacity-100 transition-opacity duration-150'
+                    ? 'opacity-100'
                     : 'opacity-0'
               }`}
             />
           ) : null}
         </button>
+
+        {/* Subtle top/bottom scrim on hover or when metadata pills are visible */}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 transition-opacity duration-200 bg-gradient-to-b from-black/28 via-transparent to-black/45 ${
+            item.mediaType === 'video' || item.rating > 0 || item.isFavorite || item.hasLivePhoto || isSelected
+              ? 'opacity-80 group-hover:opacity-100'
+              : 'opacity-0 group-hover:opacity-100'
+          }`}
+        />
 
         {hoverPreview && canHoverVideo && (
           <video
@@ -267,8 +287,8 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
         )}
 
         {onSelect && selectionMode && (
-          <span aria-hidden="true" className={`pointer-events-none absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border ${isSelected
-            ? 'bg-blue-600 border-blue-600 text-white shadow-sm' : 'bg-black/35 border-white/85 text-transparent group-hover:bg-black/55'}`}>
+          <span aria-hidden="true" className={`pointer-events-none absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-colors ${isSelected
+            ? 'bg-[var(--lumina-accent)] border-[var(--lumina-accent)] text-white shadow-sm' : 'bg-black/45 border-white/85 text-transparent group-hover:bg-black/65'}`}>
             <Check className="w-3.5 h-3.5 stroke-[3]" />
           </span>
         )}
@@ -282,10 +302,10 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
               e.stopPropagation();
               onSelect(item.id, e.shiftKey);
             }}
-            className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-all ${
+            className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-all after:absolute after:-inset-2 after:content-[''] ${
               isSelected
-                ? 'bg-blue-600 border-blue-600 text-white opacity-100 shadow-sm'
-                : 'bg-black/35 border-white/80 text-transparent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/55'
+                ? 'bg-[var(--lumina-accent)] border-[var(--lumina-accent)] text-white opacity-100 shadow-sm'
+                : 'bg-black/45 border-white/80 text-transparent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/65'
             }`}
           >
             <Check className="w-3.5 h-3.5 stroke-[3]" />
@@ -297,13 +317,13 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
             <span className="px-1.5 rounded bg-black/70 text-white text-[10px]">原片离线</span>
           )}
           {item.hasLivePhoto && (
-            <span className="px-1.5 py-0.5 rounded-full bg-black/55 text-white text-[10px] font-medium flex items-center gap-0.5 backdrop-blur-xs">
+            <span className="px-1.5 py-0.5 rounded-full bg-black/62 ring-1 ring-white/10 text-white text-[10px] font-medium flex items-center gap-0.5">
               <Sparkles className="w-2.5 h-2.5" />
               实况
             </span>
           )}
           {item.isFavorite && (
-            <span className="w-5 h-5 rounded-full bg-black/45 flex items-center justify-center">
+            <span className="w-5 h-5 rounded-full bg-black/55 ring-1 ring-white/10 flex items-center justify-center">
               <Heart className="w-3 h-3 text-rose-400 fill-rose-400" />
             </span>
           )}
@@ -312,14 +332,14 @@ export const MediaTile: React.FC<MediaTileProps> = React.memo(
         <div className="absolute bottom-1.5 inset-x-2 flex items-center justify-between pointer-events-none">
           <div className="flex items-center gap-1">
             {item.rating > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-black/55 text-amber-300 text-[10px] flex items-center gap-0.5 backdrop-blur-xs">
+              <span className="px-1.5 py-0.5 rounded bg-black/62 ring-1 ring-white/10 text-amber-300 text-[10px] flex items-center gap-0.5">
                 <Star className="w-2.5 h-2.5 fill-current" />
                 {item.rating}
               </span>
             )}
           </div>
           {item.mediaType === 'video' && (
-            <span className="px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px] font-medium flex items-center gap-1 backdrop-blur-xs tabular-nums">
+            <span className="px-1.5 py-0.5 rounded bg-black/65 ring-1 ring-white/10 text-white text-[10px] font-medium flex items-center gap-1 tabular-nums">
               <Play className="w-2.5 h-2.5 fill-current" />
               {formatDuration(item.durationMs)}
             </span>

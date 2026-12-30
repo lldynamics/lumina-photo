@@ -1,3 +1,4 @@
+import { debugFallback } from '../lib/debug';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check, Bookmark, FolderInput, Heart, Loader2, Play,
@@ -7,11 +8,12 @@ import { usePickDraft } from '../hooks/usePickDraft';
 import { PickProgress } from './PickProgress';
 import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useModalFocus } from '../hooks/useModalFocus';
+import { useHlsVideo } from '../hooks/useHlsVideo';
 import { api } from '../lib/api';
 import { flattenFolderTrees, hasUnlockedFolders } from '../lib/folderTree';
 import {
   formatCaptureDate, formatDuration, mediaLiveVideoUrl,
-  mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl, type VideoQualityTier,
+  mediaHlsUrl, mediaThumbLgUrl, mediaThumbSmUrl, mediaVideoUrl, supportsMseHls, supportsNativeHls, type VideoQualityTier,
 } from '../lib/format';
 import {
   loadRecentFolderKeys, moveAndMarkOrganized, resolveRecentFolders, resolveTriageSwipe, shouldShowTriageGestureHint, triageKeyIntent,
@@ -76,6 +78,10 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   const [playingLive, setPlayingLive] = useState(false);
   const [liveTranscode, setLiveTranscode] = useState(false);
   const [videoTranscode, setVideoTranscode] = useState(defaultVideoQuality !== 'original');
+  const [hlsFailed, setHlsFailed] = useState(false);
+  const triageVideoRef = useRef<HTMLVideoElement | null>(null);
+  const nativeHls = useMemo(() => supportsNativeHls(), []);
+  const mseHls = useMemo(() => !nativeHls && supportsMseHls(), [nativeHls]);
   const [preview, setPreview] = useState<{ src: string; loaded: boolean } | null>(null);
   const previewRef = useRef<HTMLImageElement>(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
@@ -115,8 +121,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
 
   const flatFolders = useMemo(() => flattenFolderTrees(folderTrees), [folderTrees]);
   const recentFolders = useMemo(
-    () => resolveRecentFolders(loadRecentFolderKeys(), flatFolders),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    () => moveSheetOpen ? resolveRecentFolders(loadRecentFolderKeys(), flatFolders) : [],
     [flatFolders, moveSheetOpen],
   );
 
@@ -138,7 +143,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
         img.src = mediaThumbLgUrl(item.id, undefined, item.mtimeMs);
       }
     }
-  }, [open, next1?.id, next1?.mtimeMs, next2?.id, next2?.mtimeMs]);
+  }, [open, next1, next2]);
 
   const currentItem = !showProgress && !loading && !error ? picks.current : null;
   const caption = currentItem ? [formatCaptureDate(currentItem),currentItem.locationName,currentItem.filename].filter(Boolean).join(' · ') : '';
@@ -154,8 +159,9 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setPlayingLive(false);
     setLiveTranscode(false);
     setVideoTranscode(defaultVideoQuality !== 'original');
+    setHlsFailed(false);
     setRatingOpen(false);
-  }, [currentItem?.id]);
+  }, [currentItem?.id, defaultVideoQuality]);
 
   const finish = useCallback(() => {
     if (mutatedRef.current) {
@@ -198,7 +204,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   }, []);
 
   const pushUndo = (entry: UndoEntry) => {
-    try { localStorage.setItem('lumina.triage.swipes.v2', '1'); } catch { /* optional */ }
+    try { localStorage.setItem('lumina.triage.swipes.v2', '1'); } catch { /* optional */ debugFallback('MobileTriageModal.saveUndo'); }
     setUndoStack((prev) => [...prev.slice(-29), entry]);
   };
 
@@ -292,7 +298,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       cancelSwipe();
       mark(currentItem, status === 'organized' ? 'k' : 's');
       setUndoStack([]);
-    } catch { /* onMoveToFolder already showed toast */ }
+    } catch { /* onMoveToFolder already showed toast */ debugFallback('MobileTriageModal.moveMedia'); }
     finally { setBusy(false); }
   };
 
@@ -316,6 +322,26 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
 
   const modalRef = useModalFocus(open, handleClose);
   const moveRef = useModalFocus(open && moveSheetOpen && Boolean(currentItem), () => setMoveSheetOpen(false));
+  const currentTriageWantsTranscode = videoTranscode || defaultVideoQuality !== 'original';
+  const currentTriageUseHls = Boolean(
+    currentItem?.mediaType === 'video' &&
+    currentTriageWantsTranscode &&
+    !hlsFailed &&
+    (nativeHls || mseHls) &&
+    currentItem.durationMs &&
+    currentItem.durationMs > 0,
+  );
+  const currentTriageHlsUrl = currentTriageUseHls && currentItem
+    ? mediaHlsUrl(currentItem.id, defaultVideoQuality)
+    : null;
+  useHlsVideo({
+    videoRef: triageVideoRef,
+    url: currentTriageHlsUrl,
+    enabled: Boolean(currentTriageHlsUrl && mseHls),
+    attachKey: `${currentItem?.id ?? 0}-${defaultVideoQuality}-${videoTranscode ? 'tr' : 'raw'}`,
+    onFatalError: () => setHlsFailed(true),
+  });
+
   if (!open) return null;
 
   const swipeIntent = isDragging ? resolveTriageSwipe(dragOffset.x, dragOffset.y) : null;
@@ -397,7 +423,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
       <div className="flex-1 relative flex items-center justify-center overflow-hidden px-3 py-2">
         {loading || (!error && !showProgress && !currentItem && seenCount < totalInitial) ? (
           <div className="flex flex-col items-center gap-2 text-zinc-400 text-xs">
-            <Loader2 className="w-6 h-6 animate-spin text-blue-400" /><span>正在加载待整理照片...</span>
+            <Loader2 className="w-6 h-6 motion-safe:animate-spin text-teal-400" /><span>正在加载待整理照片...</span>
           </div>
         ) : showProgress ? (
           <div className="w-full h-full flex flex-col items-center justify-center min-h-0">
@@ -491,15 +517,25 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
                 transition: isDragging ? 'none' : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
               }}
             >
-              {currentItem.mediaType === 'video' ? (
+              {currentItem.mediaType === 'video' ? (() => {
+                const wantsTranscode = currentTriageWantsTranscode;
+                const useHls = currentTriageUseHls;
+                return (
                 <video
-                  key={`triage-video-${currentItem.id}-${videoTranscode ? 'tr' : 'raw'}-${defaultVideoQuality}`}
-                  src={mediaVideoUrl(currentItem.id, videoTranscode || defaultVideoQuality !== 'original', undefined, undefined, defaultVideoQuality)}
+                  ref={triageVideoRef}
+                  key={`triage-video-${currentItem.id}-${videoTranscode ? 'tr' : 'raw'}-${useHls ? 'hls' : 'mp4'}-${defaultVideoQuality}`}
+                  src={useHls
+                    ? (nativeHls ? mediaHlsUrl(currentItem.id, defaultVideoQuality) : undefined)
+                    : mediaVideoUrl(currentItem.id, wantsTranscode, undefined, undefined, defaultVideoQuality)}
                   poster={mediaThumbLgUrl(currentItem.id, undefined, currentItem.mtimeMs)}
-                  onError={() => { if (!videoTranscode) setVideoTranscode(true); }}
+                  onError={() => {
+                    if (useHls) setHlsFailed(true);
+                    else if (!videoTranscode) setVideoTranscode(true);
+                  }}
                   controls playsInline className="max-w-full max-h-full object-contain rounded-xl"
                 />
-              ) : (
+                );
+              })() : (
                 <>
                   <img
                     src={sharedSmallThumbCache.getObjectUrl(currentItem.id, currentItem.mtimeMs) ?? mediaThumbSmUrl(currentItem.id, undefined, currentItem.mtimeMs)}
@@ -611,7 +647,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
               </div>
               <div className="flex items-center justify-between px-4 pb-2.5 pt-0.5 border-b border-zinc-800">
                 <span className="text-sm font-semibold">移入相册目录并标记已整理</span>
-                <button type="button" aria-label="关闭移动面板" onClick={() => setMoveSheetOpen(false)} className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-400">
+                <button type="button" aria-label="关闭移动面板" onClick={() => setMoveSheetOpen(false)} className="size-11 sm:size-9 grid place-items-center rounded-full hover:bg-zinc-800 text-zinc-400">
                   <X className="w-4 h-4" />
                 </button>
               </div>

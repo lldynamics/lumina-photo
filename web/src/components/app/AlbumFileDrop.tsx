@@ -1,15 +1,16 @@
 import { useEffect, useState } from 'react';
 import { FileUp } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
-import { useNavigation } from '../../context/NavigationContext';
-import { useOverlay } from '../../context/OverlayContext';
+import { useNavigationState } from '../../context/NavigationContext';
+import { useAnyOverlayOpen, useOverlayActions } from '../../context/OverlayContext';
 import { captureFileDrop, isFileDrag } from '../../lib/fileDrop';
 import { parseFolderKey } from '../../lib/folderTree';
 
 export function AlbumFileDrop() {
   const { canEdit, diskLevel, showToast, folderTrees } = useCatalog();
-  const { section, activeFolder, activeFolderLockState } = useNavigation();
-  const { anyOverlayOpen, setImportModal } = useOverlay();
+  const { section, activeFolder, activeFolderLockState } = useNavigationState();
+  const anyOverlayOpen = useAnyOverlayOpen();
+  const { setImportModal } = useOverlayActions();
   const [hint, setHint] = useState('');
 
   useEffect(() => {
@@ -70,9 +71,9 @@ export function AlbumFileDrop() {
 
   if (!hint || anyOverlayOpen) return null;
   return (
-    <div className="pointer-events-none fixed inset-2 z-40 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/5 flex items-end justify-center pb-10">
-      <div role="status" className="mx-4 flex min-w-0 items-center gap-2 rounded-2xl bg-zinc-900 px-5 py-3 text-sm text-white shadow-xl">
-        <FileUp className="h-5 w-5 shrink-0" /><span className="truncate">{hint}</span>
+    <div className="lumina-fade-in pointer-events-none fixed inset-2 z-40 rounded-3xl border-2 border-dashed border-[var(--lumina-accent)] bg-teal-500/8 backdrop-blur-[2px] flex items-end justify-center pb-10">
+      <div role="status" className="mx-4 flex min-w-0 items-center gap-2.5 rounded-2xl bg-zinc-900/92 border border-white/12 backdrop-blur-md px-5 py-3 text-sm text-white shadow-2xl">
+        <FileUp className="h-5 w-5 shrink-0 text-teal-400" /><span className="truncate">{hint}</span>
       </div>
     </div>
   );

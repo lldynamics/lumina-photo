@@ -1,3 +1,4 @@
+import { debugFallback } from './debug';
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '');
   return host === 'localhost' || host.endsWith('.localhost') || /^(127(?:\.\d{1,3}){3}|\[::1\])$/.test(host);
@@ -11,14 +12,14 @@ export function chooseShareBaseUrl(currentOrigin: string, lanBaseUrl: string | n
     try {
       const configured = new URL(publicOrigin);
       if (configured.protocol === 'https:') return configured.origin;
-    } catch { /* Ignore invalid network information and retain the current origin. */ }
+    } catch { /* Ignore invalid network information and retain the current origin. */ debugFallback('shareUrl.validatePublicOrigin'); }
   }
   if (current.protocol === 'https:') return current.origin;
   if (lanBaseUrl) {
     try {
       const lan = new URL(lanBaseUrl);
       if (lan.protocol === 'http:' || lan.protocol === 'https:') return lan.origin;
-    } catch { /* Ignore invalid network information and retain the current origin. */ }
+    } catch { /* Ignore invalid network information and retain the current origin. */ debugFallback('shareUrl.validateNetworkOrigin'); }
   }
   return current.origin;
 }

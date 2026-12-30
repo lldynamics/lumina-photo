@@ -19,6 +19,13 @@ def main():
             if file.is_file() and file.suffix != ".map" and not any(p.startswith(".") for p in name.parts):
                 files[file.relative_to(root).as_posix()] = file.read_bytes()
 
+    command = Path("scripts/database-snapshot.mjs")
+    if (root / command).is_symlink() or not (root / command).is_file():
+        raise SystemExit("缺少可独立运行的数据库恢复工具")
+    if "server/dist/server/src/db/snapshotFormat.mjs" not in files:
+        raise SystemExit("缺少配套数据库快照格式模块，请重新构建服务端")
+    files[command.as_posix()] = (root / command).read_bytes()
+
     manifest = "".join(f"{sha256(data).hexdigest()}  {name}\n" for name, data in files.items())
     release = "Lumina-Release-" + sha256(manifest.encode()).hexdigest()[:16]
     output = root / "dist" / "nas"

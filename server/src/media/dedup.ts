@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
@@ -194,7 +195,7 @@ export async function verifyMediaIdentity(db: DatabaseSync, id: number, signal?:
     try {
       db.prepare('UPDATE media SET full_hash=? WHERE id=? AND indexed_file_revision=? AND full_hash IS NULL')
         .run(identity.backfillHash, id, row.indexed_file_revision);
-    } catch { /* A read-only catalog can still return the verified result. */ }
+    } catch { /* A read-only catalog can still return the verified result. */ debugFallback('dedup.updateDigest'); }
   }
   return identity.key;
 }
@@ -409,7 +410,7 @@ export async function verifyDuplicateGroupsInLibrary(
       if (identity.backfillHash && identity.backfillRevision && row.indexed_file_revision === identity.backfillRevision) {
         try {
           backfillHashStmt.run(identity.backfillHash, toNumber(row.id), identity.backfillRevision);
-        } catch { /* ignore best-effort backfill contention */ }
+        } catch { /* ignore best-effort backfill contention */ debugFallback('dedup.backfillDigest'); }
       }
       if (physicalFiles.has(identity.physical)) continue;
       physicalFiles.add(identity.physical);

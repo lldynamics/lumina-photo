@@ -1,0 +1,106 @@
+{
+  "sourceLanguage" : "zh-Hans",
+  "strings" : {
+    "在 ${applicationName} 查看今日回忆" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "View today's memories in ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "在 ${applicationName} 查看今日回忆"
+            ]
+          }
+        }
+      }
+    },
+    "打开 ${applicationName} 往年今日" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Open On This Day in ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "打开 ${applicationName} 往年今日"
+            ]
+          }
+        }
+      }
+    },
+    "用 ${applicationName} 备份照片" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Back up photos with ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "用 ${applicationName} 备份照片"
+            ]
+          }
+        }
+      }
+    },
+    "打开 ${applicationName} 备份" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Open backup in ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "打开 ${applicationName} 备份"
+            ]
+          }
+        }
+      }
+    },
+    "在 ${applicationName} 搜索照片" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Search photos in ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "在 ${applicationName} 搜索照片"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

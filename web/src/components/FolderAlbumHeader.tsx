@@ -1,10 +1,11 @@
+import { debugFallback } from '../lib/debug';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronRight, Download, EyeOff, Folder, FolderPlus, Layers, Lock, Share2, ShieldCheck, Unlock,
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
-import { useNavigation } from '../context/NavigationContext';
-import { useOverlay } from '../context/OverlayContext';
+import { useNavigationWithCount } from '../context/NavigationContext';
+import { useOverlayActions } from '../context/OverlayContext';
 import { useSelectionActions } from '../context/SelectionContext';
 import { mediaThumbSmUrl } from '../lib/format';
 import { MemoriesStrip } from './MemoriesStrip';
@@ -14,9 +15,10 @@ const HEADER_BTN =
 
 export const FolderAlbumHeader: React.FC = () => {
   const catalog = useCatalog();
-  const nav = useNavigation();
+  const nav = useNavigationWithCount();
+  const { setInboxHeaderHidden } = nav;
   const sel = useSelectionActions();
-  const ov = useOverlay();
+  const ov = useOverlayActions();
 
   const inboxCard = useRef<HTMLDivElement>(null);
   const showTriage = nav.section === 'inbox' && catalog.canEdit;
@@ -24,11 +26,11 @@ export const FolderAlbumHeader: React.FC = () => {
     const card = inboxCard.current;
     if (!showTriage || !card || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(([entry]) => {
-      nav.setInboxHeaderHidden(!entry.isIntersecting && entry.boundingClientRect.bottom <= (entry.rootBounds?.top ?? 0));
+      setInboxHeaderHidden(!entry.isIntersecting && entry.boundingClientRect.bottom <= (entry.rootBounds?.top ?? 0));
     }, { root: card.closest('[data-scroll-container]') });
     observer.observe(card);
-    return () => { observer.disconnect(); nav.setInboxHeaderHidden(false); };
-  }, [showTriage, nav.setInboxHeaderHidden]);
+    return () => { observer.disconnect(); setInboxHeaderHidden(false); };
+  }, [showTriage, setInboxHeaderHidden]);
 
   const [dropChildKey, setDropChildKey] = useState<string | null>(null);
   const [creatingChildInline, setCreatingChildInline] = useState(false);
@@ -57,13 +59,13 @@ export const FolderAlbumHeader: React.FC = () => {
   if (showTriage) {
     return (
       <div ref={inboxCard} className="pt-3 pb-2">
-        <div className="rounded-2xl bg-zinc-100 dark:bg-zinc-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface-muted)]/85 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
-            <div className="text-sm font-medium flex items-center gap-1.5"><Layers className="size-4" />左滑待删 · 上滑收藏 · 右滑保留</div>
+            <div className="text-sm font-medium flex items-center gap-1.5"><Layers className="size-4 text-[var(--lumina-accent-text)]" />左滑待删 · 上滑收藏 · 右滑保留</div>
             <p className="text-xs text-zinc-600 dark:text-zinc-300">待删只做标记，复核后才会移入回收站。</p>
           </div>
           <button type="button" onClick={() => ov.setTriageOpen(true)}
-            className="max-sm:w-full px-4 min-h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium">
+            className="max-sm:w-full px-4 min-h-11 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white text-sm font-medium shadow-xs transition-colors">
             {nav.totalCount ? '开始快速挑片（' + nav.totalCount.toLocaleString() + ' 项）' : '查看挑片进度'}
           </button>
         </div>
@@ -148,8 +150,8 @@ export const FolderAlbumHeader: React.FC = () => {
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1 max-w-full text-xs text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-zinc-800/60 px-3 py-2 rounded-xl">
-          <button type="button" onClick={() => nav.setActiveFolder({ libraryId: af.libraryId, folderPath: '' })} className="hover:text-blue-600 font-medium text-left wrap-anywhere">
+        <div className="flex flex-wrap items-center gap-1 max-w-full text-xs text-zinc-600 dark:text-zinc-300 bg-[var(--lumina-surface-muted)] px-3 py-2 rounded-xl">
+          <button type="button" onClick={() => nav.setActiveFolder({ libraryId: af.libraryId, folderPath: '' })} className="hover:text-[var(--lumina-accent-text)] font-medium text-left wrap-anywhere transition-colors">
             {libTree?.libraryName ?? '根目录'}
           </button>
           {segments.map((seg, idx) => {
@@ -159,7 +161,7 @@ export const FolderAlbumHeader: React.FC = () => {
                 <ChevronRight className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
                 <button
                   type="button" onClick={() => nav.setActiveFolder({ libraryId: af.libraryId, folderPath: target })}
-                  className={`text-left wrap-anywhere hover:text-blue-600 ${idx === segments.length - 1 ? 'font-semibold text-zinc-900 dark:text-white' : ''}`}
+                  className={`text-left wrap-anywhere hover:text-[var(--lumina-accent-text)] transition-colors ${idx === segments.length - 1 ? 'font-semibold text-zinc-900 dark:text-white' : ''}`}
                 >
                   {seg}
                 </button>
@@ -187,7 +189,7 @@ export const FolderAlbumHeader: React.FC = () => {
           )}
           {catalog.canEdit && (
             <button type="button" onClick={() => { setCreatingChildInline((v) => !v); setChildInlineName(''); }} className={HEADER_BTN}>
-              <FolderPlus className="w-3.5 h-3.5 text-blue-500" />新建子相册
+              <FolderPlus className="w-3.5 h-3.5 text-[var(--lumina-accent-text)]" />新建子相册
             </button>
           )}
           <button type="button" onClick={ov.openExportForCurrentView} className={HEADER_BTN}>
@@ -232,9 +234,9 @@ export const FolderAlbumHeader: React.FC = () => {
               }
             }}
             placeholder="输入名称或路径，如 日本/京都"
-            className="flex-1 min-w-0 px-3 py-1.5 rounded-xl text-xs border border-blue-400 bg-white dark:bg-zinc-900 outline-none disabled:opacity-60"
+            className="flex-1 min-w-0 px-3 py-1.5 rounded-xl text-xs border border-[var(--lumina-accent)] bg-[var(--lumina-surface)] outline-none disabled:opacity-60"
           />
-          <button type="submit" disabled={creatingChildBusy} className="px-3 py-1.5 rounded-xl text-xs bg-blue-600 text-white disabled:opacity-60">创建</button>
+          <button type="submit" disabled={creatingChildBusy} className="px-3 py-1.5 rounded-xl text-xs bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white disabled:opacity-60 transition-colors">创建</button>
         </form>
       )}
 
@@ -265,7 +267,7 @@ export const FolderAlbumHeader: React.FC = () => {
                   try {
                     const ids = JSON.parse(raw);
                     if (Array.isArray(ids) && ids.length > 0) await sel.moveMediaToFolder(ids as number[], c.libraryId, c.folderPath, 'move');
-                  } catch { /* ignore */ }
+                  } catch { debugFallback('FolderAlbumHeader.dropMedia'); }
                 }}
                 onClick={() => nav.setActiveFolder({ libraryId: c.libraryId, folderPath: c.folderPath })}
                 onContextMenu={(e) => {
@@ -273,10 +275,10 @@ export const FolderAlbumHeader: React.FC = () => {
                   e.stopPropagation();
                   ov.handleContextMenuFolder(e, { libraryId: c.libraryId, folderPath: c.folderPath, name: c.name, isRoot: false });
                 }}
-                className={`group text-left rounded-xl overflow-hidden border transition-all shadow-2xs ${
+                className={`group text-left rounded-2xl overflow-hidden border transition-all duration-200 shadow-2xs hover:shadow-md hover:-translate-y-0.5 ${
                   dropChildKey === cKey
-                    ? 'border-blue-500 ring-2 ring-blue-500 bg-blue-50 dark:bg-blue-950/40'
-                    : 'border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-blue-400'
+                    ? 'border-[var(--lumina-accent)] ring-2 ring-[var(--lumina-accent)] bg-[var(--lumina-accent-soft)]'
+                    : 'border-[var(--lumina-border)] bg-[var(--lumina-surface)] hover:border-teal-500/50'
                 }`}
               >
                 <div className="aspect-[4/3] bg-zinc-100 dark:bg-zinc-800 overflow-hidden relative">
@@ -286,21 +288,24 @@ export const FolderAlbumHeader: React.FC = () => {
                       <span className="text-[10px] text-amber-300/90 font-medium">已上锁</span>
                     </div>
                   ) : c.coverMediaId ? (
-                    <img src={mediaThumbSmUrl(c.coverMediaId)} alt={c.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+                    <>
+                      <img src={mediaThumbSmUrl(c.coverMediaId)} alt={c.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 ease-out" />
+                      <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/45 to-transparent" />
+                    </>
                   ) : (
                     <div className="w-full h-full flex items-center justify-center"><Folder className="w-8 h-8 text-zinc-400" /></div>
                   )}
                   {c.effectiveLocked && c.isUnlocked ? (
-                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[10px] inline-flex items-center gap-0.5">
+                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-emerald-600/90 backdrop-blur-xs text-white text-[10px] inline-flex items-center gap-0.5">
                       <Unlock className="w-2.5 h-2.5" />已解锁
                     </span>
                   ) : c.effectiveExcluded && !c.effectiveLocked ? (
-                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-zinc-900/75 text-zinc-200 text-[10px] inline-flex items-center gap-0.5">
+                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-zinc-900/75 backdrop-blur-xs text-zinc-200 text-[10px] inline-flex items-center gap-0.5">
                       <EyeOff className="w-2.5 h-2.5" />已排除
                     </span>
                   ) : null}
                   {!sealed && (
-                    <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px] tabular-nums">{c.totalCount}</span>
+                    <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-black/55 backdrop-blur-xs text-white text-[10px] tabular-nums">{c.totalCount}</span>
                   )}
                 </div>
                 <div className="px-2.5 py-2 flex items-center gap-1.5">
@@ -309,7 +314,7 @@ export const FolderAlbumHeader: React.FC = () => {
                   ) : c.effectiveExcluded ? (
                     <EyeOff className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   ) : (
-                    <Folder className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    <Folder className="w-3.5 h-3.5 text-[var(--lumina-accent-text)] shrink-0" />
                   )}
                   <span className="text-xs font-medium truncate">{c.name}</span>
                 </div>

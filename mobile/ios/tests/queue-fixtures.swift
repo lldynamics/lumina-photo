@@ -1,7 +1,95 @@
 import Foundation
+import SQLite3
 
 @main
 struct QueueFixtures {
+    private static func checkIndexedQueue(_ receipts: [Receipt]) {
+        let states: [QueueState] = [.waiting, .active, .paused, .failed]
+        func row(_ i: Int) -> QueueEntry {
+            QueueEntry(target: AssetUploadTarget(id: "job-\(i)", albumName: nil),
+                       label: "Image \(i)", state: states[i % states.count])
+        }
+        var reference = (0..<160).map(row)
+        var jobs = IndexedUploadQueue(reference)
+        var records = [Receipt](), counts = ReceiptCounts()
+        let selected = Set(reference.enumerated().compactMap { $0.offset % 7 == 0 ? $0.element.id : nil })
+        func check() {
+            precondition(jobs.map(\.id) == reference.map(\.id))
+            precondition(jobs.states.count == reference.count)
+            for (n, item) in reference.enumerated() {
+                precondition(jobs.position(of: item.id) == jobs.startIndex + n && jobs.states[item.id] == item.state)
+            }
+            let next = reference.first { $0.state == .waiting && selected.contains($0.id) }
+            precondition(jobs.nextWaiting(in: selected).map { jobs[$0].id } == next?.id)
+            for filter in QueueFilter.allCases {
+                let matches = reference.filter(filter.matches)
+                precondition(jobs.count(filter) == matches.count)
+                for limit in [0, 1, 60, 120, 500] {
+                    precondition(jobs.page(filter, limit: limit).map(\.id) == matches.prefix(limit).map(\.id))
+                }
+            }
+            let old = BackupCounts(queue: reference, results: records)
+            let live = BackupCounts(queue: jobs, counts: counts)
+            precondition(old.tasks == live.tasks && old.receipts == live.receipts)
+            precondition(live.receipts[.verified, default: 0] == records.filter(\.independentlyBacked).count)
+        }
+        check()
+        for step in 0..<240 {
+            let n = (step * 37) % reference.count, i = jobs.startIndex + n
+            switch step % 6 {
+            case 0, 1:
+                let state = states[(step / 3) % states.count]
+                jobs[i].state = state
+                reference[n].state = state
+            case 2:
+                jobs.complete(at: i)
+                reference.swapAt(0, n)
+                let removed = reference.removeFirst()
+                precondition(jobs.position(of: removed.id) == nil)
+            case 3:
+                jobs.prioritize(at: i)
+                reference.insert(reference.remove(at: n), at: 0)
+            case 4:
+                jobs.discard(at: i)
+                let removed = reference.remove(at: n)
+                precondition(jobs.position(of: removed.id) == nil)
+            default:
+                jobs.append(row(200 + step))
+                reference.append(row(200 + step))
+            }
+            let item = receipts[step % receipts.count]
+            if records.count < 3 {
+                records.append(item)
+                counts.record(item)
+            } else {
+                counts.record(item, replacing: records[step % 3])
+                records[step % 3] = item
+            }
+            check()
+        }
+        while let first = jobs.first {
+            jobs.complete(at: jobs.startIndex)
+            precondition(jobs.states[first.id] == nil)
+        }
+        reference.removeAll()
+        check()
+        jobs.append(row(500))
+        reference.append(row(500))
+        check()
+
+        let sparse = IndexedUploadQueue((0..<100_000).map { i in
+            var item = row(i)
+            item.state = i >= 99_870 ? .failed : .waiting
+            return item
+        })
+        precondition(sparse.count(.failed) == 130 && sparse.count(.waiting) == 99_870)
+        precondition(sparse.page(.all, limit: 60).last?.id == "job-59")
+        precondition(sparse.page(.failed, limit: 60).last?.id == "job-99929")
+        precondition(sparse.page(.failed, limit: 120).last?.id == "job-99989")
+        precondition(sparse.page(.failed, limit: 180).last?.id == "job-99999")
+        print("Indexed queue: 100k sparse jobs, paging, 240 mutations and incremental receipt counts passed")
+    }
+
     static func main() throws {
         precondition(!SpaceWarning.phone(nil) && !SpaceWarning.phone(1_000_000_000) && SpaceWarning.phone(999_999_999))
         precondition(!SpaceWarning.nas(primary: nil, backup: nil, reserve: 200))
@@ -71,6 +159,7 @@ struct QueueFixtures {
         ingestFailure.ingestStatus = "failed"
         let jobs = [first, second, third, failed]
         let mixedRecords = [waitingForIngest, waiting, receipt, ingestFailure, receipt.cachedCopy()]
+        checkIndexedQueue(mixedRecords)
         let counts = BackupCounts(queue: jobs, results: mixedRecords)
         for state in QueueFilter.allCases.dropFirst() {
             precondition(counts.tasks[state] == 1 && jobs.filter(state.matches).count == 1)
@@ -135,14 +224,16 @@ struct QueueFixtures {
         let absent = try store.cached(first.id, scope: keys[1])
         precondition(saved?.receipt.parts == [part] && absent == nil)
         let historyStore = TransferStore(url: storeURL)
-        let savedPage = try historyStore.receiptPage(scope: scope.key, offset: 0)
-        let emptyPage = try historyStore.receiptPage(scope: scope.key, offset: 1)
-        let wrongTarget = try historyStore.receiptPage(scope: keys[3], offset: 0)
+        let firstPage = try historyStore.historyPage(scope: scope.key, after: nil)
+        let savedPage = firstPage.receipts
+        let emptyPage = try historyStore.historyPage(scope: scope.key, after: firstPage.cursor).receipts
+        let wrongTarget = try historyStore.historyPage(scope: keys[3], after: nil).receipts
         precondition(savedPage.map(\.id) == [first.id] && emptyPage.isEmpty && wrongTarget.isEmpty)
         let gallery = try historyStore.galleryRecords(scope: scope.key, after: "")
         let galleryEnd = try historyStore.galleryRecords(scope: scope.key, after: first.id)
         let galleryOther = try historyStore.galleryRecords(scope: keys[3], after: "")
-        precondition(gallery.map(\.receipt.id) == [first.id] && galleryEnd.isEmpty && galleryOther.isEmpty)
+        precondition(gallery.map(\.asset) == [first.id] && gallery.map { $0.record?.receipt.id } == [first.id])
+        precondition(galleryEnd.isEmpty && galleryOther.isEmpty)
         var old = savedPage[0]
         precondition(old.fromLocalCache && old.remoteChecked == false && !old.backupVerified)
         old.remoteChecked = true
@@ -161,6 +252,8 @@ struct QueueFixtures {
         let count = try store.count(scope: scope.key)
         let pending = try store.loadQueue(endpoint: endpoint)
         precondition(count == 0 && pending.map(\.id) == [third.id])
+        try checkHistoryPaging(folder: folder, template: record)
+        try checkRecovery(folder: folder, entries: [first, second], endpoint: endpoint, other: other)
         print("SQLite recovery, atomicity, isolation, album, history and cleanup-gate checks passed")
         if CommandLine.arguments.contains("--benchmark") {
             for size in [10_000, 100_000] {
@@ -176,5 +269,114 @@ struct QueueFixtures {
                 print("Synthetic jobs \(size): save \(written.timeIntervalSince(started))s, open \(finished.timeIntervalSince(written))s")
             }
         }
+    }
+}
+
+extension QueueFixtures {
+    private static func checkHistoryPaging(folder: URL, template: CachedSyncRecord) throws {
+        let url = folder.appendingPathComponent("history.sqlite")
+        let store = TransferStore(url: url)
+        let scope = template.receipt.scope
+        for index in 0..<150 {
+            var entry = template
+            entry.receipt.id = "item-\(index)"
+            try store.finish(entry.receipt.id, endpoint: "test", record: entry)
+        }
+        let first = try store.historyPage(scope: scope, after: nil)
+        precondition(first.total == 150 && first.cursor.hasMore && first.receipts.count == 100)
+        let removed = Set(first.receipts.suffix(10).map(\.id))
+        try store.removeRecords(Array(removed), scope: scope)
+        let more = try store.historyPage(scope: scope, after: first.cursor)
+        let remaining = first.receipts.filter { !removed.contains($0.id) } + more.receipts
+        precondition(more.total == 140 && more.receipts.count == 50 && !more.cursor.hasMore)
+        precondition(Set(remaining.map(\.id)).count == 140 && remaining.last?.id == "item-0")
+        precondition(remaining.allSatisfy { $0.fromLocalCache && !$0.verifiedBackup })
+        let ids = remaining.map(\.id)
+        let all = try store.cachedBatch(ids, scope: scope)
+        let none = try store.cachedBatch(ids, scope: "other")
+        precondition(all.count == 140 && none.isEmpty)
+        do {
+            _ = try store.historyPage(scope: "other", after: first.cursor)
+            preconditionFailure("A cursor from another target must not be accepted")
+        } catch TransferStore.ReleaseReadError.changed {}
+        var inserted = template
+        inserted.receipt.id = "new"
+        try store.finish("new", endpoint: "test", record: inserted)
+        let repeated = try store.historyPage(scope: scope, after: first.cursor)
+        precondition(repeated.receipts.map(\.id) == more.receipts.map(\.id))
+        var database: OpaquePointer?
+        precondition(sqlite3_open(url.path, &database) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        precondition(sqlite3_exec(database, "UPDATE records SET payload='bad' WHERE asset='item-25'", nil, nil, nil) == SQLITE_OK)
+        let withDamage = try store.historyPage(scope: scope, after: first.cursor)
+        precondition(withDamage.invalid == 1 && withDamage.receipts.count == 49 && !withDamage.cursor.hasMore)
+        let valid = try store.cachedBatch(["item-25", "item-26"], scope: scope)
+        precondition(valid.count == 1 && valid["item-26"] != nil)
+        print("History cursor: deleting the boundary and nine newer records leaves all 140 receipts visible")
+    }
+
+    private static func checkRecovery(folder: URL, entries: [QueueEntry], endpoint: String, other: String) throws {
+        for code in [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_FULL, SQLITE_READONLY, SQLITE_IOERR, SQLITE_CANTOPEN] {
+            precondition(!QueueStorageError.sqlite(code).canIsolate)
+        }
+        let url = folder.appendingPathComponent("repair.sqlite")
+        let store = TransferStore(url: url)
+        try store.saveQueue(entries, endpoint: endpoint)
+        try store.saveQueue(entries, endpoint: other)
+        var handle: OpaquePointer?
+        precondition(sqlite3_open(url.path, &handle) == SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        func sql(_ text: String) {
+            precondition(sqlite3_exec(handle, text, nil, nil, nil) == SQLITE_OK)
+        }
+        sql("INSERT INTO history VALUES ('\(endpoint)','invalid')")
+        let restored = try store.restoreState(endpoint: endpoint)
+        precondition(restored.entries.count == entries.count && restored.historyUnavailable)
+        do {
+            try store.isolateDamage(endpoint: endpoint, confirmed: .corruptDatabase)
+            preconditionFailure("An intact store must never be moved")
+        } catch QueueStorageError.unavailable {}
+        sql("UPDATE queue SET payload='bad' WHERE endpoint='\(endpoint)' AND position=0")
+        do {
+            _ = try store.loadQueue(endpoint: endpoint)
+            preconditionFailure("A damaged payload must be isolated explicitly")
+        } catch QueueStorageError.invalidQueue {}
+        sql("BEGIN IMMEDIATE")
+        do {
+            try store.isolateDamage(endpoint: endpoint, confirmed: .invalidQueue)
+            preconditionFailure("SQLite busy must keep every endpoint intact")
+        } catch QueueStorageError.unavailable {}
+        sql("ROLLBACK")
+        try store.isolateDamage(endpoint: endpoint, confirmed: .invalidQueue)
+        let current = try store.restoreState(endpoint: endpoint)
+        let untouched = try store.loadQueue(endpoint: other)
+        precondition(current.entries.map(\.id) == [entries[1].id] && current.historyUnavailable)
+        precondition(untouched.map(\.id) == entries.map(\.id))
+        var query: OpaquePointer?
+        precondition(sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM isolated_tasks WHERE payload='bad'", -1, &query, nil) == SQLITE_OK)
+        precondition(sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == 1)
+        sqlite3_finalize(query)
+        let bad = folder.appendingPathComponent("broken.sqlite")
+        let bytes = Data(repeating: 0x42, count: 8192)
+        try bytes.write(to: bad)
+        let broken = TransferStore(url: bad)
+        do {
+            _ = try broken.loadQueue(endpoint: endpoint)
+            preconditionFailure("Not a database")
+        } catch QueueStorageError.corruptDatabase {}
+        try broken.isolateDamage(endpoint: endpoint, confirmed: .corruptDatabase)
+        let dirs = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        let archive = dirs.first { $0.lastPathComponent.hasPrefix("damaged-") }!
+        let saved = try Data(contentsOf: archive.appendingPathComponent(bad.lastPathComponent))
+        let empty = try broken.loadQueue(endpoint: endpoint)
+        precondition(bytes == saved && empty.isEmpty)
+        let interrupted = folder.appendingPathComponent("interrupted.sqlite")
+        try Data().write(to: interrupted.appendingPathExtension("isolating"))
+        do {
+            _ = try TransferStore(url: interrupted).loadQueue(endpoint: endpoint)
+            preconditionFailure("An interrupted move must never allow a silent empty replacement")
+        } catch QueueStorageError.incompleteRecovery {}
+        precondition(!FileManager.default.fileExists(atPath: interrupted.path))
+        print("Queue isolation: busy, malformed log, one broken row, intact second target, quarantine and interrupted move passed")
     }
 }

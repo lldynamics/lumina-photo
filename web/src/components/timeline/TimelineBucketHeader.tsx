@@ -6,11 +6,13 @@ interface TimelineBucketHeaderProps {
   count: number;
   headerHeight: number;
   top?: number;
+  itemStart?: number;
+  itemEnd?: number;
   showSelectButton: boolean;
   allSelected: boolean;
   selectionMode: boolean;
   isDayGranularity: boolean;
-  onToggleSelect: () => void;
+  onToggleSelect: (bucket: string, allSelected: boolean, itemStart?: number, itemEnd?: number) => void;
 }
 
 export const TimelineBucketHeader: React.FC<TimelineBucketHeaderProps> = React.memo(
@@ -19,6 +21,8 @@ export const TimelineBucketHeader: React.FC<TimelineBucketHeaderProps> = React.m
     count,
     headerHeight,
     top,
+    itemStart,
+    itemEnd,
     showSelectButton,
     allSelected,
     selectionMode,
@@ -54,19 +58,19 @@ export const TimelineBucketHeader: React.FC<TimelineBucketHeaderProps> = React.m
           <h2 className="text-[15px] sm:text-[17px] font-semibold tracking-tight">
             {formatMonthLabel(bucket)}
           </h2>
-          <span className="text-[13px] text-zinc-600 dark:text-zinc-300 tabular-nums">{count} 项</span>
+          <span className="text-[12px] px-2 py-0.5 rounded-full bg-[var(--lumina-surface-muted)] text-zinc-600 dark:text-zinc-300 tabular-nums">{count} 项</span>
         </div>
 
         {showSelectButton && (
           <button
             type="button"
-            onClick={onToggleSelect}
-            className={`text-xs px-2.5 py-1 rounded-lg transition-opacity ${
+            onClick={() => onToggleSelect(bucket, allSelected, itemStart, itemEnd)}
+            className={`text-xs px-2.5 py-1 [@media(hover:none)]:min-h-10 [@media(hover:none)]:px-3 rounded-lg transition-all ${
               allSelected
-                ? 'opacity-100 bg-blue-50 text-blue-600 dark:bg-blue-500/20 dark:text-blue-300'
+                ? 'opacity-100 bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] font-medium'
                 : selectionMode
-                  ? 'opacity-100 bg-zinc-100/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-300'
-                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
+                  ? 'opacity-100 bg-[var(--lumina-surface-muted)] text-zinc-600 dark:text-zinc-300'
+                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-[var(--lumina-surface-muted)] text-zinc-500 dark:text-zinc-400'
             }`}
           >
             {label}

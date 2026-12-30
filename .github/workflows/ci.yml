@@ -21,10 +21,10 @@ jobs:
         node: ['22.16.0', '24']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: 'npm'
@@ -38,6 +38,18 @@ jobs:
       - name: Install dependencies
         run: npm --prefix server ci && npm --prefix web ci
 
+      - name: Check JS, TS and React Hooks
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm run lint
+
+      - name: Check Prettier formatting
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm run format:check
+
+      - name: Audit both dependency trees
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm run audit
+
       - name: Typecheck server & web
         run: npm run typecheck
 
@@ -47,8 +59,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y attr dosfstools desktop-file-utils libheif-examples libraw-bin
 
-      - name: Test mobile NAS receiver
-        run: node --test mobile/nas/server.test.mjs
+      - name: Test mobile NAS receiver and bridge check
+        run: |
+          node --test mobile/nas/server.test.mjs
+          node mobile/nas/bridge-check.mjs server
+
+      - name: Lint Swift production sources
+        if: matrix.os == 'macos-latest' && matrix.node == '24'
+        run: |
+          if ! command -v swiftlint >/dev/null; then brew install swiftlint; fi
+          npm run lint:swift
+
+      - name: Build unsigned app with the Widget and Share extensions
+        if: matrix.os == 'macos-latest' && matrix.node == '24'
+        run: npm run build:ios
+
+      - name: Run LuminaCore Swift Package XCTest suite
+        if: matrix.os == 'macos-latest' && matrix.node == '24'
+        run: swift test --package-path mobile
 
       - name: Check Swift 6 policies, release flow and iOS targets
         if: matrix.os == 'macos-latest' && matrix.node == '24'
@@ -88,23 +116,26 @@ jobs:
           npm run build:desktop
           if [ "$RUNNER_OS" = "Linux" ]; then
             python3 -m py_compile desktop/linux/lumina-tray.py
+            python3 -m unittest desktop/linux/test_lumina_tray.py
           fi
 
-      - name: Verify Linux launcher, NAS release and container
+      - name: Verify Linux launcher, NAS release and containers
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: |
           desktop-file-validate ./*.desktop
           npm run package:nas
           python3 -m zipfile -t dist/nas/Lumina-Release-*.zip
-          docker compose config --quiet
+          LUMINA_PUBLIC_ORIGIN=https://photos.example.com LUMINA_PHOTOS_DIR=/tmp LUMINA_CERTS_DIR=/tmp docker compose config --quiet
+          LUMINA_PUBLIC_ORIGIN=https://photos.example.com LUMINA_PHOTOS_DIR=/tmp LUMINA_CERTS_DIR=/tmp LUMINA_TRANSFER_TOKEN=0123456789abcdef0123456789abcdef docker compose --profile backup config --quiet
           docker build --tag lumina-local-check .
+          docker build -f Dockerfile.transfer --tag lumina-transfer-check .
           docker run --rm --network none lumina-local-check node -e "require('./server/node_modules/sharp')"
 
   windows-metadata:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
@@ -124,3 +155,52 @@ jobs:
         run: node --import tsx --test tests/windows_metadata.test.ts tests/https.test.ts tests/runtime_validation.test.ts
       - name: Build production bundle
         run: npm run build
+
+  codeql:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: javascript-typescript
+            os: ubuntu-latest
+            mode: none
+          - language: python
+            os: ubuntu-latest
+            mode: none
+          - language: swift
+            os: macos-latest
+            mode: manual
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.mode }}
+      - name: Compile Swift targets under CodeQL
+        if: matrix.language == 'swift'
+        run: bash mobile/ios/tests/build-app.sh
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          output: ${{ runner.temp }}/lumina-sarif
+          upload: never
+          upload-database: false
+      - name: Summarize findings without publishing source or SARIF
+        env:
+          SARIF_DIR: ${{ runner.temp }}/lumina-sarif
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          files = list(pathlib.Path(os.environ["SARIF_DIR"]).glob("*.sarif"))
+          if not files:
+              raise SystemExit("CodeQL produced no SARIF")
+          findings = [r for p in files for run in json.loads(p.read_text())["runs"] for r in run.get("results", [])]
+          print(f"CodeQL findings {len(findings)}")
+          if findings:
+              raise SystemExit("Review findings on an authorized local checkout")
+          PY

@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { diskSpace, DISK_MESSAGE, isDiskFull } from '../services/diskSpace.js';
@@ -25,7 +26,7 @@ import {
 } from '../media/imagePipeline.js';
 import {
   openCheckedReadFile,
-  resolveSafeMediaPath,
+  resolveSafeMediaPathAsync,
   UnsafePathError,
 } from '../media/osTrash.js';
 import { sendAccessGuardedStream, streamTranscodedVideo, streamVideoRange, type VideoTranscodeQuality } from '../media/videoPipeline.js';
@@ -215,6 +216,12 @@ export function writeFolderUnlockCookie(
   reply.setCookie(FOLDER_UNLOCK_COOKIE_NAME, cookieVal, { ...base, maxAge: FOLDER_UNLOCK_TTL_SEC });
 }
 
+export function touchIfStale(filePath: string, mtimeMs: number, thresholdMs = 10 * 60_000): void {
+  if (Date.now() - mtimeMs <= thresholdMs) return;
+  const now = new Date();
+  fsPromises.utimes(filePath, now, now).catch(() => debugFallback('routeUtils.touchCache'));
+}
+
 export async function resolveOnlineMediaFile(
   reply: FastifyReply,
   rootPath: string,
@@ -223,7 +230,7 @@ export async function resolveOnlineMediaFile(
 ): Promise<string | null> {
   let absPath: string;
   try {
-    absPath = resolveSafeMediaPath(rootPath, relPath);
+    absPath = await resolveSafeMediaPathAsync(rootPath, relPath);
   } catch (err) {
     if (err instanceof UnsafePathError) {
       reply.code(403).send({ error: err.message });
@@ -318,7 +325,8 @@ export async function serveMediaThumbnail(
     }
   } else {
     thumbPath = getSmallThumbPath(opts.cfg, opts.id);
-    if (!(await isRegularFileAsync(thumbPath)) || opts.needsSmRegen) {
+    stat = opts.needsSmRegen ? null : await fsPromises.stat(thumbPath).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size <= 0) {
       if (await diskSpace(opts.cfg).check() === 'blocked') return reply.code(507).send({ error: DISK_MESSAGE });
       verified ??= await resolveVerifiedSource();
       if (!verified) return;
@@ -333,8 +341,8 @@ export async function serveMediaThumbnail(
              height = CASE WHEN height <= 0 THEN ? ELSE height END WHERE id = ?`,
         )
         .run(res.thumbhash, res.phash, res.width, res.height, opts.id);
+      stat = await fsPromises.stat(thumbPath);
     }
-    stat = await fsPromises.stat(thumbPath);
   }
 
   opts.checkAccess();
@@ -344,10 +352,7 @@ export async function serveMediaThumbnail(
       opts.size === 'lg'
         ? `"lg-${opts.id}-${Math.round(opts.mtimeMs ?? 0)}-${stat.size}"`
         : `"sm-${opts.id}-${Math.round(stat.mtimeMs)}-${stat.size}"`;
-    if (opts.size === 'lg') {
-      const now = new Date();
-      fsPromises.utimes(thumbPath, now, now).catch(() => {});
-    }
+    if (opts.size === 'lg') touchIfStale(thumbPath, stat.mtimeMs);
     if (req.headers['if-none-match'] === etag) {
       return reply.code(304).header('ETag', etag).header('Cache-Control', opts.cacheControl).send();
     }
@@ -372,6 +377,7 @@ export async function serveVideoOrLiveStream(
     cacheControl: string;
     libraryRoot?: string;
     transcode?: boolean;
+    shareId?: number;
     quality?: VideoTranscodeQuality;
     startSec?: number;
     stripMetadata?: boolean;
@@ -383,6 +389,7 @@ export async function serveVideoOrLiveStream(
     return await streamTranscodedVideo(req, reply, opts.filePath, opts.startSec, {
       libraryRoot: opts.libraryRoot,
       tmpDir: opts.cfg.tmpDir,
+      shareId: opts.shareId,
       quality: opts.quality,
       stripMetadata: opts.stripMetadata,
       checkAccess: opts.checkAccess,
@@ -421,7 +428,7 @@ export function openHijackedZipStream(
       try {
         archive.abort();
       } catch {
-        // ignore
+        debugFallback('routeUtils.stopOnDisconnect');
       }
       opts?.onClose?.();
     }
@@ -438,7 +445,7 @@ export function openHijackedZipStream(
       try {
         archive.abort();
       } catch {
-        // ignore
+        debugFallback('routeUtils.abortStream');
       }
       reply.raw.destroy();
     },
@@ -507,8 +514,10 @@ export async function serveLivePhotoBundle(
   let photoAbs: string;
   let liveAbs: string;
   try {
-    photoAbs = resolveSafeMediaPath(opts.info.rootPath, opts.info.relPath);
-    liveAbs = resolveSafeMediaPath(opts.info.rootPath, opts.info.livePhotoRelPath!);
+    [photoAbs, liveAbs] = await Promise.all([
+      resolveSafeMediaPathAsync(opts.info.rootPath, opts.info.relPath),
+      resolveSafeMediaPathAsync(opts.info.rootPath, opts.info.livePhotoRelPath!),
+    ]);
   } catch (err) {
     if (err instanceof UnsafePathError) return reply.code(403).send({ error: err.message });
     throw err;

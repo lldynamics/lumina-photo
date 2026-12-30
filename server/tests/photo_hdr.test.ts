@@ -72,7 +72,7 @@ test('indexed HDR reaches mobile pages and old photos are checked individually a
 
   // Simulate an upgrade with already-indexed originals, including a private folder.
   await scanner.unwatchLibrary(1);
-  db.exec('ALTER TABLE media DROP COLUMN is_hdr');
+  db.exec('ALTER TABLE media DROP COLUMN is_hdr; PRAGMA user_version = 0');
   initSchema(db);
   db.exec("INSERT INTO folder_privacy (library_id,folder_path,lock_passcode_hash,updated_at) VALUES (1,'private','test','now')");
   const locked = db.prepare("SELECT id FROM media WHERE filename='locked.jpg'").get()!.id;

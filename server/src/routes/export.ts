@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { EXPORT_SELECTION_LIMIT } from '../exportSelection.js';
 import crypto from 'node:crypto';
 import fsPromises from 'node:fs/promises';
@@ -219,7 +220,7 @@ export function registerExportRoutes(
     for (const [k, v] of jobs.entries()) if (v.expiresAt <= now) jobs.delete(k);
   };
 
-  app.post<{ Body: ExportRequest }>('/api/export/prepare', async (req, reply) => {
+  app.post<{ Body: ExportRequest }>('/api/export/prepare', { config: { minRole: 'viewer' } }, async (req, reply) => {
     pruneExpiredJobs();
     if (!validateExportRequest(req.body, reply)) return;
     const body = req.body;
@@ -331,7 +332,7 @@ export function registerExportRoutes(
     }
   });
 
-  app.get<{ Params: { jobId: string } }>('/api/export/download/:jobId', async (req, reply) => {
+  app.get<{ Params: { jobId: string } }>('/api/export/download/:jobId', { config: { minRole: 'viewer' } }, async (req, reply) => {
     pruneExpiredJobs();
     const job = jobs.get(req.params.jobId);
     if (!job || job.owner !== (getRequestAuth(req)?.currentUser?.id ?? null)) {
@@ -402,7 +403,7 @@ export function registerExportRoutes(
     }
   });
 
-  app.post<{ Body: ExportRequest }>('/api/export/local', async (req, reply): Promise<LocalExportResult> => {
+  app.post<{ Body: ExportRequest }>('/api/export/local', { config: { minRole: 'admin' } }, async (req, reply): Promise<LocalExportResult> => {
     if (!validateExportRequest(req.body, reply)) return undefined as unknown as LocalExportResult;
     const body = req.body;
     const rawDest = body.destPath?.trim();
@@ -500,7 +501,7 @@ export function registerExportRoutes(
               temporary = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'export-'));
               source = path.join(temporary, 'image.jpg');
               await fsPromises.writeFile(source, rendered);
-              await fsPromises.utimes(source, srcStat.atime, srcStat.mtime).catch(() => {});
+              await fsPromises.utimes(source, srcStat.atime, srcStat.mtime).catch(() => debugFallback('export.preserveTimestamps'));
             }
             const size = (await fsPromises.stat(source)).size + (live ? (await fsPromises.stat(live)).size : 0);
             await transferMediaFiles(

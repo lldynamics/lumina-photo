@@ -43,11 +43,11 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
     return filter;
   }
 
-  app.get('/api/smart-albums', async (req) => ({
+  app.get('/api/smart-albums', { config: { minRole: 'viewer' } }, async (req) => ({
     smartAlbums: getSmartAlbumsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
   }));
 
-  app.post<{ Body: { name?: string; icon?: string; filter?: unknown } }>('/api/smart-albums', async (req, reply) => {
+  app.post<{ Body: { name?: string; icon?: string; filter?: unknown } }>('/api/smart-albums', { config: { minRole: 'member' } }, async (req, reply) => {
     if (typeof req.body?.name !== 'string') return reply.code(400).send({ error: '智能相册名称不能为空且不能超过 80 个字符' });
     const name = req.body.name.trim();
     if (!name || name.length > 80) return reply.code(400).send({ error: '智能相册名称不能为空且不能超过 80 个字符' });
@@ -72,7 +72,7 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
 
   app.patch<{ Params: { id: string }; Body: { name?: string; icon?: string; filter?: unknown } }>(
     '/api/smart-albums/:id',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const id = requirePositiveId(req.params.id, reply, '无效的智能相册 ID');
       if (!id) return;
       const existing = db.prepare('SELECT id, filter_json FROM smart_albums WHERE id = ?').get(id) as { id: number | bigint; filter_json: string } | undefined;
@@ -115,7 +115,7 @@ export function registerSmartAlbumRoutes(app: FastifyInstance, db: DatabaseSync)
     },
   );
 
-  app.delete<{ Params: { id: string } }>('/api/smart-albums/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string } }>('/api/smart-albums/:id', { config: { minRole: 'member' } }, async (req, reply) => {
     const id = requirePositiveId(req.params.id, reply, '无效的智能相册 ID');
     if (!id) return;
     const existing = db.prepare('SELECT filter_json FROM smart_albums WHERE id = ?').get(id) as { filter_json: string } | undefined;

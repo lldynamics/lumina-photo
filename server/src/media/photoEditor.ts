@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import crypto from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -447,7 +448,7 @@ export async function revertPhotoToOriginal(
       if (!exchanged && owned) {
         const current = await fs.lstat(tmpPath, { bigint: true }).catch(() => null);
         if (current?.isFile() && current.dev === owned.dev && current.ino === owned.ino) {
-          await fs.unlink(tmpPath).catch(() => {});
+          await fs.unlink(tmpPath).catch(() => debugFallback('photoEditor.removeTemporaryOriginal'));
         }
       }
       throw err;

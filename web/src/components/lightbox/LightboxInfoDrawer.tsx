@@ -1,3 +1,4 @@
+import { debugFallback } from '../../lib/debug';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera, Copy, FolderOpen, ImagePlus, MapPin, Pencil,
@@ -75,7 +76,12 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
     setDateDraft(draft => draft === savedDate ? null : draft);
   }, [savedDate]);
 
-  useEffect(() => { setReassignNewName(''); }, [detail?.id]);
+  const currentDetail = useRef(detail?.id);
+  useEffect(() => {
+    currentDetail.current = detail?.id;
+    setReassignNewName('');
+    return () => { currentDetail.current = undefined; };
+  }, [detail?.id]);
 
   const flatAlbums = useMemo(() => flattenAlbumOptions(albums), [albums]);
   const flatFolders = useMemo(() => flattenFolderTrees(folderTrees), [folderTrees]);
@@ -96,7 +102,7 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
     >
       <aside
         style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
-        className={`w-full md:w-80 lg:w-96 bg-zinc-900 border-t md:border-t-0 md:border-l border-zinc-800 rounded-t-3xl md:rounded-none max-h-[86dvh] md:max-h-none md:h-full flex flex-col overflow-hidden text-xs shadow-2xl md:shadow-none ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+        className={`w-full md:w-80 lg:w-96 bg-zinc-950/92 backdrop-blur-xl border-t md:border-t-0 md:border-l border-white/10 rounded-t-3xl md:rounded-none max-h-[86dvh] md:max-h-none md:h-full flex flex-col overflow-hidden text-xs shadow-2xl md:shadow-none ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
       >
         <div
           {...sheetHandlers}
@@ -348,7 +354,7 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                             onClick={() => {
                               if (editingFaceId === face.id) { onChangeEditingFaceId(null); return; }
                               onChangeEditingFaceId(face.id); setReassignTargetId('__new__'); setReassignNewName('');
-                              if (!peopleOptions) void api.getPeople(true).then((r) => setPeopleOptions(r.people)).catch(() => {});
+                              if (!peopleOptions) void api.getPeople(true).then((r) => setPeopleOptions(r.people)).catch(() => debugFallback('LightboxInfoDrawer.loadPeople'));
                             }}
                           >
                             <Pencil className="w-3 h-3" />
@@ -380,11 +386,18 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
                           try {
                             const payload = reassignTargetId === '__new__' ? { newPersonName: reassignNewName.trim() || undefined } : { personId: Number(reassignTargetId) };
                             const res = await api.reassignFace(editingFaceId, payload);
-                            setPeopleOptions(res.people);
-                            onDetailUpdated(await api.getMediaDetail(detail.id));
-                            onChangeEditingFaceId(null); setReassignNewName('');
                             onMutated({ change: 'people' });
-                            onNotify?.('已更新该人脸的人物归属');
+                            if (currentDetail.current !== detail.id) return;
+                            setPeopleOptions(res.people);
+                            onChangeEditingFaceId(null); setReassignNewName('');
+                            try {
+                              const refreshed = await api.getMediaDetail(detail.id);
+                              if (currentDetail.current === detail.id) onDetailUpdated(refreshed);
+                            } catch {
+                              if (currentDetail.current === detail.id) onNotify?.('已更新人物归属，但详情刷新失败，请重新打开照片');
+                              return;
+                            }
+                            if (currentDetail.current === detail.id) onNotify?.('已更新该人脸的人物归属');
                           } catch (err) { onNotify?.((err as Error).message); }
                           finally { setReassigning(false); }
                         }}

@@ -42,6 +42,8 @@ import {
   recordScrollSample,
 } from '../src/lib/timelineScheduler.ts';
 import { SmallThumbCache } from '../src/lib/thumbCache.ts';
+import { contiguousTimelineItems, orderedTimelineItems } from '../src/components/timeline/loadedMedia.ts';
+import { buildYearMarkers, getDensityConfig, layoutFallbackPages, type LayoutCache, type PageHeights } from '../src/components/timeline/timelineLayout.ts';
 import type { MediaItem, TimelineBucket, TimelineSkeletonHeader } from '../src/lib/types.ts';
 
 function makeMediaItem(
@@ -76,6 +78,47 @@ function makeMediaItem(
 }
 
 describe('Timeline Binary Codec, Zero-Allocation Layout Engine & Thumb LRU', () => {
+  it('keeps selection in timeline order but stops lightbox navigation at unloaded gaps', () => {
+    const [a, b, c, stale] = [1, 2, 3, 4].map(id => makeMediaItem(id));
+    const ids = Uint32Array.of(2, 1, 9, 3);
+    const index = new Map(Array.from(ids, (id, i) => [id, i] as const));
+    const items = new Map([c, a, stale, b].map(item => [item.id, item]));
+    const pages = [{ items: [b] }, { items: [a] }, { items: null }, { items: [c] }];
+    for (const mode of [ids, null]) {
+      assert.deepEqual(orderedTimelineItems(mode ? index : null, items, pages), [b, a, c]);
+      assert.deepEqual(contiguousTimelineItems(a, mode, index, items, pages), [b, a]);
+      assert.deepEqual(contiguousTimelineItems(c, mode, index, items, pages), [c]);
+      assert.deepEqual(contiguousTimelineItems(stale, mode, index, items, pages), [stale]);
+    }
+  });
+
+  it('reuses fallback page heights only for matching geometry and labels each year once', () => {
+    const items = Array.from({ length: 129 }, (_, i) => makeMediaItem(i + 1));
+    const { skeleton } = buildStaticSkeleton(items);
+    const [bucket] = skeleton.header.buckets;
+    const rows = items.slice(0, 128);
+    const pages = new Map([[`${bucket.bucket}/0`, rows]]);
+    const cache: LayoutCache = new WeakMap();
+    const heights: PageHeights = new Map();
+    const layout = (width: number) => {
+      const { rowHeight, gap } = getDensityConfig('standard', width);
+      return layoutFallbackPages([bucket], pages, width, rowHeight, gap, cache, heights);
+    };
+    const first = layout(640);
+    assert.equal(first.length, 2);
+    assert.equal(first[1].offset, 128);
+    assert.equal(first[1].headerHeight, 0);
+    assert.ok(first[0].layout);
+    assert.equal(layout(640)[0].layout, first[0].layout);
+    pages.clear();
+    assert.equal(layout(640)[1].top, first[1].top);
+    assert.notEqual(layout(1040)[1].top, first[1].top);
+    pages.set(first[0].key, rows);
+    assert.notEqual(layout(1040)[0].layout, first[0].layout);
+    assert.deepEqual(buildYearMarkers([...first, { bucket: { ...bucket, bucket: '0000~' }, top: 9000 }], 10000),
+      [{ year: '2025', fraction: 0 }, { year: '不详', fraction: 0.9 }]);
+  });
+
   it('round-trips binary timeline skeleton across header alignment paddings and fallback mode', () => {
     for (const padLen of [0, 1, 2, 3]) {
       const bucketName = `2025-0${padLen + 1}`;

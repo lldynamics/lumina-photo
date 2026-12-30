@@ -43,14 +43,14 @@ export function registerLibraryRoutes(
     return true;
   }
 
-  app.get('/api/libraries', async (req) => {
+  app.get('/api/libraries', { config: { minRole: 'viewer' } }, async (req) => {
     const allowed = getAllowedLibraryIds(req);
     return {
       libraries: getLibraries(db, getUnlockedFolderKeys(req)).filter((l) => (allowed ? allowed.includes(l.id) : true)),
     };
   });
 
-  app.post<{ Body: { name?: string; rootPath: string } }>('/api/libraries', async (req, reply) => {
+  app.post<{ Body: { name?: string; rootPath: string } }>('/api/libraries', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (typeof req.body?.rootPath !== 'string' || (req.body.name != null && typeof req.body.name !== 'string')) {
       return reply.code(400).send({ error: '图库路径和名称必须为文本' });
     }
@@ -59,7 +59,7 @@ export function registerLibraryRoutes(
 
     const rootPath = path.resolve(rawPath);
     if (!isPathWithinAllowedRoots(rootPath, cfg.allowedRoots)) {
-      return reply.code(403).send({ error: '该目录不在允许访问的根目录白名单内' });
+      return reply.code(403).send({ error: '请选择允许访问的目录。外接磁盘或网络挂载点需先在 LUMINA_ALLOWED_ROOTS 中配置，回收目录不能登记为图库。' });
     }
     try {
       if (!fs.statSync(rootPath).isDirectory()) return reply.code(400).send({ error: '该路径不是文件夹' });
@@ -72,7 +72,9 @@ export function registerLibraryRoutes(
     if (!isPathWithinAllowedRoots(canonicalRoot, cfg.allowedRoots)) {
       return reply.code(403).send({ error: '该目录的实际位置不在允许访问的根目录内' });
     }
-    if (appStorageExclusion(canonicalRoot, cfg)) {
+    // Docker places the private trash under /photos. The scanner excludes
+    // that subtree, and it can never itself be registered as a library.
+    if (appStorageExclusion(canonicalRoot, cfg, false)) {
       return reply.code(409).send({ error: '图库目录不能与应用数据或缓存目录重叠' });
     }
 
@@ -98,7 +100,7 @@ export function registerLibraryRoutes(
 
     const name = req.body.name?.trim() || path.basename(rootPath) || '我的相册';
     const res = db
-      .prepare('INSERT INTO libraries (name, root_path, is_readonly, created_at, root_identity) VALUES (?, ?, 1, ?, ?)')
+      .prepare('INSERT INTO libraries (name, root_path, is_readonly, created_at, root_identity) VALUES (?, ?, 0, ?, ?)')
       .run(name, canonicalRoot, new Date().toISOString(), rootIdentity(canonicalRoot));
 
     const libId = toNumber(res.lastInsertRowid);
@@ -112,7 +114,7 @@ export function registerLibraryRoutes(
     return reply.code(201).send({ library: created ? { ...created, isOnline: true } : null });
   });
 
-  app.delete<{ Params: { id: string } }>('/api/libraries/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string } }>('/api/libraries/:id', { config: { minRole: 'admin' } }, async (req, reply) => {
     const id = requirePositiveId(req.params.id, reply, '无效的图库 ID');
     if (!id) return;
     const existing = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(id) as { id: number | bigint; root_path: string } | undefined;
@@ -160,7 +162,7 @@ export function registerLibraryRoutes(
     }
   });
 
-  app.post<{ Params: { id: string }; Querystring: { forcePrune?: string; verifyIndex?: string } }>('/api/libraries/:id/scan', async (req, reply) => {
+  app.post<{ Params: { id: string }; Querystring: { forcePrune?: string; verifyIndex?: string } }>('/api/libraries/:id/scan', { config: { minRole: 'member' } }, async (req, reply) => {
     const id = requirePositiveId(req.params.id, reply, '无效的图库 ID');
     if (!id) return;
     if (!isLibraryAllowed(req, id)) return reply.code(403).send({ error: '无权扫描该图库目录' });
@@ -173,7 +175,7 @@ export function registerLibraryRoutes(
     return { ok: true };
   });
 
-  app.post('/api/libraries/scan-all', async (req) => {
+  app.post('/api/libraries/scan-all', { config: { minRole: 'member' } }, async (req) => {
     for (const row of db.prepare('SELECT id FROM libraries ORDER BY id').all()) {
       const id = toNumber(row.id);
       if (isLibraryAllowed(req, id)) queueManualScan(req, id);

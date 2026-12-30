@@ -68,7 +68,7 @@ test('upload assistant: Live Photo pre-check dedup, preserve-folders multipart, 
     fsPromises.mkdir(path.join(localSrc, 'DCIM', '100APPLE'), { recursive: true }),
   ]);
 
-  const cfg = createConfig({ dataDir, port: 0 });
+  const cfg = createConfig({ dataDir, allowedRoots: [root], port: 0 });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
   initSchema(db);
@@ -390,7 +390,7 @@ test('auto-ingest imports settled photos immediately while deferring only newly-
     fsPromises.mkdir(inboxDir, { recursive: true }),
   ]);
 
-  const cfg = createConfig({ dataDir, port: 0 });
+  const cfg = createConfig({ dataDir, allowedRoots: [root], port: 0 });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
   initSchema(db);
@@ -499,7 +499,7 @@ test('upload assistant: post-import album/tag binding, admin-only autoIndexAi tr
     fsPromises.mkdir(localSrc, { recursive: true }),
   ]);
 
-  const cfg = createConfig({ dataDir, port: 0 });
+  const cfg = createConfig({ dataDir, allowedRoots: [root], port: 0 });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
   initSchema(db);
@@ -645,7 +645,7 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
     fsPromises.mkdir(inboxDir, { recursive: true }),
   ]);
 
-  const cfg = createConfig({ dataDir, port: 0 });
+  const cfg = createConfig({ dataDir, allowedRoots: [root], port: 0 });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
   initSchema(db);

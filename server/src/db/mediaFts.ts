@@ -1,7 +1,8 @@
+import { debugFallback } from '../services/logger.js';
 import { setImmediate } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { bumpSearchRevision } from './catalogRevisions.js';
-import { toNumber, withTransaction } from './connection.js';
+import { toNumber, withTransactionWhenReady } from './connection.js';
 
 export const searchColumns = [
   'filename', 'folder_path', 'camera_model', 'lens_model', 'location_name', 'notes', 'tags_text',
@@ -123,6 +124,7 @@ export function initShortSearchIndex(db: DatabaseSync): void {
     }
   } catch {
     // ignore if app_settings does not exist in minimal synthetic tests
+    debugFallback('mediaFts.loadShortSearchVersion');
   }
 }
 
@@ -165,7 +167,8 @@ export async function backfillShortSearchIndex(db: DatabaseSync, signal?: AbortS
     if (signal?.aborted) return;
     if (shortSearchReady(db)) return;
     if (waitForSpace && !await waitForSpace()) return;
-    const done = withTransaction(db, () => {
+    const done = await withTransactionWhenReady(db, () => {
+      if (signal?.aborted) return true;
       const { cursor } = shortSearchState(db);
       const read = db.prepare(`SELECT rowid, ${shortFields} FROM media_fts
         ${cursor === null ? '' : 'WHERE rowid > ?'} ORDER BY rowid LIMIT ?`);
@@ -203,6 +206,7 @@ export function syncMediaFtsBatch(db: DatabaseSync, mediaIds: number[]): void {
       db.exec('ROLLBACK TO lumina_sync_search; RELEASE lumina_sync_search');
     } catch {
       // preserve original error
+      debugFallback('mediaFts.rollbackSync');
     }
     throw error;
   }

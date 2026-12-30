@@ -1,0 +1,22 @@
+included:
+  - mobile/ios
+  - desktop/macos
+excluded:
+  - mobile/ios/tests
+only_rules:
+  - blanket_disable_command
+  - duplicate_conditions
+  - duplicate_imports
+  - empty_collection_literal
+  - fatal_error_message
+  - force_try
+  - identical_operands
+  - legacy_cggeometry_functions
+  - no_fallthrough_only
+  - notification_center_detachment
+  - return_value_from_void_function
+  - incompatible_concurrency_annotation
+  - duplicate_enum_cases
+  - unhandled_throwing_task
+  - unused_closure_parameter
+  - weak_delegate

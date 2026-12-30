@@ -1,3 +1,4 @@
+import { debugFallback } from './debug';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { HashWorkerRequest, HashWorkerResponse } from './hashWorker';
@@ -222,7 +223,7 @@ class HashWorkerPool {
         if (!this.jobs.has(id)) return;
         this.jobs.delete(id);
         slot.active = Math.max(0, slot.active - 1);
-        try { slot.worker.postMessage({ id, type: 'cancel' } satisfies HashWorkerRequest); } catch { /* ignore */ }
+        try { slot.worker.postMessage({ id, type: 'cancel' } satisfies HashWorkerRequest); } catch { debugFallback('uploadFingerprint.abortFingerprint'); }
         const err = new Error('已取消哈希计算');
         err.name = 'AbortError';
         reject(err);

@@ -70,6 +70,32 @@ struct AutomationFixtures {
         precondition(rules.blocked(wifi: true, connectedSSID: nil, charging: true, lowPower: false, hour: 23) != nil)
         let persisted = try JSONDecoder().decode(TransferRules.self, from: JSONEncoder().encode(rules))
         precondition(persisted == rules)
+        // Backward-compatible decode when legacy JSON lacks alternateEndpoints.
+        let legacyJSON = #"{"onlyCharging":true,"pauseOnLowPower":true,"ssid":"","notifications":false,"live":true,"maxParallel":2,"webLinks":{},"endpoints":["https://wan.example.com:18370"],"automatic":{"endpoint":"","scope":"","albumIDs":[],"allLibrary":false,"kind":"","range":"","iCloud":false,"omitScreenshots":false,"omitRecordings":false,"omitHidden":true}}"#
+        let legacyRules = try JSONDecoder().decode(TransferRules.self, from: Data(legacyJSON.utf8))
+        precondition(legacyRules.alternateEndpoints.isEmpty && legacyRules.endpoints == ["https://wan.example.com:18370"])
+        // LAN/WAN preference ordering: local HTTPS endpoint always wins over WAN primary.
+        let wanPrimary = "https://nas.example.com:18370"
+        let lanAlt = "https://192.168.1.88:18370"
+        rules.alternateEndpoints[wanPrimary] = lanAlt
+        let old = try JSONDecoder().decode(TransferRules.self, from: JSONEncoder().encode(rules))
+        precondition(old.receiverDraft(primary: wanPrimary, token: "A").alternate.isEmpty)
+        rules.verifiedAlternates[wanPrimary] = VerifiedAlternate(endpoint: lanAlt, scope: "A")
+        let verified = try JSONDecoder().decode(TransferRules.self, from: JSONEncoder().encode(rules))
+        var draft = verified.receiverDraft(primary: wanPrimary, token: "A")
+        precondition(draft.alternate == lanAlt)
+        draft.primary = "https://second.example.com"
+        precondition(draft.alternate.isEmpty)
+        draft.alternate = lanAlt
+        draft.token = "B"
+        precondition(draft.alternate.isEmpty)
+        draft.alternate = lanAlt
+        draft = ReceiverDraft(primary: wanPrimary, token: "new-token")
+        precondition(draft.alternate.isEmpty && draft.web.isEmpty)
+        precondition(TransferRules.preferredEndpoints(primary: wanPrimary, alternate: lanAlt) == [lanAlt, wanPrimary])
+        precondition(TransferRules.preferredEndpoints(primary: lanAlt, alternate: wanPrimary) == [lanAlt, wanPrimary])
+        precondition(TransferRules.preferredEndpoints(primary: wanPrimary, alternate: "http://192.168.1.88:18370") == [wanPrimary])
+        precondition(TransferRules.preferredEndpoints(primary: wanPrimary, alternate: wanPrimary) == [wanPrimary])
         for pending in [false,true] {
             for count in 0...5 {
                 let phase = BackupPhase.resolve(paired: true, enabled: true, uploading: false, checking: false,

@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { reverseGeocodeOffline } from '../media/geocoder.js';
 import { bumpSearchRevision, initCatalogRevisions } from './catalogRevisions.js';
@@ -8,6 +9,65 @@ import { initShortSearchIndex, insertMediaFtsSql, resetShortSearchIndex, syncMed
 const pendingGeocode = 'gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location_name IS NULL AND manual_location = 0';
 let ftsTrigramEnabled = true;
 export const isFtsTrigramEnabled = () => ftsTrigramEnabled;
+
+export const CURRENT_SCHEMA_VERSION = 3;
+
+export function getSchemaVersion(db: DatabaseSync): number {
+  return toNumber((db.prepare('PRAGMA user_version').get() as { user_version?: number | bigint } | undefined)?.user_version);
+}
+
+function applyMigrationV2(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER,
+      username TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      user_agent TEXT NOT NULL DEFAULT '',
+      ip TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, last_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_sessions_exp ON user_sessions(expires_at);
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL,
+      actor_user_id INTEGER,
+      actor_username TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT,
+      ip TEXT,
+      detail_json TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, id DESC);
+  `);
+}
+
+function applyMigrationV3(db: DatabaseSync): void {
+  db.exec(`
+    DROP INDEX IF EXISTS idx_media_quick_hash;
+    DROP INDEX IF EXISTS idx_media_full_hash;
+    CREATE INDEX IF NOT EXISTS idx_media_full_hash ON media(full_hash) WHERE full_hash IS NOT NULL;
+    DROP INDEX IF EXISTS idx_media_phash;
+    CREATE INDEX IF NOT EXISTS idx_media_pending_phash ON media(deleted_at, media_type, thumb_ready, phash, id)
+      WHERE deleted_at IS NULL AND thumb_ready = 1 AND media_type = 'photo' AND phash IS NULL;
+    DROP INDEX IF EXISTS idx_media_gps;
+    CREATE INDEX IF NOT EXISTS idx_media_gps ON media(deleted_at, gps_lat, gps_lng, location_name, library_id, folder_path, id)
+      WHERE deleted_at IS NULL AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL;
+    DROP INDEX IF EXISTS idx_media_location;
+    CREATE INDEX IF NOT EXISTS idx_media_location ON media(deleted_at, location_name, gps_lat, gps_lng, taken_at, library_id, folder_path, id)
+      WHERE deleted_at IS NULL AND location_name IS NOT NULL AND location_name != '';
+    CREATE INDEX IF NOT EXISTS idx_media_rating_pos ON media(deleted_at, rating, taken_at_ts DESC, id DESC)
+      WHERE deleted_at IS NULL AND rating > 0;
+    CREATE INDEX IF NOT EXISTS idx_media_screenshots ON media(deleted_at, is_screenshot, taken_at_ts DESC, id DESC)
+      WHERE deleted_at IS NULL AND is_screenshot = 1;
+  `);
+}
 
 function upsertSetting(db: DatabaseSync, key: string, value: string, nowIso: string): void {
   db.prepare(
@@ -34,13 +94,28 @@ function initFolderInventory(db: DatabaseSync): void {
 
 export function initSchema(db: DatabaseSync): void {
   registerPathFunctions(db);
-  const newDatabase = !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
-  db.exec(`
+  const existingVersion = getSchemaVersion(db);
+  if (existingVersion > CURRENT_SCHEMA_VERSION) {
+    throw new Error(
+      `数据库架构版本 (v${existingVersion}) 高于当前程序支持的版本 (v${CURRENT_SCHEMA_VERSION})，请升级相册服务后再启动`,
+    );
+  }
+  if (existingVersion === CURRENT_SCHEMA_VERSION) {
+    // Fast path: schema is already at CURRENT_SCHEMA_VERSION. Skip full DDL/PRAGMA
+    // introspection while still running lightweight indexed maintenance checks.
+    backfillOfflineLocationsIfNeeded(db);
+    withTransaction(db, () => migrateFtsTableIfNeeded(db));
+    return;
+  }
+
+  const newDatabase = existingVersion === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
+  if (existingVersion < 1) {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS folder_unlock_generations (subject TEXT PRIMARY KEY, generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS libraries (
       id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
-      is_readonly INTEGER NOT NULL DEFAULT 1, last_scan_at TEXT, created_at TEXT NOT NULL
+      is_readonly INTEGER NOT NULL DEFAULT 0, last_scan_at TEXT, created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS media (
       id INTEGER PRIMARY KEY AUTOINCREMENT, library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
@@ -463,7 +538,21 @@ export function initSchema(db: DatabaseSync): void {
     addColumn('pick_drafts', 'seen_count', 'INTEGER');
     initCatalogRevisions(db);
     initShortSearchIndex(db);
+    db.exec('PRAGMA user_version = 1');
   });
+  } // end migration v1
+  if (getSchemaVersion(db) < 2) {
+    withTransaction(db, () => {
+      applyMigrationV2(db);
+      db.exec('PRAGMA user_version = 2');
+    });
+  }
+  if (getSchemaVersion(db) < 3) {
+    withTransaction(db, () => {
+      applyMigrationV3(db);
+      db.exec('PRAGMA user_version = 3');
+    });
+  }
   backfillOfflineLocationsIfNeeded(db);
   withTransaction(db, () => migrateFtsTableIfNeeded(db));
   seedDefaultSmartAlbumsIfNeeded(db);
@@ -493,7 +582,7 @@ function migrateSharesTableIfNeeded(db: DatabaseSync): void {
         COMMIT;
       `);
     } catch (err) {
-      try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      try { db.exec('ROLLBACK;'); } catch { debugFallback('schema.rollbackShares'); }
       throw err;
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
@@ -544,13 +633,13 @@ function backfillOfflineLocationsIfNeeded(db: DatabaseSync): void {
     upsertSetting(db, 'offline_geocode_cursor', String(maxScannedId), nowIso);
     db.exec('COMMIT');
   } catch {
-    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    try { db.exec('ROLLBACK'); } catch { debugFallback('schema.rollbackLocations'); }
     return;
   }
 
   const ftsVer = db.prepare("SELECT value FROM app_settings WHERE key = 'fts_version'").get() as { value: string } | undefined;
   if (ftsVer?.value === '4' && geocodedIds.length > 0) {
-    try { syncMediaFtsBatch(db, geocodedIds); } catch { /* ignore if FTS table not yet created */ }
+    try { syncMediaFtsBatch(db, geocodedIds); } catch { /* ignore if FTS table not yet created */ debugFallback('schema.syncGeocodes'); }
   }
 }
 

@@ -1,7 +1,10 @@
+import { debugFallback } from '../services/logger.js';
 import { timed } from '../services/performanceMonitor.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isMainThread } from 'node:worker_threads';
 import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from './privacyCaseFold.js';
 
 let sqliteSupportVerified = false;
@@ -64,6 +67,9 @@ function connect(dbPath: string, readOnly: boolean): DatabaseSync {
       PRAGMA cache_size = ${readOnly ? -2048 : -32000};
       PRAGMA mmap_size = ${readOnly ? 0 : 32 * 1024 * 1024};
     `);
+    // Keep WAL recovery tolerant of startup contention. Once connected the
+    // HTTP loop must never spend five seconds in a synchronous SQLite wait.
+    if (isMainThread) db.exec('PRAGMA busy_timeout = 250');
   } catch (error) {
     db.close();
     throw error;
@@ -73,6 +79,48 @@ function connect(dbPath: string, readOnly: boolean): DatabaseSync {
 
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
   return timed('transaction', () => runTransaction(db, fn));
+}
+
+export function isDatabaseBusy(error: unknown): boolean {
+  const { errcode, code } = (error ?? {}) as { errcode?: number; code?: string };
+  // Extended SQLite result codes retain the primary error in the low byte.
+  return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' ||
+    (typeof errcode === 'number' && ((errcode & 255) === 5 || (errcode & 255) === 6));
+}
+
+/** Retry only BEGIN IMMEDIATE. A callback, including one that throws BUSY,
+ * is entered at most once. Never yield while owning the write transaction
+ * or changing the shared connection's timeout. */
+export async function withTransactionWhenReady<T>(
+  db: DatabaseSync, fn: () => T, options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
+  const end = performance.now() + (options.timeoutMs ?? 2000);
+  const timeout = toNumber(db.prepare('PRAGMA busy_timeout').get()?.timeout);
+  let backoff = 10;
+  for (;;) {
+    options.signal?.throwIfAborted();
+    let entered = false;
+    try {
+      db.exec('PRAGMA busy_timeout = 0');
+      try {
+        return withTransaction(db, () => {
+          entered = true;
+          const result = fn();
+          if (typeof (result as { then?: unknown } | null)?.then === 'function') {
+            throw new TypeError('数据库事务回调必须同步执行');
+          }
+          return result;
+        });
+      } finally {
+        db.exec(`PRAGMA busy_timeout = ${timeout}`);
+      }
+    } catch (error) {
+      const remaining = end - performance.now();
+      if (entered || !isDatabaseBusy(error) || remaining <= 0) throw error;
+      await delay(Math.min(backoff, remaining), undefined, { signal: options.signal });
+      backoff = Math.min(backoff * 2, 100);
+    }
+  }
 }
 
 function runTransaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -86,6 +134,7 @@ function runTransaction<T>(db: DatabaseSync, fn: () => T): T {
       db.exec('ROLLBACK');
     } catch {
       // ignore rollback error
+      debugFallback('connection.rollback');
     }
     throw err;
   }

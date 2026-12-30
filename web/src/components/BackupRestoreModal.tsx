@@ -1,3 +1,4 @@
+import { debugFallback } from '../lib/debug';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArchiveRestore, CheckCircle2, DatabaseBackup, Download, HardDrive, Plus, Trash2, Upload } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
@@ -7,6 +8,7 @@ import { confirmRemoval, deletionMessage, describeCoverage } from '../lib/backup
 import { galleryReadUrl, sessionProof } from '../lib/gallerySession';
 import type { BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
+import { DatabaseSnapshotsSection } from './DatabaseSnapshotsSection';
 import { EmptyState, Notice } from './shared/ui';
 
 export const BackupRestoreModal: React.FC<{
@@ -79,7 +81,7 @@ export const BackupRestoreModal: React.FC<{
         if (!v.active) setCancelling(false);
         backupWasActive.current = v.active;
         setBackupProgress(v);
-      } catch { /* retry on the next tick */ }
+      } catch { /* retry on the next tick */ debugFallback('BackupRestoreModal.pollRestore'); }
       finally { inFlight = false; }
     };
     poll();
@@ -163,11 +165,12 @@ export const BackupRestoreModal: React.FC<{
     <ModalShell
       open={open} embedded={embedded} onClose={onClose}
       disableClose={localBusy} onEscape={onClose}
-      ariaLabel="相册元数据备份与合并" title="相册元数据备份与合并"
-      subtitle="备份数据库内的收藏、评分、标签、精选集、智能相册、人物命名与 OCR 索引"
+      ariaLabel="相册元数据备份与合并" title="备份健康与恢复"
+      subtitle="检查原片、手机回执、整库快照与整理数据，定期演练恢复"
       icon={<div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center"><DatabaseBackup className="w-5 h-5" /></div>}
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+        <DatabaseSnapshotsSection disabled={busy} />
         {summary && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             {statCards.map((c, idx) => (
@@ -183,7 +186,7 @@ export const BackupRestoreModal: React.FC<{
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 p-3.5">
           <div>
             <div className="font-semibold text-emerald-900 dark:text-emerald-100">创建整理数据备份 (.zip)</div>
-            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">ZIP 只用于合并整理数据，不含原片、账号、家庭相册和评论、同步记录、上传历史或自动入库配置。完整数据库请在主机上使用 database-snapshot.mjs 单独备份，照片和视频须另存。</div>
+            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">ZIP 只用于合并整理数据，不含原片、账号、家庭相册和评论、同步记录、上传历史或自动入库配置。整库请使用上方完整快照，照片和视频须另存。</div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -193,8 +196,8 @@ export const BackupRestoreModal: React.FC<{
                 if (f) void merge(f, true);
               }}
             />
-            <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5 font-medium">
-              <Upload className="w-3.5 h-3.5 text-blue-500" />上传 .zip 预览
+            <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className="px-3 py-2 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center gap-1.5 font-medium transition-colors">
+              <Upload className="w-3.5 h-3.5 text-[var(--lumina-accent-text)]" />上传 .zip 预览
             </button>
             <button type="button" disabled={busy} onClick={() => void handleCreate()} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1.5 disabled:opacity-50">
               <Plus className="w-3.5 h-3.5" />{creating || (backupProgress?.active && backupProgress.mode !== 'restore') ? '正在创建整理数据备份...' : '创建整理数据备份'}
@@ -308,6 +311,7 @@ export const BackupRestoreModal: React.FC<{
             </div>
           )}
         </div>
+
       </div>
     </ModalShell>
   );

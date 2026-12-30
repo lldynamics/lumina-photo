@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import path from 'node:path';
@@ -116,7 +117,7 @@ export async function generateFaceThumb(
         .toFile(tmpOut);
       await fs.promises.rename(tmpOut, outPath);
     } catch (err) {
-      await fs.promises.rm(tmpOut, { force: true }).catch(() => {});
+      await fs.promises.rm(tmpOut, { force: true }).catch(() => debugFallback('faceEngine.removeTemporaryThumbnail'));
       throw err;
     }
   })().finally(() => {

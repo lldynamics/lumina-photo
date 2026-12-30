@@ -12,12 +12,33 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('lumina_prefs_v1');
+          var prefs = raw ? JSON.parse(raw) : null;
+          var validModes = ['system', 'light', 'paper', 'dark', 'oled'];
+          var mode = prefs && validModes.indexOf(prefs.themeMode) !== -1 ? prefs.themeMode : 'system';
+          var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = mode === 'system' ? (sysDark ? 'dark' : 'light') : mode;
+          var isDark = resolved === 'dark' || resolved === 'oled';
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.dataset.theme = resolved;
+          if (prefs && prefs.tileStyle === 'sharp') root.dataset.tileStyle = 'sharp';
+          var color = resolved === 'oled' ? '#000000' : resolved === 'dark' ? '#0f1115' : resolved === 'paper' ? '#faf8f4' : '#ffffff';
+          var metas = document.querySelectorAll('meta[name="theme-color"]');
+          for (var i = 0; i < metas.length; i++) metas[i].setAttribute('content', color);
+        } catch (e) {}
+      })();
+    </script>
     <title>Lumina 相册</title>
-    <link rel="icon" type="image/svg+xml" href="/icon.svg?v=2" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/api/system/pwa-icon/180.png?v=2" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3" />
+    <link rel="icon" type="image/svg+xml" sizes="512x512" href="/icon.svg?v=3" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/api/system/pwa-icon/180.png?v=3" />
     <link rel="manifest" href="/manifest.webmanifest" />
   </head>
-  <body class="bg-white text-zinc-900 dark:bg-[#0f1115] dark:text-zinc-100 antialiased selection:bg-blue-500/20">
+  <body class="bg-[var(--lumina-bg)] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-teal-500/20">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

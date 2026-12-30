@@ -37,7 +37,7 @@ test('same metadata, conflict, partial retry, full-content dedup, history and st
     await rm(root, { recursive: true, force: true });
   });
   await mkdir(library);
-  const cfg = createConfig({ dataDir: join(root, 'data'), port: 0 });
+  const cfg = createConfig({ dataDir: join(root, 'data'), allowedRoots: [root], port: 0 });
   ensureDataDirs(cfg);
   db = openDatabase(cfg.dbPath);
   initSchema(db);

@@ -4,6 +4,7 @@ import type { ServerResponse } from 'node:http';
 import type { Archiver } from 'archiver';
 import { finished } from 'node:stream/promises';
 import { Readable } from 'node:stream';
+import { checkStreamAccess } from './accessGuard.js';
 import { openCheckedReadFile } from './osTrash.js';
 
 function portableName(name: string) {
@@ -66,8 +67,8 @@ export async function appendZipFile(archive: Archiver, response: ServerResponse,
       let lastCheck = 0;
       for await (const chunk of stream) {
         const now = Date.now();
-        if (untilNextCheck <= 0 || now - lastCheck >= 250) {
-          checkAccess?.();
+        if (untilNextCheck <= 0 || now < lastCheck || now - lastCheck >= 250) {
+          await checkStreamAccess(checkAccess);
           untilNextCheck = 1024 * 1024;
           lastCheck = now;
         }

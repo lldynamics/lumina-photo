@@ -26,11 +26,11 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     return { id, existing, allowed, unlocked, tagIds };
   }
 
-  app.get('/api/tags', async (req) => ({
+  app.get('/api/tags', { config: { minRole: 'viewer' } }, async (req) => ({
     tags: getTagsWithCounts(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
   }));
 
-  app.post<{ Body: { path: string; color?: string | null } }>('/api/tags', async (req, reply) => {
+  app.post<{ Body: { path: string; color?: string | null } }>('/api/tags', { config: { minRole: 'member' } }, async (req, reply) => {
     if (typeof req.body?.path !== 'string' || (req.body.color != null && typeof req.body.color !== 'string')) {
       return reply.code(400).send({ error: '标签路径和颜色必须为文本' });
     }
@@ -46,7 +46,7 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     });
   });
 
-  app.patch<{ Params: { id: string }; Body: { path?: string; color?: string | null } }>('/api/tags/:id', async (req, reply) => {
+  app.patch<{ Params: { id: string }; Body: { path?: string; color?: string | null } }>('/api/tags/:id', { config: { minRole: 'member' } }, async (req, reply) => {
     const target = loadAuthorizedTag(req, reply, '修改');
     if (!target) return;
     const { id, existing, allowed, unlocked } = target;
@@ -104,7 +104,7 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     return { tags: getTagsWithCounts(db, allowed, unlocked) };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/tags/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string } }>('/api/tags/:id', { config: { minRole: 'member' } }, async (req, reply) => {
     const target = loadAuthorizedTag(req, reply, '删除');
     if (!target) return;
     const { allowed, unlocked, tagIds } = target;

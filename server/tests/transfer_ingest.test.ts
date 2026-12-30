@@ -267,7 +267,7 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
   const acks = join(queue, 'acks');
   await mkdir(library);
   await mkdir(acks, { recursive: true });
-  const cfg = createConfig({ dataDir: join(root, 'db'), port: 0 });
+  const cfg = createConfig({ dataDir: join(root, 'db'), port: 0, allowedRoots: [root] });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
   initSchema(db);
@@ -450,6 +450,7 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
     if (db.prepare('PRAGMA table_info(ingest_watchers)').all().some(c => c.name === 'legacy_album_root')) {
       db.exec('ALTER TABLE ingest_watchers DROP COLUMN legacy_album_root');
     }
+    db.exec('PRAGMA user_version = 0');
     initSchema(db);
     initSchema(db);
     const name = await enqueue(['家庭/旅行', '家庭/升级后']);

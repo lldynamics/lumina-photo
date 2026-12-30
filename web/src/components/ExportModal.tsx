@@ -48,6 +48,7 @@ export const ExportModal: React.FC<{
   const [localResult, setLocalResult] = useState<LocalExportResult | null>(null);
 
   const act = useAsyncAction('导出失败');
+  const { clearError } = act;
   const exportAbortRef = useRef<AbortController | null>(null);
   const { browse, browsing, path: destPath, setPath: setDestPath, loadDir } = useHostDirBrowser(act.setError);
 
@@ -60,10 +61,9 @@ export const ExportModal: React.FC<{
     setBatchIndex(0);
     setSeparateBatches(true);
     setZipName(target.defaultZipName || 'Lumina 相册导出');
-    act.clearError(); setLocalResult(null); setSubfolderName('');
+    clearError(); setLocalResult(null); setSubfolderName('');
     if (!isAdmin) setTab('zip');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, target, isAdmin]);
+  }, [clearError, open, target, isAdmin]);
 
   useEffect(() => {
     if (open && isAdmin && tab === 'local' && !browse && !destPath) void loadDir();
@@ -147,7 +147,7 @@ export const ExportModal: React.FC<{
         <label className="block mx-5 mt-3 text-sm">
           分批导出，每次只处理所选批次
           <select className={INPUT_CLS} disabled={act.busy} value={batch.index}
-            onChange={event => { setBatchIndex(Number(event.target.value)); setLocalResult(null); act.clearError(); }}>
+            onChange={event => { setBatchIndex(Number(event.target.value)); setLocalResult(null); clearError(); }}>
             {Array.from({ length: batch.count }, (_, index) => (
               <option key={index} value={index}>第 {index + 1} / {batch.count} 批</option>
             ))}
@@ -158,7 +158,7 @@ export const ExportModal: React.FC<{
       <UnderlineTabs
         value={tab}
         disabled={act.busy}
-        onChange={value => { setTab(value); act.clearError(); }}
+        onChange={value => { setTab(value); clearError(); }}
         tabs={[
           { id: 'zip', label: '打包下载 ZIP（适合手机/跨设备）', icon: <Package className="w-3.5 h-3.5" />, activeClassName: 'border-indigo-600 text-indigo-600 dark:text-indigo-400' },
           { id: 'local', label: '导出到本地文件夹 / U 盘', icon: <FolderOutput className="w-3.5 h-3.5" />, activeClassName: 'border-indigo-600 text-indigo-600 dark:text-indigo-400', hidden: !isAdmin },
@@ -214,7 +214,7 @@ export const ExportModal: React.FC<{
             <fieldset disabled={act.busy}>
               <Field label="选择导出目标文件夹" extra={browsing && <span role="status">正在读取目录…</span>}>
                 <HostDirBrowser
-                  browse={browse} onNavigate={(p) => { act.clearError(); setLocalResult(null); void loadDir(p); }}
+                  browse={browse} onNavigate={(p) => { clearError(); setLocalResult(null); void loadDir(p); }}
                   pathValue={destPath} onPathChange={setDestPath}
                   folderIconClass="w-3.5 h-3.5 text-indigo-500" listMaxHeightClass="max-h-36"
                 />

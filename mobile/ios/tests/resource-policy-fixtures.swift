@@ -18,6 +18,63 @@ let exactPhoto = backupResourcePlan(media:.image,live:false,resources:plain)
 precondition(exactPhoto?.cleanupAllowed == true && exactPhoto?.entries.map(\.role) == ["photo"])
 let editedPhoto = backupResourcePlan(media:.image,live:false,resources:plain + [(.fullSizePhoto,.jpeg),(.adjustmentData,.data)])
 precondition(editedPhoto?.cleanupAllowed == false && editedPhoto?.entries.map(\.role) == ["photo","adjusted-photo","adjustment-data"])
+// An adjustment envelope may coexist with ordinary adjustment data. Never drop
+// the extra resource or treat it as a second copy of the same backup role.
+do {
+    typealias Resource = (type: PHAssetResourceType, content: UTType)
+    let identifier = "com.apple.photos.apple-adjustment-envelope"
+    guard let kind = PHAssetResourceType(rawValue: 16) else { preconditionFailure("Cannot represent the additional resource") }
+    let envelope: Resource = (kind, UTType(identifier) ?? UTType(importedAs: identifier, conformingTo: .data))
+    let originals: [Resource] = [(.photo, .heic), (.fullSizePhoto, .jpeg), (.adjustmentData, .data)]
+    var reasons = Set<String>()
+    var accepted = 0
+    for flags: PHAssetMediaSubtype in [[], .photoDepthEffect] {
+        for first in originals.indices {
+            let others = originals.indices.filter { $0 != first }
+            for order in [others, Array(others.reversed())] {
+                let edited = [originals[first]] + order.map { originals[$0] }
+                let plan = try checkedBackupResourcePlan(media: .image, live: false, resources: edited, subtypes: flags)
+                precondition(!plan.cleanupAllowed && Set(plan.entries.map(\.role)) == ["photo", "adjusted-photo", "adjustment-data"])
+                for position in 0...edited.count {
+                    var resources = edited
+                    resources.insert(envelope, at: position)
+                    precondition(resourcePlan(media: .image, live: false, resources: resources) == nil)
+                    let complete = try checkedBackupResourcePlan(media: .image, live: false, resources: resources, subtypes: flags)
+                    precondition(complete == backupResourcePlan(media: .image, live: false, resources: resources))
+                    precondition(!complete.cleanupAllowed && complete.entries.map(\.role) == ["photo","adjusted-photo","adjustment-data","sidecar"])
+                    precondition(complete.entries.map { resources[$0.index].type.rawValue } == [1, 5, 7, 16])
+                    accepted += 1
+                    // Keep the same rejection coverage for a different format with the same raw type.
+                    resources[position] = (kind, .data)
+                    precondition(backupResourcePlan(media: .image, live: false, resources: resources) == nil)
+                    do {
+                        _ = try checkedBackupResourcePlan(media: .image, live: false, resources: resources, subtypes: flags)
+                        preconditionFailure("An unrepresented resource must block the whole asset")
+                    } catch {
+                        precondition(error == .unrecognized(type: 16, format: UTType.data.identifier, media: .image,
+                                                          subtypes: flags, inventory: resources.map(\.type.rawValue)))
+                        precondition(error.reason.contains(UTType.data.identifier) && error.reason.contains("1 + 5 + 7 + 16"))
+                        reasons.insert(error.reason)
+                    }
+                }
+            }
+        }
+    }
+    precondition(accepted == 48 && reasons.count == 2)
+    guard let unknown = PHAssetResourceType(rawValue: 17) else { preconditionFailure() }
+    let invalid: [[Resource]] = [
+        [originals[0], envelope], [originals[0], originals[1], envelope], [originals[0], originals[2], envelope],
+        [originals[1], originals[2], envelope], originals + [envelope, envelope], originals + [(unknown, envelope.content)],
+        originals + [envelope, (.audio, .audio)], originals + [envelope, originals[2]]
+    ]
+    for resources in invalid {
+        precondition(backupResourcePlan(media: .image, live: false, resources: resources) == nil)
+        precondition(resourcePlan(media: .image, live: false, resources: resources) == nil)
+    }
+    precondition(backupResourcePlan(media: .video, live: false, resources: [(.video, .movie), envelope]) == nil)
+    precondition(backupResourcePlan(media: .image, live: true, resources: originals + [(.pairedVideo, .movie), envelope]) == nil)
+    print("Adjustment envelope: 48 four-part plans, 12 controls, 48 wrong formats and 10 invalid sets passed")
+}
 let rawPlusJpg = backupResourcePlan(media:.image,live:false,resources:plain + [(.alternatePhoto,.rawImage)])
 precondition(rawPlusJpg?.cleanupAllowed == false && rawPlusJpg?.entries.map(\.role) == ["photo","raw-photo"])
 let pureRaw = backupResourcePlan(media:.image,live:false,resources:[(.photo,.rawImage)])
@@ -60,3 +117,12 @@ let transferPair = "lumina://transfer?endpoint=https%3A%2F%2Fnas.test&token=\(ga
 precondition(parsePairingString(transferPair)?.gallery == galleryLink)
 precondition(parsePairingString("{\"endpoint\":\"https://nas.test\",\"token\":\"\(galleryToken)\",\"gallery\":\"\(galleryLink)\"}")?.gallery == galleryLink)
 print("2 gallery pairing checks passed")
+var receiver = ReceiverDraft(primary: "https://old.test", token: "old", web: "https://old.test/gallery",
+                             alternate: "https://old.local")
+receiver = parsePairingString(transferPair)!.receiverDraft
+precondition(receiver.primary == "https://nas.test" && receiver.token == galleryToken && receiver.web == galleryLink)
+precondition(TransferRules.preferredEndpoints(primary: receiver.primary, alternate: receiver.alternate) == ["https://nas.test"])
+receiver.alternate = "https://nas.local"
+receiver = parsedJson!.receiverDraft
+precondition(receiver.primary == "https://nas.home" && receiver.alternate.isEmpty && receiver.web.isEmpty)
+print("URL and JSON pairing replace the old receiver without probing its secondary address")

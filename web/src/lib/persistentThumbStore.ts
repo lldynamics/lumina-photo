@@ -1,3 +1,4 @@
+import { debugFallback } from './debug';
 import { getAdaptiveClientBudgets } from './timelineScheduler';
 
 export interface PersistedThumbRecord {
@@ -162,6 +163,7 @@ export function createIndexedDbThumbStore(opts?: {
       });
     } catch {
       // ignore pruning errors
+      debugFallback('persistentThumbStore.prune');
     } finally {
       pruning = false;
     }
@@ -177,23 +179,55 @@ export function createIndexedDbThumbStore(opts?: {
     }
   };
 
+  const pendingTouch = new Map<string, { db: IDBDatabase; scopeKey: string; accessedAt: number }>();
+  let touchScheduled = false;
+
+  const flushPendingTouches = () => {
+    touchScheduled = false;
+    if (pendingTouch.size === 0) return;
+    const batch = Array.from(pendingTouch.entries());
+    pendingTouch.clear();
+    const byDb = new Map<IDBDatabase, Array<{ storageKey: string; scopeKey: string; accessedAt: number }>>();
+    for (const [storageKey, info] of batch) {
+      let list = byDb.get(info.db);
+      if (!list) {
+        list = [];
+        byDb.set(info.db, list);
+      }
+      list.push({ storageKey, scopeKey: info.scopeKey, accessedAt: info.accessedAt });
+    }
+    for (const [db, items] of byDb) {
+      try {
+        const tx = db.transaction(META_STORE_NAME, 'readwrite');
+        const metaStore = tx.objectStore(META_STORE_NAME);
+        for (const h of items) {
+          const req = metaStore.get(h.storageKey);
+          req.onsuccess = () => {
+            const row = req.result as StoredThumbMetaRow | undefined;
+            if (row?.scopeKey === h.scopeKey) metaStore.put({ ...row, accessedAt: h.accessedAt });
+          };
+        }
+      } catch { /* best-effort LRU touch */ debugFallback('persistentThumbStore.touch'); }
+    }
+  };
+
   const touchMetaKeys = (db: IDBDatabase, scopeKey: string, hits: Array<{ storageKey: string; byteLength: number }>) => {
     const now = Date.now();
     const stale = hits.filter((h) => now - (lastTouchByKey.get(h.storageKey) ?? 0) >= LRU_TOUCH_INTERVAL_MS);
     if (stale.length === 0) return;
-    for (const h of stale) lastTouchByKey.set(h.storageKey, now);
+    for (const h of stale) {
+      lastTouchByKey.set(h.storageKey, now);
+      pendingTouch.set(h.storageKey, { db, scopeKey, accessedAt: now });
+    }
     if (lastTouchByKey.size > maxEntries * 2) lastTouchByKey.clear();
-    try {
-      const tx = db.transaction(META_STORE_NAME, 'readwrite');
-      const metaStore = tx.objectStore(META_STORE_NAME);
-      for (const h of stale) {
-        const req = metaStore.get(h.storageKey);
-        req.onsuccess = () => {
-          const row = req.result as StoredThumbMetaRow | undefined;
-          if (row?.scopeKey === scopeKey) metaStore.put({ ...row, accessedAt: now });
-        };
-      }
-    } catch { /* best-effort LRU touch */ }
+    if (touchScheduled) return;
+    touchScheduled = true;
+    const win = typeof window !== 'undefined' ? (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }) : undefined;
+    if (typeof win?.requestIdleCallback === 'function') {
+      win.requestIdleCallback(flushPendingTouches, { timeout: 2000 });
+    } else {
+      setTimeout(flushPendingTouches, 120);
+    }
   };
 
   let activeClear: Promise<void> | null = null;
@@ -318,6 +352,7 @@ export function createIndexedDbThumbStore(opts?: {
         }
       } catch {
         // ignore quota or storage errors
+        debugFallback('persistentThumbStore.put');
       }
     },
 
@@ -340,6 +375,7 @@ export function createIndexedDbThumbStore(opts?: {
         });
       } catch {
         // ignore delete errors
+        debugFallback('persistentThumbStore.delete');
       }
     },
 
@@ -367,6 +403,7 @@ export function createIndexedDbThumbStore(opts?: {
             writesSincePrune = 0;
           } catch {
             // ignore clear errors
+            debugFallback('persistentThumbStore.clear');
           }
           if (clearEpoch === targetEpoch) break;
         }

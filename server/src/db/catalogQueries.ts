@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -10,8 +11,14 @@ import { toNumber, withTransaction } from './connection.js';
 import { buildScopedMediaFilter, buildWhereClause, isSmartAlbumFilterVisible, mapMediaRow, parseStoredMediaFilter } from './queryFilters.js';
 
 const smartAlbumsCacheMap = new WeakMap<DatabaseSync, Map<string, { revKey: string; items: SmartAlbum[] }>>();
+const readAlbumTreeCache = catalogSummaryCache<AlbumNode[]>(['albums', 'media', 'privacy'], 16);
+const readTagsCache = catalogSummaryCache<TagItem[]>(['tags', 'media', 'privacy'], 16);
 const optStr = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : toNumber(v));
+
+function cloneAlbumNodes(nodes: AlbumNode[]): AlbumNode[] {
+  return nodes.map((n) => ({ ...n, children: cloneAlbumNodes(n.children) }));
+}
 
 export function getSmartAlbumsWithCounts(
   db: DatabaseSync,
@@ -99,7 +106,7 @@ export function resolveEditOriginal(db: DatabaseSync, mediaId: number, root: str
           sourceFolderPath: stored ? sourceFolder : null,
         };
       }
-    } catch { /* Detached or moved library. */ }
+    } catch { /* Detached or moved library. */ debugFallback('catalogQueries.resolveEditOriginal'); }
   }
   return null;
 }
@@ -217,7 +224,9 @@ export function getLibraries(db: DatabaseSync, unlockedKeys?: ReadonlySet<string
     missingCount: toNumber(r.missing_count),
     originalCount: toNumber(r.original_count),
     isOnline: rootAvailable(String(r.root_path), r.root_identity),
-    isReadonly: toNumber(r.is_readonly) === 1,
+    // Older iOS builds require this wire key. The legacy database flag was
+    // always 1 and never enforced a write policy, even on writable volumes.
+    isReadonly: false,
     lastScanAt: optStr(r.last_scan_at),
     createdAt: String(r.created_at),
     itemCount: toNumber(r.item_count),
@@ -228,109 +237,122 @@ export function getLibraries(db: DatabaseSync, unlockedKeys?: ReadonlySet<string
 export function getAlbumTree(db: DatabaseSync, allowedLibraryIds?: number[] | null, unlockedKeys?: ReadonlySet<string>): AlbumNode[] {
   const mScope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
   const cmScope = buildScopedMediaFilter(db, 'cm', allowedLibraryIds, { kind: 'global', unlockedKeys });
-  const rows = db
-    .prepare(
-      `SELECT a.*, COUNT(m.id) - COUNT(CASE WHEN 1 ${mScope.andSql} THEN m.id END) AS hidden_count,
-              COUNT(CASE WHEN m.deleted_at IS NULL ${mScope.andSql} THEN m.id END) AS item_count,
-              COALESCE(
-                CASE WHEN a.cover_media_id IS NOT NULL
-                     AND EXISTS (SELECT 1 FROM media cm WHERE cm.id = a.cover_media_id AND cm.deleted_at IS NULL ${cmScope.andSql})
-                     THEN a.cover_media_id ELSE NULL END,
-                MAX(CASE WHEN m.deleted_at IS NULL ${mScope.andSql} THEN m.id END)
-              ) AS resolved_cover_id
-       FROM albums a LEFT JOIN album_media am ON am.album_id = a.id LEFT JOIN media m ON m.id = am.media_id
-       GROUP BY a.id ORDER BY a.sort_order ASC, a.name ASC, a.id ASC`,
-    )
-    .all(...mScope.params, ...mScope.params, ...cmScope.params, ...mScope.params) as Array<Record<string, unknown>>;
-
-  const nodeMap = new Map<number, AlbumNode>();
-  const totals = new Map<number, number>();
-  const roots: AlbumNode[] = [];
-  for (const r of rows) {
-    const id = toNumber(r.id);
-    nodeMap.set(id, {
-      id,
-      name: String(r.name),
-      description: optStr(r.description),
-      parentId: optNum(r.parent_id),
-      coverMediaId: optNum(r.resolved_cover_id),
-      sortOrder: toNumber(r.sort_order),
-      itemCount: toNumber(r.item_count),
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-      children: [],
-    });
-    totals.set(id, toNumber(r.hidden_count));
-  }
-
-  for (const node of nodeMap.values()) {
-    if (node.parentId !== null && nodeMap.has(node.parentId)) nodeMap.get(node.parentId)!.children.push(node);
-    else roots.push(node);
-  }
-
-  const distinctCounts = new Map<number, number>();
-  if (nodeMap.size > 0) {
-    const countRows = db
+  const scopeKey = JSON.stringify([mScope.andSql, mScope.params, cmScope.andSql, cmScope.params, mScope.hasScope]);
+  const cached = readAlbumTreeCache(db, scopeKey, () => {
+    const rows = db
       .prepare(
-        `WITH RECURSIVE subtree(root_id, id) AS (
-           SELECT id, id FROM albums
-           UNION
-           SELECT s.root_id, a.id FROM subtree s JOIN albums a ON a.parent_id = s.id
-         )
-         SELECT s.root_id AS id, COUNT(DISTINCT am.media_id) AS item_count
-         FROM subtree s
-         JOIN album_media am ON am.album_id = s.id
-         JOIN media m ON m.id = am.media_id
-         WHERE m.deleted_at IS NULL ${mScope.andSql}
-         GROUP BY s.root_id`,
+        `SELECT a.*, COUNT(m.id) - COUNT(CASE WHEN 1 ${mScope.andSql} THEN m.id END) AS hidden_count,
+                COUNT(CASE WHEN m.deleted_at IS NULL ${mScope.andSql} THEN m.id END) AS item_count,
+                COALESCE(
+                  CASE WHEN a.cover_media_id IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM media cm WHERE cm.id = a.cover_media_id AND cm.deleted_at IS NULL ${cmScope.andSql})
+                       THEN a.cover_media_id ELSE NULL END,
+                  MAX(CASE WHEN m.deleted_at IS NULL ${mScope.andSql} THEN m.id END)
+                ) AS resolved_cover_id
+         FROM albums a LEFT JOIN album_media am ON am.album_id = a.id LEFT JOIN media m ON m.id = am.media_id
+         GROUP BY a.id ORDER BY a.sort_order ASC, a.name ASC, a.id ASC`,
       )
-      .all(...mScope.params) as Array<{ id: number | bigint; item_count: number | bigint }>;
-    for (const r of countRows) distinctCounts.set(toNumber(r.id), toNumber(r.item_count));
-  }
+      .all(...mScope.params, ...mScope.params, ...cmScope.params, ...mScope.params) as Array<Record<string, unknown>>;
 
-  const aggregateCounts = (n: AlbumNode): void => {
-    for (const c of n.children) {
-      aggregateCounts(c);
-      n.coverMediaId ??= c.coverMediaId;
+    const nodeMap = new Map<number, AlbumNode>();
+    const totals = new Map<number, number>();
+    const roots: AlbumNode[] = [];
+    for (const r of rows) {
+      const id = toNumber(r.id);
+      nodeMap.set(id, {
+        id,
+        name: String(r.name),
+        description: optStr(r.description),
+        parentId: optNum(r.parent_id),
+        coverMediaId: optNum(r.resolved_cover_id),
+        sortOrder: toNumber(r.sort_order),
+        itemCount: toNumber(r.item_count),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+        children: [],
+      });
+      totals.set(id, toNumber(r.hidden_count));
     }
-    n.itemCount = distinctCounts.get(n.id) ?? 0;
-  };
-  for (const r of roots) aggregateCounts(r);
 
-  if (mScope.hasScope) {
-    const prune = (nodes: AlbumNode[]): number => {
-      let total = 0;
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        const all = (totals.get(nodes[i].id) ?? 0) + prune(nodes[i].children);
-        total += all;
-        if (all > 0 && nodes[i].itemCount === 0) nodes.splice(i, 1);
+    let hasHierarchy = false;
+    for (const node of nodeMap.values()) {
+      if (node.parentId !== null && nodeMap.has(node.parentId)) {
+        nodeMap.get(node.parentId)!.children.push(node);
+        hasHierarchy = true;
+      } else {
+        roots.push(node);
       }
-      return total;
-    };
-    prune(roots);
-  }
-  return roots;
+    }
+
+    if (hasHierarchy) {
+      const distinctCounts = new Map<number, number>();
+      const countRows = db
+        .prepare(
+          `WITH RECURSIVE subtree(root_id, id) AS (
+             SELECT id, id FROM albums
+             UNION
+             SELECT s.root_id, a.id FROM subtree s JOIN albums a ON a.parent_id = s.id
+           )
+           SELECT s.root_id AS id, COUNT(DISTINCT am.media_id) AS item_count
+           FROM subtree s
+           CROSS JOIN album_media am ON am.album_id = s.id
+           CROSS JOIN media m ON m.id = am.media_id
+           WHERE m.deleted_at IS NULL ${mScope.andSql}
+           GROUP BY s.root_id`,
+        )
+        .all(...mScope.params) as Array<{ id: number | bigint; item_count: number | bigint }>;
+      for (const r of countRows) distinctCounts.set(toNumber(r.id), toNumber(r.item_count));
+
+      const aggregateCounts = (n: AlbumNode): void => {
+        for (const c of n.children) {
+          aggregateCounts(c);
+          n.coverMediaId ??= c.coverMediaId;
+        }
+        n.itemCount = distinctCounts.get(n.id) ?? 0;
+      };
+      for (const r of roots) aggregateCounts(r);
+    }
+
+    if (mScope.hasScope) {
+      const prune = (nodes: AlbumNode[]): number => {
+        let total = 0;
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const all = (totals.get(nodes[i].id) ?? 0) + prune(nodes[i].children);
+          total += all;
+          if (all > 0 && nodes[i].itemCount === 0) nodes.splice(i, 1);
+        }
+        return total;
+      };
+      prune(roots);
+    }
+    return roots;
+  });
+  return cloneAlbumNodes(cached);
 }
 
 export function getTagsWithCounts(db: DatabaseSync, allowedLibraryIds?: number[] | null, unlockedKeys?: ReadonlySet<string>): TagItem[] {
   const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
-  const rows = db
-    .prepare(
-      `SELECT t.*, COUNT(m.id) - COUNT(CASE WHEN 1 ${scope.andSql} THEN m.id END) AS hidden_count, COUNT(CASE WHEN m.deleted_at IS NULL ${scope.andSql} THEN m.id END) AS item_count
-       FROM tags t LEFT JOIN media_tags mt ON mt.tag_id = t.id LEFT JOIN media m ON m.id = mt.media_id
-       GROUP BY t.id ORDER BY t.path ASC`,
-    )
-    .all(...scope.params, ...scope.params) as Array<Record<string, unknown>>;
+  const scopeKey = JSON.stringify([scope.andSql, scope.params, scope.hasScope]);
+  const cached = readTagsCache(db, scopeKey, () => {
+    const rows = db
+      .prepare(
+        `SELECT t.*, COUNT(m.id) - COUNT(CASE WHEN 1 ${scope.andSql} THEN m.id END) AS hidden_count, COUNT(CASE WHEN m.deleted_at IS NULL ${scope.andSql} THEN m.id END) AS item_count
+         FROM tags t LEFT JOIN media_tags mt ON mt.tag_id = t.id LEFT JOIN media m ON m.id = mt.media_id
+         GROUP BY t.id ORDER BY t.path ASC`,
+      )
+      .all(...scope.params, ...scope.params) as Array<Record<string, unknown>>;
 
-  return rows
-    .filter((r) => !scope.hasScope || toNumber(r.hidden_count) === 0 || toNumber(r.item_count) > 0)
-    .map((r) => ({
-      id: toNumber(r.id),
-      path: String(r.path),
-      color: optStr(r.color),
-      itemCount: toNumber(r.item_count),
-      createdAt: String(r.created_at),
-    }));
+    return rows
+      .filter((r) => !scope.hasScope || toNumber(r.hidden_count) === 0 || toNumber(r.item_count) > 0)
+      .map((r) => ({
+        id: toNumber(r.id),
+        path: String(r.path),
+        color: optStr(r.color),
+        itemCount: toNumber(r.item_count),
+        createdAt: String(r.created_at),
+      }));
+  });
+  return cached.map((item) => ({ ...item }));
 }
 
 export function recomputeOrganizedFlag(db: DatabaseSync, mediaIds: number[]): void {

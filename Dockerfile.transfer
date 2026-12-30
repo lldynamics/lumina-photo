@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    LUMINA_TRANSFER_HOST=0.0.0.0 \
+    LUMINA_TRANSFER_PORT=18370 \
+    LUMINA_TRANSFER_INBOX=/transfer-primary \
+    LUMINA_TRANSFER_BACKUP=/transfer-backup
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      tini \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY mobile/nas/server.mjs mobile/nas/devices.mjs mobile/nas/receipts.mjs ./nas/
+
+RUN mkdir -p /transfer-primary /transfer-backup /ingest-inbox \
+    && chown node:node /transfer-primary /transfer-backup /ingest-inbox \
+    && chmod 0700 /transfer-primary /transfer-backup
+
+USER node
+EXPOSE 18370
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.LUMINA_TRANSFER_PORT||18370)+'/v1/status?health=1',{headers:{authorization:'Bearer '+process.env.LUMINA_TRANSFER_TOKEN}}).then(async r=>{const s=await r.json();process.exit(r.ok&&s.backupMounted&&(!s.exportEnabled||s.targetBound)?0:1)}).catch(()=>process.exit(1))"]
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "nas/server.mjs"]

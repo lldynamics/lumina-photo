@@ -1,6 +1,7 @@
 import React from 'react';
 import { X } from 'lucide-react';
 import { useModalFocus } from '../../hooks/useModalFocus';
+import { useSheetDrag } from '../../hooks/useSheetDrag';
 
 // Settings renders one embedded panel at a time and owns its close controls.
 export const EmbeddedCloseContext = React.createContext<((busy: boolean) => void) | null>(null);
@@ -51,6 +52,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     return () => setParentBusy(false);
   }, [open, embedded, disableClose, setParentBusy]);
   const modalRef = useModalFocus(open && !embedded, disableClose ? () => {} : onEscape);
+  const sheetDrag = useSheetDrag(open && !embedded && !disableClose, onClose);
 
   if (!open) return null;
   if (embedded) return <>{children}</>;
@@ -62,19 +64,27 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       aria-modal="true"
       aria-label={ariaLabel}
       tabIndex={-1}
-      className={`fixed inset-0 safe-dialog ${backdropClass} flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs`}
+      style={sheetDrag.offset > 0 ? { backgroundColor: `rgba(0, 0, 0, ${(0.55 * (1 - sheetDrag.progress * 0.65)).toFixed(3)})` } : undefined}
+      className={`lumina-fade-in fixed inset-0 safe-dialog ${backdropClass} flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm`}
     >
       <div
-        className={`w-full ${maxWidthClass} ${maxHeightClass} flex flex-col rounded-t-2xl sm:rounded-2xl bg-white dark:bg-zinc-900 border-t sm:border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 ${cardClassName}`}
+        style={sheetDrag.offset > 0 ? { transform: `translateY(${sheetDrag.offset}px)`, transition: 'none' } : undefined}
+        className={`lumina-modal-in w-full ${maxWidthClass} ${maxHeightClass} flex flex-col rounded-t-3xl sm:rounded-2xl bg-[var(--lumina-surface)] border-t sm:border border-[var(--lumina-border)] shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 transition-transform duration-150 ${cardClassName}`}
       >
+        {!disableClose && (
+          <div {...sheetDrag.handlers} className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0 touch-none cursor-grab">
+            <span aria-hidden="true" className="w-10 h-1 rounded-full bg-zinc-300 dark:bg-zinc-600" />
+          </div>
+        )}
         <div
-          className={`flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 shrink-0 ${headerClassName}`}
+          {...(disableClose ? {} : sheetDrag.handlers)}
+          className={`flex items-center justify-between border-b border-[var(--lumina-border)] shrink-0 ${headerClassName}`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             {icon}
             <div className="min-w-0">
               <h2 className="text-base font-semibold truncate">{title}</h2>
-              {subtitle && <p className="text-xs text-zinc-500">{subtitle}</p>}
+              {subtitle && <p className="text-xs text-zinc-500 dark:text-zinc-400">{subtitle}</p>}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -84,7 +94,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
               disabled={disableClose}
               onClick={onClose}
               aria-label="关闭窗口"
-              className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+              className="size-11 sm:size-8 grid place-items-center rounded-xl hover:bg-[var(--lumina-surface-muted)] disabled:opacity-40 transition-colors"
             >
               <X className="w-4 h-4" />
             </button>

@@ -42,3 +42,26 @@ export function reusableRuntimeUrl(info, publicOrigin) {
   }
   return legacyLocalUrl;
 }
+
+/** @param {unknown} raw */
+export function validateTransferEndpoint(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f\\?#]/.test(raw) || !/^https:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'https:' ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return trimmed.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}

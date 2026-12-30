@@ -62,7 +62,7 @@ export function HistoricalDateSection({ item, readOnly, saving, onSave }: {
   return <section className="space-y-2 text-xs [color-scheme:dark]">
     <div className="flex items-center justify-between">
       <h3 className="text-zinc-400 font-medium">老照片年代</h3>
-      {!readOnly && !draft && <button type="button" className="text-blue-300"
+      {!readOnly && !draft && <button type="button" className="text-teal-300 hover:text-teal-200"
         onClick={() => { setError(''); setDraft(historicalDateDraft(item)); }}>{item.estimatedDate ? '编辑年代' : '标注年代'}</button>}
     </div>
     {item.estimatedDate && <p className="font-medium">{describePeriod(item.estimatedDate)}</p>}
@@ -82,7 +82,7 @@ export function HistoricalDateSection({ item, readOnly, saving, onSave }: {
     }}>
       <HistoricalDateFields draft={draft} onChange={setDraft} />
       {error && <p role="alert" className="text-rose-300">{error}</p>}
-      <button className="rounded-lg bg-blue-600 px-3 py-1.5 text-white" disabled={saving}>保存年代</button>
+      <button className="rounded-lg bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] px-3 py-1.5 text-white transition-colors" disabled={saving}>保存年代</button>
       <button type="button" className="ml-3" disabled={saving} onClick={() => setDraft(null)}>取消</button>
     </form>}
   </section>;

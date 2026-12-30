@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -80,7 +81,7 @@ export class TesseractOcrEngine implements OcrEngine {
         fs.copyFileSync(src, tmpDest);
         fs.renameSync(tmpDest, dest);
       } catch (err) {
-        try { fs.unlinkSync(tmpDest); } catch { /* ignore */ }
+        try { fs.unlinkSync(tmpDest); } catch { debugFallback('ocrEngine.discardLanguageData'); }
         throw err;
       }
     }
@@ -134,7 +135,7 @@ export class TesseractOcrEngine implements OcrEngine {
         if (this.worker === worker) {
           this.worker = null;
           await Promise.race([
-            worker.terminate().catch(() => undefined),
+            worker.terminate().catch(() => debugFallback('ocrEngine.resetWorker')),
             new Promise<void>((resolve) => {
               const t = setTimeout(resolve, 2000);
               t.unref();
@@ -156,7 +157,7 @@ export class TesseractOcrEngine implements OcrEngine {
     const task = this.queue.then(async () => {
       const worker = this.worker;
       this.worker = null;
-      if (worker) await worker.terminate().catch(() => undefined);
+      if (worker) await worker.terminate().catch(() => debugFallback('ocrEngine.terminateWorker'));
     });
     this.queue = task.catch(() => undefined);
     return task;

@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -259,7 +260,7 @@ export async function cleanIngestDirectories(
           await source.withDirectory(nestedRel, nestedPinned => cleanRetainedDir(nestedPinned, nestedRel, depth + 1));
           const cur = await fsPromises.lstat(file, { bigint: true }).catch(() => null);
           if (cur?.isDirectory() && sameImportObject(cur, expected)) {
-            await fsPromises.rmdir(file).catch(() => {});
+            await fsPromises.rmdir(file).catch(() => debugFallback('sourceCleanup.removeDirectory'));
           }
         } catch (err) {
           if (isDiskFull(err) || signal?.aborted) throw err;
@@ -326,7 +327,7 @@ export async function cleanIngestDirectories(
           await source.withDirectory(child, pinned => cleanRetainedDir(pinned, child, depth + 1));
           const cur = await fsPromises.lstat(name, { bigint: true }).catch(() => null);
           if (cur?.isDirectory() && sameImportObject(cur, expected)) {
-            await fsPromises.rmdir(name).catch(() => {});
+            await fsPromises.rmdir(name).catch(() => debugFallback('sourceCleanup.removeDirectory'));
           }
         } catch (err) {
           if (isDiskFull(err) || signal?.aborted) throw err;
@@ -345,6 +346,7 @@ export async function cleanIngestDirectories(
               stats.removedEmptyDirCount++;
             } catch {
               // Ignore non-empty or concurrently modified directories.
+              debugFallback('sourceCleanup.pruneDirectory');
             }
           }
         }
@@ -501,7 +503,7 @@ async function openValidatedSource(
     }
     return { source, owned: !opts.source };
   } catch (err) {
-    if (!opts.source) await source.close().catch(() => {});
+    if (!opts.source) await source.close().catch(() => debugFallback('sourceCleanup.closeSource'));
     throw err;
   }
 }
@@ -617,7 +619,7 @@ export async function inspectSafeSourceCleanup(
       errors,
     };
   } finally {
-    if (owned) await source.close().catch(() => {});
+    if (owned) await source.close().catch(() => debugFallback('sourceCleanup.closeSource'));
   }
 }
 
@@ -790,6 +792,6 @@ export async function executeSafeSourceCleanup(
       trashedFingerprints,
     };
   } finally {
-    if (owned) await source.close().catch(() => {});
+    if (owned) await source.close().catch(() => debugFallback('sourceCleanup.closeSource'));
   }
 }

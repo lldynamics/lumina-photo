@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { cacheStamp, isVerified, MODEL_ID, prepareModel } from './siglipFiles.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -108,7 +109,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
           try {
             const st = fs.statSync(full);
             sizeBytes += st.size;
-          } catch { /* ignore transient file races */ }
+          } catch { /* ignore transient file races */ debugFallback('clipEngine.searchModel'); }
         }
       }
     };
@@ -237,7 +238,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
       } catch (error) {
         // Either half can finish after its companion has failed. Release
         // late native sessions without awaiting a stuck companion.
-        for (const part of [prepared, weights]) void part.then(value => value?.dispose?.()).catch(() => {});
+        for (const part of [prepared, weights]) void part.then(value => value?.dispose?.()).catch(() => debugFallback('clipEngine.releaseWeights'));
         throw error;
       }
     })();
@@ -262,7 +263,7 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     } finally {
       const tensors = new Set([...Object.values(inputs ?? {}), ...Object.values(output ?? {})]);
       for (const tensor of tensors) {
-        try { (tensor as {dispose?: () => void} | null)?.dispose?.(); } catch { /* release the remaining tensors */ }
+        try { (tensor as {dispose?: () => void} | null)?.dispose?.(); } catch { /* release the remaining tensors */ debugFallback('clipEngine.releaseTensor'); }
       }
     }
   }

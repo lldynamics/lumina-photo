@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs, { constants, type BigIntStats } from 'node:fs';
 import { fileIdentity, syncDirectory } from './hash.js';
 import { atomicFileOps } from './atomicFile.js';
@@ -77,8 +78,8 @@ class WindowsLocks {
   private forceKill() {
     this.stopped = true;
     this.pending.splice(0).forEach(resolve => resolve(false));
-    try { this.helper.stdin?.destroy(); } catch { /* ignore */ }
-    try { if (this.helper.exitCode === null && this.helper.signalCode === null && !this.helper.killed) this.helper.kill('SIGKILL'); } catch { /* ignore */ }
+    try { this.helper.stdin?.destroy(); } catch { debugFallback('importSource.destroyPipe'); }
+    try { if (this.helper.exitCode === null && this.helper.signalCode === null && !this.helper.killed) this.helper.kill('SIGKILL'); } catch { debugFallback('importSource.terminateHelper'); }
   }
   constructor() {
     createInterface({ input: this.helper.stdout }).on('line', line => this.pending.shift()?.(line === 'ok'));
@@ -118,8 +119,8 @@ class WindowsLocks {
   }
   async close() {
     if (this.stopped) return;
-    const done = once(this.helper, 'close').catch(() => {});
-    try { this.helper.stdin.end(); } catch { /* ignore */ }
+    const done = once(this.helper, 'close').catch(() => debugFallback('importSource.waitForHelper'));
+    try { this.helper.stdin.end(); } catch { debugFallback('importSource.closeHelper'); }
     let timer: ReturnType<typeof setTimeout> | null = null;
     await Promise.race([
       done,
@@ -233,7 +234,7 @@ export class ImportSource {
         return { directory, stage: { path: directory, identity: await lstat(directory, { bigint: true }), close } };
       } catch (error) {
         await close();
-        await rmdir(directory).catch(() => {});
+        await rmdir(directory).catch(() => debugFallback('importSource.removeStage'));
         throw error;
       }
     }
@@ -246,7 +247,7 @@ export class ImportSource {
       return { directory, stage: await this.pin(directory, st) };
     } catch (error) {
       const current = await lstat(directory, { bigint: true }).catch(() => null);
-      if (current?.isDirectory() && sameImportObject(current, st)) await rmdir(directory).catch(() => {});
+      if (current?.isDirectory() && sameImportObject(current, st)) await rmdir(directory).catch(() => debugFallback('importSource.removeStage'));
       throw error;
     }
   }
@@ -274,7 +275,7 @@ export class ImportSource {
         }
         if (!sameImportObject(pins[pins.length - 1].identity, this.directories.get('')!)) throw changed();
         this.rootPins = pins;
-      } catch (error) { await closePinsBestEffort(pins).catch(() => {}); throw error; }
+      } catch (error) { await closePinsBestEffort(pins).catch(() => debugFallback('importSource.closePins')); throw error; }
     }
     return this.rootPins[this.rootPins.length - 1];
   }
@@ -304,7 +305,7 @@ export class ImportSource {
         },
         close: async () => { await closePinsBestEffort(pins.splice(0)); },
       };
-    } catch (error) { await closePinsBestEffort(pins).catch(() => {}); throw error; }
+    } catch (error) { await closePinsBestEffort(pins).catch(() => debugFallback('importSource.closePins')); throw error; }
   }
 
   async withDirectory<T>(relative: string, run: (pinned: string) => Promise<T>): Promise<T> {
@@ -363,6 +364,6 @@ export async function captureImportEntry(
     await stage.close();
     // rmdir only removes an empty directory, even when a writer races cleanup.
     const current = await lstat(directory, { bigint: true }).catch(() => null);
-    if (current?.isDirectory() && sameImportObject(current, stage.identity)) await rmdir(directory).catch(() => {});
+    if (current?.isDirectory() && sameImportObject(current, stage.identity)) await rmdir(directory).catch(() => debugFallback('importSource.removeStage'));
   }
 }

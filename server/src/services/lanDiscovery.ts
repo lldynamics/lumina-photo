@@ -1,3 +1,4 @@
+import { debugFallback } from './logger.js';
 import { browserAddressForListener } from './listenerAddress.mjs';
 import os from 'node:os';
 import { X509Certificate } from 'node:crypto';
@@ -93,8 +94,8 @@ export class LanDiscoveryService {
     this.service = null;
     this.bonjour = null;
     this.mdnsStarted = false;
-    try { service?.stop?.(); } catch { /* already closed */ }
-    try { bonjour?.destroy(); } catch { /* already closed */ }
+    try { service?.stop?.(); } catch { /* already closed */ debugFallback('lanDiscovery.stopService'); }
+    try { bonjour?.destroy(); } catch { /* already closed */ debugFallback('lanDiscovery.closeDiscovery'); }
   }
 
   async getNetworkInfo(

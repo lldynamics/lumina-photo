@@ -82,11 +82,11 @@ export const TrashView: React.FC<{
               </div>
               {trashCount > 0 && canEdit && (
                 <div className="flex items-center gap-2">
-                  <button type="button" disabled={act.busy} onClick={() => void act.run(onRestoreAll, '恢复回收站失败')} className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5">
+                  <button type="button" disabled={act.busy} onClick={() => void act.run(onRestoreAll, '恢复回收站失败')} className="min-h-10 sm:min-h-8 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-700 flex items-center gap-1.5 transition-colors">
                     <RotateCcw className="w-3.5 h-3.5" />全部恢复
                   </button>
                   {isAdmin && (
-                    <button type="button" disabled={act.busy} onClick={() => onSetPurgeTarget('all_trashed')} className="px-3 py-1.5 rounded-xl text-xs font-medium bg-red-600 text-white hover:bg-red-700 flex items-center gap-1.5 shadow-xs">
+                    <button type="button" disabled={act.busy} onClick={() => onSetPurgeTarget('all_trashed')} className="min-h-10 sm:min-h-8 px-3 py-1.5 rounded-xl text-xs font-medium bg-red-600 text-white hover:bg-red-700 flex items-center gap-1.5 shadow-xs transition-colors">
                       <Trash2 className="w-3.5 h-3.5" />清空回收站
                     </button>
                   )}

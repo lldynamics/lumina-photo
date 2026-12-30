@@ -75,7 +75,7 @@ export const TimelineScrubberOverlays: React.FC<{
         <div
           ref={railRef}
           data-timeline-scrubber="desktop"
-          className="hidden sm:flex w-11 shrink-0 relative flex-col justify-between py-4 select-none touch-none cursor-ns-resize border-l border-zinc-200/50 dark:border-zinc-800/50 bg-white/50 dark:bg-[#0f1115]/50"
+          className="hidden sm:flex w-11 shrink-0 relative flex-col justify-between py-4 select-none touch-none cursor-ns-resize border-l border-[var(--lumina-border)] bg-[var(--lumina-bg)]/60 backdrop-blur-xs"
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             scrubberActiveRef.current = true;
@@ -99,8 +99,8 @@ export const TimelineScrubberOverlays: React.FC<{
         >
           <div
             data-scrubber-thumb="true"
-            className={`absolute left-0.5 w-1.5 h-5 rounded-full transition-colors pointer-events-none ${
-              scrubberActive ? 'bg-blue-600 shadow-sm shadow-blue-500/40 scale-y-110' : 'bg-blue-500/80 dark:bg-blue-400/80'
+            className={`absolute left-0.5 w-1.5 h-5 rounded-full transition-[background-color,transform] duration-150 pointer-events-none ${
+              scrubberActive ? 'bg-[var(--lumina-accent)] shadow-sm shadow-teal-500/40 scale-y-125' : 'bg-[var(--lumina-accent)]/80'
             }`}
             style={{ top: `calc(${2 + scrollFraction * 94}% - 10px)` }}
           />
@@ -125,7 +125,7 @@ export const TimelineScrubberOverlays: React.FC<{
           {activeBubble && (
             <div
               data-scrubber-bubble="true"
-              className="absolute right-13 z-40 px-3 py-1.5 rounded-xl bg-zinc-900/95 text-white dark:bg-zinc-100/95 dark:text-zinc-900 shadow-lg text-xs font-medium whitespace-nowrap pointer-events-none -translate-y-1/2"
+              className="absolute right-13 z-40 px-3 py-1.5 rounded-xl bg-zinc-900/92 text-white dark:bg-zinc-100/95 dark:text-zinc-900 backdrop-blur-md shadow-xl text-xs font-medium whitespace-nowrap pointer-events-none -translate-y-1/2"
               style={{ top: `${activeBubble.y}px` }}
             >
               {formatMonthLabel(activeBubble.bucket)} · {activeBubble.count} 项
@@ -160,12 +160,14 @@ export const TimelineScrubberOverlays: React.FC<{
             onPointerUp={endScrub}
             onPointerCancel={endScrub}
             onLostPointerCapture={endScrub}
-            className={`absolute right-0 w-7 h-11 rounded-l-xl border border-r-0 border-zinc-200/90 dark:border-zinc-700/90 bg-white/92 dark:bg-zinc-900/92 backdrop-blur-md shadow-lg flex items-center justify-center text-zinc-600 dark:text-zinc-300 touch-none transition-opacity duration-200 -translate-y-1/2 ${
+            className={`absolute right-1 w-11 h-11 flex items-center justify-end touch-none transition-opacity duration-200 -translate-y-1/2 ${
               scrubberActive || mobileThumbVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
             }`}
             style={{ top: `${Math.min(94, Math.max(6, scrollFraction * 100))}%` }}
           >
-            <ChevronsUpDown className="w-3.5 h-3.5" />
+            <span className="w-7 h-10 rounded-full border border-[var(--lumina-border)] bg-[var(--lumina-surface)]/92 backdrop-blur-md shadow-lg flex items-center justify-center text-zinc-600 dark:text-zinc-300">
+              <ChevronsUpDown className="w-3.5 h-3.5" />
+            </span>
           </div>
 
           {scrubberActive && scrubberLabel && (
@@ -185,7 +187,7 @@ export const TimelineScrubberOverlays: React.FC<{
           role="tablist"
           aria-label="时间轴分组粒度"
           data-timeline-granularity-bar="true"
-          className="absolute bottom-3 md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-lg"
+          className="absolute bottom-3 md:bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-0.5 p-1 rounded-full bg-[var(--lumina-surface)]/90 backdrop-blur-xl border border-[var(--lumina-border)] shadow-lg"
         >
           {GRANULARITIES.map((opt) => {
             const active = activeGranularity === opt.id;
@@ -196,10 +198,10 @@ export const TimelineScrubberOverlays: React.FC<{
                 role="tab"
                 aria-selected={active}
                 onClick={() => onSwitchGranularity(opt.id)}
-                className={`px-3.5 py-1 rounded-full text-xs font-medium transition-all ${
+                className={`px-3.5 min-h-9 sm:min-h-7 py-1 rounded-full text-xs font-medium transition-all ${
                   active
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    ? 'bg-[var(--lumina-accent)] text-white shadow-xs'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-[var(--lumina-surface-muted)]'
                 }`}
               >
                 {opt.label}

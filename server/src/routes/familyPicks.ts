@@ -80,7 +80,7 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
 
   // Virtual albums are recomputed from currently visible members of the
   // parent album. No copies, changes to membership or calendar writes.
-  app.get<{Params:Params}>('/api/family/:id/years', async (req,reply) => {
+  app.get<{Params:Params}>('/api/family/:id/years', { config: { minRole: 'viewer' } }, async (req,reply) => {
     const album = Number(req.params.id);
     member(req,album);
     const allowed = visibleItems(req,album);
@@ -99,7 +99,7 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
     return reply.header('Cache-Control','private, no-store').send({years});
   });
 
-  app.get<{Params:Params}>('/api/family/:id/picks', async (req,reply) => {
+  app.get<{Params:Params}>('/api/family/:id/picks', { config: { minRole: 'viewer' } }, async (req,reply) => {
     reply.header('Cache-Control','private, no-store');
     const album = Number(req.params.id);
     const user = member(req,album);
@@ -140,7 +140,7 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
     return {poll:poll ?? null,now:Date.now(),owner:user.owner,edit:user.edit,participants:voters.size,items,projects,restricted,rebuild};
   });
 
-  app.post<{Params:Params;Body:{closes:number;previous:number}}>('/api/family/:id/picks/deadline', async (req,reply) => {
+  app.post<{Params:Params;Body:{closes:number;previous:number}}>('/api/family/:id/picks/deadline', { config: { minRole: 'member' } }, async (req,reply) => {
     const album = Number(req.params.id);
     if (!member(req,album).owner) return reply.code(403).send({error:'仅创建者可设置截止时间'});
     const {closes,previous} = req.body ?? {};
@@ -157,7 +157,7 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
     return {ok:true};
   });
 
-  app.post<{Params:Params;Body:{poll:number;mediaId:number;selected:boolean}}>('/api/family/:id/picks/vote', async (req,reply) => {
+  app.post<{Params:Params;Body:{poll:number;mediaId:number;selected:boolean}}>('/api/family/:id/picks/vote', { config: { minRole: 'member' } }, async (req,reply) => {
     const album = Number(req.params.id);
     const user = member(req,album);
     if (!user.edit) return reply.code(403).send({error:'仅可添加成员能投票'});
@@ -177,7 +177,7 @@ export function registerFamilyPicks(app: FastifyInstance, db: DatabaseSync, acce
     return {ok:true};
   });
 
-  app.post<{Params:Params;Body:Cut}>('/api/family/:id/picks/project', async (req,reply) => {
+  app.post<{Params:Params;Body:Cut}>('/api/family/:id/picks/project', { config: { minRole: 'member' } }, async (req,reply) => {
     const album = Number(req.params.id);
     const actor = member(req,album);
     if (!actor.edit) return reply.code(403).send({error:'没有共同制作权限'});

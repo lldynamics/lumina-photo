@@ -39,12 +39,12 @@ private final class ShareStageModel {
         total = providers.count
         guard total > 0 else {
             phase = .failed
-            errorMessage = "未检测到可暂存的照片或视频。"
+            errorMessage = String(localized: "未检测到可暂存的照片或视频。")
             return
         }
         guard let inbox = TransferSnapshot.inbox else {
             phase = .failed
-            errorMessage = "请检查共享容器（App Group）配置。"
+            errorMessage = String(localized: "请检查共享容器（App Group）配置。")
             return
         }
         phase = .staging
@@ -97,7 +97,7 @@ private final class ShareStageModel {
         }
         phase = imported > 0 ? .finished : .failed
         if imported == 0 && errorMessage == nil {
-            errorMessage = "未能暂存所选项目，请确认格式受支持后重试。"
+            errorMessage = String(localized: "未能暂存所选项目，请确认格式受支持后重试。")
         }
     }
 
@@ -110,7 +110,8 @@ private final class ShareStageModel {
         inbox: URL,
         captureThumb: Bool
     ) async -> StagedPreviewItem? {
-        let remaining = Int64(8) * 1024 * 1024 * 1024 - totalBytes
+        let existingBytes = Self.existingInboxBytes(inbox)
+        let remaining = max(Int64(0), Int64(8) * 1024 * 1024 * 1024 - existingBytes - totalBytes)
         let typeID = type.identifier
         let preferredExt = type.preferredFilenameExtension
         let cancellation = Progress(totalUnitCount: 1)
@@ -123,7 +124,7 @@ private final class ShareStageModel {
                 let id = UUID().uuidString
                 var staging = inbox.appending(path: "." + id)
                 do {
-                    try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.complete])
+                    try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
                     var flags = URLResourceValues()
                     flags.isExcludedFromBackup = true
                     try staging.setResourceValues(flags)
@@ -132,26 +133,30 @@ private final class ShareStageModel {
                     guard info.isRegularFile == true, info.isSymbolicLink != true,
                           let bytes = info.fileSize, bytes > 0, Int64(bytes) <= remaining,
                           let capacity = free.volumeAvailableCapacityForImportantUsage,
-                          Int64(bytes) <= capacity - 64 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+                          Int64(bytes) <= capacity - 256 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
                     let invalid = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\"))
                     var name = source.lastPathComponent.components(separatedBy: invalid).joined(separator: "_")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if name.isEmpty || name.hasPrefix(".") || name.utf8.count > 230 {
                         name = id + "." + (preferredExt ?? "bin")
                     }
-                    if !name.hasPrefix(id + "."), source.pathExtension.isEmpty, let ext = preferredExt { name += "." + ext }
+                    let existingType = UTType(filenameExtension: (name as NSString).pathExtension)
+                    if existingType?.conforms(to: isVideo ? .movie : .image) != true, let ext = preferredExt {
+                        name += "." + ext
+                    }
                     guard let content = UTType(filenameExtension: (name as NSString).pathExtension),
                           content.conforms(to: isVideo ? .movie : .image) else { throw CocoaError(.fileReadCorruptFile) }
                     let stagedFile = staging.appending(component: name)
                     try fm.copyItem(at: source, to: stagedFile)
-                    try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagedFile.path)
+                    try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: stagedFile.path)
                     let size = Int64((try? stagedFile.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                     guard size == Int64(bytes), size <= remaining else { throw CocoaError(.fileReadCorruptFile) }
                     let finalDir = inbox.appending(path: id)
                     guard !cancellation.isCancelled, size == Int64(bytes) else { throw CancellationError() }
                     try fm.moveItem(at: staging, to: finalDir)
                     let finalFile = finalDir.appending(component: name)
-                    let thumb: UIImage? = captureThumb && bytes <= 64 * 1024 * 1024 ? Self.makeThumbnail(url: finalFile, isVideo: isVideo) : nil
+                    let thumbLimit = isVideo ? 24 * 1024 * 1024 : 48 * 1024 * 1024
+                    let thumb: UIImage? = captureThumb && bytes <= thumbLimit ? Self.makeThumbnail(url: finalFile, isVideo: isVideo) : nil
                     continuation.resume(returning: StagedPreviewItem(
                         id: id, name: name, isVideo: isVideo, bytes: size, thumbnail: thumb
                     ))
@@ -162,6 +167,22 @@ private final class ShareStageModel {
             }
             cancellation.addChild(load, withPendingUnitCount: 1)
         }
+    }
+
+    private nonisolated static func existingInboxBytes(_ inbox: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: inbox,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsPackageDescendants]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
     }
 
     private nonisolated static func makeThumbnail(url: URL, isVideo: Bool) -> UIImage? {
@@ -179,7 +200,9 @@ private final class ShareStageModel {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 140
+            kCGImageSourceThumbnailMaxPixelSize: 140,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: true
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
@@ -381,19 +404,19 @@ private struct ShareStageView: View {
 
     private var statusTitle: String {
         switch model.phase {
-        case .idle, .staging: "正在暂存分享项目…"
-        case .finished: "已暂存 \(model.imported) 项"
-        case .cancelled: model.imported > 0 ? "已取消，保留已暂存的 \(model.imported) 项" : "已取消暂存"
-        case .failed: "暂存未完成"
+        case .idle, .staging: String(localized: "正在暂存分享项目…")
+        case .finished: String(localized: "已暂存 \(model.imported) 项")
+        case .cancelled: model.imported > 0 ? String(localized: "已取消，保留已暂存的 \(model.imported) 项") : String(localized: "已取消暂存")
+        case .failed: String(localized: "暂存未完成")
         }
     }
 
     private var statusSubtitle: String {
         switch model.phase {
-        case .idle, .staging: "正复制到共享收件箱，请稍候"
-        case .finished: "前往 Lumina 备份页确认后即可上传至 NAS"
-        case .cancelled: "未完成的临时文件已自动清理"
-        case .failed: model.errorMessage ?? "请重试"
+        case .idle, .staging: String(localized: "正复制到共享收件箱，请稍候")
+        case .finished: String(localized: "前往 Lumina 备份页确认后即可上传至 NAS")
+        case .cancelled: String(localized: "未完成的临时文件已自动清理")
+        case .failed: model.errorMessage ?? String(localized: "请重试")
         }
     }
 }

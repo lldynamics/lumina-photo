@@ -66,16 +66,16 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
         shown ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-2 pointer-events-none'
       }`}
     >
-      <div className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/88 dark:bg-zinc-900/88 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-md px-1.5 py-1">
+      <div className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--lumina-surface)]/90 backdrop-blur-xl border border-[var(--lumina-border)] shadow-lg px-1.5 py-1">
         <button
           type="button"
           data-sticky-date-pill="true"
           aria-expanded={popoverOpen}
           aria-haspopup="dialog"
           onClick={() => setPopoverOpen((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full hover:bg-zinc-100/90 dark:hover:bg-zinc-800/90 transition-colors text-xs sm:text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100"
+          className="inline-flex items-center gap-1.5 min-h-9 sm:min-h-7 px-2.5 py-0.5 rounded-full hover:bg-[var(--lumina-surface-muted)] transition-colors text-xs sm:text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100"
         >
-          <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+          <Calendar className="w-3.5 h-3.5 text-[var(--lumina-accent-text)] shrink-0" />
           <span className="whitespace-nowrap">{formatMonthLabel(activeBucket)}</span>
           <span className="text-xs font-normal text-zinc-600 dark:text-zinc-300 tabular-nums whitespace-nowrap">
             {activeCount} 项
@@ -87,10 +87,10 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
           <button
             type="button"
             onClick={onToggleSelectGroup}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1 min-h-9 sm:min-h-7 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap ${
               allGroupSelected
-                ? 'bg-blue-600 text-white'
-                : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-100'
+                ? 'bg-[var(--lumina-accent)] text-white'
+                : 'text-zinc-500 dark:text-zinc-400 hover:bg-[var(--lumina-surface-muted)] hover:text-zinc-800 dark:hover:text-zinc-100'
             }`}
           >
             {allGroupSelected && <Check className="w-3 h-3 stroke-[2.5]" />}
@@ -104,7 +104,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
           role="dialog"
           aria-label="年月快速跳转"
           data-quick-jump-popover="true"
-          className="mt-2 w-72 sm:w-80 max-w-full min-h-0 max-h-[60dvh] overflow-y-auto rounded-2xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-700/80 shadow-2xl p-3 space-y-3"
+          className="lumina-popover-in mt-2 w-72 sm:w-80 max-w-full min-h-0 max-h-[60dvh] overflow-y-auto rounded-2xl bg-[var(--lumina-surface)]/95 backdrop-blur-xl border border-[var(--lumina-border)] shadow-2xl p-3 space-y-3"
         >
           <div className="flex items-center justify-between px-1">
             <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">快速跳转年月</span>
@@ -118,7 +118,7 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
                   <button
                     type="button"
                     onClick={() => yg.months[0] && jumpAndClose(yg.months[0].targetBucket)}
-                    className="text-xs font-bold text-zinc-800 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                    className="text-xs font-bold text-zinc-800 dark:text-zinc-100 hover:text-[var(--lumina-accent-text)] transition-colors"
                   >
                     {yg.label}
                   </button>
@@ -134,8 +134,8 @@ export const TimelineDateOverlay: React.FC<TimelineDateOverlayProps> = ({
                         onClick={() => jumpAndClose(m.targetBucket)}
                         className={`px-2 py-1.5 rounded-lg text-xs transition-colors flex flex-col items-center justify-center leading-tight ${
                           isCurrent
-                            ? 'bg-blue-600 text-white font-semibold shadow-xs'
-                            : 'bg-zinc-100/85 dark:bg-zinc-800/85 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-500/20 dark:hover:text-blue-300 text-zinc-700 dark:text-zinc-300'
+                            ? 'bg-[var(--lumina-accent)] text-white font-semibold shadow-xs'
+                            : 'bg-zinc-100/85 dark:bg-zinc-800/85 hover:bg-[var(--lumina-accent-soft)] hover:text-[var(--lumina-accent-text)] text-zinc-700 dark:text-zinc-300'
                         }`}
                       >
                         <span className="truncate max-w-full">{m.shortLabel}</span>

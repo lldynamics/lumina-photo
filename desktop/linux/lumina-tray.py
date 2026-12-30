@@ -8,6 +8,7 @@ Exits with code 75 when running headless or when no supported GUI tray backend e
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 
 EXIT_UNAVAILABLE = 75
 MAX_LINE_BYTES = 262_144
+log = logging.getLogger("lumina.tray")
 
 
 def has_display() -> bool:
@@ -63,7 +65,7 @@ def detect_backend():
                 "Indicator": Indicator,
             }
         except Exception:
-            pass
+            log.debug("Ayatana tray backend unavailable")
 
         try:
             gi.require_version("AppIndicator3", "0.1")
@@ -76,12 +78,12 @@ def detect_backend():
                 "Indicator": Indicator,
             }
         except Exception:
-            pass
+            log.debug("AppIndicator tray backend unavailable")
 
         if not is_wayland and hasattr(Gtk, "StatusIcon"):
             return "gtk_status_icon", {"Gtk": Gtk, "Gdk": Gdk, "GLib": GLib}
     except Exception:
-        pass
+        log.debug("GTK tray backend unavailable")
 
     for pkg in ("PyQt6", "PyQt5"):
         try:
@@ -100,7 +102,7 @@ def detect_backend():
                 "sig_attr": sig_attr,
             }
         except Exception:
-            pass
+            log.debug("Qt tray backend unavailable")
 
     return None, {}
 
@@ -112,7 +114,7 @@ def notify(message: str) -> None:
             subprocess.run(["notify-send", "自己用的一个相册", message], timeout=5,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
-            pass  # Keep the menu feedback on desktops without a notification daemon.
+            log.debug("Desktop notification unavailable")
     threading.Thread(target=deliver, daemon=True).start()
 
 
@@ -287,7 +289,7 @@ def send_action(payload: dict) -> None:
         sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
         sys.stdout.flush()
     except Exception:
-        pass
+        log.debug("Tray action pipe unavailable")
 
 
 def start_stdin_reader(on_message, on_eof) -> None:
@@ -488,7 +490,7 @@ def run_gtk_tray(backend_name: str, mods: dict, icon_path: str | None) -> int:
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda *_: (Gtk.main_quit(), False)[1])
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: (Gtk.main_quit(), False)[1])
     except Exception:
-        pass
+        log.debug("GLib signal registration unavailable")
 
     Gtk.main()
     return 0

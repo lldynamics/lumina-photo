@@ -1,27 +1,27 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CheckSquare, Columns2, Download, Ellipsis, Grid2X2, Layers, Maximize2, PanelLeft,
-  RefreshCw, RotateCcw, Search, Settings, SlidersHorizontal, Sparkles, Trash2, Upload, X,
+  Camera, CheckSquare, Columns2, Download, Ellipsis, Film, Grid2X2, Heart, Layers, Maximize2, PanelLeft,
+  RefreshCw, RotateCcw, Search, Settings, SlidersHorizontal, Smartphone, Sparkles, Star, Trash2, Upload, X,
 } from 'lucide-react';
 import { useModalFocus } from '../hooks/useModalFocus';
-import { useCatalog } from '../context/CatalogContext';
-import { useNavigation } from '../context/NavigationContext';
-import { useOverlay } from '../context/OverlayContext';
+import { useAiStatus, useCatalog, useScanProgress } from '../context/CatalogContext';
+import { useNavigation, useNavigationState, useNavigationWithCount, useSearchInput } from '../context/NavigationContext';
+import { useAnyOverlayOpen, useOverlayActions } from '../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { aiProgress, scanProgress } from '../lib/backgroundTasks';
 import { findAlbumById } from '../lib/folderTree';
 import { ruleLabels } from '../lib/smartRules';
 import { api } from '../lib/api';
-import { faceThumbUrl } from '../lib/format';
+import { faceThumbUrl, formatBytes } from '../lib/format';
 import { useResource } from '../hooks/useResource';
 import type { AdvancedFilter } from '../lib/timelineFilter';
-import type { MediaType } from '../lib/types';
+import type { LocationsSummaryResponse, MediaType, PersonSummary } from '../lib/types';
 import { DensitySelector } from './shared/DensitySelector';
 import { SelectionActions } from './MobileSelectionBar';
 import { SegmentedControl } from './shared/ui';
 
 const ACTION_BTN =
-  'px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1 disabled:opacity-50';
+  'px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--lumina-surface)] border border-[var(--lumina-border)] hover:bg-[var(--lumina-surface-muted)] flex items-center gap-1 disabled:opacity-50 transition-colors';
 
 const MEDIA_OPTS: ReadonlyArray<{ id: 'all' | MediaType; label: string }> = [
   { id: 'all', label: '全部' },
@@ -30,9 +30,28 @@ const MEDIA_OPTS: ReadonlyArray<{ id: 'all' | MediaType; label: string }> = [
 ];
 
 type Tool = '筛选' | '显示' | '更多操作';
-const toolButton = 'shrink-0 min-h-11 lg:min-h-9 min-w-10 inline-flex items-center justify-center gap-1.5 lg:px-2 rounded-xl text-sm text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-expanded:bg-zinc-100 dark:aria-expanded:bg-zinc-800 [&_svg]:size-[18px]';
-const menuButton = 'w-full flex items-center gap-2.5 rounded-xl min-h-11 text-left px-3 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 [&_svg]:size-4';
+const toolButton = 'shrink-0 min-h-11 lg:min-h-9 min-w-10 inline-flex items-center justify-center gap-1.5 lg:px-2 rounded-xl text-sm text-zinc-700 dark:text-zinc-200 hover:bg-[var(--lumina-surface-muted)] aria-expanded:bg-[var(--lumina-surface-muted)] [&_svg]:size-[18px] transition-colors';
+const menuButton = 'w-full flex items-center gap-2.5 rounded-xl min-h-11 text-left px-3 hover:bg-[var(--lumina-surface-muted)] disabled:opacity-50 [&_svg]:size-4 transition-colors';
 const supportsWall = (section: string) => ['all', 'inbox', 'favorites', 'folderAlbum', 'album', 'smartAlbum', 'tag'].includes(section);
+
+const suggestionCache = new Map<string, {
+  ts: number;
+  people?: PersonSummary[];
+  places?: LocationsSummaryResponse['cities'];
+}>();
+const SUGGESTION_CACHE_TTL_MS = 60_000;
+
+function readCachedSuggestions(key: string) {
+  const hit = suggestionCache.get(key);
+  if (!hit || Date.now() - hit.ts > SUGGESTION_CACHE_TTL_MS) return null;
+  return hit;
+}
+
+function writeCachedSuggestions(key: string, patch: { people?: PersonSummary[]; places?: LocationsSummaryResponse['cities'] }) {
+  if (suggestionCache.size > 6) suggestionCache.clear();
+  const prev = suggestionCache.get(key);
+  suggestionCache.set(key, { ...prev, ...patch, ts: Date.now() });
+}
 
 function AdvancedControls() {
   const { advanced: f, setAdvanced } = useNavigation();
@@ -61,11 +80,23 @@ function SearchSuggestions({ history, clear, close, remember }: {
   history: string[]; clear: () => void; close: () => void; remember: () => void;
 }) {
   const nav = useNavigation();
+  const searchInput = useSearchInput();
   const catalog = useCatalog();
   const key = JSON.stringify([catalog.authScope, catalog.privacyRefreshNonce]);
-  const people = useResource(key, signal => api.getPeople(false, signal));
-  const places = useResource(key, signal => api.getLocations(signal));
-  const term = nav.searchInput.trim().toLowerCase();
+  const cached = readCachedSuggestions(key);
+  const people = useResource(cached?.people ? null : key, async (signal) => {
+    const res = await api.getPeople(false, signal);
+    writeCachedSuggestions(key, { people: res.people });
+    return res;
+  });
+  const places = useResource(cached?.places ? null : key, async (signal) => {
+    const res = await api.getLocations(signal);
+    writeCachedSuggestions(key, { places: res.cities });
+    return res;
+  });
+  const peopleList = cached?.people ?? people.data?.people ?? [];
+  const cityList = cached?.places ?? places.data?.cities ?? [];
+  const term = searchInput.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(term);
   const choose = (patch: AdvancedFilter) => {
     nav.setAdvanced(current => ({ ...current, ...patch }));
@@ -73,9 +104,38 @@ function SearchSuggestions({ history, clear, close, remember }: {
     close();
   };
   const recent = history.filter(matches);
+  const quickFilters: Array<{ label: string; icon: React.ReactNode; active: boolean; apply: () => void }> = [
+    { label: '视频', icon: <Film className="size-3" />, active: nav.mediaTypeFilter === 'video', apply: () => nav.setMediaTypeFilter(nav.mediaTypeFilter === 'video' ? undefined : 'video') },
+    { label: '收藏', icon: <Heart className="size-3" />, active: nav.section === 'favorites', apply: () => nav.selectSection('favorites') },
+    { label: '实况', icon: <Sparkles className="size-3" />, active: Boolean(nav.advanced.hasLivePhotoOnly), apply: () => nav.setAdvanced((c) => ({ ...c, hasLivePhotoOnly: !c.hasLivePhotoOnly || undefined })) },
+    { label: 'RAW', icon: <Camera className="size-3" />, active: Boolean(nav.advanced.rawOnly), apply: () => nav.setAdvanced((c) => ({ ...c, rawOnly: !c.rawOnly || undefined })) },
+    { label: '截屏', icon: <Smartphone className="size-3" />, active: nav.screenshotsOnly, apply: () => nav.setScreenshotsOnly(!nav.screenshotsOnly) },
+    { label: '5 星', icon: <Star className="size-3" />, active: nav.minRating === 5, apply: () => nav.setMinRating(nav.minRating === 5 ? 0 : 5) },
+  ];
   return <div aria-label="搜索建议" role="group"
     onMouseDown={e => { if (e.button === 0) e.preventDefault(); }}
-    className="absolute top-full left-0 right-0 mt-2 z-40 p-2 max-h-[min(60dvh,28rem)] overflow-y-auto bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-xl rounded-2xl text-sm">
+    className="lumina-popover-in absolute top-full left-0 right-0 mt-2 z-40 p-2 max-h-[min(60dvh,28rem)] overflow-y-auto bg-[var(--lumina-surface)] border border-[var(--lumina-border)] shadow-xl rounded-2xl text-sm backdrop-blur-xl">
+    {!term && (
+      <div className="px-1.5 pt-1 pb-2 mb-1 border-b border-[var(--lumina-border)]">
+        <div className="px-1.5 pb-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">快捷筛选</div>
+        <div className="flex flex-wrap gap-1.5">
+          {quickFilters.map((qf) => (
+            <button
+              key={qf.label}
+              type="button"
+              onClick={() => { qf.apply(); close(); }}
+              className={`inline-flex items-center gap-1 px-2.5 min-h-8 rounded-full text-xs font-medium border transition-colors ${
+                qf.active
+                  ? 'bg-[var(--lumina-accent)] text-white border-[var(--lumina-accent)]'
+                  : 'bg-[var(--lumina-surface-muted)] border-[var(--lumina-border)] text-zinc-700 dark:text-zinc-200 hover:border-[var(--lumina-accent-border)]'
+              }`}
+            >
+              {qf.icon}{qf.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    )}
     {recent.length > 0 && <>
       <div className="flex items-center justify-between px-3 text-xs text-zinc-500">
         最近搜索<button type="button" className="min-h-9" onClick={clear}>清除历史</button>
@@ -83,12 +143,12 @@ function SearchSuggestions({ history, clear, close, remember }: {
       {recent.map(text => <button type="button" key={text} className={menuButton}
         onClick={() => { nav.setSearchInput(text); close(); }}><Search /><span className="truncate">{text}</span></button>)}
     </>}
-    {people.data?.people.filter(p => !p.isHidden && matches(p.displayName)).slice(0, 3).map(person =>
+    {peopleList.filter(p => !p.isHidden && matches(p.displayName)).slice(0, 3).map(person =>
       <button type="button" className={menuButton} key={person.id} onClick={() => choose({ personId: person.id })}>
         {person.coverFaceId && <img alt="" src={faceThumbUrl(person.coverFaceId)} className="size-7 object-cover rounded-full" />}
         <span className="truncate">人物 · {person.displayName}</span>
       </button>)}
-    {places.data?.cities.filter(p => matches(p.locationName)).slice(0, 3).map(place =>
+    {cityList.filter(p => matches(p.locationName)).slice(0, 3).map(place =>
       <button type="button" className={menuButton} key={place.locationName} onClick={() => choose({ location: place.locationName })}>
         <span className="truncate">城市 · {place.locationName}</span>
       </button>)}
@@ -96,17 +156,18 @@ function SearchSuggestions({ history, clear, close, remember }: {
       <button type="button" className={menuButton} key={tag.path} onClick={() => choose({ tagPath: tag.path })}>
         <span className="truncate">标签 · {tag.path}</span>
       </button>)}
-    <button type="button" className={menuButton + ' border-t border-zinc-500/20 text-violet-700 dark:text-violet-300'}
+    <button type="button" className={menuButton + ' border-t border-[var(--lumina-border)] text-violet-700 dark:text-violet-300'}
       onClick={() => { remember(); close(); nav.changeSearchMode('semantic'); }}>
-      <Sparkles /><span className="truncate">用 AI 语义搜{term ? '「' + nav.searchInput.trim() + '」' : '…'}</span>
+      <Sparkles /><span className="truncate">用 AI 语义搜{term ? '「' + searchInput.trim() + '」' : '…'}</span>
     </button>
   </div>;
 }
 
 const ActiveFilters: React.FC = () => {
   const catalog = useCatalog();
-  const nav = useNavigation();
-  const ov = useOverlay();
+  const nav = useNavigationWithCount();
+  const searchInput = useSearchInput();
+  const ov = useOverlayActions();
   const saved = nav.section === 'smartAlbum' ? nav.activeSmartAlbum?.filter : undefined;
   const savedText = saved ? ruleLabels(saved, catalog.libraries.find(l => l.id === saved.libraryId)?.name,
     saved.albumId ? findAlbumById(catalog.albums, saved.albumId)?.name : undefined).join(' · ') : '';
@@ -115,7 +176,7 @@ const ActiveFilters: React.FC = () => {
       label: ruleLabels({ [key]: nav.advanced[key] })[0],
       remove: () => nav.setAdvanced(current => ({ ...current, [key]: undefined })),
     })),
-    { label: nav.searchInput.trim() && `“${nav.searchInput.trim()}”`, remove: () => nav.setSearchInput('') },
+    { label: searchInput.trim() && `“${searchInput.trim()}”`, remove: () => nav.setSearchInput('') },
     { label: nav.mediaTypeFilter && (nav.mediaTypeFilter === 'photo' ? '照片' : '视频'), remove: () => nav.setMediaTypeFilter(undefined) },
     { label: nav.screenshotsOnly && '截屏', remove: () => nav.setScreenshotsOnly(false) },
     { label: nav.minRating > 0 && `${nav.minRating} 星及以上`, remove: () => nav.setMinRating(0) },
@@ -126,26 +187,26 @@ const ActiveFilters: React.FC = () => {
       {saved && <div className="flex items-center gap-2">
         <span className="font-medium shrink-0">已保存条件</span>
         <span className="break-words min-w-0">{savedText || '全部可访问图库'}</span>
-        {catalog.canEdit && <button type="button" className="shrink-0 min-h-8 text-blue-700 dark:text-blue-300 hover:underline" onClick={() => ov.setSmartAlbumModalState({ editing: nav.activeSmartAlbum })}>编辑规则</button>}
+        {catalog.canEdit && <button type="button" className="shrink-0 min-h-8 text-[var(--lumina-accent-text)] hover:underline" onClick={() => ov.setSmartAlbumModalState({ editing: nav.activeSmartAlbum })}>编辑规则</button>}
       </div>}
       {chips.length > 0 && <div className="flex gap-1.5 items-center flex-wrap">
         <span className="font-medium">{saved ? '临时筛选' : '筛选条件'}</span>
         {chips.map(chip => <button key={String(chip.label)} type="button" onClick={chip.remove} aria-label={`移除条件 ${chip.label}`}
-          className="inline-flex min-w-0 max-w-full items-center min-h-8 gap-1 px-2.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-100">
+          className="inline-flex min-w-0 max-w-full items-center min-h-9 sm:min-h-8 gap-1 px-2.5 rounded-full bg-[var(--lumina-surface-muted)] border border-[var(--lumina-border)] text-zinc-800 dark:text-zinc-100 hover:border-[var(--lumina-accent-border)] transition-colors">
           <span className="truncate">{chip.label}</span><X className="shrink-0 size-3" />
         </button>)}
         {(saved || chips.length > 1) && <button type="button" onClick={nav.clearFilters} className="min-h-8 px-1 hover:underline">{saved ? '清除临时筛选' : '清除全部'}</button>}
         {catalog.canEdit && nav.section !== 'trash' && <button type="button" disabled={!nav.countReady || nav.baseFilter.matchNone}
-          className="ml-auto min-h-8 text-blue-700 dark:text-blue-300 hover:underline disabled:opacity-50" onClick={() => ov.setSmartAlbumModalState({ editing: null, initialFilter: nav.baseFilter })}>存为智能相册</button>}
+          className="ml-auto min-h-8 text-[var(--lumina-accent-text)] hover:underline disabled:opacity-50" onClick={() => ov.setSmartAlbumModalState({ editing: null, initialFilter: nav.baseFilter })}>存为智能相册</button>}
       </div>}
     </div>
   );
 };
 
 const ToolPanel: React.FC<{ tool: Tool; close: () => void }> = ({ tool, close }) => {
-  const nav = useNavigation();
+  const nav = useNavigationWithCount();
   const catalog = useCatalog();
-  const ov = useOverlay();
+  const ov = useOverlayActions();
   const panel = useModalFocus(true, close);
   const run = (action: () => void) => () => { close(); action(); };
   useEffect(() => {
@@ -157,10 +218,10 @@ const ToolPanel: React.FC<{ tool: Tool; close: () => void }> = ({ tool, close })
   }, [panel, close]);
   return (
     <div ref={panel} role="dialog" aria-label={tool} tabIndex={-1}
-      className="absolute right-2 sm:right-4 top-[calc(100%-0.25rem)] z-40 rounded-2xl shadow-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm w-80 max-w-[calc(100%-1rem)] max-h-[min(65dvh,30rem)] overflow-y-auto p-3">
+      className="lumina-popover-in absolute right-2 sm:right-4 top-[calc(100%-0.25rem)] z-40 rounded-2xl shadow-xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] text-sm w-80 max-w-[calc(100%-1rem)] max-h-[min(65dvh,30rem)] overflow-y-auto p-3 backdrop-blur-xl">
       <div className="flex items-center justify-between mb-2 pl-2">
         <h2 className="font-semibold">{tool}</h2>
-        <button type="button" aria-label={`关闭${tool}`} onClick={close} className="size-8 grid place-items-center rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"><X className="size-4" /></button>
+        <button type="button" aria-label={`关闭${tool}`} onClick={close} className="size-10 sm:size-8 grid place-items-center rounded-xl hover:bg-[var(--lumina-surface-muted)] transition-colors"><X className="size-4" /></button>
       </div>
       {tool === '筛选' && <div className="space-y-2">
         <SegmentedControl fullWidth size="sm" options={MEDIA_OPTS} value={nav.mediaTypeFilter ?? 'all'} onChange={v => nav.setMediaTypeFilter(v === 'all' ? undefined : v)} />
@@ -174,7 +235,7 @@ const ToolPanel: React.FC<{ tool: Tool; close: () => void }> = ({ tool, close })
         <AdvancedControls />
         <div className="flex justify-between items-center pt-2 border-t border-zinc-200 dark:border-zinc-700">
           <button type="button" className="min-h-10 px-2" onClick={nav.clearFilters}>{nav.activeSmartAlbum ? '清除临时筛选' : '清除条件'}</button>
-          <button type="button" onClick={close} className="min-h-10 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white">{nav.countReady ? `查看 ${nav.totalCount.toLocaleString()} 项` : '完成'}</button>
+          <button type="button" onClick={close} className="min-h-10 px-3 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white transition-colors">{nav.countReady ? `查看 ${nav.totalCount.toLocaleString()} 项` : '完成'}</button>
         </div>
       </div>}
       {tool === '显示' && <>
@@ -199,13 +260,14 @@ const ToolPanel: React.FC<{ tool: Tool; close: () => void }> = ({ tool, close })
 };
 
 function BackgroundTasks() {
-  const { scan, aiStatus } = useCatalog();
-  const { sidebarCompact } = useNavigation();
+  const scan = useScanProgress();
+  const aiStatus = useAiStatus();
+  const { sidebarCompact } = useNavigationState();
   const scanning = scanProgress(scan);
   const ai = aiProgress(aiStatus);
   if (!scanning && !ai) return null;
   return (
-    <div role="status" className={`${sidebarCompact ? '' : 'md:hidden'} flex items-center gap-1.5 w-fit max-w-full mx-2 my-1 rounded-full px-2.5 py-1 bg-blue-50 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300 text-xs tabular-nums`}>
+    <div role="status" className={`${sidebarCompact ? '' : 'md:hidden'} flex items-center gap-1.5 w-fit max-w-full mx-2 my-1 rounded-full px-2.5 py-1 bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] text-xs tabular-nums`}>
       <RefreshCw aria-hidden className="size-3.5 shrink-0 motion-safe:animate-spin" />
       <span>{[scanning?.label, ai].filter(Boolean).join(' · ')}</span>
     </div>
@@ -214,12 +276,27 @@ function BackgroundTasks() {
 
 export const TopBar: React.FC = () => {
   const catalog = useCatalog();
-  const nav = useNavigation();
+  const nav = useNavigationWithCount();
+  const searchInput = useSearchInput();
   const { selectedIds, mobileSelectMode, batchBusy } = useSelection();
   const sel = useSelectionActions();
-  const ov = useOverlay();
+  const ov = useOverlayActions();
+  const anyOverlayOpen = useAnyOverlayOpen();
 
   const selectedCount = selectedIds.size;
+  const selectedBytes = useMemo(() => {
+    if (selectedCount === 0) return 0;
+    let total = 0;
+    let matched = 0;
+    for (const id of selectedIds) {
+      const it = sel.loadedItemMapRef.current.get(id);
+      if (it) {
+        total += it.fileSize;
+        matched++;
+      }
+    }
+    return matched === selectedCount ? total : 0;
+  }, [selectedIds, selectedCount, sel.loadedItemMapRef]);
   const canEnterMobileSelect = nav.totalCount > 0 && !nav.showOnboarding && !nav.activeFolderLockState &&
     !['storage', 'duplicates'].includes(nav.section) &&
     (nav.section !== 'people' || nav.activePersonId !== null) &&
@@ -230,7 +307,7 @@ export const TopBar: React.FC = () => {
   const [suggest, setSuggest] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
   const remember = () => {
-    const q = nav.searchInput.trim();
+    const q = searchInput.trim();
     if (q) setHistory(prev => [q, ...prev.filter(t => t !== q)].slice(0, 5));
   };
   useEffect(() => { setHistory([]); setSuggest(false); }, [catalog.authScope, catalog.privacyRefreshNonce]);
@@ -238,34 +315,39 @@ export const TopBar: React.FC = () => {
     setTool(null);
     setSuggest(false);
     setSearchOpen(false);
-  }, [nav.section, mobileSelectMode, selectedCount, ov.anyOverlayOpen]);
+  }, [nav.section, mobileSelectMode, selectedCount, anyOverlayOpen]);
   useEffect(() => {
     const focusSearch = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (e.key !== '/' || e.isComposing || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey ||
           target?.isContentEditable || target?.closest('input, textarea, select, [role="textbox"]') ||
-          ov.anyOverlayOpen || document.querySelector('[role="dialog"], [role="menu"]') || !input.current) return;
+          anyOverlayOpen || document.querySelector('[role="dialog"], [role="menu"]') || !input.current) return;
       e.preventDefault();
       setSearchOpen(true);
       requestAnimationFrame(() => input.current?.focus());
     };
     window.addEventListener('keydown', focusSearch);
     return () => window.removeEventListener('keydown', focusSearch);
-  }, [ov.anyOverlayOpen]);
+  }, [anyOverlayOpen]);
   // Collection tools provide their own heading, filters and actions.
   if (nav.section === 'family' || nav.section === 'insights' || nav.showOnboarding) return <BackgroundTasks />;
 
   if (selectedCount > 0 || mobileSelectMode) {
     return (
-      <header className="sticky top-0 z-30 border-b border-blue-200 dark:border-blue-500/30 bg-blue-50/95 dark:bg-blue-950/60 backdrop-blur-md px-2 min-[20rem]:px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
+      <header className="relative sticky top-0 z-30 border-b border-[var(--lumina-accent-border)] bg-[var(--lumina-surface)]/95 backdrop-blur-md px-2 min-[20rem]:px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center justify-between w-full lg:w-auto gap-1 min-[20rem]:gap-3 max-[20rem]:flex-wrap">
           <div className="flex items-center gap-1 min-[20rem]:gap-3 min-w-0">
-            <button type="button" onClick={sel.handleClearSelection} aria-label="取消选择" title="取消选择 (Esc)" className="max-lg:size-11 max-lg:grid max-lg:place-items-center lg:p-1.5 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-200 shrink-0">
+            <button type="button" onClick={sel.handleClearSelection} aria-label="取消选择" title="取消选择 (Esc)" className="max-lg:size-11 max-lg:grid max-lg:place-items-center lg:p-1.5 rounded-xl hover:bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] shrink-0 transition-colors">
               <X className="w-4 h-4" />
             </button>
-            <span className="text-sm font-semibold text-blue-900 dark:text-blue-100 flex items-center gap-1.5 truncate">
-              <CheckSquare className="hidden min-[20rem]:block w-4 h-4 shrink-0" />
+            <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5 truncate">
+              <CheckSquare className="hidden min-[20rem]:block w-4 h-4 text-[var(--lumina-accent-text)] shrink-0" />
               {selectedCount > 0 ? `已选 ${selectedCount} 项` : '轻点照片多选'}
+              {selectedBytes > 0 && (
+                <span className="hidden sm:inline text-xs font-normal text-zinc-500 dark:text-zinc-400 tabular-nums">
+                  · {formatBytes(selectedBytes)}
+                </span>
+              )}
             </span>
           </div>
           <div className="lg:hidden flex items-center gap-1.5 shrink-0">
@@ -274,12 +356,12 @@ export const TopBar: React.FC = () => {
                 type="button"
                 onClick={sel.selectRangeBetweenSelection}
                 disabled={batchBusy}
-                className="px-3 min-h-11 rounded-xl text-xs font-medium bg-blue-600 text-white active:bg-blue-700"
+                className="px-3 min-h-11 rounded-xl text-xs font-medium bg-[var(--lumina-accent)] text-white active:opacity-90"
               >
                 连选区间
               </button>
             )}
-            <button type="button" onClick={sel.handleClearSelection} className="px-3 min-h-11 rounded-xl text-xs font-medium bg-white/80 dark:bg-zinc-800/80 text-blue-700 dark:text-blue-200 border border-blue-200 dark:border-blue-700">
+            <button type="button" onClick={sel.handleClearSelection} className="px-3 min-h-11 rounded-xl text-xs font-medium bg-[var(--lumina-surface-muted)] text-[var(--lumina-accent-text)] border border-[var(--lumina-accent-border)]">
               完成
             </button>
           </div>
@@ -289,17 +371,17 @@ export const TopBar: React.FC = () => {
           {!catalog.canEdit ? (
             <>
               <button type="button" onClick={ov.openExportSelection} className={ACTION_BTN}>
-                <Download className="w-3.5 h-3.5 text-indigo-500" />导出选中
+                <Download className="w-3.5 h-3.5 text-[var(--lumina-accent-text)]" />导出选中
               </button>
               {selectedCount >= 2 && selectedCount <= 4 && (
                 <button type="button" onClick={ov.openCompareSelection} title="并排放大对比 2–4 张照片" className={ACTION_BTN}>
-                  <Columns2 className="w-3.5 h-3.5 text-blue-500" />并排对比
+                  <Columns2 className="w-3.5 h-3.5 text-[var(--lumina-accent-text)]" />并排对比
                 </button>
               )}
             </>
           ) : nav.section === 'trash' ? (
             <>
-              <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('restore')} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5 disabled:opacity-50">
+              <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('restore')} className={ACTION_BTN}>
                 <RotateCcw className="w-3.5 h-3.5" />{batchBusy ? '处理中...' : '恢复到相册'}
               </button>
               {catalog.isAdmin && (
@@ -313,6 +395,11 @@ export const TopBar: React.FC = () => {
           )}
         </div>}
         <BackgroundTasks />
+        {batchBusy && (
+          <div aria-hidden="true" className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-[var(--lumina-accent-soft)]">
+            <div className="h-full w-1/2 bg-[var(--lumina-accent)] motion-safe:animate-pulse mx-auto" />
+          </div>
+        )}
       </header>
     );
   }
@@ -331,7 +418,7 @@ export const TopBar: React.FC = () => {
   );
 
   return (
-    <header className="@container relative z-30 shrink-0 px-2 sm:px-4 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 border-b border-zinc-200/80 dark:border-zinc-800">
+    <header className="@container relative z-30 shrink-0 px-2 sm:px-4 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 border-b border-[var(--lumina-border)] bg-[var(--lumina-bg)]/90 backdrop-blur-md">
       <div className="flex flex-wrap items-center gap-x-0.5 @min-[37rem]:gap-x-2 gap-y-1">
         <div className="flex items-center gap-2 flex-1 min-w-0">
           <h1 className="font-semibold text-base truncate" title={nav.sectionTitle}>{nav.sectionTitle}</h1>
@@ -342,7 +429,7 @@ export const TopBar: React.FC = () => {
         </div>
         {nav.section === 'inbox' && nav.inboxHeaderHidden && catalog.canEdit && <button type="button"
           onClick={() => ov.setTriageOpen(true)} aria-label={nav.totalCount ? `挑片 ${nav.totalCount}` : '挑片进度'}
-          className="text-xs min-h-10 px-2 rounded-xl bg-blue-600 text-white">
+          className="text-xs min-h-10 px-2.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white transition-colors">
           挑片<span className="hidden @min-[22rem]:inline"> {nav.totalCount || '进度'}</span>
         </button>}
         {canEnterMobileSelect && <button type="button" onClick={() => sel.setMobileSelectMode(true)} aria-label="进入多选模式" title="多选" className={`${toolButton} lg:hidden`}><CheckSquare /></button>}
@@ -360,25 +447,28 @@ export const TopBar: React.FC = () => {
                 options[(index + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length]?.focus();
               }
             }}
-            onSubmit={e => { e.preventDefault(); remember(); setSuggest(false); if (semantic) void nav.runSemanticSearch({ query: nav.searchInput }); }}
-            className={`relative ${searchOpen || semantic ? 'flex' : 'hidden'} @min-[39rem]:flex order-last @min-[39rem]:order-none items-center gap-1.5 w-full @min-[39rem]:w-[clamp(15rem,32cqw,26rem)] min-h-10 rounded-xl px-2 bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus-within:border-blue-500`}>
+            onSubmit={e => { e.preventDefault(); remember(); setSuggest(false); if (semantic) void nav.runSemanticSearch({ query: searchInput }); }}
+            className={`relative ${searchOpen || semantic ? 'flex' : 'hidden'} @min-[39rem]:flex order-last @min-[39rem]:order-none items-center gap-1.5 w-full @min-[39rem]:w-[clamp(15rem,32cqw,26rem)] min-h-10 rounded-xl px-2.5 bg-[var(--lumina-surface-muted)] border border-transparent focus-within:border-[var(--lumina-accent)] transition-colors`}>
             <Search className="size-4 shrink-0 text-zinc-500" />
             {semantic && nav.activeFolder &&
               <span className="max-w-24 truncate text-xs text-violet-600" title={nav.activeFolder.folderPath}>
                 {nav.activeFolder.folderPath.split('/').pop() || catalog.libraries.find(l => l.id === nav.activeFolder?.libraryId)?.name}
                 {nav.includeSubfolders ? '及子目录' : '内'}
               </span>}
-            <input ref={input} type="search" aria-keyshortcuts="/" aria-label="搜索照片或文字" value={nav.searchInput} autoComplete="off"
+            <input ref={input} type="search" aria-keyshortcuts="/" aria-label="搜索照片或文字" value={searchInput} autoComplete="off"
               onFocus={() => setSuggest(!semantic)} onClick={() => setSuggest(!semantic)}
               onChange={e => { nav.setSearchInput(e.target.value); setSuggest(!semantic); }}
               placeholder={semantic ? '描述画面，如海边日落' : '搜索照片、地点、文字'} className="flex-1 min-w-0 text-base lg:text-sm bg-transparent outline-none [&::-webkit-search-cancel-button]:hidden" />
-            {(nav.searchInput || searchOpen) && <button type="button" onClick={() => {
+            {!searchInput && !searchOpen && !semantic && (
+              <kbd aria-hidden="true" className="hidden lg:inline-flex items-center justify-center px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 border border-[var(--lumina-border)] rounded-md bg-[var(--lumina-surface)]/80 shrink-0">/</kbd>
+            )}
+            {(searchInput || searchOpen) && <button type="button" onClick={() => {
               nav.setSearchInput(''); setSearchOpen(false); setSuggest(false);
               if (semantic) nav.resetSemanticSearch();
-            }} aria-label="清空搜索" className="size-8 grid place-items-center"><X className="size-4" /></button>}
+            }} aria-label="清空搜索" className="size-10 sm:size-8 grid place-items-center rounded-lg hover:bg-[var(--lumina-hover)]"><X className="size-4" /></button>}
             <button type="button" onClick={() => nav.changeSearchMode(semantic ? 'keyword' : 'semantic')} aria-pressed={semantic}
               title={semantic ? '返回关键词与 OCR 文字搜索' : '使用 AI 语义搜图'} aria-label="AI 语义搜图"
-              className="flex items-center justify-center gap-1 text-xs rounded-lg min-h-8 px-2 text-zinc-600 dark:text-zinc-300 aria-pressed:bg-violet-600 aria-pressed:text-white hover:bg-zinc-200 dark:hover:bg-zinc-700">
+              className="flex items-center justify-center gap-1 text-xs rounded-lg min-h-9 sm:min-h-8 px-2 text-zinc-600 dark:text-zinc-300 aria-pressed:bg-violet-600 aria-pressed:text-white hover:bg-[var(--lumina-hover)] transition-colors">
               <Sparkles className="size-3.5" />AI
             </button>
             {!semantic && suggest && <SearchSuggestions history={history} clear={() => setHistory([])}
@@ -386,7 +476,7 @@ export const TopBar: React.FC = () => {
             {semantic && <button type="submit" className="min-h-8 px-2 rounded-lg text-sm font-medium">搜图</button>}
           </form>
         </>}
-        {supportsGrid && toolTrigger('筛选', <><SlidersHorizontal />{filterCount > 0 && <span className="rounded-full bg-blue-600 text-white px-1.5 text-xs">{filterCount}</span>}</>)}
+        {supportsGrid && toolTrigger('筛选', <><SlidersHorizontal />{filterCount > 0 && <span className="rounded-full bg-[var(--lumina-accent)] text-white px-1.5 text-xs">{filterCount}</span>}</>)}
         {supportsGrid && toolTrigger('显示', <Grid2X2 />)}
         {toolTrigger('更多操作', <Ellipsis />)}
       </div>

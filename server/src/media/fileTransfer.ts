@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { constants, existsSync } from 'node:fs';
 import { canonicalTargetBestEffort } from './canonicalPath.js';
 import crypto from 'node:crypto';
@@ -102,7 +103,7 @@ async function copyIntoOwnedFile(
             await restoreIfUnoccupied(retained, destination);
           }
           if (error instanceof Error) error.message += `；未完成副本保存在 ${retained}`;
-        } catch { /* Keep whichever path remains if it cannot be safely moved. */ }
+        } catch { /* Keep whichever path remains if it cannot be safely moved. */ debugFallback('fileTransfer.rollBackCopy'); }
       }
       throw error;
     } finally { await output.close(); }
@@ -430,20 +431,20 @@ export async function moveDirectoryAndRecord(
       try {
         await atomicFileOps.renameNoReplace(hop, dest);
       } catch (err) {
-        await atomicFileOps.renameNoReplace(hop, src).catch(() => {});
+        await atomicFileOps.renameNoReplace(hop, src).catch(() => debugFallback('fileTransfer.restoreSource'));
         throw err;
       }
       const movedCase = await fs.lstat(dest, { bigint: true });
       if (!movedCase.isDirectory() || movedCase.dev !== sourceBefore.dev || movedCase.ino !== sourceBefore.ino) {
-        await atomicFileOps.renameNoReplace(dest, hop).catch(() => {});
-        await atomicFileOps.renameNoReplace(hop, src).catch(() => {});
+        await atomicFileOps.renameNoReplace(dest, hop).catch(() => debugFallback('fileTransfer.recoverDestination'));
+        await atomicFileOps.renameNoReplace(hop, src).catch(() => debugFallback('fileTransfer.restoreSource'));
         throw new Error('来源目录在重命名提交时发生变化');
       }
       try {
         record();
       } catch (error) {
-        await atomicFileOps.renameNoReplace(dest, hop).catch(() => {});
-        await atomicFileOps.renameNoReplace(hop, src).catch(() => {});
+        await atomicFileOps.renameNoReplace(dest, hop).catch(() => debugFallback('fileTransfer.recoverDestination'));
+        await atomicFileOps.renameNoReplace(hop, src).catch(() => debugFallback('fileTransfer.restoreSource'));
         throw error;
       }
       return;

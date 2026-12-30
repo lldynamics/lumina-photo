@@ -43,7 +43,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
 
   // Retain the additions-only response for older clients. New clients can
   // opt in to visible reactions and comments using the same monotone cursor.
-  app.get<{Querystring:{interactions?:string}}>('/api/family/updates', async (req,reply) => {
+  app.get<{Querystring:{interactions?:string}}>('/api/family/updates', { config: { minRole: 'viewer' } }, async (req,reply) => {
     reply.header('Cache-Control','private, no-store');
     const interactions = req.query.interactions === '1';
     const { id } = account(req);
@@ -62,7 +62,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
   const albumsPerPage = 100;
   const itemsPerPage = 1000;
   const gridPageSize = 60;
-  app.get<{Querystring:{summary?: string; before?: string}}>('/api/family', async (req, reply) => {
+  app.get<{Querystring:{summary?: string; before?: string}}>('/api/family', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const user = account(req);
     const before = Number(req.query.before ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(before) || before < 1) return reply.code(400).send({error:'无效的相册位置'});
@@ -114,7 +114,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     return { canCreate: !user.readonly, createWithItems: true, albums, nextBefore: more ? albums.at(-1)!.id : null };
   });
 
-  app.get<{Params:{id:string}; Querystring:{beforeId?: string; beforeTs?: string; page?: string}}>('/api/family/:id/items', async (req,reply) => {
+  app.get<{Params:{id:string}; Querystring:{beforeId?: string; beforeTs?: string; page?: string}}>('/api/family/:id/items', { config: { minRole: 'viewer' } }, async (req,reply) => {
     const user = account(req);
     const album = Number(req.params.id);
     if (!membership(album, user.id)) return reply.code(403).send({error:'未加入家庭相册'});
@@ -149,7 +149,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
   }
   // A distinct path prevents older NAS versions silently ignoring a draft's preconditions.
   type CreateAlbum = { Body: { name?: string; ids?: number[]; expectedSourceVersions?: Record<string, string> } };
-  for (const path of ['/api/family', '/api/family/from-trip']) app.post<CreateAlbum>(path, async (req, reply) => {
+  for (const path of ['/api/family', '/api/family/from-trip']) app.post<CreateAlbum>(path, { config: { minRole: 'member' } }, async (req, reply) => {
     const user = account(req);
     if (user.readonly) return reply.code(403).send({error:'账号只读'});
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -179,7 +179,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     if (!id) return reply.code(403).send({error:'部分项目不可用或属于隐私文件夹'});
     return { id };
   });
-  app.post<{Params:{id:string}; Body:{username?:string; role?:string}}>('/api/family/:id/member', async (req,reply) => {
+  app.post<{Params:{id:string}; Body:{username?:string; role?:string}}>('/api/family/:id/member', { config: { minRole: 'member' } }, async (req,reply) => {
     const user = account(req);
     const album = Number(req.params.id);
     if (user.readonly || !db.prepare('SELECT id FROM family_albums WHERE id=? AND owner=?').get(album,user.id))
@@ -203,7 +203,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
       ON CONFLICT(album,user_id) DO UPDATE SET role=excluded.role`).run(album,target.id,role);
     return {ok:true};
   });
-  app.post<{Params:{id:string}; Body:{ids?:number[]}}>('/api/family/:id/items',async (req,reply) => {
+  app.post<{Params:{id:string}; Body:{ids?:number[]}}>('/api/family/:id/items',{ config: { minRole: 'member' } }, async (req,reply) => {
     const user = account(req);
     const album = Number(req.params.id);
     const grant = membership(album,user.id);
@@ -219,7 +219,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     return {ok:true};
   });
 
-  app.get<{Params:{id:string}; Querystring:{mediaId?:string; before?:string}}>('/api/family/:id/activity', async (req,reply) => {
+  app.get<{Params:{id:string}; Querystring:{mediaId?:string; before?:string}}>('/api/family/:id/activity', { config: { minRole: 'viewer' } }, async (req,reply) => {
     const user = account(req);
     const album = Number(req.params.id);
     if (!membership(album,user.id)) return reply.code(403).send({error:'未加入家庭相册'});
@@ -246,7 +246,7 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     return {events:rows.slice(0,50).map(e=>({...e,mine:!!e.mine})),more:rows.length>50,likes,liked};
   });
 
-  app.post<{Params:{id:string}; Body:{mediaId?:number; kind?:string; message?:string}}>('/api/family/:id/activity',async (req,reply) => {
+  app.post<{Params:{id:string}; Body:{mediaId?:number; kind?:string; message?:string}}>('/api/family/:id/activity',{ config: { minRole: 'member' } }, async (req,reply) => {
     const user = account(req);
     const album = Number(req.params.id);
     const member = membership(album,user.id);

@@ -53,7 +53,7 @@ RUN npm --prefix server ci --omit=dev \
     && node -e "require('./server/node_modules/sharp')" \
     && npm cache clean --force
 
-COPY scripts/container-health.mjs ./scripts/
+COPY scripts/container-health.mjs scripts/database-snapshot.mjs ./scripts/
 
 COPY --from=builder /build/server/dist ./server/dist
 COPY --from=builder /build/web/dist ./web/dist

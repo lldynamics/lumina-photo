@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -239,8 +240,8 @@ class PersistentAtomicWorker {
     const c = this.child;
     this.child = null;
     if (c) {
-      try { c.stdin?.destroy(); } catch { /* ignore */ }
-      try { c.kill('SIGKILL'); } catch { /* ignore */ }
+      try { c.stdin?.destroy(); } catch { debugFallback('atomicFile.closePipe'); }
+      try { c.kill('SIGKILL'); } catch { debugFallback('atomicFile.terminateHelper'); }
     }
   }
 

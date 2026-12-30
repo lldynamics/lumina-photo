@@ -1,3 +1,4 @@
+import type { LightboxCapabilities } from './capabilities';
 import React from 'react';
 import { Keyboard, X } from 'lucide-react';
 import { useModalFocus } from '../../hooks/useModalFocus';
@@ -24,18 +25,26 @@ const EDIT_SHORTCUTS: Array<[string, string]> = [
 
 export const LightboxShortcutsOverlay: React.FC<{
   open: boolean;
-  shareToken?: string;
-  readOnly?: boolean;
+  caps: LightboxCapabilities;
   onClose: () => void;
-}> = ({ open, shareToken, readOnly = false, onClose }) => {
+}> = ({ open, caps, onClose }) => {
   const dialogRef = useModalFocus(open, onClose);
   if (!open) return null;
 
   const sections: Array<{ title: string; items: Array<[string, string]> }> = [
     { title: '浏览与幻灯片', items: BROWSE_SHORTCUTS },
-    ...(shareToken
+    ...(!caps.canInspect
       ? []
-      : [{ title: '挑片与标注', items: [...(!readOnly ? EDIT_SHORTCUTS : []), ['I', '开关右侧详情面板'], ['B', '开关原图人脸框']] as Array<[string, string]> }]),
+      : [
+          {
+            title: '挑片与标注',
+            items: [
+              ...(caps.canEdit ? EDIT_SHORTCUTS : []),
+              ['I', '开关右侧详情面板'],
+              ['B', '开关原图人脸框'],
+            ] as Array<[string, string]>,
+          },
+        ]),
   ];
 
   return (
@@ -56,7 +65,12 @@ export const LightboxShortcutsOverlay: React.FC<{
             <Keyboard className="w-4 h-4 text-sky-400" />
             灯箱快捷键速查
           </div>
-          <button type="button" aria-label="关闭" onClick={onClose} className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400">
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={onClose}
+            className="p-1 rounded-lg hover:bg-zinc-800 text-zinc-400"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -66,9 +80,14 @@ export const LightboxShortcutsOverlay: React.FC<{
               <div className="text-[11px] font-semibold text-zinc-400">{sec.title}</div>
               <div className="grid grid-cols-1 min-[29rem]:grid-cols-2 gap-1.5">
                 {sec.items.map(([k, desc]) => (
-                  <div key={k} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-800/80">
+                  <div
+                    key={k}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-800/80"
+                  >
                     <span className="text-zinc-300">{desc}</span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-zinc-700 text-white font-mono text-[10px] shrink-0">{k}</kbd>
+                    <kbd className="px-1.5 py-0.5 rounded bg-zinc-700 text-white font-mono text-[10px] shrink-0">
+                      {k}
+                    </kbd>
                   </div>
                 ))}
               </div>

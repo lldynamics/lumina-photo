@@ -313,9 +313,45 @@ enum PlusFixtures {
         let decoded = try VaultArchive.image(items.first { $0.pathExtension == "image" }!, key: new)
         precondition(photo == decoded)
         let dest = root.appending(path: "video")
-        try VaultArchive.extract(items.first { $0.pathExtension == "clip" }!, to: dest, key: new)
+        let restoredClip = items.first { $0.pathExtension == "clip" }!
+        try VaultArchive.extract(restoredClip, to: dest, key: new)
         let recovered = try Data(contentsOf: dest)
         precondition(video == recovered)
+        // Streaming in-memory random-access decryption: zero temp files, cross-chunk seeks & tamper checks.
+        let reader = try VaultArchive.VideoReader(file: restoredClip, key: new)
+        precondition(reader.contentLength == Int64(video.count))
+        let boundaryOffset = Int64(VaultArchive.chunk - 128)
+        let span = try reader.read(offset: boundaryOffset, length: 512)
+        precondition(span == video.subdata(in: Int(boundaryOffset)..<(Int(boundaryOffset) + 512)))
+        let tailOffset = Int64(video.count - 77)
+        let tail = try reader.read(offset: tailOffset, length: 200)
+        precondition(tail == video.subdata(in: Int(tailOffset)..<video.count))
+        let head = try reader.read(offset: 0, length: 64)
+        precondition(head == video.subdata(in: 0..<64))
+        reader.close()
+        do { _ = try reader.read(offset: 0, length: 16); preconditionFailure("closed reader") } catch {}
+        // Legacy .sealed video in-memory streaming + MP4 ftyp sniffing.
+        var mp4Bytes = Data([0, 0, 0, 20]) + Data("ftypisom".utf8) + Data(repeating: 0x2A, count: 4096)
+        let legacyFile = root.appending(path: "legacy.sealed")
+        try AES.GCM.seal(mp4Bytes, using: new).combined!.write(to: legacyFile)
+        let legacyReader = try VaultArchive.VideoReader(file: legacyFile, key: new)
+        precondition(legacyReader.contentLength == Int64(mp4Bytes.count))
+        precondition(legacyReader.contentType == "public.mpeg-4")
+        let legacyHead = try legacyReader.read(offset: 4, length: 8)
+        precondition(legacyHead == Data("ftypisom".utf8))
+        legacyReader.close()
+        mp4Bytes.removeAll()
+        // Middle-chunk tampering must fail on random-access read of that chunk.
+        let tamperedMid = root.appending(path: "tampered-mid.clip")
+        var midBytes = try Data(contentsOf: restoredClip)
+        midBytes[VaultArchive.chunk + 500] ^= 0xFF
+        try midBytes.write(to: tamperedMid)
+        let midReader = try VaultArchive.VideoReader(file: tamperedMid, key: new)
+        do {
+            _ = try midReader.read(offset: Int64(VaultArchive.chunk + 100), length: 64)
+            preconditionFailure("tampered chunk")
+        } catch {}
+        midReader.close()
         let second = try VaultArchive.restore(archive, code: code, into: target, key: new)
         precondition(restored.folder != second.folder)
         var altered = encrypted
@@ -324,6 +360,7 @@ enum PlusFixtures {
         let playback = root.appending(path: "playback")
         do { try VaultArchive.extract(clip, to: playback, key: old); preconditionFailure("corrupted movie") } catch {}
         precondition(!FileManager.default.fileExists(atPath: playback.path))
+        do { _ = try VaultArchive.VideoReader(file: clip, key: old); preconditionFailure("corrupted terminator") } catch {}
     }
 
     private static func rules() throws {
@@ -340,6 +377,16 @@ enum PlusFixtures {
         precondition(rule.networkFilter["favoriteOnly"] == .flag(true))
         let remote = RemoteRules.Album(id: 1, name: "A", itemCount: 2, filter: rule.networkFilter)
         precondition(remote.query == ["type":"photo","favorite":"1","recentDays":"7"])
+        let richRule = SmartRule(title: "Rich", search: SearchPreset(text: "杭州 合照 未加入相册 4星 RAW 待整理"))
+        precondition(richRule.networkFilter["city"] == .text("杭州"))
+        precondition(richRule.networkFilter["groupPhotosOnly"] == .flag(true))
+        precondition(richRule.networkFilter["outsideAlbumsOnly"] == .flag(true))
+        precondition(richRule.networkFilter["minRating"] == .integer(4))
+        precondition(richRule.networkFilter["rawOnly"] == .flag(true))
+        precondition(richRule.networkFilter["inboxOnly"] == .flag(true))
+        let delNew = try JSONDecoder().decode(NASFolderDeleteResult.self, from: Data(#"{"trashedMediaCount":7,"removedDir":true}"#.utf8))
+        let delOld = try JSONDecoder().decode(NASFolderDeleteResult.self, from: Data(#"{"deletedFolder":"a","trashedCount":3}"#.utf8))
+        precondition(delNew.effectiveTrashedCount == 7 && delNew.removedDir == true && delOld.effectiveTrashedCount == 3)
         let report = LibraryReport.local(photos, records: [:], threshold: 100)
         precondition(report.largeVideoIDs == ["p:7"] && report.years == ["2026"] && report.videos == 1)
         precondition(report.photos == 30 && report.measured == 31 && report.months.reduce(0) { $0 + $1.bytes } == 3100)
@@ -366,6 +413,16 @@ enum PlusFixtures {
         let old = #"{"turn":1,"exposure":0.6,"crop":0.9,"x":0.5,"y":0.5,"ratio":"方形","filter":"鲜明"}"#
         let base = try JSONDecoder().decode(Adjustments.self, from: Data(old.utf8))
         precondition(base.contrast == 1 && base.brightness == 0 && base.vertical == 0)
+        precondition(base.cropRatio == .square && base.filterPreset == .vivid)
+        let canonical = #"{"turn":1,"exposure":0.6,"crop":0.9,"x":0.5,"y":0.5,"ratio":"square","filter":"vivid"}"#
+        let decodedCanonical = try JSONDecoder().decode(Adjustments.self, from: Data(canonical.utf8))
+        precondition(decodedCanonical == base && decodedCanonical.cropRatio == .square && decodedCanonical.filterPreset == .vivid)
+        let originLegacy = try JSONDecoder().decode(EditVersion.Origin.self, from: Data(#""手动调整""#.utf8))
+        let originCanonical = try JSONDecoder().decode(EditVersion.Origin.self, from: Data(#""manual""#.utf8))
+        precondition(originLegacy == .manual && originCanonical == .manual && originCanonical.canonicalID == "manual")
+        precondition(StorySound(anyValue: "舒缓") == .calm && StorySound(anyValue: "calm") == .calm)
+        precondition(StorySound(anyValue: "自选音频") == .custom && StorySound(anyValue: "custom") == .custom)
+        precondition(ReviewKind(anyValue: "完全重复") == .exact && ReviewKind(anyValue: "exact") == .exact)
         var edit = base
         edit.warmth = 1
         edit.saturation = 0

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ const { initSchema } = await import('../../../server/src/db/schema.ts');
 const { createConfig, ensureDataDirs } = await import('../../../server/src/config.ts');
 const { ScanManager } = await import('../../../server/src/media/scanner.ts');
 const { rootIdentity } = await import('../../../server/src/media/libraryRoots.ts');
+const { fileRevision, fileMtimeMs } = await import('../../../server/src/media/hash.ts');
 const { exiftool } = await import('../../../server/src/media/metadata.ts');
 const { setRequestAuth } = await import('../../../server/src/routes/auth.ts');
 const { registerMobileLibrary } = await import('../../../server/src/routes/mobileLibrary.ts');
@@ -108,7 +109,8 @@ async function run(mode, timeline = db) {
     if (mode === 'legacy' && path === '/api/timeline/wall') return reply.code(404).send({});
     const purge = mode === 'purge' && ['/api/media/purge/preview', '/api/media/purge'].includes(path);
     const hdr = mode === 'current' && path === '/api/media/1/hdr';
-    if (!purge && !hdr && !path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
+    const original = mode === 'original' && path === '/api/media/1201/original';
+    if (!purge && !hdr && !original && !path.startsWith('/api/timeline/') && !path.startsWith('/api/family') &&
         !['/api/mobile/search-conditions', '/api/mobile/pick-draft', '/api/media/batch', '/api/media/batch-date'].includes(path)) {
       return reply.code(404).send({});
     }
@@ -118,7 +120,7 @@ async function run(mode, timeline = db) {
     });
   });
   registerTimelineRoutes(app, timeline);
-  if (mode === 'current' || mode === 'purge' || mode === 'handoff') {
+  if (mode === 'current' || mode === 'purge' || mode === 'handoff' || mode === 'original') {
     registerSearchConditions(app, db);
     registerMobileLibrary(app, db, cfg.dataDir);
     registerFamilyAlbums(app, db);
@@ -173,10 +175,18 @@ try {
   assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NULL').get().n, 1530);
   assert.equal(db.prepare('SELECT count(*) n FROM album_media').get().n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM media WHERE id IN (1,2) AND gps_lat=30 AND gps_lng=120 AND location_name='西湖'").get().n, 2);
-  // Two catalog-only entries in an empty, disposable volume. No OS trash calls.
+  // A real, synthetic original outside the initial wall window. Start with no cached digest.
   const photos = join(root, 'photos');
   await mkdir(photos);
   db.prepare('UPDATE libraries SET root_identity=? WHERE id=1').run(rootIdentity(photos));
+  const file = join(photos, '1201.heic');
+  await copyFile(new URL('../../../server/tests/fixtures/synthetic.heic', import.meta.url), file);
+  const stat = await lstat(file, { bigint: true });
+  db.prepare("UPDATE media SET filename='1201.heic', rel_path='1201.heic', ext='.heic', mime_type='image/heic', file_size=?, mtime_ms=?, indexed_file_revision=?, full_hash=NULL WHERE id=1201")
+    .run(Number(stat.size), fileMtimeMs(stat), fileRevision(stat));
+  db.exec("UPDATE media SET missing_since='fixture' WHERE id=1202");
+  await run('original');
+  // Two catalog-only entries in a disposable volume. No OS trash calls.
   db.exec("UPDATE media SET deleted_at='fixture' WHERE id IN (1529,1530)");
   await run('purge');
   assert.equal(db.prepare('SELECT count(*) n FROM media').get().n, 1528);

@@ -57,7 +57,7 @@ test('a failed system share redirects to a clear retry state and removes only it
   const opened: string[] = [];
   const context = {
     self: { location: { origin }, addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb) },
-    URL, Response, crypto,
+    URL, Response, ReadableStream, crypto,
   };
   const share = async () => {
     const form = new FormData();
@@ -138,7 +138,7 @@ test('system shares reject foreign origins and oversized bodies before staging',
   const listeners = new Map<string, (event: unknown) => void>();
   runInNewContext(worker, {
     self: { location: {origin}, addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb) },
-    URL, Response, TransformStream, crypto,
+    URL, Response, ReadableStream, TransformStream, crypto,
     caches: { keys:async () => [],open:async () => ({put:async () => {}}) },
   });
   async function share(from: string | null, count: number, size?: number) {
@@ -152,14 +152,45 @@ test('system shares reject foreign origins and oversized bodies before staging',
     return result.promise;
   }
   assert.equal((await share('https://other.test',1)).status,403);
-  assert.equal((await share(origin,101)).status,413);
+  const oversized = await share(origin,101);
+  assert.equal(oversized.status,413);
+  assert.match(oversized.headers.get('content-type')!, /text\/html; charset=utf-8/);
+  assert.equal(oversized.headers.get('cache-control'), 'no-store');
+  const page = await oversized.text();
+  assert.match(page, /100 个文件.*64 MiB.*分批/);
+  assert.ok(page.includes('href="/?action=import"'));
+  assert.ok(!page.includes('x.jpg'));
   assert.equal((await share(origin,1,1024**3)).status,413);
+  assert.equal((await share(origin,1,66 * 1024**2)).status,413);
   assert.equal((await share('null',1)).status,403);
   for (const from of [null,origin]) {
     const res = await share(from,1);
     assert.equal(res.status,303);
     assert.match(res.headers.get('location')!,/handoff=\d{13}-/);
   }
+});
+
+test('share target cancels an oversized stream without Content-Length or TransformStream', async t => {
+  const worker = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+  const origin = 'https://lumina.test';
+  const listeners = new Map<string, (event: unknown) => void>();
+  const open = t.mock.fn();
+  runInNewContext(worker, {
+    self: { location: { origin }, addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb) },
+    URL, Response, ReadableStream, crypto,
+    caches: { keys: async () => [], open },
+  });
+  const cancel = t.mock.fn();
+  const request = {
+    method: 'POST', url: origin + '/?action=share-target',
+    headers: new Headers({ 'content-type': 'multipart/form-data; boundary=example' }),
+    body: new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(66 * 1024 ** 2)); }, cancel }),
+  };
+  const result = Promise.withResolvers<Response>();
+  listeners.get('fetch')!({ request, respondWith: result.resolve });
+  assert.equal((await result.promise).status, 413);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal(open.mock.callCount(), 0);
 });
 
 test('system share handoffs serialize staging, expire old batches and stop after three active batches', async () => {
@@ -171,7 +202,7 @@ test('system share handoffs serialize staging, expire old batches and stop after
   const keys = new Set([expired, 'another-cache']);
   runInNewContext(worker, {
     self: { location: { origin }, addEventListener: (name: string, cb: (event: unknown) => void) => listeners.set(name, cb) },
-    URL, Response, crypto,
+    URL, Response, ReadableStream, crypto,
     caches: {
       keys: async () => Array.from(keys),
       delete: async (name: string) => keys.delete(name),
@@ -187,7 +218,9 @@ test('system share handoffs serialize staging, expire old batches and stop after
     return result.promise;
   };
   const first = share();
-  assert.equal((await share()).status,429);
+  const busy = await share();
+  assert.equal(busy.status,429);
+  assert.match(await busy.text(), /前一批分享.*重新分享这一批/);
   assert.equal((await first).status,303);
   assert.ok(!keys.has(expired) && keys.has('another-cache'));
   for (let i=0; i<2; i++) assert.equal((await share()).status,303);

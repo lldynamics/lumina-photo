@@ -1,3 +1,4 @@
+import { validateTransferEndpoint } from '../server/src/services/listenerAddress.mjs';
 import { parseAllowedRoots } from '../server/src/services/allowedRoots.mjs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -106,11 +107,19 @@ export function isAutostartEnabled(options = {}) {
 function serviceEnvironment(projectDir) {
   const keys = ['PORT', 'HOST', 'LUMINA_TLS_CERT', 'LUMINA_TLS_KEY', 'LUMINA_PUBLIC_ORIGIN',
     'LUMINA_ALLOWED_ROOTS', 'LUMINA_TRUST_PROXY', 'LUMINA_TRUSTED_PROXY_IPS', 'LUMINA_PROXY_IP_HEADER', 'LUMINA_ALLOW_INSECURE_LAN', 'LUMINA_CORS_ORIGINS',
-    'LUMINA_AUTO_BACKUP_INTERVAL_HOURS', 'LUMINA_AUTO_BACKUP_KEEP', 'LUMINA_TRASH_DIR',
+    'LUMINA_AUTO_BACKUP_INTERVAL_HOURS', 'LUMINA_AUTO_BACKUP_KEEP', 'LUMINA_TRASH_DIR', 'LUMINA_TRASH_RETENTION_DAYS',
+    'LUMINA_AUTO_SNAPSHOT_INTERVAL_HOURS', 'LUMINA_AUTO_SNAPSHOT_KEEP',
+    'LUMINA_LOG_LEVEL', 'LUMINA_LOG_FORMAT', 'LUMINA_TRANSFER_ENDPOINT',
     'LUMINA_SCAN_INTERVAL_MIN', 'LUMINA_SCAN_CONCURRENCY', 'LUMINA_AI_QUIET_HOURS', 'LUMINA_AI_THROTTLE_MS',
     'LUMINA_LG_CACHE_MB', 'LUMINA_VIDEO_HWACCEL', 'LUMINA_VAAPI_DEVICE', 'LUMINA_PERF_INTERVAL_MS'];
   return keys.filter(key => process.env[key]).map(key => {
     const value = process.env[key];
+    // Keep credentials out of both the launch file and the Linux command line.
+    if (key === 'LUMINA_TRANSFER_ENDPOINT') {
+      const endpoint = validateTransferEndpoint(value);
+      if (!endpoint) throw new Error('LUMINA_TRANSFER_ENDPOINT 需要不含登录凭据、查询参数和片段的 HTTPS 地址');
+      return [key, endpoint];
+    }
     if (key === 'LUMINA_ALLOWED_ROOTS') {
       const roots = parseAllowedRoots(value, projectDir);
       return [key, roots.length ? JSON.stringify(roots) : ''];

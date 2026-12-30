@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import { DownloadMeter } from './downloadMeter.js';
 import path from 'node:path';
@@ -95,6 +96,8 @@ interface PendingAiMedia extends MediaRevision {
   rootIdentity: string | null;
   relPath: string;
   ext: string;
+  mediaType: 'photo' | 'video';
+  durationMs: number | null;
 }
 
 const mediaRevision = (row: Record<string, unknown>): MediaRevision => ({
@@ -208,7 +211,7 @@ export class AiManager {
       if (mirror === 'mirror' || mirror === 'official') this.hfMirror = mirror;
       const scope = readSetting('ai_ocr_scope');
       if (scope === 'screenshots' || scope === 'all') this.ocrScope = scope;
-    } catch { /* ignore initial boot table missing cases */ }
+    } catch { /* ignore initial boot table missing cases */ debugFallback('aiManager.loadSettings'); }
   }
 
   private saveSetting(key: string, value: string): void {
@@ -319,7 +322,7 @@ export class AiManager {
       throw error;
     }
     for (const cb of this.subscribers) {
-      try { cb(status); } catch { /* ignore subscriber errors */ }
+      try { cb(status); } catch { /* ignore subscriber errors */ debugFallback('aiManager.notifySubscriber'); }
     }
   }
 
@@ -430,12 +433,13 @@ export class AiManager {
     if (!counts) {
       const scope = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
       const photo = "m.media_type = 'photo'";
+      const visual = "m.media_type IN ('photo', 'video')";
       const ocrEligible = this.ocrScope === 'screenshots' ? `${photo} AND m.is_screenshot = 1` : photo;
       const totals = this.db
         .prepare(
-          `SELECT COUNT(*) FILTER (WHERE ${photo}) AS photos,
-                  COUNT(*) FILTER (WHERE ${photo} AND ai.clip_done = 1) AS clip_done,
-                  COUNT(*) FILTER (WHERE ${photo} AND ai.face_done = 1) AS face_done,
+          `SELECT COUNT(*) FILTER (WHERE ${visual}) AS photos,
+                  COUNT(*) FILTER (WHERE ${visual} AND ai.clip_done = 1) AS clip_done,
+                  COUNT(*) FILTER (WHERE ${visual} AND ai.face_done = 1) AS face_done,
                   COUNT(*) FILTER (WHERE ${ocrEligible}) AS ocr_total,
                   COUNT(*) FILTER (WHERE ${ocrEligible} AND ai.ocr_done = 1) AS ocr_done,
                   COUNT(*) FILTER (WHERE TRIM(ai.ocr_text) != '') AS ocr_with_text
@@ -446,7 +450,7 @@ export class AiManager {
       const faces = this.db
         .prepare(
           `SELECT COUNT(*) AS faces, COUNT(DISTINCT p.id) FILTER (WHERE p.is_hidden = 0) AS people,
-                  COUNT(DISTINCT mf.media_id) FILTER (WHERE mf.person_id IS NULL AND ${photo}
+                  COUNT(DISTINCT mf.media_id) FILTER (WHERE mf.person_id IS NULL AND ${visual}
                     AND length(mf.embedding) > 0
                     AND EXISTS (SELECT 1 FROM media_ai_state a WHERE a.media_id = mf.media_id AND a.face_done = 1)
                   ) AS pending_clustering
@@ -617,7 +621,15 @@ export class AiManager {
   }
 
   private async resolveAnalysisImageSource(
-    row: { id: number; rootPath: string; rootIdentity: string | null; relPath: string; ext: string },
+    row: {
+      id: number;
+      rootPath: string;
+      rootIdentity: string | null;
+      relPath: string;
+      ext: string;
+      mediaType?: 'photo' | 'video';
+      durationMs?: number | null;
+    },
     preferThumb: boolean,
     allowSmFallbackWhenOffline = false,
   ): Promise<{ filePath: string; cleanup: () => Promise<void>; offline?: false } | { offline: true } | null> {
@@ -635,12 +647,20 @@ export class AiManager {
     }
 
     const noop = async () => {};
+    const isVideo = row.mediaType === 'video';
     const decodeOriginal = async () => {
       if (!absPath) return null;
       const extLower = row.ext.toLowerCase();
-      if (HEIC_EXTS.has(extLower) || RAW_EXTS.has(extLower)) {
-        const filePath = await ensureLargePreview(this.cfg, row.id, absPath, extLower, 'photo', null,
-          { libraryRoot: row.rootPath, checkAccess: noop });
+      if (isVideo || HEIC_EXTS.has(extLower) || RAW_EXTS.has(extLower)) {
+        const filePath = await ensureLargePreview(
+          this.cfg,
+          row.id,
+          absPath,
+          extLower,
+          isVideo ? 'video' : 'photo',
+          row.durationMs ?? null,
+          { libraryRoot: row.rootPath, checkAccess: noop },
+        );
         return { filePath, cleanup: noop };
       }
       return { filePath: absPath, cleanup: noop };
@@ -650,6 +670,12 @@ export class AiManager {
       if (fs.existsSync(smThumb)) return { filePath: smThumb, cleanup: noop };
       if (fs.existsSync(lgThumb)) return { filePath: lgThumb, cleanup: noop };
       return rootOnline ? decodeOriginal() : { offline: true };
+    }
+    if (isVideo) {
+      if (fs.existsSync(lgThumb)) return { filePath: lgThumb, cleanup: noop };
+      if (absPath) return decodeOriginal();
+      if (!rootOnline) return allowSmFallbackWhenOffline && fs.existsSync(smThumb) ? { filePath: smThumb, cleanup: noop } : { offline: true };
+      return fs.existsSync(smThumb) ? { filePath: smThumb, cleanup: noop } : null;
     }
     if (absPath) return decodeOriginal();
     if (fs.existsSync(lgThumb)) return { filePath: lgThumb, cleanup: noop };
@@ -684,7 +710,7 @@ export class AiManager {
     this.quietHoursTimer = setTimeout(() => {
       this.quietHoursTimer = null;
       if (this.stoppedAll) return;
-      void this.queueAutoIndexForNewMedia().catch(() => undefined);
+      void this.queueAutoIndexForNewMedia().catch(() => debugFallback('aiManager.quietHoursIndex'));
     }, delayMs);
     this.quietHoursTimer.unref?.();
   }
@@ -825,12 +851,13 @@ export class AiManager {
       params.push(JSON.stringify([...excludeIds]));
     }
 
+    const mediaFilter = key === 'ocr' ? "m.media_type = 'photo'" : "m.media_type IN ('photo', 'video')";
     const rows = this.db
       .prepare(
         `SELECT m.id, m.library_id, m.folder_path, m.filename, l.root_path, l.root_identity, m.rel_path, m.ext,
-                m.mtime_ms, m.file_size, m.indexed_file_revision, m.taken_at_ts
+                m.media_type, m.duration_ms, m.mtime_ms, m.file_size, m.indexed_file_revision, m.taken_at_ts
          FROM media m JOIN libraries l ON l.id = m.library_id LEFT JOIN media_ai_state ai ON ai.media_id = m.id
-         WHERE m.deleted_at IS NULL AND m.missing_since IS NULL AND m.media_type = 'photo' AND ${filters.join(' AND ')}
+         WHERE m.deleted_at IS NULL AND m.missing_since IS NULL AND ${mediaFilter} AND ${filters.join(' AND ')}
          ORDER BY m.taken_at_ts DESC, m.id DESC LIMIT 20`,
       )
       .all(...params) as Array<Record<string, unknown>>;
@@ -846,6 +873,8 @@ export class AiManager {
       rootIdentity: r.root_identity == null ? null : String(r.root_identity),
       relPath: String(r.rel_path),
       ext: String(r.ext),
+      mediaType: r.media_type === 'video' ? 'video' : 'photo',
+      durationMs: r.duration_ms == null ? null : toNumber(r.duration_ms),
     }));
   }
 
@@ -986,7 +1015,7 @@ export class AiManager {
 
     if (committed) this.invalidateFaceCentroidCache();
     for (const fid of staleFaceIds) {
-      fs.promises.unlink(path.join(this.cfg.facesCacheDir, `${fid}.webp`)).catch(() => {});
+      fs.promises.unlink(path.join(this.cfg.facesCacheDir, `${fid}.webp`)).catch(() => debugFallback('aiManager.removeFaceThumbnail'));
     }
   }
 
@@ -1127,7 +1156,7 @@ export class AiManager {
           if (failed.size > 10_000) failed.delete(failed.keys().next().value!);
           deferredIds.add(item.id);
         } finally {
-          await source.cleanup().catch(() => {});
+          await source.cleanup().catch(() => debugFallback('aiManager.cleanUpSource'));
         }
 
         this.emitStatus(false);
@@ -1150,8 +1179,8 @@ export class AiManager {
   private photoScope(allowedLibraryIds?: number[] | null, folder?: SemanticSearchFolder) {
     const global = buildScopedMediaFilter(this.db, 'm', allowedLibraryIds);
     return folder
-      ? buildWhereClause(this.db, { ...folder, mediaType: 'photo' }, global.clauses, global.params)
-      : { sql: `WHERE m.deleted_at IS NULL AND m.media_type = 'photo' ${global.andSql}`, params: global.params };
+      ? buildWhereClause(this.db, { ...folder }, global.clauses, global.params)
+      : { sql: `WHERE m.deleted_at IS NULL AND m.media_type IN ('photo', 'video') ${global.andSql}`, params: global.params };
   }
 
   private buildVectorSearchResponse(opts: {
@@ -1269,9 +1298,10 @@ export class AiManager {
     if (isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys)) return null;
     const libCond = buildAllowedLibraryCondition('m.library_id', allowedLibraryIds);
     const selectSource = this.db.prepare(
-      `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext, m.mtime_ms, m.file_size, m.indexed_file_revision
+      `SELECT m.id, m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext, m.media_type, m.duration_ms,
+              m.mtime_ms, m.file_size, m.indexed_file_revision
        FROM media m JOIN libraries l ON l.id = m.library_id
-       WHERE m.id = ? AND m.deleted_at IS NULL AND m.media_type = 'photo' ${libCond.clause ? `AND ${libCond.clause}` : ''}`,
+       WHERE m.id = ? AND m.deleted_at IS NULL AND m.media_type IN ('photo', 'video') ${libCond.clause ? `AND ${libCond.clause}` : ''}`,
     );
     const sourceCheck = selectSource.get(mediaId, ...libCond.params);
     if (!sourceCheck) return null;
@@ -1303,6 +1333,8 @@ export class AiManager {
             rootIdentity: sourceCheck.root_identity == null ? null : String(sourceCheck.root_identity),
             relPath: String(sourceCheck.rel_path),
             ext: String(sourceCheck.ext),
+            mediaType: sourceCheck.media_type === 'video' ? 'video' : 'photo',
+            durationMs: sourceCheck.duration_ms == null ? null : toNumber(sourceCheck.duration_ms),
           },
           true,
         );
@@ -1313,7 +1345,7 @@ export class AiManager {
               this.markClipDone(mediaId, vec, expected);
             }
           } finally {
-            await source.cleanup().catch(() => {});
+            await source.cleanup().catch(() => debugFallback('aiManager.cleanUpSource'));
           }
         }
       }

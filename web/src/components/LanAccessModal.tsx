@@ -44,7 +44,7 @@ export const LanAccessModal: React.FC<{
       open={open} embedded={embedded} onClose={onClose}
       ariaLabel="多设备与远程访问向导" title="多设备与远程访问向导"
       subtitle="支持家庭 Wi-Fi 扫码直连，或通过 Tailscale / Cloudflare 安全远程查看相册"
-      icon={tab === 'lan' ? <Wifi className="w-5 h-5 text-blue-500" /> : <Globe className="w-5 h-5 text-indigo-500" />}
+      icon={tab === 'lan' ? <Wifi className="w-5 h-5 text-[var(--lumina-accent-text)]" /> : <Globe className="w-5 h-5 text-[var(--lumina-accent-text)]" />}
       maxWidthClass="max-w-xl"
     >
       <UnderlineTabs
@@ -54,7 +54,6 @@ export const LanAccessModal: React.FC<{
           { id: 'lan', label: '局域网扫码访问', icon: <Wifi className="w-3.5 h-3.5" /> },
           {
             id: 'remote', label: '外网安全远程访问 (Tailscale / Cloudflare)', icon: <Globe className="w-3.5 h-3.5" />,
-            activeClassName: 'border-indigo-600 text-indigo-600 dark:text-indigo-400',
           },
         ]}
       />
@@ -69,7 +68,7 @@ export const LanAccessModal: React.FC<{
                 : '本机使用数据目录中的 .owner-access 凭据登录，局域网登录需要管理员口令或家庭账号'}
             </span>
           </div>
-          <button type="button" onClick={onOpenSecurity} className="text-blue-600 dark:text-blue-400 hover:underline font-medium shrink-0">
+          <button type="button" onClick={onOpenSecurity} className="text-[var(--lumina-accent-text)] hover:underline font-medium shrink-0">
             {authStatus?.hasPasscode ? '管理口令与成员' : '设置访问口令'}
           </button>
         </div>
@@ -80,7 +79,7 @@ export const LanAccessModal: React.FC<{
             <button
               type="button"
               onClick={() => setRetrySeq((n) => n + 1)}
-              className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-medium"
+              className="px-3.5 py-1.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white font-medium transition-colors"
             >
               重新检测
             </button>
@@ -95,7 +94,7 @@ export const LanAccessModal: React.FC<{
                 <div className="min-w-0 space-y-2">
                   <div className="font-medium">配置的 HTTPS 访问地址</div>
                   <div className="font-mono text-xs break-all">{info.publicUrl}</div>
-                  <button type="button" onClick={() => void copy(info.publicUrl!)} className="text-xs text-blue-600 dark:text-blue-400 hover:underline">
+                  <button type="button" onClick={() => void copy(info.publicUrl!)} className="text-xs text-[var(--lumina-accent-text)] hover:underline">
                     {copiedUrl === info.publicUrl ? '已复制' : '复制地址'}
                   </button>
                 </div>
@@ -166,7 +165,7 @@ export const LanAccessModal: React.FC<{
                       </div>
                       <div className="font-mono text-xs font-medium truncate">{addr.url}</div>
                     </div>
-                    <button type="button" onClick={() => void copy(addr.url)} className="w-full py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 flex items-center justify-center gap-1.5">
+                    <button type="button" onClick={() => void copy(addr.url)} className="w-full py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700 flex items-center justify-center gap-1.5 transition-colors">
                       {copiedUrl === addr.url ? <><Check className="w-3.5 h-3.5 text-emerald-500" />已复制</> : <><Copy className="w-3.5 h-3.5" />复制链接</>}
                     </button>
                   </div>
@@ -174,7 +173,7 @@ export const LanAccessModal: React.FC<{
               </div>
             )}
 
-            <Notice tone="info" icon={<Smartphone className="w-4 h-4 text-blue-500" />} className="p-3 border-none">
+            <Notice tone="info" icon={<Smartphone className="w-4 h-4 text-[var(--lumina-accent-text)]" />} className="p-3 border-none">
               iPhone 上的「Lumina 相册」既能看图也能备份。打开「连接 NAS」扫描这里的 HTTPS 地址登录看图，扫描「设备与备份」里的接收端配对码备份原件。HTTP 地址仅供浏览器使用。手机浏览器打开后，点击浏览器菜单「添加到主屏幕」，即可作为独立全屏 App 使用，支持系统手势返回与双指缩放。
             </Notice>
           </>

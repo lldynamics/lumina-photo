@@ -206,7 +206,7 @@ export default function FamilyView() {
           <button type="button" className="tool-primary" onClick={() => setToolDialog({ kind: 'createFamily' })}><Plus />新建</button>
         )}
       </CollectionHeader>
-      <section key={activeAlbumId ?? 'list'} aria-label="家庭相册内容" className="@container flex-1 min-h-0 overflow-y-auto">
+      <section key={activeAlbumId ?? 'list'} data-scroll-container="true" aria-label="家庭相册内容" className="@container flex-1 min-h-0 overflow-y-auto">
         {!data ? <LoadNotice error={error} retry={reload} /> : activeAlbumId ? (
           album ? <AlbumDetail key={String(user) + "/" + album.id} album={album} reload={reload} dirty={dirty} setDirty={setDirty} /> :
             <div className="text-center p-6"><p className="text-sm mb-4">相册已不可用或你已不再是成员</p>

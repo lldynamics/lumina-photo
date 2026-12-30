@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { KeyRound, Lock, Settings, ShieldAlert, Unlock } from 'lucide-react';
+import { KeyRound, Settings, ShieldAlert, Unlock } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import type { LibraryFolderTree } from '../lib/types';
+import { LockedVaultIllustration } from './shared/Illustrations';
 import { INPUT_CLS, Notice } from './shared/ui';
 
 export const LockedFolderGate: React.FC<{
@@ -31,15 +32,15 @@ export const LockedFolderGate: React.FC<{
   };
 
   return (
-    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-      <div className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/90 shadow-xl p-6 space-y-4">
-        <div className="mx-auto w-14 h-14 rounded-2xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-          <Lock className="w-7 h-7" />
+    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center lumina-mesh-bg">
+      <div className="lumina-modal-in w-full max-w-sm rounded-3xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)]/92 backdrop-blur-xl shadow-2xl p-6 sm:p-7 space-y-4">
+        <div className="flex justify-center">
+          <LockedVaultIllustration className="w-22 h-22" />
         </div>
         <div className="space-y-1">
-          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">相册访问锁</h2>
+          <h2 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">相册访问锁</h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono break-all">{displayLabel}</p>
-          <p className="text-[11px] text-zinc-400 pt-0.5">请输入独立口令以查看此目录。解锁仅在当前会话有效，磁盘原文件保持原样。</p>
+          <p className="text-[11px] text-zinc-400 pt-0.5 leading-relaxed">请输入独立口令以查看此目录。解锁仅在当前会话有效，磁盘原文件保持原样。</p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3 text-left">
@@ -58,7 +59,7 @@ export const LockedFolderGate: React.FC<{
         </form>
 
         {isAdmin && onOpenManagePrivacy && (
-          <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800">
+          <div className="pt-2 border-t border-[var(--lumina-border)]">
             <button type="button" onClick={onOpenManagePrivacy} className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 transition-colors">
               <Settings className="w-3 h-3" />管理相册访问锁或重置口令
             </button>

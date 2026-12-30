@@ -40,6 +40,24 @@ private actor RestoredDirectories {
             }
         }
         let still = try receipt([(picture,"photo")])
+        let suite = "lumina.test." + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        var observed = still
+        observed.scope = String(repeating: "a", count: 64)
+        let summary = BackupSampleSummary(date: Date(timeIntervalSince1970: 1_700_000_000), selected: 1, completed: 1, passed: 1)
+        summary.save(for: [observed], defaults: preferences)
+        precondition(BackupSampleSummary.last(scope: observed.scope, defaults: preferences) == nil)
+        observed.syntheticOnly = false
+        summary.save(for: [observed], defaults: preferences)
+        precondition(BackupSampleSummary.last(scope: observed.scope, defaults: preferences) == summary)
+        precondition(BackupSampleSummary.last(scope: String(repeating: "b", count: 64), defaults: preferences) == nil)
+        let incomplete = BackupSampleSummary(date: Date(), selected: 1, completed: 0, passed: 0)
+        incomplete.save(for: [observed], defaults: preferences)
+        precondition(BackupSampleSummary.last(scope: observed.scope, defaults: preferences)?.complete == false)
+        let saved = try JSONEncoder().encode(summary)
+        let fields = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+        precondition(Set(fields.keys) == ["date", "selected", "completed", "passed"])
         let restored = try await inspect(still, [photo])
         precondition(restored.contains("照片已解码") && !still.verifiedBackup)
         let movieRow = try receipt([(clip,"video")])
@@ -115,7 +133,7 @@ private actor RestoredDirectories {
             return try await BackupSample.restore(row, serverId: fixture.serverId, targetId: fixture.targetId,
                 deviceId: device, request: request, session: session)
         }
-        precondition(fixture.samples.count == 4)
+        precondition(fixture.samples.count == 7)
         for (index, detail) in ["照片已解码", "抽帧成功", "实况配对一致"].enumerated() {
             let report = try await get(fixture.samples[index], port: fixture.port, device: fixture.deviceId)
             precondition(report.contains(detail))
@@ -124,6 +142,19 @@ private actor RestoredDirectories {
             _ = try await get(fixture.samples[3], port: fixture.port, device: fixture.deviceId)
             fatalError("read a primary without a backup")
         } catch BackupSample.Issue.missing {}
+        let edited = fixture.samples[4]
+        precondition(edited.hasCompleteInventory && !edited.verifiedBackup && edited.hasEditAttachment)
+        let all = try await get(edited, port: fixture.port, device: fixture.deviceId)
+        precondition(all.contains("4 个资源读回一致") && all.contains("原片和编辑后照片已解码"))
+        do {
+            _ = try await get(fixture.samples[5], port: fixture.port, device: fixture.deviceId)
+            fatalError("accepted a missing edit attachment")
+        } catch BackupSample.Issue.missing {}
+        do {
+            _ = try await get(fixture.samples[6], port: fixture.port, device: fixture.deviceId)
+            fatalError("accepted an unreadable edited image")
+        } catch BackupSample.Issue.photo {}
+        print("PASS edited photo: four independent resources, missing attachment and unreadable render")
         do {
             _ = try await get(fixture.samples[0], port: fixture.port, device: "different")
             fatalError("restored for a different device")

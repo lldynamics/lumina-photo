@@ -1,8 +1,9 @@
+import { debugFallback } from './debug';
 import type { ReviewedVersion } from './trashReview';
 import { galleryFetch, sessionProof, transferDevice } from './gallerySession';
 import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary } from '../../../shared/timelineBinary';
 import type {
-  TriageExchange, TriageSnapshot, AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
+  ActiveSessionInfo, AuditLogEntry, DbSnapshotItem, DatabaseSnapshotResponse, ReceiverSetup, TriageExchange, TriageSnapshot, AiStatusResponse, AiTaskKey, AlbumNode, AuthStatusResponse, BackupArchiveItem, BackupProgress, BackupRestoreResult,
   BackupSummaryResponse, BatchActionRequest, BatchActionResult, BatchDateRequest, ChunkedUploadInitResponse,
   ClearCacheResult, ClearCacheTarget, ClientDuplicateCheckRequest, ClientDuplicateCheckResponse,
   DirBrowseResponse, DuplicateGroup, DuplicateReview, ExportRequest, FamilyUser, FolderPrivacyListResponse, FolderPrivacyRuleItem,
@@ -37,7 +38,7 @@ async function ensureResponseOk(res: Response): Promise<void> {
     if (data?.error) msg = data.error;
     if (data?.authRequired) authRequired = true;
     if (data?.folderLocked) folderLocked = true;
-  } catch { /* ignore non-json */ }
+  } catch { /* ignore non-json */ debugFallback('api.parseErrorResponse'); }
   throw new ApiHttpError(msg, res.status, authRequired, folderLocked);
 }
 
@@ -159,11 +160,11 @@ export const api = {
   getSystemInfo: (signal?: AbortSignal) => apiGet<SystemInfo>('/api/system/info', signal),
   getSoftwareUpdates: (signal?: AbortSignal) => apiGet<SoftwareUpdateStatus>('/api/system/updates', signal),
   checkSoftwareUpdates: (signal?: AbortSignal) => apiPost<SoftwareUpdateStatus>('/api/system/updates/check', undefined, signal),
-  getSystemDiagnostics: (refresh = false) =>
-    apiGet<SystemDiagnostics>(`/api/system/diagnostics${refresh ? '?refresh=1' : ''}`),
+  getSystemDiagnostics: (refresh = false, signal?: AbortSignal) =>
+    apiGet<SystemDiagnostics>(`/api/system/diagnostics${refresh ? '?refresh=1' : ''}`, signal),
   clearSystemCache: (targets: ClearCacheTarget[]) =>
     apiPost<ClearCacheResult>('/api/system/clear-cache', { targets }),
-  getNetworkInfo: () => apiGet<NetworkInfo>('/api/system/network'),
+  getNetworkInfo: (signal?: AbortSignal) => apiGet<NetworkInfo>('/api/system/network', signal),
   browseDirs: (dirPath?: string, signal?: AbortSignal) =>
     apiGet<DirBrowseResponse>(`/api/system/browse-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`, signal),
 
@@ -269,7 +270,7 @@ export const api = {
   updateTag: (id: number, patch: { path?: string; color?: string | null }) => apiPatch<{ tags: TagItem[] }>(`/api/tags/${id}`, patch),
   deleteTag: (id: number) => apiDelete<{ ok: boolean; tags: TagItem[] }>(`/api/tags/${id}`),
 
-  getShares: () => apiGet<{ shares: ShareItem[] }>('/api/shares'),
+  getShares: (signal?: AbortSignal) => apiGet<{ shares: ShareItem[] }>('/api/shares', signal),
   createShare: (payload: {
     title?: string; shareType: 'album' | 'selection' | 'folder'; albumId?: number; libraryId?: number;
     folderPath?: string; mediaIds?: number[]; passcode?: string; allowDownload?: boolean; stripExif?: boolean; expiresInHours?: number | null;
@@ -520,6 +521,7 @@ export const api = {
     apiPost<{ ok: boolean; libraries: LibraryFolderTree[] }>('/api/folder-privacy/lock', payload ?? { all: true }),
 
   getBackupService: () => apiGet<{ endpoint: string | null }>('/api/ingest/backup-service'),
+  getReceiverSetup: (id: number, signal?: AbortSignal) => apiGet<ReceiverSetup>('/api/ingest/watchers/' + id + '/receiver-setup', signal),
   getIngestWatchers: (signal?: AbortSignal) => apiGet<{ watchers: IngestWatcher[] }>('/api/ingest/watchers', signal),
   createIngestWatcher: (payload: IngestWatcherCreateRequest) => apiPost<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>('/api/ingest/watchers', payload),
   updateIngestWatcher: (id: number, patch: IngestWatcherUpdateRequest) => apiPatch<{ watcher: IngestWatcher; watchers: IngestWatcher[] }>(`/api/ingest/watchers/${id}`, patch),
@@ -532,4 +534,27 @@ export const api = {
     apiPost<SourceCleanupResult & { watcher: IngestWatcher }>(`/api/ingest/watchers/${id}/cleanup`, payload, signal),
   createTransferPairing: (payload: TransferPairingRequest) =>
     apiPost<TransferPairingResponse>('/api/ingest/transfer-pairing', payload),
+
+  getActiveSessions: (signal?: AbortSignal) => apiGet<{ sessions: ActiveSessionInfo[] }>('/api/auth/sessions', signal),
+  revokeActiveSession: (tokenHash: string) =>
+    apiDelete<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(tokenHash)}`),
+  revokeOtherSessions: () => apiPost<{ ok: boolean; revokedCount: number }>('/api/auth/sessions/revoke-others', {}),
+
+  getAuditLogs: (params?: { limit?: number; beforeId?: number; action?: string }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.beforeId) qs.set('beforeId', String(params.beforeId));
+    if (params?.action) qs.set('action', params.action);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiGet<{ items: AuditLogEntry[]; hasMore: boolean }>(`/api/system/audit-logs${suffix}`, signal);
+  },
+
+  getDatabaseSnapshots: (signal?: AbortSignal) => apiGet<DatabaseSnapshotResponse>('/api/backup/snapshots', signal),
+  createDatabaseSnapshot: (label?: string) =>
+    apiPost<DbSnapshotItem>('/api/backup/snapshots', label ? { label } : {}),
+  verifyDatabaseSnapshots: () => apiPost<{ items: DbSnapshotItem[] }>('/api/backup/snapshots/verify'),
+  rehearseDatabaseSnapshot: (name: string, revision: string) =>
+    apiPost<DbSnapshotItem>('/api/backup/snapshots/' + encodeURIComponent(name) + '/rehearse', { revision }),
+  deleteDatabaseSnapshot: (name: string, revision: string) =>
+    apiDelete<{ ok: boolean }>('/api/backup/snapshots/' + encodeURIComponent(name), { revision }),
 };

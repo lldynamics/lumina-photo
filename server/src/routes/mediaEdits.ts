@@ -134,3 +134,7 @@ export function assertEditSelection(db: DatabaseSync, ids: number[], scoped: num
         (pages && editPageVersion(rows) !== pages[index])) throw editSelectionChanged();
   }
 }
+
+export function normalizeTagPath(raw: string): string {
+  return raw.trim().replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
+}

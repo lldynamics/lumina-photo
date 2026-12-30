@@ -13,6 +13,7 @@ import { buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
+import { hashSecretAsync } from '../src/services/cryptoAuth.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
@@ -98,7 +99,7 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     await makeTestVideo(path.join(photosDir, 'LIVE_999.mov'), 1.2);
     await makeTestVideo(path.join(photosDir, 'movie.mp4'), 2);
 
-    cfg = createConfig({ dataDir, port: 0, scanConcurrency: 2 });
+    cfg = createConfig({ dataDir, allowedRoots: [rootDir], port: 0, scanConcurrency: 2 });
     ensureDataDirs(cfg);
 
     db = openDatabase(cfg.dbPath);
@@ -142,6 +143,7 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
       payload: { name: 'API Test Library', rootPath: photosDir },
     });
     assert.equal(addLibRes.statusCode, 201);
+    assert.equal(addLibRes.json().library.isReadonly, false);
     const libId = addLibRes.json().library.id as number;
 
     // Wait for the initial scan, including ExifTool startup on hosted runners.
@@ -315,7 +317,7 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
         title: '私密分享',
         shareType: 'selection',
         mediaIds: [photoId1],
-        passcode: '1234',
+        passcode: 'new-1234',
         allowDownload: true,
       },
     });
@@ -348,7 +350,7 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     const goodUnlock = await app.inject({
       method: 'POST',
       url: `/api/public/shares/${token}/unlock`,
-      payload: { passcode: '1234' },
+      payload: { passcode: 'new-1234' },
     });
     assert.equal(goodUnlock.statusCode, 200);
     const setCookieHeader = goodUnlock.headers['set-cookie'];
@@ -381,6 +383,15 @@ describe('HTTP API, Range Video, LAN Shares & OS Trash Purge Safety', () => {
     assert.equal(zipRes.statusCode, 200);
     assert.equal(zipRes.headers['content-type'], 'application/zip');
     assert.ok(zipRes.rawPayload.length > 100);
+
+    // Synthetic legacy rows retain their old unlock policy. New links reject short codes.
+    db.prepare('UPDATE shares SET passcode_hash=? WHERE token=?').run(await hashSecretAsync('1234'), token);
+    const legacy = await app.inject({ method: 'POST', url: `/api/public/shares/${token}/unlock`, payload: { passcode: '1234' } });
+    assert.equal(legacy.statusCode, 200);
+    for (const passcode of ['1234', ' 1234567 ', '        ', '🌙'.repeat(7), '🌙'.repeat(129)]) {
+      const res = await app.inject({ method: 'POST', url: '/api/shares', payload: { shareType: 'selection', mediaIds: [photoId1], passcode } });
+      assert.equal(res.statusCode, 400);
+    }
   });
 
   it('requires soft-trash + double confirmation before moving original & Live Photo files to OS Trash', async () => {

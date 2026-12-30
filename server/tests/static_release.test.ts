@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import zlib from 'node:zlib';
 import { buildApp } from '../src/app.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
@@ -66,7 +67,20 @@ test('a running server serves assets from the current web build and returns 404 
   const after = await app.inject('/assets/index-current.js');
   assert.equal(after.statusCode, 200);
   assert.match(String(after.headers['content-type']), /javascript/);
+  assert.match(String(after.headers['cache-control']), /immutable/);
   assert.equal(after.body, "console.log('current');");
+
+  // Large content-hashed static bundles are compressed via Brotli when requested.
+  const largeBundle = `export const payload = ${JSON.stringify('lumina-bundle-'.repeat(200))};\n`;
+  await fs.writeFile(path.join(dist, 'assets', 'chunk-large.js'), largeBundle);
+  const compressed = await app.inject({
+    url: '/assets/chunk-large.js',
+    headers: { 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(compressed.statusCode, 200);
+  assert.equal(compressed.headers['content-encoding'], 'br');
+  assert.match(String(compressed.headers['cache-control']), /immutable/);
+  assert.equal(zlib.brotliDecompressSync(compressed.rawPayload).toString('utf8'), largeBundle);
   const head = await app.inject({ method: 'HEAD', url: '/assets/index-current.js' });
   assert.equal(head.statusCode, 200);
   assert.equal(head.body, '');

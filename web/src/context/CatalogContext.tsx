@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useOptionalSnapshot, useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import { useLibraryRealtime } from '../hooks/useLibraryRealtime';
 import { api } from '../lib/api';
 import { getUserPermissions } from '../lib/permissions';
 import {
   loadMapPreferences, loadUserPreferences, normalizeUserPreferences,
-  resolveThemeIsDark, saveMapPreferences, saveUserPreferences,
+  resolveTheme, resolveThemeColor, resolveThemeIsDark, saveMapPreferences, saveUserPreferences,
   type UserPreferences,
 } from '../lib/preferences';
 import { createAppContext } from './createAppContext';
@@ -24,12 +25,16 @@ function useCatalogController() {
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
+  const resolvedTheme = resolveTheme(sharedPreferences.themeMode, systemPrefersDark);
   const darkMode = resolveThemeIsDark(sharedPreferences.themeMode, systemPrefersDark);
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-    const themeColor = darkMode ? '#0f1115' : '#ffffff';
+    const root = document.documentElement;
+    root.classList.toggle('dark', darkMode);
+    root.dataset.theme = resolvedTheme;
+    root.dataset.tileStyle = sharedPreferences.tileStyle;
+    const themeColor = resolveThemeColor(resolvedTheme);
     document.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.setAttribute('content', themeColor));
-  }, [darkMode]);
+  }, [darkMode, resolvedTheme, sharedPreferences.tileStyle]);
 
   const [reloadToken, setReloadToken] = useState(0);
   const triggerReload = useCallback(() => setReloadToken((t) => t + 1), []);
@@ -52,22 +57,30 @@ function useCatalogController() {
   );
 
   const [privacyRefreshNonce, setPrivacyRefreshNonce] = useState(0);
-  const [toasts, setToasts] = useState<ToastState[]>([]);
+  const toastStore = useSignalStore<ToastState[]>([]);
+  const setToasts = toastStore.set;
   const toastSeqRef = useRef(0);
-  useEffect(() => { setToasts([]); }, [realtime.authScope, privacyRefreshNonce]);
+  useEffect(() => { setToasts([]); }, [realtime.authScope, privacyRefreshNonce, setToasts]);
+  // Expiration continues while the stack is hidden behind an overlay.
   useEffect(() => {
-    const deadline = Math.min(...toasts.map(item => item.pausedAt === undefined ? item.expiresAt : Infinity));
-    if (!Number.isFinite(deadline)) return;
-    const timer = window.setTimeout(() => {
-      const now = performance.now();
-      setToasts(queue => queue.filter(item => item.pausedAt !== undefined || item.expiresAt > now));
-    }, Math.max(0, deadline - performance.now()));
-    return () => window.clearTimeout(timer);
-  }, [toasts]);
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      const deadline = Math.min(...toastStore.getSnapshot().map(item => item.pausedAt === undefined ? item.expiresAt : Infinity));
+      if (!Number.isFinite(deadline)) return;
+      timer = window.setTimeout(() => {
+        const now = performance.now();
+        setToasts(queue => queue.filter(item => item.pausedAt !== undefined || item.expiresAt > now));
+      }, Math.max(0, deadline - performance.now()));
+    };
+    const stop = toastStore.subscribe(schedule);
+    schedule();
+    return () => { stop(); window.clearTimeout(timer); };
+  }, [toastStore, setToasts]);
 
   const perms = getUserPermissions(authStatus);
-  const latestRef = useRef({ mapOwner, savedMapPreferences, darkMode });
-  latestRef.current = { mapOwner, savedMapPreferences, darkMode };
+  const latestRef = useRef({ mapOwner, savedMapPreferences, darkMode, themeMode: sharedPreferences.themeMode });
+  latestRef.current = { mapOwner, savedMapPreferences, darkMode, themeMode: sharedPreferences.themeMode };
 
   const actions = useMemo(() => {
     const showToast = (msg: string, options?: { action?: ToastAction; durationMs?: number }) => {
@@ -100,6 +113,15 @@ function useCatalogController() {
       }
     };
 
+    let lastLightMode: 'light' | 'paper' = 'light';
+    let lastDarkMode: 'dark' | 'oled' = 'dark';
+    const rememberVariant = (mode: UserPreferences['themeMode']) => {
+      if (mode === 'light' || mode === 'paper') lastLightMode = mode;
+      else if (mode === 'dark' || mode === 'oled') lastDarkMode = mode;
+    };
+    const initialMode = latestRef.current.themeMode;
+    rememberVariant(initialMode);
+
     return {
       triggerReload,
       // Opening a tool clears passive notices only. Actions require an explicit id.
@@ -110,8 +132,15 @@ function useCatalogController() {
       },
       bumpPrivacyRefresh: () => setPrivacyRefreshNonce((n) => n + 1),
       showToast,
-      updatePreferences,
-      toggleDarkMode: () => updatePreferences({ themeMode: latestRef.current.darkMode ? 'light' : 'dark' }),
+      updatePreferences: (patch: Partial<UserPreferences>) => {
+        if (patch.themeMode) rememberVariant(patch.themeMode);
+        updatePreferences(patch);
+      },
+      toggleDarkMode: () => {
+        const currentMode = latestRef.current.themeMode;
+        rememberVariant(currentMode);
+        updatePreferences({ themeMode: latestRef.current.darkMode ? lastLightMode : lastDarkMode });
+      },
       createFolderAlbum: async (libraryId: number, parentPath: string, name: string) => {
         try {
           const res = await api.createFolderAlbum(libraryId, parentPath, name);
@@ -147,17 +176,29 @@ function useCatalogController() {
         }
       },
     };
-  }, [triggerReload, setFolderTrees, setAlbums, setTags]);
+  }, [triggerReload, setFolderTrees, setAlbums, setTags, setToasts]);
 
   return useMemo(() => ({
     ...realtime, ...actions,
-    reloadToken, privacyRefreshNonce, preferences, darkMode, toasts,
+    reloadToken, privacyRefreshNonce, preferences, darkMode, toastStore,
     userRole: perms.userRole, canEdit: perms.canEdit, isAdmin: perms.isGlobalAdmin, canShareAlbum: perms.canShareAlbum,
-  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toasts, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
+  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toastStore, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
 }
 
 const [CatalogCtx, useCatalog] = createAppContext<ReturnType<typeof useCatalogController>>('useCatalog');
 export { useCatalog };
+
+export function useScanProgress() {
+  return useSnapshot(useCatalog().scanStore);
+}
+
+export function useAiStatus(enabled = true) {
+  return useOptionalSnapshot(useCatalog().aiStore, enabled);
+}
+
+export function useToasts() {
+  return useSnapshot(useCatalog().toastStore);
+}
 
 export const CatalogProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <CatalogCtx.Provider value={useCatalogController()}>{children}</CatalogCtx.Provider>

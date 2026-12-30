@@ -70,7 +70,7 @@ execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: project, stdio: 'in
 const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-package-'));
 try {
   const builder = path.join(stage, 'builder');
-  copyFiles(['package.json', 'server/package.json', 'web/public/icon.svg', 'desktop/macos/LuminaTray.swift'], project, builder);
+  copyFiles(['package.json', 'server/package.json', 'web/public/icon.svg', 'desktop/assets/tray-icon.svg', 'desktop/macos/LuminaTray.swift'], project, builder);
   fs.symlinkSync(path.join(project, 'server', 'node_modules'), path.join(builder, 'server', 'node_modules'), 'dir');
   await buildDesktop({ projectDir: builder, force: true, macosDeploymentTarget: minimumMacOS, macosRelease: true });
 
@@ -97,8 +97,10 @@ try {
   });
 
   const app = path.join(resources, 'app');
+  regularEntry(path.join(project, 'scripts', 'database-snapshot.mjs'));
+  regularEntry(path.join(project, 'server', 'dist', 'server', 'src', 'db', 'snapshotFormat.mjs'));
   copyFiles([
-    'server/package.json', 'server/package-lock.json', 'scripts/start.mjs',
+    'server/package.json', 'server/package-lock.json', 'scripts/start.mjs', 'scripts/database-snapshot.mjs',
     'scripts/autostart.mjs', 'scripts/build-desktop.mjs', 'scripts/bundled-runtime.mjs',
     'scripts/check-runtime.mjs', 'scripts/run-child.mjs', 'scripts/desktop-paths.mjs', 'server/src/services/windowsDataDirectory.mjs',
     'server/src/services/listenerAddress.mjs', 'server/src/services/allowedRoots.mjs',

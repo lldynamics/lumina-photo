@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,stat,rm,unlink,symlink,readdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,stat,rm,unlink,symlink,readdir,rename} from 'node:fs/promises';
 import {readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -8,7 +8,32 @@ import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {request} from 'node:http';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {receiver} from './server.mjs';
+import {checkReceiverStorage,finishUpload,receiver,receiverAddress,receiverMode} from './server.mjs';
+test('failed storage and cleanup keep both causes and remove other staged files before replying', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumina-finish-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const part = join(root, 'part');
+  await writeFile(part, 'synthetic');
+  const failure = new Error('store failed');
+  const response = {writeHead: () => assert.fail('unexpected success reply')};
+  await assert.rejects(finishUpload(response, [root, part], () => { throw failure; }), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.equal(error.errors[0], failure);
+    assert.equal(error.errors[1].syscall, 'unlink');
+    return true;
+  });
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('receiver honors the container listener, defaults to loopback and fails closed without credentials', async () => {
+  assert.deepEqual(receiverAddress({}), {host:'127.0.0.1',port:18370});
+  assert.deepEqual(receiverAddress({PORT:'8021'}), {host:'127.0.0.1',port:8021});
+  assert.deepEqual(receiverAddress({LUMINA_TRANSFER_HOST:'0.0.0.0',LUMINA_TRANSFER_PORT:'18371',PORT:'80'}), {host:'0.0.0.0',port:18371});
+  for (const port of ['0','-1','65536','1.2','abc']) assert.throws(()=>receiverAddress({LUMINA_TRANSFER_PORT:port}));
+  assert.throws(()=>receiverAddress({LUMINA_TRANSFER_HOST:'other'}));
+  for (const token of [undefined,'','short']) await assert.rejects(receiver({token}), /at least 32/);
+});
 const data = Buffer.from('synthetic photo');
 const video = Buffer.from('synthetic live video');
 const resource = (body,role='photo')=>({sha256:createHash('sha256').update(body).digest('hex'),bytes:body.length,role});
@@ -143,6 +168,9 @@ test('sample restore reads only the matching independent parts of a device recei
   await restore(1,video);
   assert.deepEqual(await (await call('verify',a,{resources})).json(),verdict);
   await unlink(join(primary,'objects',resources[0].sha256));
+  await restore(0,data);
+  await rename(join(primary,'objects'),join(primary,'objects-offline'));
+  assert.equal((await (await call('status')).json()).primaryReady,false);
   await restore(0,data);
   await unlink(motion);
   assert.equal((await sample({index:1})).status,409);
@@ -352,6 +380,47 @@ test('chunked resumable uploads assemble, verify SHA-256, resume mid-stream, and
   assert.equal((await fetch(`${base}/v1/uploads/${initCancel.uploadId}/complete`,{method:'POST',headers})).status,404);
 });
 
+test('chunked receiver restart resumes confirmed parts and preserves one exact object and receipt',async(t)=>{
+  const root=await mkdtemp(join(tmpdir(),'lumina-chunk-restart-fixture-'));
+  const primary=join(root,'primary'), backup=join(root,'backup');
+  await mkdir(primary); await mkdir(join(backup,'objects'),{recursive:true});
+  let server;
+  const stop=async()=>{
+    if (!server) return;
+    const closed=once(server,'close');
+    server.closeAllConnections(); server.close(); await closed; server=null;
+  };
+  t.after(async()=>{await stop();await rm(root,{recursive:true,force:true});});
+  const start=async()=>{
+    server=await receiver({primary,backup,token,syntheticOnly:true});
+    server.listen(0,'127.0.0.1'); await once(server,'listening');
+  };
+  const call=(path,body,method='POST')=>fetch('http://127.0.0.1:'+server.address().port+'/v1/'+path,{
+    method, headers:{Authorization:'Bearer '+token}, body:Buffer.isBuffer(body)?body:JSON.stringify(body),
+  });
+  const bytes=Buffer.alloc(200*1024); for(let i=0;i<bytes.length;i++)bytes[i]=(i*17+3)&255;
+  const part=resource(bytes,'video'); const chunkSize=64*1024;
+  const meta={sha256:part.sha256,bytes:part.bytes,chunkSize};
+  await start();
+  const uploaded=await (await call('uploads',meta)).json();
+  for(const i of [0,1]) assert.equal((await call(`uploads/${uploaded.uploadId}/${i}`,bytes.subarray(i*chunkSize,(i+1)*chunkSize),'PUT')).status,200);
+  await stop(); await start();
+  const resumed=await (await call('uploads',meta)).json();
+  assert.equal(resumed.uploadId,uploaded.uploadId); assert.deepEqual(resumed.uploadedChunks,[0,1]);
+  for(const i of [2,3]) assert.equal((await call(`uploads/${uploaded.uploadId}/${i}`,bytes.subarray(i*chunkSize,(i+1)*chunkSize),'PUT')).status,200);
+  assert.equal((await call(`uploads/${uploaded.uploadId}/complete`,{})).status,201);
+  assert.deepEqual(await readFile(join(primary,'objects',part.sha256)),bytes);
+  assert.deepEqual(await readdir(join(primary,'objects')),[part.sha256]);
+  const body={deviceId:'fixture',deviceName:'Fixture',filename:'synthetic.mov',resources:[part]};
+  const first=await (await call('items/commit',body)).json();
+  await stop(); await start();
+  const retry=await (await call('items/commit',body)).json();
+  assert.equal(retry.receiptId,first.receiptId); assert.equal(retry.committedAt,first.committedAt);
+  await writeFile(join(backup,'objects',part.sha256),bytes);
+  const verified=await (await call('verify',{resources:[part]})).json();
+  assert.equal(verified.backupVerified,true); assert.equal(verified.cleanupEligible,false);
+});
+
 test('backup-only edited/RAW roles never become cleanupEligible, and commit exports paired Live Photos with mtime',async(t)=>{
   const root=await mkdtemp(join(tmpdir(),'lumina-commit-test-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -425,6 +494,83 @@ async function transferFixture(t, exportEnabled = true, observeRequest) {
   };
   return {p,b,exp,connect,send:await connect()};
 }
+
+test('verification saturation leaves eight uploads, receipt reads, prechecks and status available', {timeout:15000}, async t => {
+  const pending = [];
+  let received = 0;
+  const ready = Promise.withResolvers();
+  const {send} = await transferFixture(t, false, req => {
+    if (['/v1/verify','/v1/uploads'].includes(req.url) && ++received === 9) ready.resolve();
+  });
+  const base = (await send('status')).url.replace(/status$/, '');
+  try {
+    // Leave one of the original eight upload slots for the complete PUT below.
+    for (let i = 0; i < 9; i++) {
+      const req = request(base + (i < 2 ? 'verify' : 'uploads'), {method:'POST', headers:{Authorization:'Bearer ' + token}});
+      pending.push(req);
+      req.on('error', () => {});
+      req.write('{');
+    }
+    await ready.promise;
+    const resources = [resource(data)];
+    assert.equal((await send('verify/batch', {items:[{resources}]})).status, 503);
+    assert.equal((await send('objects/' + resources[0].sha256, data, {}, 'PUT')).status, 201);
+    assert.equal((await send('receipts/batch', {ids:[resources[0].sha256]})).status, 200);
+    assert.equal((await send('verify/precheck', {items:[{resources}]})).status, 200);
+    assert.equal((await send('status')).status, 200);
+  } finally {
+    for (const req of pending) req.destroy();
+  }
+});
+
+test('status rejects runtime backup symlinks and batched verification has a byte budget', async t => {
+  const {send, b} = await transferFixture(t);
+  const part = {...resource(video,'video'), bytes: 8 * 1024 ** 3};
+  const item = {resources:[part]};
+  assert.equal((await send('verify/batch', {items:[item, item]})).status, 200);
+  assert.equal((await send('verify/batch', {items:[item, item, item]})).status, 413);
+  assert.equal((await (await send('status')).json()).backupMounted, true);
+  await rename(join(b,'objects'),join(b,'original'));
+  await symlink(join(b,'original'),join(b,'objects'),process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal((await (await send('status')).json()).backupMounted, false);
+});
+
+test('edited still requires a separate type 16 attachment in addition to adjustment data', async t => {
+  const {send,b,exp} = await transferFixture(t);
+  const buffers = [Buffer.from('original'),Buffer.from('render'),Buffer.from('<plist/>'),Buffer.from([0,255,2,7,0])];
+  const roles = ['photo','adjusted-photo','adjustment-data','sidecar'];
+  const names = ['edit.heic','render.jpg','edit.aae','edit.heic.com.apple.photos.apple-adjustment-envelope.bin'];
+  const resources = roles.map((role,i) => ({...resource(buffers[i],role),filename:names[i]}));
+  const commit = () => send('items/commit',{filename:names[0],resources});
+  const verify = async () => (await (await send('verify/batch',{items:[{resources}]})).json()).items[0];
+  for (const [i,part] of resources.entries()) {
+    if (i === 3) {
+      const partial = await verify();
+      assert.equal(partial.complete,false);
+      assert.deepEqual(partial.items.map(item => item.present),[true,true,true,false]);
+      assert.equal((await commit()).status,409);
+    }
+    assert.equal((await send('objects/'+part.sha256,buffers[i],{},'PUT')).status,201);
+    if (i === 3) {
+      const single = await verify();
+      assert.ok(single.complete && !single.backupVerified && !single.cleanupEligible);
+    }
+    await writeFile(join(b,'objects',part.sha256),buffers[i]);
+  }
+  const complete = await verify();
+  assert.ok(complete.complete && complete.backupVerified && !complete.cleanupEligible);
+  assert.deepEqual(complete.items.map(item => item.role),roles);
+  const response = await commit();
+  assert.equal(response.status,200);
+  const receipt = await response.json();
+  assert.equal(receipt.exportedPaths.length,4);
+  assert.ok(receipt.exportedPaths[3].endsWith('_sidecar.bin'));
+  for (const [i,path] of receipt.exportedPaths.entries()) assert.deepEqual(await readFile(join(exp,path)),buffers[i]);
+  assert.equal((await send('verify',{resources:[...resources,resources[3]]})).status,400);
+  await writeFile(join(b,'objects',resources[3].sha256),Buffer.alloc(buffers[3].length));
+  const damaged = await verify();
+  assert.ok(!damaged.backupVerified && !damaged.cleanupEligible);
+});
 
 test('all seven edited Live resources are mandatory, verified and preserved as a single backup', async t => {
   const {send,b,exp} = await transferFixture(t);
@@ -560,6 +706,27 @@ test('receipt follows the exact handoff, retries reuse files, and album changes 
   const retry = await commit({...entry,albumPaths:['旅行/露营','纪念']});
   assert.equal(retry.ingestStatus,'pending');
   assert.deepEqual(await readFile(join(exp,retry.exportedPaths[0])),data);
+});
+
+test('old gallery cannot turn an historical ACK and two receiver copies into a live cleanup proof', async t => {
+  const {connect,exp,b} = await transferFixture(t);
+  const send = await connect('a'.repeat(64));
+  const part = resource(data);
+  await send('objects/'+part.sha256,data,{},'PUT');
+  await writeFile(join(b,'objects',part.sha256),data);
+  const receipt = await (await send('items/commit',{deviceId:'fixture',filename:'fixture.jpg',resources:[part]})).json();
+  const queue = join(exp,'.lumina-transfer');
+  const name = (await readdir(queue)).find(name=>name.endsWith('.json'));
+  const entry = JSON.parse(await readFile(join(queue,name),'utf8'));
+  await writeFile(join(queue,'acks',name),JSON.stringify({receiptId:entry.receiptId,requestId:entry.requestId,ingestStatus:'imported'}));
+  // No main-service proof handler is started (old gallery). The receiver
+  // must not treat the old ACK as current, even though backup bytes match.
+  const verdict = await (await send('verify',{resources:[part]})).json();
+  assert.equal(verdict.backupVerified,true);
+  assert.equal(verdict.catalogVerified,false);
+  assert.equal(verdict.cleanupEligible,false);
+  assert.equal((await (await send('receipts/'+receipt.receiptId)).json()).ingestStatus,'imported');
+  assert.equal((await readdir(queue)).some(name=>name.startsWith('proof-')),false);
 });
 
 test('paired devices use independent credentials, persistent revocation and no self-revoke',async t=>{
@@ -730,4 +897,85 @@ test('lightweight batch precheck and batch receipt lookup advertise capabilities
   assert.equal(rb.receipts[unknownId], null);
   assert.equal((await fetch(base + '/v1/receipts/batch', {method: 'POST', headers, body: JSON.stringify({ids: ['not-a-hash']})})).status, 400);
   assert.equal((await fetch(base + '/v1/receipts/batch', {method: 'POST', headers, body: JSON.stringify({ids: Array.from({length: 101}, () => unknownId)})})).status, 400);
+});
+
+test('fresh roots are checked before initialization, independent volumes remain mandatory and redirects are rejected', async t => {
+  const root = await mkdtemp(join(tmpdir(),'lumina-startup-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const primary=join(root,'primary'), backup=join(root,'backup');
+  await mkdir(primary);
+  await mkdir(backup);
+  await assert.rejects(receiver({primary,backup,token}),/separate mounted/);
+  assert.deepEqual(await readdir(backup),[]);
+  assert.deepEqual(await readdir(primary),[]);
+  const options={primary,backup,token,syntheticOnly:true};
+  await checkReceiverStorage(options);
+  await assert.rejects(checkReceiverStorage({...options, pairingKey: token}), /independent/);
+  await assert.rejects(receiver({...options, pairingKey:'too-short'}), /pairing key/);
+  await assert.rejects(checkReceiverStorage({...options, exportDir:primary}), /separate directory/);
+  assert.deepEqual(await readdir(primary),[]);
+  assert.deepEqual(await readdir(backup),[]);
+  const server = await receiver(options);
+  server.close();
+  assert.ok((await stat(join(backup,'objects'))).isDirectory());
+  await rename(join(backup,'objects'),join(backup,'saved'));
+  await symlink(join(backup,'saved'),join(backup,'objects'),process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(receiver(options),/Unexpected backup redirect/);
+  assert.equal(receiverMode(), 'receive');
+  assert.throws(() => receiverMode(undefined, undefined, true), /docker-compose\.ingest/);
+  assert.equal(receiverMode('/export','a'.repeat(64),true), 'ingest');
+  assert.equal(receiverMode('/export','a'.repeat(64)), 'ingest');
+  for (const [dir, label] of [['/export',undefined], ['/export','bad'], [undefined,'a'.repeat(64)]]) {
+    assert.throws(() => receiverMode(dir,label), /TARGET_ID/);
+  }
+});
+
+test('deployment status reports binding separately from a verified copy and never publishes credentials', async t => {
+  const {send, exp, connect} = await transferFixture(t);
+  const unbound=await (await send('status')).json();
+  assert.equal(unbound.mode,'ingest');
+  assert.equal(unbound.targetBound,false);
+  assert.equal(unbound.independentFilesystem,false);
+  const bound=await connect('c'.repeat(64));
+  const result=await (await bound('status')).json();
+  assert.equal(result.targetBound,true);
+  const marker=await readFile(join(exp,'.lumina-transfer','receiver-status.json'),'utf8');
+  assert.equal(JSON.parse(marker).targetLabel,'c'.repeat(64));
+  assert.ok(!marker.includes(token) && !marker.includes(exp));
+  const verification=await (await bound('verify',{resources:[resource(data)]})).json();
+  assert.equal(verification.backupVerified,false);
+});
+
+test('receiver keeps storage identity across same-volume directory replacement', async t => {
+  const {p,b,exp,connect}=await transferFixture(t);
+  const send=await connect('f'.repeat(64));
+  const part=resource(data);
+  const entry={deviceId:'demo',resources:[part]};
+  const status=async ()=>(await send('status')).json();
+  assert.equal((await send('objects/'+part.sha256,data,{},'PUT')).status,201);
+  await writeFile(join(b,'objects',part.sha256),data);
+  assert.equal((await (await send('verify',entry)).json()).backupVerified,true);
+  assert.equal((await status()).targetBound,true);
+
+  await rename(b,b+'-old');
+  await mkdir(join(b,'objects'),{recursive:true});
+  await writeFile(join(b,'objects',part.sha256),data);
+  assert.equal((await status()).backupMounted,false);
+  const degraded=await (await send('verify',entry)).json();
+  assert.equal(degraded.complete,true);
+  assert.equal(degraded.backupVerified,false);
+  const preview=await (await send('verify/precheck',{items:[entry]})).json();
+  assert.equal(preview.items[0].backupPresent,false);
+
+  await rename(exp,exp+'-old');
+  await mkdir(exp);
+  assert.equal((await status()).targetBound,false);
+  assert.equal((await send('items/commit',entry)).status,503);
+  assert.deepEqual(await readdir(exp),[]);
+
+  await rename(p,p+'-old');
+  await mkdir(join(p,'objects'),{recursive:true});
+  assert.equal((await status()).primaryReady,false);
+  assert.equal((await send('objects/'+part.sha256,data,{},'PUT')).status,503);
+  assert.deepEqual(await readdir(join(p,'objects')),[]);
 });

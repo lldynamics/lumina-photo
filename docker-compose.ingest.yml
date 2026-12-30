@@ -1,0 +1,21 @@
+# Add this file at both stages. Start only lumina-photo to create the rule,
+# then set its target ID and enable the backup profile. No secrets in this file.
+services:
+  lumina-photo:
+    environment:
+      LUMINA_ALLOWED_ROOTS: "/photos:/ingest-inbox"
+    volumes:
+      - type: bind
+        source: "${LUMINA_TRANSFER_EXPORT_HOST_DIR:?请设置共享收件箱的宿主机绝对路径}"
+        target: /ingest-inbox
+        bind:
+          create_host_path: false
+  lumina-transfer:
+    environment:
+      LUMINA_TRANSFER_EXPORT_DIR: "/ingest-inbox"
+    volumes:
+      - type: bind
+        source: "${LUMINA_TRANSFER_EXPORT_HOST_DIR:?请设置共享收件箱的宿主机绝对路径}"
+        target: /ingest-inbox
+        bind:
+          create_host_path: false

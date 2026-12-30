@@ -61,8 +61,8 @@ export const FolderTargetPickerContent: React.FC<{
                 onClick={() => void onSelectFolder(f.libraryId, f.folderPath, mode)}
                 className={
                   dark
-                    ? 'px-3 py-1.5 rounded-full bg-blue-500/20 border border-blue-500/40 text-blue-200 font-medium'
-                    : 'px-3 py-1.5 rounded-full bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 text-blue-700 dark:text-blue-300 font-medium'
+                    ? 'px-3 py-1.5 rounded-full bg-[var(--lumina-accent)]/25 border border-[var(--lumina-accent-border)] text-teal-200 font-medium'
+                    : 'px-3 py-1.5 rounded-full bg-[var(--lumina-accent-soft)] border border-[var(--lumina-accent-border)] text-[var(--lumina-accent-text)] font-medium'
                 }
               >
                 {f.folderPath ? f.folderPath.split('/').pop() : f.label.trim()}
@@ -89,18 +89,18 @@ export const FolderTargetPickerContent: React.FC<{
             placeholder={createPlaceholder}
             className={
               dark
-                ? 'flex-1 px-3 py-2 rounded-xl border border-zinc-700 bg-zinc-800 text-white outline-none'
+                ? 'flex-1 px-3 py-2 rounded-xl border border-zinc-700 bg-zinc-800 text-white'
                 : isSheet
-                  ? 'flex-1 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none'
-                  : 'flex-1 text-xs px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none'
+                  ? 'flex-1 px-3 py-2 rounded-xl border border-[var(--lumina-border)] bg-[var(--lumina-surface-muted)]'
+                  : 'flex-1 text-xs px-2 py-1.5 rounded-lg border border-[var(--lumina-border)] bg-[var(--lumina-surface-muted)]'
             }
           />
           <button
             type="submit"
             className={
               isSheet
-                ? 'px-3 py-2 rounded-xl bg-blue-600 text-white font-medium flex items-center gap-1'
-                : 'px-2.5 py-1 rounded-lg text-xs bg-blue-600 text-white flex items-center gap-1'
+                ? 'px-3 py-2 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white font-medium flex items-center gap-1 transition-colors'
+                : 'px-2.5 py-1 rounded-lg text-xs bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white flex items-center gap-1 transition-colors'
             }
           >
             <FolderPlus className={isSheet ? 'w-3.5 h-3.5' : 'w-3 h-3'} />

@@ -1,7 +1,10 @@
+import { debuglog } from 'node:util';
 import {createHash, randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import {mkdir, lstat, realpath, link, unlink, rename, open, writeFile, copyFile, utimes} from 'node:fs/promises';
 import {basename, extname, join} from 'node:path';
+
+const debugFallback = debuglog('lumina');
 
 export async function syncPath(path, directory = false) {
   if (directory && process.platform === 'win32') return;
@@ -77,7 +80,7 @@ async function atomicJSON(dir, name, value) {
     await rename(temp, join(dir, name));
     await syncPath(dir, true);
   } finally {
-    await unlink(temp).catch(() => {});
+    await unlink(temp).catch(() => debugFallback('receipts.discardDraft'));
   }
 }
 
@@ -106,7 +109,7 @@ async function stableId(root) {
     await writeFile(temp, JSON.stringify({id}), {flag:'wx', mode:0o600, flush:true});
     await link(temp, file);
     await syncPath(root, true);
-  } finally { await unlink(temp).catch(() => {}); }
+  } finally { await unlink(temp).catch(() => debugFallback('receipts.discardIdDraft')); }
   return id;
 }
 
@@ -187,7 +190,7 @@ async function publish(resources, manifest, root, digestFile, reserveSpace) {
               if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export changed');
             } else throw err;
           }
-        } finally { await unlink(tmp).catch(() => {}); }
+        } finally { await unlink(tmp).catch(() => debugFallback('receipts.discardPublishDraft')); }
       }
       await syncPath(dir, true);
       return names.map(name => [...folder, name].join('/'));
@@ -201,6 +204,16 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
   const targetId = digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
   const queue = exportRoot && await directory(exportRoot.dir, '.lumina-transfer', exportRoot.dev);
   const replies = queue && await directory(queue, 'acks', exportRoot.dev);
+  let lastSetup = 0;
+  async function publishSetup(setup) {
+    // Diagnostic only. No credentials, paths or device IDs. Never read by proof/cleanup code.
+    if (!queue || Date.now() - lastSetup < 5000) return;
+    const info = await lstat(queue);
+    if (!info.isDirectory() || info.dev !== exportRoot.dev || await realpath(queue) !== queue) return;
+    const at = Date.now();
+    await atomicJSON(queue, 'receiver-status.json', {at, targetLabel:setup.targetBound ? targetLabel : null, ...setup});
+    lastSetup = at;
+  }
   const read = receiptId => loadJSON(join(manifestsRoot, receiptId + '.json'));
 
   async function status(manifest) {
@@ -209,6 +222,42 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     if (reply?.requestId === manifest.requestId && reply.receiptId === manifest.receiptId &&
       ['imported','duplicate','failed'].includes(reply.ingestStatus)) return reply.ingestStatus;
     return 'pending';
+  }
+  // Historical ACKs confirm handoff, not current catalog membership. Ask the
+  // main service for a fresh, nonce-bound reply through the existing inbox.
+  async function catalogProof(groups) {
+    if (!queue || !/^[a-f0-9]{64}$/.test(targetLabel ?? '')) return groups.map(() => false);
+    const requestId = randomUUID();
+    const total = groups.flat().reduce((sum, part) => sum + part.bytes, 0);
+    const timeout = Math.min(120_000, Math.max(8_000, Math.ceil(total / (4 * 1024 ** 2) * 1000) + 6_000));
+    const payload = {requestId, targetLabel, expiresAt:Date.now() + timeout, groups};
+    const requestDigest = digest(payload);
+    const name = 'proof-' + requestId + '.json';
+    const file = join(queue, name);
+    const rejected = () => groups.map(() => false);
+    let ownRequest;
+    try {
+      const info = await lstat(queue);
+      if (!info.isDirectory() || info.dev !== exportRoot.dev || await realpath(queue) !== queue) return rejected();
+      await atomicJSON(queue, name, payload);
+      ownRequest = await lstat(file);
+      while (Date.now() < payload.expiresAt) {
+        // A response replaces the contents of the original request inode; a
+        // reader may briefly see partial JSON. Never accept a stale response.
+        const reply = await loadJSON(file).catch(() => null);
+        if (Date.now() < payload.expiresAt && reply?.requestId === requestId && reply.requestDigest === requestDigest &&
+            Array.isArray(reply.catalogVerified) && reply.catalogVerified.length === groups.length &&
+            reply.catalogVerified.every(x => typeof x === 'boolean')) return reply.catalogVerified;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      return rejected();
+    } catch { return rejected(); }
+    finally {
+      const current = ownRequest && await lstat(file).catch(() => null);
+      if (current?.isFile() && current.ino === ownRequest.ino && current.dev === ownRequest.dev) {
+        await unlink(file).catch(() => debugFallback('receipts.discardProofRequest'));
+      }
+    }
   }
   async function summary(manifest) {
     return {
@@ -304,9 +353,10 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     return out;
   }
   return {
-    serverId, targetId,
+    serverId, targetId, publishSetup,
     get,
     getBatch,
+    catalogProof,
     async sample(body, master, device) {
       if (body.targetId !== targetId || body.serverId !== serverId ||
           typeof body.deviceId !== 'string' || !body.deviceId) return null;
@@ -322,7 +372,7 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     },
     commit(...args) {
       const result = publishing.then(() => commit(...args));
-      publishing = result.catch(() => {});
+      publishing = result.catch(() => debugFallback('receipts.resumePublishQueue'));
       return result;
     },
   };

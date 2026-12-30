@@ -1,4 +1,7 @@
-export type ThemeMode = 'system' | 'light' | 'dark';
+import { debugFallback } from './debug';
+export type ThemeMode = 'system' | 'light' | 'paper' | 'dark' | 'oled';
+export type ResolvedTheme = 'light' | 'paper' | 'dark' | 'oled';
+export type TileCornerStyle = 'rounded' | 'sharp';
 export type MapBasemapMode = 'offline' | 'osm' | 'carto-dark' | 'custom';
 export type SlideshowIntervalSec = 3 | 5 | 8 | 15;
 export type TimelineGranularity = 'year' | 'month' | 'day';
@@ -6,6 +9,8 @@ export type VideoQualityPreference = 'original' | '1080' | '720';
 
 export interface UserPreferences {
   themeMode: ThemeMode;
+  tileStyle: TileCornerStyle;
+  ambientLightbox: boolean;
   mapBasemap: MapBasemapMode;
   mapCustomTileUrl: string;
   slideshowIntervalSec: SlideshowIntervalSec;
@@ -16,6 +21,8 @@ export interface UserPreferences {
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   themeMode: 'system',
+  tileStyle: 'rounded',
+  ambientLightbox: true,
   mapBasemap: 'offline',
   mapCustomTileUrl: '',
   slideshowIntervalSec: 5,
@@ -52,13 +59,33 @@ export function validateTileUrlTemplate(raw: string): string | null {
   }
 }
 
+export function resolveTheme(
+  themeMode: ThemeMode,
+  systemPrefersDark: boolean,
+): ResolvedTheme {
+  if (themeMode === 'system') return systemPrefersDark ? 'dark' : 'light';
+  return themeMode;
+}
+
 export function resolveThemeIsDark(
   themeMode: ThemeMode,
   systemPrefersDark: boolean,
 ): boolean {
-  if (themeMode === 'dark') return true;
-  if (themeMode === 'light') return false;
-  return systemPrefersDark;
+  const resolved = resolveTheme(themeMode, systemPrefersDark);
+  return resolved === 'dark' || resolved === 'oled';
+}
+
+export function resolveThemeColor(resolved: ResolvedTheme): string {
+  switch (resolved) {
+    case 'oled':
+      return '#000000';
+    case 'dark':
+      return '#0f1115';
+    case 'paper':
+      return '#faf8f4';
+    default:
+      return '#ffffff';
+  }
 }
 
 export function normalizeUserPreferences(
@@ -66,10 +93,22 @@ export function normalizeUserPreferences(
 ): UserPreferences {
   const themeMode: ThemeMode =
     raw?.themeMode === 'light' ||
+    raw?.themeMode === 'paper' ||
     raw?.themeMode === 'dark' ||
+    raw?.themeMode === 'oled' ||
     raw?.themeMode === 'system'
       ? raw.themeMode
       : DEFAULT_USER_PREFERENCES.themeMode;
+
+  const tileStyle: TileCornerStyle =
+    raw?.tileStyle === 'sharp' || raw?.tileStyle === 'rounded'
+      ? raw.tileStyle
+      : DEFAULT_USER_PREFERENCES.tileStyle;
+
+  const ambientLightbox =
+    typeof raw?.ambientLightbox === 'boolean'
+      ? raw.ambientLightbox
+      : DEFAULT_USER_PREFERENCES.ambientLightbox;
 
   const mapCustomTileUrl =
     typeof raw?.mapCustomTileUrl === 'string'
@@ -114,6 +153,8 @@ export function normalizeUserPreferences(
 
   return {
     themeMode,
+    tileStyle,
+    ambientLightbox,
     mapBasemap,
     mapCustomTileUrl,
     slideshowIntervalSec,
@@ -139,6 +180,7 @@ export function loadUserPreferences(): UserPreferences {
     }
   } catch {
     // ignore storage errors
+    debugFallback('preferences.loadPreferences');
   }
   return { ...DEFAULT_USER_PREFERENCES };
 }
@@ -146,15 +188,16 @@ export function loadUserPreferences(): UserPreferences {
 export function saveUserPreferences(prefs: UserPreferences): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
-    if (prefs.themeMode === 'dark') {
+    if (prefs.themeMode === 'dark' || prefs.themeMode === 'oled') {
       localStorage.setItem(LEGACY_DARK_KEY, '1');
-    } else if (prefs.themeMode === 'light') {
+    } else if (prefs.themeMode === 'light' || prefs.themeMode === 'paper') {
       localStorage.setItem(LEGACY_DARK_KEY, '0');
     } else {
       localStorage.removeItem(LEGACY_DARK_KEY);
     }
   } catch {
     // ignore storage errors
+    debugFallback('preferences.savePreferences');
   }
 }
 
@@ -165,12 +208,12 @@ export function loadMapPreferences(owner: string | null): MapPreferences {
   try {
     const raw = owner ? localStorage.getItem(STORAGE_KEY + '.map.' + owner) : null;
     if (raw) saved = JSON.parse(raw);
-  } catch { /* Keep the offline default when browser storage is unavailable. */ }
+  } catch { /* Keep the offline default when browser storage is unavailable. */ debugFallback('preferences.loadMap'); }
   const { mapBasemap, mapCustomTileUrl } = normalizeUserPreferences(saved);
   return { mapBasemap, mapCustomTileUrl };
 }
 
 export function saveMapPreferences(owner: string, prefs: MapPreferences): void {
   try { localStorage.setItem(STORAGE_KEY + '.map.' + owner, JSON.stringify(prefs)); }
-  catch { /* Browser storage is optional. */ }
+  catch { /* Browser storage is optional. */ debugFallback('preferences.saveMap'); }
 }

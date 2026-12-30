@@ -1,3 +1,4 @@
+import { debugFallback } from '../lib/debug';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import type { DirBrowseResponse } from '../lib/types';
@@ -49,7 +50,7 @@ export function useCopyText(timeoutMs = 1800) {
         await navigator.clipboard.writeText(text);
         ok = true;
       }
-    } catch { /* fallback to textarea copy on non-HTTPS LAN origins */ }
+    } catch { /* fallback to textarea copy on non-HTTPS LAN origins */ debugFallback('useAsync.copyToClipboard'); }
     if (!ok) {
       try {
         const ta = document.createElement('textarea');

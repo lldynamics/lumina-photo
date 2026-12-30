@@ -40,7 +40,7 @@ export function Filmstrip({ items, index, choose }: {
   }, [index, measure]);
   return (
     <div ref={strip} role="group" aria-label="照片胶片条" onScroll={measure}
-      className="shrink-0 overflow-x-auto overscroll-x-contain mx-2 py-1 [@media(max-height:30rem)]:hidden">
+      className="relative z-20 shrink-0 overflow-x-auto overscroll-x-contain mx-2 py-1.5 [@media(max-height:30rem)]:hidden">
       <div className="relative h-12 mx-auto" style={{ width: items.length * step }}>
         {items.slice(range.start, range.end).map((item, offset) => {
           const position = range.start + offset;
@@ -48,7 +48,7 @@ export function Filmstrip({ items, index, choose }: {
             onClick={() => choose(item.id)} aria-current={position === index ? 'true' : undefined}
             aria-label={`第 ${position + 1} 张，${item.filename}`} title={item.filename}
             style={{ left: position * step + 2 }}
-            className="absolute top-0 size-12 overflow-hidden rounded-lg bg-zinc-800 border-2 border-transparent opacity-70 hover:opacity-100 aria-current:border-sky-400 aria-current:opacity-100 focus-visible:outline-white focus-visible:-outline-offset-4">
+            className="absolute top-0 size-12 overflow-hidden rounded-lg bg-zinc-800 border-2 border-transparent opacity-60 hover:opacity-100 transition-all duration-150 aria-current:border-teal-400 aria-current:opacity-100 aria-current:scale-105 aria-current:shadow-lg aria-current:shadow-teal-500/25 focus-visible:outline-white focus-visible:-outline-offset-4">
             <span aria-hidden="true" className="absolute inset-0 grid place-items-center text-xs">{position + 1}</span>
             <Thumbnail item={item} />
           </button>;

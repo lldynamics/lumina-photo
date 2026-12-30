@@ -52,11 +52,11 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     return { ok: true, albums: getAlbumTree(db, allowed, unlocked) };
   }
 
-  app.get('/api/albums', async (req) => ({
+  app.get('/api/albums', { config: { minRole: 'viewer' } }, async (req) => ({
     albums: getAlbumTree(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
   }));
 
-  app.post<{ Body: { name: string; description?: string; parentId?: number | null; mediaIds?: number[] } }>('/api/albums', async (req, reply) => {
+  app.post<{ Body: { name: string; description?: string; parentId?: number | null; mediaIds?: number[] } }>('/api/albums', { config: { minRole: 'member' } }, async (req, reply) => {
     if (typeof req.body?.name !== 'string' || (req.body.description != null && typeof req.body.description !== 'string')) {
       return reply.code(400).send({ error: '相册名称和说明必须为文本' });
     }
@@ -117,7 +117,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
   app.patch<{
     Params: { id: string };
     Body: { name?: string; description?: string | null; parentId?: number | null; coverMediaId?: number | null };
-  }>('/api/albums/:id', async (req, reply) => {
+  }>('/api/albums/:id', { config: { minRole: 'member' } }, async (req, reply) => {
     const id = requirePositiveId(req.params.id, reply, '无效的相册 ID');
     if (!id) return;
     const existing = db.prepare('SELECT id, parent_id FROM albums WHERE id = ?').get(id);
@@ -196,7 +196,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     return { albums: getAlbumTree(db, allowed, unlocked) };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/albums/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string } }>('/api/albums/:id', { config: { minRole: 'member' } }, async (req, reply) => {
     const id = requirePositiveId(req.params.id, reply, '无效的相册 ID');
     if (!id) return;
     if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(id)) return reply.code(404).send({ error: '相册不存在' });
@@ -216,6 +216,6 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     return { ok: true, albums: getAlbumTree(db, allowed, unlocked) };
   });
 
-  app.post<{ Params: { id: string }; Body: { mediaIds: number[] } }>('/api/albums/:id/media', (req, reply) => mutateAlbumMedia(req, reply, 'add'));
-  app.delete<{ Params: { id: string }; Body: { mediaIds: number[] } }>('/api/albums/:id/media', (req, reply) => mutateAlbumMedia(req, reply, 'remove'));
+  app.post<{ Params: { id: string }; Body: { mediaIds: number[] } }>('/api/albums/:id/media', { config: { minRole: 'member' } }, (req, reply) => mutateAlbumMedia(req, reply, 'add'));
+  app.delete<{ Params: { id: string }; Body: { mediaIds: number[] } }>('/api/albums/:id/media', { config: { minRole: 'member' } }, (req, reply) => mutateAlbumMedia(req, reply, 'remove'));
 }

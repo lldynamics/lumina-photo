@@ -20,6 +20,8 @@ tmp/
 .DS_Store
 *.log
 coverage/
+.build/
+.swiftpm/
 .lumina-build/
 .lumina-build-*/
 .lumina-build-app-*/
@@ -50,3 +52,5 @@ pre-restore-*.zip
 .lumina-move-*
 .lumina-copy-*
 .lumina-rot-*
+
+__pycache__/

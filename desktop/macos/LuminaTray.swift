@@ -321,30 +321,45 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func makeFallbackIcon() -> NSImage {
+  private func makeLuminaTemplateIcon() -> NSImage {
     let size = NSSize(width: 18, height: 18)
     let img = NSImage(size: size, flipped: false) { _ in
-      let rect = NSRect(x: 2.5, y: 3.5, width: 13, height: 11)
-      let outer = NSBezierPath(roundedRect: rect, xRadius: 2.2, yRadius: 2.2)
-      outer.lineWidth = 1.4
       NSColor.black.setStroke()
-      outer.stroke()
-
-      let sun = NSBezierPath(ovalIn: NSRect(x: 5.0, y: 9.8, width: 2.4, height: 2.4))
       NSColor.black.setFill()
+
+      // Subtle back card corner peeking from top-left (echoes Lumina layered frames)
+      let back = NSBezierPath()
+      back.move(to: NSPoint(x: 2.0, y: 12.6))
+      back.line(to: NSPoint(x: 2.0, y: 14.0))
+      back.curve(to: NSPoint(x: 3.6, y: 15.6), controlPoint1: NSPoint(x: 2.0, y: 14.9), controlPoint2: NSPoint(x: 2.7, y: 15.6))
+      back.line(to: NSPoint(x: 11.4, y: 15.6))
+      back.lineWidth = 1.25
+      back.lineCapStyle = .round
+      back.stroke()
+
+      // Front rounded photo frame
+      let frameRect = NSRect(x: 3.6, y: 2.4, width: 12.6, height: 11.4)
+      let frame = NSBezierPath(roundedRect: frameRect, xRadius: 2.6, yRadius: 2.6)
+      frame.lineWidth = 1.45
+      frame.stroke()
+
+      // Radiant sun disc
+      let sun = NSBezierPath(ovalIn: NSRect(x: 11.1, y: 9.2, width: 2.5, height: 2.5))
       sun.fill()
 
+      // Sculptural double mountain peak inside frame
       let mountain = NSBezierPath()
-      mountain.move(to: NSPoint(x: 4.0, y: 5.0))
-      mountain.line(to: NSPoint(x: 7.4, y: 8.8))
-      mountain.line(to: NSPoint(x: 10.0, y: 6.4))
-      mountain.line(to: NSPoint(x: 12.2, y: 9.2))
-      mountain.line(to: NSPoint(x: 14.3, y: 5.0))
+      mountain.move(to: NSPoint(x: 4.9, y: 3.9))
+      mountain.line(to: NSPoint(x: 8.3, y: 8.5))
+      mountain.line(to: NSPoint(x: 10.6, y: 6.1))
+      mountain.line(to: NSPoint(x: 12.5, y: 7.9))
+      mountain.line(to: NSPoint(x: 14.9, y: 3.9))
       mountain.close()
       mountain.fill()
       return true
     }
     img.isTemplate = true
+    img.accessibilityDescription = displayName
     return img
   }
 
@@ -355,7 +370,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
       configured.isTemplate = true
       return configured
     }
-    return makeFallbackIcon()
+    return makeLuminaTemplateIcon()
   }
 
   private func updateStatusIcon() {
@@ -367,7 +382,7 @@ final class LuminaTrayController: NSObject, NSApplicationDelegate {
     case "building", "starting", "restarting":
       img = symbolImage(named: "arrow.triangle.2.circlepath", accessibility: "相册正在启动")
     default:
-      img = symbolImage(named: "photo.on.rectangle.angled", accessibility: displayName)
+      img = makeLuminaTemplateIcon()
     }
     button.image = img
     button.imagePosition = .imageOnly

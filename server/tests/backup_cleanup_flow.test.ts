@@ -567,7 +567,7 @@ test('full database recovery preserves collaboration and sync and never replaces
     assert.equal(recovered.prepare('SELECT kind FROM mobile_state').get()?.kind,'layout');
     assert.equal(recovered.prepare('SELECT COUNT(*) n FROM ingest_watchers').get()?.n,1);
   } finally { recovered.close(); }
-  await fsPromises.appendFile(path.join(snapshot,'snapshot.sqlite'),'damage');
+  await fsPromises.appendFile(path.join(snapshot,'lumina.db'),'damage');
   await assert.rejects(run('verify',snapshot),/校验失败/);
 });
 

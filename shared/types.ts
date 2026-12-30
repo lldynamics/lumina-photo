@@ -38,6 +38,7 @@ export interface Library {
   id: number;
   name: string;
   rootPath: string;
+  /** @deprecated Compatibility key only. It cannot determine filesystem access. */
   isReadonly: boolean;
   isOnline?: boolean;
   missingCount?: number;
@@ -656,6 +657,8 @@ export interface ImportResult {
   errorCount: number;
   importedBytes: number;
   duplicates: ImportDuplicateInfo[];
+  /** Client-side album targets beyond the bounded detail list. */
+  additionalDuplicateIds?: number[];
   errors: string[];
 }
 
@@ -749,7 +752,9 @@ export interface PurgePreview {
 
 export interface PurgeResult {
   purgedCount: number;
+  /** Bytes moved without a retained source copy. Actual OS trash reclamation may occur later. */
   freedBytes: number;
+  retainedBytes: number;
   errors: string[];
 }
 
@@ -1168,7 +1173,16 @@ export interface TransferPairingRequest {
   watcherId?: number | null;
 }
 
+export interface ReceiverSetup {
+  state: 'unavailable' | 'unseen' | 'stale' | 'unbound' | 'mismatch' | 'matched';
+  observedAt: number | null;
+  primaryReady: boolean;
+  backupMounted: boolean;
+  syntheticOnly: boolean;
+}
+
 export interface TransferPairingResponse {
+  targetLabel?: string | null;
   endpoint: string;
   token: string;
   pairingUri: string;
@@ -1177,4 +1191,62 @@ export interface TransferPairingResponse {
   envSnippet: string;
   /** Node --env-file input. Older versions supply only the shell command. */
   envFile?: string;
+}
+
+export interface ActiveSessionInfo {
+  tokenHash: string;
+  userId: number | null;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  userAgent: string;
+  ip: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  isCurrent: boolean;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  createdAt: string;
+  actorUserId: number | null;
+  actorUsername: string;
+  actorRole: string;
+  action: string;
+  target: string | null;
+  ip: string | null;
+  detail: Record<string, unknown> | null;
+}
+
+export interface DbSnapshotItem {
+  legacyCLI?: boolean;
+  status: 'verified' | 'unchecked' | 'missing' | 'invalid';
+  checkedAt?: string;
+  revision?: string;
+  name: string;
+  createdAt: string;
+  sizeBytes: number;
+  sha256: string;
+  schemaVersion: number;
+  appVersion: string;
+  automatic: boolean;
+  verified: boolean;
+  sourcePath: string;
+  counts: Record<string, number>;
+}
+
+export interface BackupHealth {
+  originals: { indexed: number; bytes: number; missing: number };
+  receipts: { verified: number; pending: number; failures: number; lastVerifiedAt: number | null };
+  storage: { dataFree: number | null; backupFree: number | null; sameVolume: boolean | null; low: boolean };
+  schedule: { intervalHours: number; keep: number; nextDueAt: string | null; lastFailure: string | null };
+  metadata: { intervalHours: number; lastAutomaticAt: string | null };
+  rehearsal: { at: string; ok: boolean; revision: string } | null;
+  running: boolean;
+}
+
+export interface DatabaseSnapshotResponse {
+  items: DbSnapshotItem[];
+  health: BackupHealth;
 }

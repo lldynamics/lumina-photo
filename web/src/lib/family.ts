@@ -1,3 +1,4 @@
+import { debugFallback } from './debug';
 import { apiGet, apiPost } from './api';
 
 import type { Ballot, FamilyCut, FamilyUpdate } from './familyPicks';
@@ -113,5 +114,5 @@ export function lastSeen(key: string) {
   try { return Number(localStorage.getItem(key)) || 0; } catch { return 0; }
 }
 export function markSeen(key: string, latest: number) {
-  try { if (latest > lastSeen(key)) localStorage.setItem(key, String(latest)); } catch { /* storage may be blocked */ }
+  try { if (latest > lastSeen(key)) localStorage.setItem(key, String(latest)); } catch { /* storage may be blocked */ debugFallback('family.markSeen'); }
 }

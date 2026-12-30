@@ -1,3 +1,4 @@
+import { debugFallback } from '../lib/debug';
 import React, { useEffect, useState } from 'react';
 import { BookmarkCheck, CheckCircle2, Cloud, Loader2, Play, Star } from 'lucide-react';
 import type { PickSession } from '../hooks/usePickDraft';
@@ -183,7 +184,7 @@ export const PickProgress: React.FC<Props> = ({ session, busy, setBusy, onExit, 
           <input type="checkbox" role="switch" className="size-5" checked={enabled} onChange={event => {
             setEnabled(event.target.checked);
             setMessage(''); setRemote(undefined);
-            try { localStorage.setItem(syncKey,event.target.checked ? '1' : '0'); } catch { /* Per-session only. */ }
+            try { localStorage.setItem(syncKey,event.target.checked ? '1' : '0'); } catch { /* Per-session only. */ debugFallback('PickProgress.saveProgress'); }
           }} />
         </label>
         <p className="text-xs text-zinc-400 leading-relaxed">默认只保存在本浏览器。开启后可手动读写本账号在 NAS 上的一份进度，仅同步照片编号、版本和挑片标记。关闭不会删除已上传的草稿。</p>

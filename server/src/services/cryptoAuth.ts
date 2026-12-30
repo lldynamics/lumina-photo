@@ -1,3 +1,4 @@
+import { debugFallback } from './logger.js';
 import crypto from 'node:crypto';
 import { isIP } from 'node:net';
 import fs from 'node:fs';
@@ -25,6 +26,7 @@ export function getOrCreateHmacSecret(cfg: AppConfig, filename: string, required
             fs.chmodSync(secretPath, 0o600);
           } catch {
             // ignore chmod failure on read-only or special filesystems
+            debugFallback('cryptoAuth.chmodExistingSecret');
           }
         }
         return content;
@@ -45,6 +47,7 @@ export function getOrCreateHmacSecret(cfg: AppConfig, filename: string, required
         fs.chmodSync(secretPath, 0o600);
       } catch {
         // ignore chmod failure
+        debugFallback('cryptoAuth.chmodNewSecret');
       }
     }
     return generated;

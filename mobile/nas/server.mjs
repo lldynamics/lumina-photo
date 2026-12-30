@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import {openDevices,pairingKeyFromFile} from './devices.mjs';
 import {createReceiptStore, syncPath} from './receipts.mjs';
 import {isIP} from 'node:net';
@@ -5,12 +6,14 @@ import {createServer} from 'node:http';
 import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
 import {createWriteStream, constants} from 'node:fs';
 import {
-  mkdir, stat, lstat, statfs, realpath, link, unlink, rename, open, readdir, rm, writeFile,
+  access, mkdir, stat, lstat, statfs, realpath, link, unlink, rename, open, readdir, rm, writeFile,
 } from 'node:fs/promises';
 import {join, resolve, isAbsolute} from 'node:path';
 import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
+
+const debugFallback = debuglog('lumina');
 
 const MAX = 16 * 1024 ** 3;
 const MAX_DIRECT = 8 * 1024 ** 3;
@@ -40,17 +43,21 @@ const json = (res, code, body) => {
 
 // A reply permits an immediate retry or merge. Retire the request's temporary
 // paths first, including on digest mismatch, while its session is reserved.
-async function finishUpload(res, paths, store) {
+export async function finishUpload(res, paths, store) {
   let result;
+  const failures = [];
   try {
     result = await store();
-  } finally {
-    const cleanup = await Promise.allSettled(paths.map(file => unlink(file)));
-    for (const entry of cleanup) {
-      // A completed part was already renamed into place.
-      if (entry.status === 'rejected' && entry.reason.code !== 'ENOENT') throw entry.reason;
-    }
+  } catch (error) {
+    failures.push(error);
   }
+  const cleanup = await Promise.allSettled(paths.map(file => unlink(file)));
+  for (const entry of cleanup) {
+    // A completed part was already renamed into place.
+    if (entry.status === 'rejected' && entry.reason.code !== 'ENOENT') failures.push(entry.reason);
+  }
+  if (failures.length > 1) throw new AggregateError(failures, 'Upload or staging cleanup failed');
+  if (failures.length) throw failures[0];
   return json(res, ...result);
 }
 
@@ -112,6 +119,14 @@ async function statFile(filePath, bytes, dev) {
     if (['ENOENT', 'EACCES', 'ELOOP', 'ENOTDIR', 'ESTALE', 'EIO'].includes(err.code)) return false;
     throw err;
   } finally { await handle?.close(); }
+}
+
+async function mountedDirectory(dir, device, inode) {
+  try {
+    const current = await lstat(dir);
+    return current.isDirectory() && current.dev === device &&
+      (inode === undefined || current.ino === inode) && await realpath(dir) === dir;
+  } catch { return false; }
 }
 
 async function getFreeBytes(dir) {
@@ -249,6 +264,76 @@ function createAuthRateLimiter(maxFailures, windowMs) {
   };
 }
 
+export function receiverMode(exportDir, targetLabel, ingestExpected = false) {
+  if (!exportDir && ingestExpected) {
+    throw new Error('The shared inbox requires docker-compose.ingest.yml and LUMINA_TRANSFER_TARGET_ID');
+  }
+  if (!exportDir && !targetLabel) return 'receive';
+  if (exportDir && HASH.test(targetLabel ?? '')) return 'ingest';
+  throw new Error('Automatic ingest requires LUMINA_TRANSFER_EXPORT_DIR and a matching 64-digit LUMINA_TRANSFER_TARGET_ID together');
+}
+
+function sameLocation(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+export async function checkReceiverStorage({primary, backup, exportDir, token, pairingKey, existing, syntheticOnly=false}) {
+  if (typeof token!=='string' || token.length<32) throw new Error('A private bearer token of at least 32 characters is required');
+  if (!primary || !backup || !isAbsolute(primary) || !isAbsolute(backup) || (exportDir && !isAbsolute(exportDir)))
+    throw new Error('Use absolute primary, backup and export paths');
+  const p = await realpath(resolve(primary));
+  const b = await realpath(resolve(backup));
+  const ps=await stat(p), bs=await stat(b);
+  if (!ps.isDirectory() || !bs.isDirectory() || sameLocation(ps,bs) || p===b || p.startsWith(b+'/') || b.startsWith(p+'/'))
+    throw new Error('Separate storage roots are required');
+  if (!syntheticOnly && ps.dev===bs.dev) throw new Error('Backup must be on a separate mounted filesystem');
+  let exportRoot = null;
+  if (exportDir) {
+    const resolvedExport = await realpath(resolve(exportDir));
+    const es = await stat(resolvedExport);
+    if (!es.isDirectory() || sameLocation(es,ps) || sameLocation(es,bs) || resolvedExport === p || resolvedExport === b ||
+        resolvedExport.startsWith(p + '/') || p.startsWith(resolvedExport + '/') ||
+        resolvedExport.startsWith(b + '/') || b.startsWith(resolvedExport + '/')) {
+      throw new Error('Export directory must be a separate directory from inbox and backup');
+    }
+    exportRoot = {dir: resolvedExport, dev: es.dev, ino: es.ino};
+  }
+
+  const backupObjects=join(b,'objects');
+  const current = await lstat(backupObjects).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (current && !await mountedDirectory(backupObjects,bs.dev)) throw new Error('Unexpected backup redirect');
+  await access(p,constants.R_OK | constants.W_OK | constants.X_OK);
+  await access(current ? backupObjects : b, constants.R_OK | constants.X_OK | (current ? 0 : constants.W_OK));
+  if (exportRoot) await access(exportRoot.dir,constants.R_OK | constants.W_OK | constants.X_OK);
+  for (const child of ['objects','.chunks','manifests']) {
+    const dir = join(p,child);
+    const info = await lstat(dir).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (info && !await mountedDirectory(dir,ps.dev)) throw new Error('Unexpected storage redirect');
+    if (info) await access(dir,constants.R_OK | constants.W_OK | constants.X_OK);
+  }
+  const secret = pairingKey ?? await pairingKeyFromFile(p);
+  if (secret === token) throw new Error('Receiver and pairing credentials must be independent');
+  if (secret !== undefined && !/^[!-~]{32,256}$/.test(secret)) throw new Error('Invalid receiver pairing key');
+  let catalog;
+  if (existing) {
+    const [index, originals, copies]=await Promise.all(
+      [existing.index,existing.originals,existing.backups].map(dir=>realpath(resolve(dir))));
+    const [idx, originalDev, backupDev]=await Promise.all([stat(index),stat(originals),stat(copies)]);
+    if (!idx.isDirectory() || !originalDev.isDirectory() || !backupDev.isDirectory() ||
+        sameLocation(originalDev,backupDev) || originals===copies || originals.startsWith(copies+'/') || copies.startsWith(originals+'/') ||
+        (!syntheticOnly && originalDev.dev===backupDev.dev))
+      throw new Error('Catalog originals and independent backup roots must be separate');
+    catalog={index,originals,copies,primaryDev:originalDev.dev,backupDev:backupDev.dev};
+  }
+
+  return {p,b,ps,bs,backupObjects,exportRoot,catalog,secret};
+}
+
 export async function receiver({
   primary,
   backup,
@@ -263,50 +348,35 @@ export async function receiver({
   authMaxFailures=DEFAULT_AUTH_MAX_FAILURES,
   authWindowMs=DEFAULT_AUTH_WINDOW_MS,
 }) {
-  if (typeof token!=='string' || token.length<32) throw new Error('A private bearer token of at least 32 characters is required');
-  const p = await realpath(resolve(primary));
-  const b = await realpath(resolve(backup));
-  const ps=await stat(p), bs=await stat(b);
-  if (!ps.isDirectory() || !bs.isDirectory() || p===b || p.startsWith(b+'/') || b.startsWith(p+'/'))
-    throw new Error('Separate storage roots are required');
-  if (!syntheticOnly && ps.dev===bs.dev) throw new Error('Backup must be on a separate mounted filesystem');
+  if (!syntheticOnly) receiverMode(exportDir, targetLabel);
+  const {p,b,ps,bs,backupObjects,exportRoot,catalog,secret} = await checkReceiverStorage({
+    primary,backup,exportDir,token,pairingKey,existing,syntheticOnly,
+  });
+  // Check the actual mount roots as well as their filesystem. Never recreate
+  // a missing parent. A new directory at the old path needs fresh setup.
+  const primaryMounted = () => mountedDirectory(p,ps.dev,ps.ino);
+  const replicaMounted = () => mountedDirectory(b,bs.dev,bs.ino);
+  const exportMounted = () => exportRoot && mountedDirectory(exportRoot.dir,exportRoot.dev,exportRoot.ino);
   const objects=join(p,'objects');
   const chunksRoot=join(p,'.chunks');
   const manifestsRoot=join(p,'manifests');
-  await mkdir(objects,{recursive:true,mode:0o700});
-  await mkdir(chunksRoot,{recursive:true,mode:0o700});
-  await mkdir(manifestsRoot,{recursive:true,mode:0o700});
+  const primaryOnline = async () => await primaryMounted() && await mountedDirectory(objects,ps.dev);
+  const replicaOnline = async () => await replicaMounted() && await mountedDirectory(backupObjects,bs.dev);
+  if (!await primaryMounted() || !await replicaMounted() || (exportRoot && !await exportMounted())) {
+    throw new Error('Storage mount changed during setup');
+  }
+  // Existing read-only replicas stay supported.
+  if (!await mountedDirectory(backupObjects,bs.dev)) {
+    await mkdir(backupObjects,{mode:0o700}).catch(err => { if(err.code!=='EEXIST') throw err; });
+    if (!await replicaOnline()) throw new Error('Unexpected backup redirect');
+    await syncPath(b,true);
+  }
   for (const dir of [objects, chunksRoot, manifestsRoot]) {
-    if (await realpath(dir)!==dir) throw new Error('Unexpected storage redirect');
+    if (!await primaryMounted()) throw new Error('Primary filesystem changed during setup');
+    await mkdir(dir,{mode:0o700}).catch(err => { if(err.code!=='EEXIST') throw err; });
+    if (!await mountedDirectory(dir,ps.dev)) throw new Error('Unexpected storage redirect');
   }
   await syncPath(p, true);
-  const backupObjects=join(b,'objects');
-  if (await realpath(backupObjects)!==backupObjects) throw new Error('Unexpected backup redirect');
-
-  let exportRoot = null;
-  if (exportDir) {
-    const resolvedExport = await realpath(resolve(exportDir));
-    const es = await stat(resolvedExport);
-    if (!es.isDirectory() || resolvedExport === p || resolvedExport === b ||
-        resolvedExport.startsWith(p + '/') || p.startsWith(resolvedExport + '/') ||
-        resolvedExport.startsWith(b + '/') || b.startsWith(resolvedExport + '/')) {
-      throw new Error('Export directory must be a separate directory from inbox and backup');
-    }
-    exportRoot = {dir: resolvedExport, dev: es.dev, ino: es.ino};
-  }
-
-  let catalog;
-  if (existing) {
-    const [index, originals, copies]=await Promise.all(
-      [existing.index,existing.originals,existing.backups].map(dir=>realpath(resolve(dir))));
-    const [idx, originalDev, backupDev]=await Promise.all([stat(index),stat(originals),stat(copies)]);
-    if (!idx.isDirectory() || !originalDev.isDirectory() || !backupDev.isDirectory() ||
-        originals===copies || originals.startsWith(copies+'/') || copies.startsWith(originals+'/') ||
-        (!syntheticOnly && originalDev.dev===backupDev.dev))
-      throw new Error('Catalog originals and independent backup roots must be separate');
-    catalog={index,originals,copies,primaryDev:originalDev.dev,backupDev:backupDev.dev};
-  }
-
   async function existingStatus(resource) {
     if (!catalog) return {present:false,backed:false,sourcePath:null};
     const pair=await indexedPair(catalog.index,resource.sha256);
@@ -397,9 +467,9 @@ export async function receiver({
           const st = await lstat(dir);
           if (!st.isDirectory() || st.dev !== ps.dev || await realpath(dir) !== dir) continue;
           if (now - st.mtimeMs > CHUNK_SESSION_TTL_MS) await retire(entry.name);
-        } catch { /* retry stale cleanup later */ } finally { unlock(); }
+        } catch { /* retry stale cleanup later */ debugFallback('server.removeStaleSession'); } finally { unlock(); }
       }
-    } catch { /* ignore */ }
+    } catch { debugFallback('server.listStaleSessions'); }
   }
 
   function expectedChunkBytes(meta, index) {
@@ -426,7 +496,7 @@ export async function receiver({
           if (!HASH.test(hash) || await digestFile(join(sessionDir, name), expected, ps.dev) !== hash) continue;
         }
         found.push(idx);
-      } catch { /* ignore */ }
+      } catch { debugFallback('server.inspectChunk'); }
     }
     return found.sort((a, b) => a - b);
   }
@@ -436,11 +506,11 @@ export async function receiver({
   });
 
   const recentChecks = new Map();
-  async function currentResource(resource, forMetadataOnly = false) {
+  async function currentResource(resource, replicaReady, forMetadataOnly = false) {
     const {sha256, bytes} = resource;
     const object = join(objects, sha256);
     const present = (await digestFile(object, bytes, ps.dev, recentChecks, forMetadataOnly)) === sha256;
-    const backed = present && (await digestFile(join(backupObjects, sha256), bytes, bs.dev, recentChecks, forMetadataOnly)) === sha256;
+    const backed = present && replicaReady && (await digestFile(join(backupObjects, sha256), bytes, bs.dev, recentChecks, forMetadataOnly)) === sha256;
     const prior = backed ? {present:false, backed:false, sourcePath:null} : await existingStatus(resource);
     return {present:present || prior.present, backed:backed || prior.backed, sourcePath:present ? object : prior.sourcePath};
   }
@@ -448,6 +518,7 @@ export async function receiver({
   // A batch shares reads of identical resources only within this one request.
   // A subsequent verification (especially before cleanup) always re-reads both copies.
   async function verifyBatch(batch) {
+    const replicaReady = await replicaOnline();
     const checks = new Map();
     const output = new Array(batch.length);
     let next = 0;
@@ -459,7 +530,7 @@ export async function receiver({
         for (const resource of resources) {
           const {sha256, bytes, role} = resource;
           const key = sha256 + ':' + bytes;
-          if (!checks.has(key)) checks.set(key, currentResource(resource));
+          if (!checks.has(key)) checks.set(key, currentResource(resource, replicaReady));
           const {present, backed} = await checks.get(key);
           items.push({sha256, role, present, backed});
         }
@@ -467,25 +538,40 @@ export async function receiver({
         const backupVerified = complete && items.every(x => x.backed);
         output[index] = {
           items, complete, backupVerified, syntheticOnly,
-          cleanupEligible:backupVerified && !syntheticOnly && isCleanupEligibleRoleSet(resources),
+          cleanupEligible:backupVerified && !syntheticOnly && !exportRoot && isCleanupEligibleRoleSet(resources),
         };
       }
     };
     await Promise.all(Array.from({length:Math.min(batch.length, 3)}, worker));
+    if (exportRoot) {
+      const candidates = batch.map((item,index) => ({...item,index})).filter(({resources,index}) =>
+        output[index].backupVerified && isCleanupEligibleRoleSet(resources));
+      // Fail closed with an old/unreachable gallery. Transfer and backup
+      // status remain independent; only automatic local cleanup is gated.
+      if (candidates.length && await exportMounted()) {
+        const verified = await receipts.catalogProof(candidates.map(({resources}) =>
+          resources.map(({sha256,bytes,role}) => ({sha256,bytes,role}))));
+        candidates.forEach(({index},i) => {
+          output[index].catalogVerified = verified[i] === true;
+          output[index].cleanupEligible = !syntheticOnly && output[index].catalogVerified;
+        });
+      }
+    }
     return output;
   }
 
   // Lightweight stat-only precheck for preview UI. Never hashes bytes and never
   // grants cleanupEligible or backupVerified authority.
-  async function precheckResource(resource) {
+  async function precheckResource(resource, replicaReady) {
     const {sha256, bytes} = resource;
     const present = await statFile(join(objects, sha256), bytes, ps.dev);
-    const backed = present && await statFile(join(backupObjects, sha256), bytes, bs.dev);
+    const backed = present && replicaReady && await statFile(join(backupObjects, sha256), bytes, bs.dev);
     const prior = backed ? {present:false, backed:false} : await existingPrecheck(resource);
     return {present:present || prior.present, backed:backed || prior.backed};
   }
 
   async function precheckBatch(batch) {
+    const replicaReady = await replicaOnline();
     const checks = new Map();
     const output = new Array(batch.length);
     let next = 0;
@@ -497,7 +583,7 @@ export async function receiver({
         for (const resource of resources) {
           const {sha256, bytes, role} = resource;
           const key = sha256 + ':' + bytes;
-          if (!checks.has(key)) checks.set(key, precheckResource(resource));
+          if (!checks.has(key)) checks.set(key, precheckResource(resource, replicaReady));
           const {present, backed} = await checks.get(key);
           items.push({sha256, role, present, backed});
         }
@@ -540,14 +626,22 @@ export async function receiver({
     try {
       const meta = await readMeta(id);
       sessions.set(id, reservation(id, meta, await listValidChunks(join(chunksRoot, id), meta)));
-    } catch { /* Incomplete metadata is never resumed. */ }
+    } catch { /* Incomplete metadata is never resumed. */ debugFallback('server.parseSession'); }
   }
   const key=Buffer.from('Bearer '+token);
   const limiter = createAuthRateLimiter(authMaxFailures, authWindowMs);
-  let jobs=0, controlJobs=0;
+  // Keep capacity for four iOS upload workers sending two chunks each, even
+  // while another verification is waiting for a catalog proof.
+  const limits = {control:3, upload:8, verify:2, precheck:2, receipts:4};
+  const running = {control:0, upload:0, verify:0, precheck:0, receipts:0};
+  function requestPool(path) {
+    if (['/v1/status','/v1/devices','/v1/devices/revoke'].includes(path)) return 'control';
+    if (path === '/v1/verify/precheck') return 'precheck';
+    if (path === '/v1/verify' || path === '/v1/verify/batch' || path === '/v1/restore/sample') return 'verify';
+    if (path.startsWith('/v1/receipts/')) return 'receipts';
+    return 'upload';
+  }
 
-  const secret=pairingKey ?? await pairingKeyFromFile(p);
-  if (secret===token) throw new Error('Receiver and pairing credentials must be independent');
   const devices=await openDevices(p,secret);
   const server=createServer(async (req,res)=>{
     req.setTimeout(60_000, () => { if (!req.complete) req.destroy(); });
@@ -577,16 +671,30 @@ export async function receiver({
     }
 
     const owner = device ?? 'master';
-    const control = ['/v1/status','/v1/devices','/v1/devices/revoke'].includes(req.url.split('?')[0]);
-    if (control ? controlJobs >= 3 : jobs >= 8) { req.resume(); return json(res,503,{error:'busy'}); }
-    if (control) controlJobs++; else jobs++;
+    let url;
+    try { url = new URL(req.url,'http://localhost'); }
+    catch { req.resume(); return json(res,400,{error:'bad_request'}); }
+    const pool = requestPool(url.pathname);
+    if (running[pool] >= limits[pool]) { req.resume(); return json(res,503,{error:'busy'}); }
+    running[pool]++;
     let release, releaseSpace;
     try {
-      const url=new URL(req.url,'http://localhost');
 
       if (!master && (url.pathname==='/v1/devices' || url.pathname==='/v1/devices/revoke')) {
         req.resume();
         return json(res,403,{error:'master_required'});
+      }
+      const reporting = req.method==='GET' && url.pathname==='/v1/status';
+      // Sample read-back needs the original receiver identity and manifest,
+      // but must still work when the primary objects themselves are offline.
+      if (!reporting && !await primaryMounted()) {
+        req.resume();
+        return json(res,503,{error:'storage_unavailable'});
+      }
+      if (exportRoot && (url.pathname==='/v1/items/commit' || url.pathname.startsWith('/v1/receipts/')) &&
+          !await exportMounted()) {
+        req.resume();
+        return json(res,503,{error:'export_unavailable'});
       }
       if (devices && req.method==='GET' && url.pathname==='/v1/devices') {
         res.setHeader('Cache-Control','private, no-store');
@@ -597,20 +705,24 @@ export async function receiver({
         if (typeof id!=='string' || !/^[a-f0-9]{32}$/.test(id) || id===device) return json(res,400,{error:'invalid_device'});
         return devices.revoke(id) ? json(res,200,{ok:true}) : json(res,404,{error:'unknown_device'});
       }
-      if (req.method==='GET' && url.pathname==='/v1/status') {
-        const [primaryFreeBytes, backupFreeBytes, curP, curB] = await Promise.all([
-          getFreeBytes(p),
-          getFreeBytes(b),
-          stat(p).catch(() => null),
-          stat(backupObjects).catch(() => null),
+      if (reporting) {
+        const [primaryReady, backupReady] = await Promise.all([primaryOnline(), replicaOnline()]);
+        const backupMounted = primaryReady && backupReady && (syntheticOnly || ps.dev !== bs.dev);
+        const exportReady = Boolean(await exportMounted());
+        const targetBound = Boolean(exportReady && HASH.test(targetLabel ?? ''));
+        const [primaryFreeBytes, backupFreeBytes] = await Promise.all([
+          primaryReady ? getFreeBytes(p) : null,
+          backupReady ? getFreeBytes(b) : null,
         ]);
-        const backupMounted = Boolean(
-          curP && curB && curP.dev === ps.dev && curB.dev === bs.dev && (syntheticOnly || curP.dev !== curB.dev),
-        );
+        const setup = {primaryReady, backupMounted, targetBound, exportReady, syntheticOnly};
+        if (exportReady && url.searchParams.get('health') !== '1') {
+          await receipts.publishSetup(setup).catch(() => debugFallback('receiver.publishSetup'));
+        }
         return json(res, 200, {
           ok: true,
-          syntheticOnly,
-          backupMounted,
+          ...setup,
+          independentFilesystem: backupMounted && !syntheticOnly && ps.dev !== bs.dev,
+          mode: exportRoot ? 'ingest' : 'receive',
           primaryFreeBytes,
           backupFreeBytes,
           minFreeBytes,
@@ -624,7 +736,7 @@ export async function receiver({
           receiptSupported:true,
           restoreSampleSupported:true,
           maxResourceBytes:MAX,
-          exportFreeBytes:exportRoot ? await getFreeBytes(exportRoot.dir) : null,
+          exportFreeBytes:exportReady ? await getFreeBytes(exportRoot.dir) : null,
           chunkedUploadSupported: true,
           chunkSizeBytes: DEFAULT_CHUNK_SIZE,
           catalogConnected: Boolean(catalog),
@@ -639,7 +751,7 @@ export async function receiver({
           return json(res,400,{error:'invalid_sample'});
         const part = await receipts.sample(body, master, device);
         if (!part) return json(res,403,{error:'receipt_unavailable'});
-        if (await sendBackupSample(res, join(backupObjects, part.sha256), bs.dev, part)) return;
+        if (await replicaOnline() && await sendBackupSample(res, join(backupObjects, part.sha256), bs.dev, part)) return;
         if (catalog && !res.destroyed) {
           const pair = await indexedPair(catalog.index, part.sha256);
           const rel = pair?.backup;
@@ -667,6 +779,13 @@ export async function receiver({
         const batch = batched ? body?.items : [body];
         if (!Array.isArray(batch) || !batch.length || batch.length > 50 ||
             batch.some(item => !validate(item?.resources))) return json(res,400,{error:'invalid_resources'});
+        if (batched) {
+          let remaining = MAX;
+          for (const item of batch) for (const part of item.resources) {
+            remaining -= part.bytes;
+            if (remaining < 0) return json(res,413,{error:'verification_batch_too_large',maxBytes:MAX});
+          }
+        }
         const items = await verifyBatch(batch);
         return json(res,200,batched ? {items} : items[0]);
       }
@@ -734,7 +853,7 @@ export async function receiver({
           created = false;
           await syncPath(chunksRoot, true);
         } catch (err) {
-          if (created) await rm(stage, {recursive:true,force:true}).catch(() => {});
+          if (created) await rm(stage, {recursive:true,force:true}).catch(() => debugFallback('server.removeStage'));
           if (!await readMeta(uploadId).catch(() => null)) cancel();
           throw err;
         }
@@ -956,12 +1075,16 @@ export async function receiver({
           return json(res,400,{error:'invalid_resources'});
         }
         const resolved = [];
+        const replicaReady = await replicaOnline();
         let backupVerified = true;
         for (const resource of body.resources) {
-          const current = await currentResource(resource, true);
+          const current = await currentResource(resource, replicaReady, true);
           if (!current.present || !current.sourcePath) return json(res,409,{error:'incomplete_item'});
           backupVerified &&= current.backed;
           resolved.push({...resource,sourcePath:current.sourcePath});
+        }
+        if (!await primaryOnline() || (exportRoot && !await exportMounted())) {
+          return json(res,503,{error:'storage_unavailable'});
         }
         const receipt = await receipts.commit(body, resolved, isCleanupEligibleRoleSet(body.resources), backupVerified, device);
         if (device) devices.committed(device);
@@ -971,13 +1094,24 @@ export async function receiver({
       req.resume(); return json(res,404,{error:'not_found'});
     } catch (err) {
       if (!res.headersSent && !res.destroyed) json(res,err.status??500,{error:err.status===400?'bad_request':'not_verified'});
-    } finally { release?.(); releaseSpace?.(); if (control) controlJobs--; else jobs--; }
+    } finally { release?.(); releaseSpace?.(); running[pool]--; }
   });
   server.once('close',()=>devices?.close());
   return server;
 }
 
+export function receiverAddress(env) {
+  // Keep native installs on loopback. Only the container opts into listening
+  // on its bridge interface, with its published port bound to host loopback.
+  const host=env.LUMINA_TRANSFER_HOST || '127.0.0.1';
+  const port=Number(env.LUMINA_TRANSFER_PORT || env.PORT || 18370);
+  if (!['127.0.0.1','0.0.0.0'].includes(host) || !Number.isInteger(port) || port<1 || port>65535)
+    throw new Error('Invalid transfer host or port');
+  return {host,port};
+}
+
 if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
+  const address=receiverAddress(process.env);
   const root=process.env.LUMINA_TRANSFER_INBOX;
   const backup=process.env.LUMINA_TRANSFER_BACKUP;
   if (!root || !backup) throw new Error('Explicit inbox and independent backup locations are required');
@@ -986,6 +1120,15 @@ if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1]))
     throw new Error('All catalog settings are required together');
   const existing=index ? {index,originals,backups} : undefined;
   const exportDir=process.env.LUMINA_TRANSFER_EXPORT_DIR || undefined;
-  const server=await receiver({primary:root,backup,trustLoopbackProxy:process.env.LUMINA_TRANSFER_TRUST_PROXY==="1",existing,exportDir,targetLabel:process.env.LUMINA_TRANSFER_TARGET_ID,pairingKey:process.env.LUMINA_TRANSFER_PAIRING_KEY,token:process.env.LUMINA_TRANSFER_TOKEN});
-  server.listen(Number(process.env.PORT||18370),'127.0.0.1',()=>console.log('Listening on loopback; use an authenticated trusted HTTPS reverse proxy for device access'));
+  const options = {primary:root,backup,trustLoopbackProxy:process.env.LUMINA_TRANSFER_TRUST_PROXY==='1',existing,
+    exportDir,targetLabel:process.env.LUMINA_TRANSFER_TARGET_ID,pairingKey:process.env.LUMINA_TRANSFER_PAIRING_KEY || undefined,
+    token:process.env.LUMINA_TRANSFER_TOKEN};
+  const mode = receiverMode(exportDir,options.targetLabel,process.env.LUMINA_TRANSFER_EXPORT_EXPECTED === '1');
+  if (process.argv.includes('--check')) {
+    await checkReceiverStorage(options);
+    console.log('Storage checks passed (' + mode + '). Verify the external replica and a sample separately.');
+  } else {
+    const server=await receiver(options);
+    server.listen(address,()=>console.log('Transfer receiver ready (' + mode + '); use an authenticated trusted HTTPS reverse proxy for device access'));
+  }
 }

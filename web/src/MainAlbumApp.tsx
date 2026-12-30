@@ -3,7 +3,8 @@ import { scrollBehavior } from './lib/viewport';
 import { Minimize2 } from 'lucide-react';
 import { QuickJump } from './components/QuickJump';
 import { ConfirmationProvider } from './components/shared/Confirmation';
-import { AdminLoginGate } from './components/AdminAuthModal';
+import { OfflineServiceIllustration } from './components/shared/Illustrations';
+import { AdminLoginGate } from './components/AdminLoginGate';
 import { AppMainContent } from './components/app/AppMainContent';
 import { AlbumFileDrop } from './components/app/AlbumFileDrop';
 import { AppOverlays } from './components/app/AppOverlays';
@@ -14,7 +15,7 @@ import { TopBar } from './components/TopBar';
 import { UploadFloatingBar } from './components/UploadFloatingBar';
 import { CatalogProvider, useCatalog } from './context/CatalogContext';
 import { NavigationProvider, useNavigation } from './context/NavigationContext';
-import { OverlayProvider, useOverlay } from './context/OverlayContext';
+import { OverlayProvider, useAnyOverlayOpen } from './context/OverlayContext';
 import { SelectionProvider, useSelection } from './context/SelectionContext';
 import { UploadQueueProvider } from './context/UploadQueueContext';
 import { sharedSmallThumbCache } from './lib/thumbCache';
@@ -39,7 +40,7 @@ const DiskWarning = () => {
 const AppShell = () => {
   const { selectedIds, mobileSelectMode } = useSelection();
   const { scrollToTopToken, immersive, setImmersive, showOnboarding, activeFolderLockState } = useNavigation();
-  const { anyOverlayOpen } = useOverlay();
+  const anyOverlayOpen = useAnyOverlayOpen();
   const mainRef = useRef<HTMLElement>(null);
   const hasSelection = selectedIds.size > 0;
   const wallOnly = immersive && !hasSelection && !mobileSelectMode && !showOnboarding && !activeFolderLockState;
@@ -68,7 +69,7 @@ const AppShell = () => {
   }, [scrollToTopToken]);
 
   return (
-    <div className="album-shell h-dvh safe-inline flex bg-white dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100 overflow-hidden">
+    <div className="album-shell h-dvh safe-inline flex bg-[var(--lumina-bg)] text-zinc-900 dark:text-zinc-100 overflow-hidden">
       <QuickJump />
       {!wallOnly && <Sidebar />}
       <main
@@ -77,7 +78,7 @@ const AppShell = () => {
       >
         {wallOnly ? (
           <button type="button" onClick={() => setImmersive(false)} title="退出沉浸浏览 (Esc)" aria-label="退出沉浸浏览"
-            className="group fixed z-30 top-[max(0.75rem,env(safe-area-inset-top))] right-[max(1.25rem,env(safe-area-inset-right))] min-h-11 min-w-11 px-3 flex items-center justify-center gap-2 rounded-full shadow-md text-white bg-zinc-900/70 hover:bg-zinc-900 focus-visible:ring-2 focus-visible:ring-blue-500">
+            className="group fixed z-30 top-[max(0.75rem,env(safe-area-inset-top))] right-[max(1.25rem,env(safe-area-inset-right))] min-h-11 min-w-11 px-3 flex items-center justify-center gap-2 rounded-full shadow-lg border border-white/15 backdrop-blur-md text-white bg-zinc-900/70 hover:bg-zinc-900/90 focus-visible:ring-2 focus-visible:ring-teal-400 transition-all">
             <Minimize2 className="size-4" /><span className="text-xs hidden group-hover:inline group-focus-visible:inline">退出沉浸</span>
           </button>
         ) : <TopBar />}
@@ -107,19 +108,21 @@ const MainAlbumGate = () => {
   return (
     <>
       {!catalog.authChecked ? (
-        <div className="h-dvh flex items-center justify-center bg-white dark:bg-[#0f1115] text-xs text-zinc-400">
-          正在连接 Lumina 相册...
+        <div className="h-dvh flex flex-col items-center justify-center gap-3 lumina-mesh-bg text-xs text-zinc-500 dark:text-zinc-400">
+          <img src="/icon.svg?v=3" alt="Lumina 相册" className="w-12 h-12 rounded-2xl shadow-lg motion-safe:animate-pulse" />
+          <span>正在连接 Lumina 相册...</span>
         </div>
       ) : catalog.authStatus === null ? (
-        <div className="h-dvh flex flex-col items-center justify-center gap-3 p-6 text-center bg-white dark:bg-[#0f1115] text-zinc-700 dark:text-zinc-200">
+        <div className="h-dvh flex flex-col items-center justify-center gap-3 p-6 text-center lumina-mesh-bg text-zinc-700 dark:text-zinc-200">
+          <OfflineServiceIllustration className="w-24 h-20" />
           <div className="text-sm font-semibold">暂时无法连接到相册服务</div>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm leading-relaxed">
             {catalog.authError || '请检查网络连接或确认相册服务已启动，恢复联网后将自动重连。'}
           </p>
           <button
             type="button"
             onClick={() => void catalog.retryAuth()}
-            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium shadow-sm transition-colors"
+            className="mt-1 px-5 py-2.5 rounded-xl bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white text-xs font-medium shadow-sm transition-colors"
           >
             重新连接
           </button>

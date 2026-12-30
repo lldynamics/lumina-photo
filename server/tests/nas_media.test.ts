@@ -333,7 +333,7 @@ test('AI quiet-hours helpers and AiManager throttle/deferral config work for day
 test('POST /api/import/check-duplicates skips verified duplicates while preventing locked/unauthorized privacy oracles', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-precheck-dup-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const cfg = createConfig({ dataDir: path.join(root, 'data'), port: 0 });
+  const cfg = createConfig({ allowedRoots: [root], dataDir: path.join(root, 'data'), port: 0 });
   ensureDataDirs(cfg);
 
   const db = openDatabase(cfg.dbPath);

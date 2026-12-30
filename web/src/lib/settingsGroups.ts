@@ -9,7 +9,7 @@ export const SETTINGS_GROUPS = [
 export type SettingsTab = typeof SETTINGS_GROUPS[number]['ids'][number];
 
 const KEYWORDS: Record<SettingsTab, string> = {
-  appearance: '照片墙 外观 偏好 密度 排列 紧凑 暗色 浅色 深色 播放 画质 视频 主题 地图 底图 幻灯片 人脸框',
+  appearance: '照片墙 外观 偏好 密度 排列 紧凑 暗色 浅色 深色 OLED 纯黑 暖纸 画廊 圆角 直角 氛围光 播放 画质 视频 主题 地图 底图 幻灯片 人脸框',
   libraries: '添加 硬盘 文件夹 索引 扫描 挂载 NAS 目录',
   privacy: '隐私 排除 全部照片 隐藏 密码 访问锁 加密 解锁',
   mobileBackup: 'iPhone iOS 手机 自动入库 上传助手 配对 二维码 收件箱 核验 回执 上传历史 独立备份 PhotoSync 接收端 高级配置 环境变量 .env',

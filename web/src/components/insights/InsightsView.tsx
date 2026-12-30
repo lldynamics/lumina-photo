@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import { ChartColumn, MonitorSmartphone } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
 import { useOverlay } from '../../context/OverlayContext';
@@ -28,7 +28,8 @@ export default function InsightsView() {
   };
   const busy = sync ? replica.loading : all.loading || overview.loading || capacity.loading;
   useRefreshOnReturn(reload);
-  useEffect(() => { if (reloadToken) reload(); }, [reloadToken]);
+  const reloadCurrentView = useEffectEvent(reload);
+  useEffect(() => { if (reloadToken) reloadCurrentView(); }, [reloadToken]);
   useEffect(() => {
     if (sync && replica.error && !replica.data) setToolDialog(null);
   }, [sync, replica.error, replica.data, setToolDialog]);
@@ -36,7 +37,7 @@ export default function InsightsView() {
   return (
     <>
       <CollectionHeader title="图库统计与同步" busy={busy} reload={reload} />
-      <div className="@container flex-1 min-h-0 flex flex-col bg-zinc-50 dark:bg-[#0f1115]">
+      <div className="@container flex-1 min-h-0 flex flex-col bg-[var(--lumina-bg)]">
         <div className="flex items-center gap-2 justify-between px-3 py-2 sm:px-5 shrink-0 w-full max-w-6xl mx-auto">
           <div className="tool-tabs flex-1 max-w-sm">
             <button type="button" aria-pressed={!sync} onClick={() => setSync(false)}>
@@ -47,7 +48,7 @@ export default function InsightsView() {
             </button>
           </div>
         </div>
-        <section key={sync ? 'sync' : year} aria-label={sync ? '跨设备同步' : '图库统计'} className="flex-1 min-h-0 overflow-y-auto">
+        <section key={sync ? 'sync' : year} data-scroll-container="true" aria-label={sync ? '跨设备同步' : '图库统计'} className="flex-1 min-h-0 overflow-y-auto">
           <div className="mx-auto max-w-6xl px-3 sm:px-5 pb-6">
             {sync ? (
               replica.data ? <SyncPanel replica={replica.data} reload={replica.reload} /> :

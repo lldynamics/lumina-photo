@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -659,7 +660,7 @@ export async function importStagedUploads(
   }).finally(() => {
     // Earlier units may have committed before space ran out.
     invalidateFolderTreeCache(libRow.root_path);
-    if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
+    if (importedCount > 0) scanner.processPendingThumbnails().catch(() => debugFallback('importer.scheduleThumbnails'));
   });
   for (const item of fileResults ?? []) {
     if (item.status === 'failed' && !item.error) item.error = '未能读取或识别此文件';
@@ -948,7 +949,7 @@ export async function executeLocalImport(
   }).finally(() => {
     // Earlier units may have committed before space ran out.
     invalidateFolderTreeCache(libRow.root_path);
-    if (importedCount > 0) scanner.processPendingThumbnails().catch(() => {});
+    if (importedCount > 0) scanner.processPendingThumbnails().catch(() => debugFallback('importer.scheduleThumbnails'));
   });
   emitProgress(null, 'done');
   return { totalScanned: units.length - skippedUnits, importedCount, duplicateCount: duplicates.length, trashedDuplicateCount, skippedUnsupported: unsupportedCount, unsupportedFiles, errorCount: errors.length, importedBytes, duplicates, errors };

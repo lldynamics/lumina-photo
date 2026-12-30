@@ -29,13 +29,13 @@ export function AdminSetup({ allowed, onUnlocked }: {
   };
 
   return (
-    <div className="h-dvh overflow-y-auto safe-card flex flex-col bg-zinc-50 dark:bg-[#0f1115] text-zinc-900 dark:text-zinc-100">
+    <div className="h-dvh overflow-y-auto safe-card flex flex-col lumina-mesh-bg text-zinc-900 dark:text-zinc-100">
       <form onSubmit={submit} onChange={() => setError(null)}
-        className="m-auto w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-lg p-5 sm:p-7 space-y-5 text-sm">
-        <header className="flex items-center gap-3">
-          <img src="/icon.svg?v=2" alt="" className="w-11 h-11 rounded-xl shrink-0" />
+        className="lumina-modal-in m-auto w-full max-w-md rounded-3xl bg-[var(--lumina-surface)]/92 backdrop-blur-xl border border-[var(--lumina-border)] shadow-2xl p-6 sm:p-7 space-y-5 text-sm">
+        <header className="flex items-center gap-3.5">
+          <img src="/icon.svg?v=3" alt="" className="w-12 h-12 rounded-2xl shadow-md shrink-0" />
           <div>
-            <h1 className="text-lg font-semibold">创建管理员账号</h1>
+            <h1 className="text-lg font-semibold tracking-tight">创建管理员账号</h1>
             <p className="text-xs mt-0.5 text-zinc-500 dark:text-zinc-400">首次使用，请设置以后登录相册的账号和密码。</p>
           </div>
         </header>
@@ -73,7 +73,7 @@ export function AdminSetup({ allowed, onUnlocked }: {
             </div>
             <Notice tone="error">{error}</Notice>
             <button type="submit" disabled={busy}
-              className="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50">
+              className="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-[var(--lumina-accent)] text-white font-medium hover:bg-[var(--lumina-accent-hover)] shadow-sm transition-colors disabled:opacity-50">
               <ShieldCheck size={17} />{busy ? '正在设置…' : '创建并进入相册'}
             </button>
           </>

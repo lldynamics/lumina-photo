@@ -1,32 +1,26 @@
+import { accumulateUploadResult, addDuplicate, addUploadError } from './uploadSummary';
+import { debugFallback } from './debug';
 import { planUploadItems, type UploadUnit } from './uploadPlan';
-export * from './uploadPlan';
 import { api, ApiHttpError } from './api';
 import { sourceKey } from './fileDrop';
-import { RECEIPT_PREFIX } from './uploadReceipts';
-export { clearAllUploadReceipts } from './uploadReceipts';
-import { classifyClientMedia, extractRelativeDir, fileExtension, INVALID_UPLOAD_DIRECTORY, RAW_EXTS } from './mediaFormats';
-import type {
-  ClientDuplicateCheckItem,
-  ClientDuplicateMatch,
-  ImportResult,
-  IngestStructureMode,
-  LocalImportProgress,
-} from './types';
-import {
-  COMPLETE_QUICK_HASH_MAX_BYTES,
-  computeClientFullHashOffThread,
-  computeClientQuickAndFullHashOffThread,
-  computeClientQuickHashOffThread,
-  fingerprintUploadOffThread,
-} from './uploadFingerprint';
+import { RECEIPT_PREFIX, loadUploadReceipt, saveUploadReceipt, removeUploadReceipt } from './uploadReceipts';
+import { INVALID_UPLOAD_DIRECTORY } from './mediaFormats';
+import type { ImportResult, IngestStructureMode } from './types';
+import { fingerprintUploadOffThread } from './uploadFingerprint';
+import { precheckUploads, PRECHECK_WEIGHT } from './uploadPrecheck';
+import type { UploadProgressState, UploadProgressPatch } from './uploadExecution';
+import { orderedUploadSteps, resolveBatchResults, type UploadFailedItem } from './uploadBatches';
+import { isAbortError, isFatalQueueError, isRetryableUploadError, runPool, waitForRetry } from './uploadExecution';
 
-export const UPLOAD_BATCH_MAX_FILES = 40;
-export const UPLOAD_BATCH_MAX_BYTES = 64 * 1024 * 1024;
+export * from './uploadPlan';
+export { clearAllUploadReceipts } from './uploadReceipts';
+export type { UploadPhase, UploadProgressState } from './uploadExecution';
+export * from './uploadBatches';
+export { isFatalQueueError, isRetryableUploadError, pollLocalImport } from './uploadExecution';
+
 export const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 export const CHUNK_UPLOAD_CONCURRENCY = 3;
 export const PRECHECK_HASH_CONCURRENCY = 6;
-const PRECHECK_API_BATCH = 100;
-const RECEIPT_TTL_MS = 48 * 3600_000;
 
 export function uploadConcurrency(device?: {
   hardwareConcurrency?: number;
@@ -38,32 +32,6 @@ export function uploadConcurrency(device?: {
   return { hash: limited ? 2 : PRECHECK_HASH_CONCURRENCY, chunks: slow ? 1 : limited ? 2 : CHUNK_UPLOAD_CONCURRENCY };
 }
 
-export type UploadPhase = 'precheck' | 'hashing' | 'uploading' | 'processing';
-
-export interface UploadProgressState {
-  percent: number;
-  phase: UploadPhase;
-  detail: string;
-  currentStep: number;
-  totalSteps: number;
-  uploadedBytes: number;
-  totalBytes: number;
-  bytesPerSec: number;
-  etaSeconds: number | null;
-  skippedPrecheckCount: number;
-  skippedPrecheckBytes: number;
-  succeededCount: number;
-  failedCount: number;
-}
-
-export interface UploadFailedItem {
-  id: string;
-  label: string;
-  files: File[];
-  totalBytes: number;
-  error: string;
-}
-
 export interface UploadRunOutcome {
   result: ImportResult;
   failedItems: UploadFailedItem[];
@@ -72,329 +40,6 @@ export interface UploadRunOutcome {
   precheckSkippedCount: number;
   aborted: boolean;
   fatalError: string | null;
-}
-
-interface StoredUploadReceipt {
-  sessions: string[];
-  operationId: string;
-  savedAt?: number;
-}
-
-function getReceiptStore(): Storage | null {
-  try {
-    if (typeof localStorage !== 'undefined') return localStorage;
-  } catch { /* ignore */ }
-  try {
-    if (typeof sessionStorage !== 'undefined') return sessionStorage;
-  } catch { /* ignore */ }
-  return null;
-}
-
-function loadUploadReceipt(key: string): StoredUploadReceipt | null {
-  const store = getReceiptStore();
-  if (!store) return null;
-  try {
-    const raw = store.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoredUploadReceipt | null;
-    if (!parsed || !Array.isArray(parsed.sessions) || typeof parsed.operationId !== 'string') return null;
-    if (typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt > RECEIPT_TTL_MS) {
-      store.removeItem(key);
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function saveUploadReceipt(key: string, receipt: StoredUploadReceipt): void {
-  const store = getReceiptStore();
-  if (!store) return;
-  try {
-    const now = Date.now();
-    for (let i = store.length - 1; i >= 0; i--) {
-      const k = store.key(i);
-      if (!k?.startsWith(RECEIPT_PREFIX)) continue;
-      try {
-        const rec = JSON.parse(store.getItem(k) ?? 'null') as StoredUploadReceipt | null;
-        if (rec?.savedAt && now - rec.savedAt > RECEIPT_TTL_MS) store.removeItem(k);
-      } catch {
-        store.removeItem(k);
-      }
-    }
-    store.setItem(key, JSON.stringify({ ...receipt, savedAt: now }));
-  } catch { /* Optional browser storage. */ }
-}
-
-function removeUploadReceipt(key: string): void {
-  try { getReceiptStore()?.removeItem(key); } catch { /* ignore */ }
-}
-
-/** Check only files that still need uploading after duplicate detection. */
-export async function reviewUploadDestinations(
-  files: readonly File[], target: { libraryId: number; targetFolderPath: string },
-  mode: IngestStructureMode, signal: AbortSignal,
-) {
-  const seen = new Set<string>();
-  const conflicts: string[] = [];
-  const liveNames = new Map<File, string>();
-  for (const unit of planUploadItems(files).chunkUnits) {
-    if (unit.kind !== 'live') continue;
-    const [photo, motion] = unit.files;
-    liveNames.set(motion, photo.name.slice(0, photo.name.lastIndexOf('.')) + motion.name.slice(motion.name.lastIndexOf('.')));
-  }
-  // The capture date can only be read after upload. Never assume a month from the file's mtime.
-  const check = mode === 'by_month' ? [] : files;
-  let start = 0;
-  while (true) {
-    signal.throwIfAborted();
-    const batch = check.slice(start, start + 100).map(file => {
-      const relativeDir = mode === 'preserve' ? extractRelativeDir(sourceKey(file)) : '';
-      if (relativeDir === null) throw new Error(`${sourceKey(file)} — ${INVALID_UPLOAD_DIRECTORY}`);
-      return { filename: liveNames.get(file) ?? file.name, relativeDir };
-    });
-    const result = await api.getUploadCapacity({ ...target, files: batch }, signal);
-    const { freeBytes, reserveBytes } = result;
-    if (mode === 'by_month' || !Array.isArray(result.conflicts)) return { freeBytes, reserveBytes, conflicts: null };
-    const occupied = new Set(result.conflicts);
-    batch.forEach(({ relativeDir, filename }, index) => {
-      const path = [relativeDir, filename.trim()].filter(Boolean).join('/');
-      const key = result.caseInsensitive ? path.normalize('NFC').toLowerCase() : path;
-      if (occupied.has(index) || seen.has(key)) conflicts.push(path);
-      seen.add(key);
-    });
-    start += batch.length;
-    if (start >= check.length) return { freeBytes, reserveBytes, conflicts };
-  }
-}
-
-export function buildRegularBatches(
-  units: readonly UploadUnit[],
-  maxFiles = UPLOAD_BATCH_MAX_FILES,
-  maxBytes = UPLOAD_BATCH_MAX_BYTES,
-): UploadUnit[][] {
-  const batches: UploadUnit[][] = [];
-  let current: UploadUnit[] = [];
-  let currentBytes = 0;
-
-  for (const unit of units) {
-    if (
-      current.length > 0 &&
-      (current.length >= maxFiles || currentBytes + unit.totalBytes > maxBytes)
-    ) {
-      batches.push(current);
-      current = [];
-      currentBytes = 0;
-    }
-    current.push(unit);
-    currentBytes += unit.totalBytes;
-  }
-  if (current.length > 0) batches.push(current);
-  return batches;
-}
-
-/** Preserve explicit queue order without splitting a photo from its motion file. */
-export function orderedUploadSteps(files: readonly File[], regular: UploadUnit[], chunked: UploadUnit[]) {
-  const order = new Map(files.map((file, index) => [file, index]));
-  const first = (unit: UploadUnit) => Math.min(...unit.files.map((file) => order.get(file)!));
-  const units = [...regular, ...chunked].sort((a, b) => first(a) - first(b));
-  const steps: Array<UploadUnit | UploadUnit[]> = [];
-  let pending: UploadUnit[] = [];
-  const flush = () => {
-    for (const batch of buildRegularBatches(pending)) steps.push(batch);
-    pending = [];
-  };
-  for (const unit of units) {
-    if (unit.kind === 'regular') pending.push(unit);
-    else {
-      flush();
-      steps.push(unit);
-    }
-  }
-  flush();
-  return steps;
-}
-
-/** Older receivers only reported a batch total. Never infer individual successes from a partial total. */
-export function resolveBatchResults(files: File[], result: ImportResult, stepIdx: number) {
-  const success: File[] = [];
-  const failed: UploadFailedItem[] = [];
-  const received = new Map(result.fileResults?.map((item) => [item.index, item]));
-  const legacySuccess = !result.fileResults && !result.errorCount && !result.skippedUnsupported &&
-    result.importedCount + result.duplicateCount === files.length;
-  for (const [index, file] of files.entries()) {
-    const item = received.get(index);
-    if (legacySuccess || item?.status === 'imported' || item?.status === 'duplicate') {
-      success.push(file);
-    } else {
-      failed.push({
-        id: `batch-${stepIdx}-${index}`, label: sourceKey(file), files: [file], totalBytes: file.size,
-        error: item?.error || (item?.status === 'unsupported'
-          ? '接收端不支持此格式'
-          : '缺少单项回执，请开启查重后重试'),
-      });
-    }
-  }
-  return { success, failed };
-}
-
-export function isFatalQueueError(err: unknown): boolean {
-  if (err instanceof ApiHttpError) {
-    return err.status === 401 || err.status === 403 || err.status === 507;
-  }
-  return false;
-}
-
-export function isRetryableUploadError(err: unknown): boolean {
-  if (!err) return false;
-  if ((err as Error).name === 'AbortError') return false;
-  if (err instanceof ApiHttpError) {
-    return err.status === 408 || err.status === 429 || err.status >= 500 && err.status !== 507;
-  }
-  // Network/XHR interruption
-  return true;
-}
-
-function isAbortError(err: unknown): boolean {
-  return (err as Error | null)?.name === 'AbortError';
-}
-
-async function waitForRetry(attempt: number, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted();
-  // If browser reports offline, wait for online event first
-  if (typeof navigator !== 'undefined' && navigator.onLine === false && typeof window !== 'undefined') {
-    await new Promise<void>((resolve, reject) => {
-      const onOnline = () => {
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      };
-      const onAbort = () => {
-        window.removeEventListener('online', onOnline);
-        const err = new Error('上传已取消');
-        err.name = 'AbortError';
-        reject(err);
-      };
-      window.addEventListener('online', onOnline, { once: true });
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-  }
-  await waitForDelay(Math.min(6000, 500 * Math.pow(2, attempt)), signal);
-}
-
-async function waitForDelay(delayMs: number, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted();
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, delayMs);
-    const onAbort = () => {
-      clearTimeout(timer);
-      const err = new Error('上传已取消');
-      err.name = 'AbortError';
-      reject(err);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-/** Only retry the read. Replaying a start request can launch another copy/move job. */
-export async function pollLocalImport(
-  initial: LocalImportProgress,
-  signal: AbortSignal,
-  onProgress: (job: LocalImportProgress) => void,
-  onReconnecting: (value: boolean) => void,
-): Promise<LocalImportProgress> {
-  signal.throwIfAborted();
-  let job = initial;
-  let delay = 500;
-  while (job.status === 'running') {
-    await waitForDelay(delay, signal);
-    try {
-      job = await api.getLocalImportJob(initial.jobId, signal);
-    } catch (err) {
-      signal.throwIfAborted();
-      if (!isRetryableUploadError(err)) throw err;
-      if (delay === 500) onReconnecting(true);
-      delay = Math.min(8000, delay * 2);
-      continue;
-    }
-    signal.throwIfAborted();
-    if (delay > 500) onReconnecting(false);
-    delay = 500;
-    onProgress(job);
-  }
-  return job;
-}
-
-async function runPool<T>(items: readonly T[], concurrency: number, signal: AbortSignal, fn: (item: T, index: number) => Promise<void>): Promise<void> {
-  if (items.length === 0) return;
-  let nextIdx = 0;
-  let failed = false;
-  let firstError: unknown;
-  const worker = async () => {
-    try {
-      while (!failed) {
-        signal.throwIfAborted();
-        const idx = nextIdx++;
-        if (idx >= items.length) break;
-        await fn(items[idx], idx);
-      }
-    } catch (error) {
-      if (!failed) firstError = error;
-      failed = true;
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
-  if (failed) throw firstError;
-}
-
-export interface UploadFileSummary {
-  totalCount: number;
-  totalBytes: number;
-  photoCount: number;
-  videoCount: number;
-  rawCount: number;
-  livePairCount: number;
-}
-
-export function summarizeUploadFiles(
-  files: readonly File[],
-  keyFn: (f: File) => string = sourceKey,
-): UploadFileSummary {
-  const { regularUnits, chunkUnits } = planUploadItems(files, keyFn);
-  let totalBytes = 0;
-  let photoCount = 0;
-  let videoCount = 0;
-  let rawCount = 0;
-  let livePairCount = 0;
-
-  for (const unit of [...regularUnits, ...chunkUnits]) {
-    totalBytes += unit.totalBytes;
-    if (unit.kind === 'live') {
-      livePairCount++;
-      photoCount++;
-      if (RAW_EXTS.has(fileExtension(unit.files[0].name))) rawCount++;
-      continue;
-    }
-    const f = unit.files[0];
-    const kind = classifyClientMedia(f.name);
-    if (kind === 'video') videoCount++;
-    else if (kind === 'photo') {
-      photoCount++;
-      if (RAW_EXTS.has(fileExtension(f.name))) rawCount++;
-    }
-  }
-
-  return {
-    totalCount: files.length,
-    totalBytes,
-    photoCount,
-    videoCount,
-    rawCount,
-    livePairCount,
-  };
 }
 
 export interface RunUploadQueueParams {
@@ -459,17 +104,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     errors: [],
   };
 
-  const mergeResult = (res: ImportResult) => {
-    merged.totalScanned += res.totalScanned;
-    merged.importedCount += res.importedCount;
-    merged.duplicateCount += res.duplicateCount;
-    merged.skippedUnsupported += res.skippedUnsupported;
-    merged.unsupportedFiles.push(...(res.unsupportedFiles ?? []).slice(0, Math.max(0, 100 - merged.unsupportedFiles.length)));
-    merged.errorCount += res.errorCount;
-    merged.importedBytes += res.importedBytes;
-    merged.duplicates.push(...res.duplicates);
-    merged.errors.push(...res.errors);
-  };
+  const mergeResult = (res: ImportResult) => accumulateUploadResult(merged, res);
 
   const failedItems: UploadFailedItem[] = [];
   const succeededFiles: File[] = [];
@@ -485,7 +120,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     succeededFiles.push(...unit.files);
     merged.totalScanned++;
     merged.duplicateCount++;
-    merged.duplicates.push({
+    addDuplicate(merged, {
       filename: unit.files[0].name, fileSize: unit.totalBytes,
       existingMediaId: 0, existingLibrary: '本次上传队列内重复', existingPath: sourceKey(first),
     });
@@ -507,7 +142,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
       failedItems.push({ id: copy.id, label, error, files: copy.files, totalBytes: copy.totalBytes });
       merged.totalScanned++;
       merged.errorCount++;
-      merged.errors.push(`${label} — ${error}`);
+      addUploadError(merged, `${label} — ${error}`);
     }
   };
 
@@ -518,7 +153,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
   let smoothedBytesPerSec = 0;
 
   const emitProgress = (
-    patch: Omit<UploadProgressState, 'bytesPerSec' | 'etaSeconds' | 'skippedPrecheckCount' | 'skippedPrecheckBytes' | 'succeededCount' | 'failedCount'>,
+    patch: UploadProgressPatch,
     force = false,
   ) => {
     const now = Date.now();
@@ -556,7 +191,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     });
   };
 
-  const precheckWeight = skipDuplicates ? 15 : 0;
+  const precheckWeight = skipDuplicates ? PRECHECK_WEIGHT : 0;
   const uploadScale = 99 - precheckWeight;
 
   try {
@@ -567,7 +202,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         failItem({ ...unit, label, error: INVALID_UPLOAD_DIRECTORY });
         merged.totalScanned++;
         merged.errorCount++;
-        merged.errors.push(`${label} — ${INVALID_UPLOAD_DIRECTORY}`);
+        addUploadError(merged, `${label} — ${INVALID_UPLOAD_DIRECTORY}`);
         return false;
       };
       regularUnits = regularUnits.filter(canPreserve);
@@ -577,191 +212,10 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     if (skipDuplicates) {
       const allUnits = [...regularUnits, ...chunkUnits].filter((u) => u.files.every((f) => f.size > 0));
       if (allUnits.length > 0) {
-        const byKey = new Map(allUnits.map((u) => [u.id, u]));
-        const quickInfoByKey = new Map<
-          string,
-          { quickHash: string; fullHash?: string; liveQuickHash?: string; liveFullHash?: string }
-        >();
-        const confirmedDups = new Map<string, ClientDuplicateMatch>();
-        const intraBatchDupUnits = new Map<string, UploadUnit>();
-
-        try {
-          // 0a. Compute quick hashes concurrently (6-way)
-          let hashedCount = 0;
-          await runPool(allUnits, concurrency.hash, signal, async (unit) => {
-            const primary = unit.files[0];
-            const live = unit.kind === 'live' ? unit.files[1] : null;
-            let quickHash: string;
-            let fullHash: string | undefined;
-            if (primary.size <= COMPLETE_QUICK_HASH_MAX_BYTES) {
-              const pairHash = await computeClientQuickAndFullHashOffThread(primary, signal);
-              quickHash = pairHash.quickHash;
-              fullHash = pairHash.fullHash;
-            } else {
-              quickHash = await computeClientQuickHashOffThread(primary, signal);
-            }
-            let liveQuickHash: string | undefined;
-            let liveFullHash: string | undefined;
-            if (live) {
-              if (live.size <= COMPLETE_QUICK_HASH_MAX_BYTES) {
-                const pairHash = await computeClientQuickAndFullHashOffThread(live, signal);
-                liveQuickHash = pairHash.quickHash;
-                liveFullHash = pairHash.fullHash;
-              } else {
-                liveQuickHash = await computeClientQuickHashOffThread(live, signal);
-              }
-            }
-            quickInfoByKey.set(unit.id, { quickHash, fullHash, liveQuickHash, liveFullHash });
-            hashedCount++;
-            emitProgress({
-              percent: Math.max(1, Math.round((hashedCount / allUnits.length) * 8)),
-              phase: 'precheck',
-              detail: `正在本地指纹预检查重 (${hashedCount}/${allUnits.length})…`,
-              currentStep: hashedCount,
-              totalSteps: allUnits.length,
-              uploadedBytes: 0,
-              totalBytes: 1,
-            });
-          });
-
-          // 0b. Intra-batch duplicate detection (avoid uploading identical files picked twice in the same run)
-          const byQuickSig = new Map<string, UploadUnit[]>();
-          for (const unit of allUnits) {
-            const info = quickInfoByKey.get(unit.id);
-            if (!info) continue;
-            const sig = unit.kind === 'live'
-              ? `L:${unit.files[0].size}:${info.quickHash}:${unit.files[1].size}:${info.liveQuickHash}`
-              : `S:${unit.files[0].size}:${info.quickHash}`;
-            const list = byQuickSig.get(sig) ?? [];
-            list.push(unit);
-            byQuickSig.set(sig, list);
-          }
-          for (const group of byQuickSig.values()) {
-            if (group.length <= 1) continue;
-            const seenFull = new Map<string, UploadUnit>();
-            for (const unit of group) {
-              const info = quickInfoByKey.get(unit.id)!;
-              if (!info.fullHash) info.fullHash = await computeClientFullHashOffThread(unit.files[0], signal);
-              if (unit.kind === 'live' && !info.liveFullHash) {
-                info.liveFullHash = await computeClientFullHashOffThread(unit.files[1], signal);
-              }
-              const fullKey = unit.kind === 'live' ? `${info.fullHash}:${info.liveFullHash}` : info.fullHash;
-              const first = seenFull.get(fullKey);
-              if (first) {
-                intraBatchDupUnits.set(unit.id, first);
-              } else {
-                seenFull.set(fullKey, unit);
-              }
-            }
-          }
-
-          // 0c. Server Stage 1 probe
-          const probeUnits = allUnits.filter((u) => !intraBatchDupUnits.has(u.id));
-          const needFullKeys: string[] = [];
-          for (let i = 0; i < probeUnits.length; i += PRECHECK_API_BATCH) {
-            signal.throwIfAborted();
-            const slice = probeUnits.slice(i, i + PRECHECK_API_BATCH);
-            const payloadItems: ClientDuplicateCheckItem[] = [];
-            for (const unit of slice) {
-              const info = quickInfoByKey.get(unit.id);
-              if (!info) continue;
-              const item: ClientDuplicateCheckItem = {
-                key: unit.id,
-                filename: unit.files[0].name,
-                fileSize: unit.files[0].size,
-                quickHash: info.quickHash,
-                ...(info.fullHash ? { fullHash: info.fullHash } : {}),
-                ...(unit.kind === 'live'
-                  ? {
-                      liveFileSize: unit.files[1].size,
-                      liveQuickHash: info.liveQuickHash,
-                      ...(info.liveFullHash ? { liveFullHash: info.liveFullHash } : {}),
-                    }
-                  : {}),
-              };
-              payloadItems.push(item);
-            }
-            const res = await api.checkImportDuplicates({ libraryId, targetFolderPath, items: payloadItems }, signal);
-            for (const dup of res.duplicates) confirmedDups.set(dup.key, dup);
-            needFullKeys.push(...res.needFullHashKeys);
-            emitProgress({
-              percent: Math.min(11, 8 + Math.round(((i + slice.length) / Math.max(1, probeUnits.length)) * 3)),
-              phase: 'precheck',
-              detail: `正在比对图库指纹 (${Math.min(i + slice.length, probeUnits.length)}/${probeUnits.length})…`,
-              currentStep: Math.min(i + slice.length, probeUnits.length),
-              totalSteps: probeUnits.length,
-              uploadedBytes: 0,
-              totalBytes: 1,
-            });
-          }
-
-          // 0d. Server Stage 2 full SHA-256 verification (off-thread in Worker!)
-          if (needFullKeys.length > 0) {
-            let fullDone = 0;
-            for (let i = 0; i < needFullKeys.length; i += PRECHECK_API_BATCH) {
-              signal.throwIfAborted();
-              const keyBatch = needFullKeys.slice(i, i + PRECHECK_API_BATCH);
-              const fullItems: ClientDuplicateCheckItem[] = [];
-              await runPool(keyBatch, 2, signal, async (key) => {
-                const unit = byKey.get(key);
-                const info = quickInfoByKey.get(key);
-                if (!unit || !info) return;
-                if (!info.fullHash) {
-                  info.fullHash = await computeClientFullHashOffThread(unit.files[0], signal, (done, total) => {
-                    emitProgress({
-                      percent: Math.min(precheckWeight, 11 + Math.round(((fullDone + (total > 0 ? done / total : 0)) / needFullKeys.length) * 4)),
-                      phase: 'precheck',
-                      detail: `疑似重复，后台核验 SHA-256：${unit.files[0].name} (${fullDone + 1}/${needFullKeys.length})…`,
-                      currentStep: fullDone + 1,
-                      totalSteps: needFullKeys.length,
-                      uploadedBytes: 0,
-                      totalBytes: 1,
-                    });
-                  });
-                }
-                if (unit.kind === 'live' && !info.liveFullHash) {
-                  info.liveFullHash = await computeClientFullHashOffThread(unit.files[1], signal);
-                }
-                fullDone++;
-                fullItems.push({
-                  key,
-                  filename: unit.files[0].name,
-                  fileSize: unit.files[0].size,
-                  quickHash: info.quickHash,
-                  fullHash: info.fullHash,
-                  ...(unit.kind === 'live'
-                    ? {
-                        liveFileSize: unit.files[1].size,
-                        liveQuickHash: info.liveQuickHash,
-                        liveFullHash: info.liveFullHash,
-                      }
-                    : {}),
-                });
-                emitProgress({
-                  percent: Math.min(precheckWeight, 11 + Math.round((fullDone / needFullKeys.length) * 4)),
-                  phase: 'precheck',
-                  detail: `发现疑似重复，正在核验 SHA-256 (${fullDone}/${needFullKeys.length})…`,
-                  currentStep: fullDone,
-                  totalSteps: needFullKeys.length,
-                  uploadedBytes: 0,
-                  totalBytes: 1,
-                });
-              });
-              if (fullItems.length > 0) {
-                const res = await api.checkImportDuplicates({ libraryId, targetFolderPath, items: fullItems }, signal);
-                for (const dup of res.duplicates) confirmedDups.set(dup.key, dup);
-              }
-            }
-          }
-        } catch (precheckErr) {
-          if (previewOnly || signal.aborted || isAbortError(precheckErr)) throw precheckErr;
-          if (isFatalQueueError(precheckErr) || (precheckErr instanceof ApiHttpError && precheckErr.status === 404)) {
-            throw precheckErr;
-          }
-          // Non-auth pre-check failure: fall back safely to standard upload dedup
-          confirmedDups.clear();
-          intraBatchDupUnits.clear();
-        }
+        const { byKey, confirmedDups, intraBatchDupUnits } = await precheckUploads(allUnits, {
+          hashConcurrency: concurrency.hash, signal, libraryId, targetFolderPath, previewOnly, emitProgress,
+        });
+        signal.throwIfAborted();
 
         const skippedUnitIds = new Set<string>();
         for (const [key, dup] of confirmedDups.entries()) {
@@ -773,7 +227,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           succeededFiles.push(...unit.files);
           merged.totalScanned++;
           merged.duplicateCount++;
-          merged.duplicates.push({
+          addDuplicate(merged, {
             filename: dup.filename,
             fileSize: unit.totalBytes,
             existingMediaId: dup.existingMediaId,
@@ -905,7 +359,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           });
         }
         merged.errorCount += batchFiles.length;
-        merged.errors.push(`批次 ${stepIdx}（${batchFiles.length} 项）— ${msg}`);
+        addUploadError(merged, `批次 ${stepIdx}（${batchFiles.length} 项）— ${msg}`);
         completedBytesBefore += batchBytes;
         return;
       }
@@ -918,7 +372,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         failed.forEach(failItem);
         if (failed.length && !batchResult.errorCount) {
           merged.errorCount += failed.length;
-          merged.errors.push(...failed.map((item) => `${item.label} — ${item.error}`));
+          for (const item of failed) addUploadError(merged, `${item.label} — ${item.error}`);
         }
         if (batchResult.importedCount > 0) onBatchCommitted?.();
       }
@@ -1147,7 +601,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           error: msg,
         });
         merged.errorCount += group.length;
-        merged.errors.push(`${unitLabel} — ${msg}`);
+        addUploadError(merged, `${unitLabel} — ${msg}`);
         // Advance baseline so progress bar stays monotonic for remaining items
         completedBytesBefore = Math.min(totalBytesToUpload, groupStartBytes + groupBytes);
       } finally {
@@ -1185,7 +639,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     if (aborted && shouldCleanup && activeUploadIds.size > 0) {
       // Best-effort cleanup of cancelled chunk sessions so temp space & quota are reclaimed immediately
       for (const sid of Array.from(activeUploadIds)) {
-        void api.cancelChunkedUpload(sid).catch(() => {});
+        void api.cancelChunkedUpload(sid).catch(() => debugFallback('uploadEngine.cancelUpload'));
       }
     }
     return {

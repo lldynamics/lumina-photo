@@ -1,3 +1,4 @@
+import { debugFallback } from './logger.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -161,7 +162,7 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
       else await pipeline(srcStream, zlib.createInflateRaw(), validator, outStream, { signal });
       return true;
     } catch (error) {
-      if (destPath) await fsPromises.rm(destPath, { force: true }).catch(() => {});
+      if (destPath) await fsPromises.rm(destPath, { force: true }).catch(() => debugFallback('zipExtractor.removePartialEntry'));
       throw error;
     }
   } finally {

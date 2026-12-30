@@ -1,7 +1,67 @@
+import {
+  ADMIN_COOKIE_NAME,
+  USER_COOKIE_NAME,
+  DUMMY_PASSCODE_HASH,
+  adminSummary,
+  clientStatus,
+  toSessionUser,
+  ownerCredentials,
+  localOwnerFingerprint,
+  setSessionCookie,
+  unprovedCookies,
+  sha256Hex,
+  revokeSessionToken,
+  recordActiveSession,
+  currentSessionToken,
+  isSecureRequest,
+  cookieOptions,
+  getRequestAuth,
+  isGlobalAdmin,
+  getSetting,
+  setSetting,
+  SETUP_PENDING,
+  usernamePattern,
+  setupPending,
+  consumeTrayLoginCode,
+  allowSetup,
+  computePasscodeFingerprint,
+  validLibrarySelection,
+  parseAllowedLibraryIds,
+  mapUserRow,
+  isActiveGlobalAdminRow,
+  signSignedToken,
+  verifySignedToken,
+  signAdminSessionToken,
+  verifyAdminSessionToken,
+  signUserSessionToken,
+  verifyUserSessionToken,
+  evaluateAdminAuth,
+  validatePasscodeLength,
+} from './authSession.js';
+export {
+  adminSummary,
+  initializeOwnerCredential,
+  enforceSessionProof,
+  signQueryReadUrl,
+  requestProtocol,
+  isSecureRequest,
+  setRequestAuth,
+  getRequestAuth,
+  getAllowedLibraryIds,
+  isLibraryAllowed,
+  isGlobalAdmin,
+  requireGlobalAdmin,
+  trayLoginAvailable,
+  issueTrayLoginCode,
+  configureAdminCredential,
+  parseAllowedLibraryIds,
+  evaluateAdminAuth,
+} from './authSession.js';
+import { debugFallback } from '../services/logger.js';
 import crypto from 'node:crypto';
-import { BlockList, isIP } from 'node:net';
+
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
@@ -13,480 +73,17 @@ import {
 } from '../media/folderPrivacy.js';
 import { parsePositiveId, writeFolderUnlockCookie } from './routeUtils.js';
 import {
-  trustedProxyPeer,
   extractClientIp,
   rateLimitAddress,
-  getOrCreateHmacSecret,
   hashSecretAsync,
-  isLoopbackAddress,
   safeCompareHex,
-  signTokenHmac,
   SlidingWindowRateLimiter,
   verifySecretAsync,
 } from '../services/cryptoAuth.js';
-import type { AuthStatusResponse, FamilyUser, UserRole } from '../types.js';
-
-const ADMIN_COOKIE_NAME = 'lumina_admin_session';
-const USER_COOKIE_NAME = 'lumina_user_session';
-const SESSION_TTL_SEC = 30 * 24 * 3600;
-const SESSION_TTL_MS = SESSION_TTL_SEC * 1000;
-// Use the same scrypt work for a missing account to reduce username timing leaks.
-const DUMMY_PASSCODE_HASH = `${'0'.repeat(32)}:${'0'.repeat(64)}`;
-
-export function adminSummary(db: DatabaseSync): SessionUser {
-  const username = getSetting(db, 'admin_username');
-  return { id: null, username: username ?? 'admin', displayName: username ?? '管理员', role: 'admin', allowedLibraryIds: null };
-}
-
-// Keep the internal null owner for cookies, folder locks and shares. Mobile clients
-// identify a named owner by the same reserved ID used by the mobile library.
-function clientStatus(status: AuthStatusResponse): AuthStatusResponse {
-  if (status.currentUser?.id !== null || !status.usernameRequired) return status;
-  return { ...status, currentUser: { ...status.currentUser, id: 0 } };
-}
-
-type SessionUser = NonNullable<AuthStatusResponse['currentUser']>;
-
-function toSessionUser(user: FamilyUser): SessionUser {
-  return {
-    id: user.id,
-    username: user.username,
-    displayName: user.displayName,
-    role: user.role,
-    allowedLibraryIds: user.allowedLibraryIds,
-  };
-}
-
-const requestAuthMap = new WeakMap<FastifyRequest, AuthStatusResponse>();
-const ownerCredentials = new WeakMap<AppConfig, string>();
-
-interface AuthPreparedStatements {
-  getSetting?: StatementSync;
-  activeUsersCount?: StatementSync;
-  userById?: StatementSync;
-  isRevoked?: StatementSync;
-}
-
-const authStmtCache = new WeakMap<DatabaseSync, AuthPreparedStatements>();
-
-function getAuthStmts(db: DatabaseSync): AuthPreparedStatements {
-  let entry = authStmtCache.get(db);
-  if (!entry) {
-    entry = {};
-    authStmtCache.set(db, entry);
-  }
-  return entry;
-}
-
-export function initializeOwnerCredential(cfg: AppConfig): void {
-  trayCodes.delete(cfg);
-  ownerCredentials.set(cfg, getOrCreateHmacSecret(cfg, '.owner-access', true));
-}
-
-function localOwnerFingerprint(cfg: AppConfig, db: DatabaseSync, secret: string): string | null {
-  const owner = ownerCredentials.get(cfg);
-  if (!owner) return null;
-  const epoch = getSetting(db, 'local_owner_session_epoch') ?? '';
-  return signTokenHmac('local-owner:' + owner + ':' + epoch, secret);
-}
-
-function setSessionCookie(reply: FastifyReply, name: string, token: string, options: ReturnType<typeof cookieOptions>, secret: string): void {
-  reply.header('Cache-Control', 'private, no-store');
-  reply.header('x-lumina-session-proof', signTokenHmac('browser-origin:' + token, secret));
-  reply.setCookie(name, token, options);
-}
-
-// Browser cookies are host-wide. Only the gallery origin receives the independent
-// proof in the login response. Native media requests use a MAC for one GET URL.
-const unprovedCookies = new WeakMap<FastifyRequest, Set<string>>();
-
-export function enforceSessionProof(req: FastifyRequest, secret: string): void {
-  unprovedCookies.set(req, new Set());
-  for (const name of [USER_COOKIE_NAME, ADMIN_COOKIE_NAME]) {
-    const cookie = req.cookies[name];
-    if (!cookie) continue;
-    const key = signTokenHmac('browser-origin:' + cookie, secret);
-    const header = req.headers['x-lumina-session-proof'] ?? req.headers.authorization?.match(/^Lumina ([a-f0-9]{64})$/)?.[1];
-    if (typeof header === 'string' && safeCompareHex(header, key)) continue;
-    if (req.method === 'GET' || req.method === 'HEAD') {
-      const url = new URL(req.url, 'http://localhost');
-      const proof = url.searchParams.get('lumina_sig');
-      if (proof && req.url.split('?', 1)[0] === url.pathname) {
-        url.searchParams.delete('lumina_sig');
-        const target = url.pathname + '?' + url.searchParams.toString();
-        if (safeCompareHex(proof, signTokenHmac('GET ' + target, key))) continue;
-      }
-    }
-    unprovedCookies.get(req)?.add(name);
-    delete req.cookies[name];
-  }
-}
-
-const sha256Hex = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
-const hashPasscodePrefix = (hash: string) => sha256Hex(hash).slice(0, 16);
-const isMissingTableError = (err: unknown) => (err instanceof Error ? err.message : String(err)).includes('no such table');
-
-function isTokenRevoked(db: DatabaseSync, token: string): boolean {
-  try {
-    const stmts = getAuthStmts(db);
-    stmts.isRevoked ??= db.prepare('SELECT expires_at FROM revoked_sessions WHERE token_hash = ?');
-    const row = stmts.isRevoked.get(sha256Hex(token)) as { expires_at: number | bigint } | undefined;
-    return row ? toNumber(row.expires_at) > Date.now() : false;
-  } catch (err) {
-    if (isMissingTableError(err)) return false;
-    return true; // Fail closed on operational SQLite errors
-  }
-}
-
-function revokeSessionToken(db: DatabaseSync, token: string | undefined, expiresAtMs: number | undefined): void {
-  if (!token || expiresAtMs === undefined || expiresAtMs <= Date.now()) return;
-  try {
-    db.prepare(
-      `INSERT INTO revoked_sessions (token_hash, expires_at) VALUES (?, ?)
-       ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at`,
-    ).run(sha256Hex(token), expiresAtMs);
-    db.prepare('DELETE FROM revoked_sessions WHERE expires_at <= ?').run(Date.now());
-  } catch {
-    // ignore if table not initialized in synthetic tests
-  }
-}
-
-export function requestProtocol(req: FastifyRequest, cfg: AppConfig): 'http' | 'https' | null {
-  const raw = req.headers['x-forwarded-proto'];
-  if (raw && trustedProxyPeer(cfg, req.raw.socket.remoteAddress)) {
-    const values = (Array.isArray(raw) ? raw.join(',') : raw).split(',').map((v) => v.trim().toLowerCase());
-    if (values.length === 0 || values.some((v) => v !== values[0]) || (values[0] !== 'http' && values[0] !== 'https')) {
-      return null;
-    }
-    return values[0] as 'http' | 'https';
-  }
-  return 'encrypted' in req.raw.socket && req.raw.socket.encrypted ? 'https' : 'http';
-}
-
-export function isSecureRequest(req: FastifyRequest, cfg: AppConfig): boolean {
-  return ('encrypted' in req.raw.socket && Boolean(req.raw.socket.encrypted)) || requestProtocol(req, cfg) === 'https';
-}
-
-function cookieOptions(req: FastifyRequest, cfg: AppConfig) {
-  return { path: '/', httpOnly: true, sameSite: 'lax' as const, secure: isSecureRequest(req, cfg), maxAge: SESSION_TTL_SEC };
-}
-
-export function setRequestAuth(req: FastifyRequest, auth: AuthStatusResponse): void {
-  requestAuthMap.set(req, auth);
-}
-
-export function getRequestAuth(req: FastifyRequest): AuthStatusResponse | null {
-  return requestAuthMap.get(req) ?? null;
-}
-
-export function getAllowedLibraryIds(req: FastifyRequest): number[] | null {
-  const allowed = getRequestAuth(req)?.currentUser?.allowedLibraryIds;
-  return Array.isArray(allowed) ? allowed : null;
-}
-
-export function isLibraryAllowed(req: FastifyRequest, libraryId: number): boolean {
-  const allowed = getAllowedLibraryIds(req);
-  return allowed === null ? true : allowed.includes(libraryId);
-}
-
-export function isGlobalAdmin(req: FastifyRequest): boolean {
-  const auth = getRequestAuth(req);
-  return Boolean(auth?.authenticated) && auth?.currentUser?.role === 'admin' && getAllowedLibraryIds(req) === null;
-}
-
-export function requireGlobalAdmin(req: FastifyRequest, reply: FastifyReply, errorMsg: string): boolean {
-  if (isGlobalAdmin(req)) return true;
-  reply.code(403).send({ error: errorMsg });
-  return false;
-}
-
-function getSetting(db: DatabaseSync, key: string): string | null {
-  const stmts = getAuthStmts(db);
-  stmts.getSetting ??= db.prepare('SELECT value FROM app_settings WHERE key = ?');
-  const row = stmts.getSetting.get(key) as { value: string } | undefined;
-  return row ? row.value : null;
-}
-
-function setSetting(db: DatabaseSync, key: string, value: string | null): void {
-  if (value === null) {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(key);
-    return;
-  }
-  db.prepare(
-    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-  ).run(key, value, new Date().toISOString());
-}
-
-const SETUP_PENDING = 'admin_setup_pending';
-const usernamePattern = /^[a-zA-Z0-9._-]{2,32}$/;
-
-function setupPending(db: DatabaseSync): boolean {
-  if (getSetting(db, SETUP_PENDING) !== '1' || getSetting(db, 'admin_username') ||
-      getSetting(db, 'admin_passcode_hash') || getSetting(db, 'local_owner_session_epoch')) return false;
-  // AUTOINCREMENT records past use even if all members or libraries were later removed.
-  return !db.prepare("SELECT 1 FROM sqlite_sequence WHERE name IN ('users', 'libraries') AND seq > 0").get();
-}
-
-const setupNetworks = new BlockList();
-setupNetworks.addSubnet('10.0.0.0', 8);
-setupNetworks.addSubnet('172.16.0.0', 12);
-setupNetworks.addSubnet('192.168.0.0', 16);
-setupNetworks.addSubnet('100.64.0.0', 10);
-setupNetworks.addSubnet('fc00::', 7, 'ipv6');
-
-// Only the desktop supervisor can request a code, through the private IPC channel.
-// Keep the permanent local-owner credential out of the clipboard and IPC.
-const trayCodes = new WeakMap<AppConfig, { digest: string; until: number; epoch: string | null }>();
-
-export function trayLoginAvailable(cfg: AppConfig, db: DatabaseSync): boolean {
-  return ownerCredentials.has(cfg) && !cfg.adminPasscodeEnv && !getSetting(db, 'admin_passcode_hash') && !setupPending(db);
-}
-
-export function issueTrayLoginCode(cfg: AppConfig, db: DatabaseSync, now = Date.now()): string | null {
-  trayCodes.delete(cfg);
-  if (!trayLoginAvailable(cfg, db)) return null;
-  const code = 'lumina-' + crypto.randomBytes(24).toString('hex');
-  trayCodes.set(cfg, { digest: sha256Hex(code), until: now + 60_000, epoch: getSetting(db, 'local_owner_session_epoch') });
-  return code;
-}
-
-function consumeTrayLoginCode(cfg: AppConfig, db: DatabaseSync, input: string): boolean {
-  const challenge = trayCodes.get(cfg);
-  if (!challenge || !safeCompareHex(challenge.digest, sha256Hex(input))) return false;
-  trayCodes.delete(cfg);
-  return challenge.until > Date.now() && challenge.epoch === getSetting(db, 'local_owner_session_epoch')
-    && trayLoginAvailable(cfg, db);
-}
-
-function allowSetup(req: FastifyRequest, cfg: AppConfig, local: boolean): boolean {
-  if (local) return true;
-  if (!isSecureRequest(req, cfg)) return false;
-  const inNetwork = (address: string) => isIP(address) !== 0 && (isLoopbackAddress(address) || setupNetworks.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4'));
-  const peer = req.raw.socket.remoteAddress ?? '';
-  if (!cfg.trustProxy) return inNetwork(peer);
-  if (!trustedProxyPeer(cfg, peer)) return false;
-  // A proxy's own address cannot establish that the browser is on the LAN.
-  if (!isLoopbackAddress(peer) && !inNetwork(peer)) return false;
-  const sources = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip'].filter(key => req.headers[key] !== undefined);
-  if (!sources.length || (cfg.proxyIpHeader && !sources.includes(cfg.proxyIpHeader))) return false;
-  try { extractClientIp(req, cfg); } catch { return false; }
-  return sources.every(key => {
-    const value = req.headers[key];
-    return typeof value === 'string' && (key === 'x-forwarded-for' || !value.includes(',')) &&
-      value.split(',').every(ip => inNetwork(ip.trim()));
-  });
-}
-
-export async function configureAdminCredential(cfg: AppConfig, db: DatabaseSync): Promise<AppConfig> {
-  const mode = 'admin_passcode_mode';
-  if (cfg.storeAdminPasscode) {
-    if (!cfg.adminPasscodeEnv || cfg.adminPasscodeEnv.length < 4) {
-      throw new Error('转为数据库口令时，请通过 LUMINA_ADMIN_PASSCODE 提供至少 4 位的新口令');
-    }
-    const hash = await hashSecretAsync(cfg.adminPasscodeEnv);
-    withTransaction(db, () => {
-      setSetting(db, 'admin_passcode_hash', hash);
-      setSetting(db, SETUP_PENDING, null);
-      setSetting(db, 'admin_require_on_loopback', '1');
-      setSetting(db, mode, null);
-    });
-    return { ...cfg, adminPasscodeEnv: null, storeAdminPasscode: false };
-  }
-  if (cfg.adminPasscodeEnv) {
-    setSetting(db, SETUP_PENDING, null);
-    if (getSetting(db, mode) !== 'environment') setSetting(db, mode, 'environment');
-  } else if (getSetting(db, mode) === 'environment') {
-    throw new Error('此图库由环境变量管理管理员口令，缺少 LUMINA_ADMIN_PASSCODE，服务未启动');
-  }
-  return cfg;
-}
-
-function computePasscodeFingerprint(cfg: AppConfig, storedHash: string | null, adminSecret: string): string | null {
-  if (cfg.adminPasscodeEnv) return signTokenHmac(`admin-credential:env:${cfg.adminPasscodeEnv}`, adminSecret);
-  return storedHash ? sha256Hex(`db:${storedHash}`) : null;
-}
-
-function validLibrarySelection(value: unknown): boolean {
-  return value == null || (Array.isArray(value) && value.every(id => Number.isSafeInteger(id) && id > 0));
-}
-
-export function parseAllowedLibraryIds(raw: unknown): number[] | null {
-  if (raw === null || raw === undefined || raw === '') return null;
-  let arr: unknown = raw;
-  if (typeof raw === 'string') {
-    try {
-      arr = JSON.parse(raw);
-    } catch {
-      return [];
-    }
-  }
-  if (!Array.isArray(arr)) return [];
-  return arr.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
-}
-
-function mapUserRow(row: Record<string, unknown>): FamilyUser {
-  return {
-    id: toNumber(row.id),
-    username: String(row.username),
-    displayName: String(row.display_name),
-    role: String(row.role) as UserRole,
-    allowedLibraryIds: parseAllowedLibraryIds(row.allowed_library_ids),
-    isActive: toNumber(row.is_active) === 1,
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-  };
-}
-
-function isActiveGlobalAdminRow(row: Record<string, unknown>): boolean {
-  return (
-    toNumber(row.is_active) === 1 &&
-    String(row.role) === 'admin' &&
-    parseAllowedLibraryIds(row.allowed_library_ids) === null
-  );
-}
-
-function signSignedToken(prefix: string, payloadObj: Record<string, unknown>, adminSecret: string) {
-  const exp = Date.now() + SESSION_TTL_MS;
-  const payload = Buffer.from(
-    JSON.stringify({ ...payloadObj, exp, jti: crypto.randomBytes(8).toString('hex') }),
-    'utf8',
-  ).toString('base64url');
-  return { token: `${payload}.${signTokenHmac(`${prefix}:${payload}`, adminSecret)}`, exp };
-}
-
-function verifySignedToken<T extends { exp?: number }>(
-  cookieVal: string | undefined,
-  prefix: string,
-  db: DatabaseSync,
-  adminSecret: string,
-): T | null {
-  if (!cookieVal || isTokenRevoked(db, cookieVal)) return null;
-  const dotIdx = cookieVal.indexOf('.');
-  if (dotIdx <= 0) return null;
-  const payload = cookieVal.slice(0, dotIdx);
-  const sig = cookieVal.slice(dotIdx + 1);
-  if (!safeCompareHex(sig, signTokenHmac(`${prefix}:${payload}`, adminSecret))) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as T;
-    return typeof parsed.exp === 'number' && parsed.exp > Date.now() ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-const signAdminSessionToken = (fp: string, adminSecret: string) =>
-  signSignedToken('admin-v2', { r: 'admin', fp }, adminSecret);
-
-function verifyAdminSessionToken(
-  cookieVal: string | undefined,
-  fingerprint: string | null,
-  db: DatabaseSync,
-  adminSecret: string,
-): { valid: boolean; exp?: number } {
-  if (!fingerprint) return { valid: false };
-  const parsed = verifySignedToken<{ r?: string; fp?: string; exp?: number }>(cookieVal, 'admin-v2', db, adminSecret);
-  if (!parsed || parsed.r !== 'admin' || !parsed.fp || !safeCompareHex(parsed.fp, fingerprint)) {
-    return { valid: false };
-  }
-  return { valid: true, exp: parsed.exp };
-}
-
-const signUserSessionToken = (userId: number, passcodeHash: string, sessionEpoch: number, adminSecret: string) =>
-  signSignedToken('user', { uid: userId, h: hashPasscodePrefix(passcodeHash), e: sessionEpoch }, adminSecret).token;
-
-function verifyUserSessionToken(
-  cookieVal: string | undefined,
-  db: DatabaseSync,
-  adminSecret: string,
-): { user: FamilyUser; exp: number } | null {
-  const parsed = verifySignedToken<{ uid?: number; h?: string; e?: number; exp?: number }>(cookieVal, 'user', db, adminSecret);
-  if (!parsed?.uid || !parsed.h || typeof parsed.exp !== 'number') return null;
-
-  const stmts = getAuthStmts(db);
-  stmts.userById ??= db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1');
-  const row = stmts.userById.get(parsed.uid) as Record<string, unknown> | undefined;
-  if (!row || !safeCompareHex(parsed.h, hashPasscodePrefix(String(row.passcode_hash)))) return null;
-  if ((parsed.e ?? 0) !== toNumber(row.session_epoch)) return null;
-  return { user: mapUserRow(row), exp: parsed.exp };
-}
-
-export function evaluateAdminAuth(
-  req: FastifyRequest,
-  cfg: AppConfig,
-  db: DatabaseSync,
-  adminSecret: string,
-  onExpiry?: (exp: number) => void,
-): AuthStatusResponse {
-  const storedHash = getSetting(db, 'admin_passcode_hash');
-  const envManaged = Boolean(cfg.adminPasscodeEnv);
-  const requireOnLoopback = envManaged || getSetting(db, 'admin_require_on_loopback') === '1';
-  const fingerprint = computePasscodeFingerprint(cfg, storedHash, adminSecret);
-  const hasPasscode = fingerprint !== null;
-  const directHost = req.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  const proxied = Object.keys(req.headers).some(
-    (k) => k === 'forwarded' || k.startsWith('x-forwarded-') || k.startsWith('cf-') || k === 'x-real-ip',
-  );
-  const isLoopback = isLoopbackAddress(req.raw.socket.remoteAddress) && isLoopbackAddress(directHost) && !proxied;
-
-  let hasUsers = false;
-  try {
-    const stmts = getAuthStmts(db);
-    stmts.activeUsersCount ??= db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_active = 1');
-    hasUsers = toNumber((stmts.activeUsersCount.get() as { cnt: number | bigint }).cnt) > 0;
-  } catch (err) {
-    if (!isMissingTableError(err)) {
-      throw Object.assign(new Error('暂时无法验证账号权限状态，请稍后重试', { cause: err }), { statusCode: 503 });
-    }
-  }
-
-  const usernameRequired = hasPasscode && Boolean(getSetting(db, 'admin_username'));
-  const baseFlags = { hasPasscode, hasUsers, isLoopback, requireOnLoopback, envManaged, usernameRequired };
-
-  const matchedUser = verifyUserSessionToken(req.cookies?.[USER_COOKIE_NAME], db, adminSecret);
-  if (matchedUser) {
-    onExpiry?.(matchedUser.exp);
-    return { ...baseFlags, authRequired: hasPasscode || hasUsers, authenticated: true, currentUser: toSessionUser(matchedUser.user) };
-  }
-
-  const owner = ownerCredentials.get(cfg);
-  const ownerHeader = req.headers['x-lumina-local-owner'];
-  if (isLoopback && !requireOnLoopback && owner && typeof ownerHeader === 'string' && safeCompareHex(owner, ownerHeader)) {
-    return { ...baseFlags, authRequired: true, authenticated: true, currentUser: adminSummary(db) };
-  }
-
-  const adminSession = verifyAdminSessionToken(
-    req.cookies?.[ADMIN_COOKIE_NAME],
-    fingerprint ?? (isLoopback ? localOwnerFingerprint(cfg, db, adminSecret) : null),
-    db,
-    adminSecret,
-  );
-  if (adminSession.exp !== undefined) onExpiry?.(adminSession.exp);
-
-  return {
-    ...baseFlags,
-    authRequired: true,
-    authenticated: adminSession.valid,
-    currentUser: adminSession.valid ? adminSummary(db) : null,
-  };
-}
-
-function validatePasscodeLength(
-  passcode: string,
-  reply: FastifyReply,
-  msgs: { tooShort: string; tooLong: string },
-  allowEmpty = false,
-): boolean {
-  if ((!allowEmpty || passcode.length > 0) && passcode.length < 8) {
-    reply.code(400).send({ error: msgs.tooShort });
-    return false;
-  }
-  if (passcode.length > 256) {
-    reply.code(400).send({ error: msgs.tooLong });
-    return false;
-  }
-  return true;
-}
+import { SESSION_REVOKE_PARAMS_SCHEMA } from '../services/apiContract.js';
+import { recordAuditLog } from '../services/auditLog.js';
+import { isDiskFull } from '../services/diskSpace.js';
+import type { ActiveSessionInfo, UserRole } from '../types.js';
 
 export function registerAuthRoutes(
   app: FastifyInstance,
@@ -515,6 +112,7 @@ export function registerAuthRoutes(
           localOwnerFingerprint(cfg, db, adminSecret));
     const prevAdminSession = verifyAdminSessionToken(prevAdminToken, fp, db, adminSecret);
     const prevUserSession = verifyUserSessionToken(prevUserToken, db, adminSecret);
+    let unlockSubject: string | undefined;
     if (req.cookies?.[FOLDER_UNLOCK_COOKIE_NAME] && opts?.revokeUnlock !== false) {
       const unlockOwner =
         opts?.subjectOverride !== undefined
@@ -527,12 +125,23 @@ export function registerAuthRoutes(
       if (unlockOwner !== undefined) {
         const subject = getUnlockSubjectKey(unlockOwner, req);
         if (folderUnlockCookieIsCurrent(req, db, adminSecret, subject)) {
-          revokeFolderUnlocks(db, subject);
+          unlockSubject = subject;
         }
       }
     }
-    revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
-    revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
+    // Keep the client credentials intact until all revocations are durable.
+    if (unlockSubject || prevAdminSession.valid || prevUserSession) {
+      try {
+        withTransaction(db, () => {
+          if (unlockSubject) revokeFolderUnlocks(db, unlockSubject);
+          revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
+          revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
+        });
+      } catch (cause) {
+        if (isDiskFull(cause)) throw cause;
+        throw Object.assign(new Error('暂时无法撤销登录，请稍后重试', { cause }), { statusCode: 503 });
+      }
+    }
     for (const name of clearCookieNames) {
       if (req.cookies?.[name] || unprovedCookies.get(req)?.has(name) || clearCookieNames.length === 2) reply.clearCookie(name, { path: '/', secure });
     }
@@ -542,14 +151,14 @@ export function registerAuthRoutes(
     }
   };
 
-  app.get('/api/auth/status', async req => {
+  app.get('/api/auth/status', { config: { minRole: 'public' } }, async req => {
     const status = clientStatus(evaluateAdminAuth(req, cfg, db, adminSecret));
     const setupRequired = !cfg.adminPasscodeEnv && setupPending(db);
     return { ...status, setupRequired, setupAllowed: setupRequired && allowSetup(req, cfg, status.isLoopback) };
   });
 
   app.post<{ Body: { username?: string; passcode?: string } }>(
-    '/api/auth/setup', { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    '/api/auth/setup', { config: { minRole: 'public' }, bodyLimit: 8 * 1024 }, async (req, reply) => {
       const status = evaluateAdminAuth(req, cfg, db, adminSecret);
       if (!allowSetup(req, cfg, status.isLoopback)) {
         return reply.code(403).send({ error: '请在相册主机本机或通过内网 HTTPS 创建管理员账号' });
@@ -580,14 +189,24 @@ export function registerAuthRoutes(
       const opts = cookieOptions(req, cfg);
       const fp = computePasscodeFingerprint(cfg, hash, adminSecret)!;
       revokePriorSessionsAndUnlocks(req, reply, opts.secure, [USER_COOKIE_NAME]);
-      setSessionCookie(reply, ADMIN_COOKIE_NAME, signAdminSessionToken(fp, adminSecret).token, opts, adminSecret);
-      return { ok: true, status: clientStatus({ ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: adminSummary(db) }) };
+      const issued = signAdminSessionToken(fp, adminSecret);
+      setSessionCookie(reply, ADMIN_COOKIE_NAME, issued.token, opts, adminSecret);
+      const ownerUser = adminSummary(db);
+      recordActiveSession(db, req, cfg, issued.token, ownerUser);
+      recordAuditLog(db, {
+        actorUserId: null,
+        actorUsername: ownerUser.username,
+        actorRole: 'admin',
+        action: 'auth.setup',
+        ip: extractClientIp(req, cfg),
+      });
+      return { ok: true, status: clientStatus({ ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: ownerUser }) };
     },
   );
 
   app.post<{ Body: { username?: string; passcode?: string } }>(
     '/api/auth/login',
-    { bodyLimit: 8 * 1024 },
+    { config: { minRole: 'public' }, bodyLimit: 8 * 1024 },
     async (req, reply) => {
       if ((req.body?.username != null && typeof req.body.username !== 'string') ||
           (req.body?.passcode != null && typeof req.body.passcode !== 'string')) {
@@ -629,6 +248,13 @@ export function registerAuthRoutes(
         const validUser = await verifySecretAsync(input, userRow ? String(userRow.passcode_hash) : DUMMY_PASSCODE_HASH);
         const currentUser = userRow && db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').get(toNumber(userRow.id));
         if (!validUser || !currentUser || currentUser.passcode_hash !== userRow?.passcode_hash) {
+          recordAuditLog(db, {
+            actorUserId: userRow ? toNumber(userRow.id) : null,
+            actorUsername: rawUsername || 'unknown',
+            actorRole: 'member',
+            action: 'auth.login_failed',
+            ip: extractClientIp(req, cfg),
+          });
           return reply.code(401).send({ error: '用户名或访问口令不正确' });
         }
 
@@ -639,7 +265,16 @@ export function registerAuthRoutes(
         const token = signUserSessionToken(mapped.id, String(currentUser.passcode_hash), toNumber(currentUser.session_epoch), adminSecret);
         revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [ADMIN_COOKIE_NAME]);
         setSessionCookie(reply, USER_COOKIE_NAME, token, cOpts, adminSecret);
-        return { ok: true, status: { ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: toSessionUser(mapped) } };
+        const sessionUser = toSessionUser(mapped);
+        recordActiveSession(db, req, cfg, token, sessionUser);
+        recordAuditLog(db, {
+          actorUserId: sessionUser.id,
+          actorUsername: sessionUser.username,
+          actorRole: sessionUser.role,
+          action: 'auth.login',
+          ip: extractClientIp(req, cfg),
+        });
+        return { ok: true, status: { ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: sessionUser } };
       }
 
       const storedHash = getSetting(db, 'admin_passcode_hash');
@@ -657,6 +292,13 @@ export function registerAuthRoutes(
       else if (storedHash) valid = await verifySecretAsync(input, storedHash);
 
       if (!valid || fingerprint !== computePasscodeFingerprint(cfg, getSetting(db, 'admin_passcode_hash'), adminSecret)) {
+        recordAuditLog(db, {
+          actorUserId: null,
+          actorUsername: adminName ?? 'admin',
+          actorRole: 'admin',
+          action: 'auth.login_failed',
+          ip: extractClientIp(req, cfg),
+        });
         return reply.code(401).send({ error: requireName ? '用户名或访问口令不正确' : '管理员访问口令不正确' });
       }
 
@@ -666,13 +308,22 @@ export function registerAuthRoutes(
       const { token: adminToken } = signAdminSessionToken(sessionFingerprint, adminSecret);
       revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [USER_COOKIE_NAME], { fingerprint: sessionFingerprint });
       setSessionCookie(reply, ADMIN_COOKIE_NAME, adminToken, cOpts, adminSecret);
-      return { ok: true, status: clientStatus({ ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: adminSummary(db) }) };
+      const ownerUser = adminSummary(db);
+      recordActiveSession(db, req, cfg, adminToken, ownerUser);
+      recordAuditLog(db, {
+        actorUserId: null,
+        actorUsername: ownerUser.username,
+        actorRole: 'admin',
+        action: 'auth.login',
+        ip: extractClientIp(req, cfg),
+      });
+      return { ok: true, status: clientStatus({ ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: ownerUser }) };
     },
   );
 
   // Only a current, proof-bound login can rotate once, in its last day.
   // Re-evaluate synchronously with rotation so logout and permission changes win.
-  app.post('/api/auth/renew', { bodyLimit: 1024 }, async (req, reply) => {
+  app.post('/api/auth/renew', { config: { minRole: 'viewer' }, bodyLimit: 1024 }, async (req, reply) => {
     const status = evaluateAdminAuth(req, cfg, db, adminSecret);
     const user = req.cookies[USER_COOKIE_NAME];
     const admin = req.cookies[ADMIN_COOKIE_NAME];
@@ -692,16 +343,133 @@ export function registerAuthRoutes(
     const options = cookieOptions(req, cfg);
     revokePriorSessionsAndUnlocks(req, reply, options.secure, []);
     setSessionCookie(reply, user ? USER_COOKIE_NAME : ADMIN_COOKIE_NAME, next.token, options, adminSecret);
+    recordActiveSession(db, req, cfg, next.token, status.currentUser);
     reply.header('Cache-Control', 'no-store');
     return { ok: true, status: clientStatus(status) };
   });
 
-  app.post('/api/auth/logout', { bodyLimit: 1024 }, async (req, reply) => {
+  app.get('/api/auth/sessions', { config: { minRole: 'viewer' } }, async (req, reply) => {
+    const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+    if (!auth.authenticated || !auth.currentUser) return reply.code(401).send({ error: '请先登录' });
+    reply.header('Cache-Control', 'private, no-store');
+    const now = Date.now();
+    db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(now);
+    const curToken = currentSessionToken(req);
+    const curHash = curToken ? sha256Hex(curToken) : null;
+    if (curHash) {
+      db.prepare('UPDATE user_sessions SET last_seen_at = ? WHERE token_hash = ?').run(now, curHash);
+    }
+    const uid = auth.currentUser.id;
+    const rows = (
+      uid === null
+        ? db.prepare('SELECT * FROM user_sessions WHERE user_id IS NULL AND expires_at > ? ORDER BY last_seen_at DESC').all(now)
+        : db.prepare('SELECT * FROM user_sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC').all(uid, now)
+    ) as Array<Record<string, unknown>>;
+    const sessions: ActiveSessionInfo[] = rows.map((r) => {
+      const hash = String(r.token_hash);
+      return {
+        tokenHash: hash,
+        userId: r.user_id == null ? null : toNumber(r.user_id),
+        username: String(r.username),
+        displayName: String(r.display_name),
+        role: String(r.role) as UserRole,
+        userAgent: String(r.user_agent ?? ''),
+        ip: String(r.ip ?? ''),
+        createdAt: toNumber(r.created_at),
+        lastSeenAt: toNumber(r.last_seen_at),
+        expiresAt: toNumber(r.expires_at),
+        isCurrent: curHash !== null && hash === curHash,
+      };
+    });
+    return { sessions };
+  });
+
+  app.delete<{ Params: { tokenHash: string } }>(
+    '/api/auth/sessions/:tokenHash',
+    { config: { minRole: 'viewer' }, schema: SESSION_REVOKE_PARAMS_SCHEMA },
+    async (req, reply) => {
+      const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+      if (!auth.authenticated || !auth.currentUser) return reply.code(401).send({ error: '请先登录' });
+      const targetHash = req.params.tokenHash;
+      const uid = auth.currentUser.id;
+      const row = db.prepare('SELECT user_id, expires_at FROM user_sessions WHERE token_hash = ?').get(targetHash) as
+        | { user_id: number | bigint | null; expires_at: number | bigint }
+        | undefined;
+      if (!row) return reply.code(404).send({ error: '会话不存在或已失效' });
+      const rowUid = row.user_id == null ? null : toNumber(row.user_id);
+      if (rowUid !== uid && !isGlobalAdmin(req)) {
+        return reply.code(403).send({ error: '无权撤销其他账号的登录会话' });
+      }
+      withTransaction(db, () => {
+        db.prepare(
+          `INSERT INTO revoked_sessions (token_hash, expires_at) VALUES (?, ?)
+           ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at`,
+        ).run(targetHash, toNumber(row.expires_at));
+        db.prepare('DELETE FROM user_sessions WHERE token_hash = ?').run(targetHash);
+      });
+      recordAuditLog(db, {
+        actorUserId: uid,
+        actorUsername: auth.currentUser.username,
+        actorRole: auth.currentUser.role,
+        action: 'auth.session_revoke',
+        target: targetHash.slice(0, 12),
+        ip: extractClientIp(req, cfg),
+      });
+      return { ok: true };
+    },
+  );
+
+  app.post('/api/auth/sessions/revoke-others', { config: { minRole: 'viewer' }, bodyLimit: 1024 }, async (req, reply) => {
+    const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
+    if (!auth.authenticated || !auth.currentUser) return reply.code(401).send({ error: '请先登录' });
+    const curToken = currentSessionToken(req);
+    const curHash = curToken ? sha256Hex(curToken) : '';
+    const uid = auth.currentUser.id;
+    const now = Date.now();
+    const others = (
+      uid === null
+        ? db.prepare('SELECT token_hash, expires_at FROM user_sessions WHERE user_id IS NULL AND token_hash != ? AND expires_at > ?').all(curHash, now)
+        : db.prepare('SELECT token_hash, expires_at FROM user_sessions WHERE user_id = ? AND token_hash != ? AND expires_at > ?').all(uid, curHash, now)
+    ) as Array<{ token_hash: string; expires_at: number | bigint }>;
+    if (others.length > 0) {
+      withTransaction(db, () => {
+        const ins = db.prepare(
+          `INSERT INTO revoked_sessions (token_hash, expires_at) VALUES (?, ?)
+           ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at`,
+        );
+        const del = db.prepare('DELETE FROM user_sessions WHERE token_hash = ?');
+        for (const item of others) {
+          ins.run(item.token_hash, toNumber(item.expires_at));
+          del.run(item.token_hash);
+        }
+      });
+    }
+    recordAuditLog(db, {
+      actorUserId: uid,
+      actorUsername: auth.currentUser.username,
+      actorRole: auth.currentUser.role,
+      action: 'auth.session_revoke_others',
+      ip: extractClientIp(req, cfg),
+      detail: { revokedCount: others.length },
+    });
+    return { ok: true, revokedCount: others.length };
+  });
+
+  app.post('/api/auth/logout', { config: { minRole: 'public' }, bodyLimit: 1024 }, async (req, reply) => {
     const auth = evaluateAdminAuth(req, cfg, db, adminSecret);
     revokePriorSessionsAndUnlocks(req, reply, isSecureRequest(req, cfg), [ADMIN_COOKIE_NAME, USER_COOKIE_NAME], {
       subjectOverride: auth.currentUser?.id ?? null,
       revokeUnlock: auth.authenticated,
     });
+    if (auth.authenticated && auth.currentUser) {
+      recordAuditLog(db, {
+        actorUserId: auth.currentUser.id,
+        actorUsername: auth.currentUser.username,
+        actorRole: auth.currentUser.role,
+        action: 'auth.logout',
+        ip: extractClientIp(req, cfg),
+      });
+    }
     const base = evaluateAdminAuth(req, cfg, db, adminSecret);
     return {
       ok: true,
@@ -715,7 +483,7 @@ export function registerAuthRoutes(
 
   app.post<{ Body: { newPasscode?: string | null; requireOnLoopback?: boolean; currentPasscode?: string } }>(
     '/api/auth/passcode',
-    { bodyLimit: 8 * 1024 },
+    { config: { minRole: 'admin' }, bodyLimit: 8 * 1024 },
     async (req, reply) => {
       if (cfg.adminPasscodeEnv) {
         return reply.code(400).send({ error: '当前口令由环境变量 LUMINA_ADMIN_PASSCODE 托管，请修改环境变量后重启' });
@@ -764,35 +532,31 @@ export function registerAuthRoutes(
         return reply.code(409).send({ error: '管理员权限或口令已变化，请重试' });
       }
 
-      if (body.requireOnLoopback !== undefined) {
-        setSetting(db, 'admin_require_on_loopback', body.requireOnLoopback ? '1' : '0');
-      }
-
-      const cOpts = cookieOptions(req, cfg);
-      let issuedAdminCookie = false;
-      let clearedAdminCookie = false;
-
-      if (newHash !== undefined) {
+      // Commit the epoch, loopback policy and credential together. A failed
+      // revocation must not leave an otherwise unchanged account half-updated.
+      withTransaction(db, () => {
+        if (body.requireOnLoopback !== undefined) {
+          setSetting(db, 'admin_require_on_loopback', body.requireOnLoopback ? '1' : '0');
+        }
+        if (newHash === undefined) return;
         setSetting(db, SETUP_PENDING, null);
         setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
         if (newHash === null) {
           const token = req.cookies?.[ADMIN_COOKIE_NAME];
           const fp = computePasscodeFingerprint(cfg, storedHash, adminSecret);
           revokeSessionToken(db, token, verifyAdminSessionToken(token, fp, db, adminSecret).exp);
-          setSetting(db, 'admin_passcode_hash', null);
           setSetting(db, 'admin_require_on_loopback', '0');
-          reply.clearCookie(ADMIN_COOKIE_NAME, { path: '/', secure: cOpts.secure });
-          clearedAdminCookie = true;
-        } else {
-          setSetting(db, 'admin_passcode_hash', newHash);
-          if (curStatus.currentUser?.id === null) {
-            const fp = computePasscodeFingerprint(cfg, newHash, adminSecret)!;
-            setSessionCookie(reply, ADMIN_COOKIE_NAME, signAdminSessionToken(fp, adminSecret).token, cOpts, adminSecret);
-            issuedAdminCookie = true;
-          }
         }
-      } else if (body.requireOnLoopback === true && storedHash && curStatus.currentUser?.id === null) {
-        const fp = computePasscodeFingerprint(cfg, storedHash, adminSecret);
+        setSetting(db, 'admin_passcode_hash', newHash);
+      });
+
+      const cOpts = cookieOptions(req, cfg);
+      const clearedAdminCookie = newHash === null;
+      let issuedAdminCookie = false;
+      if (clearedAdminCookie) {
+        reply.clearCookie(ADMIN_COOKIE_NAME, { path: '/', secure: cOpts.secure });
+      } else if (curStatus.currentUser.id === null && (newHash || (body.requireOnLoopback && storedHash))) {
+        const fp = computePasscodeFingerprint(cfg, newHash ?? storedHash, adminSecret);
         if (fp) {
           setSessionCookie(reply, ADMIN_COOKIE_NAME, signAdminSessionToken(fp, adminSecret).token, cOpts, adminSecret);
           issuedAdminCookie = true;
@@ -844,7 +608,7 @@ export function registerAuthRoutes(
 
   const ownedAlbumIds = (owner: number) => db.prepare('SELECT id FROM family_albums WHERE owner=? ORDER BY id')
     .all(owner).map(row => Number(row.id));
-  app.get('/api/users', async (req, reply) => {
+  app.get('/api/users', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const rows = db.prepare('SELECT * FROM users ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>;
     return { users: rows.map(row => ({ ...mapUserRow(row), ownedAlbumIds: ownedAlbumIds(Number(row.id)) })) };
@@ -852,7 +616,7 @@ export function registerAuthRoutes(
 
   app.post<{
     Body: { username?: string; displayName?: string; role?: UserRole; passcode?: string; allowedLibraryIds?: number[] | null };
-  }>('/api/users', { bodyLimit: 8 * 1024 }, async (req, reply) => {
+  }>('/api/users', { config: { minRole: 'admin' }, bodyLimit: 8 * 1024 }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
 
     if (typeof req.body?.username !== 'string' || typeof req.body.passcode !== 'string' ||
@@ -898,13 +662,24 @@ export function registerAuthRoutes(
       .run(username, displayName, role, passcodeHash, allowedJson, nowIso, nowIso);
 
     const row = db.prepare('SELECT * FROM users WHERE id = ?').get(toNumber(res.lastInsertRowid)) as Record<string, unknown>;
-    return reply.code(201).send({ user: mapUserRow(row) });
+    const created = mapUserRow(row);
+    const actor = getRequestAuth(req)?.currentUser;
+    recordAuditLog(db, {
+      actorUserId: actor?.id ?? null,
+      actorUsername: actor?.username ?? 'admin',
+      actorRole: actor?.role ?? 'admin',
+      action: 'user.create',
+      target: created.username,
+      ip: extractClientIp(req, cfg),
+      detail: { userId: created.id, role: created.role },
+    });
+    return reply.code(201).send({ user: created });
   });
 
   app.patch<{
     Params: { id: string };
     Body: { displayName?: string; role?: UserRole; passcode?: string; allowedLibraryIds?: number[] | null; isActive?: boolean };
-  }>('/api/users/:id', { bodyLimit: 8 * 1024 }, async (req, reply) => {
+  }>('/api/users/:id', { config: { minRole: 'admin' }, bodyLimit: 8 * 1024 }, async (req, reply) => {
     const auth = requireAdmin(req, reply);
     if (!auth) return;
     const id = parsePositiveId(req.params.id);
@@ -988,10 +763,23 @@ export function registerAuthRoutes(
     }
 
     const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>;
-    return { user: mapUserRow(row) };
+    const updated = mapUserRow(row);
+    if (shouldRevokeUserSessions) {
+      try { db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(id); } catch { debugFallback('auth.expireSessions'); }
+    }
+    recordAuditLog(db, {
+      actorUserId: auth.currentUser?.id ?? null,
+      actorUsername: auth.currentUser?.username ?? 'admin',
+      actorRole: auth.currentUser?.role ?? 'admin',
+      action: 'user.update',
+      target: updated.username,
+      ip: extractClientIp(req, cfg),
+      detail: { userId: updated.id, role: updated.role, isActive: updated.isActive, revokedSessions: shouldRevokeUserSessions },
+    });
+    return { user: updated };
   });
 
-  app.delete<{ Params: { id: string }; Querystring: { transferAlbums?: string } }>('/api/users/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string }; Querystring: { transferAlbums?: string } }>('/api/users/:id', { config: { minRole: 'admin' } }, async (req, reply) => {
     const auth = requireAdmin(req, reply);
     if (!auth) return;
     const id = parsePositiveId(req.params.id);
@@ -1015,6 +803,16 @@ export function registerAuthRoutes(
         else db.prepare('DELETE FROM family_roles WHERE user_id=? AND album IN (' + owned + ')').run(owner, JSON.stringify(albums));
       }
       db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      try { db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(id); } catch { debugFallback('auth.removeSessions'); }
+    });
+    recordAuditLog(db, {
+      actorUserId: auth.currentUser?.id ?? null,
+      actorUsername: auth.currentUser?.username ?? 'admin',
+      actorRole: auth.currentUser?.role ?? 'admin',
+      action: 'user.delete',
+      target: existing ? String(existing.username) : String(id),
+      ip: extractClientIp(req, cfg),
+      detail: { userId: id },
     });
     return { ok: true };
   });

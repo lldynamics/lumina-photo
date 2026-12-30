@@ -6,8 +6,8 @@ import {
 import { useAsyncAction } from '../hooks/useAsync';
 import { useSheetDrag } from '../hooks/useSheetDrag';
 import { useCatalog } from '../context/CatalogContext';
-import { useNavigation } from '../context/NavigationContext';
-import { useOverlay } from '../context/OverlayContext';
+import { useNavigationState } from '../context/NavigationContext';
+import { useOverlay, useOverlayActions } from '../context/OverlayContext';
 import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
@@ -17,13 +17,13 @@ import { loadRecentFolderKeys, resolveRecentFolders, resolveSelectionFavoriteAct
 import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerContent } from './shared/SelectionPickers';
 
 const BAR_BTN = 'flex-1 flex flex-col items-center justify-center gap-0.5 min-h-12 py-1.5 text-[11px] font-medium active:scale-95 transition-transform';
-const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-zinc-200 dark:border-zinc-800 flex items-center gap-3 text-left font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800';
+const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] flex items-center gap-3 text-left font-medium hover:bg-[var(--lumina-surface-muted)] transition-colors';
 const MAX_NATIVE_SHARE_ITEMS = 10;
 const MAX_NATIVE_SHARE_BYTES = 150 * 1024 * 1024;
 
 function MovePicker({ variant, close }: { variant: 'sheet' | 'popover'; close: () => void }) {
   const catalog = useCatalog();
-  const nav = useNavigation();
+  const nav = useNavigationState();
   const sel = useSelectionActions();
   const { batchBusy } = useSelection();
   const flatFolders = useMemo(() => flattenFolderTrees(catalog.folderTrees), [catalog.folderTrees]);
@@ -75,7 +75,7 @@ function DesktopPickers({ button }: { button: string }) {
   const dialog = useModalFocus(active !== null, close);
   useEffect(() => {
     if (!active) return;
-    const wide = window.matchMedia('(min-width: 80rem)');
+    const wide = window.matchMedia('(min-width: 64rem)');
     const outside = (event: PointerEvent) => {
       if (!host.current?.contains(event.target as Node)) close();
     };
@@ -86,12 +86,12 @@ function DesktopPickers({ button }: { button: string }) {
       wide.removeEventListener('change', close);
     };
   }, [active]);
-  return <div ref={host} className="hidden xl:flex relative items-center">
-    {tools.map(([id, label, Icon]) => <button key={id} type="button" className={button} disabled={batchBusy}
+  return <div ref={host} className="hidden lg:flex relative items-center">
+    {tools.map(([id, label, Icon]) => <button key={id} type="button" className={`${button} ${id !== 'move' ? 'hidden xl:inline-flex' : ''}`} disabled={batchBusy}
       aria-haspopup="dialog" aria-expanded={active === id}
       onClick={() => setActive(active === id ? null : id)}><Icon />{label}</button>)}
     {active && <div role="dialog" ref={dialog} tabIndex={-1} aria-label={tools.find(([id]) => id === active)?.[1]}
-      className="absolute top-full left-1/2 -translate-x-1/2 mt-2 z-40 w-80 max-h-[min(65dvh,30rem)] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-3 text-sm">
+      className="lumina-popover-in absolute top-full left-1/2 -translate-x-1/2 mt-2 z-40 w-80 max-h-[min(65dvh,30rem)] overflow-y-auto rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] shadow-xl p-3 text-sm backdrop-blur-xl">
       {active === 'move' && <MovePicker variant="popover" close={close} />}
       {active === 'rate' && <RatingPicker variant="popover" onSelectRating={rating => { close(); void sel.handleBatchAction('rate', { rating }); }} />}
       {active === 'tag' && <TagPickerContent variant="popover" tags={catalog.tags} onApplyTag={(action, tagPath) => { close(); void sel.handleBatchAction(action, { tagPath }); }} />}
@@ -102,16 +102,16 @@ function DesktopPickers({ button }: { button: string }) {
 // The same actions and permission checks drive the desktop header and the
 // mobile bottom bar. Pickers live outside the sticky header for viewport sizing.
 export const SelectionActions: React.FC<{ desktop?: boolean }> = ({ desktop }) => {
-  const nav = useNavigation();
-  const ov = useOverlay();
+  const nav = useNavigationState();
+  const ov = useOverlayActions();
   const sel = useSelectionActions();
   const { selectedIds, batchBusy } = useSelection();
   const favorite = resolveSelectionFavoriteAction(selectedIds, sel.loadedItemMapRef.current, nav.section);
   const canCompare = selectedIds.size >= 2 && selectedIds.size <= 4;
-  const button = `${BAR_BTN} lg:flex-none lg:flex-row lg:gap-1.5 lg:text-[13px] lg:px-2.5 lg:min-h-9 lg:rounded-xl lg:hover:bg-zinc-100 dark:lg:hover:bg-zinc-800 disabled:opacity-50 [&_svg]:size-5 lg:[&_svg]:size-4`;
+  const button = `${BAR_BTN} lg:flex-none lg:flex-row lg:gap-1.5 lg:text-[13px] lg:px-2.5 lg:min-h-9 lg:rounded-xl lg:hover:bg-[var(--lumina-surface-muted)] disabled:opacity-50 [&_svg]:size-5 lg:[&_svg]:size-4`;
   return <>
     <button type="button" disabled={batchBusy} onClick={() => ov.setMobileSelectionSheet('album')} title="加入精选集，原件位置不变" aria-label="加入精选集"
-      className={`${button} text-blue-700 dark:text-blue-300 lg:bg-blue-50 dark:lg:bg-blue-900/25`}>
+      className={`${button} text-[var(--lumina-accent-text)] lg:bg-[var(--lumina-accent-soft)]`}>
       <Album /><span><span className="hidden lg:inline">加入</span>精选集</span>
     </button>
     <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction(favorite)} className={button}>
@@ -138,7 +138,7 @@ export const SelectionActions: React.FC<{ desktop?: boolean }> = ({ desktop }) =
 const CollectionPicker: React.FC<{ close: () => void }> = ({ close }) => {
   const { albums } = useCatalog();
   const { batchBusy } = useSelection();
-  const nav = useNavigation();
+  const nav = useNavigationState();
   const sel = useSelectionActions();
   const flat = useMemo(() => flattenAlbumOptions(albums), [albums]);
   const [name, setName] = useState('');
@@ -151,7 +151,7 @@ const CollectionPicker: React.FC<{ close: () => void }> = ({ close }) => {
     }}>
       <input type="text" aria-label="新精选集名称" placeholder="新精选集名称" value={name} disabled={batchBusy}
         onChange={e => { setName(e.target.value); act.clearError(); }} className="min-w-0 basis-36 flex-1 border border-zinc-300 dark:border-zinc-700 px-3 rounded-xl min-h-11 bg-transparent" />
-      <button type="submit" disabled={!name.trim() || batchBusy || act.busy} className="px-3 min-h-11 bg-blue-600 text-white rounded-xl disabled:opacity-50">{act.busy ? '正在加入…' : '新建并加入'}</button>
+      <button type="submit" disabled={!name.trim() || batchBusy || act.busy} className="px-3 min-h-11 bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white rounded-xl disabled:opacity-50 transition-colors">{act.busy ? '正在加入…' : '新建并加入'}</button>
     </form>
     {act.error && <p role="alert" className="text-rose-600 dark:text-rose-300">{act.error}</p>}
     {flat.length > 0 && <fieldset disabled={batchBusy} className="space-y-2">
@@ -165,7 +165,7 @@ const CollectionPicker: React.FC<{ close: () => void }> = ({ close }) => {
 
 export const MobileSelectionBar: React.FC = () => {
   const catalog = useCatalog();
-  const nav = useNavigation();
+  const nav = useNavigationState();
   const { selectedIds, batchBusy } = useSelection();
   const sel = useSelectionActions();
   const ov = useOverlay();
@@ -232,16 +232,16 @@ export const MobileSelectionBar: React.FC = () => {
 
   return (
     <>
-      <div role="toolbar" aria-label="移动端批量操作栏" className="lg:hidden shrink-0 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#14171d]/90 backdrop-blur-md flex items-stretch px-1.5 pb-[env(safe-area-inset-bottom)]">
+      <div role="toolbar" aria-label="移动端批量操作栏" className="lg:hidden shrink-0 border-t border-[var(--lumina-border)] bg-[var(--lumina-sidebar)]/92 backdrop-blur-md flex items-stretch px-1.5 pb-[env(safe-area-inset-bottom)]">
         {!catalog.canEdit ? (
           <>
             {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
               <button type="button" disabled={sharingNative} onClick={() => void handleBatchNativeShare()} className={`${BAR_BTN} text-emerald-600 dark:text-emerald-400 disabled:opacity-60`}>
-                {sharingNative ? <Loader2 className="w-5 h-5 animate-spin" /> : <Share className="w-5 h-5" />}
+                {sharingNative ? <Loader2 className="w-5 h-5 motion-safe:animate-spin" /> : <Share className="w-5 h-5" />}
                 <span>{sharingNative ? '准备中' : '存相册'}</span>
               </button>
             )}
-            <button type="button" onClick={ov.openExportSelection} className={`${BAR_BTN} text-blue-600 dark:text-blue-400`}>
+            <button type="button" onClick={ov.openExportSelection} className={`${BAR_BTN} text-[var(--lumina-accent-text)]`}>
               <Download className="w-5 h-5" /><span>导出选中</span>
             </button>
             {selectedCount >= 2 && selectedCount <= 4 && (
@@ -252,8 +252,8 @@ export const MobileSelectionBar: React.FC = () => {
           </>
         ) : nav.section === 'trash' ? (
           <>
-            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('restore')} className={`${BAR_BTN} text-blue-600 dark:text-blue-400 disabled:opacity-50`}>
-              {batchBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : <RotateCcw className="w-5 h-5" />}<span>{batchBusy ? '处理中' : '恢复到相册'}</span>
+            <button type="button" disabled={batchBusy} onClick={() => void sel.handleBatchAction('restore')} className={`${BAR_BTN} text-[var(--lumina-accent-text)] disabled:opacity-50`}>
+              {batchBusy ? <Loader2 className="w-5 h-5 motion-safe:animate-spin" /> : <RotateCcw className="w-5 h-5" />}<span>{batchBusy ? '处理中' : '恢复到相册'}</span>
             </button>
             {catalog.isAdmin && (
               <button type="button" disabled={batchBusy} onClick={ov.requestPurgeSelected} className={`${BAR_BTN} text-rose-600 dark:text-rose-400 disabled:opacity-50`}>
@@ -276,7 +276,7 @@ export const MobileSelectionBar: React.FC = () => {
             aria-label="批量操作面板"
             onClick={(e) => e.stopPropagation()}
             style={sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined}
-            className={`w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 max-h-[min(85dvh,100%)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 shadow-2xl ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
+            className={`w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--lumina-surface)] border-t border-[var(--lumina-border)] max-h-[min(85dvh,100%)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 shadow-2xl ${sheetDragY > 0 ? '' : 'transition-transform duration-150'}`}
           >
             <div
               {...sheetHandlers}
@@ -320,7 +320,7 @@ export const MobileSelectionBar: React.FC = () => {
 
                   {!nav.isViewingLockedFolder && (
                     <button type="button" onClick={() => { setSheet(null); ov.setToolDialog({ kind: 'addSelection' }); }}
-                      className="flex items-center justify-center gap-2 w-full min-h-11 rounded-xl bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
+                      className="flex items-center justify-center gap-2 w-full min-h-11 rounded-xl bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] font-medium border border-[var(--lumina-accent-border)]">
                       <HeartHandshake className="size-4" />加入家庭相册
                     </button>
                   )}

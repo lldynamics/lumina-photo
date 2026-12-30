@@ -1,3 +1,4 @@
+import { debugFallback } from './logger.js';
 import { planPeople, restorePeopleAndFaces } from './restorePeople.js';
 import { catalogRevision } from '../db/catalogRevisions.js';
 import { previewPlans } from './previewPlans.js';
@@ -67,7 +68,7 @@ export async function pruneAutoBackupArchives(backupsDir: string, keep: number):
     try {
       await fsPromises.rm(path.join(backupsDir, item.name), { force: true });
       removed.push(item.name);
-    } catch { /* ignore individual unlink errors */ }
+    } catch { /* ignore individual unlink errors */ debugFallback('backupService.pruneArchive'); }
   }
   return removed;
 }
@@ -293,7 +294,7 @@ export async function createBackupArchive(
       options.signal?.throwIfAborted();
       await fsPromises.rename(zipTmpPath, zipOutPath);
     } catch (err) {
-      await fsPromises.rm(zipTmpPath, { force: true }).catch(() => {});
+      await fsPromises.rm(zipTmpPath, { force: true }).catch(() => debugFallback('backupService.removeTemporaryZip'));
       throw err;
     }
 
@@ -1018,7 +1019,7 @@ export async function restoreFromBackupZipFile(
 
     if (!options.preview) {
       invalidateFolderTreeCache();
-      if (splitPlans.size) void scanner?.processPendingThumbnails().catch(() => {});
+      if (splitPlans.size) void scanner?.processPendingThumbnails().catch(() => debugFallback('backupService.scheduleThumbnails'));
     }
 
     return {
@@ -1048,11 +1049,11 @@ export async function restoreFromBackupZipFile(
     const merge = () => scanner ? scanner.withThumbnailsPaused(runMerge, options.signal) : runMerge();
     return ai ? await ai.withTasksPaused(merge, options.signal) : await merge();
   } finally {
-    try { backupDb?.close(); } catch { /* ignore */ }
-    await Promise.all(['', '-wal', '-shm'].map((ext) => fsPromises.rm(`${tmpDbPath}${ext}`, { force: true }).catch(() => {})));
+    try { backupDb?.close(); } catch { debugFallback('backupService.closeDatabase'); }
+    await Promise.all(['', '-wal', '-shm'].map((ext) => fsPromises.rm(`${tmpDbPath}${ext}`, { force: true }).catch(() => debugFallback('backupService.removeStage'))));
     const orphanSafety = safetyBackup as BackupArchiveItem | null;
     if (!committed && orphanSafety) {
-      await fsPromises.rm(path.join(cfg.backupsDir, orphanSafety.filename), { force: true }).catch(() => {});
+      await fsPromises.rm(path.join(cfg.backupsDir, orphanSafety.filename), { force: true }).catch(() => debugFallback('backupService.removeSafetyCopy'));
     }
   }
 }

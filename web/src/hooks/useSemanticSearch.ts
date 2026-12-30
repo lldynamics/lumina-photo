@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { removeSemanticItems } from '../lib/batchActions';
 import { api } from '../lib/api';
 import { ResourceRefresh } from '../lib/resourceRefresh';
@@ -81,5 +81,5 @@ export function useSemanticSearch() {
     });
   }, []);
 
-  return { search, run, reset, patchMedia, removeMedia };
+  return useMemo(() => ({ search, run, reset, patchMedia, removeMedia }), [search, run, reset, patchMedia, removeMedia]);
 }

@@ -1,3 +1,5 @@
+import { boundedShareBlob, SHARE_FILE_LIMIT } from './shareFile';
+import { debugFallback } from './debug';
 import type { FlatFolderOption } from './folderTree';
 
 export const RECENT_FOLDERS_STORAGE_KEY = 'lumina.recentFolders.v1';
@@ -24,7 +26,7 @@ export function loadRecentFolderKeys(storage?: Pick<Storage, 'getItem'> | null):
 }
 
 export function clearRecentFolders(): void {
-  try { localStorage.removeItem(RECENT_FOLDERS_STORAGE_KEY); } catch { /* storage unavailable */ }
+  try { localStorage.removeItem(RECENT_FOLDERS_STORAGE_KEY); } catch { /* storage unavailable */ debugFallback('mobileOrganize.clearRecentFolders'); }
 }
 
 export function recordRecentFolderKey(
@@ -43,6 +45,7 @@ export function recordRecentFolderKey(
     store?.setItem(RECENT_FOLDERS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // ignore storage quota errors
+    debugFallback('mobileOrganize.saveRecentFolder');
   }
   return next;
 }
@@ -278,7 +281,7 @@ export async function consumeSharedTargetFiles(handoff: string | null = null): P
   if (handoff !== null && !match) return [];
   const name = handoff === null ? SHARE_TARGET_CACHE_NAME : SHARE_TARGET_CACHE_NAME + '-' + handoff;
   try {
-    if (match && Date.now() - Number(match[1]) > 24 * 3600_000) return [];
+    if (match && Date.now() - Number(match[1]) > 3600_000) return [];
     const cache = await caches.open(name);
     const manifestRes = await cache.match('/__lumina_shared_manifest__');
     if (!manifestRes) return [];
@@ -289,12 +292,14 @@ export async function consumeSharedTargetFiles(handoff: string | null = null): P
       lastModified?: number;
     }>;
     const files: File[] = [];
-    if (Array.isArray(entries)) {
+    let remaining = SHARE_FILE_LIMIT;
+    if (Array.isArray(entries) && entries.length <= 100) {
       for (const entry of entries) {
         if (!entry || typeof entry.key !== 'string') return [];
         const fileRes = await cache.match(entry.key);
         if (!fileRes) return [];
-        const blob = await fileRes.blob();
+        const blob = await boundedShareBlob(fileRes, remaining);
+        remaining -= blob.size;
         files.push(
           new File([blob], entry.name || 'shared_media', {
             type: entry.type || blob.type || 'application/octet-stream',
@@ -307,7 +312,7 @@ export async function consumeSharedTargetFiles(handoff: string | null = null): P
   } catch {
     return [];
   } finally {
-    await caches.delete(name).catch(() => {});
+    await caches.delete(name).catch(() => debugFallback('mobileOrganize.removeHandoff'));
   }
 }
 
@@ -336,5 +341,5 @@ export async function clearSharedTargetCache(): Promise<void> {
     const keys = await caches.keys();
     const batches = keys.filter(key => key.startsWith(prefix) && handoffPattern.test(key.slice(prefix.length)));
     await Promise.allSettled([SHARE_TARGET_CACHE_NAME, ...batches].map(name => caches.delete(name)));
-  } catch { /* ignore */ }
+  } catch { debugFallback('mobileOrganize.clearHandoffs'); }
 }

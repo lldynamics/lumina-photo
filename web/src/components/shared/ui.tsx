@@ -1,13 +1,14 @@
+import { debugFallback } from '../../lib/debug';
 import React, { useState } from 'react';
 import { FolderPlus } from 'lucide-react';
 import { formatFolderKey, type FlatFolderOption } from '../../lib/folderTree';
 
 export const INPUT_CLS =
-  'w-full px-3 py-2 rounded-xl text-base sm:text-xs border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none focus:border-blue-500';
+  'w-full px-3 py-2 rounded-xl text-base sm:text-xs border border-[var(--lumina-border)] bg-[var(--lumina-surface-muted)] focus:border-[var(--lumina-accent)] transition-colors';
 export const BTN_PRIMARY =
   'tool-primary';
 export const BTN_SECONDARY =
-  'tool-btn border border-zinc-200 dark:border-zinc-700';
+  'tool-btn border border-[var(--lumina-border)]';
 export const BTN_DANGER =
   'tool-primary bg-red-600 hover:bg-red-700';
 
@@ -17,7 +18,7 @@ const TONE_CLS: Record<NoticeTone, string> = {
   error: 'border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300',
   success: 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200',
   warn: 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100',
-  info: 'border-blue-200 dark:border-blue-500/30 bg-blue-50/80 dark:bg-blue-950/30 text-blue-900 dark:text-blue-200',
+  info: 'border-[var(--lumina-accent-border)] bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)]',
   purple: 'border-purple-200 dark:border-purple-500/30 bg-purple-50/90 dark:bg-purple-950/30 text-purple-900 dark:text-purple-100',
 };
 
@@ -49,14 +50,14 @@ export function SegmentedControl<T extends string>({
   className?: string;
 }) {
   return (
-    <div className={`inline-flex items-center gap-0.5 bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-xl ${fullWidth ? 'w-full' : ''} ${className}`}>
+    <div className={`inline-flex items-center gap-0.5 bg-[var(--lumina-surface-muted)] p-0.5 rounded-xl ${fullWidth ? 'w-full' : ''} ${className}`}>
       {options.map((opt) => {
         const active = value === opt.id;
         return (
           <button
             key={opt.id} type="button" title={opt.title} aria-pressed={active} disabled={disabled} onClick={() => onChange(opt.id)}
             className={`${fullWidth ? 'flex-1' : ''} ${size === 'sm' ? 'px-3 py-1.5 text-xs' : 'px-2.5 py-1 text-[11px]'} rounded-lg transition-colors flex items-center justify-center gap-1 disabled:opacity-60 ${
-              active ? (opt.activeClassName ?? 'bg-white dark:bg-zinc-700 text-zinc-900 dark:text-white font-medium shadow-2xs') : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+              active ? (opt.activeClassName ?? 'bg-[var(--lumina-surface)] text-zinc-900 dark:text-white font-medium shadow-2xs') : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}
           >
             {opt.label}
@@ -77,14 +78,14 @@ export function UnderlineTabs<T extends string>({
   className?: string;
 }) {
   return (
-    <div className={`px-2 min-[24rem]:px-5 pt-2 border-b border-zinc-200 dark:border-zinc-800 flex gap-1 min-[24rem]:gap-2 shrink-0 overflow-x-auto max-[19rem]:[&_svg]:hidden ${className}`}>
+    <div className={`px-2 min-[24rem]:px-5 pt-2 border-b border-[var(--lumina-border)] flex gap-1 min-[24rem]:gap-2 shrink-0 overflow-x-auto max-[19rem]:[&_svg]:hidden ${className}`}>
       {tabs.filter((t) => !t.hidden).map((t) => {
         const active = value === t.id;
         return (
           <button
             key={t.id} type="button" disabled={disabled} onClick={() => onChange(t.id)}
             className={`px-2 min-[24rem]:px-3 py-2 text-xs font-medium border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-              active ? (t.activeClassName ?? 'border-blue-600 text-blue-600 dark:text-blue-400') : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+              active ? (t.activeClassName ?? 'border-[var(--lumina-accent)] text-[var(--lumina-accent-text)]') : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}
           >
             {t.icon}
@@ -159,7 +160,7 @@ export const FolderSelect: React.FC<{
           })}
         </select>
         {onCreateSubfolder && (
-          <button type="button" onClick={() => setCreating((v) => !v)} className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 shrink-0">
+          <button type="button" onClick={() => setCreating((v) => !v)} className="text-[11px] text-[var(--lumina-accent-text)] hover:underline flex items-center gap-1 shrink-0">
             <FolderPlus className="w-3 h-3" />新建子相册
           </button>
         )}
@@ -176,12 +177,13 @@ export const FolderSelect: React.FC<{
               setCreating(false);
             } catch {
               // Error is surfaced by caller; preserve input so user can edit and retry.
+              debugFallback('ui.editFolder');
             }
           }}
           className="flex gap-1.5"
         >
-          <input autoFocus value={subName} onChange={(e) => setSubName(e.target.value)} placeholder="新建相册，如 旅行/京都" className="flex-1 px-3 py-1.5 rounded-xl text-xs border border-blue-400 bg-white dark:bg-zinc-900 outline-none" />
-          <button type="submit" className="px-3 py-1.5 rounded-xl text-xs bg-blue-600 text-white">创建</button>
+          <input autoFocus value={subName} onChange={(e) => setSubName(e.target.value)} placeholder="新建相册，如 旅行/京都" className="flex-1 px-3 py-1.5 rounded-xl text-xs border border-[var(--lumina-accent)] bg-[var(--lumina-surface)]" />
+          <button type="submit" className="px-3 py-1.5 rounded-xl text-xs bg-[var(--lumina-accent)] hover:bg-[var(--lumina-accent-hover)] text-white transition-colors">创建</button>
         </form>
       )}
     </div>

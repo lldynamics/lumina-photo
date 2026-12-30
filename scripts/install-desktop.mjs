@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,8 @@ import {
   getMacosDevBundlePath,
   MACOS_APP_BUNDLE_NAME,
 } from './build-desktop.mjs';
+
+const debugFallback = debuglog('lumina');
 
 const DEFAULT_PROJECT_DIR = path.resolve(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -57,6 +60,7 @@ export async function installDesktop({
           );
         } catch {
           // best-effort re-sign
+          debugFallback('install-desktop.resign');
         }
       }
 

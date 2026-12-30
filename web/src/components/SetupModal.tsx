@@ -1,7 +1,7 @@
 import { useConfirm } from './shared/Confirmation';
 import React, { useEffect, useState } from 'react';
 import { FolderPlus, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
-import { useCatalog } from '../context/CatalogContext';
+import { useScanProgress } from '../context/CatalogContext';
 import { useAsyncAction, useHostDirBrowser } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
@@ -20,23 +20,24 @@ export const SetupModal: React.FC<{
   onView?: (libraryId: number) => void;
 }> = ({ open, libraries, onClose, onChanged, embedded = false, onView }) => {
   const ask = useConfirm(open);
-  const { scan } = useCatalog();
+  const scan = useScanProgress();
   const [added, setAdded] = useState<Library | null>(null);
+  const hasViewAction = Boolean(onView);
   const heading = React.useRef<HTMLHeadingElement>(null);
   const current = libraries.find(lib => lib.id === added?.id) ?? added;
   const scanning = current && scan.libraryId === current.id && scan.status !== 'idle';
   const ready = Boolean(current && (current.itemCount > 0 || current.lastScanAt));
   useEffect(() => {
-    if (onView && open) heading.current?.focus();
-  }, [open, added?.id]);
+    if (hasViewAction && open) heading.current?.focus();
+  }, [open, added?.id, hasViewAction]);
   const [aliasName, setAliasName] = useState('');
   const act = useAsyncAction('操作失败');
+  const { clearError } = act;
   const { browse, browsing, path: selectedPath, setPath: setSelectedPath, loadDir } = useHostDirBrowser((m) => act.setError(m));
 
   useEffect(() => {
-    if (open) { act.clearError(); void loadDir(); }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, loadDir]);
+    if (open) { clearError(); void loadDir(); }
+  }, [clearError, open, loadDir]);
 
   if (!open) return null;
 
@@ -140,7 +141,7 @@ export const SetupModal: React.FC<{
           <h3 ref={heading} tabIndex={-1} className="text-sm font-semibold outline-none">{onView ? '选择照片所在目录' : '添加已有照片目录'}</h3>
           {!onView && <p className="text-xs text-zinc-600 dark:text-zinc-400">扫描原位置，不复制照片。</p>}
           <HostDirBrowser
-            browse={browse} onNavigate={(dirPath) => { act.clearError(); void loadDir(dirPath); }}
+            browse={browse} onNavigate={(dirPath) => { clearError(); void loadDir(dirPath); }}
             highlightActiveRoot listMaxHeightClass="max-h-52"
             emptyMessage="此目录下没有子文件夹，可直接下方点击「添加此目录」" showUnreadableBadge
           />

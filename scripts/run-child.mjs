@@ -1,5 +1,8 @@
+import { debuglog } from 'node:util';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+
+const debugFallback = debuglog('lumina');
 
 // Run npm and its compiler / postinstall descendants as one cancellable job.
 // Wait for the pipes to close before recovering or removing a build stage.
@@ -68,7 +71,7 @@ export function runChild(command, args, { cwd, env, signal, onOutput, timeoutMs 
       if (failure) {
         // A descendant can ignore SIGTERM and close its inherited pipes.
         if (posix && child.pid) {
-          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group drained */ }
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group drained */ debugFallback('run-child.stopProcessGroup'); }
         }
         settle(failure);
       } else if (code === 0) settle(null);

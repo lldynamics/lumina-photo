@@ -1,9 +1,11 @@
+import { validateTransferEndpoint } from '../services/listenerAddress.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseEnv } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
+import { receiverTarget } from '../media/receiverSetup.js';
 import type { AutoIngestManager } from '../media/autoIngest.js';
 import type {
   IngestWatcherCreateRequest,
@@ -16,28 +18,6 @@ import { requireGlobalAdmin } from './auth.js';
 import { requirePositiveId } from './routeUtils.js';
 
 const TOKEN_ASCII_RE = /^[!-~]{32,256}$/;
-
-function validateTransferEndpoint(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f\\?#]/.test(raw) || !/^https:\/\//i.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (
-      parsed.protocol !== 'https:' ||
-      !parsed.hostname ||
-      parsed.username ||
-      parsed.password ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      return null;
-    }
-    return trimmed.replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -110,12 +90,12 @@ export function registerIngestRoutes(
     }
   };
   // One independently rotatable key per receiver. Never expose its master bearer.
-  app.get('/api/ingest/backup-service', async (req, reply) => {
+  app.get('/api/ingest/backup-service', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能发现备份服务')) return;
     reply.header('Cache-Control', 'private, no-store');
     return { endpoint: configuredReceiver()?.endpoint ?? null };
   });
-  app.post<{ Body: { endpoint?: string; model?: string } }>('/api/ingest/backup-device', async (req, reply) => {
+  app.post<{ Body: { endpoint?: string; model?: string } }>('/api/ingest/backup-device', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能配对备份设备')) return;
     reply.header('Cache-Control', 'private, no-store');
     const service = configuredReceiver();
@@ -129,25 +109,35 @@ export function registerIngestRoutes(
     return { endpoint: service.endpoint, token: identity + '.' + signature };
   });
 
-  app.get('/api/ingest/watchers', async (req, reply) => {
+  app.get<{ Params: { id: string } }>('/api/ingest/watchers/:id/receiver-setup', { config: { minRole: 'admin' } }, async (req, reply) => {
+    if (!requireGlobalAdmin(req, reply, '需要管理员权限才能核对接收端配置')) return;
+    const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
+    if (!id) return;
+    reply.header('Cache-Control', 'private, no-store');
+    const result = await autoIngest.receiverSetup(id);
+    assertAllowed(req);
+    return result;
+  });
+
+  app.get('/api/ingest/watchers', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能管理自动收件箱')) return;
     return { watchers: autoIngest.listWatchers() };
   });
 
-  app.post<{ Body: IngestWatcherCreateRequest }>('/api/ingest/watchers', async (req, reply) => {
+  app.post<{ Body: IngestWatcherCreateRequest }>('/api/ingest/watchers', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能创建自动收件箱')) return;
     const watcher = autoIngest.createWatcher(req.body ?? ({} as IngestWatcherCreateRequest));
     return reply.code(201).send({ watcher, watchers: autoIngest.listWatchers() });
   });
 
-  app.patch<{ Params: { id: string }; Body: IngestWatcherUpdateRequest }>('/api/ingest/watchers/:id', async (req, reply) => {
+  app.patch<{ Params: { id: string }; Body: IngestWatcherUpdateRequest }>('/api/ingest/watchers/:id', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能修改自动收件箱')) return;
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
     return { watcher: autoIngest.updateWatcher(id, req.body ?? {}), watchers: autoIngest.listWatchers() };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/ingest/watchers/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string } }>('/api/ingest/watchers/:id', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能删除自动收件箱')) return;
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
@@ -155,21 +145,21 @@ export function registerIngestRoutes(
     return { ok: true, watchers: autoIngest.listWatchers() };
   });
 
-  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/run', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/run', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能执行自动收件箱入库')) return;
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
     return await autoIngest.runWatcherNow(id, { ignoreMinAge: true });
   });
 
-  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/cancel', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/cancel', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能停止自动收件箱入库')) return;
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
     return autoIngest.cancelWatcherRun(id);
   });
 
-  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/cleanup/preview', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/ingest/watchers/:id/cleanup/preview', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能核验收件箱清理')) return;
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
@@ -180,7 +170,7 @@ export function registerIngestRoutes(
     return preview;
   });
 
-  app.post<{ Params: { id: string }; Body: SourceCleanupRequest }>('/api/ingest/watchers/:id/cleanup', async (req, reply) => {
+  app.post<{ Params: { id: string }; Body: SourceCleanupRequest }>('/api/ingest/watchers/:id/cleanup', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能执行收件箱安全清理')) return;
     const id = requirePositiveId(req.params.id, reply, '无效的收件箱 ID');
     if (!id) return;
@@ -203,7 +193,7 @@ export function registerIngestRoutes(
     return result;
   });
 
-  app.post<{ Body: TransferPairingRequest }>('/api/ingest/transfer-pairing', async (req, reply) => {
+  app.post<{ Body: TransferPairingRequest }>('/api/ingest/transfer-pairing', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '需要管理员权限才能生成上传助手配对码')) return;
     const endpoint = validateTransferEndpoint(req.body?.endpoint);
     if (!endpoint) {
@@ -231,9 +221,7 @@ export function registerIngestRoutes(
         return reply.code(404).send({ error: '所选自动收件箱规则不存在' });
       }
       exportDir = watcher.sourcePath;
-      targetId = crypto.createHash('sha256').update(JSON.stringify([
-        watcher.id, watcher.targetLibraryId, watcher.targetFolderPath,
-      ])).digest('hex');
+      targetId = receiverTarget(watcher);
       if (gallery) {
         gallery.searchParams.set('section', 'folderAlbum');
         gallery.searchParams.set('libraryId', String(watcher.targetLibraryId));
@@ -267,6 +255,7 @@ export function registerIngestRoutes(
       pairingUri,
       qrSvg,
       exportDir,
+      targetLabel: targetId,
       envFile: receiverEnvFile(values),
       envSnippet: envLines.join(' \\\n  '),
     };

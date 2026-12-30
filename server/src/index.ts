@@ -7,13 +7,17 @@ import { AiManager } from './ai/aiManager.js';
 import { createConfig, ensureDataDirs, ensurePrivateDataRoot } from './config.js';
 import { assertSqliteFts5, openDatabase } from './db/connection.js';
 import { backfillShortSearchIndex } from './db/mediaFts.js';
-import { initSchema } from './db/schema.js';
+import { initializeProtectedSchema } from './services/schemaUpgrade.js';
 import { exiftool } from './media/metadata.js';
 import { killActiveVideoProcesses } from './media/videoPipeline.js';
 import { AutoIngestManager } from './media/autoIngest.js';
+import { startTrashRetention } from './media/customTrash.js';
 import { ScanManager } from './media/scanner.js';
 import { LanDiscoveryService } from './services/lanDiscovery.js';
 import { diskSpace, isDiskFull } from './services/diskSpace.js';
+import { createLogger } from './services/logger.js';
+
+const log = createLogger('server');
 
 function lockDataDirectory(dir: string): DatabaseSync {
   // Keep one SQLite write transaction open on a separate database for the life of the server.
@@ -40,7 +44,8 @@ async function main() {
   ensureDataDirs(cfg);
 
   const db = openDatabase(cfg.dbPath);
-  initSchema(db);
+  const recoveryPoint = await initializeProtectedSchema(cfg, db);
+  if (recoveryPoint) log.info('已保留升级前完整快照', { name: recoveryPoint.name });
 
   const scanner = new ScanManager(db, cfg);
   const ai = new AiManager(db, cfg);
@@ -50,12 +55,13 @@ async function main() {
   let shortSearchBackfill: Promise<void> | null = null;
   let app: Awaited<ReturnType<typeof buildApp>> | null = null;
 
+  let stopTrashRetention: ReturnType<typeof startTrashRetention>;
   let shuttingDown = false;
   const runCleanup = async (label: string, fn: () => unknown) => {
     try {
       await fn();
     } catch (err) {
-      console.error(`关闭时发生错误 (${label}):`, err);
+      log.error(`关闭时发生错误 (${label})`, { err });
     }
   };
   const shutdown = async (signal: string) => {
@@ -63,6 +69,7 @@ async function main() {
     shuttingDown = true;
     shortSearchAbort.abort();
     console.log(`\n正在关闭 Lumina 相册 (${signal})...`);
+    if (stopTrashRetention) await runCleanup('trash', stopTrashRetention);
     await runCleanup('video', () => killActiveVideoProcesses());
     if (app) await runCleanup('http', () => app!.close());
     await runCleanup('autoIngest', () => autoIngest.stopAll());
@@ -111,16 +118,17 @@ async function main() {
   const { port: boundPort, address: boundHost } = addr;
   const tlsEnabled = Boolean(cfg.tlsCertPath);
   if (!tlsEnabled && cfg.allowInsecureLan) {
-    console.warn('警告：已显式允许非本机 HTTP，连接本身不加密；请确认网络或代理提供加密。');
+    log.warn('已显式允许非本机 HTTP，连接本身不加密；请确认网络或代理提供加密。');
   }
   lan.startMdns(boundPort, boundHost, tlsEnabled);
   scanner.startWatchers();
   autoIngest.startWatchers();
+  stopTrashRetention = startTrashRetention();
   scanner.processPendingThumbnails().catch((err) => {
-    console.error('[thumbs] Background resume failed:', err);
+    log.error('Background thumbnail resume failed', { err });
   });
   shortSearchBackfill = resumeSearchIndex().catch((err) => {
-    console.error('[search] Short-term index backfill failed:', err);
+    log.error('Short-term search index backfill failed', { err });
   });
   async function resumeSearchIndex() {
     const space = diskSpace(cfg);

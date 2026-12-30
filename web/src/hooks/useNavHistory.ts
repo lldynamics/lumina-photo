@@ -1,4 +1,5 @@
 import { useEffect, useReducer, useRef } from 'react';
+import { encodeNavToUrl } from '../lib/navUrl';
 import type { ActiveFolderSelection, NavSection } from '../lib/types';
 
 interface NavHistoryState {
@@ -23,6 +24,7 @@ interface UseNavHistoryParams {
   activePersonId: number | null;
   activeTagPath: string | null;
   overlayOpen: boolean;
+  redactFolderUrl?: boolean;
   onEntryChange?: (entryId: number, isPopRestore: boolean) => void;
   onOverlayBack?: () => boolean;
   onRestoreState: (state: {
@@ -46,6 +48,7 @@ export function useNavHistory({
   activePersonId,
   activeTagPath,
   overlayOpen,
+  redactFolderUrl = false,
   onEntryChange,
   onOverlayBack,
   onRestoreState,
@@ -70,6 +73,18 @@ export function useNavHistory({
   onEntryChangeRef.current = onEntryChange;
 
   useEffect(() => {
+    const preserveLaunchQuery = () => {
+      try {
+        const qs = new URLSearchParams(window.location.search);
+        return qs.has('action') || qs.has('handoff');
+      } catch {
+        return false;
+      }
+    };
+    const targetUrlFor = (st: Pick<NavHistoryState, 'section' | 'activeFolder' | 'activeAlbumId' | 'activeSmartAlbumId' | 'activePersonId' | 'activeTagPath'>): string | undefined => {
+      if (preserveLaunchQuery()) return undefined;
+      return encodeNavToUrl(st, { redactFolder: redactFolderUrl, currentPathname: window.location.pathname });
+    };
     // history.back() is asynchronous. Reconcile the latest destination only
     // after the overlay's base entry has actually become current.
     if (closingOverlayBackRef.current !== null) return;
@@ -120,10 +135,11 @@ export function useNavHistory({
         activeTagPath,
         overlayOpen: false,
       };
-      window.history.replaceState(baseState, '');
+      const baseUrl = targetUrlFor(baseState);
+      window.history.replaceState(baseState, '', baseUrl);
       if (overlayOpen) {
         const overlayState: NavHistoryState = { ...baseState, overlayOpen: true };
-        window.history.pushState(overlayState, '');
+        window.history.pushState(overlayState, '', baseUrl);
         pushedOverlaySentinelRef.current = true;
         lastStateRef.current = overlayState;
       } else {
@@ -178,7 +194,7 @@ export function useNavHistory({
         closingOverlayBackRef.current = baseEntryId;
         window.history.back();
       } else {
-        window.history.replaceState(nextState, '');
+        window.history.replaceState(nextState, '', targetUrlFor(nextState));
       }
       return;
     }
@@ -203,7 +219,7 @@ export function useNavHistory({
     if (!sameNavContext && curOverlayOpen && !overlayOpen) {
       pushedOverlaySentinelRef.current = false;
       lastStateRef.current = nextState;
-      window.history.replaceState(nextState, '');
+      window.history.replaceState(nextState, '', targetUrlFor(nextState));
       onEntryChangeRef.current?.(entryId, false);
       return;
     }
@@ -212,12 +228,13 @@ export function useNavHistory({
     // push the base destination entry first, then push the overlay sentinel above it so closing/Back lands on the destination.
     if (!sameNavContext && overlayOpen) {
       const baseState: NavHistoryState = { ...nextState, overlayOpen: false };
+      const destUrl = targetUrlFor(baseState);
       if (curOverlayOpen) {
-        window.history.replaceState(baseState, '');
+        window.history.replaceState(baseState, '', destUrl);
       } else {
-        window.history.pushState(baseState, '');
+        window.history.pushState(baseState, '', destUrl);
       }
-      window.history.pushState(nextState, '');
+      window.history.pushState(nextState, '', destUrl);
       pushedOverlaySentinelRef.current = true;
       lastStateRef.current = nextState;
       onEntryChangeRef.current?.(entryId, false);
@@ -225,7 +242,7 @@ export function useNavHistory({
     }
 
     lastStateRef.current = nextState;
-    window.history.pushState(nextState, '');
+    window.history.pushState(nextState, '', targetUrlFor(nextState));
     pushedOverlaySentinelRef.current = sameNavContext && overlayOpen;
     if (!sameNavContext) {
       onEntryChangeRef.current?.(entryId, false);
@@ -239,6 +256,7 @@ export function useNavHistory({
     activeTagPath,
     overlayOpen,
     authScope,
+    redactFolderUrl,
     historyRevision,
   ]);
 

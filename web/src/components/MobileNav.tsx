@@ -10,7 +10,7 @@ export const MobileNav: React.FC = () => {
 
   const itemClass = (active: boolean) =>
     `flex flex-col items-center justify-center gap-0.5 flex-1 min-h-12 py-1.5 text-[11px] active:scale-95 transition-transform ${
-      active ? 'text-blue-600 dark:text-blue-400 font-medium' : 'text-zinc-500 dark:text-zinc-400'
+      active ? 'text-[var(--lumina-accent-text)] font-medium' : 'text-zinc-500 dark:text-zinc-400'
     }`;
 
   const buttons: Array<{ target: NavSection; label: string; icon: React.ReactNode }> = [
@@ -35,7 +35,7 @@ export const MobileNav: React.FC = () => {
   const more = !buttons.some(button => nav.section === button.target);
 
   return (
-    <nav aria-label="相册导航" className="md:hidden shrink-0 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#14171d]/90 backdrop-blur-md flex items-stretch px-1 pb-[env(safe-area-inset-bottom)]">
+    <nav aria-label="相册导航" className="md:hidden shrink-0 border-t border-[var(--lumina-border)] bg-[var(--lumina-sidebar)]/92 backdrop-blur-md flex items-stretch px-1 pb-[env(safe-area-inset-bottom)]">
       {buttons.map((b) => {
         const active = nav.section === b.target;
         return (
@@ -46,7 +46,7 @@ export const MobileNav: React.FC = () => {
             className={itemClass(active)}
             onClick={() => nav.selectMobileSection(b.target)}
           >
-            <span className={`px-3 py-0.5 rounded-full transition-colors ${active ? 'bg-blue-500/12 dark:bg-blue-400/15' : ''}`}>
+            <span className={`px-3 py-0.5 rounded-full transition-colors ${active ? 'bg-[var(--lumina-accent-soft)]' : ''}`}>
               {b.icon}
             </span>
             <span>{b.label}</span>
@@ -54,7 +54,7 @@ export const MobileNav: React.FC = () => {
         );
       })}
       <button type="button" aria-current={more ? 'page' : undefined} className={itemClass(more)} onClick={() => nav.setMobileMenuOpen(true)}>
-        <span className={`px-3 py-0.5 rounded-full ${more ? 'bg-blue-500/12 dark:bg-blue-400/15' : ''}`}>
+        <span className={`px-3 py-0.5 rounded-full ${more ? 'bg-[var(--lumina-accent-soft)]' : ''}`}>
           <Menu className="w-5 h-5" />
         </span>
         <span>更多</span>

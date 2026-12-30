@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -94,7 +95,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
         }
       }
     } finally {
-      try { dirHandle?.closeSync(); } catch { /* ignore */ }
+      try { dirHandle?.closeSync(); } catch { debugFallback('folderPrivacy.closeCaseProbe'); }
     }
 
     let cur = resolved;
@@ -110,7 +111,7 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
       }
       cur = parent;
     }
-  } catch { /* ignore probe errors */ }
+  } catch { /* ignore probe errors */ debugFallback('folderPrivacy.detectCaseSensitivity'); }
   setCaseSensitivityCache(resolved, defaultValue, CASE_PROBE_FALLBACK_TTL_MS);
   return defaultValue;
 }

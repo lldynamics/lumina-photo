@@ -1,3 +1,4 @@
+import { debugFallback } from './logger.js';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
@@ -47,7 +48,7 @@ export async function planOriginalRestore(
       }
       plans.push([id, library, rel, original, edited]);
       geometryTargets.push(id);
-    } catch { /* Offline, moved or unreadable originals remain unbound. */ }
+    } catch { /* Offline, moved or unreadable originals remain unbound. */ debugFallback('restoreOriginals.resolveOriginal'); }
   }
   return { plans, geometryTargets, skipped: rows.length - unchanged - plans.length };
 }

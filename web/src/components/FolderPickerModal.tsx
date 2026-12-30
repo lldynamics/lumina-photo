@@ -1,3 +1,4 @@
+import { debugFallback } from '../lib/debug';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Folder, FolderPlus, HardDrive, Search } from 'lucide-react';
 import { flattenFolderTrees, formatFolderKey, parseFolderKey } from '../lib/folderTree';
@@ -34,13 +35,14 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     (fp === excludeFolder.folderPath || fp.startsWith(`${excludeFolder.folderPath}/`)),
   );
 
-  useEffect(() => {
-    if (!open) return;
+  const initializePicker = React.useEffectEvent(() => {
     setQuery('');
     setNewFolderName('');
     const firstValid = flatOptions.find((o) => !isExcluded(o.libraryId, o.folderPath) && !o.isLockedSealed);
     setSelectedKey(firstValid ? formatFolderKey(firstValid.libraryId, firstValid.folderPath) : '');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  useEffect(() => {
+    if (open) initializePicker();
   }, [open]);
 
   if (!open) return null;
@@ -73,7 +75,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     pending.current = true;
     setSubmitting(true);
     try { await onConfirm(libId, fp); onClose(); }
-    catch { /* parent toast shows error; keep modal open */ }
+    catch { /* parent toast shows error; keep modal open */ debugFallback('FolderPickerModal.selectFolder'); }
     finally { pending.current = false; setSubmitting(false); }
   };
 

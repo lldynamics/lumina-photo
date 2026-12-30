@@ -2,6 +2,7 @@ import React from 'react';
 import { Check, Cpu, Play, Sparkles, Video as VideoIcon, X } from 'lucide-react';
 import { formatDuration, mediaThumbSmUrl } from '../lib/format';
 import type { AiStatusResponse, MediaItem, SemanticSearchResponse } from '../lib/types';
+import { AiSparkIllustration } from './shared/Illustrations';
 import { Notice } from './shared/ui';
 
 const SAMPLE_QUERIES = ['海边日落', '可爱猫咪', '美食聚餐', '夜景灯光', '雪山风景', '鲜花植物'];
@@ -32,17 +33,17 @@ export const SemanticSearchView: React.FC<{
   const selectionMode = selectionModeOverride || selectedIds.size > 0;
 
   return (
-    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-5">
+    <div data-scroll-container="true" className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-purple-500" />
             <h2 className="text-base font-semibold wrap-anywhere">
-              {similarSourceItem ? `与「${similarSourceItem.filename}」视觉相似的照片` : query ? `AI 语义搜图：${query}` : 'AI 自然语言语义搜图'}
+              {similarSourceItem ? `与「${similarSourceItem.filename}」视觉相似的内容` : query ? `AI 语义搜图：${query}` : 'AI 自然语言语义搜图'}
             </h2>
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            已建立语义向量：{result?.indexedCount ?? clipTask?.processed ?? 0} / {result?.totalPhotos ?? aiStatus?.totalPhotos ?? 0} 张照片
+            已建立语义向量：{result?.indexedCount ?? clipTask?.processed ?? 0} / {result?.totalPhotos ?? aiStatus?.totalPhotos ?? 0} 项照片/视频
             {result && result.elapsedMs > 0 && ` · 检索耗时 ${result.elapsedMs} ms`}
           </p>
         </div>
@@ -77,7 +78,7 @@ export const SemanticSearchView: React.FC<{
         <Notice tone="purple" className="rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
             <div className="text-sm font-medium">尚未生成本地 AI 语义索引</div>
-            <div className="text-xs opacity-85">请先启动 SigLIP2 离线语义向量索引，即可用任意中英文描述词秒搜全图库照片。</div>
+            <div className="text-xs opacity-85">请先启动 SigLIP2 离线语义向量索引，即可用任意中英文描述词秒搜全图库照片与视频关键帧。</div>
           </div>
           <button type="button" onClick={onOpenAiModal} className="px-4 py-2 rounded-xl text-xs font-medium bg-purple-600 hover:bg-purple-700 text-white flex items-center gap-1.5">
             <Play className="w-3.5 h-3.5" />开启本地 AI 语义索引
@@ -89,13 +90,16 @@ export const SemanticSearchView: React.FC<{
 
       {loading ? (
         <div className="py-16 text-center space-y-2 text-sm text-zinc-500">
-          <Sparkles className="w-6 h-6 text-purple-500 mx-auto animate-pulse" />
-          <div>{aiStatus?.vectorLoadProgress != null ? `正在准备语义索引 · ${aiStatus.vectorLoadProgress}%` : '正在使用本地 SigLIP2 模型检索匹配照片…'}</div>
+          <Sparkles className="w-6 h-6 text-purple-500 mx-auto motion-safe:animate-pulse" />
+          <div>{aiStatus?.vectorLoadProgress != null ? `正在准备语义索引 · ${aiStatus.vectorLoadProgress}%` : '正在使用本地 SigLIP2 模型检索匹配内容…'}</div>
           {clipTask?.downloadMessage && <div className="text-xs text-purple-500">{clipTask.downloadMessage}</div>}
         </div>
       ) : items.length === 0 ? (
-        <div className="py-14 text-center text-sm text-zinc-400">
-          {query || similarSourceItem ? '暂未匹配到高相关度的照片，可换一个描述词或先完成更多照片索引。' : '在顶部搜索框切换到「AI语义」并输入画面描述，然后按回车开始搜索。'}
+        <div className="py-12 flex flex-col items-center justify-center text-center space-y-2.5 text-sm text-zinc-500 dark:text-zinc-400">
+          <AiSparkIllustration className="w-28 h-24" />
+          <div className="max-w-xl text-balance leading-relaxed">
+            {query || similarSourceItem ? '暂未匹配到高相关度的内容，可换一个描述词或先完成更多媒体索引。' : '在顶部搜索框点击「AI 语义搜图」并输入画面描述，然后按回车开始搜索。'}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[48rem]:grid-cols-5 @min-[58rem]:grid-cols-6 gap-3">
@@ -105,8 +109,8 @@ export const SemanticSearchView: React.FC<{
             return (
               <div
                 key={media.id} onContextMenu={(e) => { if (onContextMenuTile) { e.preventDefault(); e.stopPropagation(); onContextMenuTile(e, media, flatMedia); } }}
-                className={`group relative aspect-square rounded-xl overflow-hidden bg-zinc-200 dark:bg-zinc-800 cursor-pointer transition-all ${
-                  isSelected ? 'ring-2 ring-blue-500 ring-offset-2 dark:ring-offset-zinc-950' : ''
+                className={`group relative aspect-square rounded-[var(--lumina-tile-radius)] overflow-hidden bg-zinc-200 dark:bg-zinc-800 cursor-pointer transition-all ${
+                  isSelected ? 'ring-2 ring-[var(--lumina-accent)] ring-offset-2 dark:ring-offset-zinc-950' : ''
                 }`}
               >
                 <button
@@ -118,14 +122,14 @@ export const SemanticSearchView: React.FC<{
                     else onOpenLightbox(media, flatMedia);
                   }}
                 >
-                  <img src={mediaThumbSmUrl(media.id, undefined, media.mtimeMs)} alt={media.filename} loading="lazy" className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200" />
+                  <img src={mediaThumbSmUrl(media.id, undefined, media.mtimeMs)} alt={media.filename} loading="lazy" className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300 ease-out" />
                 </button>
                 <button
                   type="button" aria-label={`选择 ${media.filename}`} aria-pressed={isSelected}
                   onClick={(e) => { e.stopPropagation(); onToggleSelect(media.id, e.shiftKey, orderedIds); }}
                   className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border transition-all ${
                     isSelected
-                      ? 'bg-blue-600 border-blue-600 text-white opacity-100'
+                      ? 'bg-[var(--lumina-accent)] border-[var(--lumina-accent)] text-white opacity-100'
                       : selectionMode
                         ? 'bg-black/40 border-white/85 text-transparent opacity-100'
                         : 'bg-black/40 border-white/70 text-transparent group-hover:text-white/80 opacity-0 group-hover:opacity-100'

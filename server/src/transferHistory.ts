@@ -70,7 +70,7 @@ export function recordImportResult(
 }
 
 export function registerTransferHistory(app: FastifyInstance, db: DatabaseSync): void {
-  app.get<{ Querystring: Record<string, string> }>('/api/import/history', async (req, reply) => {
+  app.get<{ Querystring: Record<string, string> }>('/api/import/history', { config: { minRole: 'member' } }, async (req, reply) => {
     const user = getRequestAuth(req)?.currentUser;
     const admin = isGlobalAdmin(req);
     if (!user || user.role === 'viewer' || (!admin && user.id == null)) {

@@ -15,6 +15,10 @@ enum GalleryHTTPFixture {
             return
         }
         let api = GalleryAPI(session: session)
+        if args[3] == "original" {
+            try await checkOriginal(api)
+            return
+        }
         if args[3] == "handoff" {
             try await webHandoff(api)
             return
@@ -59,7 +63,23 @@ enum GalleryHTTPFixture {
         if !legacy {
             let hdr: RemotePhoto = try await api.get("media/1/hdr")
             precondition(hdr.id == 1 && hdr.isHDR == true && hdr.sourceVersion != nil)
-            print("HTTP NAS photo: HDR, SDR, unknown and versioned lookup passed")
+            let probeReq = try api.downloadRequest("media/1/hdr")
+            let (probeData, _) = try await GalleryTransport.shared.galleryData(for: probeReq)
+            precondition(probeData.count > 10)
+            let (exactData, _) = try await GalleryTransport.shared.galleryData(for: probeReq, limit: probeData.count)
+            precondition(exactData == probeData)
+            do {
+                _ = try await GalleryTransport.shared.galleryData(for: probeReq, limit: probeData.count - 1)
+                preconditionFailure("over-limit payload accepted")
+            } catch GalleryError.invalid {}
+            let cancelledTask = Task {
+                try await GalleryTransport.shared.galleryData(for: probeReq)
+            }
+            cancelledTask.cancel()
+            do {
+                _ = try await cancelledTask.value
+            } catch is CancellationError {}
+            print("HTTP NAS photo: HDR, SDR, unknown, versioned lookup and chunked galleryData limits passed")
             try await familyAndEdits(api)
             try await tripAndPicking(api)
         }
@@ -71,6 +91,33 @@ enum GalleryHTTPFixture {
                 preconditionFailure("legacy server cannot preview trash")
             } catch RemovalFailure.incompatible {}
         }
+    }
+
+    static func checkOriginal(_ api: GalleryAPI) async throws {
+        let index = try await api.wallCatalog(order: .capture, anchor: nil)
+        let initial = try await api.window(index, range: index.near(0))
+        precondition(initial.count == 256 && !initial.contains { $0.id == 1201 })
+        let items = try await api.items(GalleryPage(ids: [1201, 1202, 1203], filter: [:]))
+        let row = items.first { $0.id == 1201 }!
+        precondition(row.contentKey == nil)
+        let old = RemotePhoto(id: row.id, filename: row.filename, mediaType: row.mediaType, takenAtTs: row.takenAtTs,
+            fileSize: row.fileSize, mtimeMs: row.mtimeMs, hasLivePhoto: false, isFavorite: false, durationMs: nil,
+            locationName: nil, contentKey: nil, isMissing: true, libraryId: row.libraryId)
+        guard case .available(let fresh) = try await api.checkOriginal(old),
+              case .missing = try await api.checkOriginal(items.first { $0.id == 1202 }!),
+              case .unverified = try await api.checkOriginal(items.first { $0.id == 1203 }!)
+        else { preconditionFailure("single original status must not depend on loaded wall range") }
+        let rejected = try await api.verifyIdentity(old)
+        precondition(rejected == nil && fresh.identity != nil && fresh.id == 1201)
+        let dir = URL.temporaryDirectory.appending(path: "single-original-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let disk = OfflineFiles(directory: dir)
+        let link = AlbumLink(id: row.offlineSource, title: row.filename, count: 1, symbol: "photo")
+        try await disk.save(link, api: api, taskID: UUID(), single: row) { _ in }
+        let saved = try await disk.catalog(api.session.scope)
+        let verifiedFile = try await disk.validatedFile(fresh, session: api.session, motion: false)
+        precondition(saved.count == 1 && saved[1201]?.canRepresent(fresh) == true && verifiedFile != nil)
+        print("HTTP single original: off-window restoration, missing, unverified, single offline download and digest passed")
     }
 
     static func webHandoff(_ api: GalleryAPI) async throws {

@@ -8,9 +8,30 @@ const proofHeader = 'x-lumina-session-proof';
 const encode = new TextEncoder();
 let transient: string | null = null;
 let storageUnavailable = false;
+let cachedProofStorage: Storage | null = null;
+let cachedProofInitialized = false;
+let cachedProofValue: string | null = null;
 let proofVersion = 0;
 const proofListeners = new Set<() => void>();
 let storageListenerBound = false;
+
+function invalidateProofCache(): void {
+  cachedProofInitialized = false;
+  cachedProofStorage = null;
+  cachedProofValue = null;
+}
+
+function bindStorageListener(): void {
+  if (!storageListenerBound && typeof window !== 'undefined') {
+    storageListenerBound = true;
+    window.addEventListener('storage', (event: StorageEvent) => {
+      if (event.key === storageKey || event.key === null) {
+        invalidateProofCache();
+        bumpProofVersion();
+      }
+    });
+  }
+}
 
 function bumpProofVersion(): void {
   proofVersion += 1;
@@ -22,12 +43,7 @@ export function getSessionProofVersion(): number {
 }
 
 export function subscribeSessionProofVersion(listener: () => void): () => void {
-  if (!storageListenerBound && typeof window !== 'undefined') {
-    storageListenerBound = true;
-    window.addEventListener('storage', (event: StorageEvent) => {
-      if (event.key === storageKey || event.key === null) bumpProofVersion();
-    });
-  }
+  bindStorageListener();
   proofListeners.add(listener);
   return () => {
     proofListeners.delete(listener);
@@ -40,17 +56,35 @@ function privateApi(path: string): boolean {
 
 export function sessionProof(): string | null {
   if (storageUnavailable) return transient;
-  try { return localStorage.getItem(storageKey); } catch { return transient; }
+  bindStorageListener();
+  try {
+    const store = localStorage;
+    if (cachedProofInitialized && cachedProofStorage === store) return cachedProofValue;
+    const value = store.getItem(storageKey);
+    cachedProofStorage = store;
+    cachedProofInitialized = true;
+    cachedProofValue = value;
+    return value;
+  } catch {
+    return transient;
+  }
 }
 
 function saveProof(value: string | null): void {
   const previous = sessionProof();
   transient = value;
   try {
-    if (value) localStorage.setItem(storageKey, value);
-    else localStorage.removeItem(storageKey);
+    const store = localStorage;
+    if (value) store.setItem(storageKey, value);
+    else store.removeItem(storageKey);
     storageUnavailable = false;
-  } catch { storageUnavailable = true; }
+    cachedProofStorage = store;
+    cachedProofInitialized = true;
+    cachedProofValue = value;
+  } catch {
+    storageUnavailable = true;
+    invalidateProofCache();
+  }
   if (previous !== value) bumpProofVersion();
   if (value && typeof window !== 'undefined') window.dispatchEvent(new Event(proofUpdated));
 }
@@ -61,7 +95,10 @@ export function clearSessionProof(): void {
 
 export function watchSessionProof(onIssued: () => void, onOtherTab: () => void): () => void {
   const onStorage = (event: StorageEvent) => {
-    if (event.key === storageKey || event.key === null) onOtherTab();
+    if (event.key === storageKey || event.key === null) {
+      invalidateProofCache();
+      onOtherTab();
+    }
   };
   window.addEventListener(proofUpdated, onIssued);
   window.addEventListener('storage', onStorage);

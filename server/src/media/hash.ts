@@ -78,22 +78,31 @@ export async function withWritableWindowsFile<T>(
     st.ino !== 0n && st.ino === expected.ino && st.dev === expected.dev;
   const before = await fs.lstat(file, { bigint: true });
   if (!sameObject(before) || fileRevision(before) !== fileRevision(expected)) throw new Error('只读文件已变化');
-  await fs.chmod(file, Number(before.mode & 0o777n) | 0o200);
-  try {
-    const ready = await fs.lstat(file, { bigint: true });
-    if (!sameObject(ready) || ready.mtimeNs !== before.mtimeNs || ready.size !== before.size) throw new Error('只读文件已变化');
-    return await run(ready);
-  } finally {
-    let restored = false;
+  const restoreMode = async () => {
     for (const name of displaced ? [displaced, file] : [file]) {
       const current = await fs.lstat(name, { bigint: true }).catch(() => null);
       if (!current || !sameObject(current)) continue;
       await fs.chmod(name, Number(before.mode & 0o777n));
-      restored = true;
-      break;
+      return;
     }
-    if (!restored) throw new Error('文件已被替换，无法恢复只读属性');
+    throw new Error('文件已被替换，无法恢复只读属性');
+  };
+  await fs.chmod(file, Number(before.mode & 0o777n) | 0o200);
+  let result: T;
+  try {
+    const ready = await fs.lstat(file, { bigint: true });
+    if (!sameObject(ready) || ready.mtimeNs !== before.mtimeNs || ready.size !== before.size) throw new Error('只读文件已变化');
+    result = await run(ready);
+  } catch (error) {
+    try {
+      await restoreMode();
+    } catch (restoreError) {
+      throw new AggregateError([error, restoreError], '操作失败，且无法恢复只读属性');
+    }
+    throw error;
   }
+  await restoreMode();
+  return result;
 }
 
 // Windows requires a writable file handle for FlushFileBuffers.

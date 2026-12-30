@@ -34,13 +34,13 @@ try {
   assert.ok(restoreSampleSupported && syntheticOnly);
   const samples = [];
   const video = await readFile(join(scratch,'test.mov'));
-  async function sample(files, missing = false) {
+  async function sample(files, missingRole) {
     const parts = [];
     for (const [role,filename,body] of files) {
       const sha256 = createHash('sha256').update(body).digest('hex');
       parts.push({sha256,bytes:body.length,role,filename});
       await writeFile(join(primary,'objects',sha256),body);
-      if (!missing) await writeFile(join(backup,'objects',sha256),body);
+      if (role !== missingRole) await writeFile(join(backup,'objects',sha256),body);
     }
     const label = files[0][1];
     const {receiptId} = await call('items/commit',{filename:label,deviceId,resources:parts});
@@ -53,7 +53,19 @@ try {
   await sample([['photo','fixture.heic',await readFile(heic)]]);
   await sample([['video','fixture.mov',video]]);
   await sample([['live-photo','still.jpg',await readFile(join(scratch,'paired.jpg'))],['live-video','motion.mov',video]]);
-  await sample([['photo','missing.jpg',Buffer.from('primary without a copy')]],true);
+  await sample([['photo','missing.jpg',Buffer.from('primary without a copy')]],'photo');
+  const edited = [
+    ['photo','original.heic',await readFile(heic)],
+    ['adjusted-photo','edited.jpg',await readFile(join(scratch,'paired.jpg'))],
+    ['adjustment-data','edit.aae',Buffer.from('<plist><dict/></plist>')],
+    ['sidecar','edit.com.apple.photos.apple-adjustment-envelope.bin',Buffer.from([0,126,255,17,0,1])]
+  ];
+  await sample(edited);
+  await sample([...edited.slice(0,3),['sidecar','missing.bin',Buffer.from('only attachment missing')]],'sidecar');
+  await sample([edited[0],['adjusted-photo','unreadable.jpg',Buffer.from('not an image')],...edited.slice(2)]);
+  const attached = await call('verify',{resources:samples[4].parts});
+  assert.ok(attached.complete && attached.backupVerified && !attached.cleanupEligible);
+  assert.equal((await call('verify',{resources:samples[5].parts})).backupVerified,false);
   const before = await call('verify',{resources:samples[2].parts});
   assert.equal(before.cleanupEligible,false);
 
@@ -76,6 +88,7 @@ try {
   assert.equal(redirected,false);
   assert.deepEqual((await readdir(temporary)).filter(name => name.startsWith('LuminaSample-')),[]);
   assert.deepEqual(await call('verify',{resources:samples[2].parts}),before);
+  assert.deepEqual(await call('verify',{resources:samples[4].parts}),attached);
   console.log('PASS sample loopback: receiver status and cleanup eligibility unchanged, temporary samples removed');
 } finally {
   for (const srv of [redirect,server]) {

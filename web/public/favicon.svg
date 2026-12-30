@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="fBg" x1="8%" y1="4%" x2="92%" y2="96%">
+      <stop offset="0%" stop-color="#0a1628" />
+      <stop offset="52%" stop-color="#0f374f" />
+      <stop offset="100%" stop-color="#14636c" />
+    </linearGradient>
+    <radialGradient id="fGlow" cx="84%" cy="84%" r="68%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#14636c" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="fSky" x1="15%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#0e3854" />
+      <stop offset="55%" stop-color="#186f82" />
+      <stop offset="100%" stop-color="#fbbf24" />
+    </linearGradient>
+    <clipPath id="fClip">
+      <rect x="15" y="15" width="34" height="30" rx="5.5" />
+    </clipPath>
+  </defs>
+
+  <rect width="64" height="64" rx="15" fill="url(#fBg)" />
+  <rect width="64" height="64" rx="15" fill="url(#fGlow)" />
+
+  <!-- Crisp single high-contrast gallery frame optimized for 16-32px tabs -->
+  <rect x="11" y="11" width="42" height="42" rx="9" fill="#ffffff" />
+  <g clip-path="url(#fClip)">
+    <rect x="15" y="15" width="34" height="30" fill="url(#fSky)" />
+    <circle cx="39" cy="25" r="5.2" fill="#fef08a" />
+    <path d="M 13 46 L 26 30 L 35 39 L 41 33 L 52 46 Z" fill="#091a2a" />
+  </g>
+
+  <!-- Crisp 4-point Lumina light spark -->
+  <path
+    d="M 48.5 39.5 C 49.2 44.8, 50.8 46.4, 56 47 C 50.8 47.6, 49.2 49.2, 48.5 54.5 C 47.8 49.2, 46.2 47.6, 41 47 C 46.2 46.4, 47.8 44.8, 48.5 39.5 Z"
+    fill="#fbbf24"
+    stroke="#ffffff"
+    stroke-width="1.3"
+    stroke-linejoin="round"
+  />
+</svg>

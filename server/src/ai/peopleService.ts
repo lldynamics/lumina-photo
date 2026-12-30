@@ -1,3 +1,4 @@
+import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -22,7 +23,15 @@ export type AnalysisImageSource =
   | null;
 
 export type ResolveAnalysisImageSourceFn = (
-  row: { id: number; rootPath: string; rootIdentity: string | null; relPath: string; ext: string },
+  row: {
+    id: number;
+    rootPath: string;
+    rootIdentity: string | null;
+    relPath: string;
+    ext: string;
+    mediaType?: 'photo' | 'video';
+    durationMs?: number | null;
+  },
   preferThumb: boolean,
   allowSmFallbackWhenOffline?: boolean,
 ) => Promise<AnalysisImageSource>;
@@ -46,8 +55,8 @@ export function getPeople(
               MAX(m.taken_at) AS latest_taken_at,
               MAX(CASE WHEN mf.id = p.cover_face_id THEN 1 ELSE 0 END) AS cover_visible
        FROM people p
-       JOIN media_faces mf ON mf.person_id = p.id
-       JOIN media m ON m.id = mf.media_id AND m.deleted_at IS NULL
+       CROSS JOIN media_faces mf ON mf.person_id = p.id
+       CROSS JOIN media m ON m.id = mf.media_id AND m.deleted_at IS NULL
        WHERE 1 = 1 ${hiddenClause} ${personClause} ${scope.andSql}
        GROUP BY p.id
        ORDER BY CASE WHEN p.name IS NOT NULL AND TRIM(p.name) != '' THEN 0 ELSE 1 END ASC, media_count DESC, p.id ASC`,
@@ -61,7 +70,7 @@ export function getPeople(
     .prepare(
       `WITH ranked AS (
          SELECT mf.person_id, mf.id, ROW_NUMBER() OVER (PARTITION BY mf.person_id ORDER BY mf.confidence DESC, mf.id ASC) AS rn
-         FROM media_faces mf JOIN media m ON m.id = mf.media_id
+         FROM media_faces mf CROSS JOIN media m ON m.id = mf.media_id
          WHERE mf.person_id IN (SELECT value FROM json_each(?)) AND m.deleted_at IS NULL ${scope.andSql}
        )
        SELECT person_id, id FROM ranked WHERE rn <= 4 ORDER BY person_id ASC, rn ASC`,
@@ -333,7 +342,7 @@ export async function ensureFaceThumb(
   const row = db
     .prepare(
       `SELECT mf.id, mf.media_id, mf.box_x, mf.box_y, mf.box_w, mf.box_h,
-              m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext
+              m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext, m.media_type, m.duration_ms
        FROM media_faces mf JOIN media m ON m.id = mf.media_id JOIN libraries l ON l.id = m.library_id
        WHERE mf.id = ? AND m.deleted_at IS NULL`,
     )
@@ -356,6 +365,8 @@ export async function ensureFaceThumb(
         rootIdentity: row.root_identity == null ? null : String(row.root_identity),
         relPath: String(row.rel_path),
         ext: String(row.ext),
+        mediaType: row.media_type === 'video' ? 'video' : 'photo',
+        durationMs: row.duration_ms == null ? null : toNumber(row.duration_ms),
       },
       false,
       true,
@@ -368,7 +379,7 @@ export async function ensureFaceThumb(
         outPath,
       );
     } finally {
-      await source.cleanup().catch(() => {});
+      await source.cleanup().catch(() => debugFallback('peopleService.cleanUpSource'));
     }
     return outPath;
   })().finally(() => {

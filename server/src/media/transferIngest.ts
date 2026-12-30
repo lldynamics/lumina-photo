@@ -1,19 +1,21 @@
+import { debugFallback } from '../services/logger.js';
 import { createHash, randomUUID } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants, type BigIntStats } from 'node:fs';
+import { lstat, mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber, withTransaction } from '../db/connection.js';
 import { hasUnauthorizedLinkedMedia, recomputeOrganizedFlag } from '../db/queries.js';
 import { recordTransfer } from '../transferHistory.js';
 import { verifyMediaIdentity } from './dedup.js';
-import { getBlockingLockForFolder } from './folderPrivacy.js';
+import { getBlockingLockForFolder, getFolderPrivacyState, listFolderPrivacyRules } from './folderPrivacy.js';
 import { captureImportEntry, type ImportSource } from './importSource.js';
 import type { StagedMediaUnit } from './importer.js';
 import { fileIdentity } from './hash.js';
 
 export const TRANSFER_QUEUE = '.lumina-transfer';
 export const TRANSFER_REQUEST_NAME_RE = /^([a-f0-9]{64})-([a-f0-9-]{36})\.json$/;
+export const TRANSFER_PROOF_NAME_RE = /^proof-([a-f0-9-]{36})\.json$/;
 const hashFormat = /^[0-9a-f]{64}$/;
 const primary = new Set(['photo', 'video', 'live-photo']);
 // A phone receipt has one original, but may publish several independently
@@ -45,7 +47,7 @@ export interface IngestedUnit {
 export function watchIgnored(sourcePath: string, file: string): boolean {
   const relative = path.relative(sourcePath, file);
   if (relative === TRANSFER_QUEUE) return false;
-  if (path.dirname(relative) === TRANSFER_QUEUE) return !TRANSFER_REQUEST_NAME_RE.test(path.basename(file));
+  if (path.dirname(relative) === TRANSFER_QUEUE) return !TRANSFER_REQUEST_NAME_RE.test(path.basename(file)) && !TRANSFER_PROOF_NAME_RE.test(path.basename(file));
   return /(^|[/\\])\./.test(relative);
 }
 
@@ -63,6 +65,93 @@ function validRequest(name: string, req: Request): boolean {
     req.resources.filter(r => r.role === 'live-video').length === Number(req.resources.some(r => r.role === 'live-photo')) &&
     Array.isArray(req.exportedPaths) && req.exportedPaths.length === req.resources.length &&
     req.exportedPaths.every(x => typeof x === 'string' && x.split('/').every(y => y && !y.startsWith('.') && !y.includes('\\')));
+}
+
+// A fresh proof is only used to authorize automatic local space release.
+// It never reimports files, changes albums or treats receiver storage as the
+// gallery's current catalog. The device still separately checks its receipt
+// and both independent copies. Exact live still/motion is one media unit.
+function validProofGroup(value: unknown): value is Resource[] {
+  if (!Array.isArray(value) || (value.length !== 1 && value.length !== 2) ||
+      !value.every(r => r && typeof r.role === 'string' && typeof r.sha256 === 'string' && hashFormat.test(r.sha256) &&
+        Number.isSafeInteger(r.bytes) && r.bytes > 0 && r.bytes <= 16 * 1024 ** 3)) return false;
+  const roles = value.map(r => r.role).sort().join(',');
+  return ['photo','video','live-photo,live-video'].includes(roles);
+}
+
+export async function answerTransferProof(
+  db: DatabaseSync, source: ImportSource, watcherId: number, targetId: number,
+  targetFolder: string, name: string, stillAllowed: () => boolean,
+): Promise<boolean> {
+  const match = TRANSFER_PROOF_NAME_RE.exec(name);
+  if (!match || !stillAllowed()) return false;
+  const queue = await source.withDirectory('', dir => lstat(path.join(dir, TRANSFER_QUEUE), { bigint:true }));
+  if (!queue.isDirectory()) return false;
+  source.rememberDirectory(TRANSFER_QUEUE, queue);
+  let handled = false;
+  await source.withDirectory(TRANSFER_QUEUE, async dir => {
+    const file = path.join(dir,name);
+    const st = await lstat(file,{bigint:true});
+    if (!st.isFile() || st.nlink !== 1n || st.size > 256n * 1024n) return;
+    const pinned = await source.pin(file,st);
+    let bytes: Buffer;
+    try { bytes = await readFile(pinned.path); } finally { await pinned.close(); }
+    const req = JSON.parse(bytes.toString('utf8'));
+    if (req?.requestId === match[1] && (req.requestDigest !== undefined || (Number.isFinite(req.expiresAt) && req.expiresAt <= Date.now()))) {
+      handled = true;
+      return;
+    }
+    if (req?.requestId !== match[1] || !Number.isFinite(req.expiresAt) ||
+        req.expiresAt <= Date.now() || req.expiresAt > Date.now() + 120_000 ||
+        !Array.isArray(req.groups) || req.groups.length < 1 || req.groups.length > 50 ||
+        !req.groups.every(validProofGroup)) return;
+    const requestDigest = createHash('sha256').update(JSON.stringify(req)).digest('hex');
+    const expectedTarget = createHash('sha256').update(JSON.stringify([watcherId,targetId,targetFolder])).digest('hex');
+    const lookup = db.prepare(`SELECT DISTINCT m.id,m.library_id,m.folder_path,m.rel_path,m.indexed_file_revision,
+        m.live_photo_rel_path,lf.file_revision AS motion_revision,l.root_path,l.root_identity
+      FROM media m JOIN transfer_ingest_bindings b ON b.media_id=m.id
+      JOIN libraries l ON l.id=m.library_id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+      WHERE b.watcher_id=? AND m.library_id=? AND b.content_key=? AND m.full_hash=?
+        AND m.file_size=? AND m.media_type=? AND m.deleted_at IS NULL AND m.missing_since IS NULL
+        AND (CASE WHEN ? THEN m.live_photo_rel_path IS NOT NULL AND lf.motion_hash=? AND m.live_photo_size=?
+             ELSE m.live_photo_rel_path IS NULL END)`);
+    const current = (group: Resource[]) => {
+      const primary = group.find(r => r.role !== 'live-video')!;
+      const motion = group.find(r => r.role === 'live-video');
+      const key = primary.sha256 + (motion ? ':' + motion.sha256 : '');
+      return {key, rows:lookup.all(watcherId,targetId,key,primary.sha256,primary.bytes,
+        primary.role === 'video' ? 'video' : 'photo',Number(Boolean(motion)),motion?.sha256 ?? '',motion?.bytes ?? 0)
+        .filter(row => !getFolderPrivacyState(listFolderPrivacyRules(db),targetId,String(row.folder_path)).effectiveExcluded)};
+    };
+    const results: (Record<string, unknown> | null)[] = [];
+    for (const group of req.groups as Resource[][]) {
+      let verified: Record<string, unknown> | null = null;
+      if (req.targetLabel === expectedTarget && stillAllowed() && req.expiresAt > Date.now()) {
+        const {key,rows} = current(group);
+        for (const row of rows) {
+          if (!stillAllowed() || req.expiresAt <= Date.now()) break;
+          if (await verifyMediaIdentity(db,toNumber(row.id)) === key) { verified = row; break; }
+        }
+      }
+      results.push(verified);
+    }
+    if (req.expiresAt <= Date.now()) return;
+    const catalogVerified = results.map((row,index) => Boolean(row && stillAllowed() &&
+      current(req.groups[index]).rows.some(now => Object.keys(row).every(k => row[k] === now[k]))));
+    // Write only into the exact request inode we read. On receiver timeout or
+    // replacement, never recreate a request or alter a foreign file.
+    const fd = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const now = await fd.stat({bigint:true});
+      if (!now.isFile() || now.nlink !== 1n || now.dev !== st.dev || now.ino !== st.ino ||
+          now.ctimeNs !== st.ctimeNs || now.size !== st.size || req.expiresAt <= Date.now()) return;
+      await fd.truncate(0);
+      await fd.writeFile(JSON.stringify({requestId:req.requestId, requestDigest, catalogVerified}));
+      await fd.sync();
+      handled = true;
+    } finally { await fd.close(); }
+  });
+  return handled;
 }
 
 interface PendingRequest {
@@ -372,7 +461,7 @@ export async function completeTransferRequests(
         try {
           await writeFile(temp, JSON.stringify({ receiptId, requestId, ingestStatus }), { flag: 'wx', mode: 0o600 });
           await rename(temp, path.join(acks, name));
-        } finally { await unlink(temp).catch(() => {}); }
+        } finally { await unlink(temp).catch(() => debugFallback('transferIngest.removeTransferAcknowledgement')); }
         recordTransfer(db, {
           source: 'iphone', watcherId, receiptId, deviceId: req.deviceId, deviceName: req.deviceName || 'iPhone',
           status: ingestStatus === 'failed' ? 'failed' : 'success',

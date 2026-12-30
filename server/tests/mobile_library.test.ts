@@ -302,6 +302,7 @@ test('upgrading a populated mobile catalog keeps edits, playback positions, layo
     ALTER TABLE mobile_state DROP COLUMN source_revision;
     ALTER TABLE mobile_state DROP COLUMN content_key;
     ALTER TABLE media DROP COLUMN source_epoch;
+    PRAGMA user_version = 0;
     UPDATE media SET indexed_file_revision='original-' || id;
     UPDATE media SET live_photo_rel_path='motion.mov', live_photo_size=20 WHERE id=1;`);
   const photo = 'a'.repeat(64), motion = 'b'.repeat(64);

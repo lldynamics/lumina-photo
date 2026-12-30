@@ -1,180 +1,176 @@
 import Foundation
-
-// No photo library, account or network access. Only the final device removal is a spy.
-enum TransferError: Error {
-    case permission, wrongReceipt, ingestFailed, rejected(Int)
-    case unavailable, unsupported, inaccessibleAsset, changedAsset
-    case rateLimited, insufficientStorage, changedTarget, invalidServer
-}
-enum Authorization { case authorized, limited, denied }
-enum Access { case readWrite }
-@MainActor enum PHPhotoLibrary {
-    static var access = Authorization.authorized
-    static func authorizationStatus(for: Access) -> Authorization { access }
-}
-@MainActor final class UIApplication {
-    enum State { case active, background }
-    static let shared = UIApplication()
-    var applicationState = State.active
-    var isIdleTimerDisabled = false
-}
-enum CredentialStore {
-    static func loadEndpoint() -> String { "https://synthetic.invalid" }
-    static func loadToken() -> String { "test-device-credential" }
-}
-struct PHAsset {
-    enum Source { case typeUserLibrary, shared }
-    enum Media { case image, video }
-    enum Subtype { case photoLive }
-    enum Operation { case delete }
-    var mediaType = Media.image, sourceType = Source.typeUserLibrary
-    var isHidden = false, isFavorite = false, readable = true, exact = true, deletable = true
-    var burstIdentifier: String?
-    var creationDate: Date? = Date(timeIntervalSince1970: 10)
-    var modificationDate: Date? = Date(timeIntervalSince1970: 123)
-    var mediaSubtypes = Set<Subtype>()
-    var duration = 0.0
-    var parts: [AssetPart]
-    func canPerform(_ operation: Operation) -> Bool { deletable }
-}
-struct LocalPhoto {
-    let id: String, date: Date, modified: TimeInterval?, video: Bool, live: Bool, duration: Double, favorite: Bool
-}
-@MainActor enum SystemPhotoRemoval {
-    static var calls = [[String]]()
-    static var lastBatch = [LocalPhoto]()
-    static var cancel = false
-    static func delete(_ local: [LocalPhoto]) async throws {
-        precondition(!local.isEmpty)
-        if cancel { throw CancellationError() }
-        calls.append(local.map(\.id))
-        lastBatch = local
-    }
-}
-@MainActor final class NASClient {
-    static let deviceId = "test-device"
-    let base = URL(string: CredentialStore.loadEndpoint())!
-    let token = CredentialStore.loadToken()
-    var snapshot = ServerStatus(
-        ok: true, syntheticOnly: false, backupMounted: true, exportEnabled: true,
-        serverId: "server", targetId: "target",
-        verifyBatchSupported: true, precheckSupported: true, receiptBatchSupported: true
-    )
-    var ingestStatus = "imported"
-    var receiptStatusByID = [String: String]()
-    var missing: String?
-    var missingPrimaryHashes = Set<String>()
-    var missingBackupHashes = Set<String>()
-    var eligible = true, synthetic = false, offline = false, truncated = false
-    var onVerify: (() -> Void)?
-    var verified = 0
-    var precheckCalls = 0
-    var verifyBatchCalls = 0
-    var receiptBatchCalls = 0
-
-    func scope(for status: ServerStatus) -> TransferScope {
-        TransferScope(endpoint: base.absoluteString, serverId: status.serverId, targetId: status.targetId)
-    }
-    func fetchStatus() async throws -> ServerStatus { snapshot }
-    func fetchReceipt(_ id: String) async throws -> NASClient { self }
-
-    func fetchReceiptStatuses(_ ids: [String], supported: Bool) async throws -> [String: String] {
-        if offline { throw URLError(.networkConnectionLost) }
-        receiptBatchCalls += 1
-        var out = [String: String]()
-        for id in ids {
-            if let custom = receiptStatusByID[id] {
-                if !custom.isEmpty { out[id] = custom }
-            } else {
-                out[id] = ingestStatus
-            }
-        }
-        return out
-    }
-
-    func precheckBatch(_ groups: [[AssetPart]], supported: Bool) async throws -> [PrecheckVerdict]? {
-        guard supported else { return nil }
-        if offline { throw URLError(.networkConnectionLost) }
-        precheckCalls += 1
-        return groups.map { parts in
-            let items = parts.map { part in
-                let present = !missingPrimaryHashes.contains(part.sha256)
-                let backed = present && part.role != missing && !missingBackupHashes.contains(part.sha256)
-                return PrecheckVerdict.Item(sha256: part.sha256, role: part.role, present: present, backed: backed)
-            }
-            let complete = items.allSatisfy(\.present)
-            let backupPresent = complete && items.allSatisfy(\.backed)
-            return PrecheckVerdict(
-                items: items, complete: complete, backupPresent: backupPresent,
-                syntheticOnly: synthetic, cleanupRoleEligible: eligible && !synthetic
-            )
-        }
-    }
-
-    func verify(_ parts: [AssetPart]) async throws -> Verdict {
-        if offline { throw URLError(.networkConnectionLost) }
-        verified += 1
-        onVerify?()
-        let items: [Verdict.Item] = truncated ? [] : parts.map { part in
-            let present = !missingPrimaryHashes.contains(part.sha256)
-            let backed = present && part.role != missing && !missingBackupHashes.contains(part.sha256)
-            return Verdict.Item(sha256: part.sha256, role: part.role, present: present, backed: backed)
-        }
-        let complete = !items.isEmpty && items.allSatisfy(\.present)
-        let backupVerified = complete && items.allSatisfy(\.backed)
-        return Verdict(items: items, complete: complete, backupVerified: backupVerified,
-                       syntheticOnly: synthetic, cleanupEligible: eligible)
-    }
-
-    func verifyBatch(_ groups: [[AssetPart]], supported: Bool) async throws -> [Verdict] {
-        verifyBatchCalls += 1
-        var out = [Verdict]()
-        for group in groups {
-            out.append(try await verify(group))
-        }
-        return out
-    }
-}
-@MainActor final class UploadModel {
-    var keepScreenAwake = true
-    var running = false, preparingQueue = false, preflighting = false, restoreFailed = false
-    let store: TransferStore
-    var queueGeneration = UUID(), queueEndpoint = CredentialStore.loadEndpoint()
-    var results = [Receipt](), message = ""
-    var libraryQueue = [String: QueueState](), workers = [String: Bool]()
-    static var assets = [String: PHAsset]()
-    init(store: TransferStore) { self.store = store }
-    static func asset(_ id: String) throws -> PHAsset {
-        guard let asset = assets[id] else { throw TransferError.inaccessibleAsset }
-        return asset
-    }
-    static func fetchAssets(ids: [String]) -> [String: PHAsset] {
-        var out = [String: PHAsset]()
-        for id in ids { if let asset = assets[id] { out[id] = asset } }
-        return out
-    }
-    static func supportedResources(_ asset: PHAsset, requireExactCleanupPolicy: Bool) throws -> Bool {
-        guard requireExactCleanupPolicy && asset.exact else { throw TransferError.unsupported }
-        return true
-    }
-    struct Item { let part: AssetPart }
-    static func stage(_ asset: PHAsset, allowNetwork: Bool, requireExactCleanupPolicy: Bool, hashOnly: Bool)
-        async throws -> (dir: URL, cleanupAllowed: Bool, items: [Item]) {
-        precondition(!allowNetwork && requireExactCleanupPolicy && hashOnly)
-        guard asset.readable else { throw TransferError.unavailable }
-        let dir = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-        return (dir, asset.exact, asset.parts.map(Item.init))
-    }
-    func refreshLibrary(requestAccess: Bool) async { precondition(!requestAccess) }
-    func rebuildIndexes() {}
-}
+import SQLite3
+import Photos
 
 @main struct SpaceReleaseFixtures {
+    @MainActor private static func cursorScan(_ seed: CachedSyncRecord) async throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[1]).appending(path: "pages.sqlite")
+        let db = TransferStore(url: url), client = NASClient(), work = UploadModel(store: db)
+        let scope = client.scope(for: client.snapshot).key
+        let original = UploadModel.assets
+        defer { UploadModel.assets = original }
+        let empty = try db.releaseCursor(scope: scope)
+        try db.validateReleaseCursor(empty)
+        precondition(empty.total == 0)
+        var updates = [SpaceReleaseScanProgress]()
+        _ = try await work.scanSpaceRelease(client: client, filter: .init()) { updates.append($0) }
+        precondition(updates == [.connecting, .local(read: 0, checked: 0, total: 0, eligible: 0), .finishing])
+        updates.removeAll()
+        let ids = (0..<237).map { String(format: "test-%04d/L0/001", $0) }
+        var record = seed
+        record.receipt.fromLocalCache = false
+        record.receipt.remoteChecked = true
+        record.receipt.backupVerified = true
+        record.receipt.serverEligible = true
+        for (i, id) in ids.reversed().enumerated() {
+            record.receipt.id = id
+            try db.finish(id, endpoint: work.queueEndpoint, record: record)
+            UploadModel.assets[id] = PHAsset(creationDate: seed.receipt.createdAt, parts: seed.receipt.parts)
+            if i < 100 {
+                var foreign = record
+                foreign.receipt.scope = "other"
+                try db.finish(id, endpoint: work.queueEndpoint, record: foreign)
+            }
+        }
+        let exact = try db.releasePage(db.releaseCursor(scope: "other"))
+        precondition(exact.records.count == 100 && exact.cursor.total == 100)
+        try db.validateReleaseCursor(exact.cursor)
+        let first = try db.releaseCursor(scope: scope)
+        do { try db.validateReleaseCursor(first); preconditionFailure("accepted unfinished cursor") }
+        catch TransferStore.ReleaseReadError.changed {}
+        var current = first, found = [String]()
+        for expected in [100, 100, 37] {
+            let page = try db.releasePage(current)
+            precondition(page.records.count == expected && page.records.allSatisfy {
+                let receipt = $0.receipt
+                return receipt.scope == scope && receipt.fromLocalCache && receipt.remoteChecked == false &&
+                    !receipt.backupVerified && !receipt.serverEligible
+            })
+            found += page.records.map(\.receipt.id)
+            current = page.cursor
+        }
+        precondition(found == ids)
+        try db.validateReleaseCursor(current)
+        let scan = try await work.scanSpaceRelease(client: client, filter: .init()) { updates.append($0) }
+        precondition(updates == [
+            .connecting, .local(read: 0, checked: 0, total: 237, eligible: 0),
+            .local(read: 100, checked: 0, total: 237, eligible: 0),
+            .local(read: 100, checked: 100, total: 237, eligible: 100),
+            .local(read: 200, checked: 100, total: 237, eligible: 100),
+            .local(read: 200, checked: 200, total: 237, eligible: 200),
+            .local(read: 237, checked: 200, total: 237, eligible: 200),
+            .local(read: 237, checked: 237, total: 237, eligible: 237),
+            .precheck(done: 0, total: 237), .precheck(done: 237, total: 237),
+            .receipts(done: 0, total: 1), .receipts(done: 1, total: 1), .finishing
+        ])
+        print("PASS scan progress: empty library, three pages, prechecks, deduplicated receipt and final validation")
+        precondition(scan.scanned == ids.count && scan.candidates.map(\.id) == ids && scan.totalSkipped == 0)
+        precondition(!work.running && work.galleryChanges.isEmpty && client.verified == 0 && SystemPhotoRemoval.calls.isEmpty)
+        try db.validateReleaseCursor(current) // purely read-only, including NAS prechecks
+        for stop in [SpaceReleaseScanProgress.precheck(done: 237, total: 237), .receipts(done: 1, total: 1)] {
+            let requests = client.receiptBatchCalls
+            let cancelled = Task { @MainActor in
+                try await work.scanSpaceRelease(client: client, filter: .init()) { update in
+                    if update == stop { withUnsafeCurrentTask { $0?.cancel() } }
+                    precondition(update != .finishing)
+                }
+            }
+            do { _ = try await cancelled.value; preconditionFailure("cancelled NAS scan produced a review") }
+            catch is CancellationError {}
+            if case .precheck = stop { precondition(client.receiptBatchCalls == requests) }
+            precondition(!work.running && client.verified == 0 && SystemPhotoRemoval.calls.isEmpty)
+        }
+        print("PASS cancellation during prechecks and receipt lookup never produces a release list")
+        let other = TransferStore(url: url)
+        do { _ = try other.releasePage(first); preconditionFailure("foreign cursor accepted") }
+        catch TransferStore.ReleaseReadError.changed {}
+        let partial = try db.releasePage(first)
+        record.receipt.label = "rewritten"
+        try other.updateRecord(record)
+        do { _ = try db.releasePage(partial.cursor); preconditionFailure("missed external replacement") }
+        catch TransferStore.ReleaseReadError.changed {}
+        for mutation in [100, ids.count] {
+            do {
+                _ = try await work.scanSpaceRelease(client: client, filter: .init()) { update in
+                    if case let .local(read, checked, _, _) = update, read == checked, checked == mutation {
+                        try! db.updateRecord(record)
+                    }
+                }
+                preconditionFailure("scan published a stale page")
+            } catch TransferStore.ReleaseReadError.changed {}
+            precondition(!work.running && client.verified == 0 && SystemPhotoRemoval.calls.isEmpty)
+        }
+        try db.finish(ids[1], endpoint: work.queueEndpoint, record: record)
+        do { _ = try db.releasePage(db.releaseCursor(scope: scope)); preconditionFailure("wrong asset accepted") }
+        catch TransferStore.ReleaseReadError.invalid {}
+        var handle: OpaquePointer?
+        guard sqlite3_open(url.path, &handle) == SQLITE_OK else { throw QueueStorageError.unavailable }
+        defer { sqlite3_close(handle) }
+        guard sqlite3_exec(handle, "UPDATE records SET payload='broken' WHERE asset='test-0000/L0/001'", nil, nil, nil) == SQLITE_OK
+        else { throw QueueStorageError.unavailable }
+        do { _ = try await work.scanSpaceRelease(client: client, filter: .init()); preconditionFailure("damage ignored") }
+        catch TransferStore.ReleaseReadError.invalid {}
+        precondition(!work.running && work.galleryChanges.isEmpty && SystemPhotoRemoval.calls.isEmpty)
+        print("PASS release cursor: 0/100/237 rows, scoped order, read-only scan, foreign owner, mutations, damaged and mismatched rows")
+    }
+
+    @MainActor private static func listUpdates(_ scan: SpaceReleaseScanResult) async {
+        let state = SpaceReleaseSelection()
+        await state.load(scan)
+        func check() {
+            let selected = scan.candidates.filter { state.selected.contains($0.id) }
+            let totals = state.totals
+            precondition(totals.count == state.selected.count && totals.bytes == selected.reduce(0) { $0 + $1.bytes })
+            precondition(totals.photos == selected.filter { $0.mediaKind == .photo }.count)
+            precondition(totals.live == selected.filter { $0.mediaKind == .livePhoto }.count)
+            precondition(totals.videos == selected.filter { $0.mediaKind == .video }.count)
+            precondition(state.videoIDs == Set(scan.candidates.filter { $0.mediaKind == .video }.map(\.id)))
+        }
+        for order in [SpaceReleaseSort.oldestFirst, .newestFirst, .largestFirst] {
+            let prior = state.selected
+            await state.reorder(order)
+            let sorted = SpaceReleaseFilter(sort: order).sortCandidates(scan.candidates)
+            precondition(state.ordered == sorted && prior == state.selected)
+            for (i, item) in sorted.enumerated() {
+                precondition(state.index(of: item.id) == i)
+                state.toggle(item.id)
+                check()
+                precondition(state.ordered == sorted)
+            }
+        }
+        state.toggle("absent")
+        precondition(state.selected.isEmpty && state.index(of: "absent") == nil)
+        state.select(state.videoIDs.union(["absent"]))
+        check()
+        precondition(state.selected == state.videoIDs)
+        let cancelled = Task { await state.reorder(.oldestFirst) }
+        cancelled.cancel()
+        await cancelled.value
+        precondition(state.ordered == scan.candidates)
+        let stale = Task { await state.reorder(.newestFirst) }
+        await Task.yield()
+        state.refresh([])
+        await stale.value
+        precondition(state.ordered.isEmpty && state.selected.isEmpty && state.totals.count == 0)
+        print("PASS candidate sorting, preview index, per-tap counts and bytes, cancelled sort and superseding scan")
+    }
+
     @MainActor static func main() async throws {
         let store = TransferStore(url: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("queue.sqlite"))
         let work = UploadModel(store: store)
         let client = NASClient()
+        if CommandLine.arguments.contains("--alternate") {
+            client.base = URL(string: "https://synthetic-lan.local")!
+            precondition(client.base.absoluteString != work.queueEndpoint)
+        }
+        // A matching transport URL must never override a different receiver identity.
+        let other = NASClient()
+        other.canonicalEndpoint = "https://other-receiver.invalid"
+        do {
+            _ = try await work.scanSpaceRelease(client: other, filter: SpaceReleaseFilter())
+            preconditionFailure("Mismatched receiver accepted for space release")
+        } catch PhotoReleaseError.changed {}
+        print("PASS receiver identity guard and scan transport", client.base.absoluteString)
         let scope = client.scope(for: client.snapshot).key
 
         let photo = AssetPart(sha256: String(repeating: "a", count: 64), bytes: 13, role: "photo")
@@ -231,6 +227,18 @@ struct LocalPhoto {
         try save("wrong-manifest", [photo], changeReceipt: { $0.receiptId = "another" })
         try save("incomplete", [photo], changeReceipt: { $0.resourceCount = 2 })
         try save("backup-only", [photo], changeReceipt: { $0.cleanupAllowedByAsset = false })
+        let attached = [photo,
+                        AssetPart(sha256: String(repeating: "4", count: 64), bytes: 15, role: "adjusted-photo"),
+                        AssetPart(sha256: String(repeating: "5", count: 64), bytes: 7, role: "adjustment-data"),
+                        AssetPart(sha256: String(repeating: "6", count: 64), bytes: 16, role: "sidecar")]
+        try save("edit-attachment", attached, changeReceipt: { $0.cleanupAllowedByAsset = false })
+        // Even a stale or incorrectly approved receipt cannot make an edited asset eligible.
+        try save("edit-attachment-stale", attached, changeReceipt: {
+            $0.cleanupAllowedByAsset = true
+            $0.backupVerified = true
+            $0.serverEligible = true
+            $0.ingestStatus = "imported"
+        })
         try save("hidden", [photo], changeAsset: { $0.isHidden = true })
         try save("burst", [photo], changeAsset: { $0.burstIdentifier = "burst-1" })
         try save("shared", [photo], changeAsset: { $0.sourceType = .shared })
@@ -255,13 +263,19 @@ struct LocalPhoto {
 
         // 1. Test Stage 1 Scan: default filter (30d retention, keepFavorites=true, all media)
         let defaultFilter = SpaceReleaseFilter()
-        let scan1 = try await work.scanSpaceRelease(client: client, filter: defaultFilter)
+        var stages = [SpaceReleaseScanProgress]()
+        let scan1 = try await work.scanSpaceRelease(client: client, filter: defaultFilter) { stages.append($0) }
+        precondition(stages.contains(.local(read: 25, checked: 25, total: 25, eligible: 9)))
+        precondition(stages.contains(.precheck(done: 9, total: 9)) && stages.last == .finishing)
         precondition(scan1.precheckUsed && client.precheckCalls == 1 && client.verified == 0)
-        precondition(scan1.scanned == 23)
+        precondition(scan1.scanned == 25)
+        precondition(!scan1.candidates.contains { $0.id.hasPrefix("edit-attachment") })
         // Candidates: clip-big (150MB), clip-small (50MB), live (40B), first (13B), cloud-only (13B), hash-mismatch (13B)
         precondition(scan1.candidates.count == 6)
         precondition(scan1.candidates[0].id == "clip-big" && scan1.candidates[1].id == "clip-small")
-        let allCandidates = PhotoSpaceSummary(scan: scan1, selectedIDs: Set(scan1.candidates.map(\.id)))
+        let preview = SpaceReleaseSelection()
+        await preview.load(scan1)
+        let allCandidates = PhotoSpaceSummary(scan: scan1, totals: preview.totals)
         precondition(allCandidates.videoCount == 2 && allCandidates.liveCount == 1 && allCandidates.photoCount == 3)
         precondition(scan1.availableYears.contains(2022) && scan1.availableYears.contains(2023))
 
@@ -271,7 +285,7 @@ struct LocalPhoto {
         precondition(skipMap[.unknownDate] == 1)
         precondition(skipMap[.syntheticReceipt] == 1)
         precondition(skipMap[.incompleteOrLegacyReceipt] == 3) // wrong-manifest + incomplete + bad-sha
-        precondition(skipMap[.editedOrRaw] == 2) // backup-only + edited
+        precondition(skipMap[.editedOrRaw] == 4) // backup-only, edited, two attachment receipts
         precondition(skipMap[.hidden] == 1)
         precondition(skipMap[.burst] == 1)
         precondition(skipMap[.sharedOrReadOnly] == 1)
@@ -281,10 +295,20 @@ struct LocalPhoto {
         precondition(skipMap[.pendingIndependentBackup] == 1)
         precondition(skipMap[.ingestPendingOrFailed] == 1)
         print("PASS Stage-1 scan: photos + Live + videos, zero byte hashing, and all 14 Stage-1 skip buckets")
+        try await cursorScan(scan1.candidates.first { $0.id == "first" }!.record)
+        await listUpdates(scan1)
 
         // 2. Test media/size/year/favorite filters & legacy NAS precheck fallback
         let largeVideoScan = try await work.scanSpaceRelease(client: client, filter: .largeVideosPreset(minBytes: .mb100))
         precondition(largeVideoScan.candidates.map(\.id) == ["clip-big"])
+        let racing = SpaceReleaseSelection()
+        await racing.load(scan1)
+        let replacement = Task { await racing.load(largeVideoScan) }
+        await Task.yield()
+        await racing.reorder(.oldestFirst)
+        await replacement.value
+        precondition(racing.ordered.map(\.id) == ["clip-big"] && racing.selected == ["clip-big"])
+        precondition(racing.index(of: "clip-big") == 0 && racing.totals.bytes == 150_000_000)
         let favIncludedScan = try await work.scanSpaceRelease(
             client: client,
             filter: SpaceReleaseFilter(retention: .unlimited, keepFavorites: false, media: .photos, minBytes: .any, year: nil, sort: .oldestFirst)
@@ -294,7 +318,7 @@ struct LocalPhoto {
         precondition(favIncludedScan.candidates.contains(where: { $0.id == "undated" }))
         precondition(favIncludedScan.candidates.allSatisfy { $0.mediaKind != .video })
 
-        var choices = SpaceReleaseSelection()
+        let choices = SpaceReleaseSelection()
         choices.refresh(scan1.candidates)
         precondition(choices.selected.count == 6)
         choices.toggle("first")
@@ -303,16 +327,17 @@ struct LocalPhoto {
         precondition(choices.selected.isEmpty)
         choices.refresh(largeVideoScan.candidates)
         precondition(choices.selected.isEmpty)
-        choices.select(["clip-big", "first"], in: largeVideoScan.candidates)
+        choices.select(["clip-big", "first"])
         precondition(choices.selected == ["clip-big"])
         choices.refresh(favIncludedScan.candidates)
         precondition(choices.selected.contains("fav-photo") && !choices.selected.contains("first"))
         choices.refresh(scan1.candidates)
         precondition(choices.selected == Set(scan1.candidates.map(\.id)).subtracting(["first"]))
-        choices.select([], in: largeVideoScan.candidates)
+        choices.refresh(largeVideoScan.candidates)
+        choices.select([])
         choices.refresh(scan1.candidates)
         precondition(!choices.selected.contains("first") && !choices.selected.contains("clip-big"))
-        choices.select(["clip-small"], in: scan1.candidates)
+        choices.select(["clip-small"])
         choices.refresh(scan1.candidates.reversed())
         let onlySelected = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: choices.selected)
         precondition(onlySelected.allPassed && onlySelected.passed.map(\.id) == ["clip-small"])
@@ -323,7 +348,9 @@ struct LocalPhoto {
 
         // Legacy NAS receiver (no precheckSupported)
         client.snapshot.precheckSupported = false
-        let legacyScan = try await work.scanSpaceRelease(client: client, filter: defaultFilter)
+        stages.removeAll()
+        let legacyScan = try await work.scanSpaceRelease(client: client, filter: defaultFilter) { stages.append($0) }
+        precondition(stages.suffix(2) == [.local(read: 25, checked: 25, total: 25, eligible: 9), .finishing])
         precondition(!legacyScan.precheckUsed)
         precondition(legacyScan.candidates.contains(where: { $0.id == "pending-backup" })) // deferred to Stage 2
         client.snapshot.precheckSupported = true
@@ -361,15 +388,51 @@ struct LocalPhoto {
 
         // 5. Test Stage-2 verification: 100% pass, partial pass (iCloud + hash mismatch), early pause & resume
         let cleanSelection: Set<String> = ["first", "live", "clip-small", "clip-big"]
-        let fullPass = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: cleanSelection)
+        var samples = [SpaceReleaseVerifyProgress]()
+        let fullPass = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: cleanSelection,
+            progress: { samples.append($0) })
         precondition(fullPass.allPassed && !fullPass.stoppedEarly && fullPass.passed.count == 4 && fullPass.videoCount == 2 && fullPass.liveCount == 1 && fullPass.photoCount == 1)
+        let start = samples[0].startedAt
+        precondition(samples[0].estimate(at: start + .seconds(10)) == nil)
+        let firstBatch = samples.first { $0.done == 1 }!
+        precondition(firstBatch.verifiedThisRun == 150_000_000 && firstBatch.remainingBytes == 50_000_053)
+        precondition(firstBatch.estimate(at: start + .milliseconds(500)) == nil)
+        let estimate = firstBatch.estimate(at: start + .seconds(10))
+        precondition(estimate?.bytesPerSecond == 15_000_000 && estimate?.seconds == 4)
+        precondition(samples.last?.remainingBytes == 0 && samples.last?.estimate(at: start + .seconds(20)) == nil)
+        var stopRequested = false
+        client.onVerify = { stopRequested = true }
+        let stopped = try await work.verifySpaceRelease(
+            client: client, scan: scan1, selectedIDs: ["first"], shouldPause: { (stopRequested, false) }
+        )
+        client.onVerify = nil
+        precondition(stopped.stoppedEarly && !stopped.allPassed && stopped.passed.count == 1)
+        precondition(stopped.remainingIDs.isEmpty && SystemPhotoRemoval.calls.isEmpty)
+        print("PASS byte-weighted speed and ETA, no estimate before sampling or after completion, late stop blocks auto-commit")
 
         // Partial pass with cloud-only and hash-mismatch selected
         let mixedSelection = Set(scan1.candidates.map(\.id))
-        let partial = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: mixedSelection)
+        samples.removeAll()
+        let partial = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: mixedSelection,
+            progress: { samples.append($0) })
         precondition(!partial.allPassed && partial.passed.count == 4 && partial.skippedCount == 2)
+        precondition(samples.last?.verifiedThisRun == fullPass.passedBytes && samples.last?.remainingBytes == 0)
         let stage2Skips = Dictionary(uniqueKeysWithValues: partial.skippedBuckets.map { ($0.reason, $0.count) })
         precondition(stage2Skips[.iCloudOnly] == 1 && stage2Skips[.hashMismatch] == 1)
+
+        UploadModel.assets["first"]?.readFailed = true
+        let broken = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: ["first"])
+        precondition(!broken.allPassed && broken.skippedBuckets.first?.reason == .localReadFailed)
+        UploadModel.assets["first"]?.readFailed = false
+
+        let probe = NASClient()
+        let rows = scan1.candidates.prefix(2).map { $0.record.receipt }
+        probe.receiptStatusByID[rows[0].receiptId!] = "pending"
+        let refreshed = try await UploadModel.refreshReceiptWindow(rows, client: probe, status: probe.snapshot)
+        precondition(probe.receiptBatchCalls == 1 && probe.verifyBatchCalls == 1)
+        precondition(refreshed[0].ingestStatus == "pending" && !refreshed[0].serverEligible)
+        precondition(refreshed[1].ingestStatus == "imported" && refreshed[1].serverEligible)
+        print("PASS batch receipt refresh uses fresh ingest states and local read errors remain distinct")
 
         // Mid-verification pause after first slice (clip-big), then resume remaining
         var slicesSeen = 0
@@ -384,19 +447,29 @@ struct LocalPhoto {
         do {
             _ = try await work.verifySpaceRelease(
                 client: client, scan: scan1, selectedIDs: cleanSelection.subtracting(["clip-big"]),
-                priorPassed: paused.passed, priorSkipped: paused.skippedBuckets,
-                priorRemainingIDs: paused.remainingIDs
+                resuming: paused
             )
             print("FAIL resume accepted a previously verified item outside the current selection")
             exit(1)
         } catch PhotoReleaseError.changed {}
-        print("PASS paused verification refuses stale results after deselection")
+        do {
+            _ = try await work.verifySpaceRelease(client: client, scan: legacyScan, selectedIDs: cleanSelection, resuming: paused)
+            preconditionFailure("must not resume a different review of the same queue")
+        } catch PhotoReleaseError.changed {}
+        do {
+            _ = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: cleanSelection.union(["unknown"]))
+            preconditionFailure("must not silently shrink a selection")
+        } catch PhotoReleaseError.changed {}
+        print("PASS paused verification refuses a different review, missing IDs and deselection")
+        samples.removeAll()
         let resumed = try await work.verifySpaceRelease(
             client: client, scan: scan1, selectedIDs: cleanSelection,
-            priorPassed: paused.passed, priorSkipped: paused.skippedBuckets,
-            priorRemainingIDs: paused.remainingIDs
+            resuming: paused, progress: { samples.append($0) }
         )
         precondition(resumed.allPassed && resumed.passed.count == 4 && resumed.remainingIDs.isEmpty)
+        precondition(samples[0].done == 1 && samples[0].verifiedThisRun == 0 && samples[0].remainingBytes == 50_000_053)
+        precondition(samples[0].estimate(at: samples[0].startedAt + .seconds(120)) == nil)
+        precondition(samples.last?.verifiedThisRun == 50_000_053 && samples.last?.remainingBytes == 0)
 
         // Resume after a skipped item in slice 1 must NOT re-hash or double-count skipped items
         // Force clip-big (slice 1 solo) to fail locally as iCloud-only, pause before slice 2, then resume
@@ -410,11 +483,18 @@ struct LocalPhoto {
             }
         )
         precondition(pausedWithSkip.stoppedEarly && pausedWithSkip.passed.isEmpty && pausedWithSkip.skippedCount == 1 && pausedWithSkip.remainingIDs == ["first"])
+        do {
+            _ = try await work.verifySpaceRelease(
+                client: client, scan: scan1, selectedIDs: ["clip-big", "clip-small"],
+                resuming: pausedWithSkip
+            )
+            print("FAIL resume accepted a replacement for an unverified item after a skip")
+            exit(1)
+        } catch PhotoReleaseError.changed {}
         var lastResumeProgress: SpaceReleaseVerifyProgress?
         let resumedWithSkip = try await work.verifySpaceRelease(
             client: client, scan: scan1, selectedIDs: ["clip-big", "first"],
-            priorPassed: pausedWithSkip.passed, priorSkipped: pausedWithSkip.skippedBuckets,
-            priorRemainingIDs: pausedWithSkip.remainingIDs,
+            resuming: pausedWithSkip,
             progress: { lastResumeProgress = $0 }
         )
         precondition(!resumedWithSkip.stoppedEarly && !resumedWithSkip.allPassed)
@@ -463,12 +543,29 @@ struct LocalPhoto {
         UploadModel.assets["clip-big"]?.modificationDate = Date(timeIntervalSince1970: 123)
         precondition(SystemPhotoRemoval.calls.isEmpty)
 
+        // Simulate a slow first verification request, without a ten-minute test sleep.
+        let started = ContinuousClock.now
+        var clock = started
+        let batchesBeforeExpiry = client.verifyBatchCalls
+        client.onVerify = { clock = started + .seconds(600) }
+        do {
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass, now: { clock })
+            preconditionFailure("must include the first verification request in the proof lifetime")
+        } catch PhotoReleaseError.expired {}
+        client.onVerify = nil
+        precondition(client.verifyBatchCalls == batchesBeforeExpiry + 1)
+        precondition(SystemPhotoRemoval.calls.isEmpty)
+        print("PASS first verification request counts toward the 600-second proof limit and fails fast before later batches")
+
         // A mounted but changed backup must invalidate an already reviewed batch.
         client.missingBackupHashes.insert(photo.sha256)
+        var confirmation = [SpaceReleaseCommitProgress]()
         do {
-            _ = try await work.commitSpaceRelease(client: client, result: fullPass)
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass) { confirmation.append($0) }
             throw TransferError.wrongReceipt
         } catch PhotoReleaseError.changed {}
+        precondition(confirmation == [.checkingTarget, .verifying(batch: 1, batches: 2, done: 0, total: 4),
+                                      .verifying(batch: 2, batches: 2, done: 1, total: 4)])
         client.missingBackupHashes.removeAll()
         client.receiptStatusByID[key] = "failed"
         do {
@@ -478,15 +575,48 @@ struct LocalPhoto {
         client.receiptStatusByID.removeValue(forKey: key)
         precondition(SystemPhotoRemoval.calls.isEmpty)
 
-        // Commit exact passed set (photo + live + 2 videos)
+        UploadModel.assets["first"]?.isFavorite = true
+        confirmation.removeAll()
+        do {
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass) { confirmation.append($0) }
+            preconditionFailure("favorite added during review was not protected")
+        } catch PhotoReleaseError.changed {}
+        UploadModel.assets["first"]?.isFavorite = false
+        precondition(confirmation.last == .checkingOriginals(count: 4) && SystemPhotoRemoval.calls.isEmpty)
         work.results = fullPass.passed.map { $0.record.receipt }
-        let committedPlan = try await work.commitSpaceRelease(client: client, result: fullPass)
+        SystemPhotoRemoval.cancel = true
+        confirmation.removeAll()
+        do {
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass) { confirmation.append($0) }
+            preconditionFailure("system cancellation was ignored")
+        } catch is CancellationError {}
+        SystemPhotoRemoval.cancel = false
+        precondition(confirmation.last == .systemConfirmation(count: 4) && !work.running)
+        precondition(SystemPhotoRemoval.calls.isEmpty && work.results.count == 4)
+        print("PASS newly protected favorite and system cancellation preserve originals and receipts")
+
+        // Commit exact passed set (photo + live + 2 videos)
+        confirmation.removeAll()
+        let committedPlan = try await work.commitSpaceRelease(client: client, result: fullPass) { confirmation.append($0) }
+        precondition(confirmation == [
+            .checkingTarget, .verifying(batch: 1, batches: 2, done: 0, total: 4),
+            .verifying(batch: 2, batches: 2, done: 1, total: 4), .checkingOriginals(count: 4),
+            .systemConfirmation(count: 4), .refreshing
+        ])
+        print("PASS final progress: two actual batches, changed backup stops before confirmation, exact removal set")
         precondition(committedPlan.items.count == 4 && committedPlan.videoCount == 2 && committedPlan.liveCount == 1 && committedPlan.photoCount == 1)
         precondition(SystemPhotoRemoval.calls.count == 1 && Set(SystemPhotoRemoval.calls[0]) == cleanSelection)
         precondition(SystemPhotoRemoval.lastBatch.filter(\.video).count == 2)
         precondition(SystemPhotoRemoval.lastBatch.filter(\.live).count == 1)
         precondition(work.results.isEmpty && work.message.contains("1 张照片、1 张实况、2 段视频"))
-        print("PASS commitSpaceRelease safety guards and multi-media deletion (photos + Live + videos)")
+        for id in cleanSelection {
+            let remaining = try store.cached(id, scope: scope)
+            precondition(remaining == nil)
+        }
+        let remainingCount = try store.count(scope: scope)
+        precondition(work.cachedCount == remainingCount)
+        precondition(work.galleryChanges.reloadReceipts)
+        print("PASS commitSpaceRelease safety guards, SQLite record cleanup, and multi-media deletion (photos + Live + videos)")
 
         try save("receipt-screen", [photo], changeReceipt: {
             $0.serverEligible = true; $0.backupVerified = true; $0.ingestStatus = "imported"
@@ -520,7 +650,8 @@ struct LocalPhoto {
         precondition(emptyPreview.skipped == 5)
         precondition(!emptyPreview.moved && emptyPreview.actualStatus == "未移除原件" && emptyPreview.title == "暂无可释放的原件")
 
-        let scanPreview = PhotoSpaceSummary(scan: scan1, selectedIDs: ["clip-big"])
+        preview.select(["clip-big"])
+        let scanPreview = PhotoSpaceSummary(scan: scan1, totals: preview.totals)
         precondition(scanPreview.count == 1 && scanPreview.totalMatchedCount == 6 && scanPreview.title.contains("1 段视频"))
         precondition(scanPreview.detail.contains("已选 1 / 6"))
         print("PASS PhotoSpaceSummary photo/live/video breakdown, selection counts, and states")

@@ -105,6 +105,15 @@ export const MapView: React.FC<{
     };
   }, [activeFilter]);
 
+  const fitInitialView = React.useEffectEvent((res: LocationsSummaryResponse) => {
+    if (!hasAutoFittedRef.current && res.points.length > 0) {
+      hasAutoFittedRef.current = true;
+      const fitted = computeFitView(res.points, viewportSize.width, viewportSize.height);
+      setCenter({ lat: fitted.centerLat, lng: fitted.centerLng });
+      setZoom(fitted.zoom);
+    }
+  });
+
   useEffect(() => { setTileErrorCount(0); }, [basemap, customTileUrl]);
 
   useEffect(() => {
@@ -115,26 +124,20 @@ export const MapView: React.FC<{
       .then((res) => {
         if (ctrl.signal.aborted) return;
         setData(res);
-        if (!hasAutoFittedRef.current && res.points.length > 0) {
-          hasAutoFittedRef.current = true;
-          const fitted = computeFitView(res.points, viewportSize.width, viewportSize.height);
-          setCenter({ lat: fitted.centerLat, lng: fitted.centerLng });
-          setZoom(fitted.zoom);
-        }
+        fitInitialView(res);
       })
       .catch(() => { if (!ctrl.signal.aborted) setLoadError(true); })
       .finally(() => { if (!ctrl.signal.aborted) setLoading(false); });
     return () => ctrl.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadToken, retry]);
 
   useEffect(() => {
     if (!activeFilter && data) onTotalCountChange?.(data.totalWithLocation);
   }, [activeFilter, data, onTotalCountChange]);
 
+  const clearMapSelection = React.useEffectEvent(() => onClearSelection?.());
   useEffect(() => {
-    onClearSelection?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    clearMapSelection();
   }, [activeFilter]);
 
   const [viewportClusters, setViewportClusters] = useState<{ points: GpsPointCluster[]; totalInView: number; cellDeg: number } | null>(null);
@@ -171,7 +174,7 @@ export const MapView: React.FC<{
     };
   }, [data, reloadToken, retry, viewportBounds.minLat, viewportBounds.maxLat, viewportBounds.minLng, viewportBounds.maxLng, zoom]);
 
-  const activePoints = viewportClusters?.points ?? data?.points ?? [];
+  const activePoints = useMemo(() => viewportClusters?.points ?? data?.points ?? [], [viewportClusters, data]);
   const maxPointCount = useMemo(
     () => (activePoints.length > 0 ? Math.max(...activePoints.map((p) => p.count)) : 1),
     [activePoints],

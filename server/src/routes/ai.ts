@@ -78,46 +78,46 @@ export function registerAiRoutes(
     }
   }
 
-  app.get('/api/ai/status', async (req) => redactStatus(req, ai.getStatus(getAllowedLibraryIds(req))));
+  app.get('/api/ai/status', { config: { minRole: 'viewer' } }, async (req) => redactStatus(req, ai.getStatus(getAllowedLibraryIds(req))));
 
   app.patch<{ Body: { hfMirror?: 'official' | 'mirror'; ocrScope?: 'screenshots' | 'all' } }>(
     '/api/ai/settings',
-    async (req, reply) => {
+    { config: { minRole: 'admin' } }, async (req, reply) => {
       if (!requireGlobalAdmin(req, reply, '仅管理员可修改 AI 设置')) return;
       return ai.updateSettings(req.body ?? {});
     },
   );
 
-  app.post('/api/ai/models/clip/download', async (req, reply) => {
+  app.post('/api/ai/models/clip/download', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可下载或管理本地 AI 模型')) return;
     return await ai.downloadClipModel(null);
   });
 
-  app.post('/api/ai/models/clip/download/cancel', async (req, reply) => {
+  app.post('/api/ai/models/clip/download/cancel', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可取消模型下载')) return;
     return ai.cancelClipDownload();
   });
 
-  app.delete('/api/ai/models/clip/cache', async (req, reply) => {
+  app.delete('/api/ai/models/clip/cache', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可清理本地 AI 模型缓存')) return;
     return await ai.clearClipModelCache(null);
   });
 
-  app.post<{ Body: { task?: string; reindex?: boolean } }>('/api/ai/start', async (req, reply) => {
+  app.post<{ Body: { task?: string; reindex?: boolean } }>('/api/ai/start', { config: { minRole: 'admin' } }, async (req, reply) => {
     const task = req.body?.task ?? 'all';
     if (!isValidTaskTarget(task)) return reply.code(400).send({ error: '无效的 AI 任务类型' });
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可启动或重置全库 AI 索引任务')) return;
     return await ai.startTask(task, { reindex: req.body?.reindex === true, allowedLibraryIds: null });
   });
 
-  app.post<{ Body: { task?: string } }>('/api/ai/stop', async (req, reply) => {
+  app.post<{ Body: { task?: string } }>('/api/ai/stop', { config: { minRole: 'admin' } }, async (req, reply) => {
     const task = req.body?.task ?? 'all';
     if (!isValidTaskTarget(task)) return reply.code(400).send({ error: '无效的 AI 任务类型' });
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可停止全库 AI 索引任务')) return;
     return await ai.stopTask(task, null);
   });
 
-  app.get('/api/ai/events', async (req, reply) => {
+  app.get('/api/ai/events', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const allowed = getAllowedLibraryIds(req);
     const initial = ai.getStatus(allowed);
     let unsubscribe = () => {};
@@ -140,7 +140,7 @@ export function registerAiRoutes(
     });
   });
 
-  app.get<{ Querystring: VectorQuery & { q?: string } }>('/api/ai/search', async (req, reply) => {
+  app.get<{ Querystring: VectorQuery & { q?: string } }>('/api/ai/search', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const q = String(req.query.q ?? '').trim();
     const folder = parseSearchFolder(req.query);
     if (folder === null) return reply.code(400).send({ error: '请提供有效的相册目录范围' });
@@ -160,7 +160,7 @@ export function registerAiRoutes(
     });
   });
 
-  app.get<{ Params: { id: string }; Querystring: VectorQuery }>('/api/ai/similar-visual/:id', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: VectorQuery }>('/api/ai/similar-visual/:id', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const mediaId = requirePositiveId(req.params.id, reply, '无效的媒体 ID');
     if (!mediaId) return;
     const folder = parseSearchFolder(req.query);
@@ -178,13 +178,13 @@ export function registerAiRoutes(
     });
   });
 
-  app.get<{ Querystring: { includeHidden?: string } }>('/api/people', async (req) => ({
+  app.get<{ Querystring: { includeHidden?: string } }>('/api/people', { config: { minRole: 'viewer' } }, async (req) => ({
     people: ai.getPeople(isTruthyQueryFlag(req.query.includeHidden), getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
   }));
 
   app.patch<{ Params: { id: string }; Body: { name?: string | null; coverFaceId?: number; isHidden?: boolean } }>(
     '/api/people/:id',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const personId = requirePositiveId(req.params.id, reply, '无效的人物 ID');
       if (!personId) return;
       const updated = ai.updatePerson(personId, req.body ?? {}, getAllowedLibraryIds(req), getUnlockedFolderKeys(req));
@@ -192,7 +192,7 @@ export function registerAiRoutes(
     },
   );
 
-  app.get<{Params:{id:string};Querystring:{after?:string}}>('/api/people/:id/faces', async (req,reply) => {
+  app.get<{Params:{id:string};Querystring:{after?:string}}>('/api/people/:id/faces', { config: { minRole: 'viewer' } }, async (req,reply) => {
     const person = requirePositiveId(req.params.id,reply,'无效的人物 ID');
     if (!person) return;
     const after = Number(req.query.after ?? 0);
@@ -201,7 +201,7 @@ export function registerAiRoutes(
   });
 
   app.post<{Params:{id:string};Body:{faceIds?:number[];targetPersonId?:number;newPersonName?:string}}>(
-    '/api/people/:id/move', async (req,reply) => {
+    '/api/people/:id/move', { config: { minRole: 'member' } }, async (req,reply) => {
       const person = requirePositiveId(req.params.id,reply,'无效的人物 ID');
       if (!person) return;
       const {faceIds,targetPersonId,newPersonName} = req.body ?? {};
@@ -215,7 +215,7 @@ export function registerAiRoutes(
     },
   );
 
-  app.post<{ Body: { sourcePersonIds?: number[]; targetPersonId?: number } }>('/api/people/merge', async (req, reply) => {
+  app.post<{ Body: { sourcePersonIds?: number[]; targetPersonId?: number } }>('/api/people/merge', { config: { minRole: 'member' } }, async (req, reply) => {
     const targetPersonId = requirePositiveId(req.body?.targetPersonId, reply, '请提供有效的源人物与目标人物 ID');
     if (!targetPersonId) return;
     const sourcePersonIds = parsePositiveIdArray(req.body?.sourcePersonIds);
@@ -226,7 +226,7 @@ export function registerAiRoutes(
     return { ok: true, people: ai.getPeople(true, allowed, unlocked) };
   });
 
-  app.post<{ Body: { threshold?: number } }>('/api/people/recluster', async (req, reply) => {
+  app.post<{ Body: { threshold?: number } }>('/api/people/recluster', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅管理员可执行全库人物重新聚类')) return;
     const threshold = typeof req.body?.threshold === 'number' ? req.body.threshold : undefined;
     const result = await ai.reclusterUnnamedFaces(threshold);
@@ -234,7 +234,7 @@ export function registerAiRoutes(
     return { ...result, people: ai.getPeople(false, null, readCurrentUnlocks(req)) };
   });
 
-  app.get<{ Params: { faceId: string } }>('/api/faces/:faceId/thumb', async (req, reply) => {
+  app.get<{ Params: { faceId: string } }>('/api/faces/:faceId/thumb', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const faceId = requirePositiveId(req.params.faceId, reply, '无效的人脸 ID');
     if (!faceId) return;
     try {
@@ -255,7 +255,7 @@ export function registerAiRoutes(
 
   app.post<{ Params: { faceId: string }; Body: { personId?: number | null; newPersonName?: string } }>(
     '/api/faces/:faceId/reassign',
-    async (req, reply) => {
+    { config: { minRole: 'member' } }, async (req, reply) => {
       const faceId = requirePositiveId(req.params.faceId, reply, '无效的人脸 ID');
       if (!faceId) return;
       const allowed = getAllowedLibraryIds(req);

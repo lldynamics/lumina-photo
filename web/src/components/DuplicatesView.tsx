@@ -38,22 +38,22 @@ const DupGroupItemsGrid: React.FC<{
 }> = ({ items, keepLabel, showDimensions = false, readOnly, trashing, onOpenLightbox, onTrash }) => (
   <div className="grid grid-cols-2 @min-[29rem]:grid-cols-3 @min-[38rem]:grid-cols-4 @min-[58rem]:grid-cols-6 gap-3">
     {items.map((item, idx) => (
-      <div key={item.id} className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-50 dark:bg-zinc-800/40">
+      <div key={item.id} className="group rounded-xl border border-[var(--lumina-border)] overflow-hidden bg-[var(--lumina-surface-muted)]/60">
         <button type="button" aria-label={'预览 ' + item.filename} onClick={() => onOpenLightbox(item, items)} className="block w-full aspect-square bg-zinc-200 dark:bg-zinc-800 cursor-pointer relative overflow-hidden">
-          <img src={mediaThumbSmUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} className="w-full h-full object-cover" />
-          {idx === 0 && <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px]">{keepLabel}</span>}
+          <img src={mediaThumbSmUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300" />
+          {idx === 0 && <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-emerald-600/90 backdrop-blur-xs text-white text-[10px] font-medium">{keepLabel}</span>}
         </button>
         <div className="p-2 space-y-1">
           <div className="text-[11px] font-medium truncate">{item.filename}</div>
           {showDimensions && <div className="text-[10px] text-zinc-500 tabular-nums">{item.width}×{item.height} · {formatBytes(item.fileSize)}</div>}
-          <div className="text-[10px] text-blue-600 dark:text-blue-400 truncate font-mono" title={`[${item.libraryName}] ${item.relPath}`}>
+          <div className="text-[10px] text-[var(--lumina-accent-text)] truncate font-mono" title={`[${item.libraryName}] ${item.relPath}`}>
             [{item.libraryName}] {item.relPath}
           </div>
           {!showDimensions && <div className="text-[10px] text-zinc-400 truncate">{formatCaptureDate(item)}</div>}
           {!readOnly && (
             <button
               type="button" disabled={trashing} onClick={() => onTrash([item.id])}
-              className="w-full mt-1 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 disabled:opacity-50 flex items-center justify-center gap-1"
+              className="w-full mt-1 min-h-9 sm:min-h-7 py-1 rounded-lg text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 dark:hover:bg-rose-900/60 disabled:opacity-50 flex items-center justify-center gap-1 transition-colors"
             >
               <Trash2 className="w-3 h-3" />移入回收站
             </button>
@@ -134,13 +134,12 @@ export const DuplicatesView: React.FC<{
       })
       .finally(() => { if (!ctrl.signal.aborted) setLoading(false); });
     return () => { ctrl.abort(); onExportIds(null); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, maxDistance, reloadToken, retry]);
+  }, [tab, maxDistance, reloadToken, retry, onExportIds, onTotalCountChange]);
 
   const totalReclaimable = exactGroups.reduce((acc, g) => acc + g.fileSize * (g.count - 1), 0);
 
   return (
-    <div className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-4">
+    <div data-scroll-container="true" className="@container flex-1 overflow-y-auto p-4 sm:p-6 pb-8 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedControl
           size="sm"
@@ -161,8 +160,8 @@ export const DuplicatesView: React.FC<{
                 key={opt.val} type="button" onClick={() => setMaxDistance(opt.val)}
                 className={`px-2.5 py-1 rounded-lg border transition-colors ${
                   maxDistance === opt.val
-                    ? 'bg-blue-50 border-blue-300 text-blue-700 dark:bg-blue-500/20 dark:border-blue-500/40 dark:text-blue-300 font-medium'
-                    : 'border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    ? 'bg-[var(--lumina-accent-soft)] border-[var(--lumina-accent-border)] text-[var(--lumina-accent-text)] font-medium'
+                    : 'border-[var(--lumina-border)] text-zinc-500 hover:bg-[var(--lumina-surface-muted)]'
                 }`}
               >
                 {opt.label}
@@ -174,17 +173,17 @@ export const DuplicatesView: React.FC<{
 
       {loadError ? (
         <div role="alert" className="p-4 text-sm">
-          {loadError} <button className="text-blue-600" onClick={() => setRetry((v) => v + 1)}>重试</button>
+          {loadError} <button className="text-[var(--lumina-accent-text)] hover:underline" onClick={() => setRetry((v) => v + 1)}>重试</button>
         </div>
       ) : tab === 'exact' ? (
         <>
-          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
             <div>
               <div className="text-sm font-semibold">精确哈希重复检查 · 发现 {exactGroups.length} 组完全相同文件</div>
               <div className="text-xs text-zinc-500 mt-0.5">预计可清理重复占用空间 {formatBytes(totalReclaimable)}（先移入软件回收站，安全可撤销）</div>
             </div>
             {exactGroups.length > 0 && !readOnly && (
-              <button type="button" disabled={trashing} onClick={() => setPreview((v) => !v)} className="px-3.5 py-2 rounded-xl text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 flex items-center gap-1.5">
+              <button type="button" disabled={trashing} onClick={() => setPreview((v) => !v)} className="px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--lumina-accent)] text-white hover:bg-[var(--lumina-accent-hover)] shadow-xs transition-colors disabled:opacity-50 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />{preview ? '收起清理预览' : '预览批量清理'}
               </button>
             )}
@@ -219,12 +218,12 @@ export const DuplicatesView: React.FC<{
           ) : (
             <div className="space-y-4">
               {exactGroups.map((g) => (
-                <div key={g.fullHash || g.quickHash || g.items[0]?.id} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3">
+                <div key={g.fullHash || g.quickHash || g.items[0]?.id} className="rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] p-4 space-y-3 shadow-2xs">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-medium">{g.count} 份完全一致的文件 · 单份 {formatBytes(g.fileSize)}</span>
                     <div className="flex items-center gap-3">
                       {onCompareItems && g.items.length >= 2 && (
-                        <button type="button" onClick={() => onCompareItems(g.items.slice(0, 4))} className="text-blue-600 hover:underline font-medium flex items-center gap-1">
+                        <button type="button" onClick={() => onCompareItems(g.items.slice(0, 4))} className="text-[var(--lumina-accent-text)] hover:underline font-medium flex items-center gap-1">
                           <Columns2 className="w-3.5 h-3.5" />并排对比
                         </button>
                       )}
@@ -244,7 +243,7 @@ export const DuplicatesView: React.FC<{
         </>
       ) : (
         <>
-          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
             <div>
               <div className="text-sm font-semibold">相似连拍与接近照片 · 发现 {similarGroups.length} 组视觉相似照片</div>
               <div className="text-xs text-zinc-500 mt-0.5">
@@ -264,12 +263,12 @@ export const DuplicatesView: React.FC<{
           ) : (
             <div className="space-y-4">
               {similarGroups.map((g) => (
-                <div key={g.groupId} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3">
+                <div key={g.groupId} className="rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] p-4 space-y-3 shadow-2xs">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-medium">{g.count} 张视觉相似照片 · 差异度 {g.maxDistance} / 64 bit</span>
                     <div className="flex items-center gap-2">
                       {onCompareItems && (
-                        <button type="button" onClick={() => onCompareItems(g.items.slice(0, 4))} className="px-3 py-1.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 font-medium flex items-center gap-1.5 shadow-2xs">
+                        <button type="button" onClick={() => onCompareItems(g.items.slice(0, 4))} className="px-3 py-1.5 rounded-xl bg-[var(--lumina-accent)] text-white hover:bg-[var(--lumina-accent-hover)] font-medium flex items-center gap-1.5 shadow-xs transition-colors">
                           <Columns2 className="w-3.5 h-3.5" />并排放大对比挑图
                         </button>
                       )}

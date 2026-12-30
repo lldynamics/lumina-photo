@@ -80,8 +80,8 @@ export async function watchScope(db: DatabaseSync, cfg: AppConfig, libraryId: nu
   const realRoot = await fsPromises.realpath(rootPath);
   const elsewhere = db.prepare(`SELECT 1 FROM media WHERE library_id=? AND indexed_file_key=?
     AND rel_path<>? AND deleted_at IS NULL LIMIT 1`);
-  const sameContent = db.prepare(`SELECT rel_path FROM media WHERE quick_hash=? AND file_size=?
-    AND library_id=? AND rel_path<>? AND deleted_at IS NULL LIMIT 33`);
+  const sameContent = db.prepare(`SELECT rel_path FROM media WHERE deleted_at IS NULL AND quick_hash IS NOT NULL
+    AND quick_hash=? AND file_size=? AND +library_id=? AND rel_path<>? LIMIT 33`);
   const existing = db.prepare('SELECT indexed_file_key FROM media WHERE library_id=? AND rel_path=?');
   let scope: WatchScope | undefined;
   for (const file of paths) {

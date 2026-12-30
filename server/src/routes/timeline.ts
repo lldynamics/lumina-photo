@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import { chooseCompressionEncoding } from '../app.js';
 import { clearMonthlySummaries, editPageVersion, validMediaVersions, visibleMediaVersions } from '../db/timelineQueries.js';
 import { compareDuplicateCandidates } from '../duplicateOrder.js';
 import { wallWindow } from '../db/wallWindow.js';
@@ -165,7 +168,9 @@ export function registerTimelineRoutes(
   const adminDupGate = { running: false, completedAt: 0 };
   const adminSimGate = { running: false, completedAt: 0 };
   const skeletonEpoch = crypto.randomUUID();
-  const skeletonCache = new Map<string, Buffer>();
+  const skeletonCache = new Map<string, { raw: Buffer; br?: Buffer; gzip?: Buffer }>();
+  const brotliAsync = promisify(zlib.brotliCompress);
+  const gzipAsync = promisify(zlib.gzip);
   const reader = new SkeletonReader(db);
   let cacheIdle: NodeJS.Timeout | undefined;
   function releaseCaches() {
@@ -219,7 +224,7 @@ export function registerTimelineRoutes(
   }
 
   app.get<{ Querystring: TimelineQuery & { order?: string; first?: string; last?: string; anchor?: string; revision?: string } }>(
-    '/api/timeline/wall', async (req, reply) => {
+    '/api/timeline/wall', { config: { minRole: 'viewer' } }, async (req, reply) => {
       const { filter, lock } = scopedFilter(req);
       if (lock) return sendLockedFolderReply(reply, lock);
       reply.header('Cache-Control', 'private, no-store');
@@ -245,7 +250,7 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: TimelineQuery & { firstBucket?: string; lastBucket?: string; groupBy?: string; picking?: string } }>(
     '/api/timeline/selection',
-    async (req, reply) => {
+    { config: { minRole: 'viewer' } }, async (req, reply) => {
       const { filter, lock } = scopedFilter(req);
       if (lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
       const { firstBucket, lastBucket, groupBy } = req.query;
@@ -268,7 +273,7 @@ export function registerTimelineRoutes(
     },
   );
 
-  app.get<{ Querystring: TimelineQuery }>('/api/timeline/buckets', async (req) => {
+  app.get<{ Querystring: TimelineQuery }>('/api/timeline/buckets', { config: { minRole: 'viewer' } }, async (req) => {
     const { filter, lock } = scopedFilter(req);
     if (lock) {
       return { totalCount: 0, buckets: [], locked: true, lockedBy: { libraryId: lock.libraryId, folderPath: lock.folderPath } };
@@ -276,7 +281,7 @@ export function registerTimelineRoutes(
     return getTimelineBuckets(db, filter);
   });
 
-  app.get<{ Querystring: TimelineQuery & { maxItems?: string; groupBy?: string } }>('/api/timeline/skeleton', async (req, reply) => {
+  app.get<{ Querystring: TimelineQuery & { maxItems?: string; groupBy?: string } }>('/api/timeline/skeleton', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const pending = scanner?.pendingTimelineCommit;
     if (pending) {
       await pending;
@@ -330,7 +335,8 @@ export function registerTimelineRoutes(
       return reply.code(304).header('ETag', etag).send();
     }
 
-    let payloadBuf = skeletonCache.get(etag);
+    let cacheEntry = skeletonCache.get(etag);
+    let payloadBuf = cacheEntry?.raw;
     // A scan may commit between dispatch and delivery. Retry once off-thread,
     // then read synchronously to guarantee progress even during continuous writes.
     for (let attempt = 0; !payloadBuf && attempt < 2; attempt++) {
@@ -346,7 +352,8 @@ export function registerTimelineRoutes(
       }
       if (scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
       etag = latest;
-      payloadBuf = skeletonCache.get(etag);
+      cacheEntry = skeletonCache.get(etag);
+      payloadBuf = cacheEntry?.raw;
     }
     if (!payloadBuf) {
       const skeleton = getTimelineSkeleton(db, filter, maxItems, rawGroupBy);
@@ -354,13 +361,42 @@ export function registerTimelineRoutes(
       payloadBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     }
     if (sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+    const entry = cacheEntry?.raw === payloadBuf ? cacheEntry : { raw: payloadBuf };
     skeletonCache.delete(etag);
     if (skeletonCache.size >= MAX_SKELETON_CACHE) {
       const oldest = skeletonCache.keys().next().value;
       if (oldest) skeletonCache.delete(oldest);
     }
-    skeletonCache.set(etag, payloadBuf);
+    skeletonCache.set(etag, entry);
     touchCaches();
+
+    const encoding = payloadBuf.byteLength >= 1024 ? chooseCompressionEncoding(req.headers['accept-encoding']) : null;
+    if (encoding) {
+      let encoded = entry[encoding];
+      if (!encoded) {
+        try {
+          const compressed =
+            encoding === 'br'
+              ? await brotliAsync(payloadBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+              : await gzipAsync(payloadBuf, { level: 6 });
+          if (compressed.byteLength < payloadBuf.byteLength) {
+            encoded = compressed;
+            entry[encoding] = compressed;
+          }
+        } catch {
+          encoded = undefined;
+        }
+      }
+      if (encoded) {
+        return reply
+          .code(200)
+          .header('Vary', 'Accept-Encoding')
+          .header('Content-Encoding', encoding)
+          .header('ETag', `W/${etag}`)
+          .type('application/octet-stream')
+          .send(encoded);
+      }
+    }
 
     return reply.code(200).header('ETag', etag).type('application/octet-stream').send(payloadBuf);
   });
@@ -369,7 +405,7 @@ export function registerTimelineRoutes(
   // Stateless local-draft check. Only accept IDs and source revisions,
   // never an account's decisions, progress, preferred item or search string.
   app.post<{ Body: { ids: number[]; versions: Record<string, string>; selectionRevision?: number } }>(
-    '/api/timeline/check-items', { bodyLimit: 512 * 1024 }, async (req, reply) => {
+    '/api/timeline/check-items', { config: { minRole: 'member' }, bodyLimit: 512 * 1024 }, async (req, reply) => {
       reply.header('Cache-Control', 'private, no-store');
       const { ids, versions, selectionRevision: since } = req.body ?? {};
       if (!validMediaVersions(ids, versions, 4096) || (since !== undefined && (!Number.isSafeInteger(since) || since < 0)) ||
@@ -381,7 +417,7 @@ export function registerTimelineRoutes(
     },
   );
 
-  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string; editCheck?: string; selectionRevision?: string } }>('/api/timeline/items', async (req, reply) => {
+  app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string; editCheck?: string; selectionRevision?: string } }>('/api/timeline/items', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const { filter, lock } = scopedFilter(req);
     reply.header('Cache-Control', 'private, no-cache');
     if (lock) return sendLockedFolderReply(reply, lock);
@@ -431,7 +467,7 @@ export function registerTimelineRoutes(
     return { items: req.query.searchTags === '1' ? withSearchTags(db, items) : items };
   });
 
-  app.get<{ Params: { bucket: string }; Querystring: TimelineQuery }>('/api/timeline/bucket/:bucket', async (req, reply) => {
+  app.get<{ Params: { bucket: string }; Querystring: TimelineQuery }>('/api/timeline/bucket/:bucket', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const { filter, lock } = scopedFilter(req);
     if (lock) return sendLockedFolderReply(reply, lock);
 
@@ -459,7 +495,7 @@ export function registerTimelineRoutes(
     });
   });
 
-  app.get<{ Querystring: { limit?: string } }>('/api/timeline/duplicates', (req, reply) =>
+  app.get<{ Querystring: { limit?: string } }>('/api/timeline/duplicates', { config: { minRole: 'viewer' } }, (req, reply) =>
     withScanGate(isGlobalAdmin(req) ? adminDupGate : dupGate, 5000, '重复照片检查正在运行或刚刚完成，请稍后重试', req, reply, async () => {
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
       const ctrl = new AbortController();
@@ -479,7 +515,7 @@ export function registerTimelineRoutes(
     }),
   );
 
-  app.get<{ Querystring: { maxDistance?: string; limit?: string } }>('/api/timeline/similar', (req, reply) =>
+  app.get<{ Querystring: { maxDistance?: string; limit?: string } }>('/api/timeline/similar', { config: { minRole: 'viewer' } }, (req, reply) =>
     withScanGate(isGlobalAdmin(req) ? adminSimGate : simGate, 3000, '相似照片分析正在运行或刚刚完成，请稍后重试', req, reply, async () => {
       const maxDistance = Math.min(13, Math.max(1, Number(req.query.maxDistance) || 8));
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(req.query.limit) || 50)));
@@ -514,12 +550,12 @@ export function registerTimelineRoutes(
     }),
   );
 
-  app.get<{ Querystring: Pick<TimelineQuery, 'allPhotosView'> }>('/api/timeline/memories', async (req) =>
+  app.get<{ Querystring: Pick<TimelineQuery, 'allPhotosView'> }>('/api/timeline/memories', { config: { minRole: 'viewer' } }, async (req) =>
     getOnThisDayMemoriesWithFallback(db, new Date(), getAllowedLibraryIds(req), isTruthyQueryFlag(req.query.allPhotosView)));
-  app.get('/api/timeline/locations', async (req) => getLocationsSummary(db, getAllowedLibraryIds(req)));
+  app.get('/api/timeline/locations', { config: { minRole: 'viewer' } }, async (req) => getLocationsSummary(db, getAllowedLibraryIds(req)));
   app.get<{ Querystring: { minLat?: string; maxLat?: string; minLng?: string; maxLng?: string; zoom?: string } }>(
     '/api/timeline/locations/clusters',
-    async (req, reply) => {
+    { config: { minRole: 'viewer' } }, async (req, reply) => {
       const minLat = Number(req.query.minLat);
       const maxLat = Number(req.query.maxLat);
       const minLng = Number(req.query.minLng);
@@ -541,7 +577,7 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: { type?: string; minMb?: string; screenshots?: string; rawOnly?: string; limit?: string; skipRetained?: string } }>(
     '/api/timeline/storage',
-    async (req, reply) => {
+    { config: { minRole: 'viewer' } }, async (req, reply) => {
       const q = req.query;
       const minMb = q.minMb ? Number(q.minMb) : 0;
       const limit = q.limit ? Number(q.limit) : 100;
@@ -566,7 +602,7 @@ export function registerTimelineRoutes(
     },
   );
 
-  app.post<{Body?: {planId?:string}}>('/api/timeline/storage/clean-retained', async (req, reply) => {
+  app.post<{Body?: {planId?:string}}>('/api/timeline/storage/clean-retained', { config: { minRole: 'admin' } }, async (req, reply) => {
     if (!requireGlobalAdmin(req, reply, '仅全局管理员可清理移动与旋转留底文件')) return;
     if (!scanner) return reply.code(503).send({ error: '扫描服务未就绪' });
     const planId = req.body?.planId;

@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Check, Copy, Link2, Lock, Share2, ShieldCheck, Trash2 } from 'lucide-react';
 import { useAsyncAction, useCopyText } from '../hooks/useAsync';
 import { api } from '../lib/api';
+import { MIN_SHARE_PASSCODE, newSharePasscodeError } from '../../../shared/sharePasscode';
 import { svgToDataUrl } from '../lib/format';
 import { getUserPermissions } from '../lib/permissions';
 import {
@@ -39,15 +40,21 @@ export const ShareModal: React.FC<{
   const [publicOrigin, setPublicOrigin] = useState<string | null>(null);
 
   const act = useAsyncAction('生成分享链接失败');
+  const { clearError } = act;
   const { copiedKey, copy } = useCopyText();
 
   const { isGlobalAdmin } = getUserPermissions(authStatus);
+  const requestRef = React.useRef<AbortController | null>(null);
   const loadExisting = useCallback(async () => {
+    requestRef.current?.abort();
+    const request = new AbortController();
+    requestRef.current = request;
     setListing('loading');
     const [sharesRes, netRes] = await Promise.all([
-      api.getShares().catch(() => null),
-      isGlobalAdmin ? api.getNetworkInfo().catch(() => null) : null,
+      api.getShares(request.signal).catch(() => null),
+      isGlobalAdmin ? api.getNetworkInfo(request.signal).catch(() => null) : null,
     ]);
+    if (request.signal.aborted) return;
     setListing(sharesRes ? 'ready' : 'failed');
     setShares(sharesRes?.shares ?? []);
     setLanBaseUrl(netRes?.lanAddresses[0]?.url ?? netRes?.localUrl ?? null);
@@ -57,11 +64,12 @@ export const ShareModal: React.FC<{
   useEffect(() => {
     if (!open) return;
     setCreatedShare(null); setPasscode(''); setAllowDownload(true); setStripExif(true);
-    setLanBaseUrl(null); setPublicOrigin(null); act.clearError();
+    setLanBaseUrl(null); setPublicOrigin(null); clearError();
     setTitle(target?.defaultTitle ?? '精选照片分享');
+    setShares([]);
     void loadExisting();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, target, loadExisting]);
+    return () => { requestRef.current?.abort(); };
+  }, [clearError, open, target, loadExisting, authStatus?.currentUser?.id]);
 
   if (!open) return null;
 
@@ -70,11 +78,23 @@ export const ShareModal: React.FC<{
   const shareBaseUrl = baseFor(createdShare ?? shares[0]);
   const fullShareUrl = (share: ShareItem) => `${baseFor(share)}${share.sharePath}`;
 
+  // A write can finish after its modal has closed. Suppress both its result
+  // and its error in the next view without cancelling a submitted mutation.
+  const runAction = (action: (signal: AbortSignal) => Promise<void>, fallback?: string) => {
+    const signal = requestRef.current?.signal;
+    if (!signal || signal.aborted) return;
+    void act.run(async () => {
+      try { await action(signal); }
+      catch (error) { if (!signal.aborted) throw error; }
+    }, fallback);
+  };
+
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!target) return;
-    void act.run(async () => {
-      if (passcode.trim() && Array.from(passcode.trim()).length < 4) throw new Error('分享口令至少需要 4 个字符');
+    runAction(async signal => {
+      const error = newSharePasscodeError(passcode);
+      if (error) throw new Error(error);
       const res = await api.createShare({
         title: title.trim() || '我的共享相册',
         shareType: target.shareType,
@@ -86,6 +106,7 @@ export const ShareModal: React.FC<{
         allowDownload, stripExif,
         expiresInHours: expiresInHours === 'never' ? null : Number(expiresInHours),
       });
+      if (signal.aborted) return;
       setPasscode('');
       setCreatedShare(res.share);
       await loadExisting();
@@ -155,7 +176,7 @@ export const ShareModal: React.FC<{
             </Field>
             <div className="grid grid-cols-2 gap-3">
               <Field label="访问口令（可选）">
-                <input value={passcode} onChange={(e) => setPasscode(e.target.value)} type="password" autoComplete="new-password" placeholder="至少 4 个字符，留空则免密访问" className={`${INPUT_CLS} focus:border-indigo-500`} />
+                <input value={passcode} onChange={(e) => setPasscode(e.target.value)} type="password" autoComplete="new-password" placeholder={`至少 ${MIN_SHARE_PASSCODE} 个字符，留空则免密访问`} className={`${INPUT_CLS} focus:border-indigo-500`} />
               </Field>
               <Field label="有效期">
                 <select value={expiresInHours} onChange={(e) => setExpiresInHours(e.target.value)} className={INPUT_CLS}>
@@ -183,7 +204,7 @@ export const ShareModal: React.FC<{
         ) : null}
 
         {listing === 'loading' && <p role="status" className="text-sm">正在读取分享链接…</p>}
-        {listing === 'failed' && <p className="text-sm" role="alert">分享链接读取失败。<button type="button" className="underline" onClick={() => void loadExisting()}>重试</button></p>}
+        {listing === 'failed' && <p className="text-sm" role="alert">分享链接读取失败。<button type="button" disabled={act.busy} className="underline" onClick={() => void loadExisting()}>重试</button></p>}
         {embedded && listing === 'ready' && !shares.length && <p className="text-sm">暂无分享链接。请在照片墙选中照片，点击「分享」创建链接。</p>}
         {shares.length > 0 && (
           <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
@@ -206,9 +227,12 @@ export const ShareModal: React.FC<{
                     <button
                       type="button" aria-label={`撤销「${s.title}」的分享`} title="撤销分享" disabled={act.busy}
                       onClick={async () => {
+                        const view = requestRef.current;
                         if (!await ask(`确定撤销分享「${s.title}」？原有链接和二维码将立即失效。`)) return;
-                        void act.run(async () => {
+                        if (view?.signal.aborted) return;
+                        runAction(async signal => {
                           await api.deleteShare(s.id);
+                          if (signal.aborted) return;
                           setCreatedShare((current) => current?.id === s.id ? null : current);
                           setShares((current) => current.filter((share) => share.id !== s.id));
                         }, '撤销分享失败');

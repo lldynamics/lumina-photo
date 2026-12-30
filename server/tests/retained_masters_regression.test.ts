@@ -176,7 +176,7 @@ test('empty trash binds the displayed set and deletion batch, including a same-I
   assert.equal(result.statusCode, 200, result.body);
   assert.equal(result.json().purgedCount, 2);
   assert.equal((await confirm(current.planId)).statusCode, 409);
-  assert.deepEqual((await fs.readdir(path.join(root, 'fake-trash'))).sort(), ['a.jpg', 'b.jpg']);
+  assert.deepEqual((await fs.readdir(path.join(root, 'fake-trash'))).sort(), ['.lumina-trash-info', 'a.jpg', 'b.jpg']);
 });
 
 test('undo restores only the rows changed by one trash operation and refuses a later deletion of the same id', async t => {

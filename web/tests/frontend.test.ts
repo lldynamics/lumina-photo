@@ -12,10 +12,12 @@ import {
   formatBytes,
   formatDuration,
   formatMonthLabel,
+  mediaHlsUrl,
   mediaLiveBundleUrl,
   mediaLiveVideoUrl,
   mediaOriginalUrl,
   mediaVideoUrl,
+  supportsNativeHls,
   svgToDataUrl,
 } from '../src/lib/format.ts';
 import {
@@ -37,6 +39,8 @@ import {
 import { getUserPermissions } from '../src/lib/permissions.ts';
 import {
   normalizeUserPreferences,
+  resolveTheme,
+  resolveThemeColor,
   resolveThemeIsDark,
   validateTileUrlTemplate,
 } from '../src/lib/preferences.ts';
@@ -172,6 +176,15 @@ describe('Frontend Core Utilities', () => {
       '/api/media/42/video?transcode=1&start=12.5&access=2',
     );
     assert.equal(
+      mediaHlsUrl(42, '720'),
+      '/api/media/42/hls/index.m3u8?quality=720&access=2',
+    );
+    assert.equal(
+      supportsNativeHls({ canPlayType: (t) => (t === 'application/vnd.apple.mpegurl' ? 'maybe' : '') }),
+      true,
+    );
+    assert.equal(supportsNativeHls({ canPlayType: () => '' }), false);
+    assert.equal(
       mediaOriginalUrl(42, true, 'tok_abc', 1700000123456),
       '/api/public/shares/tok_abc/media/42/original?download=1',
     );
@@ -298,16 +311,27 @@ describe('Frontend Core Utilities', () => {
     assert.equal(resolveThemeIsDark('system', true), true);
     assert.equal(resolveThemeIsDark('system', false), false);
     assert.equal(resolveThemeIsDark('dark', false), true);
+    assert.equal(resolveThemeIsDark('oled', false), true);
     assert.equal(resolveThemeIsDark('light', true), false);
+    assert.equal(resolveThemeIsDark('paper', true), false);
+    assert.equal(resolveTheme('paper', true), 'paper');
+    assert.equal(resolveTheme('oled', false), 'oled');
+    assert.equal(resolveTheme('system', true), 'dark');
+    assert.equal(resolveThemeColor('oled'), '#000000');
+    assert.equal(resolveThemeColor('paper'), '#faf8f4');
 
     const normalized = normalizeUserPreferences({
-      themeMode: 'dark',
+      themeMode: 'oled',
+      tileStyle: 'sharp',
+      ambientLightbox: false,
       mapBasemap: 'custom',
       mapCustomTileUrl: 'javascript:bad/{z}/{x}/{y}',
       slideshowIntervalSec: 8,
       showFaceBoxesDefault: true,
     });
-    assert.equal(normalized.themeMode, 'dark');
+    assert.equal(normalized.themeMode, 'oled');
+    assert.equal(normalized.tileStyle, 'sharp');
+    assert.equal(normalized.ambientLightbox, false);
     assert.equal(normalized.mapBasemap, 'offline');
     assert.equal(normalized.slideshowIntervalSec, 8);
     assert.equal(normalized.showFaceBoxesDefault, true);
@@ -419,6 +443,21 @@ it('uses the proof issued during setup for the first gallery request', async t =
   } finally {
     await galleryFetch('/api/auth/logout', { method: 'POST' });
   }
+});
+
+it('keeps the session proof for a failed logout retry, clearing it only after success', async t => {
+  const proof = '8e'.repeat(32);
+  const sent: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (url === '/api/auth/login') return new Response('{}', { headers: { 'x-lumina-session-proof': proof } });
+    sent.push(new Headers(options.headers).get('x-lumina-session-proof'));
+    return new Response('{}', { status: sent.length === 1 ? 503 : 200 });
+  });
+  await galleryFetch('/api/auth/login', { method: 'POST' });
+  await galleryFetch('/api/auth/logout', { method: 'POST' });
+  await galleryFetch('/api/auth/logout', { method: 'POST' });
+  await galleryFetch('/api/auth/status', {});
+  assert.deepEqual(sent, [proof, proof, null]);
 });
 
 it('keeps the browser proof out of media URLs and private API redirects', async t => {

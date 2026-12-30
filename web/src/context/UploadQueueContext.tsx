@@ -1,4 +1,7 @@
+import { accumulateUploadResult } from '../lib/uploadSummary';
+import { debugFallback } from '../lib/debug';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import { api, ApiHttpError } from '../lib/api';
 import { sourceKey } from '../lib/fileDrop';
 import { formatFolderKey, parseFolderKey } from '../lib/folderTree';
@@ -8,7 +11,7 @@ import {
 } from '../lib/uploadRecovery';
 import { extractRelativeDir, filterAndDedupeFiles } from '../lib/mediaFormats';
 import type {
-  ActiveFolderSelection, ImportResult, IngestDuplicateAction, IngestStructureMode, LocalImportProgress,
+  ActiveFolderSelection, IngestDuplicateAction, IngestStructureMode, LocalImportProgress,
 } from '../lib/types';
 import { planUploadItems, withLiveCompanions } from '../lib/uploadPlan';
 import {
@@ -52,33 +55,20 @@ function saveUploadPrefs(prefs: StoredUploadPrefs): void {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(UPLOAD_PREFS_KEY, JSON.stringify(prefs));
     }
-  } catch { /* ignore */ }
+  } catch { debugFallback('UploadQueueContext.savePreferences'); }
 }
 
 function mergeOutcomes(prev: UploadRunOutcome | null, next: UploadRunOutcome): UploadRunOutcome {
   if (!prev) return next;
-  const r1 = prev.result;
-  const r2 = next.result;
-  const mergedResult: ImportResult = {
-    totalScanned: r1.totalScanned + r2.totalScanned,
-    importedCount: r1.importedCount + r2.importedCount,
-    duplicateCount: r1.duplicateCount + r2.duplicateCount,
-    skippedUnsupported: r1.skippedUnsupported + r2.skippedUnsupported,
-    unsupportedFiles: [...r1.unsupportedFiles, ...r2.unsupportedFiles].slice(0, 100),
-    errorCount: r1.errorCount + r2.errorCount,
-    importedBytes: r1.importedBytes + r2.importedBytes,
-    duplicates: [...r1.duplicates, ...r2.duplicates],
-    errors: [...r1.errors, ...r2.errors],
-  };
-  return {
-    result: mergedResult,
-    failedItems: [...prev.failedItems, ...next.failedItems],
-    succeededFiles: [...prev.succeededFiles, ...next.succeededFiles],
-    precheckSavedBytes: prev.precheckSavedBytes + next.precheckSavedBytes,
-    precheckSkippedCount: prev.precheckSkippedCount + next.precheckSkippedCount,
-    aborted: next.aborted,
-    fatalError: next.fatalError,
-  };
+  // Only publish this local accumulator when the run stops or completes.
+  accumulateUploadResult(prev.result, next.result);
+  for (const failed of next.failedItems) prev.failedItems.push(failed);
+  for (const file of next.succeededFiles) prev.succeededFiles.push(file);
+  prev.precheckSavedBytes += next.precheckSavedBytes;
+  prev.precheckSkippedCount += next.precheckSkippedCount;
+  prev.aborted = next.aborted;
+  prev.fatalError = next.fatalError;
+  return prev;
 }
 
 export interface StartLocalImportParams {
@@ -120,7 +110,8 @@ function useUploadQueueController() {
   const [uploading, setUploading] = useState(false);
   const [chunkTask, setChunkTask] = useState<{ label: string; pause: () => void } | null>(null);
   const [paused, setPaused] = useState(false);
-  const [progress, setProgress] = useState<UploadProgressState | null>(null);
+  const progressStore = useSignalStore<UploadProgressState | null>(null);
+  const setProgress = progressStore.set;
   const [lastOutcome, setLastOutcome] = useState<UploadRunOutcome | null>(null);
   const [failedItems, setFailedItems] = useState<UploadFailedItem[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -187,9 +178,9 @@ function useUploadQueueController() {
     const acquire = () => {
       if (!active || document.visibilityState !== 'visible') return;
       void wl.request('screen').then((s) => {
-        if (!active) void s.release().catch(() => {});
+        if (!active) void s.release().catch(() => debugFallback('UploadQueueContext.releaseWakeLock'));
         else sentinel = s;
-      }).catch(() => {});
+      }).catch(() => debugFallback('UploadQueueContext.acquireWakeLock'));
     };
     acquire();
     const onVisibility = () => { if (document.visibilityState === 'visible') acquire(); };
@@ -197,7 +188,7 @@ function useUploadQueueController() {
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', onVisibility);
-      void sentinel?.release().catch(() => {});
+      void sentinel?.release().catch(() => debugFallback('UploadQueueContext.releaseWakeLock'));
     };
   }, [uploading]);
 
@@ -214,7 +205,7 @@ function useUploadQueueController() {
 
   const discardRecovery = useCallback(() => {
     restorableScope.current = null;
-    try { localStorage.removeItem(CHECKPOINT_KEY); } catch { /* optional */ }
+    try { localStorage.removeItem(CHECKPOINT_KEY); } catch { /* optional */ debugFallback('UploadQueueContext.discardCheckpoint'); }
     setCheckpoint(null);
     setCheckpointError(false);
   }, []);
@@ -275,7 +266,7 @@ function useUploadQueueController() {
       window.removeEventListener(UPLOAD_RESET_EVENT, clear);
       window.removeEventListener('storage', storageChanged);
     };
-  }, [catalog.canEdit, resetSelections]);
+  }, [catalog.canEdit, resetSelections, setProgress]);
 
   // Once a task has started or been restored, edits made while paused or after
   // partial failure must also be reflected in the next reload.
@@ -617,7 +608,7 @@ function useUploadQueueController() {
         setUploading(false);
       }
     }
-  }, [scope, privateSession, heldFiles, selecting, discardRecovery]);
+  }, [scope, privateSession, heldFiles, selecting, discardRecovery, setProgress]);
 
   const startUpload = useCallback(async (target: ActiveFolderSelection) => {
     await executeUpload(pendingFilesRef.current, target, {
@@ -737,7 +728,7 @@ function useUploadQueueController() {
     setLocalCancelling(false);
   }, []);
 
-  return useMemo(() => ({
+  const state = useMemo(() => ({
     pendingFiles,
     queuedFiles,
     skippedUnsupported,
@@ -757,7 +748,6 @@ function useUploadQueueController() {
     setAssignTagPaths,
     uploading, chunkTask,
     paused,
-    progress,
     lastOutcome,
     failedItems,
     error,
@@ -790,18 +780,30 @@ function useUploadQueueController() {
     pendingFiles, queuedFiles, skippedUnsupported, hasSubdirectoriesInPending,
     chosenTargetKey, lastTarget, structureMode, setStructureMode,
     skipDuplicates, setSkipDuplicates, autoIndexAi, setAutoIndexAi,
-    assignAlbumId, assignTagPaths, uploading, chunkTask, paused, progress, lastOutcome,
+    assignAlbumId, assignTagPaths, uploading, chunkTask, paused, lastOutcome,
     failedItems, error, selectionHint, floatingDismissed, localJob, localTarget,
     localStarting, localReconnecting, localSource, localCancelling, localError, addFiles, manageFile, heldFiles, holdNameConflicts, selecting, checkpoint,
     discardRecovery, restoreSelection, checkpointError,
     clearQueuedFiles, clearPending, startUpload, pauseUpload, resumeUpload,
     retryFailed, cancelUpload, startLocalImportJob, cancelLocalImportJob, clearLocalJob,
   ]);
+  return { state, progressStore };
 }
 
-const [UploadQueueCtx, useUploadQueue] = createAppContext<ReturnType<typeof useUploadQueueController>>('useUploadQueue');
+type UploadQueueController = ReturnType<typeof useUploadQueueController>;
+const [UploadQueueCtx, useUploadQueue] = createAppContext<UploadQueueController['state']>('useUploadQueue');
+const [UploadProgressCtx, useUploadProgressStore] = createAppContext<UploadQueueController['progressStore']>('useUploadProgress');
 export { useUploadQueue };
 
-export const UploadQueueProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <UploadQueueCtx.Provider value={useUploadQueueController()}>{children}</UploadQueueCtx.Provider>
-);
+export function useUploadProgress(): UploadProgressState | null {
+  return useSnapshot(useUploadProgressStore());
+}
+
+export const UploadQueueProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { state, progressStore } = useUploadQueueController();
+  return (
+    <UploadProgressCtx.Provider value={progressStore}>
+      <UploadQueueCtx.Provider value={state}>{children}</UploadQueueCtx.Provider>
+    </UploadProgressCtx.Provider>
+  );
+};

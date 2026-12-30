@@ -62,6 +62,7 @@ export const HostDirBrowser: React.FC<HostDirBrowserProps> = ({
         {onPathChange ? (
           <input
             value={pathValue ?? ''}
+            aria-label="服务器目录路径"
             onChange={(e) => onPathChange(e.target.value)}
             className="flex-1 bg-transparent font-mono text-[11px] outline-none"
           />
@@ -100,5 +101,15 @@ export const HostDirBrowser: React.FC<HostDirBrowserProps> = ({
         )}
       </div>
     </div>
+    {browse && !browse.parentPath && (
+      <details className="text-xs text-zinc-500 dark:text-zinc-400">
+        <summary className="cursor-pointer">找不到外接磁盘或网络目录？</summary>
+        <p className="mt-1 leading-relaxed">
+          默认只能选择服务器用户主目录下的普通子目录。要访问其他位置，请在服务器的
+          <code className="mx-1 break-all">LUMINA_ALLOWED_ROOTS</code>
+          中列出所有需要的目录，重启服务后再试。
+        </p>
+      </details>
+    )}
   </>
 );
