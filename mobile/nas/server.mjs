@@ -28,7 +28,13 @@ const DEFAULT_AUTH_WINDOW_MS = 60 * 1000;
 const DEFAULT_AUTH_MAX_FAILURES = 20;
 
 const HASH = /^[a-f0-9]{64}$/;
-const UPLOAD_ID_RE = /^([a-f0-9]{64})-(\d+)$/;
+const UPLOAD_ID_RE = /^([a-f0-9]{64})-(\d{1,11})(?:-([a-f0-9]{32}))?$/;
+// Keep the public pairing ID out of request paths. This suffix only separates
+// staging directories. Authorization still uses the authenticated owner.
+function scopedUploadId(hash, bytes, owner) {
+  const tag = createHash('sha256').update(hash+':'+owner).digest('hex').slice(0,32);
+  return hash+'-'+bytes+'-'+tag;
+}
 const CLEANUP_ROLE_SETS = new Set(['photo', 'video', 'live-photo,live-video']);
 const BACKUP_ROLES = new Set([
   'photo', 'video', 'live-photo', 'live-video',
@@ -435,13 +441,14 @@ export async function receiver({
   }
   async function readMeta(id) {
     const meta = JSON.parse(await readText(join(chunksRoot, id, 'meta.json'), 4096));
-    if (!HASH.test(meta.sha256) || meta.sha256 + '-' + meta.bytes !== id ||
+    meta.owner ??= 'master';
+    if (!HASH.test(meta.sha256) || (meta.owner !== 'master' && !/^[a-f0-9]{32}$/.test(meta.owner)) ||
+        (meta.sha256 + '-' + meta.bytes !== id && scopedUploadId(meta.sha256,meta.bytes,meta.owner) !== id) ||
         !Number.isSafeInteger(meta.bytes) || meta.bytes < 1 || meta.bytes > MAX ||
         !Number.isSafeInteger(meta.chunkSize) || meta.chunkSize < MIN_CHUNK_SIZE || meta.chunkSize > MAX_CHUNK_SIZE ||
         meta.totalChunks !== Math.ceil(meta.bytes / meta.chunkSize) || meta.totalChunks > MAX_CHUNKS) {
       throw new Error('Invalid upload metadata');
     }
-    meta.owner ??= 'master';
     return meta;
   }
   function reservation(id, meta, uploaded) {
@@ -454,20 +461,42 @@ export async function receiver({
     await syncPath(chunksRoot, true);
   }
 
+  async function publishVerifiedObject(temp, hash, bytes) {
+    const dest = join(objects,hash);
+    let alreadyPresent = false;
+    try { await link(temp,dest); }
+    catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      // A concurrent winner unlinks its staging name after publishing. That
+      // changes ctime and can invalidate our first read. Require a stable
+      // full digest before treating the existing object as a successful retry.
+      const digest = await digestFile(dest,bytes,ps.dev) ?? await digestFile(dest,bytes,ps.dev);
+      if (digest !== hash) return [409, {error:'existing_object_needs_review'}];
+      alreadyPresent = true;
+    }
+    await syncPath(objects,true);
+    return [alreadyPresent ? 200 : 201, {stored:true,alreadyPresent}];
+  }
+
   async function pruneStaleChunkSessions() {
     try {
       const entries = await readdir(chunksRoot, {withFileTypes: true});
       const now = Date.now();
       for (const entry of entries) {
         if (!entry.isDirectory() || (!UPLOAD_ID_RE.test(entry.name) && !/^\.init-[0-9a-f-]{36}$/.test(entry.name))) continue;
-        const unlock = reserve(entry.name);
-        if (!unlock) continue;
         const dir = join(chunksRoot, entry.name);
         try {
-          const st = await lstat(dir);
-          if (!st.isDirectory() || st.dev !== ps.dev || await realpath(dir) !== dir) continue;
-          if (now - st.mtimeMs > CHUNK_SESSION_TTL_MS) await retire(entry.name);
-        } catch { /* retry stale cleanup later */ debugFallback('server.removeStaleSession'); } finally { unlock(); }
+          // A concurrent init must not block a healthy session just to check
+          // its age. Recheck under the writer lock before retiring stale parts.
+          if (now - (await lstat(dir)).mtimeMs <= CHUNK_SESSION_TTL_MS) continue;
+          const unlock = reserve(entry.name);
+          if (!unlock) continue;
+          try {
+            const st = await lstat(dir);
+            if (!st.isDirectory() || st.dev !== ps.dev || await realpath(dir) !== dir) continue;
+            if (now - st.mtimeMs > CHUNK_SESSION_TTL_MS) await retire(entry.name);
+          } finally { unlock(); }
+        } catch { /* retry stale cleanup later */ debugFallback('server.removeStaleSession'); }
       }
     } catch { debugFallback('server.listStaleSessions'); }
   }
@@ -824,7 +853,9 @@ export async function receiver({
           return json(res, 200, {stored: true, alreadyPresent: true});
         }
         await pruneStaleChunkSessions();
-        const uploadId = `${sha256}-${bytes}`;
+        // A pre-upgrade directory is resumable by its original owner only.
+        const legacyId = sha256+'-'+bytes;
+        const uploadId = sessions.get(legacyId)?.owner === owner ? legacyId : scopedUploadId(sha256,bytes,owner);
         release = reserve(uploadId);
         if (!release) return json(res,503,{error:'session_busy'});
         const sessionDir = join(chunksRoot, uploadId);
@@ -860,12 +891,18 @@ export async function receiver({
         return json(res, 201, {uploadId, chunkSize, totalChunks, uploadedChunks: [], resumed: false});
       }
 
+      const uploadRoute = url.pathname.match(/^\/v1\/uploads\/([^/]+)(?:\/(complete|\d+))?$/);
+      const parsed = uploadRoute && UPLOAD_ID_RE.exec(uploadRoute[1]);
+      if (parsed && parsed[3] && !(master && req.method === 'DELETE') &&
+          scopedUploadId(parsed[1],parsed[2],owner) !== parsed[0]) {
+        // Enforce isolation even after completion removed the metadata.
+        req.resume(); return json(res,403,{error:'upload_owner_mismatch'});
+      }
       // Chunk upload: PUT /v1/uploads/:uploadId/:index
-      const chunkMatch = url.pathname.match(/^\/v1\/uploads\/([a-f0-9]{64}-\d+)\/(\d+)$/);
-      if (req.method === 'PUT' && chunkMatch) {
-        const uploadId = chunkMatch[1];
-        const index = Number(chunkMatch[2]);
-        if (!UPLOAD_ID_RE.test(uploadId) || !Number.isSafeInteger(index)) {
+      if (req.method === 'PUT' && parsed && uploadRoute[2] && uploadRoute[2] !== 'complete') {
+        const uploadId = parsed[0];
+        const index = Number(uploadRoute[2]);
+        if (!Number.isSafeInteger(index)) {
           req.resume(); return json(res, 400, {error: 'invalid_chunk_target'});
         }
         release = reserve(uploadId, index);
@@ -925,9 +962,8 @@ export async function receiver({
       }
 
       // Chunked upload complete: POST /v1/uploads/:uploadId/complete
-      const completeMatch = url.pathname.match(/^\/v1\/uploads\/([a-f0-9]{64}-\d+)\/complete$/);
-      if (req.method === 'POST' && completeMatch) {
-        const uploadId = completeMatch[1];
+      if (req.method === 'POST' && parsed && uploadRoute[2] === 'complete') {
+        const uploadId = parsed[0];
         release = reserve(uploadId);
         if (!release) return json(res,503,{error:'session_busy'});
         const sessionDir = join(chunksRoot, uploadId);
@@ -937,7 +973,7 @@ export async function receiver({
           meta = await readMeta(uploadId);
         } catch {
           // A success response may have been lost after the session was retired.
-          const [, hash, size] = UPLOAD_ID_RE.exec(uploadId);
+          const [, hash, size] = parsed;
           if (Number.isSafeInteger(Number(size)) && Number(size) <= MAX &&
               await digestFile(join(objects, hash), Number(size), ps.dev) === hash) {
             await syncPath(objects, true);
@@ -985,24 +1021,15 @@ export async function receiver({
             }
             return [422, {error: 'content_mismatch'}];
           }
-          try {
-            await link(temp, dest);
-          } catch (err) {
-            if (err.code !== 'EEXIST') throw err;
-            if (await digestFile(dest, meta.bytes, ps.dev) !== meta.sha256) {
-              return [409, {error: 'existing_object_needs_review'}];
-            }
-          }
-          await syncPath(objects, true);
-          await retire(uploadId);
-          return [201, {stored: true, alreadyPresent: false}];
+          const result = await publishVerifiedObject(temp,meta.sha256,meta.bytes);
+          if (result[1].stored) await retire(uploadId);
+          return result;
         });
       }
 
       // Cancel chunked upload: DELETE /v1/uploads/:uploadId
-      const cancelMatch = url.pathname.match(/^\/v1\/uploads\/([a-f0-9]{64}-\d+)$/);
-      if (req.method === 'DELETE' && cancelMatch) {
-        const uploadId = cancelMatch[1];
+      if (req.method === 'DELETE' && parsed && !uploadRoute[2]) {
+        const uploadId = parsed[0];
         release = reserve(uploadId);
         if (!release) return json(res,503,{error:'session_busy'});
         try {
@@ -1040,13 +1067,7 @@ export async function receiver({
         return await finishUpload(res, [temp], async () => {
           await pipeline(req,t,createWriteStream(temp,{flush:true,flags:'wx',mode:0o600}));
           if (bytes!==length || h.digest('hex')!==hash) return [422, {error:'content_mismatch'}];
-          try { await link(temp,dest); }
-          catch (err) {
-            if (err.code!=='EEXIST') throw err;
-            if (await digestFile(dest,length,ps.dev)!==hash) return [409, {error:'existing_object_needs_review'}];
-          }
-          await syncPath(objects, true);
-          return [201, {stored:true,alreadyPresent:false}];
+          return publishVerifiedObject(temp,hash,length);
         });
       }
 

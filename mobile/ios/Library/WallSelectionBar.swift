@@ -91,7 +91,15 @@ struct WallSelectionBar: View {
             case .batchDate: sheets.batchDateOpen = true
             case .batchLocation: sheets.batchLocationOpen = true
             case .batchTags: sheets.batchTagsOpen = true
-            case .removeFromAlbum: sheets.confirmRemoveFromAlbum = true
+            case .removeFromAlbum:
+                guard let album, !actions.busy else { return }
+                actions.busy = true
+                Task {
+                    defer { actions.busy = false }
+                    do {
+                        sheets.albumRemoval = try await AlbumMembershipActions.prepareRemoval(selection.items, from: album, store: store)
+                    } catch { actions.message = error.localizedDescription }
+                }
             case .shareLink:
                 let ids = selection.items.compactMap { $0.remote?.id }
                 if !ids.isEmpty { sheets.shareLinkTarget = .selection(ids, title: album?.title ?? "精选照片") }

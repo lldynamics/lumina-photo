@@ -4,6 +4,13 @@ import UniformTypeIdentifiers
     var pendingShares:[URL]=[]
     var shareBusy=false,autoRunning=false
     var work=UploadModel()
+    var route: NASClient?
+    func resolveReceiver(endpoint: String, token: String, scope: String? = nil) async throws -> (NASClient, State) {
+        guard let route, endpoint == route.canonicalEndpoint, token == route.token else { throw TransferError.changedTarget }
+        let status = try await route.fetchStatus()
+        guard scope == nil || scope == route.target else { throw TransferError.changedTarget }
+        return (route, status)
+    }
     func publish(force:Bool){}
 }
 enum TransferError: Error {case unsupported,wrongReceipt,changedAsset,changedTarget}
@@ -19,6 +26,7 @@ struct UploadModel {
     struct GalleryChanges { var remoteChanged = false }
     var running=false,preflighting=false,preparingQueue=false
     var useBackgroundSession = false
+    var queueGeneration = UUID()
     var message=""
     var galleryChanges = GalleryChanges()
     var publishedCount = 0
@@ -31,18 +39,31 @@ struct UploadModel {
     static func hash(_ file:URL,role:String,filename:String)throws->String {filename}
 }
 struct State {let exportEnabled:Bool?=true;let chunkedUploadSupported:Bool?=false;let maxResourceBytes:Int64?=nil;let chunkSizeBytes:Int?=nil}
-struct Verdict {let complete=true}
+struct Verdict {var complete=true}
 struct Reply {let ingestStatus="imported"}
 @MainActor final class NASClient {
     let didStart:()throws->Void
+    let canonicalEndpoint = "https://primary.invalid"
+    var token = "fake"
     var items=[String]()
     var target = "target"
+    var rebindBeforeUpload = false
+    var attempts = 0
     var failure = false
     func scope(for status: State) -> (stable: Bool, key: String) { (true, target) }
     init(_ f:@escaping ()throws->Void){didStart=f}
     func fetchStatus() async throws->State {try didStart();return State()}
-    func verify(_ parts:[String])async throws->Verdict{Verdict()}
-    func uploadSmart(_ part:String,file:URL,stageDir:URL,useBackground:Bool,supportsChunked:Bool,preferredChunkSize:Int?=nil)async throws {throw TransferError.unsupported}
+    func verify(_ parts:[String])async throws->Verdict{
+        if rebindBeforeUpload {
+            target = "changed-after-hash"
+            return Verdict(complete: false)
+        }
+        return Verdict()
+    }
+    func uploadSmart(_ part:String,file:URL,stageDir:URL,useBackground:Bool,supportsChunked:Bool,preferredChunkSize:Int?=nil)async throws {
+        attempts += 1
+        throw TransferError.unsupported
+    }
     func commitItem(filename:String,albumName:String,mtimeMs:Int64?,parts:[String])async throws->Reply{
         if failure { throw TransferError.unsupported }
         items.append(filename)
@@ -64,6 +85,7 @@ struct Reply {let ingestStatus="imported"}
                 model.refreshShares()
             }
         }
+        model.route = client
         let frozen = try await model.prepareShares(approved, client: client)
         precondition(model.pendingShares.count == 7 && frozen.copies.count == 6)
         var progressLog = [(Int, Int, String)]()
@@ -102,6 +124,30 @@ struct Reply {let ingestStatus="imported"}
         precondition(batchCopies.count == 3)
         let removedCount = model.discardShares(batchCopies)
         precondition(removedCount == 3 && model.pendingShares.isEmpty && FileManager.default.fileExists(atPath: unrelated.path))
+        try TransferSnapshot.insert("fallback.jpg")
+        model.refreshShares()
+        let fallback = NASClient {}
+        model.route = fallback
+        let reviewed = try await model.prepareShares(model.pendingShares, client: client)
+        precondition(reviewed.client === fallback)
+        let replacement = NASClient {}
+        replacement.token = "another-credential"
+        model.route = replacement
+        await model.sendShares(reviewed)
+        precondition(replacement.items.isEmpty && model.pendingShares.count == 1)
+        model.work.queueGeneration = UUID()
+        model.route = client
+        await model.sendShares(reviewed)
+        precondition(model.pendingShares.count == 1 && fallback.items.isEmpty)
+        let refreshed = try await model.prepareShares(model.pendingShares, client: client)
+        model.route = fallback
+        fallback.rebindBeforeUpload = true
+        await model.sendShares(refreshed)
+        precondition(fallback.attempts == 0 && fallback.items.isEmpty && model.pendingShares.count == 1)
+        fallback.rebindBeforeUpload = false
+        fallback.target = "target"
+        await model.sendShares(refreshed)
+        precondition(fallback.items == ["fallback.jpg"] && model.pendingShares.isEmpty)
         print("Share inbox: frozen six of seven, progress, target changes, retry and batch copy-only discard passed")
     }
 }

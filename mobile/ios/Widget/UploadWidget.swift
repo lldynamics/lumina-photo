@@ -493,7 +493,7 @@ struct CardTimeline: TimelineProvider {
         let result = PhotoCard.readEntry(history, at: now)
         let card = result.0
         let cycle = result.1
-        let schedule = CardSchedule(now: now, expires: card?.expires)
+        let schedule = CardSchedule(now: now, expires: card?.routeExpiry)
         var entries = [CardEntry(date: now, card: schedule.visible ? card : nil, history: history, canCycle: schedule.visible && cycle)]
         if let expiry = schedule.hide {
             entries.append(CardEntry(date: expiry, card: nil, history: history, canCycle: false))
@@ -509,7 +509,7 @@ private struct MemoryWidgetEntryView: View {
     var body: some View {
         if family == .accessoryRectangular {
             VStack(alignment: .leading, spacing: 3) {
-                Label(entry.history ? "往年今日" : "Lumina 精选",
+                Label(entry.history ? String(localized: "往年今日") : String(localized: "Lumina 精选"),
                       systemImage: entry.history ? "clock.arrow.circlepath" : "sparkles")
                     .font(.caption.bold())
                     .lineLimit(1)
@@ -522,8 +522,9 @@ private struct MemoryWidgetEntryView: View {
             .privacySensitive()
             .containerBackground(.background, for: .widget)
         } else {
+            let photo = entry.card.flatMap { UIImage(data: $0.resolvedImageData) }
             ZStack(alignment: .bottomLeading) {
-                if let card = entry.card, let photo = UIImage(data: card.resolvedImageData) {
+                if let card = entry.card, let photo {
                     Color.clear.overlay { Image(uiImage: photo).resizable().scaledToFill() }.clipped()
 
                     // Soft dual-edge vignette preserves readability over bright skies & highlights
@@ -544,7 +545,7 @@ private struct MemoryWidgetEntryView: View {
                                 Image(systemName: entry.history ? "sparkles" : "photo.on.rectangle.angled")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(entry.history ? WidgetPalette.warmAmber : WidgetPalette.brightTeal)
-                                Text(entry.history ? "往年今日" : "Lumina 精选")
+                                Text(entry.history ? String(localized: "往年今日") : String(localized: "Lumina 精选"))
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.white.opacity(0.95))
                             }
@@ -604,7 +605,7 @@ private struct MemoryWidgetEntryView: View {
                             }
                             .widgetAccentable()
                         Spacer(minLength: 4)
-                        Text(entry.history ? "往年今日" : "随机精选")
+                        Text(entry.history ? String(localized: "往年今日") : String(localized: "随机精选"))
                             .font(.headline)
                             .foregroundStyle(.white)
                         Text("打开 Lumina，在「我的」启用或更新照片。")
@@ -615,7 +616,7 @@ private struct MemoryWidgetEntryView: View {
                     .padding(14)
                 }
             }
-            .widgetURL(entry.card?.url)
+            .widgetURL(photo == nil ? PhotoCard.settingsURL : entry.card?.url)
             .privacySensitive()
             .containerBackground(.background, for: .widget)
         }

@@ -70,14 +70,18 @@ struct AlbumPickerSheet: View {
                         Button(allSelected ? "取消全选" : "全选所有相册（\(work.albums.count)）") {
                             if allSelected { work.clearAlbumSelection() }
                             else { work.selectAllAlbums() }
-                        }.disabled(work.albums.isEmpty)
+                        }.disabled(work.albums.isEmpty || work.refreshingCounts)
                         Spacer()
-                        Text("去重后 \(work.selectedAlbumsAssetCount) 项")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                        if work.refreshingCounts || work.countingAlbums {
+                            ProgressView()
+                        } else {
+                            Text("去重后 \(work.selectedAlbumsAssetCount) 项")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                if work.loadingLibrary && work.albums.isEmpty {
+                if work.refreshingCounts {
                     HStack {
                         ProgressView()
                         Text("正在读取相册列表...").foregroundStyle(.secondary)

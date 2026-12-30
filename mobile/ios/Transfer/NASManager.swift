@@ -379,7 +379,7 @@ private struct NASDevice: View {
                                     try await store.updateAlternateOrigin(value, for: session)
                                     editingAlternate = false
                                 } catch {
-                                    alternateError = error.localizedDescription
+                                    alternateError = TransferRules.connectionError(error)
                                 }
                             }
                         }.disabled(savingAlternate)
@@ -408,14 +408,9 @@ private struct NASDevice: View {
         } catch let error where session.invalidated(by: error) {
             diagnostic = "此登录已过期，请重新登录。"
             await store.forget(session, expired: true)
-        } catch let error as URLError {
-            switch error.code {
-            case .cannotFindHost, .dnsLookupFailed: diagnostic = "无法解析地址，请核对主机名或 DNS。"
-            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .secureConnectionFailed:
-                diagnostic = "HTTPS 证书验证失败，请检查 NAS 证书与域名。"
-            case .notConnectedToInternet: diagnostic = "当前设备没有网络连接。"
-            default: diagnostic = "请检查网络和 NAS 服务。\(error.localizedDescription)"
-            }
-        } catch { if !Task.isCancelled { diagnostic = error.localizedDescription } }
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            diagnostic = TransferRules.connectionError(error)
+        }
     }
 }

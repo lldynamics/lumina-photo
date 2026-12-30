@@ -89,7 +89,7 @@ extension GalleryStore {
                    general: TransferAutomation.shared.networkPermissionHint) {
                 message = hint
             } else {
-                message = error.localizedDescription
+                message = TransferRules.connectionError(error)
             }
         }
     }
@@ -252,7 +252,7 @@ extension GalleryStore {
         defer { accounts.signingIn = false }
         do {
             try await switchTo(session, checkExpiry: true)
-        } catch { message = error.localizedDescription }
+        } catch { message = TransferRules.connectionError(error) }
     }
 
     private func switchTo(_ session: GallerySession, checkExpiry: Bool = false) async throws {

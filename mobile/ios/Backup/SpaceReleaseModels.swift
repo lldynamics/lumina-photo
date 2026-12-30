@@ -22,14 +22,14 @@ enum SpaceReleaseRetention: Int, CaseIterable, Identifiable, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .days7: "最近 7 天"
-        case .days14: "最近 14 天"
-        case .days30: "最近 30 天"
-        case .days60: "最近 60 天"
-        case .days90: "最近 90 天"
-        case .days180: "最近 180 天"
-        case .days365: "最近 1 年"
-        case .unlimited: "不限制"
+        case .days7: String(localized: "最近 7 天")
+        case .days14: String(localized: "最近 14 天")
+        case .days30: String(localized: "最近 30 天")
+        case .days60: String(localized: "最近 60 天")
+        case .days90: String(localized: "最近 90 天")
+        case .days180: String(localized: "最近 180 天")
+        case .days365: String(localized: "最近 1 年")
+        case .unlimited: String(localized: "不限制")
         }
     }
 
@@ -57,7 +57,7 @@ enum SpaceReleaseSizeFilter: Int64, CaseIterable, Identifiable, Codable, Sendabl
 
     var title: String {
         switch self {
-        case .any: "不限"
+        case .any: String(localized: "不限")
         case .mb50: "≥ 50 MB"
         case .mb100: "≥ 100 MB"
         case .mb500: "≥ 500 MB"
@@ -207,47 +207,47 @@ enum SpaceReleaseSkipReason: String, CaseIterable, Identifiable, Codable, Sendab
 
     var title: String {
         switch self {
-        case .withinRetention: "保留期内"
-        case .unknownDate: "拍摄日期不明（已保护）"
-        case .favorite: "已收藏（已保护）"
-        case .filteredOut: "不符合当前筛选条件"
-        case .editedOrRaw: "已编辑、RAW 或特殊格式"
-        case .burst: "连拍照片"
-        case .hidden: "隐藏项目"
-        case .sharedOrReadOnly: "共享图库或不可删除"
-        case .pendingIndependentBackup: "尚未同步到独立备份盘"
-        case .ingestPendingOrFailed: "网页入库处理中或失败"
-        case .nasOriginalMissing: "NAS 主存储原件缺失或大小不符"
-        case .incompleteOrLegacyReceipt: "旧版或不完整回执"
-        case .syntheticReceipt: "测试回执（不可清理）"
-        case .inUploadQueue: "正在上传队列中"
-        case .localMissingOrChanged: "本机已删除、修改或无权访问"
-        case .localReadFailed: "本机原件读取失败"
-        case .iCloudOnly: "仅存于 iCloud（未下载原件）"
-        case .hashMismatch: "本机原件指纹与回执不一致"
+        case .withinRetention: String(localized: "保留期内")
+        case .unknownDate: String(localized: "拍摄日期不明（已保护）")
+        case .favorite: String(localized: "已收藏（已保护）")
+        case .filteredOut: String(localized: "不符合当前筛选条件")
+        case .editedOrRaw: String(localized: "已编辑、RAW 或特殊格式")
+        case .burst: String(localized: "连拍照片")
+        case .hidden: String(localized: "隐藏项目")
+        case .sharedOrReadOnly: String(localized: "共享图库或不可删除")
+        case .pendingIndependentBackup: String(localized: "尚未同步到独立备份盘")
+        case .ingestPendingOrFailed: String(localized: "网页入库处理中或失败")
+        case .nasOriginalMissing: String(localized: "NAS 主存储原件缺失或大小不符")
+        case .incompleteOrLegacyReceipt: String(localized: "旧版或不完整回执")
+        case .syntheticReceipt: String(localized: "测试回执（不可清理）")
+        case .inUploadQueue: String(localized: "正在上传队列中")
+        case .localMissingOrChanged: String(localized: "本机已删除、修改或无权访问")
+        case .localReadFailed: String(localized: "本机原件读取失败")
+        case .iCloudOnly: String(localized: "仅存于 iCloud（未下载原件）")
+        case .hashMismatch: String(localized: "本机原件指纹与回执不一致")
         }
     }
 
     var detail: String {
         switch self {
-        case .withinRetention: "拍摄时间在当前保留天数内，可调短保留期后再释放。"
-        case .unknownDate: "开启保留期时自动保护无拍摄日期的原件，防止误删。"
-        case .favorite: "已开启「保留收藏项目」，可在下方关闭保护开关。"
-        case .filteredOut: "因媒体类型、最小体积或拍摄年份筛选未纳入。"
-        case .editedOrRaw: "仅支持备份，不支持自动释放，以免丢失编辑历史或 RAW 组合。"
-        case .burst: "连拍组不参与自动释放，请在相册中挑选后再处理。"
-        case .hidden: "系统隐藏相簿中的项目默认不参与释放。"
-        case .sharedOrReadOnly: "非本机个人图库或系统不允许移除的项目。"
-        case .pendingIndependentBackup: "主存储已有文件，但独立备份盘尚未同步完成，请等待备份任务完成。"
-        case .ingestPendingOrFailed: "收件箱尚未完成入库或入库失败，请在「回执与高级核验」检查。"
-        case .nasOriginalMissing: "NAS 主存储未找到对应大小原件，请重新备份后再释放。"
-        case .incompleteOrLegacyReceipt: "缺少完整资源清单或非本设备回执，需重新备份。"
-        case .syntheticReceipt: "测试接收器生成的回执永不授予清理资格。"
-        case .inUploadQueue: "当前正在排队或上传中，等待完成后再释放。"
-        case .localMissingOrChanged: "系统相册中已移除、被编辑过或未授予访问权限。"
-        case .localReadFailed: "无法读取本机原件，已跳过。请在系统相册中检查文件后重试。"
-        case .iCloudOnly: "未下载到本地，不会为清理主动拉取 iCloud 原件。"
-        case .hashMismatch: "本机实时校验摘要与备份回执不符，已安全跳过。"
+        case .withinRetention: String(localized: "拍摄时间在当前保留天数内，可调短保留期后再释放。")
+        case .unknownDate: String(localized: "开启保留期时自动保护无拍摄日期的原件，防止误删。")
+        case .favorite: String(localized: "已开启「保留收藏项目」，可在下方关闭保护开关。")
+        case .filteredOut: String(localized: "因媒体类型、最小体积或拍摄年份筛选未纳入。")
+        case .editedOrRaw: String(localized: "仅支持备份，不支持自动释放，以免丢失编辑历史或 RAW 组合。")
+        case .burst: String(localized: "连拍组不参与自动释放，请在相册中挑选后再处理。")
+        case .hidden: String(localized: "系统隐藏相簿中的项目默认不参与释放。")
+        case .sharedOrReadOnly: String(localized: "非本机个人图库或系统不允许移除的项目。")
+        case .pendingIndependentBackup: String(localized: "主存储已有文件，但独立备份盘尚未同步完成，请等待备份任务完成。")
+        case .ingestPendingOrFailed: String(localized: "收件箱尚未完成入库或入库失败，请在「回执与高级核验」检查。")
+        case .nasOriginalMissing: String(localized: "NAS 主存储未找到对应大小原件，请重新备份后再释放。")
+        case .incompleteOrLegacyReceipt: String(localized: "缺少完整资源清单或非本设备回执，需重新备份。")
+        case .syntheticReceipt: String(localized: "测试接收器生成的回执永不授予清理资格。")
+        case .inUploadQueue: String(localized: "当前正在排队或上传中，等待完成后再释放。")
+        case .localMissingOrChanged: String(localized: "系统相册中已移除、被编辑过或未授予访问权限。")
+        case .localReadFailed: String(localized: "无法读取本机原件，已跳过。请在系统相册中检查文件后重试。")
+        case .iCloudOnly: String(localized: "未下载到本地，不会为清理主动拉取 iCloud 原件。")
+        case .hashMismatch: String(localized: "本机实时校验摘要与备份回执不符，已安全跳过。")
         }
     }
 
@@ -515,6 +515,7 @@ struct PhotoReleasePlan: Sendable {
     let liveCount: Int
     let videoCount: Int
     let skipBuckets: [SpaceReleaseSkipBucket]
+    var cacheRefreshFailed = false
 
     var bytes: Int64 { items.reduce(0) { $0 + Int64($1.receipt.totalBytes) } }
 
@@ -532,11 +533,11 @@ enum PhotoReleaseError: LocalizedError {
     case unavailable, changed, busy, background
     var errorDescription: String? {
         switch self {
-        case .unavailable: "需要连接正式 NAS，并确认独立备份盘已挂载。"
-        case .changed: "照片、备份目标或授权已变化，请重新检查。"
-        case .expired: "本批核验时间过长，请减少选择数量后重新核验。"
-        case .busy: "正在处理其他任务，请稍后重新检查。"
-        case .background: "请回到前台重新检查。"
+        case .unavailable: String(localized: "需要连接正式 NAS，并确认独立备份盘已挂载。")
+        case .changed: String(localized: "照片、备份目标或授权已变化，请重新检查。")
+        case .expired: String(localized: "本批核验时间过长，请减少选择数量后重新核验。")
+        case .busy: String(localized: "正在处理其他任务，请稍后重新检查。")
+        case .background: String(localized: "请回到前台重新检查。")
         }
     }
 }

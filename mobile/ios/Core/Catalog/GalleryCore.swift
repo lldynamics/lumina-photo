@@ -595,6 +595,7 @@ enum GalleryError: LocalizedError {
         case .differentAccount: return String(localized: "账号、图库权限或登录状态已变化，无法沿用原有离线内容。请检查账号和访问权限。")
         case .noExtension: return String(localized: "服务没有延长有效期，请稍后再试。原到期时间不变。")
         case .unavailable(429): return String(localized: "请求过于频繁，请稍后再试。")
+        case .unavailable(507): return TransferRules.nasStorageError
         case .unavailable(let code): return String(localized: "相册服务暂时不可用（HTTP \(code)）。")
         case .invalid: return String(localized: "主相册返回的数据无效，请检查地址和服务版本。")
         case .mismatch: return String(localized: "原件与图库记录不一致，请刷新后再试。")

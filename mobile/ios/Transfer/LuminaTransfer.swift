@@ -96,11 +96,13 @@ enum DateRangeFilter: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum TransferError: LocalizedError {
+    case pairingRequired
     case changedTarget, localStorage, ingestFailed, changedAsset, inaccessibleAsset
     case invalidServer, permission, unavailable, unsupported, rateLimited, insufficientStorage, rejected(Int), wrongReceipt
     var errorDescription: String? {
         switch self {
-        case .changedTarget: return String(localized: "接收端或目标图库已变化。已保留未传任务，请重新选择原来的 NAS 或移除旧任务后重选。")
+        case .pairingRequired: return String(localized: "尚未确认目标图库。请在备份设置中核对地址，点“保存并测试连接”后重试。")
+        case .changedTarget: return String(localized: "接收端或目标图库已变化，未传任务已保留。请恢复原目标。若确需更换图库，请解除配对后重新配对，并重新选择照片。")
         case .localStorage: return String(localized: "手机临时空间不足，已保留任务。请释放空间后继续。")
         case .ingestFailed: return String(localized: "NAS 原件已核验，收件箱入库尚未成功。请检查 NAS 后重试。")
         case .inaccessibleAsset: return String(localized: "该项目已不可读，可能已隐藏、移除或访问范围有变。已停止传输，请检查照片权限和排除条件。")
@@ -110,7 +112,7 @@ enum TransferError: LocalizedError {
         case .unavailable: return String(localized: "读不到原件。照片可能在 iCloud（可开启「允许从 iCloud 拉取」），或已不在本机图库。")
         case .unsupported: return String(localized: "该项目的资源结构不完整或不受支持，已跳过。")
         case .rateLimited: return String(localized: "鉴权失败次数过多，NAS 已临时限流，请稍后再试。")
-        case .insufficientStorage: return String(localized: "NAS 目标卷剩余空间不足（低于安全阈值），已暂停写入。")
+        case .insufficientStorage: return TransferRules.nasStorageError
         case .rejected(let code): return String(localized: "NAS 没有确认这次操作（HTTP \(code)）。")
         case .wrongReceipt: return String(localized: "NAS 的文件核验结果不完整，未标记为可清理。")
         }
@@ -246,8 +248,9 @@ struct NASClient: Sendable {
         return r
     }
 
-    private func validate(_ response: URLResponse) throws {
+    private func validate(_ response: URLResponse, chunkReply: Data? = nil) throws {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if let chunkReply, let conflict = ChunkOwnerConflict(statusCode: code, reply: chunkReply) { throw conflict }
         if code == 429 { throw TransferError.rateLimited }
         if code == 507 { throw TransferError.insufficientStorage }
         guard (200..<300).contains(code) else { throw TransferError.rejected(code) }
@@ -266,7 +269,7 @@ struct NASClient: Sendable {
                 .dnsLookupFailed, .notConnectedToInternet].contains(network.code)
     }
 
-    private func send(_ req: URLRequest) async throws -> Data {
+    private func send(_ req: URLRequest, chunkRequest: Bool = false) async throws -> Data {
         for attempt in 0...2 {
             try Task.checkCancellation()
             do {
@@ -278,7 +281,7 @@ struct NASClient: Sendable {
                     try await Task.sleep(for: .seconds(wait))
                     continue
                 }
-                try validate(response)
+                try validate(response, chunkReply: chunkRequest ? data : nil)
                 return data
             } catch {
                 if !Self.isRetryable(error) || attempt == 2 { throw error }
@@ -437,8 +440,8 @@ struct NASClient: Sendable {
             try Task.checkCancellation()
             try access?.check()
             do {
-                let (_, response) = try await BackgroundUploadRunner.shared.uploadFile(chunk, request: r, useBackground: background)
-                try validate(response)
+                let (data, response) = try await BackgroundUploadRunner.shared.uploadFile(chunk, request: r, useBackground: background)
+                try validate(response, chunkReply: data)
                 return Int64(length)
             } catch {
                 if case TransferError.rejected(422) = error, attempt < 2 {
@@ -470,7 +473,7 @@ struct NASClient: Sendable {
         initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         initReq.httpBody = try JSONEncoder().encode(InitBody(sha256: part.sha256, bytes: part.bytes, chunkSize: requestedChunk))
         try access?.check()
-        let session = try JSONDecoder().decode(ChunkInitResponse.self, from: await send(initReq))
+        let session = try JSONDecoder().decode(ChunkInitResponse.self, from: await send(initReq, chunkRequest: true))
         if session.alreadyPresent == true || session.stored == true { return }
         guard let uploadId = session.uploadId,
               let chunkSize = session.chunkSize, (64 * 1024 ... 16 * 1024 * 1024).contains(chunkSize),
@@ -499,7 +502,7 @@ struct NASClient: Sendable {
             }
             try access?.check()
             let req = request("v1/uploads/\(uploadId)/complete", method: "POST", timeout: 1200)
-            _ = try await send(req)
+            _ = try await send(req, chunkRequest: true)
         } catch {
             // Release server-side chunk slot immediately on permanent non-resumable asset errors.
             if let te = error as? TransferError,
@@ -580,14 +583,16 @@ struct NASClient: Sendable {
         return receipt
     }
 
-    func restoreSample(_ receipt: Receipt) async throws -> String {
-        let status = try await fetchStatus()
-        let scope = scope(for: status)
+    static func restoreSample(_ receipt: Receipt, endpoint: String, token: String) async throws -> String {
+        let (client, status) = try await TransferAutomation.shared.resolveReceiver(
+            endpoint: endpoint, token: token, scope: receipt.scope
+        )
+        let scope = client.scope(for: status)
         guard scope.stable, scope.key == receipt.scope, status.syntheticOnly == receipt.syntheticOnly,
               let serverId = status.serverId, let targetId = status.targetId else { throw TransferError.changedTarget }
         guard status.restoreSampleSupported == true else { throw BackupSample.Issue.receiver }
         return try await BackupSample.restore(receipt, serverId: serverId, targetId: targetId, deviceId: Self.deviceId,
-            request: request("v1/restore/sample", method: "POST", timeout: 1800), session: GalleryTransport.shared)
+            request: client.request("v1/restore/sample", method: "POST", timeout: 1800), session: GalleryTransport.shared)
     }
 
     func abortUpload(_ uploadId: String) async {

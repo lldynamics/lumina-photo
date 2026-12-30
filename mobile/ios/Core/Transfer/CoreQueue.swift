@@ -58,7 +58,7 @@ struct SelectionReview: Sendable {
     }
 
     var summary: String {
-        "已选 \(selected) 项 · 无法读取 \(unreadable) 项 · 按条件排除 \(excluded) 项 · 可上传 \(targets.count) 项"
+        String(localized: "已选 \(selected) 项 · 无法读取 \(unreadable) 项 · 按条件排除 \(excluded) 项 · 可上传 \(targets.count) 项")
     }
 }
 

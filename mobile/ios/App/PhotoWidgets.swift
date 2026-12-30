@@ -68,8 +68,10 @@ import WidgetKit
                   !asset.isHidden else { throw GalleryError.access }
             result = GalleryItem(local: local)
         }
-        guard route.fingerprint == ReplicaState.digest(result.revision), UserDefaults.standard.bool(forKey: "widget.photos.enabled"),
-              filter.accepts(result, scope: store.visibleScope), filter.source == rules.source else { throw GalleryError.access }
+        let current = filter
+        guard route.matches(url, filter: current, scope: store.visibleScope),
+              route.fingerprint == ReplicaState.digest(result.revision), UserDefaults.standard.bool(forKey: "widget.photos.enabled"),
+              current.accepts(result, scope: store.visibleScope) else { throw GalleryError.access }
         return result
     }
 
@@ -121,7 +123,7 @@ import WidgetKit
             }
             candidates = try await api.widgetPhotos(rules: rules)
             try Task.checkCancellation()
-            title = rules.person == nil ? "相册精选" : "人物精选"
+            title = rules.person == nil ? String(localized: "相册精选") : String(localized: "人物精选")
             expires = api.session.expires
         } else {
             guard store.canRead else { throw GalleryError.access }
@@ -129,19 +131,20 @@ import WidgetKit
             candidates = await Task.detached(priority: .utility) { [photos = store.local] in
                 photos.compactMap { members?.contains($0.id) == false ? nil : GalleryItem(local: $0) }
             }.value
-            title = members == nil ? "随机精选" : "相册精选"
+            title = members == nil ? String(localized: "随机精选") : String(localized: "相册精选")
             expires = nil
         }
+        let generated = Date()
+        let calendar = Calendar.current
         let picks = await Task.detached(priority: .utility) {
-            let calendar = Calendar.current
             let all = candidates.filter { rules.accepts($0, scope: scope) }
             let dates = Dictionary(grouping: all) {
                 calendar.component(.month, from: $0.date) * 100 + calendar.component(.day, from: $0.date)
             }
             var output = [(Date, GalleryItem, Bool)]()
             let examples = all.shuffled()
-            for i in 0..<7 {
-                guard let date = calendar.date(byAdding: .day, value: i, to: Date()) else { continue }
+            for i in 0..<PhotoCard.previewDays {
+                guard let date = calendar.date(byAdding: .day, value: i, to: generated) else { continue }
                 let key = calendar.component(.month, from: date) * 100 + calendar.component(.day, from: date)
                 let pastYears = (dates[key] ?? []).filter {
                     calendar.component(.year, from: $0.date) < calendar.component(.year, from: date)
@@ -168,7 +171,7 @@ import WidgetKit
         for (day, item, history) in picks {
             try Task.checkCancellation()
             guard ticket == generation, scope == store.visibleScope, expected?.matchesAccess(store.api) != false else { return }
-            if let expires, Calendar.current.startOfDay(for: day) >= expires { continue }
+            if let expires, calendar.startOfDay(for: day) >= expires { continue }
             if rendered[item.id] == nil {
                 let image: UIImage?
                 if let p = item.local { image = await PhoneMedia.image(id: p.id, large: false, cover: true) }
@@ -182,16 +185,17 @@ import WidgetKit
                 rendered[item.id] = jpeg
             }
             guard rendered[item.id] != nil else { continue }
-            let label = history ? "\(Calendar.current.component(.year,from:item.date)) 年的今天" : title
-            let routeExpiry = history
-                ? min(expires ?? .distantFuture, day.addingTimeInterval(2 * 86400))
-                : min(expires ?? .distantFuture, Date().addingTimeInterval(8 * 86400))
+            let label = history ? String(localized: "\(String(calendar.component(.year, from: item.date))) 年的今天") : title
+            let routeExpiry = PhotoCard.deadline(generated: generated, day: day, history: history,
+                                                sessionExpires: expires, calendar: calendar)
+            guard routeExpiry > Date() else { continue }
             let route = WidgetFilter.Route(token: UUID(), id: item.id, scope: item.remote == nil ? nil : scope,
                                           source: rules.source, expires: routeExpiry,
                                           fingerprint: ReplicaState.digest(item.revision))
             registry.append(route)
             let blobName = ReplicaState.digest(item.id) + ".jpg"
-            cards[history, default: []].append(PhotoCard(day: day, title: label, data: Data(), imageFile: blobName, token: route.token, expires: expires))
+            cards[history, default: []].append(PhotoCard(day: day, title: label, data: Data(), imageFile: blobName,
+                                                        token: route.token, routeExpiry: route.expires))
         }
         try Task.checkCancellation()
         guard ticket == generation, scope == store.visibleScope, expected?.matchesAccess(store.api) != false,
@@ -297,6 +301,8 @@ struct WidgetNavigation: ViewModifier {
     let store: GalleryStore
     let enabled: Bool
     let version: Int
+    @Environment(\.scenePhase) private var scene
+    @State private var previewDay = Calendar.current.startOfDay(for: Date())
     @State private var incoming: URL?
     @State private var selection: ViewerSelection?
     @State private var missing = false
@@ -306,7 +312,13 @@ struct WidgetNavigation: ViewModifier {
     }
     func body(content: Content) -> some View {
         content
-            .onOpenURL { url in if url.scheme == "luminagallery", url.host == "card" { incoming = url } }
+            .onOpenURL { url in
+                if url == PhotoCard.settingsURL {
+                    incoming = nil
+                    store.backupPage = nil
+                    store.selectTab(.account)
+                } else if url.scheme == "luminagallery", url.host == "card" { incoming = url }
+            }
             .task(id: "\(incoming?.absoluteString ?? "")-\(store.localReady)") {
                 guard store.localReady, let url = incoming else { return }
                 do {
@@ -325,7 +337,11 @@ struct WidgetNavigation: ViewModifier {
             .alert("照片暂时无法打开", isPresented: $missing) {
                 Button("知道了", role: .cancel) {}
             } message: { Text("照片可能已移除、被排除或不再可见。请在「我的」更新小组件。") }
-            .task(id: "\(enabled)-\(version)-\(store.localReady)-\(store.localGeneration)-\(store.canRead)-\(store.visibleScope?.uuidString ?? "")-\(sourceRevision)") {
+            .onChange(of: scene) { _, phase in
+                // A suspended app may resume days later with an unchanged photo library.
+                if enabled && phase == .active { previewDay = Calendar.current.startOfDay(for: Date()) }
+            }
+            .task(id: "\(enabled)-\(version)-\(previewDay.timeIntervalSinceReferenceDate)-\(store.localReady)-\(store.localGeneration)-\(store.canRead)-\(store.visibleScope?.uuidString ?? "")-\(sourceRevision)") {
                 guard store.localReady || !enabled else { return }
                 if enabled && DailyCards.filter.scope != nil && store.loadingRemote { return }
                 do {

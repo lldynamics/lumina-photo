@@ -205,16 +205,22 @@ extension GalleryAPI {
         if range.isEmpty { return [] }
         struct Batch: Decodable { let items: [RemotePhoto] }
         if let ids = catalog.legacy {
+            guard range.lowerBound >= 0, range.upperBound <= ids.count, range.count <= 256 else {
+                throw GalleryError.invalid
+            }
             var filter = ["allPhotosView":"1"]
             if catalog.favorites { filter["favorite"] = "1" }
-            var batch = try await items(GalleryPage(ids: Array(ids[range]), filter: filter))
-            for i in batch.indices {
-                if let offset = ids[range].firstIndex(of: batch[i].id) {
-                    batch[i].wallDay = catalog.stamp(at: offset)
-                    batch[i].wallOrder = WallOrder.capture.rawValue
-                }
+            // Legacy item responses may be reordered. Match identical copies in
+            // catalog order regardless of where a page starts or ends.
+            let batch = try await items(GalleryPage(ids: Array(ids[range]), filter: filter))
+            guard batch.count == range.count, Set(batch.map(\.id)).count == batch.count else { throw GalleryError.invalid }
+            var byID = Dictionary(uniqueKeysWithValues: batch.map { ($0.id, $0) })
+            return try range.map { offset in
+                guard var photo = byID.removeValue(forKey: ids[offset]) else { throw GalleryError.invalid }
+                photo.wallDay = catalog.stamp(at: offset)
+                photo.wallOrder = catalog.order.rawValue
+                return photo
             }
-            return batch
         }
         var query = try catalog.query(range)
         query["searchTags"] = "1"

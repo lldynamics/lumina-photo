@@ -156,7 +156,8 @@ import Photos
     }
 
     @MainActor static func main() async throws {
-        let store = TransferStore(url: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("queue.sqlite"))
+        let queueURL = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("queue.sqlite")
+        let store = TransferStore(url: queueURL)
         let work = UploadModel(store: store)
         let client = NASClient()
         if CommandLine.arguments.contains("--alternate") {
@@ -172,6 +173,10 @@ import Photos
         } catch PhotoReleaseError.changed {}
         print("PASS receiver identity guard and scan transport", client.base.absoluteString)
         let scope = client.scope(for: client.snapshot).key
+        do {
+            _ = try await work.scanSpaceRelease(client: client, filter: .init(), expectedScope: "changed-after-probe")
+            preconditionFailure("A different target must be rejected before reading local release records")
+        } catch PhotoReleaseError.changed {}
 
         let photo = AssetPart(sha256: String(repeating: "a", count: 64), bytes: 13, role: "photo")
         let live = [AssetPart(sha256: String(repeating: "b", count: 64), bytes: 11, role: "live-photo"),
@@ -584,6 +589,29 @@ import Photos
         UploadModel.assets["first"]?.isFavorite = false
         precondition(confirmation.last == .checkingOriginals(count: 4) && SystemPhotoRemoval.calls.isEmpty)
         work.results = fullPass.passed.map { $0.record.receipt }
+
+        // Abort the third manifest write. The transaction must roll back and no
+        // Photos prompt may be issued until the complete list can be read back.
+        let recoveryScope = try TransferStore.RecoveryScope(receiver: scope, device: NASClient.deviceId, token: client.token)
+        var probeDB: OpaquePointer?
+        precondition(sqlite3_open(queueURL.path, &probeDB) == SQLITE_OK)
+        defer { sqlite3_close(probeDB) }
+        let abortIndex = """
+            CREATE TRIGGER fail_manifest BEFORE INSERT ON recovery_receipts
+            WHEN (SELECT COUNT(*) FROM recovery_receipts) = 2
+            BEGIN SELECT RAISE(ABORT, 'test index unavailable'); END;
+            """
+        precondition(sqlite3_exec(probeDB, abortIndex, nil, nil, nil) == SQLITE_OK)
+        confirmation.removeAll()
+        do {
+            _ = try await work.commitSpaceRelease(client: client, result: fullPass) { confirmation.append($0) }
+            preconditionFailure("release authorized without durable recovery manifests")
+        } catch QueueStorageError.unavailable {}
+        let aborted = try store.recoveryPage(scope: recoveryScope, after: nil)
+        precondition(aborted.receipts.isEmpty && aborted.invalid == 0 && SystemPhotoRemoval.calls.isEmpty)
+        precondition(confirmation.last == .checkingOriginals(count: 4) && work.results.count == 4)
+        precondition(sqlite3_exec(probeDB, "DROP TRIGGER fail_manifest", nil, nil, nil) == SQLITE_OK)
+
         SystemPhotoRemoval.cancel = true
         confirmation.removeAll()
         do {
@@ -593,6 +621,10 @@ import Photos
         SystemPhotoRemoval.cancel = false
         precondition(confirmation.last == .systemConfirmation(count: 4) && !work.running)
         precondition(SystemPhotoRemoval.calls.isEmpty && work.results.count == 4)
+        let beforePrompt = try TransferStore(url: queueURL).recoveryPage(scope: recoveryScope, after: nil)
+        precondition(beforePrompt.receipts.count == 4 && beforePrompt.invalid == 0)
+        let stillPresent = try store.cachedBatch(Array(cleanSelection), scope: scope)
+        precondition(stillPresent.count == 4)
         print("PASS newly protected favorite and system cancellation preserve originals and receipts")
 
         // Commit exact passed set (photo + live + 2 videos)
@@ -616,6 +648,18 @@ import Photos
         let remainingCount = try store.count(scope: scope)
         precondition(work.cachedCount == remainingCount)
         precondition(work.galleryChanges.reloadReceipts)
+        let preserved = try TransferStore(url: queueURL).recoveryPage(scope: recoveryScope, after: nil)
+        precondition(preserved.receipts.count == 4 && preserved.invalid == 0 && preserved.cursor == nil)
+        for candidate in fullPass.passed {
+            let source = candidate.record.receipt
+            let matches = preserved.receipts.filter { $0.receiptId == source.receiptId && $0.label == source.label }
+            precondition(matches.count == 1 && matches[0].parts == source.parts && matches[0].hasCompleteInventory)
+            precondition(!matches[0].cleanupAllowedByAsset && !matches[0].verifiedBackup)
+        }
+        do {
+            _ = try await work.releaseReceipts(preserved.receipts, client: client, keepRecent: true)
+            preconditionFailure("recovery-only manifest authorized a second removal")
+        } catch PhotoReleaseError.changed {}
         print("PASS commitSpaceRelease safety guards, SQLite record cleanup, and multi-media deletion (photos + Live + videos)")
 
         try save("receipt-screen", [photo], changeReceipt: {
@@ -631,6 +675,23 @@ import Photos
         precondition(SystemPhotoRemoval.calls.count == 1)
         _ = try await work.releaseReceipts([row], client: client, keepRecent: true)
         precondition(SystemPhotoRemoval.calls.count == 2 && SystemPhotoRemoval.calls.last == ["receipt-screen"])
+
+        try save("refresh-failed", [photo], changeReceipt: {
+            $0.serverEligible = true; $0.backupVerified = true; $0.ingestStatus = "imported"
+        })
+        let refreshRow = try store.cached("refresh-failed", scope: scope)!.receipt
+        let abortRefresh = """
+            CREATE TRIGGER fail_refresh BEFORE DELETE ON records
+            BEGIN SELECT RAISE(ABORT, 'test cache unavailable'); END;
+            """
+        precondition(sqlite3_exec(probeDB, abortRefresh, nil, nil, nil) == SQLITE_OK)
+        let afterFailure = try await work.releaseReceipts([refreshRow], client: client, keepRecent: true)
+        precondition(sqlite3_exec(probeDB, "DROP TRIGGER fail_refresh", nil, nil, nil) == SQLITE_OK)
+        precondition(SystemPhotoRemoval.calls.count == 3 && SystemPhotoRemoval.calls.last == ["refresh-failed"])
+        precondition(afterFailure.cacheRefreshFailed && PhotoSpaceSummary(afterFailure, stage: .finished).detail.contains("增量缓存"))
+        let recoveryAfterFailure = try TransferStore(url: queueURL).recoveryPage(scope: recoveryScope, after: nil)
+        precondition(recoveryAfterFailure.receipts.count == 6 && recoveryAfterFailure.receipts.first?.label == "refresh-failed")
+        print("PASS manifest rollback before confirmation, durable sampling after cancellation/release, distinct duplicate labels and cache failure warning")
 
         // 7. Test PhotoSpaceSummary titles, breakdowns, and states
         let mixedFinished = PhotoSpaceSummary(committedPlan, stage: .finished)

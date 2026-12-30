@@ -11568,6 +11568,7046 @@
           }
         }
       }
+    },
+    "仅删除本机原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete from This Device Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅删除本机原件"
+          }
+        }
+      }
+    },
+    "仅移入 NAS 回收站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to NAS Trash Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅移入 NAS 回收站"
+          }
+        }
+      }
+    },
+    "同时删除本机与 NAS 原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete from Device and NAS"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时删除本机与 NAS 原件"
+          }
+        }
+      }
+    },
+    "从系统照片图库删除 %lld 项，保留 NAS 文件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete %lld items from Photos. Keep NAS files."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从系统照片图库删除 %lld 项，保留 NAS 文件。"
+          }
+        }
+      }
+    },
+    "将 %lld 项移入 NAS 回收站，保留本机原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move %lld items to NAS Trash. Keep the originals on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将 %lld 项移入 NAS 回收站，保留本机原件。"
+          }
+        }
+      }
+    },
+    "先将 %lld 项移入 NAS 回收站，再向系统申请删除 %lld 项本机原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move %lld items to NAS Trash first, then ask Photos to delete %lld originals from this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先将 %lld 项移入 NAS 回收站，再向系统申请删除 %lld 项本机原件。"
+          }
+        }
+      }
+    },
+    "目标图库为「%@」(%@)，其他用户也会看到变化。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This affects the library “%@” (%@). Other users will see the changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标图库为「%@」(%@)，其他用户也会看到变化。"
+          }
+        }
+      }
+    },
+    "系统删除若取消或失败，NAS 项目仍在回收站，可单独恢复。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If you cancel or Photos can’t delete the originals, the NAS items stay in Trash. You can restore them separately."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统删除若取消或失败，NAS 项目仍在回收站，可单独恢复。"
+          }
+        }
+      }
+    },
+    "%lld 项本机原件没有可确认的独立备份，可能是唯一副本。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld local originals have no verified independent backup. These may be your only copies."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项本机原件没有可确认的独立备份，可能是唯一副本。"
+          }
+        }
+      }
+    },
+    "若已启用 iCloud 照片，删除将同步到其他设备。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If iCloud Photos is on, this deletion will sync to your other devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "若已启用 iCloud 照片，删除将同步到其他设备。"
+          }
+        }
+      }
+    },
+    "NAS 不支持版本核验，请先更新相册服务并刷新图库。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This NAS can’t verify file versions. Update the library service and refresh your library."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 不支持版本核验，请先更新相册服务并刷新图库。"
+          }
+        }
+      }
+    },
+    "部分原件已不可访问，请检查照片权限并重新选择。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some originals are no longer available. Check Photos access and select the items again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分原件已不可访问，请检查照片权限并重新选择。"
+          }
+        }
+      }
+    },
+    "项目或所在图库已变化，请刷新后重新选择。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The items or their library changed. Refresh and select them again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目或所在图库已变化，请刷新后重新选择。"
+          }
+        }
+      }
+    },
+    "所选项目包含系统不允许删除的照片或视频。请取消选择这些项目。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos can’t delete some of the selected photos or videos. Deselect them and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选项目包含系统不允许删除的照片或视频。请取消选择这些项目。"
+          }
+        }
+      }
+    },
+    "当前 NAS 账号没有修改权限。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This NAS account can’t make changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前 NAS 账号没有修改权限。"
+          }
+        }
+      }
+    },
+    "NAS 未连接，请联网后刷新图库。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The NAS is offline. Reconnect and refresh your library."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 未连接，请联网后刷新图库。"
+          }
+        }
+      }
+    },
+    "当前图库或登录状态已变化，请返回图库重新选择。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The library or your sign-in status changed. Return to the library and select the items again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前图库或登录状态已变化，请返回图库重新选择。"
+          }
+        }
+      }
+    },
+    "另一项删除或恢复正在进行，请稍后再试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another deletion or restore is in progress. Try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另一项删除或恢复正在进行，请稍后再试。"
+          }
+        }
+      }
+    },
+    "未能确认全部 NAS 结果，请刷新回收站和图库后核对。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some NAS changes couldn’t be verified. Refresh Trash and the library to check the results."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能确认全部 NAS 结果，请刷新回收站和图库后核对。"
+          }
+        }
+      }
+    },
+    "已取消系统删除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion in Photos was canceled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消系统删除。"
+          }
+        }
+      }
+    },
+    "部分原件正在上传，请等上传完成后再删除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some originals are uploading. Wait for the upload to finish before deleting them."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分原件正在上传，请等上传完成后再删除。"
+          }
+        }
+      }
+    },
+    "原磁盘离线": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the original drive is offline"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原磁盘离线"
+          }
+        }
+      }
+    },
+    "原文件缺失": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the original file is missing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文件缺失"
+          }
+        }
+      }
+    },
+    "请先从服务器的系统废纸篓放回原文件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "restore the original file from the server’s system trash first"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先从服务器的系统废纸篓放回原文件"
+          }
+        }
+      }
+    },
+    "原文件或整理记录已变化": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the original file or its library record changed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文件或整理记录已变化"
+          }
+        }
+      }
+    },
+    "无法读取原文件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the original file can’t be read"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取原文件"
+          }
+        }
+      }
+    },
+    "需在 NAS 上检查原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "check the originals on the NAS"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需在 NAS 上检查原件"
+          }
+        }
+      }
+    },
+    "已从系统照片图库删除 %lld 项。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %lld items from Photos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已从系统照片图库删除 %lld 项。"
+          }
+        }
+      }
+    },
+    "NAS 回收站中已确认 %lld 项。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified %lld items in NAS Trash."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 回收站中已确认 %lld 项。"
+          }
+        }
+      }
+    },
+    "已将 %lld 项恢复到 NAS 图库。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restored %lld items to the NAS library."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %lld 项恢复到 NAS 图库。"
+          }
+        }
+      }
+    },
+    "未发起本机删除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No deletion was requested on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未发起本机删除。"
+          }
+        }
+      }
+    },
+    "部分 NAS 操作可能已完成，请到回收站核对。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some NAS changes may have completed. Check Trash."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分 NAS 操作可能已完成，请到回收站核对。"
+          }
+        }
+      }
+    },
+    "项目或权限已变化": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "items or permissions changed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目或权限已变化"
+          }
+        }
+      }
+    },
+    "请刷新后核对 NAS 恢复结果。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh to check the NAS restore results."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请刷新后核对 NAS 恢复结果。"
+          }
+        }
+      }
+    },
+    "%lld 项未恢复，%@。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unrestored items (%lld) — %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项未恢复，%@。"
+          }
+        }
+      }
+    },
+    "正在核对 NAS 和处理所选原件…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the NAS and processing selected originals…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对 NAS 和处理所选原件…"
+          }
+        }
+      }
+    },
+    "正在核对系统照片图库…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking your Photos library…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对系统照片图库…"
+          }
+        }
+      }
+    },
+    "请在系统提示中确认或取消删除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm or cancel deletion in the system prompt."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在系统提示中确认或取消删除。"
+          }
+        }
+      }
+    },
+    "删除所选项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Selected Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除所选项目"
+          }
+        }
+      }
+    },
+    "处理结果": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Results"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "处理结果"
+          }
+        }
+      }
+    },
+    "确认删除？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Deletion?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认删除？"
+          }
+        }
+      }
+    },
+    "已选 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld 项"
+          }
+        }
+      }
+    },
+    "本机 %lld 项 · NAS %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On device %lld · NAS %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机 %lld 项 · NAS %lld 项"
+          }
+        }
+      }
+    },
+    "其中 %lld 项已匹配两端。其余项目只处理所选来源中的原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items match on both sides. For other items, only originals in the selected sources are affected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其中 %lld 项已匹配两端。其余项目只处理所选来源中的原件。"
+          }
+        }
+      }
+    },
+    "%lld 项本机原件未确认有独立备份，可能是唯一副本。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld local originals have no verified independent backup. These may be your only copies."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项本机原件未确认有独立备份，可能是唯一副本。"
+          }
+        }
+      }
+    },
+    "%lld 项仍在上传队列中。删除本机原件会影响后续上传。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items are still queued. Deleting local originals can prevent them from uploading."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项仍在上传队列中。删除本机原件会影响后续上传。"
+          }
+        }
+      }
+    },
+    "%lld 项 NAS 原文件不可用，请先恢复原件或重新选择。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld NAS originals are unavailable. Restore the originals or select different items."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项 NAS 原文件不可用，请先恢复原件或重新选择。"
+          }
+        }
+      }
+    },
+    "选择删除范围": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Where to Delete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择删除范围"
+          }
+        }
+      }
+    },
+    "确认前正在核验 NAS 原件…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying NAS originals before confirmation…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认前正在核验 NAS 原件…"
+          }
+        }
+      }
+    },
+    "删除后如何恢复": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How to Recover Deleted Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除后如何恢复"
+          }
+        }
+      }
+    },
+    "前往系统「照片」的「最近删除」。启用 iCloud 照片时，删除也会同步到其他设备。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Recently Deleted in Photos. If iCloud Photos is on, this deletion syncs to other devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往系统「照片」的「最近删除」。启用 iCloud 照片时，删除也会同步到其他设备。"
+          }
+        }
+      }
+    },
+    "前往「我的」中的「回收站」恢复。变更会影响共享图库，独立保存的离线副本会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go to Account → Trash to restore these items. Changes affect the shared library. Separate offline copies are kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往「我的」中的「回收站」恢复。变更会影响共享图库，独立保存的离线副本会保留。"
+          }
+        }
+      }
+    },
+    "删除已完成": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion Complete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除已完成"
+          }
+        }
+      }
+    },
+    "部分完成": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partially Complete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分完成"
+          }
+        }
+      }
+    },
+    "删除未完成": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion Incomplete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除未完成"
+          }
+        }
+      }
+    },
+    "查看 NAS 回收站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View NAS Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看 NAS 回收站"
+          }
+        }
+      }
+    },
+    "如需恢复本机原件，请前往系统「照片」的「最近删除」。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To recover local originals, open Recently Deleted in Photos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如需恢复本机原件，请前往系统「照片」的「最近删除」。"
+          }
+        }
+      }
+    },
+    "连接 NAS 查看回收站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to Your NAS to View Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接 NAS 查看回收站"
+          }
+        }
+      }
+    },
+    "本机原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Originals"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机原件"
+          }
+        }
+      }
+    },
+    "系统照片 · 最近删除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos · Recently Deleted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统照片 · 最近删除"
+          }
+        }
+      }
+    },
+    "请打开系统「照片」App，在「最近删除」中找回本机照片和视频。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Recently Deleted in the Photos app to recover photos and videos on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请打开系统「照片」App，在「最近删除」中找回本机照片和视频。"
+          }
+        }
+      }
+    },
+    "恢复结果": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Results"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复结果"
+          }
+        }
+      }
+    },
+    "已清理 %lld 项，移入系统废纸篓 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleared %lld items and moved %@ to the system trash."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已清理 %lld 项，移入系统废纸篓 %@"
+          }
+        }
+      }
+    },
+    "另有 %lld 条文件保护提示，未变动文件已安全保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld more file protection notices. Files that weren’t moved have been kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另有 %lld 条文件保护提示，未变动文件已安全保留。"
+          }
+        }
+      }
+    },
+    "彻底清理结果": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleanup Results"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "彻底清理结果"
+          }
+        }
+      }
+    },
+    "清理提示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleanup Notice"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理提示"
+          }
+        }
+      }
+    },
+    "取消全选": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消全选"
+          }
+        }
+      }
+    },
+    "全选已加载的 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select All %lld Loaded Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全选已加载的 %lld 项"
+          }
+        }
+      }
+    },
+    "移入回收站的 NAS 照片和视频会显示在这里。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos and videos moved to NAS Trash appear here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移入回收站的 NAS 照片和视频会显示在这里。"
+          }
+        }
+      }
+    },
+    "正在读取回收站…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading Trash…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在读取回收站…"
+          }
+        }
+      }
+    },
+    "加载更多 · 剩余 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load More · %lld left"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更多 · 剩余 %lld 项"
+          }
+        }
+      }
+    },
+    "NAS 回收站 · %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS Trash · %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 回收站 · %lld 项"
+          }
+        }
+      }
+    },
+    "恢复后，原件会重新出现在有权访问该图库的用户的相册中。若原磁盘离线或文件已移走，请先在 NAS 上处理。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restored items reappear for everyone who has access to this library. If the drive is offline or the files have moved, fix this on the NAS first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复后，原件会重新出现在有权访问该图库的用户的相册中。若原磁盘离线或文件已移走，请先在 NAS 上处理。"
+          }
+        }
+      }
+    },
+    "正在恢复到 NAS 图库…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restoring to the NAS library…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在恢复到 NAS 图库…"
+          }
+        }
+      }
+    },
+    "正在核对回收站清单…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the contents of Trash…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对回收站清单…"
+          }
+        }
+      }
+    },
+    "正在核验原件并彻底清理…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying originals and clearing Trash…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核验原件并彻底清理…"
+          }
+        }
+      }
+    },
+    "恢复所选 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore %lld Selected Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复所选 %lld 项"
+          }
+        }
+      }
+    },
+    "恢复 %lld 项到 NAS 图库？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore %lld Items to the NAS Library?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复 %lld 项到 NAS 图库？"
+          }
+        }
+      }
+    },
+    "将恢复到 %@，不会下载或覆盖本机原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore to %@. This won’t download or overwrite local originals."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将恢复到 %@，不会下载或覆盖本机原件。"
+          }
+        }
+      }
+    },
+    "清空 NAS 回收站？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empty NAS Trash?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空 NAS 回收站？"
+          }
+        }
+      }
+    },
+    "彻底删除所选项目？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently Delete Selected Items?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "彻底删除所选项目？"
+          }
+        }
+      }
+    },
+    "确认清空回收站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empty Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认清空回收站"
+          }
+        }
+      }
+    },
+    "确认彻底删除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Permanently"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认彻底删除"
+          }
+        }
+      }
+    },
+    "%@ 已核对 %lld 项，共 %@。原件将移入 NAS 系统废纸篓或回收目录，无法在相册内撤销。清单变化后需重新核对。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ has verified %lld items totaling %@. Originals will move to the NAS system trash or recovery folder. You can’t undo this in Lumina. If the list changes, verify it again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 已核对 %lld 项，共 %@。原件将移入 NAS 系统废纸篓或回收目录，无法在相册内撤销。清单变化后需重新核对。"
+          }
+        }
+      }
+    },
+    "移入于 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved on %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移入于 %@"
+          }
+        }
+      }
+    },
+    "原文件不可用": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文件不可用"
+          }
+        }
+      }
+    },
+    "取消选择 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消选择 %@"
+          }
+        }
+      }
+    },
+    "选择 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择 %@"
+          }
+        }
+      }
+    },
+    "恢复 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复 %@"
+          }
+        }
+      }
+    },
+    "%lld 张实况": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Live Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 张实况"
+          }
+        }
+      }
+    },
+    "%lld 段视频": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld videos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 段视频"
+          }
+        }
+      }
+    },
+    "%lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项"
+          }
+        }
+      }
+    },
+    "、": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ", "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "、"
+          }
+        }
+      }
+    },
+    "已从系统照片移除 %@，NAS 原件已保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed %@ from Photos. NAS originals were kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已从系统照片移除 %@，NAS 原件已保留。"
+          }
+        }
+      }
+    },
+    "%lld 项原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld originals"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项原件"
+          }
+        }
+      }
+    },
+    "已将 %@移入「最近删除」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %@ to Recently Deleted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %@移入「最近删除」"
+          }
+        }
+      }
+    },
+    "复核后没有符合条件的原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No originals qualify after verification"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复核后没有符合条件的原件"
+          }
+        }
+      }
+    },
+    "暂无可释放的原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No originals are ready to remove"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无可释放的原件"
+          }
+        }
+      }
+    },
+    "已取消全部勾选（共 %lld 项可释放）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All deselected (%lld eligible)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消全部勾选（共 %lld 项可释放）"
+          }
+        }
+      }
+    },
+    "可释放 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to remove %@ after verification"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可释放 %@"
+          }
+        }
+      }
+    },
+    "已预筛 %@（待完整核验）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pre-screened %@ (full verification required)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已预筛 %@（待完整核验）"
+          }
+        }
+      }
+    },
+    "无法单独测量": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t measure separately"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法单独测量"
+          }
+        }
+      }
+    },
+    "未移除原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No originals removed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未移除原件"
+          }
+        }
+      }
+    },
+    "尚未移除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing removed yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未移除"
+          }
+        }
+      }
+    },
+    "（已按中途已核验结果执行）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " (only previously verified items were processed)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "（已按中途已核验结果执行）"
+          }
+        }
+      }
+    },
+    "本次复核跳过 %lld 项%@。NAS 原件已保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped %lld items during verification%@. NAS originals were kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次复核跳过 %lld 项%@。NAS 原件已保留。"
+          }
+        }
+      }
+    },
+    "已选 %lld / %lld 项 · 跳过 %lld 条记录。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected %lld of %lld items · Skipped %lld records."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld / %lld 项 · 跳过 %lld 条记录。"
+          }
+        }
+      }
+    },
+    "已检查 %lld 条备份记录，跳过 %lld 条。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked %lld backup records and skipped %lld."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查 %lld 条备份记录，跳过 %lld 条。"
+          }
+        }
+      }
+    },
+    "最近 7 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last 7 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 7 天"
+          }
+        }
+      }
+    },
+    "最近 14 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last 14 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 14 天"
+          }
+        }
+      }
+    },
+    "最近 30 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last 30 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 30 天"
+          }
+        }
+      }
+    },
+    "最近 60 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last 60 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 60 天"
+          }
+        }
+      }
+    },
+    "最近 90 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last 90 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 90 天"
+          }
+        }
+      }
+    },
+    "最近 180 天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last 180 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 180 天"
+          }
+        }
+      }
+    },
+    "最近 1 年": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last Year"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近 1 年"
+          }
+        }
+      }
+    },
+    "不限制": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Time Limit"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限制"
+          }
+        }
+      }
+    },
+    "仅照片与实况": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos and Live Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅照片与实况"
+          }
+        }
+      }
+    },
+    "不限": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Any Size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限"
+          }
+        }
+      }
+    },
+    "体积从大到小": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Largest First"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "体积从大到小"
+          }
+        }
+      }
+    },
+    "拍摄从旧到新": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oldest First"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拍摄从旧到新"
+          }
+        }
+      }
+    },
+    "拍摄从新到旧": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newest First"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拍摄从新到旧"
+          }
+        }
+      }
+    },
+    "保护规则与筛选": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protection and Filters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保护规则与筛选"
+          }
+        }
+      }
+    },
+    "备份未就绪": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backup Pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "备份未就绪"
+          }
+        }
+      }
+    },
+    "不支持清理的类型": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported for Removal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持清理的类型"
+          }
+        }
+      }
+    },
+    "本机状态异常": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Issues"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机状态异常"
+          }
+        }
+      }
+    },
+    "保留期内": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Within the retention period"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留期内"
+          }
+        }
+      }
+    },
+    "拍摄日期不明（已保护）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unknown date (protected)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拍摄日期不明（已保护）"
+          }
+        }
+      }
+    },
+    "已收藏（已保护）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite (protected)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已收藏（已保护）"
+          }
+        }
+      }
+    },
+    "不符合当前筛选条件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excluded by current filters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不符合当前筛选条件"
+          }
+        }
+      }
+    },
+    "已编辑、RAW 或特殊格式": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edited, RAW, or special format"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已编辑、RAW 或特殊格式"
+          }
+        }
+      }
+    },
+    "连拍照片": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Burst photo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连拍照片"
+          }
+        }
+      }
+    },
+    "隐藏项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden item"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏项目"
+          }
+        }
+      }
+    },
+    "共享图库或不可删除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared library or read-only item"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享图库或不可删除"
+          }
+        }
+      }
+    },
+    "尚未同步到独立备份盘": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Independent backup pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未同步到独立备份盘"
+          }
+        }
+      }
+    },
+    "网页入库处理中或失败": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Library import pending or failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页入库处理中或失败"
+          }
+        }
+      }
+    },
+    "NAS 主存储原件缺失或大小不符": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS original missing or size mismatch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 主存储原件缺失或大小不符"
+          }
+        }
+      }
+    },
+    "旧版或不完整回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Older or incomplete receipt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "旧版或不完整回执"
+          }
+        }
+      }
+    },
+    "测试回执（不可清理）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test receipt (removal disabled)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试回执（不可清理）"
+          }
+        }
+      }
+    },
+    "正在上传队列中": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In upload queue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在上传队列中"
+          }
+        }
+      }
+    },
+    "本机已删除、修改或无权访问": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local item deleted, modified, or inaccessible"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机已删除、修改或无权访问"
+          }
+        }
+      }
+    },
+    "本机原件读取失败": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read local original"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机原件读取失败"
+          }
+        }
+      }
+    },
+    "仅存于 iCloud（未下载原件）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only in iCloud (original not downloaded)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅存于 iCloud（未下载原件）"
+          }
+        }
+      }
+    },
+    "本机原件指纹与回执不一致": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local checksum doesn’t match receipt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机原件指纹与回执不一致"
+          }
+        }
+      }
+    },
+    "拍摄时间在当前保留天数内，可调短保留期后再释放。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The capture date falls within your retention period. To include this item, shorten the period."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拍摄时间在当前保留天数内，可调短保留期后再释放。"
+          }
+        }
+      }
+    },
+    "开启保留期时自动保护无拍摄日期的原件，防止误删。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When a retention period is set, undated originals are protected against accidental removal."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启保留期时自动保护无拍摄日期的原件，防止误删。"
+          }
+        }
+      }
+    },
+    "已开启「保留收藏项目」，可在下方关闭保护开关。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protect Favorites is on. You can turn it off below."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启「保留收藏项目」，可在下方关闭保护开关。"
+          }
+        }
+      }
+    },
+    "因媒体类型、最小体积或拍摄年份筛选未纳入。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excluded by media type, minimum size, or year."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "因媒体类型、最小体积或拍摄年份筛选未纳入。"
+          }
+        }
+      }
+    },
+    "仅支持备份，不支持自动释放，以免丢失编辑历史或 RAW 组合。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backup only. This protects edit history and RAW pairs from accidental removal."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅支持备份，不支持自动释放，以免丢失编辑历史或 RAW 组合。"
+          }
+        }
+      }
+    },
+    "连拍组不参与自动释放，请在相册中挑选后再处理。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bursts are excluded. Review them in Photos first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连拍组不参与自动释放，请在相册中挑选后再处理。"
+          }
+        }
+      }
+    },
+    "系统隐藏相簿中的项目默认不参与释放。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items in the Hidden album in Photos are excluded by default."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统隐藏相簿中的项目默认不参与释放。"
+          }
+        }
+      }
+    },
+    "非本机个人图库或系统不允许移除的项目。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This item is outside your personal library, or Photos doesn’t allow its removal."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "非本机个人图库或系统不允许移除的项目。"
+          }
+        }
+      }
+    },
+    "主存储已有文件，但独立备份盘尚未同步完成，请等待备份任务完成。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is on the primary drive. Wait for the separate backup drive to finish syncing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主存储已有文件，但独立备份盘尚未同步完成，请等待备份任务完成。"
+          }
+        }
+      }
+    },
+    "收件箱尚未完成入库或入库失败，请在「回执与高级核验」检查。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import from the inbox is pending or failed. Check Receipts and advanced checks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱尚未完成入库或入库失败，请在「回执与高级核验」检查。"
+          }
+        }
+      }
+    },
+    "NAS 主存储未找到对应大小原件，请重新备份后再释放。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The primary NAS drive has no original of the expected size. Back it up again before removal."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 主存储未找到对应大小原件，请重新备份后再释放。"
+          }
+        }
+      }
+    },
+    "缺少完整资源清单或非本设备回执，需重新备份。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The receipt is incomplete or belongs to a different device. Back up the item again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少完整资源清单或非本设备回执，需重新备份。"
+          }
+        }
+      }
+    },
+    "测试接收器生成的回执永不授予清理资格。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Receipts from a test receiver never qualify for removal."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试接收器生成的回执永不授予清理资格。"
+          }
+        }
+      }
+    },
+    "当前正在排队或上传中，等待完成后再释放。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This item is queued or uploading. Wait for the upload to finish."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前正在排队或上传中，等待完成后再释放。"
+          }
+        }
+      }
+    },
+    "系统相册中已移除、被编辑过或未授予访问权限。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The item was removed or edited in Photos, or access wasn’t granted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统相册中已移除、被编辑过或未授予访问权限。"
+          }
+        }
+      }
+    },
+    "无法读取本机原件，已跳过。请在系统相册中检查文件后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The local original couldn’t be read and was skipped. Check the file in Photos and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取本机原件，已跳过。请在系统相册中检查文件后重试。"
+          }
+        }
+      }
+    },
+    "未下载到本地，不会为清理主动拉取 iCloud 原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The original is only in iCloud. Lumina won’t download it for cleanup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未下载到本地，不会为清理主动拉取 iCloud 原件。"
+          }
+        }
+      }
+    },
+    "本机实时校验摘要与备份回执不符，已安全跳过。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The local checksum no longer matches the backup receipt. This item was skipped."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机实时校验摘要与备份回执不符，已安全跳过。"
+          }
+        }
+      }
+    },
+    "需要连接正式 NAS，并确认独立备份盘已挂载。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to a non-test NAS and make sure the separate backup drive is mounted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要连接正式 NAS，并确认独立备份盘已挂载。"
+          }
+        }
+      }
+    },
+    "照片、备份目标或授权已变化，请重新检查。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The photos, backup destination, or permissions changed. Check again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照片、备份目标或授权已变化，请重新检查。"
+          }
+        }
+      }
+    },
+    "本批核验时间过长，请减少选择数量后重新核验。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification took too long. Select fewer items and verify again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本批核验时间过长，请减少选择数量后重新核验。"
+          }
+        }
+      }
+    },
+    "正在处理其他任务，请稍后重新检查。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another task is running. Check again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在处理其他任务，请稍后重新检查。"
+          }
+        }
+      }
+    },
+    "请回到前台重新检查。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return to the app and check again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请回到前台重新检查。"
+          }
+        }
+      }
+    },
+    "正在停止核验，当前批次结束后会保留已核验结果。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stopping verification. Results will be kept when this batch finishes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在停止核验，当前批次结束后会保留已核验结果。"
+          }
+        }
+      }
+    },
+    "返回重新扫描剩余项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go Back and Rescan Remaining Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回重新扫描剩余项目"
+          }
+        }
+      }
+    },
+    "查看并调整待释放清单": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Items to Remove"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看并调整待释放清单"
+          }
+        }
+      }
+    },
+    "已选 %lld / %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld of %lld selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld / %lld"
+          }
+        }
+      }
+    },
+    "备份目标  %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backup Destination  %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "备份目标  %@"
+          }
+        }
+      }
+    },
+    "默认开启；关闭后收藏的照片与视频也可纳入释放。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On by default. Turn it off to include favorite photos and videos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认开启；关闭后收藏的照片与视频也可纳入释放。"
+          }
+        }
+      }
+    },
+    "拍摄年份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Year Taken"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拍摄年份"
+          }
+        }
+      }
+    },
+    "%@ 年": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 年"
+          }
+        }
+      }
+    },
+    "已关闭保留期保护（仅本次生效，下次进入将恢复已保存的安全保留期）。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retention is off for this visit only. Your saved retention period will apply next time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已关闭保留期保护（仅本次生效，下次进入将恢复已保存的安全保留期）。"
+          }
+        }
+      }
+    },
+    "开启保留期时会自动保护拍摄日期不明的原件。已编辑、RAW、连拍、隐藏与仅存于 iCloud 的项目始终跳过。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "While retention is on, undated originals are protected. Edited, RAW, burst, hidden, and iCloud-only items are always skipped."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启保留期时会自动保护拍摄日期不明的原件。已编辑、RAW、连拍、隐藏与仅存于 iCloud 的项目始终跳过。"
+          }
+        }
+      }
+    },
+    "仅纳入未编辑普通照片、完整实况照片与未编辑视频（MOV/MP4）。已编辑、RAW 组合、连拍、隐藏及仅存于 iCloud 的原件永不自动移除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only unedited photos, complete Live Photos, and unedited MOV or MP4 videos qualify. Edited items, RAW pairs, bursts, hidden items, and iCloud-only originals are always kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅纳入未编辑普通照片、完整实况照片与未编辑视频（MOV/MP4）。已编辑、RAW 组合、连拍、隐藏及仅存于 iCloud 的原件永不自动移除。"
+          }
+        }
+      }
+    },
+    "释放前必须满足：本机实时 SHA-256 与回执一致、NAS 主存储与独立挂载备份盘双盘 SHA-256 核验通过、且已配置的网页入库已完成。测试接收器与单盘永不授予清理资格。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The local SHA-256 checksum must match the receipt. Both primary NAS storage and a separate mounted backup drive must pass SHA-256 verification. If library import is enabled, it must finish first. Test receivers and single drives never qualify."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "释放前必须满足：本机实时 SHA-256 与回执一致、NAS 主存储与独立挂载备份盘双盘 SHA-256 核验通过、且已配置的网页入库已完成。测试接收器与单盘永不授予清理资格。"
+          }
+        }
+      }
+    },
+    "核验并移除 %lld 项（约 %@）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify and Remove %lld Items (About %@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验并移除 %lld 项（约 %@）"
+          }
+        }
+      }
+    },
+    "开始完整核验并移除 %lld 项原件？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify and Remove %lld Originals?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开始完整核验并移除 %lld 项原件？"
+          }
+        }
+      }
+    },
+    "预计释放约 %@。将核验本机原件、NAS 主存储和独立备份。仅在 iCloud 或已变化的项目会跳过。系统会请你确认删除通过核验的原件。NAS 原件保留。启用 iCloud 照片后，删除会同步到其他设备。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimated space savings are %@. Lumina will check the local originals, primary NAS storage, and independent backup. Changed and iCloud-only items will be skipped. Photos will ask you to confirm deletion of verified originals. The NAS originals stay in place. If iCloud Photos is on, deletion syncs to your other devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预计释放约 %@。将核验本机原件、NAS 主存储和独立备份。仅在 iCloud 或已变化的项目会跳过。系统会请你确认删除通过核验的原件。NAS 原件保留。启用 iCloud 照片后，删除会同步到其他设备。"
+          }
+        }
+      }
+    },
+    "已取消本次清理，未移除原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleanup canceled. No originals were removed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消本次清理，未移除原件。"
+          }
+        }
+      }
+    },
+    "扫描已取消。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan canceled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描已取消。"
+          }
+        }
+      }
+    },
+    "核验已停止，未移除任何原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification stopped. No originals were removed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验已停止，未移除任何原件。"
+          }
+        }
+      }
+    },
+    "核验已取消，未移除任何原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification canceled. No originals were removed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验已取消，未移除任何原件。"
+          }
+        }
+      }
+    },
+    "待释放清单已变化，请重新核验。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The list of items to remove changed. Verify again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待释放清单已变化，请重新核验。"
+          }
+        }
+      }
+    },
+    "系统删除已取消，未移除任何原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion in Photos was canceled. No originals were removed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统删除已取消，未移除任何原件。"
+          }
+        }
+      }
+    },
+    "当前 NAS 接收端版本不支持快速预检，点击移除时将执行完整双盘核验。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This NAS receiver doesn’t support a quick check. Choosing Remove starts full verification on both drives."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前 NAS 接收端版本不支持快速预检，点击移除时将执行完整双盘核验。"
+          }
+        }
+      }
+    },
+    "预计值按本次移除的原件大小计算。系统可能延后回收空间，整机可用空间的变化还受其他应用影响。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The estimate uses the size of the removed originals. Photos may free space later, and other apps can change available space."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预计值按本次移除的原件大小计算。系统可能延后回收空间，整机可用空间的变化还受其他应用影响。"
+          }
+        }
+      }
+    },
+    "按符合条件的原件大小估算。点击移除后将执行本机与 NAS 双盘完整 SHA-256 核验，实际回收量可能更少。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The estimate uses the size of eligible originals. Choosing Remove starts full SHA-256 verification on this device and both NAS drives. You might free less space."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按符合条件的原件大小估算。点击移除后将执行本机与 NAS 双盘完整 SHA-256 核验，实际回收量可能更少。"
+          }
+        }
+      }
+    },
+    "开启 iCloud 照片后，删除会同步到 iCloud 和其他设备。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If iCloud Photos is on, deletions sync to iCloud and your other devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启 iCloud 照片后，删除会同步到 iCloud 和其他设备。"
+          }
+        }
+      }
+    },
+    "打开系统「照片」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开系统「照片」"
+          }
+        }
+      }
+    },
+    "在「精选集」或侧边栏的「更多项目」中找到「最近删除」，按提示解锁。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Collections or the sidebar, find Recently Deleted under Utilities and unlock it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在「精选集」或侧边栏的「更多项目」中找到「最近删除」，按提示解锁。"
+          }
+        }
+      }
+    },
+    "只选择本次移除的项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select only the items you just removed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只选择本次移除的项目"
+          }
+        }
+      }
+    },
+    "点「选择」并逐项核对，再点「更多」→「删除」并确认。不确定时请保留，或选择「恢复」。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap Select and check each item. Tap More → Delete and confirm. If in doubt, keep the item or choose Recover."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点「选择」并逐项核对，再点「更多」→「删除」并确认。不确定时请保留，或选择「恢复」。"
+          }
+        }
+      }
+    },
+    "永久删除后无法从相册恢复。请勿点「全部删除」，以免误删其他照片或视频。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can’t restore items in Photos after permanent deletion. Avoid Delete All so you don’t lose other photos or videos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除后无法从相册恢复。请勿点「全部删除」，以免误删其他照片或视频。"
+          }
+        }
+      }
+    },
+    "查看设备储存空间": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Device Storage"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看设备储存空间"
+          }
+        }
+      }
+    },
+    "前往「设置」→「通用」→「%@ 储存空间」。这里只显示整机用量，更新可能有延迟。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Settings → General → %@ Storage. The total covers your entire device and can take time to update."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往「设置」→「通用」→「%@ 储存空间」。这里只显示整机用量，更新可能有延迟。"
+          }
+        }
+      }
+    },
+    "如何处理「最近删除」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using Recently Deleted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如何处理「最近删除」"
+          }
+        }
+      }
+    },
+    "项目通常会在「最近删除」保留 30 天，期间可以恢复。无需立即腾出空间时，等系统自动删除即可。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can usually recover items from Recently Deleted for 30 days. If you don’t need the space right away, wait for Photos to remove them automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目通常会在「最近删除」保留 30 天，期间可以恢复。无需立即腾出空间时，等系统自动删除即可。"
+          }
+        }
+      }
+    },
+    "%lld 项 · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项 · %@"
+          }
+        }
+      }
+    },
+    "跳过原因明细": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Why Items Were Skipped"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过原因明细"
+          }
+        }
+      }
+    },
+    "排序方式": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sort By"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排序方式"
+          }
+        }
+      }
+    },
+    "全选（%lld）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select All (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全选（%lld）"
+          }
+        }
+      }
+    },
+    "仅选视频（%lld）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Videos Only (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅选视频（%lld）"
+          }
+        }
+      }
+    },
+    "已选预计容量": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimated Selection Size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选预计容量"
+          }
+        }
+      }
+    },
+    "点击缩略图可只读预览。本次进入释放中心后，调整筛选或重新扫描都会保留手动取消的勾选。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap a thumbnail for a read-only preview. Items you deselect stay deselected when you filter or rescan during this visit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击缩略图可只读预览。本次进入释放中心后，调整筛选或重新扫描都会保留手动取消的勾选。"
+          }
+        }
+      }
+    },
+    "取消勾选 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消勾选 %@"
+          }
+        }
+      }
+    },
+    "勾选 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "勾选 %@"
+          }
+        }
+      }
+    },
+    "预览 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览 %@"
+          }
+        }
+      }
+    },
+    "加载更多（剩余 %lld 项）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load More (%lld left)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更多（剩余 %lld 项）"
+          }
+        }
+      }
+    },
+    "核验已在后台暂停": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification Paused in Background"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验已在后台暂停"
+          }
+        }
+      }
+    },
+    "已停止核验": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification Stopped"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停止核验"
+          }
+        }
+      }
+    },
+    "没有通过完整核验的项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Items Passed Full Verification"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有通过完整核验的项目"
+          }
+        }
+      }
+    },
+    "完整核验已完成（部分已安全跳过）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification Complete with Skipped Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完整核验已完成（部分已安全跳过）"
+          }
+        }
+      }
+    },
+    "已核验通过 %lld 项（约 %@），另有 %lld 项尚未核验。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items passed (about %@). %lld items still need verification."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已核验通过 %lld 项（约 %@），另有 %lld 项尚未核验。"
+          }
+        }
+      }
+    },
+    "共核验通过 %lld 项（约 %@），已安全跳过 %lld 项。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items passed (about %@). %lld were safely skipped."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共核验通过 %lld 项（约 %@），已安全跳过 %lld 项。"
+          }
+        }
+      }
+    },
+    "本次所选项目均未通过最终核验，未删除任何原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None of the selected items passed final verification. No originals were deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次所选项目均未通过最终核验，未删除任何原件。"
+          }
+        }
+      }
+    },
+    "核验跳过原因": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Why Verification Skipped Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验跳过原因"
+          }
+        }
+      }
+    },
+    "继续核验剩余 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Remaining %lld Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续核验剩余 %lld 项"
+          }
+        }
+      }
+    },
+    "仅移除已核验的 %lld 项（约 %@）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Only %lld Verified Items (About %@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅移除已核验的 %lld 项（约 %@）"
+          }
+        }
+      }
+    },
+    "移除前将再次确认本地未改动与 NAS 备份盘在线，仅将通过项移入「最近删除」。开启 iCloud 照片时删除会同步到其他设备。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before removal, Lumina rechecks local originals for changes and makes sure the NAS backup drive is online. Only verified items move to Recently Deleted. If iCloud Photos is on, deletions sync to your other devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除前将再次确认本地未改动与 NAS 备份盘在线，仅将通过项移入「最近删除」。开启 iCloud 照片时删除会同步到其他设备。"
+          }
+        }
+      }
+    },
+    "核验结果确认": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Verification Results"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验结果确认"
+          }
+        }
+      }
+    },
+    "核验双盘备份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Both Drives"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验双盘备份"
+          }
+        }
+      }
+    },
+    "正在确认备份目标…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the backup destination…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在确认备份目标…"
+          }
+        }
+      }
+    },
+    "最终确认": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Final Check"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最终确认"
+          }
+        }
+      }
+    },
+    "正在连接备份目标…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting to backup destination…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在连接备份目标…"
+          }
+        }
+      }
+    },
+    "读取备份记录": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read Backup Records"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读取备份记录"
+          }
+        }
+      }
+    },
+    "已读取 %lld / %lld 条": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read %lld of %lld records"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已读取 %lld / %lld 条"
+          }
+        }
+      }
+    },
+    "检查本机原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Local Originals"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查本机原件"
+          }
+        }
+      }
+    },
+    "已检查 %lld / %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked %lld of %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查 %lld / %lld 项"
+          }
+        }
+      }
+    },
+    "符合条件 %lld 项，已排除 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld eligible, %lld excluded"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "符合条件 %lld 项，已排除 %lld 项"
+          }
+        }
+      }
+    },
+    "检查 NAS 状态": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check NAS Status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查 NAS 状态"
+          }
+        }
+      }
+    },
+    "预检查主存储和独立备份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking primary storage and the independent backup"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检查主存储和独立备份"
+          }
+        }
+      }
+    },
+    "已检查 %lld 项，剩余 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked %lld items, %lld left"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查 %lld 项，剩余 %lld 项"
+          }
+        }
+      }
+    },
+    "查询入库回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking import receipts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查询入库回执"
+          }
+        }
+      }
+    },
+    "已查询 %lld 份，剩余 %lld 份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked %lld receipts, %lld left"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已查询 %lld 份，剩余 %lld 份"
+          }
+        }
+      }
+    },
+    "正在复查备份目标并整理清单…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechecking the backup destination and preparing the list…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在复查备份目标并整理清单…"
+          }
+        }
+      }
+    },
+    "SHA-256 核验 · 已处理 %lld / %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SHA-256 verification · %lld of %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SHA-256 核验 · 已处理 %lld / %lld 项"
+          }
+        }
+      }
+    },
+    "核验速度 %@/秒，预计剩余 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying at %@/s, about %@ left"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验速度 %@/秒，预计剩余 %@"
+          }
+        }
+      }
+    },
+    "已用 %@，正在估算速度和剩余时间…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ elapsed. Estimating speed and time remaining…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已用 %@，正在估算速度和剩余时间…"
+          }
+        }
+      }
+    },
+    "正在复查备份目标…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechecking backup destination…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在复查备份目标…"
+          }
+        }
+      }
+    },
+    "已通过 %lld 项 · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld passed · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %lld 项 · %@"
+          }
+        }
+      }
+    },
+    "已安全跳过 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld safely skipped"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安全跳过 %lld 项"
+          }
+        }
+      }
+    },
+    "当前：%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前：%@"
+          }
+        }
+      }
+    },
+    "%lld 小时 %lld 分": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld hr %lld min"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 小时 %lld 分"
+          }
+        }
+      }
+    },
+    "%lld 分 %lld 秒": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld min %lld sec"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 分 %lld 秒"
+          }
+        }
+      }
+    },
+    "%lld 秒": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld sec"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 秒"
+          }
+        }
+      }
+    },
+    "正在复查 NAS 备份盘…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechecking the NAS backup drive…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在复查 NAS 备份盘…"
+          }
+        }
+      }
+    },
+    "正在核验第 %lld / %lld 批": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying batch %lld of %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核验第 %lld / %lld 批"
+          }
+        }
+      }
+    },
+    "已核验 %lld 项，剩余 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified %lld items, %lld left"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已核验 %lld 项，剩余 %lld 项"
+          }
+        }
+      }
+    },
+    "正在复查备份目标和 %lld 项本机原件…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechecking the backup destination and %lld local originals…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在复查备份目标和 %lld 项本机原件…"
+          }
+        }
+      }
+    },
+    "等待系统确认移除 %lld 项原件…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Photos to confirm removal of %lld originals…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待系统确认移除 %lld 项原件…"
+          }
+        }
+      }
+    },
+    "正在刷新本机图库…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshing your local library…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在刷新本机图库…"
+          }
+        }
+      }
+    },
+    "帮助与隐私": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Help & Privacy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帮助与隐私"
+          }
+        }
+      }
+    },
+    "使用指南": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User Guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用指南"
+          }
+        }
+      }
+    },
+    "数据存储与删除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data Storage and Deletion"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据存储与删除"
+          }
+        }
+      }
+    },
+    "技术支持与常见问题": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Support and FAQ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技术支持与常见问题"
+          }
+        }
+      }
+    },
+    "Lumina 相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lumina Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lumina 相册"
+          }
+        }
+      }
+    },
+    "隐私政策": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacy Policy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐私政策"
+          }
+        }
+      }
+    },
+    "无需注册。在「照片」页选择允许查看的照片，即可浏览、对比和整理。你可以随时在系统设置中调整访问范围。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No account is needed. In Photos, choose which photos to share with Lumina, then browse, compare, and organize them. You can change access in Settings at any time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无需注册。在「照片」页选择允许查看的照片，即可浏览、对比和整理。你可以随时在系统设置中调整访问范围。"
+          }
+        }
+      }
+    },
+    "分析照片与画质": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Analyze Photos and Quality"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分析照片与画质"
+          }
+        }
+      }
+    },
+    "家里已运行 Lumina Photo 服务时，使用管理员提供的 HTTPS 地址和账号登录。浏览图库和备份照片需要分别授权。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If you run Lumina Photo at home, sign in using the HTTPS address and account from your administrator. Browsing and backup require separate permissions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "家里已运行 Lumina Photo 服务时，使用管理员提供的 HTTPS 地址和账号登录。浏览图库和备份照片需要分别授权。"
+          }
+        }
+      }
+    },
+    "浏览家庭图库": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browse Your Family Library"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览家庭图库"
+          }
+        }
+      }
+    },
+    "配对上传接收端，确认目标后先试传几张照片。自动备份默认关闭。上传后请核验独立副本，并试着恢复原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pair an upload receiver and check the destination. Try a few photos first. Automatic backup is off by default. After uploading, verify the independent copy and try restoring an original."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对上传接收端，确认目标后先试传几张照片。自动备份默认关闭。上传后请核验独立副本，并试着恢复原件。"
+          }
+        }
+      }
+    },
+    "系统照片": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos Library"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统照片"
+          }
+        }
+      }
+    },
+    "删除本机原件或释放空间会向系统请求确认。开启 iCloud 照片后，删除会同步到其他设备。请先确认备份可恢复。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos asks you to confirm before deleting local originals or freeing space. With iCloud Photos on, deletion syncs to your other devices. Check that you can restore your backups first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除本机原件或释放空间会向系统请求确认。开启 iCloud 照片后，删除会同步到其他设备。请先确认备份可恢复。"
+          }
+        }
+      }
+    },
+    "本机索引与私密相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Index and Private Vault"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机索引与私密相册"
+          }
+        }
+      }
+    },
+    "在「我的 → 整理工作台 → 分析照片与画质 → 管理本机索引」清除文字、画质与指纹索引。清除索引会保留原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To clear the text, image quality, and fingerprint indexes, go to Account → Organization Studio → Analyze Photos and Quality → Manage Local Index. Your originals will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在「我的 → 整理工作台 → 分析照片与画质 → 管理本机索引」清除文字、画质与指纹索引。清除索引会保留原件。"
+          }
+        }
+      }
+    },
+    "私密相册保存在本机。卸载、换机或重设生物识别前，请逐本导出加密备份，把恢复码与文件分开保管。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your Private Vault is stored on this device. Before removing the app, changing devices, or resetting biometrics, export an encrypted backup of each album. Keep its recovery code separate from the file."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "私密相册保存在本机。卸载、换机或重设生物识别前，请逐本导出加密备份，把恢复码与文件分开保管。"
+          }
+        }
+      }
+    },
+    "NAS 与离线副本": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS and Offline Copies"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 与离线副本"
+          }
+        }
+      }
+    },
+    "备份保存在你配对的接收端。关闭自动备份后，请检查仍在进行的任务。退出图库账号会清除该账号的离线内容，接收端的原件仍会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backups are stored on your paired receiver. Check for ongoing tasks after turning off automatic backup. Signing out clears offline content for that library account. Originals on the receiver are kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "备份保存在你配对的接收端。关闭自动备份后，请检查仍在进行的任务。退出图库账号会清除该账号的离线内容，接收端的原件仍会保留。"
+          }
+        }
+      }
+    },
+    "移入 NAS 回收站会影响其他成员。清空前请确认无需恢复。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moving items to NAS Trash affects other members. Make sure nobody needs to restore them before emptying Trash."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移入 NAS 回收站会影响其他成员。清空前请确认无需恢复。"
+          }
+        }
+      }
+    },
+    "未能连接 NAS，原件状态尚未更新。请联网后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to the NAS. Original file status hasn’t been updated. Reconnect and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能连接 NAS，原件状态尚未更新。请联网后重试。"
+          }
+        }
+      }
+    },
+    "%@ 年的今天": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On This Day in %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 年的今天"
+          }
+        }
+      }
+    },
+    "抽样检查释放前的备份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Backups Saved Before Removal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "抽样检查释放前的备份"
+          }
+        }
+      }
+    },
+    "这里只显示当前目标在系统确认释放前保存的回执，包括随后取消的操作。清除增量缓存会保留这些记录。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These receipts are for the current destination and were saved before system confirmation, including requests canceled later. Clearing the incremental backup cache keeps these receipts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里只显示当前目标在系统确认释放前保存的回执，包括随后取消的操作。清除增量缓存会保留这些记录。"
+          }
+        }
+      }
+    },
+    "没有匹配的回执。可返回读取更多历史回执。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching receipts. Go back to load more history."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的回执。可返回读取更多历史回执。"
+          }
+        }
+      }
+    },
+    "已读取的恢复回执中没有匹配项。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matches in the loaded recovery receipts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已读取的恢复回执中没有匹配项。"
+          }
+        }
+      }
+    },
+    "已跳过 %lld 条损坏的恢复回执。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped %lld damaged recovery receipts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过 %lld 条损坏的恢复回执。"
+          }
+        }
+      }
+    },
+    "正在读取恢复回执…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading recovery receipts…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在读取恢复回执…"
+          }
+        }
+      }
+    },
+    "重试读取恢复回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Loading Recovery Receipts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试读取恢复回执"
+          }
+        }
+      }
+    },
+    "读取更多恢复回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load More Recovery Receipts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读取更多恢复回执"
+          }
+        }
+      }
+    },
+    "已保存恢复回执，但增量缓存未能刷新，请检查本机存储后重新连接。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " Recovery receipts were saved but the incremental backup cache couldn’t refresh. Check device storage and reconnect."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存恢复回执，但增量缓存未能刷新，请检查本机存储后重新连接。"
+          }
+        }
+      }
+    },
+    "可在「回执与高级核验」中抽样检查释放前的备份。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " You can check backups saved before removal in Receipts and advanced checks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在「回执与高级核验」中抽样检查释放前的备份。"
+          }
+        }
+      }
+    },
+    "无法核对删除范围。请刷新列表，若仍无法核对，请升级 NAS 相册服务。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify what would be deleted. Refresh the list. If this continues, update the NAS library service."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核对删除范围。请刷新列表，若仍无法核对，请升级 NAS 相册服务。"
+          }
+        }
+      }
+    },
+    "删除范围已变化，请刷新后重新确认。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The items to delete have changed. Refresh and confirm again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除范围已变化，请刷新后重新确认。"
+          }
+        }
+      }
+    },
+    "NAS 存储空间不足（HTTP 507）。请检查目标卷的可用空间和预留容量，腾出空间后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough NAS storage (HTTP 507). Check available and reserved space on the volume. Free some space and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 存储空间不足（HTTP 507）。请检查目标卷的可用空间和预留容量，腾出空间后重试。"
+          }
+        }
+      }
+    },
+    "本机存储空间不足。请在系统设置中检查可用空间，腾出空间后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough device storage. Check available space in Settings. Free some space and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机存储空间不足。请在系统设置中检查可用空间，腾出空间后重试。"
+          }
+        }
+      }
+    },
+    "当前网络无法访问 NAS。请连接可访问 NAS 的网络后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This network can’t reach the NAS. Connect to a network with access and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前网络无法访问 NAS。请连接可访问 NAS 的网络后重试。"
+          }
+        }
+      }
+    },
+    "与 NAS 的连接中断。请检查网络，恢复连接后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The NAS connection was interrupted. Check your network and try again when reconnected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与 NAS 的连接中断。请检查网络，恢复连接后重试。"
+          }
+        }
+      }
+    },
+    "无法连接 NAS。请核对地址和端口，并确认服务已启动。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t connect to the NAS. Check the address and port and make sure the service is running."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接 NAS。请核对地址和端口，并确认服务已启动。"
+          }
+        }
+      }
+    },
+    "当前网络不允许传输。请连接 Wi-Fi 或检查蜂窝数据设置。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfers are unavailable on this network. Connect to Wi-Fi or check your cellular settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前网络不允许传输。请连接 Wi-Fi 或检查蜂窝数据设置。"
+          }
+        }
+      }
+    },
+    "仍可浏览本机照片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can still browse local photos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍可浏览本机照片。"
+          }
+        }
+      }
+    },
+    "正在显示上次缓存的预览。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing the last cached preview."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在显示上次缓存的预览。"
+          }
+        }
+      }
+    },
+    "整理本机照片无需登录，可以只允许查看选中的照片。\n连接 NAS 可浏览家庭图库，备份需另行配对。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can organize local photos without signing in. You can limit access to selected photos.\nConnect to a NAS to browse your family library. Pair separately for backups."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "整理本机照片无需登录，可以只允许查看选中的照片。\n连接 NAS 可浏览家庭图库，备份需另行配对。"
+          }
+        }
+      }
+    },
+    "将把选中的 %lld 项加密复制到本机私密相册，系统相册和 NAS 原件不会被删除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy and encrypt %lld items in your Private Vault on this device. Originals in Photos and on the NAS will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将把选中的 %lld 项加密复制到本机私密相册，系统相册和 NAS 原件不会被删除。"
+          }
+        }
+      }
+    },
+    "本机导入版本": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Version to Import"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机导入版本"
+          }
+        }
+      }
+    },
+    "原片": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原片"
+          }
+        }
+      }
+    },
+    "系统编辑成片": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edited in Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统编辑成片"
+          }
+        }
+      }
+    },
+    "未编辑的项目保存原片。已编辑但无法读取成片时会停止，可为剩余项目改选原片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unedited items use the original. If the edited version is unavailable, import stops. You can switch to originals for the remaining items."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未编辑的项目保存原片。已编辑但无法读取成片时会停止，可为剩余项目改选原片。"
+          }
+        }
+      }
+    },
+    "同意将 %lld 张实况照片仅存为静态画面": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I agree to save %lld Live Photos as still images only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同意将 %lld 张实况照片仅存为静态画面"
+          }
+        }
+      }
+    },
+    "导入范围": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What’s Included"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入范围"
+          }
+        }
+      }
+    },
+    "每项仅保存一个文件，不含实况动态片段、其他版本或编辑记录。仅在 NAS 上的项目保存 NAS 原件。请保留源文件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One file per item. Motion from Live Photos, other versions, and edit history aren’t included. NAS-only items use the NAS original. Keep your source files."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每项仅保存一个文件，不含实况动态片段、其他版本或编辑记录。仅在 NAS 上的项目保存 NAS 原件。请保留源文件。"
+          }
+        }
+      }
+    },
+    "正在加密导入 %lld / %lld…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypting and importing %lld of %lld…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加密导入 %lld / %lld…"
+          }
+        }
+      }
+    },
+    "重试剩余 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry %lld Remaining Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试剩余 %lld 项"
+          }
+        }
+      }
+    },
+    "加密导入 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypt and Import %lld Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密导入 %lld 项"
+          }
+        }
+      }
+    },
+    "已导入 %lld 项，实况照片仅保存静态画面。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld items. Only still images were saved for Live Photos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入 %lld 项，实况照片仅保存静态画面。"
+          }
+        }
+      }
+    },
+    "已加密导入 %lld 项到「%@」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld encrypted items into “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加密导入 %lld 项到「%@」"
+          }
+        }
+      }
+    },
+    "已导入 %lld / %lld 项：%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld of %lld items. %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入 %lld / %lld 项：%@"
+          }
+        }
+      }
+    },
+    "无法解密或播放视频。请检查文件是否完整、格式是否受支持。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t decrypt or play the video. Check that the file is intact and its format is supported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法解密或播放视频。请检查文件是否完整、格式是否受支持。"
+          }
+        }
+      }
+    },
+    "尚未确认目标图库。请在备份设置中核对地址，点“保存并测试连接”后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The destination library hasn’t been verified. Check the address in Backup Settings, tap Save & Test Connection, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未确认目标图库。请在备份设置中核对地址，点“保存并测试连接”后重试。"
+          }
+        }
+      }
+    },
+    "接收端或目标图库已变化，未传任务已保留。请恢复原目标。若确需更换图库，请解除配对后重新配对，并重新选择照片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The receiver or destination library changed. Pending tasks were kept. Restore the original destination. To switch libraries, unpair, pair again, and reselect your photos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接收端或目标图库已变化，未传任务已保留。请恢复原目标。若确需更换图库，请解除配对后重新配对，并重新选择照片。"
+          }
+        }
+      }
+    },
+    "未找到可用的自动配对服务，可扫码连接。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No automatic pairing service found. Scan a QR code to connect."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到可用的自动配对服务，可扫码连接。"
+          }
+        }
+      }
+    },
+    "配对失败，请检查权限和接收端，或使用扫码配对。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing failed. Check permissions and the receiver, or scan a QR code."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对失败，请检查权限和接收端，或使用扫码配对。"
+          }
+        }
+      }
+    },
+    "已撤销设备，NAS 中的照片予以保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Access revoked. Photos on the NAS have been kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已撤销设备，NAS 中的照片予以保留。"
+          }
+        }
+      }
+    },
+    "撤销这台设备的备份权限？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revoke Backup Access for This Device?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "撤销这台设备的备份权限？"
+          }
+        }
+      }
+    },
+    "撤销 %@ · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revoke %@ · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "撤销 %@ · %@"
+          }
+        }
+      }
+    },
+    "测速失败 · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speed test failed · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测速失败 · %@"
+          }
+        }
+      }
+    },
+    "已暂停，": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused. "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停，"
+          }
+        }
+      }
+    },
+    "管理本机索引": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Local Index"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理本机索引"
+          }
+        }
+      }
+    },
+    "清除文字、画质与指纹索引": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Text, Quality, and Fingerprint Indexes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除文字、画质与指纹索引"
+          }
+        }
+      }
+    },
+    "清除本机分析结果和识别文字？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Local Analysis Results and Recognized Text?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除本机分析结果和识别文字？"
+          }
+        }
+      }
+    },
+    "清除本机文字、画质、重复检测和原件匹配指纹缓存。保留照片、备份回执和上传任务，回执仍可用于识别已备份的照片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear local text, quality, duplicate detection, and matching indexes. Your photos, upload tasks, and backup receipts will stay. Receipts can still identify backed-up photos."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除本机文字、画质、重复检测和原件匹配指纹缓存。保留照片、备份回执和上传任务，回执仍可用于识别已备份的照片。"
+          }
+        }
+      }
+    },
+    "相册精选": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Album Highlights"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相册精选"
+          }
+        }
+      }
+    },
+    "人物精选": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "People Highlights"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "人物精选"
+          }
+        }
+      }
+    },
+    "照片可能已移除、被排除或不再可见。请在「我的」更新小组件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This photo may have been removed, excluded, or become unavailable. Refresh the widget in Account."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照片可能已移除、被排除或不再可见。请在「我的」更新小组件。"
+          }
+        }
+      }
+    },
+    "照片暂时无法打开": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t Open Photo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照片暂时无法打开"
+          }
+        }
+      }
+    },
+    "已暂停，%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused. %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停，%@"
+          }
+        }
+      }
+    },
+    "图库或筛选条件已变化，请核对更新后的数量再试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The library or filters changed. Check the updated count and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图库或筛选条件已变化，请核对更新后的数量再试。"
+          }
+        }
+      }
+    },
+    "核验并上传全部（%lld 项）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify and Upload All (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验并上传全部（%lld 项）"
+          }
+        }
+      }
+    },
+    "核验并上传所选相册（%lld 项）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify and Upload Selected Albums (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验并上传所选相册（%lld 项）"
+          }
+        }
+      }
+    },
+    "核验并上传（%lld 项）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify and Upload (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验并上传（%lld 项）"
+          }
+        }
+      }
+    },
+    "核验并上传": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify and Upload"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验并上传"
+          }
+        }
+      }
+    },
+    "此文件已有其他设备或旧配对的分片。请等待原任务完成，或更新 NAS 接收端后重试此项。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file has an unfinished upload from another device or an earlier pairing. Wait for that upload to finish, or update the NAS receiver and retry this file."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件已有其他设备或旧配对的分片。请等待原任务完成，或更新 NAS 接收端后重试此项。"
+          }
+        }
+      }
+    },
+    "已删除相册「%@」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted album “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除相册「%@」"
+          }
+        }
+      }
+    },
+    "正在核对目录及子目录…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the folder and its subfolders…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对目录及子目录…"
+          }
+        }
+      }
+    },
+    "包含项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Included Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含项目"
+          }
+        }
+      }
+    },
+    "将目录及子目录内的项目移入 NAS 回收站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move items in this folder and its subfolders to NAS Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将目录及子目录内的项目移入 NAS 回收站"
+          }
+        }
+      }
+    },
+    "可以在 NAS 回收站恢复。若文件夹内还有其他文件，目录会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can restore these items from NAS Trash. The folder will stay on disk if it contains other files."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以在 NAS 回收站恢复。若文件夹内还有其他文件，目录会保留。"
+          }
+        }
+      }
+    },
+    "重新核对": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新核对"
+          }
+        }
+      }
+    },
+    "确认删除「%@」？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete “%@”?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认删除「%@」？"
+          }
+        }
+      }
+    },
+    "目录及子目录内的 %lld 项将移入 NAS 回收站。清单变化时会停止。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items in this folder and its subfolders will move to NAS Trash. Deletion will stop if the list changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录及子目录内的 %lld 项将移入 NAS 回收站。清单变化时会停止。"
+          }
+        }
+      }
+    },
+    "仅在该目录完全为空时删除。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The folder will be deleted only if it’s completely empty."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在该目录完全为空时删除。"
+          }
+        }
+      }
+    },
+    "已删除目录「%@」，%lld 项已移入回收站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted folder “%@” and moved %lld items to Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除目录「%@」，%lld 项已移入回收站"
+          }
+        }
+      }
+    },
+    "已删除空目录「%@」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted empty folder “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除空目录「%@」"
+          }
+        }
+      }
+    },
+    "%lld 项已移入回收站，磁盘上的目录已保留": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %lld items to Trash. The folder was kept on disk."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项已移入回收站，磁盘上的目录已保留"
+          }
+        }
+      }
+    },
+    "目录内仍有文件，已保留目录和文件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The folder still contains files. The folder and its contents were kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录内仍有文件，已保留目录和文件"
+          }
+        }
+      }
+    },
+    "一并删除的子相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subalbums to Delete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一并删除的子相册"
+          }
+        }
+      }
+    },
+    "一并删除的分享链接": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share Links to Delete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一并删除的分享链接"
+          }
+        }
+      }
+    },
+    "一并删除的子标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtags to Delete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一并删除的子标签"
+          }
+        }
+      }
+    },
+    "移除关联的项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items to Unlink"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除关联的项目"
+          }
+        }
+      }
+    },
+    "包含所有下级和回收站中仍有关联的项目，同一项目只计一次。照片和视频原件会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes items linked through nested groups and items still linked in Trash. Each item is counted once. Original photos and videos will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含所有下级和回收站中仍有关联的项目，同一项目只计一次。照片和视频原件会保留。"
+          }
+        }
+      }
+    },
+    "继续删除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue Deleting"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续删除"
+          }
+        }
+      }
+    },
+    "相册及所有子相册的分组和分享链接将永久删除，其他成员也会受到影响。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This album, all its subalbums, and their share links will be permanently deleted. This affects other members too."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相册及所有子相册的分组和分享链接将永久删除，其他成员也会受到影响。"
+          }
+        }
+      }
+    },
+    "标签及所有子标签将从关联项目上永久移除，其他成员也会受到影响。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This tag and all its subtags will be permanently removed from linked items. This affects other members too."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签及所有子标签将从关联项目上永久移除，其他成员也会受到影响。"
+          }
+        }
+      }
+    },
+    "正在删除…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在删除…"
+          }
+        }
+      }
+    },
+    "重新核对删除范围": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Affected Items Again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新核对删除范围"
+          }
+        }
+      }
+    },
+    "正在核对删除范围…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking Affected Items…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对删除范围…"
+          }
+        }
+      }
+    },
+    "删除 NAS 相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete NAS Album"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 NAS 相册"
+          }
+        }
+      }
+    },
+    "删除 NAS 标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete NAS Tag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 NAS 标签"
+          }
+        }
+      }
+    },
+    "确认永久删除「%@」？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently Delete “%@”?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认永久删除「%@」？"
+          }
+        }
+      }
+    },
+    "永久删除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Permanently"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除"
+          }
+        }
+      }
+    },
+    "同时删除 %lld 个子相册和 %lld 条分享链接，移除与 %lld 个项目的关联。原件保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This also deletes %lld subalbums and %lld share links, and unlinks %lld items. Originals will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时删除 %lld 个子相册和 %lld 条分享链接，移除与 %lld 个项目的关联。原件保留。"
+          }
+        }
+      }
+    },
+    "同时删除 %lld 个子标签，移除与 %lld 个项目的关联。原件保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This also deletes %lld subtags and unlinks %lld items. Originals will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时删除 %lld 个子标签，移除与 %lld 个项目的关联。原件保留。"
+          }
+        }
+      }
+    },
+    "已移出 %lld 项，跳过 %lld 个非直接成员。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed %lld items. Skipped %lld items that weren’t added directly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移出 %lld 项，跳过 %lld 个非直接成员。"
+          }
+        }
+      }
+    },
+    "已移出 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移出 %lld 项"
+          }
+        }
+      }
+    },
+    "所选照片没有直接加入此相册。请打开所属子相册移出，或刷新后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None of these photos were added directly to this album. Open their subalbum to remove them, or refresh and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选照片没有直接加入此相册。请打开所属子相册移出，或刷新后重试。"
+          }
+        }
+      }
+    },
+    "已从「%@」移出": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed from “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已从「%@」移出"
+          }
+        }
+      }
+    },
+    "从「%@」移出 %lld 项？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Items from “%@” (%lld)?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从「%@」移出 %lld 项？"
+          }
+        }
+      }
+    },
+    "仅移出直接加入此相册的项目，跳过 %lld 个非直接成员。保留原件和子相册关联，子相册中的照片仍会显示。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only items added directly will be removed. %lld other items will be skipped. Originals and subalbum links are kept. Photos in subalbums will remain visible."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅移出直接加入此相册的项目，跳过 %lld 个非直接成员。保留原件和子相册关联，子相册中的照片仍会显示。"
+          }
+        }
+      }
+    },
+    "仅从当前相册移除关联，不会删除手机或 NAS 中的照片原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This only unlinks items from the current album. Originals on your device and NAS will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅从当前相册移除关联，不会删除手机或 NAS 中的照片原件。"
+          }
+        }
+      }
+    },
+    "去重后 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld unique items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "去重后 %lld 项"
+          }
+        }
+      }
+    },
+    "已不在当前自动备份范围内。请检查相册、筛选条件和照片权限，或移出队列。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Outside the current automatic backup selection. Check your albums, filters, and Photos permissions, or remove this item from the queue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已不在当前自动备份范围内。请检查相册、筛选条件和照片权限，或移出队列。"
+          }
+        }
+      }
+    },
+    "这些项目已不在当前自动备份范围内，任务已暂停。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These tasks were paused because the items are no longer part of the automatic backup selection."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些项目已不在当前自动备份范围内，任务已暂停。"
+          }
+        }
+      }
+    },
+    "完成 %lld 项。另有 %lld 项已不在自动备份范围内，已暂停。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finished %lld items. Paused %lld items that are no longer part of the automatic backup selection."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成 %lld 项。另有 %lld 项已不在自动备份范围内，已暂停。"
+          }
+        }
+      }
+    },
+    "点击授权并选择": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Access and Select"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击授权并选择"
+          }
+        }
+      }
+    },
+    "未选择（共 %lld 个相册）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None selected (%lld albums)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择（共 %lld 个相册）"
+          }
+        }
+      }
+    },
+    "已选 %lld 个 · %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld selected · %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld 个 · %lld 项"
+          }
+        }
+      }
+    },
+    "直接关联 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld linked directly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接关联 %lld 项"
+          }
+        }
+      }
+    },
+    "目标文件夹": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target Folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标文件夹"
+          }
+        }
+      }
+    },
+    "目录名称": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folder Name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录名称"
+          }
+        }
+      }
+    },
+    "目录路径": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folder Path"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录路径"
+          }
+        }
+      }
+    },
+    "删除此文件夹": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete This Folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除此文件夹"
+          }
+        }
+      }
+    },
+    "清除索引": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Index"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除索引"
+          }
+        }
+      }
+    },
+    "图库分析": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Library Analysis"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图库分析"
+          }
+        }
+      }
+    },
+    "无法完成读回，请检查网络、临时空间和备份卷。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read the backup. Check the network, temporary storage, and backup drive."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法完成读回，请检查网络、临时空间和备份卷。"
+          }
+        }
+      }
+    },
+    "等待连接": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待连接"
+          }
+        }
+      }
+    },
+    "正在备份 %lld / %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backing up %lld of %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在备份 %lld / %lld"
+          }
+        }
+      }
+    },
+    "队列 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items in queue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "队列 %lld 项"
+          }
+        }
+      }
+    },
+    "%lld 项失败，查看并重试": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld failed. Review and retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项失败，查看并重试"
+          }
+        }
+      }
+    },
+    "管理 NAS 与连接诊断": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage NAS and Check Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理 NAS 与连接诊断"
+          }
+        }
+      }
+    },
+    "下载与离线相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloads and Offline Albums"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载与离线相册"
+          }
+        }
+      }
+    },
+    "「连接 NAS」可识别相册地址和备份配对码。浏览和备份分别授权。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect NAS recognizes gallery addresses and backup pairing codes. Browsing and backup need separate permissions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「连接 NAS」可识别相册地址和备份配对码。浏览和备份分别授权。"
+          }
+        }
+      }
+    },
+    "开启后在本机保留已加载的列表和看过的缩略图，离线时可能显示上次的内容。关闭会清除离线预览。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep loaded lists and viewed thumbnails on this device. Offline previews may show older content. Turning this off clears them."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后在本机保留已加载的列表和看过的缩略图，离线时可能显示上次的内容。关闭会清除离线预览。"
+          }
+        }
+      }
+    },
+    "管理系统照片权限": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Photos Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理系统照片权限"
+          }
+        }
+      }
+    },
+    "匹配本机与 NAS 原件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Match Device and NAS Originals"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匹配本机与 NAS 原件"
+          }
+        }
+      }
+    },
+    "停止匹配": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Matching"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止匹配"
+          }
+        }
+      }
+    },
+    "在设置中允许照片访问": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Photos Access in Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在设置中允许照片访问"
+          }
+        }
+      }
+    },
+    "逐项计算本机原件指纹，不上传照片或下载 iCloud 原件。对已加载且大小相符的候选照片，NAS 会按需读取原件补算指纹。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check local originals without uploading photos or downloading iCloud originals. For matching file sizes, the NAS may read originals to calculate missing checksums."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "逐项计算本机原件指纹，不上传照片或下载 iCloud 原件。对已加载且大小相符的候选照片，NAS 会按需读取原件补算指纹。"
+          }
+        }
+      }
+    },
+    "未完成 · ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incomplete · "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未完成 · "
+          }
+        }
+      }
+    },
+    "测试 · ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test · "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试 · "
+          }
+        }
+      }
+    },
+    "Lumina · 抽样恢复": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lumina · Sample Restore"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lumina · 抽样恢复"
+          }
+        }
+      }
+    },
+    "仅核对所选备份副本和主媒体的解码结果，不授予清理资格。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This checks only the selected backup copies and decoding of their primary media. It doesn’t authorize deletion."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅核对所选备份副本和主媒体的解码结果，不授予清理资格。"
+          }
+        }
+      }
+    },
+    "通过 ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passed "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 "
+          }
+        }
+      }
+    },
+    "失败 ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失败 "
+          }
+        }
+      }
+    },
+    "正在停止…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stopping…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在停止…"
+          }
+        }
+      }
+    },
+    "正在核对 ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对 "
+          }
+        }
+      }
+    },
+    "通过 · ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passed · "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 · "
+          }
+        }
+      }
+    },
+    "失败 · ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed · "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失败 · "
+          }
+        }
+      }
+    },
+    "分享报告（含文件名）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share Report (Includes Filenames)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分享报告（含文件名）"
+          }
+        }
+      }
+    },
+    "本次抽样报告": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sample Restore Report"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次抽样报告"
+          }
+        }
+      }
+    },
+    "每次最多选 %lld 项。只从独立副本读回到临时目录，检查资源摘要、照片解码、视频播放与实况配对。检查后移除临时文件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select up to %lld items. Lumina reads only the independent backup into temporary storage to check file checksums, image decoding, video playback, and Live Photo pairs. Temporary files are removed after the check."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次最多选 %lld 项。只从独立副本读回到临时目录，检查资源摘要、照片解码、视频播放与实况配对。检查后移除临时文件。"
+          }
+        }
+      }
+    },
+    "不写入照片图库，不改变回执和清理资格。旧回执可能需要原设备上的接收器主令牌。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This doesn’t save to Photos or change receipts or removal eligibility. Older receipts may need the receiver’s original master token on the same device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不写入照片图库，不改变回执和清理资格。旧回执可能需要原设备上的接收器主令牌。"
+          }
+        }
+      }
+    },
+    "停止抽样": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Checking"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止抽样"
+          }
+        }
+      }
+    },
+    "已选 %lld / %lld 项 · 预计下载 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected %lld of %lld · About %@ to download"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld / %lld 项 · 预计下载 %@"
+          }
+        }
+      }
+    },
+    "开始抽样恢复": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Sample Restore"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开始抽样恢复"
+          }
+        }
+      }
+    },
+    "从当前回执中选择": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select from Receipts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从当前回执中选择"
+          }
+        }
+      }
+    },
+    "搜索文件名、照片、视频或实况": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search by filename, photo, video, or Live Photo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索文件名、照片、视频或实况"
+          }
+        }
+      }
+    },
+    "清单不完整，需重新备份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incomplete inventory. Back up again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清单不完整，需重新备份"
+          }
+        }
+      }
+    },
+    "测试": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试"
+          }
+        }
+      }
+    },
+    "显示更多回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show More Receipts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示更多回执"
+          }
+        }
+      }
+    },
+    "待授权": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Access Required"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待授权"
+          }
+        }
+      }
+    },
+    "允许访问照片并统计数量": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Photos Access and Count Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许访问照片并统计数量"
+          }
+        }
+      }
+    },
+    "刷新图库统计": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Library Counts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新图库统计"
+          }
+        }
+      }
+    },
+    "一键全选所有相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select All Albums"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一键全选所有相册"
+          }
+        }
+      }
+    },
+    "取消全选相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect All Albums"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消全选相册"
+          }
+        }
+      }
+    },
+    "选择照片或视频（%lld）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select Photos or Videos (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择照片或视频（%lld）"
+          }
+        }
+      }
+    },
+    "未授予照片图库权限，无法读取所选原件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos permission is needed to read the selected originals."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未授予照片图库权限，无法读取所选原件。"
+          }
+        }
+      }
+    },
+    "前往系统设置开启权限": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Access in Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往系统设置开启权限"
+          }
+        }
+      }
+    },
+    "当前为受限访问，只能读取已授权的照片。可直接增选可访问照片或在系统设置中放开全部权限。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Access is limited to selected photos. Select more photos or allow full access in Settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前为受限访问，只能读取已授权的照片。可直接增选可访问照片或在系统设置中放开全部权限。"
+          }
+        }
+      }
+    },
+    "选择更多可访问照片": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select More Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择更多可访问照片"
+          }
+        }
+      }
+    },
+    "此相册": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Album"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此相册"
+          }
+        }
+      }
+    },
+    "已暂停，未删除照片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused. No photos were deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停，未删除照片。"
+          }
+        }
+      }
+    },
+    "已选 %lld 项 · 无法读取 %lld 项 · 按条件排除 %lld 项 · 可上传 %lld 项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld selected · %lld unreadable · %lld excluded by filters · %lld ready to upload"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld 项 · 无法读取 %lld 项 · 按条件排除 %lld 项 · 可上传 %lld 项"
+          }
+        }
+      }
+    },
+    "移除所选恢复回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Selected Recovery Receipts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除所选恢复回执"
+          }
+        }
+      }
+    },
+    "移除所选恢复回执？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Selected Recovery Receipts?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除所选恢复回执？"
+          }
+        }
+      }
+    },
+    "仅移除本机回执": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Local Receipts Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅移除本机回执"
+          }
+        }
+      }
+    },
+    "NAS 原件和独立备份不受影响。移除后将无法使用这些回执抽样检查，操作无法撤销。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS originals and independent backups won’t be affected. You won’t be able to use these receipts for spot checks again. This action can’t be undone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 原件和独立备份不受影响。移除后将无法使用这些回执抽样检查，操作无法撤销。"
+          }
+        }
+      }
+    },
+    "无法移除所选回执，请重新打开后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t remove the selected receipts. Reopen this screen and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法移除所选回执，请重新打开后重试。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

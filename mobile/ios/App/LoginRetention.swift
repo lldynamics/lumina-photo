@@ -139,7 +139,7 @@ private struct RenewLogin: View {
         Task {
             defer { running = false }
             do { try await store.renew(session, passcode: entered); dismiss() }
-            catch { issue = error.localizedDescription }
+            catch { issue = TransferRules.connectionError(error) }
         }
     }
 }

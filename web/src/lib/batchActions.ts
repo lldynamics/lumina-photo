@@ -1,6 +1,21 @@
 import { compareDuplicateCandidates } from '../../../shared/duplicateOrder';
 import type { DuplicateGroup, MediaItem, SemanticSearchResponse } from './types';
 
+// A parent view includes descendants. Only remove links stored on this album.
+export function directAlbumRemoval(ids: number[], buckets: Array<{ ids: number[] }>) {
+  const selected = new Set(ids);
+  const direct = new Set<number>();
+  for (const bucket of buckets) {
+    for (const id of bucket.ids) if (selected.has(id)) direct.add(id);
+  }
+  const mediaIds = [...selected].filter(id => direct.has(id));
+  if (!mediaIds.length) throw new Error('所选项目没有直接加入当前精选集，请打开所属子精选集移除，或刷新后重试');
+  const skipped = selected.size - mediaIds.length;
+  const message = [`从当前精选集移除直接加入的 ${mediaIds.length} 项？原件和子精选集中的关联会保留。`];
+  if (skipped) message.push(`另有 ${skipped} 项未直接加入，已跳过。`);
+  return { request: { mediaIds, requireAll: true }, message: message.join('\n') };
+}
+
 export function updateDuplicateOrder(groups: DuplicateGroup[], id: number, patch: Partial<MediaItem>) {
   return groups.map(group => {
     if (!group.items.some(item => item.id === id)) return group;

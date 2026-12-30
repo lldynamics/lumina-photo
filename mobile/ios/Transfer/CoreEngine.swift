@@ -503,7 +503,7 @@ extension UploadModel {
             let isCloudOnly = nsErr.domain == PHPhotosErrorDomain && nsErr.code == PHPhotosError.networkAccessRequired.rawValue
             let reasonText = isCloudOnly
                 ? "此项目原件仅存于 iCloud，请开启「允许从 iCloud 拉取原件」并连接 Wi-Fi 后重试。"
-                : error.localizedDescription
+                : TransferRules.connectionError(error)
             entry.state = manual ? .paused : (cancelled || blocking) ? .waiting : .failed
             entry.reason = cancelled ? nil : reasonText
             entry.forceReverify = true
@@ -519,10 +519,10 @@ extension UploadModel {
                     try store.update(entryToSave, endpoint: endpoint)
                 }.value
             }
-            catch { message = "已暂停，" + error.localizedDescription; pause(); return }
+            catch { message = TransferRules.pausedReasonPrefix + TransferRules.connectionError(error); pause(); return }
             if blocking && !cancelled && !paused {
                 transientFailure = temporary
-                message = "已暂停，" + reasonText
+                message = TransferRules.pausedReasonPrefix + reasonText
                 pause()
             }
         }
@@ -742,7 +742,7 @@ extension UploadModel {
             let skipped = page.invalid > 0 ? " 跳过 \(page.invalid) 项异常记录，请重新核验。" : ""
             message = "本页读取 \(page.receipts.count) 项，共 \(page.total) 条历史回执。历史记录不能直接用于清理。" + skipped
         } catch {
-            if generation == queueGeneration { message = error.localizedDescription }
+            if generation == queueGeneration { message = TransferRules.connectionError(error) }
         }
     }
 
@@ -767,7 +767,7 @@ extension UploadModel {
         } catch {
             if generation == queueGeneration {
                 preparingQueue = false
-                message = error.localizedDescription
+                message = TransferRules.connectionError(error)
             }
         }
     }
@@ -821,7 +821,7 @@ extension UploadModel {
             if error is URLError {
                 receiverFailed(error, endpoint: client.canonicalEndpoint, generation: generation)
             } else {
-                statusError = error.localizedDescription
+                statusError = TransferRules.connectionError(error)
             }
             message = TransferRules.connectionError(error)
         }

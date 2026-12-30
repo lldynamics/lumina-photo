@@ -204,6 +204,7 @@ struct CollectionGrid: View {
     @State private var dropped = [GalleryItem]()
     @State private var pendingDrop: (id: UUID, values: Set<String>, link: AlbumLink, revision: Int)?
     @State private var deletingAlbum: AlbumLink?
+    @State private var deletingNASAlbum: NASCollectionDeletion?
     @State private var shareTarget: ShareTarget?
     @State private var folderCreate: AlbumLink?
     @State private var folderRename: AlbumLink?
@@ -261,6 +262,12 @@ struct CollectionGrid: View {
                 ) { msg, _ in toast = msg }
             }
         }
+        .sheet(item: $deletingNASAlbum) { request in
+            NASCollectionDeletionSheet(request: request) {
+                toast = String(localized: "已删除相册「\(request.title)」")
+                await store.refreshRemote()
+            }
+        }
         .confirmationDialog("删除相册「\(deletingAlbum?.title ?? "")」？",
                             isPresented: Binding(get: { deletingAlbum != nil }, set: { if !$0 { deletingAlbum = nil } }),
                             titleVisibility: .visible) {
@@ -269,7 +276,7 @@ struct CollectionGrid: View {
                     deletingAlbum = nil
                     Task {
                         do {
-                            try await AlbumMembershipActions.deleteAlbum(target, store: store)
+                            try await AlbumMembershipActions.deleteLocalAlbum(target, store: store)
                             toast = "已删除相册「\(target.title)」"
                         } catch { errorMsg = error.localizedDescription }
                     }
@@ -363,7 +370,11 @@ struct CollectionGrid: View {
                             }
                             if link.editable || (link.filter["albumId"] != nil && canWriteNAS) {
                                 Divider()
-                                Button("删除相册", systemImage: "trash", role: .destructive) { deletingAlbum = link }
+                                Button("删除相册", systemImage: "trash", role: .destructive) {
+                                    if let id = link.filter["albumId"].flatMap(Int.init), let api = store.api {
+                                        deletingNASAlbum = NASCollectionDeletion(kind: .album, id: id, title: link.title, api: api)
+                                    } else if link.editable { deletingAlbum = link }
+                                }
                             } else if link.filter["libraryId"] != nil,
                                       let path = link.filter["folderPath"], !path.isEmpty, !store.offline, canWriteNAS {
                                 Divider()

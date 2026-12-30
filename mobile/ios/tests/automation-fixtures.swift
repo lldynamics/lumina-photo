@@ -74,6 +74,7 @@ struct AutomationFixtures {
         let legacyJSON = #"{"onlyCharging":true,"pauseOnLowPower":true,"ssid":"","notifications":false,"live":true,"maxParallel":2,"webLinks":{},"endpoints":["https://wan.example.com:18370"],"automatic":{"endpoint":"","scope":"","albumIDs":[],"allLibrary":false,"kind":"","range":"","iCloud":false,"omitScreenshots":false,"omitRecordings":false,"omitHidden":true}}"#
         let legacyRules = try JSONDecoder().decode(TransferRules.self, from: Data(legacyJSON.utf8))
         precondition(legacyRules.alternateEndpoints.isEmpty && legacyRules.endpoints == ["https://wan.example.com:18370"])
+        precondition(legacyRules.receiverScopes.isEmpty && legacyRules.expectedScope(for: legacyRules.endpoints[0]) == nil)
         // LAN/WAN preference ordering: local HTTPS endpoint always wins over WAN primary.
         let wanPrimary = "https://nas.example.com:18370"
         let lanAlt = "https://192.168.1.88:18370"
@@ -82,6 +83,16 @@ struct AutomationFixtures {
         precondition(old.receiverDraft(primary: wanPrimary, token: "A").alternate.isEmpty)
         rules.verifiedAlternates[wanPrimary] = VerifiedAlternate(endpoint: lanAlt, scope: "A")
         let verified = try JSONDecoder().decode(TransferRules.self, from: JSONEncoder().encode(rules))
+        precondition(verified.expectedScope(for: wanPrimary) == "A")
+        var pinned = verified
+        pinned.receiverScopes[wanPrimary] = "A"
+        pinned.verifiedAlternates.removeAll()
+        pinned.automatic = BackupPlanSettings()
+        let restoredPairing = try JSONDecoder().decode(TransferRules.self, from: JSONEncoder().encode(pinned))
+        precondition(restoredPairing.expectedScope(for: wanPrimary) == "A")
+        precondition(restoredPairing.expectedScope(for: lanAlt) == nil)
+        pinned.receiverScopes[wanPrimary] = nil
+        precondition(pinned.expectedScope(for: wanPrimary) == nil)
         var draft = verified.receiverDraft(primary: wanPrimary, token: "A")
         precondition(draft.alternate == lanAlt)
         draft.primary = "https://second.example.com"

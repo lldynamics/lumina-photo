@@ -192,7 +192,7 @@ struct PhotoSpaceView: View {
                 Text("释放概览")
             } footer: {
                 if let host = URL(string: endpoint)?.host {
-                    Text("备份目标  " + host)
+                    Text("备份目标  \(host)")
                 }
             }
 
@@ -222,7 +222,7 @@ struct PhotoSpaceView: View {
 
                 Picker("媒体类型", selection: $filter.media) {
                     ForEach(SpaceReleaseMediaFilter.allCases) { item in
-                        Text(item.rawValue).tag(item)
+                        Text(LocalizedStringKey(item.rawValue)).tag(item)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -259,8 +259,8 @@ struct PhotoSpaceView: View {
                 Text("保护与筛选规则")
             } footer: {
                 Text(filter.retention == .unlimited
-                     ? "已关闭保留期保护（仅本次生效，下次进入将恢复已保存的安全保留期）。"
-                     : "开启保留期时会自动保护拍摄日期不明的原件。已编辑、RAW、连拍、隐藏与仅存于 iCloud 的项目始终跳过。")
+                     ? String(localized: "已关闭保留期保护（仅本次生效，下次进入将恢复已保存的安全保留期）。")
+                     : String(localized: "开启保留期时会自动保护拍摄日期不明的原件。已编辑、RAW、连拍、隐藏与仅存于 iCloud 的项目始终跳过。"))
             }
 
             RecentlyDeletedGuide(expanded: $guideExpanded)
@@ -281,7 +281,7 @@ struct PhotoSpaceView: View {
             }
         }
         .galleryOLEDBackground()
-        .navigationTitle(presetTitle ?? "空间释放中心")
+        .navigationTitle(presetTitle ?? String(localized: "空间释放中心"))
         .safeAreaInset(edge: .bottom) {
             if !isBusy, scan != nil, finishedSummary == nil, !selectedIDs.isEmpty {
                 Button(role: .destructive) {
@@ -302,12 +302,12 @@ struct PhotoSpaceView: View {
                 startVerification(resuming: nil)
             }
         } message: {
-            Text("预计释放约 \(formatByteSize(selectedBytes))。系统将先对所选项执行本机与 NAS 双盘 SHA-256 核验；全部通过后拉起系统删除确认，若有仅在 iCloud 或状态变化的项会自动安全跳过并先向你汇报。NAS 原件保留。")
+            Text("预计释放约 \(formatByteSize(selectedBytes))。将核验本机原件、NAS 主存储和独立备份。仅在 iCloud 或已变化的项目会跳过。系统会请你确认删除通过核验的原件。NAS 原件保留。启用 iCloud 照片后，删除会同步到其他设备。")
         }
         .sheet(isPresented: $showVerifySummarySheet, onDismiss: {
             if !verifySheetActionTaken && pendingVerifyResult != nil {
                 pendingVerifyResult = nil
-                outcome = "已取消本次清理，未移除原件。"
+                outcome = String(localized: "已取消本次清理，未移除原件。")
             }
         }) {
             if let result = pendingVerifyResult {
@@ -327,7 +327,7 @@ struct PhotoSpaceView: View {
                         verifySheetActionTaken = true
                         showVerifySummarySheet = false
                         pendingVerifyResult = nil
-                        outcome = "已取消本次清理，未移除原件。"
+                        outcome = String(localized: "已取消本次清理，未移除原件。")
                     }
                 )
             }
@@ -392,8 +392,9 @@ struct PhotoSpaceView: View {
             do {
                 guard scanToken == token else { return }
                 try Task.checkCancellation()
-                let client = try NASClient(endpoint: endpoint, token: self.token)
-                let result = try await work.scanSpaceRelease(client: client, filter: currentFilter) { update in
+                let (client, status) = try await TransferAutomation.shared.resolveReceiver(endpoint: endpoint, token: self.token)
+                let result = try await work.scanSpaceRelease(client: client, filter: currentFilter,
+                                                             expectedScope: client.scope(for: status).key) { update in
                     guard !Task.isCancelled, scanToken == token else { return }
                     scanProgress = update
                 }
@@ -407,7 +408,7 @@ struct PhotoSpaceView: View {
                 guard scanToken == token else { return }
                 scan = nil
                 // A cancelled URL request can also finish with URLError.
-                outcome = Task.isCancelled || error is CancellationError ? "扫描已取消。" : error.localizedDescription
+                outcome = Task.isCancelled || error is CancellationError ? String(localized: "扫描已取消。") : TransferRules.connectionError(error)
             }
         }
     }
@@ -433,7 +434,9 @@ struct PhotoSpaceView: View {
                 control.endBackgroundGrace()
             }
             do {
-                let client = try NASClient(endpoint: endpoint, token: self.token)
+                let (client, _) = try await TransferAutomation.shared.resolveReceiver(
+                    endpoint: endpoint, token: self.token, scope: scan.scope
+                )
                 let result = try await work.verifySpaceRelease(
                     client: client,
                     scan: scan,
@@ -451,7 +454,7 @@ struct PhotoSpaceView: View {
                     // 100% passed in foreground -> proceed directly to system deletion confirmation.
                     commitResult(result)
                 } else if result.stoppedEarly && result.passed.isEmpty && !result.pausedByBackground {
-                    outcome = "核验已停止，未移除任何原件。"
+                    outcome = String(localized: "核验已停止，未移除任何原件。")
                 } else {
                     pendingVerifyResult = result
                     if phase == .active {
@@ -460,9 +463,9 @@ struct PhotoSpaceView: View {
                     }
                 }
             } catch is CancellationError {
-                if verifyToken == token { outcome = "核验已取消，未移除任何原件。" }
+                if verifyToken == token { outcome = String(localized: "核验已取消，未移除任何原件。") }
             } catch {
-                if verifyToken == token { outcome = error.localizedDescription }
+                if verifyToken == token { outcome = TransferRules.connectionError(error) }
             }
         }
     }
@@ -473,7 +476,7 @@ struct PhotoSpaceView: View {
         guard let scan, scan.generation == result.generation, scan.scope == result.scope,
               scan.reviewID == result.reviewID, result.requestedIDs == selectedIDs,
               result.passed.allSatisfy({ selectedIDs.contains($0.id) }) else {
-            outcome = "待释放清单已变化，请重新核验。"
+            outcome = String(localized: "待释放清单已变化，请重新核验。")
             return
         }
         commitProgress = .checkingTarget
@@ -485,7 +488,9 @@ struct PhotoSpaceView: View {
                 commitJob = nil
             }
             do {
-                let client = try NASClient(endpoint: endpoint, token: token)
+                let (client, _) = try await TransferAutomation.shared.resolveReceiver(
+                    endpoint: endpoint, token: token, scope: result.scope
+                )
                 let plan = try await work.commitSpaceRelease(client: client, result: result) { update in
                     commitProgress = update
                 }
@@ -500,9 +505,9 @@ struct PhotoSpaceView: View {
                 selection.refresh([])
                 if summary.moved { guideExpanded = true }
             } catch is CancellationError {
-                outcome = "系统删除已取消，未移除任何原件。"
+                outcome = String(localized: "系统删除已取消，未移除任何原件。")
             } catch {
-                outcome = error.localizedDescription
+                outcome = TransferRules.connectionError(error)
             }
         }
     }

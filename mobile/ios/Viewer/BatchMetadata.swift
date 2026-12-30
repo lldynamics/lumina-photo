@@ -328,7 +328,7 @@ struct TagsManagerView: View {
     @State private var tags = [MediaTag]()
     @State private var loading = true
     @State private var newPath = ""
-    @State private var deleting: MediaTag?
+    @State private var deleting: NASCollectionDeletion?
     @State private var renaming: MediaTag?
     @State private var renameText = ""
     @State private var busy = false
@@ -367,13 +367,17 @@ struct TagsManagerView: View {
                             HStack {
                                 Label(tag.path, systemImage: "tag")
                                 Spacer()
-                                Text("\(tag.itemCount ?? 0) 项")
+                                Text("直接关联 \(tag.itemCount ?? 0) 项")
                                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                             }
                         }
-                        .swipeActions(edge: .trailing) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if store.api?.session.isReadOnly != true {
-                                Button("删除", role: .destructive) { deleting = tag }
+                                Button("删除", role: .destructive) {
+                                    if let api = store.api {
+                                        deleting = NASCollectionDeletion(kind: .tag, id: tag.id, title: tag.path, api: api)
+                                    }
+                                }.disabled(busy || store.offline)
                                 Button("重命名") {
                                     renaming = tag
                                     renameText = tag.path
@@ -385,9 +389,13 @@ struct TagsManagerView: View {
             }
         }
         .navigationTitle("NAS 标签管理")
-        .confirmationDialog("删除标签？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { tag in
-            Button("删除「\(tag.path)」", role: .destructive) { Task { await delete(tag) } }
-        } message: { _ in Text("将从关联照片上移除此标签。") }
+        .sheet(item: $deleting) { request in
+            NASCollectionDeletionSheet(request: request) {
+                tags.removeAll { $0.id == request.id || $0.path.hasPrefix(request.title + "/") }
+                await load()
+                await store.refreshRemote()
+            }
+        }
         .refreshable { await load() }
         .task { await load() }
         .alert("重命名标签", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -443,17 +451,4 @@ struct TagsManagerView: View {
         }
     }
 
-    private func delete(_ tag: MediaTag) async {
-        guard let api = store.api else { return }
-        busy = true; issue = nil
-        defer { busy = false }
-        do {
-            let fresh = try await api.deleteTag(id: tag.id)
-            guard api.matchesAccess(store.api) else { return }
-            tags = fresh
-        } catch {
-            issue = error.localizedDescription
-            await store.handle(error, scope: api.session.scope)
-        }
-    }
 }

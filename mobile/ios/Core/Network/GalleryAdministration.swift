@@ -118,14 +118,37 @@ extension GalleryAPI {
         _ = try await mutate("folder-albums/cover", Body(libraryId: libraryId, folderPath: folderPath, coverMediaId: coverMediaId))
     }
 
-    func deleteFolder(libraryId: Int, folderPath: String, trashContents: Bool) async throws -> NASFolderDeleteResult {
-        struct Body: Encodable { let libraryId: Int; let folderPath: String; let mode: String }
-        let data = try await mutate(
-            "folder-albums/delete",
-            Body(libraryId: libraryId, folderPath: folderPath, mode: trashContents ? "trash_contents" : "empty_only")
-        )
-        return (try? JSONDecoder().decode(NASFolderDeleteResult.self, from: data))
-            ?? NASFolderDeleteResult(deletedFolder: folderPath, trashedCount: nil)
+    // Both requests use distinct paths so an older server can never ignore the precondition.
+    private func folderDeletionRequest<Body: Encodable & Sendable>(_ action: String, _ body: Body) async throws -> Data {
+        guard !session.isReadOnly else { throw RemovalFailure.readOnly }
+        do { return try await mutate("folder-albums/delete/" + action, body) }
+        catch GalleryError.unavailable(404) { throw RemovalFailure.incompatible }
+        catch let error as NSError where error.domain == "LuminaAPI" && error.code == 404 {
+            throw RemovalFailure.incompatible
+        }
+    }
+
+    func previewFolderDeletion(libraryId: Int, folderPath: String) async throws -> NASFolderDeletionPlan {
+        struct Body: Encodable { let libraryId: Int; let folderPath: String }
+        struct Preview: Decodable { let planId: String; let count: Int }
+        guard libraryId > 0, !folderPath.isEmpty else { throw RemovalFailure.changed }
+        let data = try await folderDeletionRequest("preview", Body(libraryId: libraryId, folderPath: folderPath))
+        guard let preview = try? JSONDecoder().decode(Preview.self, from: data),
+              !preview.planId.isEmpty, preview.count >= 0 else { throw RemovalFailure.incompatible }
+        return NASFolderDeletionPlan(libraryId: libraryId, folderPath: folderPath, scope: session.scope,
+                                     planId: preview.planId, count: preview.count)
+    }
+
+    func deleteFolder(_ plan: NASFolderDeletionPlan, trashContents: Bool) async throws -> NASFolderDeleteResult {
+        guard session.scope == plan.scope else { throw RemovalFailure.account }
+        guard trashContents == (plan.count > 0), !plan.planId.isEmpty else { throw RemovalFailure.changed }
+        struct Body: Encodable { let libraryId: Int; let folderPath: String; let mode: String; let planId: String }
+        let body = Body(libraryId: plan.libraryId, folderPath: plan.folderPath,
+                        mode: trashContents ? "trash_contents" : "empty_only", planId: plan.planId)
+        let data = try await folderDeletionRequest("checked", body)
+        guard let result = try? JSONDecoder().decode(NASFolderDeleteResult.self, from: data),
+              plan.accepts(result) else { throw RemovalFailure.receipt }
+        return result
     }
 
     func fetchFolderPrivacyRules() async throws -> [NASFolderPrivacyRule] {

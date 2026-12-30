@@ -548,8 +548,27 @@ test('late folder suppression protects a previously missing row during absence c
   } finally { if (suppressed) manager.endWatchSuppression(1); }
 });
 
+test('folder trash rechecks the confirmed scope after asynchronous original verification', async t => {
+  const {deleteFolderAlbum, previewFolderDeletion} = await import('../src/media/folderAlbums.js');
+  const {db,manager,lib,photo,record} = await fixture(t);
+  await mkdir(path.join(lib,'trip'));
+  await photo('trip/one.jpg','blue');
+  await record(1,'trip/one.jpg');
+  db.exec("UPDATE media SET folder_path='trip', filename='one.jpg', full_hash=NULL WHERE id=1");
+  const { planId, count } = await previewFolderDeletion(db, manager, 1, 'trip', 'local', () => {}, new AbortController().signal);
+  assert.equal(count, 1);
+  assert.ok(db.prepare('SELECT full_hash FROM media WHERE id=1').get()?.full_hash);
+  const pending = deleteFolderAlbum(db, manager, 1, 'trip', 'trash_contents', {confirmation: {planId, subject:'local'}});
+  // The first await in trashMedia reads the original, after consuming the plan.
+  db.exec("UPDATE media SET source_epoch='changed-during-read' WHERE id=1");
+  await assert.rejects(pending, {statusCode: 409});
+  assert.equal(db.prepare('SELECT deleted_at FROM media WHERE id=1').get()?.deleted_at,null);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM deleted_folders').get()?.n,0);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM trash_fingerprints').get()?.n,0);
+});
+
 test('folder trash rolls back with its marker and preserves exclusion while originals remain', async t => {
-  const {deleteFolderAlbum} = await import('../src/media/folderAlbums.js');
+  const {deleteFolderAlbum, previewFolderDeletion} = await import('../src/media/folderAlbums.js');
   const {db,manager,lib,photo,record} = await fixture(t);
   await mkdir(path.join(lib,'private'));
   await photo('private/one.jpg','blue');
@@ -557,7 +576,10 @@ test('folder trash rolls back with its marker and preserves exclusion while orig
   db.exec("UPDATE media SET folder_path='private', filename='one.jpg' WHERE id=1");
   db.exec("INSERT INTO folder_privacy(library_id,folder_path,is_excluded,updated_at) VALUES(1,'private',1,'now')");
   db.exec("CREATE TRIGGER fail_marker BEFORE INSERT ON deleted_folders BEGIN SELECT RAISE(ABORT,'marker failed'); END");
-  const trash = () => deleteFolderAlbum(db,manager,1,'private','trash_contents');
+  const trash = async () => {
+    const { planId } = await previewFolderDeletion(db, manager, 1, 'private', 'local', () => {}, new AbortController().signal);
+    return deleteFolderAlbum(db,manager,1,'private','trash_contents', { confirmation: {planId, subject:'local'} });
+  };
   await assert.rejects(trash(),/marker failed/);
   assert.equal(db.prepare('SELECT deleted_at FROM media WHERE id=1').get()?.deleted_at,null);
   db.exec('DROP TRIGGER fail_marker');

@@ -804,6 +804,87 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal(db.prepare('SELECT count(*) n FROM libraries').get()!.n, 0);
   });
 
+  it('binds folder deletion to the confirmed subtree, versions and session, even when the count stays the same', async () => {
+    const dir = path.join(root, 'library'), folderPath = 'Trip';
+    const file = path.join(dir, folderPath, 'nested', 'one.jpg');
+    await photo(file);
+    const libraryId = await register(dir);
+    const target = { libraryId, folderPath };
+    const preview = () => post('/api/folder-albums/delete/preview', target);
+    const commit = (planId: string, cookie?: string) => app.inject({
+      method: 'POST', url: '/api/folder-albums/delete/checked',
+      payload: { ...target, mode: 'trash_contents', planId }, headers: cookie ? {cookie} : {},
+    });
+    const legacy = await app.inject({
+      method: 'POST', url: '/api/folder-albums/delete', payload: { ...target, mode: 'trash_contents' },
+    });
+    assert.equal(legacy.statusCode, 409, 'a legacy, unconfirmed request must not trash a whole tree');
+    const first = await preview();
+    assert.equal(first.count, 1);
+    await photo(path.join(dir, folderPath, 'nested', 'two.jpg'), 'blue');
+    await scanner.queueLibraryScan(libraryId);
+    assert.equal((await commit(first.planId)).statusCode, 409);
+    const second = await preview();
+    assert.equal(second.count, 2);
+    await photo(file, 'green');
+    assert.equal((await commit(second.planId)).statusCode, 409, 'the bytes changed before the scanner ran');
+    await scanner.queueLibraryScan(libraryId);
+    const third = await preview();
+    assert.equal(third.count, 2);
+    db.prepare("UPDATE media SET source_epoch=':next' WHERE id=?").run(media(libraryId, 'Trip/nested/one.jpg'));
+    assert.equal((await commit(third.planId)).statusCode, 409, 'same count and paths, different indexed version');
+    const member = await loginMember('folder_member', [libraryId]);
+    assert.equal((await commit((await preview()).planId, member.cookie)).statusCode, 409);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM media WHERE deleted_at IS NOT NULL').get()?.n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM deleted_folders').get()?.n, 0);
+    const fresh = await preview();
+    const done = await commit(fresh.planId);
+    assert.equal(done.statusCode, 200, done.body);
+    assert.equal(done.json().trashedMediaCount, 2);
+    assert.equal(done.json().removedDir, false);
+    assert.equal((await commit(fresh.planId)).statusCode, 409);
+  });
+
+  it('cancels folder trash on client disconnect before committing the catalog', async () => {
+    app.addHook('preHandler', (req, _reply, done) => {
+      if (req.url === '/api/folder-albums/delete/checked') {
+        queueMicrotask(() => Object.defineProperty(req.raw, 'aborted', {value: true}));
+      }
+      done();
+    });
+    const dir = path.join(root, 'library');
+    await photo(path.join(dir, 'trip', 'one.jpg'));
+    const target = {libraryId: await register(dir), folderPath:'trip'};
+    const {planId} = await post('/api/folder-albums/delete/preview', target);
+    const result = await app.inject({method:'POST', url:'/api/folder-albums/delete/checked',
+      payload:{...target, mode:'trash_contents', planId}});
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM media WHERE deleted_at IS NOT NULL').get()?.n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM deleted_folders').get()?.n, 0);
+  });
+
+  it('requires a fresh empty folder preview and preserves an unindexed file with an accurate receipt', async () => {
+    const dir = path.join(root, 'library'), folder = path.join(dir, 'Empty');
+    await fs.mkdir(folder, {recursive:true});
+    const target = {libraryId: await register(dir), folderPath: 'Empty'};
+    const preview = () => post('/api/folder-albums/delete/preview', target);
+    const commit = (planId: string) => app.inject({ method:'POST', url:'/api/folder-albums/delete/checked',
+      payload: {...target, mode:'empty_only', planId} });
+    const first = await preview();
+    assert.equal(first.count, 0);
+    await fs.rename(folder, path.join(dir, 'Parked'));
+    await fs.mkdir(folder);
+    assert.equal((await commit(first.planId)).statusCode, 409);
+    await fs.writeFile(path.join(folder, 'notes.txt'), 'keep');
+    const plan = await preview();
+    const result = await commit(plan.planId);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.json().removedDir, false);
+    assert.equal(result.json().trashedMediaCount, 0);
+    assert.equal(await fs.readFile(path.join(folder,'notes.txt'), 'utf8'), 'keep');
+    assert.equal((await commit(plan.planId)).statusCode, 409, 'preview is one-use even if nothing changed');
+  });
+
   it('retires exact and nested folder shares on immediate and deferred deletion', async () => {
     const dir = path.join(root, 'library');
     await fs.mkdir(path.join(dir, 'Empty', 'nested'), { recursive: true });
@@ -814,7 +895,10 @@ describe('Originals, curation, shares and paging', () => {
     const rootToken = await share('');
     for (const folder of ['Empty', 'Deferred']) {
       const tokens = [await share(folder), await share(folder + '/nested')];
-      await post('/api/folder-albums/delete', {
+      const plan = await post('/api/folder-albums/delete/preview', { libraryId: libId, folderPath: folder });
+      assert.equal(plan.count, folder === 'Empty' ? 0 : 1);
+      await post('/api/folder-albums/delete/checked', {
+        planId: plan.planId,
         libraryId: libId, folderPath: folder, mode: folder === 'Empty' ? 'empty_only' : 'trash_contents',
       });
       if (folder === 'Deferred') {
@@ -1484,7 +1568,9 @@ describe('Originals, curation, shares and paging', () => {
     const dir=path.join(root,'lib'), rel='album/IMG.jpg', file=path.join(dir,rel);
     await photo(file);
     const lib=await register(dir), old=media(lib,rel);
-    await post('/api/folder-albums/delete',{libraryId:lib,folderPath:'album',mode:'trash_contents'});
+    const plan = await post('/api/folder-albums/delete/preview', { libraryId: lib, folderPath:'album' });
+    assert.equal(plan.count, 1);
+    await post('/api/folder-albums/delete/checked',{libraryId:lib,folderPath:'album',mode:'trash_contents',planId:plan.planId});
     await fs.rename(file,path.join(root,'original.jpg'));
     await photo(file,'blue');
     const replacement=await fs.readFile(file);

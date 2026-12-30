@@ -5,6 +5,7 @@ import { useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import type { ExportTarget } from '../components/ExportModal';
 import { useSemanticSearch, type SemanticSearchTarget } from '../hooks/useSemanticSearch';
 import { api } from '../lib/api';
+import { confirmCollectionDeletion } from '../lib/collectionDeletion';
 import { findAlbumById, findFolderNode } from '../lib/folderTree';
 import { decodeNavFromSearch } from '../lib/navUrl';
 import type { TimelineGranularity } from '../lib/preferences';
@@ -86,8 +87,8 @@ function remapCurrentFolder(cur: NavDestination, fromId: number, from: string, t
 }
 
 function useNavigationController() {
-  const ask = useConfirm();
   const catalog = useCatalog();
+  const ask = useConfirm(catalog.authScope);
   const [sidebarCompact, setSidebarCompact] = useState(() => {
     try { return localStorage.getItem('lumina.sidebar.compact') === '1'; } catch { return false; }
   });
@@ -289,11 +290,18 @@ function useNavigationController() {
         } catch (err) { cat.showToast((err as Error).message); }
       },
       deleteAlbum: async (albumId: number) => {
-        if (!await ask('确认删除此虚拟精选集吗？（不会删除硬盘上的任何照片文件）')) return;
         const { catalog: cat } = latestRef.current;
         try {
-          cat.setAlbums((await api.deleteAlbum(albumId)).albums);
-          setNav(cur => cur.section === 'album' && cur.activeAlbumId === albumId ? INITIAL_NAV : cur);
+          const album = findAlbumById(cat.albums, albumId);
+          const preview = await api.previewCollectionDeletion('albums', albumId);
+          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          const version = await confirmCollectionDeletion('albums', albumId, album?.name, preview, ask);
+          if (!version || cat.authScope !== latestRef.current.catalog.authScope) return;
+          const { albums } = await api.deleteAlbum(albumId, version);
+          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          cat.setAlbums(albums);
+          setNav(cur => cur.section === 'album' && cur.activeAlbumId !== null &&
+            !findAlbumById(albums, cur.activeAlbumId) ? INITIAL_NAV : cur);
           cat.refreshCatalog('albums', { updated: ['albums'] });
           cat.showToast('已删除虚拟精选集');
         } catch (err) { cat.showToast((err as Error).message); }
@@ -317,7 +325,13 @@ function useNavigationController() {
         const { catalog: cat } = latestRef.current;
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
-          cat.setTags((await api.deleteTag(id)).tags);
+          const preview = await api.previewCollectionDeletion('tags', id);
+          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          const version = await confirmCollectionDeletion('tags', id, prevTag?.path, preview, ask);
+          if (!version || cat.authScope !== latestRef.current.catalog.authScope) return;
+          const { tags } = await api.deleteTag(id, version);
+          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          cat.setTags(tags);
           if (prevTag) setNav(cur => cur.section === 'tag' && cur.activeTagPath &&
             (cur.activeTagPath === prevTag.path || cur.activeTagPath.startsWith(`${prevTag.path}/`)) ? INITIAL_NAV : cur);
           cat.refreshCatalog('tags', { updated: ['tags'] });

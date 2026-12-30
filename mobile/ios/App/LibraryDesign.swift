@@ -288,8 +288,9 @@ struct StatusSheet: View {
         } catch {
             guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
             if action == .checkOriginal {
-                checkMessage = error is URLError ? "未能连接 NAS，原件状态尚未更新。请联网后重试。" : error.localizedDescription
-            } else { downloadMessage = error.localizedDescription }
+                checkMessage = TransferRules.connectionError(error, fallback: error is URLError
+                    ? String(localized: "未能连接 NAS，原件状态尚未更新。请联网后重试。") : nil)
+            } else { downloadMessage = TransferRules.connectionError(error) }
             await store.handle(error, scope: api.session.scope)
         }
     }
@@ -311,7 +312,7 @@ struct StatusSheet: View {
             } catch is CancellationError {
                 return
             } catch {
-                if !Task.isCancelled { backupIssue = error.localizedDescription }
+                if !Task.isCancelled { backupIssue = TransferRules.connectionError(error) }
             }
         }
     }

@@ -20,7 +20,7 @@ final class WallSheets {
     var batchTagsOpen = false
     var shareLinkTarget: ShareTarget?
     var moveToFolderOpen = false
-    var confirmRemoveFromAlbum = false
+    var albumRemoval: AlbumMembershipActions.Removal?
     var triageOpen = false
     var inspectorEditing: GalleryItem?
     var vaultItems: [GalleryItem] = []
@@ -73,22 +73,28 @@ struct WallSelectionSheets: ViewModifier {
                     finishSelection()
                 }
             }
-            .confirmationDialog("从「\(album?.title ?? "此相册")」移出 \(chosen.count) 项？",
-                                isPresented: $sheets.confirmRemoveFromAlbum, titleVisibility: .visible) {
+            .confirmationDialog("从「\(album?.title ?? "此相册")」移出 \(sheets.albumRemoval?.count ?? 0) 项？",
+                                isPresented: Binding(get: { sheets.albumRemoval != nil }, set: { if !$0 { sheets.albumRemoval = nil } }),
+                                titleVisibility: .visible, presenting: sheets.albumRemoval) { removal in
                 Button("移出相册（保留原件）", role: .destructive) {
-                    guard let album else { return }
-                    let targets = selectedItems
+                    guard !actions.busy else { return }
+                    actions.busy = true
                     Task {
+                        defer { actions.busy = false }
                         do {
-                            try await AlbumMembershipActions.remove(targets, from: album, store: store)
-                            actions.toast = GalleryToast("已移出 \(targets.count) 项")
+                            try await removal.apply(to: store)
+                            actions.toast = GalleryToast(removal.summary)
                             finishSelection()
                         } catch { actions.message = error.localizedDescription }
                     }
                 }
                 Button("取消", role: .cancel) {}
-            } message: {
-                Text("仅从当前相册移除关联，不会删除手机或 NAS 中的照片原件。")
+            } message: { removal in
+                if case .nas = removal {
+                    Text("仅移出直接加入此相册的项目，跳过 \(removal.skipped) 个非直接成员。保留原件和子相册关联，子相册中的照片仍会显示。")
+                } else {
+                    Text("仅从当前相册移除关联，不会删除手机或 NAS 中的照片原件。")
+                }
             }
             .fullScreenCover(isPresented:$sheets.compare) { PhotoCompare(photos:selectedItems) }
             .sheet(item: $sheets.rangeRequest) { request in

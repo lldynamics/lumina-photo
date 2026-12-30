@@ -59,6 +59,32 @@ extension NASClient {
     }
 }
 
+extension TransferAutomation {
+    // Re-resolve at each operation boundary. A reachable alternate can replace
+    // the network address, never the paired server, destination or credentials.
+    func resolveReceiver(endpoint: String, token: String, scope: String? = nil) async throws
+        -> (client: NASClient, status: ServerStatus) {
+        guard let expected = rules.expectedScope(for: endpoint), !expected.isEmpty else {
+            throw TransferError.pairingRequired
+        }
+        let generation = work.queueGeneration
+        let alternate = rules.verifiedAlternates[endpoint]
+        func checkPairing() throws {
+            try Task.checkCancellation()
+            guard scope == nil || scope == expected, generation == work.queueGeneration,
+                  endpoint == work.queueEndpoint, endpoint == CredentialStore.loadEndpoint(),
+                  rules.expectedScope(for: endpoint) == expected, rules.verifiedAlternates[endpoint] == alternate,
+                  !token.isEmpty, try CredentialStore.readToken() == token else { throw TransferError.changedTarget }
+        }
+        try checkPairing()
+        let resolved = try await NASClient.resolve(primary: endpoint, alternate: alternate, token: token, expectedScope: expected)
+        try checkPairing()
+        _ = try work.validateReceiver(resolved.client, status: resolved.status)
+        work.receiverConnected(resolved.client, status: resolved.status, generation: generation)
+        return resolved
+    }
+}
+
 // A background URLSession owns the requests already submitted. Keep the
 // coordinator alive briefly to enqueue subsequent chunks and finish assembly.
 @MainActor
@@ -101,6 +127,39 @@ struct AssetReadCheck: Sendable {
 }
 
 extension UploadModel {
+    // Capture the reviewed destination before a network request can replace
+    // serverStatus or a new batch can clear the previous receipts.
+    func expectedUploadScope(_ client: NASClient) throws -> String? {
+        let key = client.canonicalEndpoint
+        guard key == queueEndpoint else { throw TransferError.changedTarget }
+        let rules = transferRules
+        let pins = [
+            rules.expectedScope(for: key),
+            rules.automatic.enabled && rules.automatic.endpoint == key ? rules.automatic.scope : nil,
+            rules.verifiedAlternates[key]?.scope,
+            serverStatus.map { client.scope(for: $0).key },
+            results.first?.scope
+        ].compactMap { $0 }
+        guard let expected = pins.first else {
+            // An old pairing with no server identity requires an explicit
+            // "Save and test" before sending any bytes to the current URL.
+            if rules.endpoints.contains(key) || !history.isEmpty { throw TransferError.pairingRequired }
+            return nil
+        }
+        guard !expected.isEmpty, pins.allSatisfy({ $0 == expected }) else { throw TransferError.changedTarget }
+        return expected
+    }
+
+    func validateReceiver(_ client: NASClient, status: ServerStatus) throws -> TransferScope {
+        let scope = client.scope(for: status)
+        let expected = try expectedUploadScope(client)
+        guard scope.stable, expected == nil || expected == scope.key else { throw TransferError.changedTarget }
+        if transferRules.receiverScopes[client.canonicalEndpoint] == nil {
+            transferRules.receiverScopes[client.canonicalEndpoint] = scope.key
+        }
+        return scope
+    }
+
     // The account and backup screens read the same receiver state. Only the
     // current pairing may publish a result, including after a re-pair to the same URL.
     func receiverConnected(_ client: NASClient, status: ServerStatus, generation: UUID) {
@@ -127,6 +186,7 @@ extension UploadModel {
             let status = try await client.fetchStatus()
             try Task.checkCancellation()
             guard generation == queueGeneration, client.canonicalEndpoint == queueEndpoint else { throw TransferError.changedTarget }
+            _ = try validateReceiver(client, status: status)
             receiverConnected(client, status: status, generation: generation)
             return status
         } catch {
@@ -231,6 +291,42 @@ extension UploadModel {
         launch(targets: [], client: client, retry: false, resume: true)
     }
 
+    // A waiting item proves intent at enqueue time only. Re-read album membership,
+    // date/type filters and exclusions before resuming, including manual retries
+    // and reconnects within an active batch. Keep rejected rows visible.
+    private func recheckAutomaticRows(_ ids: Set<String>) async throws -> Set<String> {
+        let pending = queue.entries(matching: .waiting).filter { ids.contains($0.id) && $0.automaticID != nil }
+        guard !pending.isEmpty else { return [] }
+        let plan = transferRules.automatic
+        let endpoint = queueEndpoint
+        let requested = Set(pending.map(\.id))
+        preparingQueue = true
+        defer { preparingQueue = false }
+        let allowed = await Task.detached(priority: .utility) {
+            guard plan.endpoint == endpoint else { return Set<String>() }
+            let current = TransferAutomation.automaticTargets(for: plan) { requested.contains($0) }
+            return Set(current.map(\.id))
+        }.value
+        try Task.checkCancellation()
+        guard transferRules.automatic == plan else { throw TransferError.changedTarget }
+        let rejected = pending.compactMap { row -> QueueEntry? in
+            if allowed.contains(row.id), row.belongsToAutomaticPlan(plan.identity, scope: plan.scope) { return nil }
+            var item = row
+            item.state = .paused
+            item.reason = String(localized: "已不在当前自动备份范围内。请检查相册、筛选条件和照片权限，或移出队列。")
+            return item
+        }
+        guard !rejected.isEmpty else { return [] }
+        try await Task.detached(priority: .utility) { [store] in
+            try store.updatePayloads(rejected, endpoint: endpoint)
+        }.value
+        for row in rejected {
+            if let index = queue.position(of: row.id) { queue[index] = row }
+        }
+        libraryGeneration &+= 1
+        return Set(rejected.map(\.id))
+    }
+
     func run(targets: [AssetUploadTarget], client: NASClient, forceReverify: Bool = false,
              plan: BackupPlanSettings? = nil, resume: Bool = false, useBackgroundSession: Bool? = nil) async {
         guard let task = launch(targets: targets, client: client, retry: forceReverify, resume: resume,
@@ -282,6 +378,9 @@ extension UploadModel {
             publishGalleryChanges()
         }
         historyCursor = nil
+        let expected: String?
+        do { expected = try expectedUploadScope(client) }
+        catch { message = error.localizedDescription; return }
         if !retry && !resume {
             results = []
             receiptCounts = ReceiptCounts()
@@ -325,10 +424,15 @@ extension UploadModel {
                     if let old {
                         if plan != nil && old.state != .waiting { continue }
                         if old.state == .paused && !retry { continue }
+                        // Never silently attach an interrupted legacy task with
+                        // no recorded identity to a newly paired destination.
+                        if (retry || resume) && old.scope == nil && old.target.selection?.scope == nil {
+                            throw TransferError.changedTarget
+                        }
                         if retry || resume || plan != nil { target.omitHidden = old.target.omitHidden }
                     } else if let plan { target.omitHidden = plan.omitHidden }
                     active.append(QueueEntry(target: target, label: old?.label ?? "第 \(index + 1) 项",
-                                             scope: old?.scope ?? plan?.scope ?? target.selection?.scope,
+                                             scope: old?.scope ?? plan?.scope ?? target.selection?.scope ?? expected,
                                              automaticID: plan?.identity ?? (resume || retry ? old?.automaticID : nil),
                                              forceReverify: retry || old?.forceReverify == true))
                 }
@@ -340,7 +444,7 @@ extension UploadModel {
             }
             let rows = try await batchTask.value
             queue = rows.0
-            let ids = rows.1
+            var ids = rows.1
             progressTotal = ids.count
             preparingQueue = false
             updateFailures()
@@ -350,18 +454,32 @@ extension UploadModel {
                 return
             }
             message = "正在连接 NAS 并核对目标图库…"
+            let beganOffline = !wifiAvailable
+            let initialNetwork = networkGeneration
             let status = try await connectedStatus(client)
             var verifiedNetwork = networkGeneration
-            receiverConnected(client, status: status, generation: generation)
             let scope = client.scope(for: status)
-            guard queue.allSatisfy({ !ids.contains($0.id) || $0.scope == nil || $0.scope == scope.key }) else {
+            guard generation == queueGeneration, scope.stable, expected == nil || expected == scope.key,
+                  queue.allSatisfy({ !ids.contains($0.id) || $0.scope == nil || $0.scope == scope.key }) else {
+                receiverFailed(TransferError.changedTarget, endpoint: endpoint, generation: generation)
                 throw TransferError.changedTarget
+            }
+            _ = try validateReceiver(client, status: status)
+            receiverConnected(client, status: status, generation: generation)
+            if resume || retry || beganOffline || verifiedNetwork != initialNetwork {
+                let rejected = try await recheckAutomaticRows(ids)
+                ids.subtract(rejected)
+                progressTotal = ids.count
+                guard !ids.isEmpty else {
+                    message = String(localized: "这些项目已不在当前自动备份范围内，任务已暂停。")
+                    return
+                }
             }
             // Bind every selected job before the first write, including jobs that have not started yet.
             if queue.contains(where: { ids.contains($0.id) && $0.scope == nil }) {
                 preparingQueue = true
                 let pending = queue
-                queue = try await Task.detached { [store] in
+                queue = try await Task.detached { [store, ids] in
                     var updated = [QueueEntry]()
                     let pinned = pending.map { item -> QueueEntry in
                         var item = item
@@ -380,6 +498,11 @@ extension UploadModel {
             await withTaskGroup(of: String.self) { group in
                 while !Task.isCancelled && !paused {
                     if !wifiAvailable || verifiedNetwork != networkGeneration {
+                        // The cancelled workers must first write their final waiting state.
+                        if !workers.isEmpty, let finished = await group.next() {
+                            workers[finished] = nil
+                            continue
+                        }
                         do {
                             let fresh = try await connectedStatus(client)
                             guard scope.stable, client.scope(for: fresh).key == scope.key else {
@@ -387,9 +510,13 @@ extension UploadModel {
                             }
                             verifiedNetwork = networkGeneration
                             receiverConnected(client, status: fresh, generation: generation)
+                            let rejected = try await recheckAutomaticRows(ids)
+                            ids.subtract(rejected)
+                            progressTotal = ids.count
+                            if !wifiAvailable || verifiedNetwork != networkGeneration { continue }
                         } catch {
                             transientFailure = Self.isTemporary(error)
-                            message = "已暂停，" + error.localizedDescription
+                            message = TransferRules.pausedReasonPrefix + TransferRules.connectionError(error)
                             pause()
                             break
                         }
@@ -399,7 +526,7 @@ extension UploadModel {
                         var item = queue[index]
                         item.state = .active
                         do { try store.update(item, endpoint: endpoint) }
-                        catch { message = error.localizedDescription; pause(); break }
+                        catch { message = TransferRules.pausedReasonPrefix + TransferRules.connectionError(error); pause(); break }
                         queue[index] = item
                         libraryGeneration &+= 1
                         let id = item.id
@@ -423,7 +550,8 @@ extension UploadModel {
             workers = [:]
             cachedCount = scope.stable ? try store.count(scope: scope.key) : 0
             let failed = queue.entries(matching: .failed).lazy.filter { ids.contains($0.id) }.count
-            let completed = !Task.isCancelled && !paused && progressDone == progressTotal
+            let excluded = rows.1.count - ids.count
+            let completed = !Task.isCancelled && !paused && progressDone == progressTotal && excluded == 0
             let log = TransferHistory(total: progressTotal, uploaded: uploadedItemCount,
                                       skipped: skippedRemoteCount + skippedCacheCount, failed: failed,
                                       bytes: uploadedBytes, endpoint: endpoint, completed: completed)
@@ -432,13 +560,19 @@ extension UploadModel {
             if completed {
                 if failed == 0 { lastSuccess = log.date }
                 message = "核验结束：新传 \(uploadedItemCount) 项 · 已有 \(skippedRemoteCount) 项 · 缓存 \(skippedCacheCount) 项 · 失败 \(failed) 项。未删除照片。"
-            } else if !paused || !message.hasPrefix("已暂停") {
+            } else if excluded > 0 && !paused && !Task.isCancelled {
+                message = String(localized: "完成 \(progressDone) 项。另有 \(excluded) 项已不在自动备份范围内，已暂停。")
+            } else if !paused || !message.hasPrefix(TransferRules.pausedReasonPrefix) {
                 message = "已暂停，完成 \(progressDone)/\(progressTotal) 项，未完成任务已保存。"
             }
         } catch {
-            if !Task.isCancelled { transientFailure = Self.isTemporary(error) }
-            if Task.isCancelled { message = "已暂停，未删除照片。" }
-            else { message = error.localizedDescription }
+            if Task.isCancelled {
+                // Logging may fail after a storage error has already paused the queue.
+                if !message.hasPrefix(TransferRules.pausedReasonPrefix) { message = "已暂停，未删除照片。" }
+            } else {
+                transientFailure = Self.isTemporary(error)
+                message = TransferRules.connectionError(error)
+            }
         }
     }
 

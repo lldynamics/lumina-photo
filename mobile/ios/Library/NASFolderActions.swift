@@ -122,6 +122,9 @@ struct FolderDeleteSheet: View {
 
     @State private var trashContents = false
     @State private var confirmDelete = false
+    @State private var plan: NASFolderDeletionPlan?
+    @State private var originalAPI: GalleryAPI?
+    @State private var checking = false
     @State private var busy = false
     @State private var errorMsg: String?
 
@@ -136,26 +139,26 @@ struct FolderDeleteSheet: View {
                     if !folderPath.isEmpty {
                         LabeledContent("目录路径", value: folderPath)
                     }
-                    LabeledContent("包含项目", value: "\(folder.count) 项")
+                    if checking {
+                        ProgressView("正在核对目录及子目录…")
+                    } else if let plan {
+                        LabeledContent("包含项目", value: String(localized: "\(plan.count) 项"))
+                    }
                 }
 
-                Section {
-                    Picker("删除方式", selection: $trashContents) {
-                        Text("仅删除空文件夹").tag(false)
-                        Text("移入回收站并删除目录").tag(true)
+                if let plan, plan.count > 0 {
+                    Section {
+                        Toggle("将目录及子目录内的项目移入 NAS 回收站", isOn: $trashContents)
+                            .disabled(busy)
+                    } footer: {
+                        Text("可以在 NAS 回收站恢复。若文件夹内还有其他文件，目录会保留。")
                     }
-                    .pickerStyle(.inline)
-                } header: {
-                    Text("删除模式")
-                } footer: {
-                    Text(trashContents
-                         ? "该目录及其子目录内的照片和视频会先移入 NAS 回收站（可恢复），随后移除目录。"
-                         : "仅当目录完全为空时才执行删除；如果里面仍有照片、视频或非空子目录，服务端会安全拒绝。")
                 }
 
                 if let errorMsg {
                     Section {
                         Text(errorMsg).font(.footnote).foregroundStyle(.red)
+                        Button("重新核对") { Task { await preview() } }.disabled(checking || busy)
                     }
                 }
 
@@ -169,7 +172,7 @@ struct FolderDeleteSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(busy || folderPath.isEmpty)
+                    .disabled(busy || checking || plan == nil || (plan?.count ?? 0) > 0 && !trashContents)
                 }
             }
             .navigationTitle("删除文件夹")
@@ -179,32 +182,63 @@ struct FolderDeleteSheet: View {
                     Button("取消") { dismiss() }.disabled(busy)
                 }
             }
-            .alert("确认删除「\(folder.title)」？", isPresented: $confirmDelete) {
+            .alert("确认删除「\(folder.title)」？", isPresented: $confirmDelete, presenting: plan) { reviewed in
                 Button("取消", role: .cancel) {}
-                Button("确认删除", role: .destructive) { Task { await apply() } }
-            } message: {
-                Text(trashContents
-                     ? "目录内的 \(folder.count) 个项目将移入 NAS 回收站，原目录会被删除。"
-                     : "仅在该目录完全为空时删除。")
+                Button("确认删除", role: .destructive) { Task { await apply(reviewed) } }
+            } message: { reviewed in
+                if reviewed.count > 0 {
+                    Text("目录及子目录内的 \(reviewed.count) 项将移入 NAS 回收站。清单变化时会停止。")
+                } else {
+                    Text("仅在该目录完全为空时删除。")
+                }
             }
-            .onAppear {
-                trashContents = folder.count > 0
+            .interactiveDismissDisabled(busy)
+            .task {
+                if originalAPI == nil { originalAPI = store.api }
+                await preview()
             }
         }
     }
 
-    private func apply() async {
-        guard let api = store.api, !folderPath.isEmpty else { return }
+    private func preview() async {
+        guard !busy, !checking else { return }
+        plan = nil
+        trashContents = false
+        checking = true
+        errorMsg = nil
+        defer { checking = false }
+        do {
+            guard let api = originalAPI, api.matchesAccess(store.api) else { throw RemovalFailure.account }
+            guard !store.offline else { throw RemovalFailure.offline }
+            let result = try await api.previewFolderDeletion(libraryId: libraryId, folderPath: folderPath)
+            try Task.checkCancellation()
+            guard api.matchesAccess(store.api) else { throw RemovalFailure.account }
+            plan = result
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func apply(_ reviewed: NASFolderDeletionPlan) async {
+        guard !busy, reviewed.planId == plan?.planId else { return }
+        plan = nil
         busy = true; errorMsg = nil
         defer { busy = false }
         do {
-            let res = try await api.deleteFolder(libraryId: libraryId, folderPath: folderPath, trashContents: trashContents)
+            guard let api = originalAPI, api.matchesAccess(store.api) else { throw RemovalFailure.account }
+            guard !store.offline else { throw RemovalFailure.offline }
+            let res = try await api.deleteFolder(reviewed, trashContents: trashContents)
+            guard api.matchesAccess(store.api) else { throw RemovalFailure.account }
             await store.refreshRemote()
             let trashed = res.effectiveTrashedCount
-            if trashed > 0 {
-                onSuccess("已删除目录「\(folder.title)」，\(trashed) 项已移入回收站")
+            if res.removedDir == true {
+                onSuccess(trashed > 0
+                          ? String(localized: "已删除目录「\(folder.title)」，\(trashed) 项已移入回收站")
+                          : String(localized: "已删除空目录「\(folder.title)」"))
             } else {
-                onSuccess("已删除空目录「\(folder.title)」")
+                onSuccess(trashed > 0
+                          ? String(localized: "\(trashed) 项已移入回收站，磁盘上的目录已保留")
+                          : String(localized: "目录内仍有文件，已保留目录和文件"))
             }
             dismiss()
         } catch {

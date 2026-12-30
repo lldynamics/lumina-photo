@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import CryptoKit
 import LocalAuthentication
 import os
@@ -179,7 +180,7 @@ private struct SecurePlayback: UIViewControllerRepresentable {
 }
 
 // state guards job registration and shutdown. VideoReader serializes reads with close.
-private final class VaultVideoLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
+final class VaultVideoLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
     private let reader: VaultArchive.VideoReader
     private let queue = DispatchQueue(label: "Lumina.vault.video", qos: .userInitiated)
     private let onFailure: @Sendable () -> Void
@@ -229,6 +230,11 @@ private final class VaultVideoLoader: NSObject, AVAssetResourceLoaderDelegate, S
             return true
         }
         if let info = loadingRequest.contentInformationRequest {
+            if let types = info.allowedContentTypes, !types.isEmpty, !types.contains(reader.contentType) {
+                loadingRequest.finishLoading(with: VaultFailure.format)
+                onFailure()
+                return true
+            }
             info.contentType = reader.contentType
             info.contentLength = reader.contentLength
             info.isByteRangeAccessSupported = true
@@ -240,42 +246,30 @@ private final class VaultVideoLoader: NSObject, AVAssetResourceLoaderDelegate, S
         let id = ObjectIdentifier(loadingRequest)
         let reader = self.reader
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            defer { _ = self?.state.withLock { $0.jobs.removeValue(forKey: id) } }
+            // Complete registration on the serial delegate queue before retiring
+            // even a zero-length request that can finish immediately.
+            defer {
+                self?.queue.async { [weak self] in
+                    _ = self?.state.withLock { $0.jobs.removeValue(forKey: id) }
+                }
+            }
             do {
                 guard let self else { return }
-                let total = reader.contentLength
-                guard dataRequest.requestedOffset >= 0, dataRequest.requestedOffset <= total,
-                      dataRequest.requestedLength >= 0 else { throw VaultFailure.format }
-                var position = max(dataRequest.requestedOffset, dataRequest.currentOffset)
-                let requested = min(total - dataRequest.requestedOffset, Int64(dataRequest.requestedLength))
-                let maxWindow: Int64 = dataRequest.requestsAllDataToEndOfResource ? 8 * 1024 * 1024 : requested
-                let end = min(total, dataRequest.requestedOffset + min(requested, maxWindow))
-                let sliceSize = 256 * 1024
-                while position < end {
-                    try Task.checkCancellation()
-                    if loadingRequest.isCancelled || self.state.withLock(\.stopped) { return }
-                    let take = Int(min(Int64(sliceSize), end - position))
-                    let chunk = try reader.read(offset: position, length: take)
-                    try Task.checkCancellation()
-                    if loadingRequest.isCancelled || self.state.withLock(\.stopped) { return }
-                    guard !chunk.isEmpty else { break }
-                    dataRequest.respond(with: chunk)
-                    position += Int64(chunk.count)
-                }
-                if !loadingRequest.isCancelled && !self.state.withLock(\.stopped) {
-                    loadingRequest.finishLoading()
-                }
-            } catch is CancellationError {
-                if !loadingRequest.isCancelled {
-                    loadingRequest.finishLoading(with: CocoaError(.userCancelled))
-                }
+                try reader.stream(requestedOffset: dataRequest.requestedOffset, currentOffset: dataRequest.currentOffset,
+                                  requestedLength: dataRequest.requestedLength, toEnd: dataRequest.requestsAllDataToEndOfResource,
+                                  cancelled: { loadingRequest.isCancelled || self.state.withLock(\.stopped) },
+                                  respond: { dataRequest.respond(with: $0) })
+                guard !loadingRequest.isCancelled else { return }
+                guard !Task.isCancelled, !self.state.withLock(\.stopped) else { throw CancellationError() }
+                loadingRequest.finishLoading()
             } catch {
-                if !loadingRequest.isCancelled {
-                    loadingRequest.finishLoading(with: error)
+                guard !loadingRequest.isCancelled else { return }
+                if Task.isCancelled || error is CancellationError || self?.state.withLock(\.stopped) != false {
+                    loadingRequest.finishLoading(with: CocoaError(.userCancelled))
+                    return
                 }
-                if self?.state.withLock(\.stopped) == false {
-                    self?.onFailure()
-                }
+                loadingRequest.finishLoading(with: error)
+                self?.onFailure()
             }
         }
         let cancelledEarly = state.withLock { st -> Bool in
@@ -283,10 +277,7 @@ private final class VaultVideoLoader: NSObject, AVAssetResourceLoaderDelegate, S
             st.jobs[id] = task
             return false
         }
-        if cancelledEarly {
-            task.cancel()
-            loadingRequest.finishLoading(with: CocoaError(.userCancelled))
-        }
+        if cancelledEarly { task.cancel() }
         return true
     }
 }
@@ -297,33 +288,46 @@ struct SecureVideo: View {
     @State private var player: AVPlayer?
     @State private var loader: VaultVideoLoader?
     @State private var issue: String?
+    @State private var playbackID: UUID?
     @Environment(\.scenePhase) private var scene
     var body: some View {
         Group {
-            if let player { SecurePlayback(player: player) }
-            else if let issue { Text(issue) }
+            if let issue { Text(issue).accessibilityIdentifier("vault.playback.error") }
+            else if let player, let item = player.currentItem {
+                SecurePlayback(player: player)
+                    .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
+                        if status == .failed, self.player?.currentItem === item { failPlayback() }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                                    object: item).receive(on: DispatchQueue.main)) { _ in
+                        if self.player?.currentItem === item { failPlayback() }
+                    }
+            }
             else { ProgressView("正在验证视频…") }
         }
         .privacySensitive()
         .task(id: url) {
             close()
             issue = nil
+            let id = UUID()
+            playbackID = id
             do {
                 let job = Task.detached(priority: .userInitiated) {
                     try VaultArchive.VideoReader(file: url, key: key)
                 }
                 let reader = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
                 try Task.checkCancellation()
+                guard playbackID == id, scene != .background else { reader.close(); return }
                 let streamLoader = VaultVideoLoader(reader: reader) {
                     Task { @MainActor in
-                        issue = "解密失败，视频可能已损坏。"
+                        if playbackID == id { failPlayback() }
                     }
                 }
                 loader = streamLoader
                 let current = AVPlayer(playerItem: AVPlayerItem(asset: streamLoader.asset()))
                 current.allowsExternalPlayback = false
                 player = current
-            } catch { if !Task.isCancelled { issue = "解密失败，视频可能已损坏。" } }
+            } catch { if !Task.isCancelled, playbackID == id { failPlayback() } }
         }
         .onChange(of: scene) { _, value in
             if value == .background { close() } else if value == .inactive { player?.pause() }
@@ -331,7 +335,13 @@ struct SecureVideo: View {
         .onDisappear { close() }
     }
 
+    private func failPlayback() {
+        issue = String(localized: "无法解密或播放视频。请检查文件是否完整、格式是否受支持。")
+        close()
+    }
+
     private func close() {
+        playbackID = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil

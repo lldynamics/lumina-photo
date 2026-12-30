@@ -412,6 +412,38 @@ extension GalleryAPI {
     }
 }
 
+extension NASCollectionDeletion {
+    func preview() async throws -> Preview {
+        guard id > 0, !api.session.isReadOnly else { throw GalleryError.access }
+        do {
+            let scope: Preview = try await api.get(path + "/delete-preview")
+            try validate(scope)
+            return scope
+        } catch GalleryError.unavailable(404) {
+            // A legacy server has no preview and would ignore expectedVersion.
+            throw Failure.unavailable
+        }
+    }
+
+    func checkedRequest(_ scope: Preview) throws -> URLRequest {
+        try validate(scope)
+        guard !api.session.isReadOnly else { throw GalleryError.access }
+        var request = try api.authorizedRequest(path, query: ["expectedVersion": scope.version])
+        request.httpMethod = "DELETE"
+        return request
+    }
+
+    func delete(_ scope: Preview) async throws {
+        struct Reply: Decodable { let ok: Bool }
+        let request = try checkedRequest(scope)
+        try Task.checkCancellation()
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 409 { throw Failure.changed }
+        try api.checkMutation(response, data: data)
+        guard try JSONDecoder().decode(Reply.self, from: data).ok else { throw GalleryError.invalid }
+    }
+}
+
 extension GalleryAPI {
     func listShares() async throws -> [PublicShareRecord] {
         struct Response: Decodable { let shares: [PublicShareRecord] }
@@ -438,14 +470,6 @@ extension GalleryAPI {
                                     albumId: album, expectedEditPages: expectedEditPages)
         let response = try await mutate("media/batch", request)
         try Self.confirmBatch(response, count: mediaIds.count)
-    }
-
-    func deleteAlbum(albumId: String) async throws {
-        guard let id = Int(albumId), id > 0, String(id) == albumId else { throw GalleryError.invalid }
-        var req = try authorizedRequest("albums/\(albumId)")
-        req.httpMethod = "DELETE"
-        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
-        try checkMutation(response, data: data)
     }
 
     func createFolder(libraryId: Int, parentPath: String, name: String) async throws {
@@ -622,15 +646,6 @@ extension GalleryAPI {
         struct Body: Encodable { let path: String?; let color: String? }
         struct Response: Decodable { let tags: [MediaTag] }
         let data = try await mutate("tags/\(id)", Body(path: path, color: color), method: "PATCH")
-        return try JSONDecoder().decode(Response.self, from: data).tags
-    }
-
-    func deleteTag(id: Int) async throws -> [MediaTag] {
-        struct Response: Decodable { let tags: [MediaTag] }
-        var req = try authorizedRequest("tags/\(id)")
-        req.httpMethod = "DELETE"
-        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
-        try checkMutation(response, data: data)
         return try JSONDecoder().decode(Response.self, from: data).tags
     }
 

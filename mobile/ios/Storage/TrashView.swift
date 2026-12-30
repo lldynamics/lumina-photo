@@ -109,7 +109,7 @@ private struct NASTrash: View {
                     Button("重新加载") { Task { await load() } }.disabled(busy)
                 }
                 if selecting {
-                    Button(selected.count == rows.count ? "取消全选" : "全选已加载的 \(rows.count) 项") {
+                    Button(selected.count == rows.count ? String(localized: "取消全选") : String(localized: "全选已加载的 \(rows.count) 项")) {
                         selected = selected.count == rows.count ? [] : Set(rows.map(\.id))
                     }.disabled(busy)
                 }
@@ -143,7 +143,7 @@ private struct NASTrash: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(selecting ? "取消" : "选择") {
+                    Button(selecting ? String(localized: "取消") : String(localized: "选择")) {
                         selected = []
                         selecting.toggle()
                     }.disabled(busy)
@@ -182,11 +182,11 @@ private struct NASTrash: View {
         } message: { _ in
             Text("将恢复到 \(destination)，不会下载或覆盖本机原件。")
         }
-        .alert(purgePlan?.target == .all ? "清空 NAS 回收站？" : "彻底删除所选项目？",
+        .alert(purgePlan?.target == .all ? String(localized: "清空 NAS 回收站？") : String(localized: "彻底删除所选项目？"),
                isPresented: Binding(get: { purgePlan != nil }, set: { if !$0 { purgePlan = nil } }),
                presenting: purgePlan) { plan in
             Button("取消", role: .cancel) {}
-            Button(plan.target == .all ? "确认清空回收站" : "确认彻底删除", role: .destructive) { purge(plan) }
+            Button(plan.target == .all ? String(localized: "确认清空回收站") : String(localized: "确认彻底删除"), role: .destructive) { purge(plan) }
         } message: { plan in
             Text("\(destination) 已核对 \(plan.count) 项，共 \(formatByteSize(plan.bytes))。原件将移入 NAS 系统废纸篓或回收目录，无法在相册内撤销。清单变化后需重新核对。")
         }
@@ -211,7 +211,7 @@ private struct NASTrash: View {
                 Text(item.filename).lineLimit(2).truncationMode(.middle)
                 HStack(spacing: 6) {
                     if let timestamp = item.deletedAt {
-                        Text("移入于 " + displayDate(timestamp))
+                        Text("移入于 \(displayDate(timestamp))")
                     }
                     if item.fileSize > 0 {
                         Text("· " + formatByteSize(item.fileSize))
@@ -230,13 +230,13 @@ private struct NASTrash: View {
                     Image(systemName: selected.contains(item.id) ? "checkmark.circle.fill" : "circle")
                         .font(.title2).frame(width: 44, height: 44)
                 }
-                .accessibilityLabel((selected.contains(item.id) ? "取消选择 " : "选择 ") + item.filename)
+                .accessibilityLabel(selected.contains(item.id) ? String(localized: "取消选择 \(item.filename)") : String(localized: "选择 \(item.filename)"))
                 .accessibilityAddTraits(selected.contains(item.id) ? .isSelected : [])
                 .disabled(busy)
             } else if writable {
                 Button("恢复") { pending = [item] }
                     .buttonStyle(.bordered).fixedSize().disabled(busy)
-                    .accessibilityLabel("恢复 " + item.filename)
+                    .accessibilityLabel("恢复 \(item.filename)")
             }
         }
     }

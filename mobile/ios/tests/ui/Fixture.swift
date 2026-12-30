@@ -41,6 +41,8 @@ private struct FixtureEntry: View {
             Text(MovieFixture.checkPiPCleanup()).accessibilityIdentifier("fixture.pip")
         } else if arguments.contains("-MovieStream") {
             MovieFixture().environment(GalleryStore.shared)
+        } else if arguments.contains("-VaultPlayback") || arguments.contains("-VaultFailure") {
+            VaultPlaybackFixture(badKey: arguments.contains("-VaultFailure"))
         } else if arguments.contains("-SampleRestore") || arguments.contains("-SampleCancel") {
             let cancel = arguments.contains("-SampleCancel")
             let receipts = (1...6).map { number in

@@ -57,7 +57,21 @@ struct PhotoCard:Codable,Sendable {
     let data:Data
     var imageFile: String? = nil
     var token: UUID?
-    var expires: Date?
+    // Old caches stored only the NAS session expiry under "expires". They
+    // cannot establish the link lifetime, so wait for the app to refresh them.
+    var routeExpiry: Date?
+    static let previewDays = 7
+    static let settingsURL = URL(string: "luminagallery://widget-settings")
+
+    static func deadline(generated: Date, day: Date, history: Bool, sessionExpires: Date?,
+                         calendar: Calendar = .current) -> Date {
+        // The random pool can cycle through the whole batch. A "today" photo
+        // must disappear at local midnight even if WidgetKit defers a refresh.
+        let start = calendar.startOfDay(for: history ? day : generated)
+        let end = calendar.date(byAdding: .day, value: history ? 1 : previewDays, to: start) ?? start
+        return min(end, sessionExpires ?? .distantFuture)
+    }
+
     var url: URL? { token.flatMap { URL(string: "luminagallery://card/" + $0.uuidString) } }
     var resolvedImageData: Data {
         if !data.isEmpty { return data }
@@ -74,7 +88,7 @@ struct PhotoCard:Codable,Sendable {
     }
 
     static func pool(from entries: [Self], history: Bool, at date: Date, calendar: Calendar = .current) -> [Self] {
-        let valid = entries.filter { ($0.expires ?? .distantFuture) > date }
+        let valid = entries.filter { $0.token != nil && ($0.routeExpiry ?? .distantPast) > date }
         if history {
             return valid.filter { calendar.isDate($0.day, inSameDayAs: date) }
         }

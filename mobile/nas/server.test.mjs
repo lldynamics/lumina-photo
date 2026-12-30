@@ -760,11 +760,24 @@ test('paired devices use independent credentials, persistent revocation and no s
   const resumed = await (await upload(phone, '', 'POST', entry)).json();
   assert.equal(resumed.uploadId,uploadId);
   assert.equal(resumed.resumed,true);
-  assert.equal((await upload(pad, '', 'POST', entry)).status,403);
-  assert.equal((await upload(pad, '/'+uploadId+'/0', 'PUT', data)).status,403);
+  // Starting an independent session must not grant access to the phone's.
+  const independent = await upload(pad, '', 'POST', entry);
+  assert.equal(independent.status,201);
+  const padSession = await independent.json();
+  assert.notEqual(padSession.uploadId,uploadId);
+  assert.equal(padSession.resumed,false);
+  assert.deepEqual(padSession.uploadedChunks,[]);
+  const denied = await upload(pad, '/'+uploadId+'/0', 'PUT', data);
+  assert.equal(denied.status,403);
+  assert.deepEqual(await denied.json(),{error:'upload_owner_mismatch'});
   assert.equal((await upload(pad, '/'+uploadId+'/complete','POST')).status,403);
   assert.equal((await upload(pad, '/'+uploadId, 'DELETE')).status,403);
+  assert.equal((await upload(phone, '/'+padSession.uploadId, 'DELETE')).status,403);
   assert.equal((await upload(phone, '/'+uploadId, 'DELETE')).status,200);
+  assert.equal((await upload(pad, '/'+padSession.uploadId+'/0', 'PUT', data)).status,200);
+  assert.equal((await upload(pad, '/'+padSession.uploadId+'/complete','POST')).status,201);
+  assert.equal((await upload(pad, '/'+padSession.uploadId+'/complete','POST')).status,200);
+  assert.equal((await upload(phone, '/'+padSession.uploadId+'/complete','POST')).status,403);
   assert.equal((await send(phone,'devices')).status,403);
   assert.equal((await (await send(phone)).json()).devicesSupported,false);
   const devices=await (await send(token,'devices')).json();
@@ -780,6 +793,85 @@ test('paired devices use independent credentials, persistent revocation and no s
   assert.equal((await send(pad)).status,401);
   assert.equal((await send(phone)).status,200);
   assert.equal((await send(token)).status,200);
+});
+
+test('chunk sessions isolate device retries, keep legacy parts across restarts and deduplicate the completed object', async t => {
+  const {createHmac} = await import('node:crypto');
+  const root = await mkdtemp(join(tmpdir(),'lumina-device-chunks-'));
+  const primary = join(root,'primary'), backup = join(root,'backup'), pairingKey = 'y'.repeat(44);
+  let server;
+  async function stop() {
+    if (!server) return;
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    server = null;
+  }
+  t.after(async () => { await stop(); await rm(root,{recursive:true,force:true}); });
+  await mkdir(primary); await mkdir(backup);
+  async function start() {
+    server = await receiver({primary,backup,token,pairingKey,syntheticOnly:true});
+    server.listen(0,'127.0.0.1'); await once(server,'listening');
+  }
+  function device(id) {
+    const identity = 'lb1.'+id.repeat(32)+'.iPhone';
+    const auth = identity+'.'+createHmac('sha256',pairingKey).update(identity).digest('hex');
+    return (path,body,method='POST') => fetch('http://127.0.0.1:'+server.address().port+'/v1/uploads'+path,{
+      method, headers:{Authorization:'Bearer '+auth}, body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    });
+  }
+  const phone = device('a'), pairedAgain = device('b');
+  const chunkSize = 64*1024;
+  const bytes = Buffer.concat([Buffer.alloc(chunkSize,3),Buffer.alloc(chunkSize,7),Buffer.alloc(97,13)]);
+  const meta = {...resource(bytes,'video'),chunkSize};
+  const legacy = meta.sha256+'-'+meta.bytes;
+  const chunks = join(primary,'.chunks');
+  await start();
+  const initial = await (await phone('',meta)).json();
+  assert.equal((await phone('/'+initial.uploadId+'/0',bytes.subarray(0,chunkSize),'PUT')).status,200);
+  await stop();
+  // The previous receiver used one content-only ID, even for paired devices.
+  if (initial.uploadId !== legacy) await rename(join(chunks,initial.uploadId),join(chunks,legacy));
+  await start();
+  const both = await Promise.all([phone('',meta),pairedAgain('',{...meta,chunkSize:chunkSize*2})]);
+  assert.deepEqual(both.map(r=>r.status),[200,201]);
+  const [first,next] = await Promise.all(both.map(r=>r.json()));
+  assert.equal(first.uploadId,legacy);
+  assert.deepEqual(first.uploadedChunks,[0]);
+  assert.notEqual(next.uploadId,legacy);
+  assert.deepEqual(next.uploadedChunks,[]);
+  assert.equal(next.totalChunks,2);
+  assert.equal((await pairedAgain('/'+legacy+'/complete')).status,403);
+  assert.equal((await pairedAgain('/'+legacy,undefined,'DELETE')).status,403);
+  assert.equal((await pairedAgain('/'+next.uploadId+'/1',bytes.subarray(2*chunkSize),'PUT')).status,200);
+  await stop(); await start();
+  const resumed = await (await pairedAgain('',meta)).json();
+  assert.equal(resumed.uploadId,next.uploadId);
+  assert.equal(resumed.chunkSize,2*chunkSize);
+  assert.deepEqual(resumed.uploadedChunks,[1]);
+  assert.deepEqual((await (await phone('',meta)).json()).uploadedChunks,[0]);
+  assert.equal((await pairedAgain('/'+next.uploadId+'/0',bytes.subarray(0,2*chunkSize),'PUT')).status,200);
+  assert.equal((await pairedAgain('/'+next.uploadId+'/complete')).status,201);
+  assert.equal((await phone('/'+legacy+'/complete')).status,200);
+  assert.deepEqual(await readdir(chunks),[]);
+  assert.deepEqual(await readdir(join(primary,'objects')),[meta.sha256]);
+  assert.deepEqual(await readFile(join(primary,'objects',meta.sha256)),bytes);
+
+  // Both devices may finish the last chunk before either sees the object.
+  const concurrent = Buffer.alloc(2*1024*1024,37);
+  const other = resource(concurrent,'video');
+  const sessions = await Promise.all([phone,pairedAgain].map(async send => {
+    const init = await send('',other);
+    assert.equal(init.status,201);
+    const {uploadId} = await init.json();
+    assert.equal((await send('/'+uploadId+'/0',concurrent,'PUT')).status,200);
+    return () => send('/'+uploadId+'/complete');
+  }));
+  const replies = await Promise.all(sessions.map(complete=>complete()));
+  assert.deepEqual(replies.map(r=>r.status).sort(),[200,201]);
+  const results = await Promise.all(replies.map(r=>r.json()));
+  assert.deepEqual(results.map(r=>r.alreadyPresent).sort(),[false,true]);
+  assert.deepEqual(await readdir(chunks),[]);
+  assert.deepEqual(await readFile(join(primary,'objects',other.sha256)),concurrent);
 });
 
 test('private pairing file, separate master and unsafe configuration rejection', {skip: process.platform==='win32'}, async t=>{

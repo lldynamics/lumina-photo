@@ -6,6 +6,7 @@ import { getUnlockedFolderKeys, isMediaIdLockedForRequest } from '../media/folde
 import { getAllowedLibraryIds } from './auth.js';
 import { albumScopeDenied } from '../db/queryFilters.js';
 import { requirePositiveId, resolveScopedMediaIds } from './routeUtils.js';
+import { collectionDeletionPreview, deletionMediaIds, type DeleteCollectionRequest } from './collectionDeletion.js';
 
 function wouldCreateCycle(db: DatabaseSync, albumId: number, targetParentId: number | null): boolean {
   if (targetParentId === null) return false;
@@ -196,24 +197,45 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     return { albums: getAlbumTree(db, allowed, unlocked) };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/albums/:id', { config: { minRole: 'member' } }, async (req, reply) => {
+  function loadAlbumForDeletion(req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) {
     const id = requirePositiveId(req.params.id, reply, '无效的相册 ID');
-    if (!id) return;
-    if (!db.prepare('SELECT id FROM albums WHERE id = ?').get(id)) return reply.code(404).send({ error: '相册不存在' });
-
+    if (!id) return null;
+    const albumIds = getDescendantAlbumIds(db, id);
+    if (!albumIds.length) {
+      reply.code(404).send({ error: '相册不存在' });
+      return null;
+    }
     const allowed = getAllowedLibraryIds(req);
     const unlocked = getUnlockedFolderKeys(req);
-    const albumIds = getDescendantAlbumIds(db, id);
     if (albumHasUnauthorizedMedia(db, [id], allowed, unlocked)) {
-      return reply.code(403).send({ error: '该相册包含无权访问图库的照片，仅管理员可删除' });
+      reply.code(403).send({ error: '该相册包含无权访问图库的照片，仅管理员可删除' });
+      return null;
     }
+    return { id, allowed, unlocked, albumIds };
+  }
 
-    withTransaction(db, () => {
-      const affectedRows = db.prepare('SELECT DISTINCT media_id FROM album_media WHERE album_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(albumIds)) as Array<{ media_id: number | bigint }>;
-      db.prepare('DELETE FROM albums WHERE id = ?').run(id);
-      recomputeOrganizedFlag(db, affectedRows.map((r) => toNumber(r.media_id)));
+  app.get<{ Params: { id: string } }>('/api/albums/:id/delete-preview', { config: { minRole: 'member' } }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return withTransaction(db, () => {
+      const target = loadAlbumForDeletion(req, reply);
+      if (!target) return;
+      return collectionDeletionPreview(db, 'album', target.id, target.albumIds).preview;
     });
-    return { ok: true, albums: getAlbumTree(db, allowed, unlocked) };
+  });
+
+  app.delete<DeleteCollectionRequest>('/api/albums/:id', { config: { minRole: 'member' } }, async (req, reply) => {
+    const scope = withTransaction(db, () => {
+      const target = loadAlbumForDeletion(req, reply);
+      if (!target) return null;
+      const { id, albumIds } = target;
+      const mediaIds = deletionMediaIds(db, 'album', id, albumIds, req.query.expectedVersion, reply);
+      if (!mediaIds) return null;
+      db.prepare('DELETE FROM albums WHERE id = ?').run(id);
+      recomputeOrganizedFlag(db, mediaIds);
+      return target;
+    });
+    if (!scope) return;
+    return { ok: true, albums: getAlbumTree(db, scope.allowed, scope.unlocked) };
   });
 
   app.post<{ Params: { id: string }; Body: { mediaIds: number[] } }>('/api/albums/:id/media', { config: { minRole: 'member' } }, (req, reply) => mutateAlbumMedia(req, reply, 'add'));

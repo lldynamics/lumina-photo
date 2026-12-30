@@ -24,6 +24,7 @@ import { previewPlans } from '../services/previewPlans.js';
 import { retainedSnapshot } from './retainedSnapshot.js';
 
 import { fileRevision, isAppleDoubleFile } from './hash.js';
+import { verifyMediaIdentity } from './dedup.js';
 
 import { trashMedia } from './trashIdentity.js';
 import { rootAvailable } from './libraryRoots.js';
@@ -557,13 +558,79 @@ function retireFolderShares(db: DatabaseSync, libraryId: number, folder: string,
     .run(libraryId, folder, folder + '/');
 }
 
+const folderDeletePlans = previewPlans();
+const changedFolder = () => new FolderOperationError('文件夹或原件已变化，或确认已过期，请刷新后重新核对', 409);
+
+// Bind the actual subtree, not the folder-tree count. Never return filesystem
+// revisions or media identifiers to the client, including hidden descendants.
+function folderDeleteSnapshot(db: DatabaseSync, scanner: ScanManager, libraryId: number, folderPathRaw: string, subject: string) {
+  const lib = getLibraryRow(db, libraryId);
+  const folderPath = canonicalizeLibraryFolderPathById(db, libraryId, folderPathRaw);
+  if (!folderPath) throw new FolderOperationError('不能删除图库根目录', 400);
+  const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
+  scanner.assertFolderOutsideAppStorage(absDir);
+  const directory = fs.lstatSync(absDir, { bigint: true, throwIfNoEntry: false });
+  if (!directory?.isDirectory()) throw changedFolder();
+  const directoryRevision = fileRevision(directory);
+  const digest = createHash('sha256').update(JSON.stringify([
+    subject, libraryId, lib.rootPath, lib.rootIdentity, folderPath, directoryRevision,
+  ]));
+  const ids: number[] = [];
+  const unhashed: Array<{id: number; folder: string; rel: string}> = [];
+  const condition = subtreeSql(pathSql(lib.rootPath), 'm.folder_path');
+  const rows = db.prepare(`SELECT m.id, m.folder_path, m.rel_path, m.filename, m.indexed_file_revision, m.source_epoch,
+      m.full_hash, m.file_size, m.mtime_ms, m.missing_since, m.live_photo_rel_path, m.live_photo_size,
+      lf.motion_hash, lf.file_revision
+    FROM media m LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+    WHERE m.deleted_at IS NULL AND m.library_id=? AND ${condition} ORDER BY m.id`)
+    .iterate(libraryId, folderPath, folderPath);
+  for (const row of rows) {
+    if (row.missing_since || !row.indexed_file_revision ||
+        (row.live_photo_rel_path && (!row.motion_hash || !row.file_revision))) {
+      throw new FolderOperationError('部分原件缺失或版本不完整，请先重新扫描图库', 409);
+    }
+    const id = toNumber(row.id);
+    ids.push(id);
+    if (!row.full_hash) unhashed.push({ id, folder: String(row.folder_path), rel: String(row.rel_path) });
+    digest.update(JSON.stringify(row));
+  }
+  return { ids, unhashed, directoryRevision, fingerprint: digest.digest('hex') };
+}
+
+export async function previewFolderDeletion(
+  db: DatabaseSync, scanner: ScanManager, libraryId: number, folderPath: string,
+  subject: string, assertAccess: () => void, signal: AbortSignal,
+) {
+  const snapshot = () => folderDeleteSnapshot(db, scanner, libraryId, folderPath, subject);
+  assertAccess();
+  const initial = snapshot();
+  // Newly scanned originals may only have a quick hash. Fill in missing
+  // digests before issuing a plan so the checked trash path can re-read them.
+  const stillInScope = db.prepare('SELECT 1 FROM media WHERE id=? AND library_id=? AND folder_path=? AND rel_path=?');
+  for (const { id, folder, rel } of initial.unhashed) {
+    signal.throwIfAborted();
+    assertAccess();
+    if (!stillInScope.get(id, libraryId, folder, rel) ||
+        !await verifyMediaIdentity(db, id, signal, scanner.recheckDigestMismatch)) throw changedFolder();
+  }
+  signal.throwIfAborted();
+  assertAccess();
+  const current = initial.unhashed.length ? snapshot() : initial;
+  if (current.unhashed.length) throw changedFolder();
+  return { planId: folderDeletePlans.issue(db, current.fingerprint), count: current.ids.length };
+}
+
 export async function deleteFolderAlbum(
   db: DatabaseSync,
   scanner: ScanManager,
   libraryId: number,
   folderPathRaw: string,
   mode: 'empty_only' | 'trash_contents',
-  options: { protectRetained?: boolean; assertAccess?: () => void; onTrashedIds?: (ids: number[]) => void } = {},
+  options: {
+    protectRetained?: boolean; assertAccess?: () => void; onTrashedIds?: (ids: number[]) => void;
+    isDisconnected?: () => boolean;
+    confirmation?: { planId: string; subject: string };
+  } = {},
 ): Promise<{ trashedMediaCount: number; removedDir: boolean }> {
   const lib = getLibraryRow(db, libraryId);
   const folderPath = canonicalizeLibraryFolderPathById(db, libraryId, folderPathRaw);
@@ -571,23 +638,38 @@ export async function deleteFolderAlbum(
     throw new FolderOperationError('不能删除图库根目录', 400);
   }
 
-  options.assertAccess?.();
+  // Hashing large folders can outlive a request. Stop before committing, but
+  // always finish catalog cleanup for a directory already moved to OS trash.
+  const assertBeforeWrite = () => {
+    if (options.isDisconnected?.()) throw new FolderOperationError('连接已中断，已停止删除', 409);
+    options.assertAccess?.();
+  };
+  assertBeforeWrite();
   const absDir = resolveSafeFolderDir(lib.rootPath, folderPath);
   scanner.assertFolderOutsideAppStorage(absDir);
   const condition = subtreeSql(pathSql(lib.rootPath));
-  const active = db.prepare(`SELECT id FROM media WHERE deleted_at IS NULL AND library_id = ?
-    AND ${condition}`).all(libraryId, folderPath, folderPath);
-  const activeCount = active.length;
-
-  if (activeCount > 0 && mode === 'empty_only') {
+  const confirmation = options.confirmation;
+  const snapshot = (subject: string) => folderDeleteSnapshot(db, scanner, libraryId, folderPath, subject);
+  const reviewed = confirmation ? snapshot(confirmation.subject) : undefined;
+  if (reviewed && (!folderDeletePlans.consume(db, confirmation?.planId, reviewed.fingerprint) ||
+      (reviewed.ids.length > 0) !== (mode === 'trash_contents'))) throw changedFolder();
+  if (!reviewed && mode === 'trash_contents') {
+    throw new FolderOperationError('请更新客户端或刷新网页，核对文件夹内容后再删除', 409);
+  }
+  if (!reviewed && db.prepare(`SELECT 1 FROM media WHERE deleted_at IS NULL AND library_id = ?
+    AND ${condition} LIMIT 1`).get(libraryId, folderPath, folderPath)) {
     throw new FolderOperationError(
-      `该相册文件夹下还有 ${activeCount} 个文件，请先移走或选择连同内容移入回收站`,
+      '该相册文件夹下还有文件，请先移走或刷新网页核对内容',
       409,
     );
   }
 
   const nowIso = new Date().toISOString();
-  const activeIds = active.map(row => toNumber(row.id));
+  const activeIds = reviewed?.ids ?? [];
+  const verifySelection = confirmation && reviewed ? () => {
+    assertBeforeWrite();
+    if (snapshot(confirmation.subject).fingerprint !== reviewed.fingerprint) throw changedFolder();
+  } : undefined;
   // Commit the folder marker with the media. Even if a later OS trash
   // operation fails, the catalog remains restorable with its privacy rules.
   const markFolder = (count: number) => {
@@ -605,8 +687,8 @@ export async function deleteFolderAlbum(
       `DELETE FROM folder_covers WHERE library_id = ? AND ${condition}`,
     ).run(libraryId, folderPath, folderPath);
   };
-  const trashed = await trashMedia(db, activeIds, nowIso, options.assertAccess,
-    undefined, undefined, undefined, markFolder);
+  const trashed = await trashMedia(db, activeIds, nowIso, assertBeforeWrite,
+    verifySelection, scanner.recheckDigestMismatch, undefined, markFolder);
   const trashedMediaCount = trashed.mediaIds.length;
   invalidateFolderTreeCache(lib.rootPath);
   if (trashedMediaCount > 0) options.onTrashedIds?.(trashed.mediaIds);
@@ -620,10 +702,11 @@ export async function deleteFolderAlbum(
       if (!stillHasFiles) {
         const res = await moveFilesToOsTrash([absDir], [lib.rootPath], async () => {
           if (!rootAvailable(lib.rootPath, lib.rootIdentity) || await hasAnyRealFiles(db, lib.rootPath, absDir, options.protectRetained) ||
-            containsEditOriginal(absDir) || isPathActiveInTransfer(absDir)) {
+            containsEditOriginal(absDir) || isPathActiveInTransfer(absDir) ||
+            (reviewed && fileRevision(fs.lstatSync(absDir, { bigint: true })) !== reviewed.directoryRevision)) {
             throw new Error('目录内容或所在磁盘已改变，已停止清理');
           }
-          options.assertAccess?.();
+          assertBeforeWrite();
         });
         if (res.errors.length) throw new FolderOperationError(res.errors.join('\n'), 500);
         removedDir = !fs.existsSync(absDir);

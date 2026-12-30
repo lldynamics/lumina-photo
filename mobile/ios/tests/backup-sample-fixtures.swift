@@ -81,6 +81,23 @@ private actor RestoredDirectories {
         let pair = try receipt([(stillURL,"live-photo"),(clip,"live-video")])
         let liveResult = try await inspect(pair, [paired, video])
         precondition(liveResult.contains("实况配对一致"))
+        // The read-back path must work using only a reopened recovery manifest,
+        // including legacy receipts without an explicit resource count.
+        var source = pair
+        source.scope = observed.scope
+        source.syntheticOnly = false
+        source.cleanupAllowedByAsset = true
+        source.resourceCount = nil
+        let indexURL = scratch.appending(path: "recovery.sqlite")
+        let recoveryScope = try TransferStore.RecoveryScope(receiver: source.scope, device: "phone", token: "original")
+        try TransferStore(url: indexURL).preserveForSampling([source], scope: recoveryScope)
+        let recovered = try TransferStore(url: indexURL).recoveryPage(scope: recoveryScope, after: nil)
+        precondition(recovered.receipts.count == 1 && recovered.invalid == 0)
+        let archived = recovered.receipts[0]
+        precondition(archived.parts == source.parts && archived.receiptId == source.receiptId)
+        precondition(BackupSample.eligible(archived) && !archived.verifiedBackup && !archived.cleanupAllowedByAsset)
+        let readBack = try await inspect(archived, [paired, video])
+        precondition(readBack.contains("实况配对一致"))
         let other = try liveStill(picture, identifier: UUID().uuidString)
         try other.write(to: stillURL)
         let wrong = try receipt([(stillURL,"live-photo"),(clip,"live-video")])
@@ -111,7 +128,7 @@ private actor RestoredDirectories {
             fatalError("ignored cancellation")
         } catch is CancellationError {}
         let paths = await directories.paths
-        precondition(paths.count == 9 && paths.allSatisfy { !fm.fileExists(atPath: $0.path) })
+        precondition(paths.count == 10 && paths.allSatisfy { !fm.fileExists(atPath: $0.path) })
         let preserved = try Data(contentsOf: picture)
         precondition(preserved == photo)
         print("PASS sample restore: HEIC decode, real video playback probes, integrity, damaged formats, matching and mismatched JPEG / MOV identifiers, cancellation and scratch cleanup")

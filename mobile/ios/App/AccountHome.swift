@@ -169,6 +169,20 @@ struct AccountHome: View {
                 }
                 NavigationLink { StatusLegend() } label: { Label("照片状态标记说明", systemImage: "questionmark.circle") }
             }
+            Section("帮助与隐私") {
+                NavigationLink { LibraryGuide() } label: {
+                    Label("使用指南", systemImage: "book")
+                }.accessibilityIdentifier("account.guide")
+                PrivacyPolicyLink()
+                NavigationLink { LibraryDataGuide() } label: {
+                    Label("数据存储与删除", systemImage: "externaldrive.badge.person.crop")
+                }.accessibilityIdentifier("account.data")
+                Link(destination: LibraryGuide.support) {
+                    Label("技术支持与常见问题", systemImage: "safari")
+                }.accessibilityIdentifier("account.support")
+                LabeledContent("Lumina 相册", value: LibraryGuide.version)
+                    .accessibilityIdentifier("account.version")
+            }
         }
         .navigationTitle("我的")
         .galleryOLEDBackground()
@@ -196,6 +210,76 @@ struct AccountHome: View {
         } message: {
             Text("逐项计算本机原件指纹，不上传照片或下载 iCloud 原件。对已加载且大小相符的候选照片，NAS 会按需读取原件补算指纹。")
         }
+    }
+}
+
+struct PrivacyPolicyLink: View {
+    var body: some View {
+        Link(destination: LibraryGuide.support.appending(path: "privacy", directoryHint: .isDirectory)) {
+            Label("隐私政策", systemImage: "hand.raised")
+        }.accessibilityIdentifier("lumina.privacy")
+    }
+}
+
+struct LibraryGuide: View {
+    @Environment(GalleryStore.self) private var store
+    static let support = URL(string: "https://apps.chengjinfang.com/lumina-photo/")!
+    static var version: String {
+        let info = Bundle.main.infoDictionary
+        let release = info?["CFBundleShortVersionString"] as? String ?? "–"
+        let build = info?["CFBundleVersion"] as? String ?? "–"
+        return "\(release) (\(build))"
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Text("无需注册。在「照片」页选择允许查看的照片，即可浏览、对比和整理。你可以随时在系统设置中调整访问范围。")
+                if store.canRead {
+                    NavigationLink("分析照片与画质") { InsightPanel() }
+                }
+            } header: { Label("本机照片", systemImage: "photo.on.rectangle") }
+            Section {
+                Text("家里已运行 Lumina Photo 服务时，使用管理员提供的 HTTPS 地址和账号登录。浏览图库和备份照片需要分别授权。")
+                NavigationLink { NASManager() } label: {
+                    Label("连接 NAS 相册", systemImage: "externaldrive")
+                }
+            } header: { Label("浏览家庭图库", systemImage: "person.2") }
+            Section {
+                Text("配对上传接收端，确认目标后先试传几张照片。自动备份默认关闭。上传后请核验独立副本，并试着恢复原件。")
+                Button("打开照片备份") { store.backupPage = .home }
+                    .accessibilityIdentifier("guide.backup")
+            } header: { Label("照片备份", systemImage: "icloud.and.arrow.up") }
+            Section {
+                NavigationLink("数据存储与删除") { LibraryDataGuide() }
+                PrivacyPolicyLink()
+            }
+        }
+        .navigationTitle("使用指南")
+        .navigationBarTitleDisplayMode(.inline)
+        .galleryOLEDBackground()
+    }
+}
+
+private struct LibraryDataGuide: View {
+    var body: some View {
+        List {
+            Section("系统照片") {
+                Text("删除本机原件或释放空间会向系统请求确认。开启 iCloud 照片后，删除会同步到其他设备。请先确认备份可恢复。")
+            }
+            Section("本机索引与私密相册") {
+                Text("在「我的 → 整理工作台 → 分析照片与画质 → 管理本机索引」清除文字、画质与指纹索引。清除索引会保留原件。")
+                Text("私密相册保存在本机。卸载、换机或重设生物识别前，请逐本导出加密备份，把恢复码与文件分开保管。")
+            }
+            Section("NAS 与离线副本") {
+                Text("备份保存在你配对的接收端。关闭自动备份后，请检查仍在进行的任务。退出图库账号会清除该账号的离线内容，接收端的原件仍会保留。")
+                Text("移入 NAS 回收站会影响其他成员。清空前请确认无需恢复。")
+            }
+            Section { PrivacyPolicyLink() }
+        }
+        .navigationTitle("数据存储与删除")
+        .navigationBarTitleDisplayMode(.inline)
+        .galleryOLEDBackground()
     }
 }
 

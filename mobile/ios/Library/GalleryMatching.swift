@@ -148,8 +148,14 @@ extension GalleryStore {
             guard !Task.isCancelled, current == version else { break }
             matching = "NAS 原件核验 \(i + 1) / \(pending.count)"
             do {
-                if let checked = try await api.verifyIdentity(photo) { confirmed[photo.id] = checked }
-                else { matchSkipped += 1 }
+                if var checked = try await api.verifyIdentity(photo) {
+                    // The identity endpoint has no wall position. Preserve the
+                    // same day and order that a subsequent range selection uses.
+                    checked.wallDay = photo.wallDay
+                    checked.wallOrder = photo.wallOrder
+                    checked.wallTime = photo.wallTime
+                    confirmed[photo.id] = checked
+                } else { matchSkipped += 1 }
                 matchProgress += 1
             } catch {
                 await handle(error, scope: api.session.scope)

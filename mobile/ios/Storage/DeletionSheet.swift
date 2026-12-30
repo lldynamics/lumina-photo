@@ -60,7 +60,7 @@ private struct DeletionSheet: View {
                     outcome(result)
                 } else if let running {
                     Section {
-                        ProgressView(running.includesNAS ? "正在核对 NAS 和处理所选原件…" : "正在核对系统照片图库…")
+                        ProgressView(running.includesNAS ? String(localized: "正在核对 NAS 和处理所选原件…") : String(localized: "正在核对系统照片图库…"))
                         if running.includesDevice {
                             Text("请在系统提示中确认或取消删除。").font(.footnote).foregroundStyle(.secondary)
                         }
@@ -71,11 +71,11 @@ private struct DeletionSheet: View {
                     recovery
                 }
             }
-            .navigationTitle(result == nil ? "删除所选项目" : "处理结果")
+            .navigationTitle(result == nil ? String(localized: "删除所选项目") : String(localized: "处理结果"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(result == nil ? "取消" : "完成") { dismiss() }
+                    Button(result == nil ? String(localized: "取消") : String(localized: "完成")) { dismiss() }
                         .disabled(running != nil || store.changingPhotos)
                 }
             }
@@ -186,14 +186,14 @@ private struct DeletionSheet: View {
                 Label("前往系统「照片」的「最近删除」。启用 iCloud 照片时，删除也会同步到其他设备。", systemImage: "photo.stack")
             }
             if !plan.nas.isEmpty {
-                Label("前往「相册」中的「回收站」恢复。变更会影响共享图库，独立保存的离线副本会保留。", systemImage: "arrow.uturn.backward.circle")
+                Label("前往「我的」中的「回收站」恢复。变更会影响共享图库，独立保存的离线副本会保留。", systemImage: "arrow.uturn.backward.circle")
             }
         }.font(.footnote).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private func outcome(_ result: RemovalResult) -> some View {
         Section {
-            Label(result.problems.isEmpty ? "删除已完成" : result.changed ? "部分完成" : "删除未完成",
+            Label(result.problems.isEmpty ? String(localized: "删除已完成") : result.changed ? String(localized: "部分完成") : String(localized: "删除未完成"),
                   systemImage: result.problems.isEmpty ? "checkmark.circle.fill" : "exclamationmark.circle")
                 .font(.headline).foregroundStyle(result.problems.isEmpty ? Color.green : .orange)
             Text(result.message)

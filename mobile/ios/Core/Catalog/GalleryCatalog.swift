@@ -97,6 +97,61 @@ struct AlbumTree: Decodable {
     let albums: [Node]
 }
 
+/// A parent wall includes descendants. Only the direct join rows may be sent to
+/// removeFromAlbum, in the same order as the edit-version pages.
+struct DirectAlbumMembers: Sendable {
+    let photos: [RemotePhoto]
+    let skipped: Int
+
+    init(selected: [GalleryItem], direct: GalleryPage) throws {
+        guard direct.filter["includeSubAlbums"] == "0", let id = direct.filter["albumId"].flatMap(Int.init),
+              id > 0, !selected.isEmpty else { throw GalleryError.invalid }
+        let members = Set(direct.ids)
+        var seen = Set<Int>()
+        var included = [RemotePhoto]()
+        for item in selected {
+            guard let photo = item.remote, photo.id > 0, seen.insert(photo.id).inserted else { throw GalleryError.mismatch }
+            if members.contains(photo.id) { included.append(photo) }
+        }
+        photos = included
+        skipped = selected.count - included.count
+    }
+}
+
+struct NASCollectionDeletion: Identifiable, Sendable {
+    enum Kind: String, Sendable { case album = "albums", tag = "tags" }
+    struct Preview: Decodable, Sendable {
+        let id: Int
+        let title: String
+        let childCount: Int
+        let mediaCount: Int
+        let shareCount: Int
+        let version: String
+    }
+    enum Failure: LocalizedError {
+        case unavailable, changed
+        var errorDescription: String? {
+            switch self {
+            case .unavailable: String(localized: "无法核对删除范围。请刷新列表，若仍无法核对，请升级 NAS 相册服务。")
+            case .changed: String(localized: "删除范围已变化，请刷新后重新确认。")
+            }
+        }
+    }
+    let kind: Kind
+    let id: Int
+    let title: String
+    let api: GalleryAPI
+
+    var path: String { "\(kind.rawValue)/\(id)" }
+
+    func validate(_ preview: Preview) throws {
+        guard id > 0, preview.id == id, preview.title == title else { throw Failure.changed }
+        guard preview.childCount >= 0, preview.mediaCount >= 0, preview.shareCount >= 0,
+              kind == .album || preview.shareCount == 0,
+              AssetPart.hasDigestFormat(preview.version) else { throw GalleryError.invalid }
+    }
+}
+
 struct FolderTree: Decodable {
     struct Node: Decodable {
         let libraryId: Int

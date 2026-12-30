@@ -118,8 +118,8 @@ struct AnalysisLifecycle: ViewModifier {
             .onChange(of: store.tab, initial: true) { _, tab in
                 if tab == .discover { model.scenesRequested = true }
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in model.updatePower() }
-            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in model.updatePower() }
+            .onReceive(NotificationCenter.default.powerChanges(for: UIDevice.batteryStateDidChangeNotification)) { _ in model.updatePower() }
+            .onReceive(NotificationCenter.default.powerChanges(for: .NSProcessInfoPowerStateDidChange)) { _ in model.updatePower() }
             .task(id: sceneKey) {
                 guard model.ownsAnalysis(window), store.localReady, !store.loadingLocal else { return }
                 let enabled = topicScan && model.scenesRequested && model.blocked == nil

@@ -10,6 +10,12 @@ import UIKit
 import Security
 @preconcurrency import AVFoundation
 
+struct UploadCountFilter: Equatable, Sendable {
+    let kind: MediaKindFilter
+    let range: DateRangeFilter
+    let assets: BackupAssetFilter
+}
+
 extension UploadModel {
     func testConnection(endpoint: String, token: String) async {
         guard !checkingStatus, !preflighting, !running, endpoint == queueEndpoint, endpoint == CredentialStore.loadEndpoint(),
@@ -18,10 +24,12 @@ extension UploadModel {
         checkingStatus = true
         defer { checkingStatus = false }
         do {
-            let alternate = TransferAutomation.shared.rules.verifiedAlternates[endpoint]
-            let (client, status) = try await NASClient.resolve(primary: endpoint, alternate: alternate, token: token)
+            let alternate = transferRules.verifiedAlternates[endpoint]
+            let expected = try expectedUploadScope(NASClient(endpoint: endpoint, token: token))
+            let (client, status) = try await NASClient.resolve(primary: endpoint, alternate: alternate, token: token,
+                                                               expectedScope: expected)
             guard generation == queueGeneration, endpoint == queueEndpoint, !Task.isCancelled else { return }
-            let scope = client.scope(for: status)
+            let scope = try validateReceiver(client, status: status)
             receiverConnected(client, status: status, generation: generation)
             do { reconcileCachedCount(scope.stable ? try store.count(scope: scope.key) : 0) }
             catch {
@@ -55,62 +63,94 @@ extension UploadModel {
         }
     }
 
-    func refreshLibrary(requestAccess: Bool) async {
+    var countFilter: UploadCountFilter {
+        UploadCountFilter(kind: mediaKindFilter, range: dateRangeFilter, assets: BackupAssetFilter(uploadExclusions))
+    }
+
+    var refreshingCounts: Bool { loadingLibrary || countedFilter != countFilter }
+
+    func refreshLibrary(requestAccess: Bool, selectAll: Bool = false) async {
+        let request = UUID()
+        libraryRequest = request
+        libraryCountTask?.cancel()
+        albumCountTask?.cancel()
+        countingAlbums = false
         loadingLibrary = true
-        defer { loadingLibrary = false }
-        let status: PHAuthorizationStatus
-        if requestAccess {
-            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        } else {
-            status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        defer {
+            if libraryRequest == request {
+                loadingLibrary = false
+                libraryCountTask = nil
+            }
         }
+        if requestAccess { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
+        guard libraryRequest == request else { return }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let filter = countFilter
         authStatus = status
         guard status == .authorized || status == .limited else {
             allLibraryCount = 0
             albums = []
-            selectedAlbumIDs = []
-            selectedAlbumsAssetCount = 0
+            clearAlbumSelection()
+            countedFilter = filter
             return
         }
-        let kind = mediaKindFilter
-        let range = dateRangeFilter
-        let snapshot = await Task.detached(priority: .userInitiated) {
-            Self.loadLibrarySnapshot(kind: kind, dateRange: range)
-        }.value
+        let selected = selectedAlbumIDs
+        let task = Task.detached(priority: .userInitiated) {
+            Self.loadLibrarySnapshot(filter: filter, retaining: selected)
+        }
+        libraryCountTask = task
+        let snapshot = await task.value
+        guard !task.isCancelled, libraryRequest == request, countFilter == filter,
+              status == PHPhotoLibrary.authorizationStatus(for: .readWrite) else { return }
         allLibraryCount = snapshot.totalCount
         albums = snapshot.albums
         let validIDs = Set(snapshot.albums.map(\.id))
-        selectedAlbumIDs = selectedAlbumIDs.intersection(validIDs)
+        selectedAlbumIDs = selectAll ? validIDs : selectedAlbumIDs.intersection(validIDs)
+        countedFilter = filter
         await updateSelectedAlbumsCount()
     }
 
     func toggleAlbum(_ id: String) {
         if selectedAlbumIDs.contains(id) { selectedAlbumIDs.remove(id) }
         else { selectedAlbumIDs.insert(id) }
-        Task { await updateSelectedAlbumsCount() }
+        recountSelectedAlbums()
     }
 
     func selectAllAlbums() {
         selectedAlbumIDs = Set(albums.map(\.id))
-        Task { await updateSelectedAlbumsCount() }
+        recountSelectedAlbums()
     }
 
     func clearAlbumSelection() {
+        albumCountTask?.cancel()
+        albumCountTask = nil
+        countingAlbums = false
         selectedAlbumIDs = []
         selectedAlbumsAssetCount = 0
     }
 
-    func updateSelectedAlbumsCount() async {
-        let ids = Array(selectedAlbumIDs)
-        guard !ids.isEmpty else { selectedAlbumsAssetCount = 0; return }
-        let kind = mediaKindFilter
-        let range = dateRangeFilter
-        let count = await Task.detached(priority: .userInitiated) {
-            Self.fetchAssetIDs(forAlbumIDs: ids, kind: kind, dateRange: range).count
-        }.value
-        if Set(ids) == selectedAlbumIDs {
-            selectedAlbumsAssetCount = count
+    private func recountSelectedAlbums() {
+        countingAlbums = true
+        Task { await updateSelectedAlbumsCount() }
+    }
+
+    private func updateSelectedAlbumsCount() async {
+        albumCountTask?.cancel()
+        let ids = selectedAlbumIDs
+        guard !ids.isEmpty else { clearAlbumSelection(); return }
+        countingAlbums = true
+        let filter = countFilter
+        let task = Task.detached(priority: .userInitiated) {
+            Self.fetchAssetTargets(forAlbumIDs: Array(ids), kind: filter.kind, dateRange: filter.range,
+                                   filter: filter.assets).count
         }
+        albumCountTask = task
+        let count = await task.value
+        guard !task.isCancelled else { return }
+        albumCountTask = nil
+        countingAlbums = false
+        guard ids == selectedAlbumIDs, countFilter == filter else { return }
+        selectedAlbumsAssetCount = count
     }
 
     func resolveAllLibraryTargets(includeHidden: Bool = false) async throws -> [AssetUploadTarget] {
@@ -323,17 +363,21 @@ extension UploadModel {
         return opts
     }
 
-    nonisolated static func loadLibrarySnapshot(kind: MediaKindFilter, dateRange: DateRangeFilter) -> (totalCount: Int, albums: [AlbumChoice]) {
-        let opts = mediaFetchOptions(kind: kind, dateRange: dateRange)
+    nonisolated static func loadLibrarySnapshot(filter: UploadCountFilter, retaining selected: Set<String>) -> (totalCount: Int, albums: [AlbumChoice]) {
+        let opts = mediaFetchOptions(kind: filter.kind, dateRange: filter.range)
+        filter.assets.apply(to: opts)
         let totalCount = PHAsset.fetchAssets(with: opts).count
         var list: [AlbumChoice] = []
         var seen = Set<String>()
         func collect(_ fetch: PHFetchResult<PHAssetCollection>, isSmart: Bool) {
-            fetch.enumerateObjects { collection, _, _ in
+            fetch.enumerateObjects { collection, _, stop in
+                if Task.isCancelled { stop.pointee = true; return }
                 if isSmart && collection.assetCollectionSubtype == .smartAlbumAllHidden { return }
                 guard seen.insert(collection.localIdentifier).inserted else { return }
                 let count = PHAsset.fetchAssets(in: collection, options: opts).count
-                guard count > 0 else { return }
+                // A temporary filter can hide every asset in a selected album.
+                // Keep its selection until the album itself becomes unavailable.
+                guard count > 0 || selected.contains(collection.localIdentifier) else { return }
                 let title = collection.localizedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
                 list.append(AlbumChoice(
                     id: collection.localIdentifier,
@@ -360,20 +404,23 @@ extension UploadModel {
     }
 
     nonisolated static func fetchAssetTargets(forAlbumIDs albumIDs: [String], kind: MediaKindFilter, dateRange: DateRangeFilter,
-                                              includeHidden: Bool = false) -> [AssetUploadTarget] {
+                                              includeHidden: Bool = false, filter: BackupAssetFilter? = nil) -> [AssetUploadTarget] {
         guard !albumIDs.isEmpty else { return [] }
         let opts = mediaFetchOptions(kind: kind, dateRange: dateRange)
         opts.includeHiddenAssets = includeHidden
+        filter?.apply(to: opts)
         let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: albumIDs, options: nil)
         var list: [AssetUploadTarget] = []
         var seen = Set<String>()
-        collections.enumerateObjects { collection, _, _ in
+        collections.enumerateObjects { collection, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
             let title = collection.assetCollectionType == .album
                 ? collection.localizedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
                 : nil
             let albumName = (title?.isEmpty == false) ? title : nil
             let assets = PHAsset.fetchAssets(in: collection, options: opts)
-            assets.enumerateObjects { asset, _, _ in
+            assets.enumerateObjects { asset, _, stop in
+                if Task.isCancelled { stop.pointee = true; return }
                 if seen.insert(asset.localIdentifier).inserted {
                     list.append(AssetUploadTarget(id: asset.localIdentifier, albumName: albumName))
                 }
@@ -419,10 +466,6 @@ extension UploadModel {
             enriched.albumPaths = names
             return enriched
         }
-    }
-
-    nonisolated private static func fetchAssetIDs(forAlbumIDs albumIDs: [String], kind: MediaKindFilter, dateRange: DateRangeFilter) -> [String] {
-        fetchAssetTargets(forAlbumIDs: albumIDs, kind: kind, dateRange: dateRange).map(\.id)
     }
 
     nonisolated static func hash(_ file: URL, role: String, filename: String) throws -> AssetPart {

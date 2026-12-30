@@ -629,9 +629,10 @@ final class GalleryStore {
                 guard isCurrent() else { return }
                 offline = true
                 remote = cached.filter { !trashedIDs.contains($0.id) }
-                message = cached.isEmpty ? "暂时连不上 NAS，仍可浏览本机照片。" : "NAS 离线，正在显示上次缓存的预览。"
+                let available = cached.isEmpty ? String(localized: "仍可浏览本机照片。") : String(localized: "正在显示上次缓存的预览。")
+                message = TransferRules.connectionError(networkError) + " " + available
             } else {
-                remote = []; message = error.localizedDescription
+                remote = []; message = TransferRules.connectionError(error)
                 // Preserve the last known-good snapshot on a transient service/decoding failure.
                 if case GalleryError.access = error { await cache?.snapshot([]) }
             }
@@ -721,7 +722,7 @@ final class GalleryStore {
             if current == version && request == windowRequest { await refreshRemote() }
         } catch {
             guard current == version, request == windowRequest, !Task.isCancelled else { return }
-            message = error.localizedDescription
+            message = TransferRules.connectionError(error)
             await handle(error, scope: api.session.scope)
         }
     }

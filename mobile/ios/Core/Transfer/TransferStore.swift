@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SQLite3
 
 enum QueueStorageError: LocalizedError, Equatable, Sendable {
@@ -88,6 +89,10 @@ final class TransferStore: @unchecked Sendable {
                         scope TEXT NOT NULL, asset TEXT NOT NULL, payload TEXT NOT NULL,
                         PRIMARY KEY(scope,asset));
                     CREATE INDEX IF NOT EXISTS receipt_history ON records(scope);
+                    CREATE TABLE IF NOT EXISTS recovery_receipts(
+                        scope TEXT NOT NULL, handle TEXT NOT NULL, payload TEXT NOT NULL,
+                        PRIMARY KEY(scope,handle));
+                    CREATE INDEX IF NOT EXISTS recovery_history ON recovery_receipts(scope);
                     CREATE TABLE IF NOT EXISTS history(
                         endpoint TEXT NOT NULL, payload TEXT NOT NULL);
                     CREATE INDEX IF NOT EXISTS endpoint_history ON history(endpoint);
@@ -453,6 +458,107 @@ final class TransferStore: @unchecked Sendable {
         try transact(write: true) { db in
             try statement(db, "DELETE FROM records WHERE scope=? AND asset=?") { stmt in
                 for id in ids { try run(stmt, [scope, id]) }
+            }
+        }
+    }
+
+    // A new pairing to the same destination does not inherit the previous
+    // pairing's filenames. Never persist a device identifier or a credential.
+    struct RecoveryScope: Sendable {
+        let receiver: String
+        fileprivate let key: String
+
+        init(receiver: String, device: String, token: String) throws {
+            guard AssetPart.hasDigestFormat(receiver), !device.isEmpty, !token.isEmpty else {
+                throw ReleaseReadError.invalid
+            }
+            self.receiver = receiver
+            let context = Data("recovery-v1:\(receiver):\(device)".utf8)
+            key = HMAC<SHA256>.authenticationCode(for: context, using: SymmetricKey(data: Data(token.utf8)))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    // Commit a read-back manifest before asking Photos to remove anything.
+    // Even a cancellation or a process exit at the system prompt can leave a
+    // valid sample here. Its presence makes no assertion about local deletion.
+    // This table is never joined to the incremental cache or release scans.
+    func preserveForSampling(_ receipts: [Receipt], scope: RecoveryScope) throws {
+        try transact(write: true) { db in
+            try statement(db, "INSERT OR REPLACE INTO recovery_receipts(scope,handle,payload) VALUES (?,?,?)") { stmt in
+                for receipt in receipts {
+                    try Task.checkCancellation()
+                    guard receipt.scope == scope.receiver, !receipt.id.isEmpty, receipt.hasCompleteInventory,
+                          receipt.cleanupAllowedByAsset, !receipt.syntheticOnly, !receipt.hasEditAttachment,
+                          let id = receipt.receiptId, AssetPart.hasDigestFormat(id) else { throw ReleaseReadError.invalid }
+                    var sample = receipt.cachedCopy()
+                    // Distinguish multiple versions and identical files with different names.
+                    // Do not retain the PhotoKit identifier, album paths or automatic plan.
+                    sample.id = SHA256.hash(data: Data((scope.key + id + receipt.id).utf8))
+                        .map { String(format: "%02x", $0) }.joined()
+                    sample.automaticID = nil
+                    sample.omitHidden = nil
+                    sample.resourceCount = sample.parts.count
+                    sample.cleanupAllowedByAsset = false
+                    try run(stmt, [scope.key, sample.id, try json(sample)])
+                    guard sqlite3_changes(db) == 1 else { throw QueueStorageError.unavailable }
+                }
+            }
+        }
+    }
+
+    func forgetSamples(_ handles: Set<String>, scope: RecoveryScope) throws {
+        guard !handles.isEmpty, handles.allSatisfy(AssetPart.hasDigestFormat) else { throw ReleaseReadError.invalid }
+        try transact(write: true) { db in
+            try statement(db, "DELETE FROM recovery_receipts WHERE scope=? AND handle=?") { stmt in
+                for handle in handles {
+                    try run(stmt, [scope.key, handle])
+                    guard sqlite3_changes(db) == 1 else { throw ReleaseReadError.changed }
+                }
+            }
+        }
+    }
+
+    struct RecoveryCursor: Sendable {
+        fileprivate let owner: UUID
+        fileprivate let scope: String
+        fileprivate let before: Int64
+    }
+
+    struct RecoveryPage: Sendable {
+        let receipts: [Receipt]
+        let cursor: RecoveryCursor?
+        let invalid: Int
+    }
+
+    func recoveryPage(scope: RecoveryScope, after cursor: RecoveryCursor?) throws -> RecoveryPage {
+        try transact { db in
+            if let cursor, cursor.owner != storeID || cursor.scope != scope.key { throw ReleaseReadError.changed }
+            let clause = cursor == nil ? "" : " AND rowid < ?"
+            let args = [scope.key] + (cursor.map { [String($0.before)] } ?? [])
+            let sql = "SELECT payload,handle,rowid FROM recovery_receipts WHERE scope=?" + clause + " ORDER BY rowid DESC LIMIT 101"
+            return try statement(db, sql) { stmt in
+                var receipts = [Receipt]()
+                var invalid = 0
+                var boundary: Int64?
+                var next: RecoveryCursor?
+                let decoder = JSONDecoder()
+                try run(stmt, args) { data in
+                    if receipts.count + invalid == 100, let boundary {
+                        next = RecoveryCursor(owner: self.storeID, scope: scope.key, before: boundary)
+                        return
+                    }
+                    boundary = sqlite3_column_int64(stmt, 2)
+                    guard let key = self.recordKey(stmt), AssetPart.hasDigestFormat(key),
+                          let row = try? decoder.decode(Receipt.self, from: data),
+                          row.scope == scope.receiver, row.id == key, row.receiptId.map(AssetPart.hasDigestFormat) == true,
+                          row.hasCompleteInventory, !row.syntheticOnly, !row.cleanupAllowedByAsset else {
+                        invalid += 1
+                        return
+                    }
+                    receipts.append(row.cachedCopy())
+                }
+                return RecoveryPage(receipts: receipts, cursor: next, invalid: invalid)
             }
         }
     }

@@ -45,6 +45,7 @@ struct ShareCopy: Identifiable, Equatable, Sendable {
 struct ShareUpload: Identifiable {
     let id = UUID()
     let client: NASClient
+    let generation: UUID
     let scope: String
     let copies: [ShareCopy]
 }
@@ -110,10 +111,11 @@ extension TransferAutomation {
         shareBusy = true
         defer { shareBusy = false }
         let copies = try files.map(ShareCopy.init)
-        let scope = client.scope(for: try await client.fetchStatus())
+        let (route, status) = try await resolveReceiver(endpoint: client.canonicalEndpoint, token: client.token)
+        let scope = route.scope(for: status)
         guard scope.stable else { throw TransferError.changedTarget }
         try Task.checkCancellation()
-        return ShareUpload(client: client, scope: scope.key, copies: copies)
+        return ShareUpload(client: route, generation: work.queueGeneration, scope: scope.key, copies: copies)
     }
 
     func sendShares(_ batch: ShareUpload, progress: (@MainActor (Int, Int, String) -> Void)? = nil) async {
@@ -126,11 +128,16 @@ extension TransferAutomation {
             refreshShares()
             publish(force: true)
         }
-        let client = batch.client
         var count = 0
         var waiting = 0
         var errors = [String]()
         do {
+            // Revalidate the pairing on confirmation. The verified LAN/WAN
+            // address may have changed while the user reviewed the files.
+            guard work.queueGeneration == batch.generation else { throw TransferError.changedTarget }
+            let (client, initial) = try await resolveReceiver(
+                endpoint: batch.client.canonicalEndpoint, token: batch.client.token, scope: batch.scope
+            )
             for (index, copy) in batch.copies.enumerated() {
                 try Task.checkCancellation()
                 if ProcessInfo.processInfo.thermalState == .critical {
@@ -138,8 +145,10 @@ extension TransferAutomation {
                     break
                 }
                 progress?(index, total, copy.id.lastPathComponent)
-                let status = try await client.fetchStatus()
-                guard client.scope(for: status).key == batch.scope else { throw TransferError.changedTarget }
+                let status = index == 0 ? initial : try await client.fetchStatus()
+                guard work.queueGeneration == batch.generation, client.scope(for: status).key == batch.scope else {
+                    throw TransferError.changedTarget
+                }
                 do {
                     try copy.check()
                     let file = copy.id
@@ -153,6 +162,12 @@ extension TransferAutomation {
                     let part = try await Task.detached { try UploadModel.hash(file, role: role, filename: name) }.value
                     try copy.check()
                     if try await !client.verify([part]).complete {
+                        // Hashing a large shared video can outlast a network change.
+                        // Check again before sending the first file byte.
+                        let destination = try await client.fetchStatus()
+                        guard work.queueGeneration == batch.generation,
+                              client.scope(for: destination).key == batch.scope else { throw TransferError.changedTarget }
+                        try Task.checkCancellation()
                         var scratch = FileManager.default.temporaryDirectory.appending(path: "lumina-stage-" + UUID().uuidString)
                         try FileManager.default.createDirectory(
                             at: scratch,
@@ -169,13 +184,15 @@ extension TransferAutomation {
                             file: file,
                             stageDir: scratch,
                             useBackground: work.useBackgroundSession,
-                            supportsChunked: status.chunkedUploadSupported == true,
-                            preferredChunkSize: status.chunkSizeBytes
+                            supportsChunked: destination.chunkedUploadSupported == true,
+                            preferredChunkSize: destination.chunkSizeBytes
                         )
                     }
                     guard try await client.verify([part]).complete else { throw TransferError.wrongReceipt }
                     let current = try await client.fetchStatus()
-                    guard client.scope(for: current).key == batch.scope else { throw TransferError.changedTarget }
+                    guard work.queueGeneration == batch.generation, client.scope(for: current).key == batch.scope else {
+                        throw TransferError.changedTarget
+                    }
                     try copy.check()
                     try Task.checkCancellation()
                     let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)

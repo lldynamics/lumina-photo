@@ -446,7 +446,7 @@ private enum DownloadJournal {
                     if jobs[i].phase == .running { jobs[i].phase = .waiting }
                 } else {
                     jobs[i].phase = .failed
-                    jobs[i].error = error.localizedDescription
+                    jobs[i].error = TransferRules.connectionError(error)
                     await store.handle(error, scope: api.session.scope)
                 }
             }

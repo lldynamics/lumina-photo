@@ -19,7 +19,6 @@ struct ShareInboxSection: View {
     let hasEndpoint: Bool
     let busy: Bool
     let useClient: ((NASClient) -> Void) -> Void
-    let currentClient: () -> NASClient?
 
     var body: some View {
         let files = manager.pendingShares
@@ -107,7 +106,7 @@ struct ShareInboxSection: View {
                 useClient { client in
                     Task {
                         do { review.shareUpload = try await manager.prepareShares(selected, client: client) }
-                        catch { manager.refreshShares(); work.message = error.localizedDescription }
+                        catch { manager.refreshShares(); work.message = TransferRules.connectionError(error) }
                     }
                 }
             } label: {
@@ -142,7 +141,10 @@ struct ShareInboxSection: View {
             NavigationStack {
                 List {
                     Section("接收端") {
-                        LabeledContent("目标", value: batch.client.base.host ?? batch.client.base.absoluteString)
+                        LabeledContent("目标", value: URL(string: batch.client.canonicalEndpoint)?.host ?? batch.client.canonicalEndpoint)
+                        if batch.client.base.absoluteString != batch.client.canonicalEndpoint {
+                            LabeledContent("当前线路", value: batch.client.base.absoluteString)
+                        }
                         LabeledContent("总计", value: "\(batch.copies.count) 项 · \(formatByteSize(totalBytes))")
                     }
                     Section("将上传 \(batch.copies.count) 项 · 保留系统原件") {
@@ -163,11 +165,6 @@ struct ShareInboxSection: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("确认上传") {
                             review.shareUpload = nil
-                            guard let current = currentClient(),
-                                  current.base == batch.client.base, current.token == batch.client.token else {
-                                work.message = TransferError.changedTarget.localizedDescription
-                                return
-                            }
                             review.shareProgress = (0, batch.copies.count, "")
                             Task {
                                 await manager.sendShares(batch) { done, total, name in

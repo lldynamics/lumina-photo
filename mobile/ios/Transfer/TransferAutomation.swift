@@ -112,8 +112,13 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
     private var manualActivity: ChunkUploadActivity?
 
     private override init() {
-        rules = UserDefaults.standard.data(forKey: Self.settingsKey)
+        var saved = UserDefaults.standard.data(forKey: Self.settingsKey)
             .flatMap { try? JSONDecoder().decode(TransferRules.self, from: $0) } ?? TransferRules()
+        // An active URL may predate multi-receiver settings. Treat it as a
+        // saved pairing, never as a fresh address eligible for first contact.
+        let current = CredentialStore.loadEndpoint()
+        if !current.isEmpty, !saved.endpoints.contains(current) { saved.endpoints.append(current) }
+        rules = saved
         super.init()
         syncCellularCache()
     }
@@ -164,8 +169,8 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
         for event in [UIDevice.batteryStateDidChangeNotification, UIDevice.batteryLevelDidChangeNotification,
                       Notification.Name.NSProcessInfoPowerStateDidChange,
                       ProcessInfo.thermalStateDidChangeNotification] {
-            NotificationCenter.default.publisher(for: event).sink { [weak self] _ in
-                Task { @MainActor in self?.conditionsChanged() }
+            NotificationCenter.default.powerChanges(for: event).sink { [weak self] _ in
+                self?.conditionsChanged()
             }.store(in: &subscription)
         }
         work.objectWillChange.sink { [weak self] _ in
@@ -388,7 +393,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   try JSONDecoder().decode(Report.self, from: data).bytes == sample.count else { throw TransferError.wrongReceipt }
             diagnostics = String(format: "上传样本 %.2f MiB/s（含请求耗时）", 1 / max(0.001, Date().timeIntervalSince(start)))
-        } catch { diagnostics = "测速失败 · \(error.localizedDescription)" }
+        } catch { diagnostics = String(localized: "测速失败 · \(TransferRules.connectionError(error))") }
     }
 }
 

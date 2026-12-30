@@ -7,6 +7,7 @@ import {
   buildFolderAlbumTrees,
   createFolderAlbum,
   deleteFolderAlbum,
+  previewFolderDeletion,
   moveFolderAlbum,
   moveOrCopyMediaToFolder,
   renameFolderAlbum,
@@ -226,24 +227,57 @@ export function registerFolderAlbumRoutes(
     },
   );
 
-  app.post<{ Body: { libraryId: number; folderPath: string; mode?: 'empty_only' | 'trash_contents' } }>(
-    '/api/folder-albums/delete',
-    { config: { minRole: 'member' } }, async (req, reply) => {
-      const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
-        libError: '无权操作该图库目录',
-        lockError: '该文件夹（或其子目录）已上锁，请先解锁后再删除',
-        wholeTree: true,
-      });
-      if (!auth) return;
-      const mode = req.body?.mode === 'trash_contents' ? 'trash_contents' : 'empty_only';
-      const res = await deleteFolderAlbum(db, scanner, auth.libraryId, auth.folderPath, mode, {
+  type DeleteBody = { libraryId: number; folderPath: string; mode?: 'empty_only' | 'trash_contents'; planId?: string };
+  const deletionTarget = (req: FastifyRequest<{ Body: DeleteBody }>, reply: FastifyReply) => {
+    const auth = resolveAuthorizedFolder(req, reply, req.body?.libraryId, req.body?.folderPath, {
+      libError: '无权操作该图库目录',
+      lockError: '该文件夹（或其子目录）已上锁，请先解锁后再删除',
+      wholeTree: true,
+    });
+    if (!auth) return;
+    const subject = getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req);
+    const assertAccess = () => {
+      if (sessionStillCurrent && !sessionStillCurrent(req)) throw new FolderOperationError('访问权限已变化，请重新登录', 401);
+      assertFolderAccess(req, auth.libraryId, auth.folderPath, true);
+    };
+    return { ...auth, subject, assertAccess };
+  };
+  app.post<{ Body: DeleteBody }>('/api/folder-albums/delete/preview', { config: { minRole: 'member' } }, async (req, reply) => {
+    const target = deletionTarget(req, reply);
+    if (!target) return;
+    const { libraryId, folderPath, subject, assertAccess } = target;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    reply.raw.once('close', cancel);
+    try {
+      return await previewFolderDeletion(db, scanner, libraryId, folderPath, subject, assertAccess, controller.signal);
+    } finally {
+      reply.raw.off('close', cancel);
+    }
+  });
+
+  // A checked request must 404 on older servers, never silently fall back to
+  // an unconditional subtree delete. Legacy clients may still remove empty folders.
+  for (const checked of [false, true]) {
+    const url = checked ? '/api/folder-albums/delete/checked' : '/api/folder-albums/delete';
+    app.post<{ Body: DeleteBody }>(url, { config: { minRole: 'member' } }, async (req, reply) => {
+      const target = deletionTarget(req, reply);
+      if (!target) return;
+      const { mode = 'empty_only', planId } = req.body;
+      if (mode !== 'empty_only' && mode !== 'trash_contents') return reply.code(400).send({ error: '无效的删除方式' });
+      if (checked ? typeof planId !== 'string' || !planId : planId !== undefined || mode !== 'empty_only') {
+        return reply.code(409).send({ error: '请更新客户端或刷新网页，核对文件夹内容后再删除' });
+      }
+      const res = await deleteFolderAlbum(db, scanner, target.libraryId, target.folderPath, mode, {
+        confirmation: planId ? { planId, subject: target.subject } : undefined,
+        isDisconnected: () => req.raw.aborted || reply.raw.destroyed,
         protectRetained: getRequestAuth(req)?.currentUser?.role !== 'admin' || getAllowedLibraryIds(req) !== null,
-        assertAccess: () => assertFolderAccess(req, auth.libraryId, auth.folderPath, true),
+        assertAccess: target.assertAccess,
         onTrashedIds: (ids) => aiManager?.removeMediaVectors(ids),
       });
       return { ...res, libraries: await getScopedTrees(req), stats: getLibraryStats(db, getAllowedLibraryIds(req), readCurrentUnlocks(req)) };
-    },
-  );
+    });
+  }
 
   app.post<{ Body: { mediaIds: number[]; targetLibraryId: number; targetFolderPath?: string; mode?: 'move' | 'copy'; expected?: Record<string, string>; markOrganized?: boolean } }>(
     '/api/media/move-to-folder',

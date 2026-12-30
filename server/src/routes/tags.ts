@@ -6,6 +6,7 @@ import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds } from './auth.js';
 import { normalizeTagPath } from './media.js';
 import { hasUnauthorizedLinkedMedia, requirePositiveId, sendRouteError } from './routeUtils.js';
+import { collectionDeletionPreview, deletionMediaIds, type DeleteCollectionRequest } from './collectionDeletion.js';
 
 export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void {
   function loadAuthorizedTag(req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, verb: string) {
@@ -104,16 +105,28 @@ export function registerTagRoutes(app: FastifyInstance, db: DatabaseSync): void 
     return { tags: getTagsWithCounts(db, allowed, unlocked) };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/tags/:id', { config: { minRole: 'member' } }, async (req, reply) => {
-    const target = loadAuthorizedTag(req, reply, '删除');
-    if (!target) return;
-    const { allowed, unlocked, tagIds } = target;
-    withTransaction(db, () => {
-      const mediaIds = (db.prepare(`SELECT DISTINCT media_id FROM media_tags WHERE tag_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(tagIds)) as Array<{ media_id: number | bigint }>).map((r) => toNumber(r.media_id));
+  app.get<{ Params: { id: string } }>('/api/tags/:id/delete-preview', { config: { minRole: 'member' } }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return withTransaction(db, () => {
+      const target = loadAuthorizedTag(req, reply, '删除');
+      if (!target) return;
+      return collectionDeletionPreview(db, 'tag', target.id, target.tagIds).preview;
+    });
+  });
+
+  app.delete<DeleteCollectionRequest>('/api/tags/:id', { config: { minRole: 'member' } }, async (req, reply) => {
+    const scope = withTransaction(db, () => {
+      const target = loadAuthorizedTag(req, reply, '删除');
+      if (!target) return null;
+      const { id, tagIds } = target;
+      const mediaIds = deletionMediaIds(db, 'tag', id, tagIds, req.query.expectedVersion, reply);
+      if (!mediaIds) return null;
       db.prepare(`DELETE FROM tags WHERE id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(tagIds));
       recomputeOrganizedFlag(db, mediaIds);
       syncMediaFtsBatch(db, mediaIds);
+      return target;
     });
-    return { ok: true, tags: getTagsWithCounts(db, allowed, unlocked) };
+    if (!scope) return;
+    return { ok: true, tags: getTagsWithCounts(db, scope.allowed, scope.unlocked) };
   });
 }

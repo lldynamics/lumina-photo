@@ -350,9 +350,9 @@ struct PhotosHome: View {
                 guard let catalog = store.wallIndex(selection.favorites), catalog.order == sort else {
                     throw TransferError.unavailable
                 }
-                let range = selection.status == .all ? span : SelectionSpan(.all, start: .now, end: .now)
-                let remote = try await api.complete(catalog, span: range, progress: progress)
-                guard scope == store.visibleScope, key == sourceKey,
+                let remote = try await api.complete(catalog, span: span, matching: local,
+                                                    source: selection.source, progress: progress)
+                guard scope == store.visibleScope, key == sourceKey, api.matchesAccess(store.api),
                       store.wallIndex(selection.favorites)?.revision == catalog.revision else { throw GalleryError.invalid }
                 let states = filter.dependsOnQueue ? work.libraryQueue : [:], saved = store.savedOriginals
                 guard let items = await WallComputation.run({
@@ -361,7 +361,7 @@ struct PhotosHome: View {
                     let selection = try span.filter(filtered, order: sort, wall: true)
                     return WallFeed.build(selection, order: sort, phone: false, records: [:], catalog: nil).items
                 }) else { throw CancellationError() }
-                guard scope == store.visibleScope, key == sourceKey else { throw GalleryError.invalid }
+                guard scope == store.visibleScope, key == sourceKey, api.matchesAccess(store.api) else { throw GalleryError.invalid }
                 return items
             }
             let items = rows
@@ -505,7 +505,7 @@ private struct LibraryWelcome: View {
                     .rotationEffect(.degrees(8))
             }.accessibilityHidden(true).padding(.bottom, 12)
             Text("把回忆放在一起").font(.title2.bold())
-            Text("查看本机和 NAS 里的照片与视频。\n你可以只允许访问选中的照片。")
+            Text("整理本机照片无需登录，可以只允许查看选中的照片。\n连接 NAS 可浏览家庭图库，备份需另行配对。")
                 .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if store.status == .notDetermined {
                 Button(action: request) { Label("选择可查看的照片", systemImage: "photo.on.rectangle") }
@@ -514,8 +514,19 @@ private struct LibraryWelcome: View {
             if store.api == nil {
                 NavigationLink("连接 NAS 相册") { NASManager() }.padding(.vertical, 6)
             }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) { helpLinks }
+                VStack(spacing: 4) { helpLinks }
+            }.font(.subheadline)
         }
         .frame(maxWidth: .infinity).padding(.horizontal).padding(.top, 56)
+    }
+
+    @ViewBuilder private var helpLinks: some View {
+        NavigationLink { LibraryGuide() } label: {
+            Label("使用指南", systemImage: "book")
+        }.frame(minHeight: 44).accessibilityIdentifier("welcome.guide")
+        PrivacyPolicyLink().frame(minHeight: 44)
     }
 }
 

@@ -6,6 +6,20 @@ import UIKit
 
 // Scheduled work and manual one-off jobs share the same main-actor coordinator.
 extension TransferAutomation {
+    nonisolated static func automaticTargets(
+        for plan: BackupPlanSettings, matching include: (String) -> Bool
+    ) -> [AssetUploadTarget] {
+        guard plan.enabled,
+              let kind = MediaKindFilter(rawValue: plan.kind.isEmpty ? MediaKindFilter.all.rawValue : plan.kind),
+              let range = DateRangeFilter(rawValue: plan.range.isEmpty ? DateRangeFilter.all.rawValue : plan.range) else { return [] }
+        let assets = plan.allLibrary
+            ? UploadModel.fetchAllLibraryAssetIDs(kind: kind, dateRange: range, includeHidden: !plan.omitHidden)
+                .filter(include).map { AssetUploadTarget(id: $0, albumName: nil) }
+            : UploadModel.fetchAssetTargets(forAlbumIDs: plan.albumIDs, kind: kind, dateRange: range,
+                                            includeHidden: !plan.omitHidden).filter { include($0.id) }
+        return filtered(assets, plan: plan)
+    }
+
     private func retryLater() {
         guard !Task.isCancelled, rules.suspended != true else { return }
         let delays = [15, 60, 300]
@@ -73,7 +87,9 @@ extension TransferAutomation {
                 problem = "NAS 或目标已变化，请重新设置自动备份"
                 return false
             }
-            guard !work.running, !work.preflighting, !Task.isCancelled, rules.automatic == plan else { return false }
+            guard !work.running, !work.preflighting, !Task.isCancelled, rules.automatic == plan,
+                  receiverGeneration == work.queueGeneration else { return false }
+            _ = try work.validateReceiver(client, status: status)
             work.receiverConnected(client, status: status, generation: receiverGeneration)
             guard !work.restoreFailed, work.queue.allSatisfy({
                 $0.belongsToAutomaticPlan(plan.identity, scope: plan.scope) && $0.state != .active
@@ -81,17 +97,12 @@ extension TransferAutomation {
                 problem = "尚未检查新增照片，请先处理手动任务或其他计划的队列"
                 return false
             }
-            let kind = MediaKindFilter(rawValue: plan.kind) ?? .all
-            let range = DateRangeFilter(rawValue: plan.range) ?? .all
             let generation = work.libraryGeneration
             let previous = work.queue
             let resuming = previous.count(.waiting) > 0
             let targets = await Task.detached(priority: .utility) {
                 let existing = Set(previous.map(\.id))
-                let assets = plan.allLibrary
-                    ? UploadModel.fetchAllLibraryAssetIDs(kind: kind, dateRange: range, includeHidden: !plan.omitHidden).map { AssetUploadTarget(id: $0, albumName: nil) }
-                    : UploadModel.fetchAssetTargets(forAlbumIDs: plan.albumIDs, kind: kind, dateRange: range, includeHidden: !plan.omitHidden)
-                return Self.filtered(assets.filter { !existing.contains($0.id) }, plan: plan)
+                return Self.automaticTargets(for: plan) { !existing.contains($0) }
             }.value
             guard !Task.isCancelled, !work.running, !work.preflighting,
                   plan == rules.automatic, plan.endpoint == CredentialStore.loadEndpoint(),
@@ -159,9 +170,14 @@ extension TransferAutomation {
                 work.receiverFailed(error, endpoint: plan.endpoint, generation: receiverGeneration)
             }
             if UploadModel.isTemporary(error) { retryLater() }
-            else { problem = error.localizedDescription }
+            else { problem = TransferRules.connectionError(error) }
             return false
         }
+    }
+
+    nonisolated static func reviewPicker(_ identifiers: [String?], plan: BackupPlanSettings) -> SelectionReview {
+        let raw = identifiers.compactMap { $0 }.filter { !$0.isEmpty }.map { AssetUploadTarget(id: $0, albumName: nil) }
+        return review(raw, plan: plan, manual: true, missingIdentifiers: identifiers.count - raw.count)
     }
 
     nonisolated static func filtered(_ targets: [AssetUploadTarget], plan: BackupPlanSettings) -> [AssetUploadTarget] {
@@ -171,6 +187,7 @@ extension TransferAutomation {
     nonisolated static func review(_ targets: [AssetUploadTarget], plan: BackupPlanSettings,
                                    manual: Bool, missingIdentifiers: Int = 0) -> SelectionReview {
         var result = SelectionReview(unreadable: missingIdentifiers)
+        let filter = BackupAssetFilter(plan)
         var seen = Set<String>()
         for start in stride(from: 0, to: targets.count, by: 500) {
             let batch = targets[start..<min(start + 500, targets.count)]
@@ -184,10 +201,7 @@ extension TransferAutomation {
             var excluded = Set<String>()
             assets.enumerateObjects { asset, _, _ in
                 readable.insert(asset.localIdentifier)
-                if (plan.omitLive == true && asset.mediaSubtypes.contains(.photoLive)) ||
-                    (plan.omitScreenshots && asset.mediaSubtypes.contains(.photoScreenshot)) ||
-                    (plan.omitRecordings && asset.mediaSubtypes.contains(.videoScreenRecording)) ||
-                    (plan.omitHidden && asset.isHidden) {
+                if filter.excludes(asset.mediaSubtypes, hidden: asset.isHidden) {
                     excluded.insert(asset.localIdentifier)
                 }
             }

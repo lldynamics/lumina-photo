@@ -9,9 +9,9 @@ enum RemovalScope: String, Identifiable, CaseIterable, Sendable {
     var includesNAS: Bool { self != .device }
     var title: String {
         switch self {
-        case .device: "仅删除本机原件"
-        case .nas: "仅移入 NAS 回收站"
-        case .both: "同时删除本机与 NAS 原件"
+        case .device: String(localized: "仅删除本机原件")
+        case .nas: String(localized: "仅移入 NAS 回收站")
+        case .both: String(localized: "同时删除本机与 NAS 原件")
         }
     }
     var icon: String {
@@ -79,23 +79,23 @@ struct RemovalPlan: Identifiable, Sendable {
     func summary(_ scope: RemovalScope) -> String {
         switch scope {
         case .device:
-            "从系统照片图库删除 \(device.count) 项，保留 NAS 文件。"
+            String(localized: "从系统照片图库删除 \(device.count) 项，保留 NAS 文件。")
         case .nas:
-            "将 \(nas.count) 项移入 NAS 回收站，保留本机原件。"
+            String(localized: "将 \(nas.count) 项移入 NAS 回收站，保留本机原件。")
         case .both:
-            "先将 \(nas.count) 项移入 NAS 回收站，再向系统申请删除 \(device.count) 项本机原件。"
+            String(localized: "先将 \(nas.count) 项移入 NAS 回收站，再向系统申请删除 \(device.count) 项本机原件。")
         }
     }
 
     func warning(_ scope: RemovalScope) -> String {
         var lines = [summary(scope)]
         if scope.includesNAS, let session {
-            lines.append("目标图库为「\(session.displayName)」(\(session.origin.host ?? ""))，其他用户也会看到变化。")
+            lines.append(String(localized: "目标图库为「\(session.displayName)」(\(session.origin.host ?? ""))，其他用户也会看到变化。"))
         }
-        if scope == .both { lines.append("系统删除若取消或失败，NAS 项目仍在回收站，可单独恢复。") }
+        if scope == .both { lines.append(String(localized: "系统删除若取消或失败，NAS 项目仍在回收站，可单独恢复。")) }
         if scope.includesDevice {
-            if unverified > 0 { lines.append("\(unverified) 项本机原件没有可确认的独立备份，可能是唯一副本。") }
-            lines.append("若已启用 iCloud 照片，删除将同步到其他设备。")
+            if unverified > 0 { lines.append(String(localized: "\(unverified) 项本机原件没有可确认的独立备份，可能是唯一副本。")) }
+            lines.append(String(localized: "若已启用 iCloud 照片，删除将同步到其他设备。"))
         }
         return lines.joined(separator: "\n\n")
     }
@@ -105,17 +105,17 @@ enum RemovalFailure: LocalizedError {
     case incompatible, unavailable, changed, unsupported, readOnly, offline, account, busy, receipt, cancelled, uploading
     var errorDescription: String? {
         switch self {
-        case .incompatible: "NAS 不支持版本核验，请先更新相册服务并刷新图库。"
-        case .unavailable: "部分原件已不可访问，请检查照片权限并重新选择。"
-        case .changed: "项目或所在图库已变化，请刷新后重新选择。"
-        case .unsupported: "所选项目包含系统不允许删除的照片或视频。请取消选择这些项目。"
-        case .readOnly: "当前 NAS 账号没有修改权限。"
-        case .offline: "NAS 未连接，请联网后刷新图库。"
-        case .account: "当前图库或登录状态已变化，请返回图库重新选择。"
-        case .busy: "另一项删除或恢复正在进行，请稍后再试。"
-        case .receipt: "未能确认全部 NAS 结果，请刷新回收站和图库后核对。"
-        case .cancelled: "已取消系统删除。"
-        case .uploading: "部分原件正在上传，请等上传完成后再删除。"
+        case .incompatible: String(localized: "NAS 不支持版本核验，请先更新相册服务并刷新图库。")
+        case .unavailable: String(localized: "部分原件已不可访问，请检查照片权限并重新选择。")
+        case .changed: String(localized: "项目或所在图库已变化，请刷新后重新选择。")
+        case .unsupported: String(localized: "所选项目包含系统不允许删除的照片或视频。请取消选择这些项目。")
+        case .readOnly: String(localized: "当前 NAS 账号没有修改权限。")
+        case .offline: String(localized: "NAS 未连接，请联网后刷新图库。")
+        case .account: String(localized: "当前图库或登录状态已变化，请返回图库重新选择。")
+        case .busy: String(localized: "另一项删除或恢复正在进行，请稍后再试。")
+        case .receipt: String(localized: "未能确认全部 NAS 结果，请刷新回收站和图库后核对。")
+        case .cancelled: String(localized: "已取消系统删除。")
+        case .uploading: String(localized: "部分原件正在上传，请等上传完成后再删除。")
         }
     }
 }
@@ -169,12 +169,12 @@ struct TrashReply: Decodable, Sendable {
 
         var explanation: String {
             switch reason {
-            case "offline": "原磁盘离线"
-            case "missing": "原文件缺失"
-            case "system-trash": "请先从服务器的系统废纸篓放回原文件"
-            case "changed": "原文件或整理记录已变化"
-            case "unreadable": "无法读取原文件"
-            default: "需在 NAS 上检查原件"
+            case "offline": String(localized: "原磁盘离线")
+            case "missing": String(localized: "原文件缺失")
+            case "system-trash": String(localized: "请先从服务器的系统废纸篓放回原文件")
+            case "changed": String(localized: "原文件或整理记录已变化")
+            case "unreadable": String(localized: "无法读取原文件")
+            default: String(localized: "需在 NAS 上检查原件")
             }
         }
     }
@@ -215,9 +215,9 @@ struct RemovalResult: Sendable {
 
     var message: String {
         var lines = [String]()
-        if !removedDevice.isEmpty { lines.append("已从系统照片图库删除 \(removedDevice.count) 项。") }
-        if !trashed.isEmpty { lines.append("NAS 回收站中已确认 \(trashed.count) 项。") }
-        if !restored.isEmpty { lines.append("已将 \(restored.count) 项恢复到 NAS 图库。") }
+        if !removedDevice.isEmpty { lines.append(String(localized: "已从系统照片图库删除 \(removedDevice.count) 项。")) }
+        if !trashed.isEmpty { lines.append(String(localized: "NAS 回收站中已确认 \(trashed.count) 项。")) }
+        if !restored.isEmpty { lines.append(String(localized: "已将 \(restored.count) 项恢复到 NAS 图库。")) }
         lines += problems
         return lines.joined(separator: "\n")
     }
@@ -277,9 +277,9 @@ struct RemovalService {
             }
         } catch {
             result.problems.append(error.localizedDescription)
-            if scope.includesDevice && !localStage { result.problems.append("未发起本机删除。") }
+            if scope.includesDevice && !localStage { result.problems.append(String(localized: "未发起本机删除。")) }
             if result.sentNASRequest && !localStage && (error as? RemovalFailure) != .receipt {
-                result.problems.append("部分 NAS 操作可能已完成，请到回收站核对。")
+                result.problems.append(String(localized: "部分 NAS 操作可能已完成，请到回收站核对。"))
             }
         }
         return result
@@ -302,13 +302,13 @@ struct RemovalService {
                 result.restored.formUnion(restored)
                 for issue in reply.restoreIssues ?? [] { issues[issue.explanation, default: 0] += 1 }
                 let skipped = fresh.count - restored.count - (reply.restoreIssues?.count ?? 0)
-                if skipped > 0 { issues["项目或权限已变化", default: 0] += skipped }
+                if skipped > 0 { issues[String(localized: "项目或权限已变化"), default: 0] += skipped }
             }
         } catch {
             result.problems.append(error.localizedDescription)
-            if result.sentNASRequest { result.problems.append("请刷新后核对 NAS 恢复结果。") }
+            if result.sentNASRequest { result.problems.append(String(localized: "请刷新后核对 NAS 恢复结果。")) }
         }
-        for key in issues.keys.sorted() { result.problems.append("\(issues[key, default: 0]) 项未恢复，\(key)。") }
+        for key in issues.keys.sorted() { result.problems.append(String(localized: "\(issues[key, default: 0]) 项未恢复，\(key)。")) }
         return result
     }
 }

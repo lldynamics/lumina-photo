@@ -137,6 +137,7 @@ struct PrivatePhotos: View {
     @State private var current: VaultAlbum?
     @State private var files = [URL]()
     @State private var picking = [PhotosPickerItem]()
+    @State private var retryItems = [PhotosPickerItem]()
     @State private var selected: URL?
     @State private var working = false
     @State private var deleting = false
@@ -295,10 +296,18 @@ struct PrivatePhotos: View {
                         Image(systemName: "chevron.right").font(.caption)
                     }.padding(12).background(.quaternary, in: .rect(cornerRadius: 14))
                 }.disabled(working).accessibilityIdentifier("vault.check")
-                PhotosPicker(selection: $picking, maxSelectionCount: 20, matching: .any(of: [.images, .videos]),
-                             preferredItemEncoding: .current) {
-                    Label("导入照片与视频", systemImage: "plus").frame(maxWidth: .infinity)
-                }.galleryPrimaryAction().disabled(working)
+                if retryItems.isEmpty {
+                    PhotosPicker(selection: $picking, maxSelectionCount: 20, matching: .any(of: [.images, .videos]),
+                                 preferredItemEncoding: .current) {
+                        Label("导入照片与视频", systemImage: "plus").frame(maxWidth: .infinity)
+                    }.galleryPrimaryAction().disabled(working)
+                } else {
+                    Button("重试剩余 \(retryItems.count) 项", systemImage: "arrow.clockwise") {
+                        picking = retryItems
+                        retryItems = []
+                    }.galleryPrimaryAction()
+                    Button("取消", role: .cancel) { retryItems = [] }
+                }
                 if working { ProgressView("正在加密…") }
                 if files.isEmpty && !working {
                     ContentUnavailableView("此相册为空", systemImage: "lock.rectangle.stack",
@@ -324,6 +333,7 @@ struct PrivatePhotos: View {
         guard let key else { return }
         do {
             files = try entry.files()
+            if entry.id != current?.id { retryItems = [] }
             current = entry
             checkpoint = nil
             corruptMarker = false
@@ -341,9 +351,11 @@ struct PrivatePhotos: View {
     private func add() async {
         guard let key, let current, !picking.isEmpty else { return }
         let token = session
+        let selection = picking
+        var completed = 0
         working = true
         do {
-            for item in picking {
+            for item in selection {
                 guard let selected = try await item.loadTransferable(type: PickedFile.self) else { throw TransferError.unavailable }
                 defer { selected.lease.close() }
                 try Task.checkCancellation()
@@ -355,8 +367,14 @@ struct PrivatePhotos: View {
                 }
                 let task = Task.detached { try VaultArchive.add(file: selected.lease.url, movie: selected.movie, to: current, key: key) }
                 try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                completed += 1
             }
-        } catch { if session == token { issue = error.localizedDescription } }
+        } catch {
+            if session == token {
+                retryItems = Array(selection.dropFirst(completed))
+                issue = String(localized: "已导入 \(completed) / \(selection.count) 项：\(error.localizedDescription)")
+            }
+        }
         if session == token { open(current); working = false; picking = [] }
     }
 
@@ -416,6 +434,7 @@ struct PrivatePhotos: View {
         deleting = false
         title = ""
         picking = []
+        retryItems = []
         working = false
         selected = nil
         catalogTask?.cancel()
@@ -430,7 +449,7 @@ struct QuickVaultImportSheet: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
-    let items: [GalleryItem]
+    @State private var batch: VaultImportBatch
     let onDone: (String) -> Void
 
     @AppStorage("private.spaces") private var savedSpaces = ""
@@ -442,8 +461,18 @@ struct QuickVaultImportSheet: View {
     @State private var selectedAlbumID: URL?
     @State private var authenticating = false
     @State private var importing = false
-    @State private var doneCount = 0
+    @State private var version = VaultImportVersion.original
+    @State private var acceptStillOnly = false
     @State private var issue: String?
+
+    init(items: [GalleryItem], onDone: @escaping (String) -> Void) {
+        _batch = State(initialValue: VaultImportBatch(items))
+        self.onDone = onDone
+    }
+
+    private var canImport: Bool {
+        selectedAlbumID != nil && batch.remaining > 0 && (batch.liveCount == 0 || acceptStillOnly)
+    }
 
     var body: some View {
         NavigationStack {
@@ -462,24 +491,50 @@ struct QuickVaultImportSheet: View {
                         .galleryPrimaryAction()
                         .disabled(authenticating)
                     } footer: {
-                        Text("将把选中的 \(items.count) 项加密复制到本机私密相册，系统相册和 NAS 原件不会被删除。")
+                        Text("将把选中的 \(batch.count) 项加密复制到本机私密相册，系统相册和 NAS 原件不会被删除。")
                     }
                 } else {
                     Section("目标私密相册") {
                         Picker("加密存入", selection: $selectedAlbumID) {
                             ForEach(albums) { album in Text(album.name).tag(Optional(album.id)) }
+                        }.disabled(importing || batch.completed > 0)
+                    }
+                    Section {
+                        if batch.hasLocal {
+                            Picker("本机导入版本", selection: $version) {
+                                Text("原片").tag(VaultImportVersion.original)
+                                Text("系统编辑成片").tag(VaultImportVersion.rendered)
+                            }.disabled(importing)
+                            if version == .rendered {
+                                Text("未编辑的项目保存原片。已编辑但无法读取成片时会停止，可为剩余项目改选原片。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
                         }
+                        if batch.liveCount > 0 {
+                            Toggle("同意将 \(batch.liveCount) 张实况照片仅存为静态画面", isOn: $acceptStillOnly)
+                                .disabled(importing || batch.completed > 0)
+                        }
+                    } header: {
+                        Text("导入范围")
+                    } footer: {
+                        Text("每项仅保存一个文件，不含实况动态片段、其他版本或编辑记录。仅在 NAS 上的项目保存 NAS 原件。请保留源文件。")
                     }
                     Section {
                         if importing {
-                            ProgressView("正在加密导入 \(doneCount) / \(items.count)…",
-                                         value: Double(doneCount), total: Double(max(1, items.count)))
+                            ProgressView("正在加密导入 \(batch.completed) / \(batch.count)…",
+                                         value: Double(batch.completed), total: Double(max(1, batch.count)))
                         } else {
-                            Button("加密导入 \(items.count) 项", systemImage: "lock.fill") {
+                            Button {
                                 operation = Task { await runImport() }
+                            } label: {
+                                if batch.completed > 0 {
+                                    Label("重试剩余 \(batch.remaining) 项", systemImage: "arrow.clockwise")
+                                } else {
+                                    Label("加密导入 \(batch.count) 项", systemImage: "lock.fill")
+                                }
                             }
                             .galleryPrimaryAction()
-                            .disabled(selectedAlbumID == nil || items.isEmpty)
+                            .disabled(!canImport)
                         }
                     } footer: {
                         Text("照片和视频将以 AES-GCM 加密保存在设备本地，导入后原件保留。")
@@ -523,32 +578,37 @@ struct QuickVaultImportSheet: View {
     }
 
     private func runImport() async {
-        guard let key, let target = albums.first(where: { $0.id == selectedAlbumID }), !importing else { return }
+        guard let key, let target = albums.first(where: { $0.id == selectedAlbumID }), !importing, canImport else { return }
         let access = store.api
         importing = true
-        doneCount = 0
         issue = nil
         defer { importing = false }
-        var imported = 0
         do {
-            for item in items {
+            while let item = batch.next {
                 try Task.checkCancellation()
                 let tempDir = VaultLease.staging.appending(path: "import-" + UUID().uuidString, directoryHint: .isDirectory)
                 try VaultAlbum.prepare(tempDir)
                 defer { try? FileManager.default.removeItem(at: tempDir) }
                 let sourceURL: URL
                 let isMovie = item.video
-                if let local = item.local,
-                   let asset = PHAsset.fetchAssets(withLocalIdentifiers: [local.id], options: nil).firstObject,
-                   let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == (isMovie ? .video : .photo) }) {
+                if let local = item.local {
+                    let asset = try UploadModel.asset(local.id)
+                    guard asset.modificationDate?.timeIntervalSince1970 == local.modified,
+                          asset.mediaSubtypes.contains(.photoLive) == local.live else { throw TransferError.changedAsset }
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    guard let index = version.resourceIndex(movie: isMovie, types: resources.map(\.type)) else {
+                        throw TransferError.unsupported
+                    }
+                    let resource = resources[index]
                     let filename = (UploadModel.resourceFilename(resource) as NSString).lastPathComponent
                     let dest = tempDir.appending(path: filename)
                     let opts = PHAssetResourceRequestOptions()
                     opts.isNetworkAccessAllowed = false
                     _ = try await ResourceStream().read(resource, options: opts, destination: dest, role: "vault", filename: filename)
+                    try AssetReadCheck(id: local.id, omitHidden: true, modified: asset.modificationDate).check()
                     try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dest.path)
                     sourceURL = dest
-                } else if let selected = item.remote, let api = store.api {
+                } else if let selected = item.remote, let api = access, api.matchesAccess(store.api) {
                     let remote = try await OfflineFiles.shared.exportVersion(selected, api: api, offline: store.offline)
                     guard store.visibleScope == api.session.scope else { throw GalleryError.expired }
                     if let offline = try await OfflineFiles.shared.export(remote, session: api.session, motion: false, directory: tempDir) {
@@ -575,14 +635,17 @@ struct QuickVaultImportSheet: View {
                     try VaultArchive.add(file: sourceURL, movie: isMovie, to: target, key: key)
                 }
                 try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                batch.didStore(item)
                 try Task.checkCancellation()
-                imported += 1
-                doneCount = imported
             }
-            onDone("已加密导入 \(imported) 项到「\(target.name)」")
+            if batch.liveCount > 0 {
+                onDone(String(localized: "已导入 \(batch.completed) 项，实况照片仅保存静态画面。"))
+            } else {
+                onDone(String(localized: "已加密导入 \(batch.completed) 项到「\(target.name)」"))
+            }
             dismiss()
         } catch {
-            issue = "已导入 \(imported) / \(items.count) 项：\(error.localizedDescription)"
+            issue = String(localized: "已导入 \(batch.completed) / \(batch.count) 项：\(error.localizedDescription)")
         }
     }
 }

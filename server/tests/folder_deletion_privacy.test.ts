@@ -512,13 +512,21 @@ describe('Security, Folder Deletion Lifecycle, Privacy Oracle, People & Storage 
       .toFile(path.join(tripDir, 'trip.jpg'));
     await scanner.queueLibraryScan(lib1Id);
 
+    const previewTrip = await app.inject({
+      method: 'POST',
+      url: '/api/folder-albums/delete/preview',
+      payload: { libraryId: lib1Id, folderPath: 'TempTrip' },
+    });
+    assert.equal(previewTrip.statusCode, 200, previewTrip.body);
+    assert.equal(previewTrip.json().count, 1);
     const delTrip = await app.inject({
       method: 'POST',
-      url: '/api/folder-albums/delete',
+      url: '/api/folder-albums/delete/checked',
       payload: {
         libraryId: lib1Id,
         folderPath: 'TempTrip',
         mode: 'trash_contents',
+        planId: previewTrip.json().planId,
       },
     });
     assert.equal(delTrip.statusCode, 200);

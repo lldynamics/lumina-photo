@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Photos
 import UniformTypeIdentifiers
@@ -5,6 +6,24 @@ import XCTest
 @testable import LuminaCore
 
 final class BackupRegressionTests: XCTestCase {
+    func testBackgroundPowerAndThermalEventsReachMainQueueBeforeObserversRun() {
+        let center = NotificationCenter()
+        for name in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
+            let delivered = expectation(description: name.rawValue)
+            let subscription = center.powerChanges(for: name).sink { notification in
+                XCTAssertTrue(Thread.isMainThread)
+                XCTAssertEqual(notification.name, name)
+                delivered.fulfill()
+            }
+            defer { subscription.cancel() }
+            DispatchQueue.global(qos: .utility).async {
+                XCTAssertFalse(Thread.isMainThread)
+                center.post(name: name, object: ProcessInfo.processInfo)
+            }
+            wait(for: [delivered], timeout: 5)
+        }
+    }
+
     func testPreflightExplainsUnsupportedLayoutsWithoutRelaxingCleanup() throws {
         typealias Resource = (type: PHAssetResourceType, content: UTType)
         let still: Resource = (.photo, .heic)

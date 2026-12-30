@@ -102,13 +102,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save your selected NAS photos, videos, and Live Photos to your system Photos library."
+            "value" : "Save the photos, videos, and Live Photos you choose from your NAS, as well as imported media, edited copies, and memory videos, to your Photos library."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将你选择的 NAS 原图、视频或实况照片保存到系统相册。"
+            "value" : "将你选择的 NAS 照片、视频和实况照片，以及导入的文件、编辑副本和回忆视频保存到系统照片图库。"
           }
         }
       }

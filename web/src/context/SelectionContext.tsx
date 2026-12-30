@@ -2,7 +2,7 @@ import { useConfirm } from '../components/shared/Confirmation';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TimelineInlineMutation } from '../components/VirtualTimeline';
 import { api, buildFilterQuery } from '../lib/api';
-import { createBatchLock } from '../lib/batchActions';
+import { createBatchLock, directAlbumRemoval } from '../lib/batchActions';
 import { batchCatalogChange } from '../lib/catalogRefresh';
 import { flattenFolderTrees } from '../lib/folderTree';
 import { formatTrashRestoreResult } from '../lib/format';
@@ -22,7 +22,7 @@ const BATCH_TOAST: Partial<
   addTag: () => '已批量添加标签',
   removeTag: () => '已批量移除标签',
   addToAlbum: () => '已加入虚拟精选集',
-  removeFromAlbum: () => '已从虚拟精选集移除',
+  removeFromAlbum: (count, affected) => `已从当前精选集移除 ${affected} 项` + (count > affected ? `，跳过 ${count - affected} 项` : ''),
   markOrganized: (count) => `已将 ${count} 项标记为已整理`,
   unmarkOrganized: (count) => `已将 ${count} 项移回待整理`,
 };
@@ -116,7 +116,17 @@ function useSelectionActionsController(deps: {
         const { catalog: cat } = latestRef.current;
         try {
           const selection = deps.selectedIdsRef.current;
-          const res = await api.batchMedia({ mediaIds: ids, action, ...extra });
+          let request: { mediaIds: number[]; requireAll?: boolean } = { mediaIds: ids };
+          if (action === 'removeFromAlbum') {
+            if (!extra?.albumId) throw new Error('请选择要移除项目的精选集');
+            const { buckets } = await api.getTimelineSelection({ albumId: extra.albumId, includeSubAlbums: false });
+            const plan = directAlbumRemoval(ids, buckets);
+            const isCurrent = () => mounted.current && cat.authScope === latestRef.current.catalog.authScope &&
+              selection === deps.selectedIdsRef.current;
+            if (!isCurrent() || !await ask(plan.message, '确认移除') || !isCurrent()) return;
+            request = plan.request;
+          }
+          const res = await api.batchMedia({ ...request, action, ...extra });
           cat.setStats(res.stats);
           if (action === 'restore') showTrashRestoreResult(res, selection);
           else clearIfUnchanged(selection);
@@ -276,7 +286,7 @@ function useSelectionActionsController(deps: {
           } catch (err) { cat.showToast((err as Error).message || '新建并移动失败'); }
         });
       },
-      deleteFolderAlbum: async (libraryId: number, folderPath: string) => {
+      deleteFolderAlbum: (libraryId: number, folderPath: string) => withBatchLock(async () => {
         const { catalog: cat } = latestRef.current;
         const selection = deps.selectedIdsRef.current;
         const resetActiveIfMatches = () => {
@@ -287,30 +297,33 @@ function useSelectionActionsController(deps: {
           }
         };
         try {
-          const res = await api.deleteFolderAlbum(libraryId, folderPath, 'empty_only');
+          const { planId, count } = await api.previewFolderDeletion(libraryId, folderPath);
+          if (!planId || !Number.isSafeInteger(count) || count < 0) {
+            throw new Error('未能核对目录清单，请更新相册服务后重试');
+          }
+          const message = count > 0
+            ? `将「${folderPath}」及子目录中的 ${count} 项移入回收站？可从回收站恢复。若有其他文件，磁盘上的目录将保留。`
+            : `删除空目录「${folderPath}」？若有其他文件，目录将保留。`;
+          if (!mounted.current || !await ask(message) || !mounted.current) return;
+          const res = await api.deleteFolderAlbum(libraryId, folderPath, count > 0 ? 'trash_contents' : 'empty_only', planId);
+          if (!mounted.current) return;
+          if (res.trashedMediaCount !== count || typeof res.removedDir !== 'boolean') {
+            throw new Error('无法确认删除结果，请刷新图库并检查回收站');
+          }
           cat.setFolderTrees(res.libraries);
           cat.setStats(res.stats);
-          if (!res.removedDir) {
-            return cat.showToast('该文件夹内仍包含非相册文件（如文档或附属文件），为保护数据未删除物理目录');
+          if (count > 0) {
+            clearIfUnchanged(selection);
+            cat.refreshCatalog('all', { updated: ['folders', 'stats'] });
+            cat.showToast(`已将 ${count} 项移入回收站，${res.removedDir ? '目录已删除' : '磁盘上的目录已保留'}`);
+          } else {
+            cat.showToast(res.removedDir ? '已删除空相册文件夹' : '目录内仍有文件，已保留目录和文件');
           }
-          resetActiveIfMatches();
-          cat.showToast('已删除空相册文件夹');
+          if (res.removedDir || count > 0) resetActiveIfMatches();
         } catch (err) {
-          const msg = (err as Error).message;
-          if (msg.includes('非相册文件') || msg.includes('已上锁') || msg.includes('已加密')) return cat.showToast(msg);
-          if (await ask(`${msg}\n\n确认将该相册文件夹里的照片移入软件回收站吗？（原文件可在回收站恢复）`)) {
-            try {
-              const res = await api.deleteFolderAlbum(libraryId, folderPath, 'trash_contents');
-              cat.setFolderTrees(res.libraries);
-              cat.setStats(res.stats);
-              clearIfUnchanged(selection);
-              cat.refreshCatalog('all', { updated: ['folders', 'stats'] });
-              resetActiveIfMatches();
-              cat.showToast(`已将 ${res.trashedMediaCount} 项移入回收站`);
-            } catch (innerErr) { cat.showToast((innerErr as Error).message); }
-          }
+          if (mounted.current) cat.showToast((err as Error).message);
         }
-      },
+      }),
       createAlbumFromSelection: (name: string) => withBatchLock(async () => {
         const { catalog: cat } = latestRef.current;
         const selection = deps.selectedIdsRef.current;

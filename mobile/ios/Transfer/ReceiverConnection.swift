@@ -41,6 +41,7 @@ extension TransferView {
         manager.rules.webLinks[endpoint] = nil
         manager.rules.alternateEndpoints[endpoint] = nil
         manager.rules.verifiedAlternates[endpoint] = nil
+        manager.rules.receiverScopes[endpoint] = nil
         CredentialStore.saveEndpoint("")
         endpoint = ""; token = ""; draft = ReceiverDraft()
         work.activeEndpoint = nil
@@ -63,7 +64,7 @@ extension TransferView {
         connectionExpanded = true
     }
 
-    func saveConnection() {
+    func saveConnection(enrolledScope: String? = nil) {
         guard !busy && !work.checkingStatus else {
             connectionFailed("当前任务尚未结束，配对信息未保存。请稍后在连接设置中重试。")
             return
@@ -91,27 +92,54 @@ extension TransferView {
             let previousToken = CredentialStore.loadToken(account: key)
             let saved = manager.rules.verifiedAlternates[key]
             let verified = saved?.endpoint == normalizedAlt && previousToken == client.token ? saved : nil
-            if let normalizedAlt, verified == nil {
-                let submitted = draft
-                let generation = work.queueGeneration
-                pairing = true
-                Task {
-                    let route = try? await client.verifyAlternate(normalizedAlt)
-                    pairing = false
-                    guard submitted == draft, generation == work.queueGeneration else { return }
-                    guard let route else {
-                        connectionFailed("无法确认主地址和备用地址属于同一接收端，请检查两个地址和令牌。")
-                        return
-                    }
-                    persistConnection(client, alternate: route)
-                }
+            let submitted = draft
+            let generation = work.queueGeneration
+            let expected = manager.rules.expectedScope(for: key)
+            if let enrolledScope, normalizedAlt == nil {
+                guard expected == nil || expected == enrolledScope else { throw TransferError.changedTarget }
+                persistConnection(client, alternate: nil, scope: enrolledScope)
                 return
             }
-            persistConnection(client, alternate: verified)
+            // An unchanged, already bound account can still be selected while
+            // offline for inspecting its queue or unlinking it. Never repin it.
+            if let expected, !expected.isEmpty, previousToken == client.token,
+               saved == verified, saved?.endpoint == normalizedAlt, verified == nil || verified?.scope == expected {
+                persistConnection(client, alternate: verified, scope: expected)
+                return
+            }
+            pairing = true
+            Task {
+                defer { pairing = false }
+                do {
+                    let route: VerifiedAlternate?
+                    let scope: String
+                    if let normalizedAlt, verified == nil {
+                        let checked = try await client.verifyAlternate(normalizedAlt)
+                        route = checked
+                        scope = checked.scope
+                    } else {
+                        let (_, status) = try await NASClient.resolve(primary: key, alternate: verified,
+                            token: client.token, expectedScope: expected ?? enrolledScope)
+                        let target = client.scope(for: status)
+                        guard target.stable else { throw TransferError.changedTarget }
+                        route = verified
+                        scope = target.key
+                    }
+                    guard !Task.isCancelled, submitted == draft, generation == work.queueGeneration else { return }
+                    guard expected == manager.rules.expectedScope(for: key),
+                          expected == nil || expected == scope, enrolledScope == nil || enrolledScope == scope,
+                          route == nil || route?.scope == scope else { throw TransferError.changedTarget }
+                    pairing = false
+                    persistConnection(client, alternate: route, scope: scope)
+                } catch {
+                    guard !Task.isCancelled, submitted == draft, generation == work.queueGeneration else { return }
+                    connectionFailed(TransferRules.connectionError(error))
+                }
+            }
         } catch { connectionFailed(error.localizedDescription) }
     }
 
-    private func persistConnection(_ client: NASClient, alternate verified: VerifiedAlternate?) {
+    private func persistConnection(_ client: NASClient, alternate verified: VerifiedAlternate?, scope: String) {
         guard !busy && !work.checkingStatus else {
             connectionFailed("当前任务尚未结束，配对信息未保存。请稍后在连接设置中重试。")
             return
@@ -136,6 +164,7 @@ extension TransferView {
             return
         }
         if !manager.rules.endpoints.contains(key) { manager.rules.endpoints.append(key) }
+        manager.rules.receiverScopes[key] = scope
         if endpoint != key || token != client.token {
             manager.rules.automatic = BackupPlanSettings()
             manager.rules.useMobile = false
@@ -182,7 +211,7 @@ extension TransferView {
                                                          general: manager.networkPermissionHint)
             guard !Task.isCancelled, endpoint.isEmpty,
                   GalleryStore.shared.api?.session.scope == api.session.scope else { return }
-            pairMessage = hint ?? "未找到可用的自动配对服务，可扫码连接。"
+            pairMessage = hint ?? TransferRules.connectionError(error, fallback: String(localized: "未找到可用的自动配对服务，可扫码连接。"))
         }
     }
 
@@ -204,7 +233,7 @@ extension TransferView {
                   CredentialStore.loadEndpoint().isEmpty, !Task.isCancelled else { throw TransferError.changedTarget }
             draft = ReceiverDraft(primary: url, token: result.token, web: api.session.origin.absoluteString)
             pairing = false
-            saveConnection()
+            saveConnection(enrolledScope: client.scope(for: status).key)
         } catch GalleryError.unavailable(507) {
             pairMessage = "相册服务器空间不足，写入已暂停。请释放空间后重试配对。"
         } catch TransferError.insufficientStorage {
@@ -213,20 +242,29 @@ extension TransferView {
             let hint = await TransferRules.connectionHint(for: error, url: destination,
                                                          general: manager.networkPermissionHint)
             guard !Task.isCancelled, GalleryStore.shared.api?.session.scope == discoveryScope else { return }
-            pairMessage = hint ?? "配对失败，请检查权限和接收端，或使用扫码配对。"
+            pairMessage = hint ?? TransferRules.connectionError(error, fallback: String(localized: "配对失败，请检查权限和接收端，或使用扫码配对。"))
         }
     }
 
-    private func loadDevices(revoke id: String? = nil) async {
+    private func loadDevices(revoke pending: (device: BackupDeviceList.Device, scope: String)? = nil) async {
         let target = endpoint
+        let generation = work.queueGeneration
         do {
-            let client = try NASClient(endpoint: target, token: token)
-            if let id { try await client.revokeDevice(id) }
+            let (client, status) = try await manager.resolveReceiver(endpoint: target, token: token, scope: pending?.scope)
+            guard status.devicesSupported == true else { throw TransferError.changedTarget }
+            if let pending {
+                try await client.revokeDevice(pending.device.id)
+                guard generation == work.queueGeneration, !Task.isCancelled else { return }
+            }
             let list = try await client.registeredDevices()
-            guard target == endpoint, !Task.isCancelled else { return }
-            devices = list
-            deviceMessage = id == nil ? "" : "已撤销设备，NAS 中的照片予以保留。"
-        } catch { if target == endpoint { deviceMessage = error.localizedDescription } }
+            guard target == endpoint, generation == work.queueGeneration, !Task.isCancelled else { return }
+            devices = (list, client.scope(for: status).key)
+            deviceMessage = pending == nil ? "" : String(localized: "已撤销设备，NAS 中的照片予以保留。")
+        } catch {
+            guard target == endpoint, generation == work.queueGeneration, !Task.isCancelled else { return }
+            devices = nil
+            deviceMessage = TransferRules.connectionError(error)
+        }
     }
 
     var health: some View {
@@ -276,14 +314,15 @@ extension TransferView {
             }
             Section("已配对设备") {
                 if work.serverStatus?.devicesSupported == true {
-                    if let devices {
+                    if let saved = devices {
+                        let devices = saved.list
                         if devices.devices.isEmpty { Text("尚无独立配对设备") }
                         ForEach(devices.devices) { device in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(device.model + " · " + String(device.id.suffix(6)) + (devices.current == device.id ? "（本机）" : ""))
                                 Text("最近连接 " + Date(timeIntervalSince1970: Double(device.seen) / 1000).formatted() + " · 提交 \(device.commits) 次").font(.caption)
                                 if device.id != devices.current {
-                                    Button("撤销访问", role: .destructive) { revoking = device }.buttonStyle(.borderless)
+                                    Button("撤销访问", role: .destructive) { revoking = (device, saved.scope) }.buttonStyle(.borderless)
                                 }
                             }
                         }
@@ -300,8 +339,10 @@ extension TransferView {
             if !busy && work.serverStatus == nil { await work.testConnection(endpoint: endpoint, token: token) }
             if work.serverStatus?.devicesSupported == true { await loadDevices() }
         }
-        .confirmationDialog("撤销这台设备的备份权限？", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }), presenting: revoking) { device in
-            Button("撤销 \(device.model) · \(device.id.suffix(6))", role: .destructive) { Task { await loadDevices(revoke: device.id) } }
+        .confirmationDialog("撤销这台设备的备份权限？", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }), presenting: revoking) { pending in
+            Button("撤销 \(pending.device.model) · \(pending.device.id.suffix(6))", role: .destructive) {
+                Task { await loadDevices(revoke: pending) }
+            }
         }
     }
 }

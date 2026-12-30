@@ -1,5 +1,48 @@
 import CryptoKit
 import Foundation
+import Photos
+
+// A quick import saves one file per selection. A rendered copy must never
+// silently turn into the unedited original if Photos reports an adjustment.
+enum VaultImportVersion: Hashable, Sendable {
+    case original, rendered
+
+    func resourceIndex(movie: Bool, types: [PHAssetResourceType]) -> Int? {
+        let original: PHAssetResourceType = movie ? .video : .photo
+        if self == .rendered {
+            let rendered: PHAssetResourceType = movie ? .fullSizeVideo : .fullSizePhoto
+            if let index = types.firstIndex(of: rendered) { return index }
+            if types.contains(where: {
+                [.adjustmentData, .adjustmentBasePhoto, .adjustmentBasePairedVideo, .adjustmentBaseVideo].contains($0)
+            }) { return nil }
+        }
+        return types.firstIndex(of: original)
+    }
+}
+
+// Snapshot the selection for the lifetime of the sheet. Only advance once
+// VaultArchive.add has atomically published the encrypted file.
+struct VaultImportBatch: Sendable {
+    private let items: [GalleryItem]
+    let liveCount: Int
+    let hasLocal: Bool
+    private(set) var completed = 0
+    var count: Int { items.count }
+    var remaining: Int { count - completed }
+    var next: GalleryItem? { completed < count ? items[completed] : nil }
+
+    init(_ selection: [GalleryItem]) {
+        var seen = Set<String>()
+        items = selection.filter { seen.insert($0.id).inserted }
+        liveCount = items.lazy.filter(\.live).count
+        hasLocal = items.contains { $0.local != nil }
+    }
+
+    mutating func didStore(_ item: GalleryItem) {
+        guard next?.id == item.id else { return }
+        completed += 1
+    }
+}
 
 enum VaultFailure: LocalizedError {
     case format, code, empty, locked, catalog
@@ -374,6 +417,25 @@ enum VaultArchive {
         }
 
         deinit { close() }
+
+        // An open-ended AVFoundation request ignores requestedLength. Limit the
+        // size of each response, never the total size of the requested range.
+        func stream(requestedOffset: Int64, currentOffset: Int64, requestedLength: Int, toEnd: Bool,
+                    cancelled: () -> Bool, respond: (Data) -> Void) throws {
+            guard let range = PlaybackByteRange.remaining(total: contentLength, requestedOffset: requestedOffset,
+                                                         currentOffset: currentOffset, requestedLength: requestedLength,
+                                                         toEnd: toEnd) else { throw VaultFailure.format }
+            var position = range.lowerBound
+            while position < range.upperBound {
+                guard !Task.isCancelled, !cancelled() else { throw CancellationError() }
+                let length = Int(min(256 * 1024, range.upperBound - position))
+                let bytes = try read(offset: position, length: length)
+                guard !Task.isCancelled, !cancelled() else { throw CancellationError() }
+                guard bytes.count == length else { throw VaultFailure.format }
+                respond(bytes)
+                position += Int64(bytes.count)
+            }
+        }
 
         func read(offset: Int64, length: Int) throws -> Data {
             guard offset >= 0, length >= 0 else { throw VaultFailure.format }

@@ -66,7 +66,13 @@ final class UploadModel: ObservableObject {
     @Published var skippedRemoteCount = 0
     @Published var skippedCacheCount = 0
     @Published var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @Published var uploadExclusions = BackupPlanSettings()
+    var libraryRequest = UUID()
+    var libraryCountTask: Task<(totalCount: Int, albums: [AlbumChoice]), Never>?
+    var albumCountTask: Task<Int, Never>?
     @Published var loadingLibrary = false
+    @Published var countingAlbums = false
+    @Published var countedFilter: UploadCountFilter?
     @Published var allLibraryCount = 0
     @Published var albums: [AlbumChoice] = []
     @Published var selectedAlbumIDs: Set<String> = []
@@ -107,6 +113,10 @@ final class UploadModel: ObservableObject {
     @Published var transferConcurrency = 2
 
     let store = TransferStore()
+    var transferRules: TransferRules {
+        get { TransferAutomation.shared.rules }
+        set { TransferAutomation.shared.rules = newValue }
+    }
     var queueEndpoint = ""
     var queueGeneration = UUID()
     @Published var preparingQueue = false

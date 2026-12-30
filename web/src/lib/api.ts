@@ -1,4 +1,5 @@
 import { debugFallback } from './debug';
+import type { CollectionDeletionPreview, CollectionKind } from './collectionDeletion';
 import type { ReviewedVersion } from './trashReview';
 import { galleryFetch, sessionProof, transferDevice } from './gallerySession';
 import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary } from '../../../shared/timelineBinary';
@@ -262,13 +263,17 @@ export const api = {
     apiPost<{ id: number; addedCount: number; albums: AlbumNode[] }>('/api/albums', { name, mediaIds }),
   updateAlbum: (id: number, patch: { name?: string; parentId?: number | null; coverMediaId?: number | null }) =>
     apiPatch<{ albums: AlbumNode[] }>(`/api/albums/${id}`, patch),
-  deleteAlbum: (id: number) => apiDelete<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${id}`),
+  previewCollectionDeletion: (kind: CollectionKind, id: number) =>
+    apiGet<CollectionDeletionPreview>(`/api/${kind}/${id}/delete-preview`),
+  deleteAlbum: (id: number, expectedVersion: string) =>
+    apiDelete<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${id}?expectedVersion=${encodeURIComponent(expectedVersion)}`),
   addAlbumMedia: (albumId: number, mediaIds: number[]) => apiPost<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${albumId}/media`, { mediaIds }),
 
   getTags: (signal?: AbortSignal) => apiGet<{ tags: TagItem[] }>('/api/tags', signal),
   createTag: (path: string, color?: string | null) => apiPost<{ id: number; tags: TagItem[] }>('/api/tags', { path, color }),
   updateTag: (id: number, patch: { path?: string; color?: string | null }) => apiPatch<{ tags: TagItem[] }>(`/api/tags/${id}`, patch),
-  deleteTag: (id: number) => apiDelete<{ ok: boolean; tags: TagItem[] }>(`/api/tags/${id}`),
+  deleteTag: (id: number, expectedVersion: string) =>
+    apiDelete<{ ok: boolean; tags: TagItem[] }>(`/api/tags/${id}?expectedVersion=${encodeURIComponent(expectedVersion)}`),
 
   getShares: (signal?: AbortSignal) => apiGet<{ shares: ShareItem[] }>('/api/shares', signal),
   createShare: (payload: {
@@ -286,8 +291,10 @@ export const api = {
     apiPost<{ libraryId: number; folderPath: string; libraries: LibraryFolderTree[] }>('/api/folder-albums/move-folder', { libraryId, folderPath, targetLibraryId, targetParentPath }),
   setFolderAlbumCover: (libraryId: number, folderPath: string, coverMediaId: number | null) =>
     apiPost<{ ok: boolean; libraries: LibraryFolderTree[] }>('/api/folder-albums/cover', { libraryId, folderPath, coverMediaId }),
-  deleteFolderAlbum: (libraryId: number, folderPath: string, mode: 'empty_only' | 'trash_contents') =>
-    apiPost<{ trashedMediaCount: number; removedDir: boolean; libraries: LibraryFolderTree[]; stats: LibraryStats }>('/api/folder-albums/delete', { libraryId, folderPath, mode }),
+  previewFolderDeletion: (libraryId: number, folderPath: string) =>
+    apiPost<{ planId: string; count: number }>('/api/folder-albums/delete/preview', { libraryId, folderPath }),
+  deleteFolderAlbum: (libraryId: number, folderPath: string, mode: 'empty_only' | 'trash_contents', planId: string) =>
+    apiPost<{ trashedMediaCount: number; removedDir: boolean; libraries: LibraryFolderTree[]; stats: LibraryStats }>('/api/folder-albums/delete/checked', { libraryId, folderPath, mode, planId }),
   moveMediaToFolder: (mediaIds: number[], targetLibraryId: number, targetFolderPath: string, mode: 'move' | 'copy' = 'move') =>
     apiPost<MoveToFolderResult & { libraries: LibraryFolderTree[]; stats: LibraryStats }>('/api/media/move-to-folder', { mediaIds, targetLibraryId, targetFolderPath, mode }),
 

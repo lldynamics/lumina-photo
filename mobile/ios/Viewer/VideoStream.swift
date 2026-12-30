@@ -13,6 +13,7 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
     private let queue = DispatchQueue(label: "Lumina.film.loader", qos: .userInitiated)
     private struct State {
         var jobs = [ObjectIdentifier: Task<Void, Never>]()
+        var stopped = false
         var failure: Error?
         var chunkCache: [(range: ClosedRange<Int64>, data: Data)] = []
     }
@@ -34,6 +35,7 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
 
     func stop() {
         let toCancel = state.withLock { st -> [Task<Void, Never>] in
+            st.stopped = true
             let tasks = Array(st.jobs.values)
             st.jobs.removeAll()
             st.chunkCache.removeAll()
@@ -58,6 +60,7 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
 
     private func rememberChunk(_ range: ClosedRange<Int64>, data: Data) {
         state.withLock { st in
+            guard !st.stopped else { return }
             st.chunkCache.removeAll { $0.range == range }
             st.chunkCache.append((range, data))
             if st.chunkCache.count > maxCachedChunks {
@@ -87,11 +90,15 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
         _ resourceLoader: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest
     ) -> Bool {
-        guard photo.fileSize > 0 else { return false }
+        guard photo.fileSize > 0, !state.withLock(\.stopped) else { return false }
         if let info = request.contentInformationRequest {
-            info.contentType =
-                UTType(filenameExtension: (photo.filename as NSString).pathExtension)?.identifier
+            let type = UTType(filenameExtension: (photo.filename as NSString).pathExtension)?.identifier
                 ?? UTType.mpeg4Movie.identifier
+            if let types = info.allowedContentTypes, !types.isEmpty, !types.contains(type) {
+                request.finishLoading(with: GalleryError.invalid)
+                return true
+            }
+            info.contentType = type
             info.contentLength = photo.fileSize
             info.isByteRangeAccessSupported = true
         }
@@ -104,23 +111,28 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
         let photo = self.photo
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             defer {
-                _ = self?.state.withLock { $0.jobs.removeValue(forKey: id) }
+                // Retire only after this delegate call has registered the task.
+                self?.queue.async { [weak self] in
+                    _ = self?.state.withLock { $0.jobs.removeValue(forKey: id) }
+                }
             }
             do {
                 guard let self else { return }
-                guard data.requestedOffset >= 0, data.requestedOffset <= photo.fileSize, data.requestedLength >= 0 else {
+                guard let range = PlaybackByteRange.remaining(
+                    total: photo.fileSize, requestedOffset: data.requestedOffset, currentOffset: data.currentOffset,
+                    requestedLength: data.requestedLength, toEnd: data.requestsAllDataToEndOfResource
+                ) else {
                     throw GalleryError.invalid
                 }
-                var position = max(data.requestedOffset, data.currentOffset)
-                let requested = min(photo.fileSize - data.requestedOffset, Int64(data.requestedLength))
-                // Cap open-ended read-ahead bursts so paused playback does not pull gigabytes into memory.
-                let maxWindow: Int64 = data.requestsAllDataToEndOfResource ? 16 * 1024 * 1024 : requested
-                let end = min(photo.fileSize, data.requestedOffset + min(requested, maxWindow))
+                var position = range.lowerBound
+                let end = range.upperBound
                 let chunkStep: Int64 = (end - position) > 2 * 1024 * 1024 ? 2 * 1024 * 1024 : 1024 * 1024
                 while position < end {
                     try Task.checkCancellation()
-                    if request.isCancelled { return }
+                    if request.isCancelled || self.state.withLock(\.stopped) { return }
                     if let cached = self.cachedSlice(from: position, end: end) {
+                        try Task.checkCancellation()
+                        if request.isCancelled || self.state.withLock(\.stopped) { return }
                         data.respond(with: cached)
                         position += Int64(cached.count)
                         continue
@@ -132,10 +144,10 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
                         for: http, limit: Int(chunkStep) + 65_536
                     )
                     try Task.checkCancellation()
-                    if request.isCancelled { return }
+                    if request.isCancelled || self.state.withLock(\.stopped) { return }
                     if (response as? HTTPURLResponse)?.statusCode != 206 { try api.check(response) }
                     guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 206,
-                          !bytes.isEmpty,
+                          !bytes.isEmpty, Int64(bytes.count) <= last - position + 1,
                           Self.matchesContentRange(
                               httpResp.value(forHTTPHeaderField: "Content-Range"),
                               start: position, length: bytes.count, total: photo.fileSize
@@ -146,15 +158,19 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
                     data.respond(with: bytes)
                     position += Int64(bytes.count)
                 }
-                if !request.isCancelled { request.finishLoading() }
+                if !request.isCancelled, !Task.isCancelled, !self.state.withLock(\.stopped) { request.finishLoading() }
             } catch {
-                if !request.isCancelled, !Task.isCancelled {
+                if !request.isCancelled, !Task.isCancelled, self?.state.withLock(\.stopped) == false {
                     self?.state.withLock { $0.failure = error }
                     request.finishLoading(with: error)
                 }
             }
         }
-        state.withLock { $0.jobs[id] = task }
+        let stopped = state.withLock { st in
+            if !st.stopped { st.jobs[id] = task }
+            return st.stopped
+        }
+        if stopped { task.cancel() }
         return true
     }
 }

@@ -49,7 +49,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>浏览、备份和管理你授权的照片与视频。只有在你确认删除或清理时，才向系统申请删除所选原件。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>将你选择的 NAS 原图、视频或实况照片保存到系统相册。</string>
+	<string>将你选择的 NAS 照片、视频和实况照片，以及导入的文件、编辑副本和回忆视频保存到系统照片图库。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -24,13 +24,13 @@ struct PhotoSpaceCapacity: View {
             if summary.count > 0 {
                 HStack(spacing: 8) {
                     if summary.photoCount > 0 {
-                        mediaBadge("照片", count: summary.photoCount, symbol: "photo", tint: .teal)
+                        mediaBadge(String(localized: "照片"), count: summary.photoCount, symbol: "photo", tint: .teal)
                     }
                     if summary.liveCount > 0 {
-                        mediaBadge("实况", count: summary.liveCount, symbol: "livephoto", tint: .blue)
+                        mediaBadge(String(localized: "实况"), count: summary.liveCount, symbol: "livephoto", tint: .blue)
                     }
                     if summary.videoCount > 0 {
-                        mediaBadge("视频", count: summary.videoCount, symbol: "video.fill", tint: .indigo)
+                        mediaBadge(String(localized: "视频"), count: summary.videoCount, symbol: "video.fill", tint: .indigo)
                     }
                 }
             }
@@ -58,8 +58,8 @@ struct PhotoSpaceCapacity: View {
 
             if summary.count > 0 {
                 Text(summary.moved
-                     ? "预计值按本次移除的原件大小计算。系统可能延后回收空间，整机可用空间的变化还受其他应用影响。"
-                     : "按符合条件的原件大小估算。点击移除后将执行本机与 NAS 双盘完整 SHA-256 核验，实际回收量可能更少。")
+                     ? String(localized: "预计值按本次移除的原件大小计算。系统可能延后回收空间，整机可用空间的变化还受其他应用影响。")
+                     : String(localized: "按符合条件的原件大小估算。点击移除后将执行本机与 NAS 双盘完整 SHA-256 核验，实际回收量可能更少。"))
                     .font(.footnote).foregroundStyle(.secondary)
                 if !summary.moved {
                     Label("开启 iCloud 照片后，删除会同步到 iCloud 和其他设备。", systemImage: "icloud")
@@ -130,7 +130,7 @@ struct RecentlyDeletedGuide: View {
         }
     }
 
-    private func step(_ number: Int, _ title: String, _ detail: String) -> some View {
+    private func step(_ number: Int, _ title: LocalizedStringKey, _ detail: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "\(number).circle.fill").foregroundStyle(.tint)
                 .font(.title3).accessibilityHidden(true)
@@ -159,7 +159,7 @@ struct SpaceReleaseSkipBreakdownView: View {
                     let items = buckets.filter { $0.reason.group == group }
                     if !items.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(group.rawValue)
+                            Text(LocalizedStringKey(group.rawValue))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 4)
@@ -214,14 +214,14 @@ struct SpaceReleaseListView: View {
             Section {
                 Picker("排序方式", selection: $sort) {
                     ForEach(SpaceReleaseSort.allCases) { item in
-                        Text(item.rawValue).tag(item)
+                        Text(LocalizedStringKey(item.rawValue)).tag(item)
                     }
                 }
                 .pickerStyle(.menu)
                 .accessibilityIdentifier("backup.spaceSort")
                 HStack(spacing: 12) {
                     let allSelected = !ordered.isEmpty && totals.count == ordered.count
-                    Button(allSelected ? "取消全选" : "全选（\(ordered.count)）") {
+                    Button(allSelected ? String(localized: "取消全选") : String(localized: "全选（\(ordered.count)）")) {
                         selection.select(allSelected ? [] : Set(ordered.map(\.id)))
                     }
                     .buttonStyle(.bordered)
@@ -266,7 +266,7 @@ struct SpaceReleaseListView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(checked ? "取消勾选 \(candidate.record.receipt.label)" : "勾选 \(candidate.record.receipt.label)")
+                        .accessibilityLabel(checked ? String(localized: "取消勾选 \(candidate.record.receipt.label)") : String(localized: "勾选 \(candidate.record.receipt.label)"))
 
                         Button {
                             openPreview(candidate)
@@ -382,10 +382,10 @@ struct SpaceReleaseVerifySummarySheet: View {
     let onCancel: () -> Void
 
     private var titleText: String {
-        if result.pausedByBackground { return "核验已在后台暂停" }
-        if result.stoppedEarly { return "已停止核验" }
-        if result.passed.isEmpty { return "没有通过完整核验的项目" }
-        return "完整核验已完成（部分已安全跳过）"
+        if result.pausedByBackground { return String(localized: "核验已在后台暂停") }
+        if result.stoppedEarly { return String(localized: "已停止核验") }
+        if result.passed.isEmpty { return String(localized: "没有通过完整核验的项目") }
+        return String(localized: "完整核验已完成（部分已安全跳过）")
     }
 
     var body: some View {
@@ -408,15 +408,15 @@ struct SpaceReleaseVerifySummarySheet: View {
                     .padding(.vertical, 4)
 
                     if !result.passed.isEmpty {
-                        LabeledContent("通过核验", value: "\(result.passed.count) 项 · \(formatByteSize(result.passedBytes))")
+                        LabeledContent(String(localized: "通过核验"), value: String(localized: "\(result.passed.count) 项 · \(formatByteSize(result.passedBytes))"))
                             .monospacedDigit()
                     }
                     if result.skippedCount > 0 {
-                        LabeledContent("安全跳过", value: "\(result.skippedCount) 项")
+                        LabeledContent(String(localized: "安全跳过"), value: String(localized: "\(result.skippedCount) 项"))
                             .monospacedDigit()
                     }
                     if !result.remainingIDs.isEmpty {
-                        LabeledContent("尚未核验", value: "\(result.remainingIDs.count) 项")
+                        LabeledContent(String(localized: "尚未核验"), value: String(localized: "\(result.remainingIDs.count) 项"))
                             .monospacedDigit()
                     }
                 }
@@ -578,9 +578,9 @@ struct SpaceReleaseProgressView: View {
     }
 
     private func duration(_ seconds: Int) -> String {
-        if seconds >= 3600 { return "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分" }
-        if seconds >= 60 { return "\(seconds / 60) 分 \(seconds % 60) 秒" }
-        return "\(seconds) 秒"
+        if seconds >= 3600 { return String(localized: "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分") }
+        if seconds >= 60 { return String(localized: "\(seconds / 60) 分 \(seconds % 60) 秒") }
+        return String(localized: "\(seconds) 秒")
     }
 
     @ViewBuilder private func confirmationProgress(_ confirmation: SpaceReleaseCommitProgress) -> some View {

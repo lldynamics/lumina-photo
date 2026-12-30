@@ -253,6 +253,7 @@ struct QueueFixtures {
         let pending = try store.loadQueue(endpoint: endpoint)
         precondition(count == 0 && pending.map(\.id) == [third.id])
         try checkHistoryPaging(folder: folder, template: record)
+        try checkRecoveryManifests(folder: folder, template: record.receipt)
         try checkRecovery(folder: folder, entries: [first, second], endpoint: endpoint, other: other)
         print("SQLite recovery, atomicity, isolation, album, history and cleanup-gate checks passed")
         if CommandLine.arguments.contains("--benchmark") {
@@ -273,6 +274,96 @@ struct QueueFixtures {
 }
 
 extension QueueFixtures {
+    private static func checkRecoveryManifests(folder: URL, template: Receipt) throws {
+        let url = folder.appendingPathComponent("manifests.sqlite")
+        let store = TransferStore(url: url)
+        let scope = template.scope
+        let owner = try TransferStore.RecoveryScope(receiver: scope, device: "phone", token: "original")
+        let newPairing = try TransferStore.RecoveryScope(receiver: scope, device: "phone", token: "new")
+        let newDevice = try TransferStore.RecoveryScope(receiver: scope, device: "tablet", token: "original")
+        var seed = template
+        seed.receiptId = String(repeating: "a", count: 64)
+        seed.automaticID = "sensitive-plan"
+        seed.resourceCount = nil
+        var rejected = seed
+        rejected.scope = String(repeating: "b", count: 64)
+        let otherTarget = try TransferStore.RecoveryScope(receiver: rejected.scope, device: "phone", token: "original")
+        do {
+            try store.preserveForSampling([seed, rejected], scope: owner)
+            preconditionFailure("mixed-scope recovery batch accepted")
+        } catch TransferStore.ReleaseReadError.invalid {}
+        let empty = try store.recoveryPage(scope: owner, after: nil)
+        precondition(empty.receipts.isEmpty && empty.cursor == nil)
+        let rows = (0..<137).map { i in
+            var receipt = seed
+            receipt.id = "device-id-\(i)"
+            receipt.label = "movie-\(i)"
+            return receipt
+        }
+        try store.preserveForSampling(rows, scope: owner)
+        try store.preserveForSampling(rows, scope: owner)
+        try store.clear(scope: scope)
+        let reopened = TransferStore(url: url)
+        let first = try reopened.recoveryPage(scope: owner, after: nil)
+        precondition(first.receipts.count == 100 && first.invalid == 0 && first.cursor != nil)
+        precondition(first.receipts.allSatisfy {
+            $0.resourceCount == 1 && $0.hasCompleteInventory && $0.fromLocalCache && !$0.cleanupAllowedByAsset &&
+                !$0.serverEligible && !$0.verifiedBackup && !$0.backupVerified && $0.remoteChecked == false &&
+                $0.scope == scope && $0.parts == seed.parts && $0.automaticID == nil && !$0.id.contains("device-id")
+        })
+        do {
+            _ = try reopened.recoveryPage(scope: otherTarget, after: first.cursor)
+            preconditionFailure("cross-scope recovery cursor accepted")
+        } catch TransferStore.ReleaseReadError.changed {}
+        do {
+            _ = try store.recoveryPage(scope: owner, after: first.cursor)
+            preconditionFailure("cross-store recovery cursor accepted")
+        } catch TransferStore.ReleaseReadError.changed {}
+        let active = try reopened.releaseCursor(scope: scope)
+        let gallery = try reopened.galleryRecords(scope: scope, after: "")
+        let incremental = try reopened.cachedBatch(rows.map(\.id), scope: scope)
+        let other = try reopened.recoveryPage(scope: otherTarget, after: nil)
+        precondition(active.total == 0 && gallery.isEmpty && incremental.isEmpty && other.receipts.isEmpty)
+        for other in [newPairing, newDevice] {
+            let privateRows = try reopened.recoveryPage(scope: other, after: nil)
+            precondition(privateRows.receipts.isEmpty && privateRows.invalid == 0)
+            do {
+                _ = try reopened.recoveryPage(scope: other, after: first.cursor)
+                preconditionFailure("different pairing resumed a private page")
+            } catch TransferStore.ReleaseReadError.changed {}
+        }
+        var replacement = rows[0]
+        replacement.receiptId = String(repeating: "c", count: 64)
+        replacement.parts[0].sha256 = String(repeating: "d", count: 64)
+        try reopened.preserveForSampling([replacement], scope: owner)
+        let second = try reopened.recoveryPage(scope: owner, after: first.cursor)
+        precondition(second.cursor == nil && second.invalid == 0 && second.receipts.count == 37)
+        precondition((first.receipts + second.receipts).map(\.label) == Array(rows.reversed().map(\.label)))
+        let latest = try reopened.recoveryPage(scope: owner, after: nil)
+        precondition(latest.receipts.first?.parts == replacement.parts && latest.receipts.first?.id != second.receipts.last?.id)
+        var handle: OpaquePointer?
+        precondition(sqlite3_open(url.path, &handle) == SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        let damage = "UPDATE recovery_receipts SET payload='bad' WHERE rowid=(SELECT MIN(rowid) FROM recovery_receipts)"
+        precondition(sqlite3_exec(handle, damage, nil, nil, nil) == SQLITE_OK)
+        let damaged = try reopened.recoveryPage(scope: owner, after: first.cursor)
+        precondition(damaged.receipts.count == 36 && damaged.invalid == 1 && damaged.cursor == nil)
+        try reopened.preserveForSampling([replacement], scope: newPairing)
+        let separate = try reopened.recoveryPage(scope: newPairing, after: nil)
+        precondition(separate.receipts.count == 1 && separate.receipts[0].id != latest.receipts[0].id)
+        do {
+            try reopened.forgetSamples([latest.receipts[0].id, separate.receipts[0].id], scope: owner)
+            preconditionFailure("mixed pairing erasure succeeded")
+        } catch TransferStore.ReleaseReadError.changed {}
+        let intact = try reopened.recoveryPage(scope: owner, after: nil)
+        precondition(intact.receipts.first?.id == latest.receipts[0].id)
+        try reopened.forgetSamples([latest.receipts[0].id], scope: owner)
+        let forgotten = try TransferStore(url: url).recoveryPage(scope: owner, after: nil)
+        let retained = try reopened.recoveryPage(scope: newPairing, after: nil)
+        precondition(forgotten.receipts.first?.id == first.receipts[0].id && retained.receipts.count == 1)
+        print("PASS recovery-only manifests: pairing, selective removal, rollback, reopen, paging, versions, scope isolation, damage and no cleanup eligibility")
+    }
+
     private static func checkHistoryPaging(folder: URL, template: CachedSyncRecord) throws {
         let url = folder.appendingPathComponent("history.sqlite")
         let store = TransferStore(url: url)

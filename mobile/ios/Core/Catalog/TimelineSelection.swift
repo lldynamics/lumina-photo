@@ -141,9 +141,9 @@ struct SelectionSpan: Equatable, Sendable {
         }
     }
 
-    func windows(_ catalog: WallCatalog) -> [Range<Int>] {
+    func windows(_ catalog: WallCatalog, includeOtherDays: Bool = false) -> [Range<Int>] {
         var pages = [Range<Int>]()
-        for day in catalog.days where includes(day.stamp) {
+        for day in catalog.days where includeOtherDays || includes(day.stamp) {
             guard let range = catalog.ranges[day.stamp] else { continue }
             var cursor = range.lowerBound
             if let last = pages.last, last.upperBound == cursor, last.count < 256 {
@@ -157,6 +157,54 @@ struct SelectionSpan: Equatable, Sendable {
             }
         }
         return pages
+    }
+}
+
+/// A local original can be on a different day from its NAS copy. Consume
+/// matching copies in catalog order before applying the wall's date filter.
+/// Keep at most one out-of-range NAS row per local original, even for duplicates.
+struct WallSelectionPages {
+    let ranges: [Range<Int>]
+    private let span: SelectionSpan
+    private let selectedEnd: Int
+    private var remaining = [String: Int]()
+    private var pendingLocal = [String: Int]()
+
+    init(_ catalog: WallCatalog, span: SelectionSpan, matching local: [LocalPhoto], source: PhotoSource = .all) throws {
+        self.span = span
+        if span.unit != .all {
+            for (index, photo) in local.enumerated() {
+                if index.isMultiple(of: 256) { try Task.checkCancellation() }
+                guard let key = photo.identity else { continue }
+                remaining[key, default: 0] += 1
+                guard source == .all, !catalog.favorites || photo.favorite else { continue }
+                let date = WallFeed.time(GalleryItem(local: photo), order: catalog.order, phone: true)
+                if span.includes(WallDate.key(date)) {
+                    // The Nth local copy consumes the Nth NAS copy, including
+                    // earlier copies that have a different local date.
+                    pendingLocal[key] = remaining[key]
+                }
+            }
+        }
+        let selected = span.windows(catalog)
+        selectedEnd = selected.last?.upperBound ?? 0
+        ranges = remaining.isEmpty ? selected : span.windows(catalog, includeOtherDays: true)
+    }
+
+    // Once the requested NAS days have passed, older pages can only remove
+    // an unmatched local from this date. Stop as soon as those are resolved.
+    func needsPage(_ range: Range<Int>) -> Bool {
+        range.lowerBound < selectedEnd || !pendingLocal.isEmpty
+    }
+
+    mutating func keep(_ photo: RemotePhoto) throws -> Bool {
+        guard let stamp = photo.wallDay else { throw GalleryError.invalid }
+        if !remaining.isEmpty, let key = photo.identity, let count = remaining[key] {
+            remaining[key] = count == 1 ? nil : count - 1
+            if let pending = pendingLocal[key] { pendingLocal[key] = pending == 1 ? nil : pending - 1 }
+            return true
+        }
+        return span.includes(stamp)
     }
 }
 
@@ -205,19 +253,26 @@ extension GalleryAPI {
         return result
     }
 
-    func complete(_ catalog: WallCatalog, span: SelectionSpan, progress: SelectionProgress) async throws -> [RemotePhoto] {
-        let ranges = span.windows(catalog)
-        let total = ranges.reduce(0) { $0 + $1.count }
+    func complete(_ catalog: WallCatalog, span: SelectionSpan, matching local: [LocalPhoto] = [], source: PhotoSource = .all,
+                  progress: SelectionProgress) async throws -> [RemotePhoto] {
+        var pages = try WallSelectionPages(catalog, span: span, matching: local, source: source)
+        let total = pages.ranges.reduce(0) { $0 + $1.count }
         var result = [RemotePhoto]()
         var seen = Set<Int>()
-        for range in ranges {
+        for range in pages.ranges {
             try Task.checkCancellation()
+            guard pages.needsPage(range) else {
+                await progress(seen.count, seen.count)
+                break
+            }
             let batch = try await window(catalog, range: range)
             guard batch.count == range.count, batch.allSatisfy({ seen.insert($0.id).inserted }),
                   catalog.legacy.map({ Set($0[range]) == Set(batch.map(\.id)) }) != false
             else { throw GalleryError.invalid }
-            result += batch
-            await progress(result.count, total)
+            for photo in batch {
+                if try pages.keep(photo) { result.append(photo) }
+            }
+            await progress(seen.count, total)
         }
         try Task.checkCancellation()
         return result

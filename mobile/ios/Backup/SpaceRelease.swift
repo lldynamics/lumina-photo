@@ -31,6 +31,7 @@ extension UploadModel {
     func scanSpaceRelease(
         client: NASClient,
         filter: SpaceReleaseFilter,
+        expectedScope: String? = nil,
         now: Date = Date(),
         progress: @escaping @MainActor @Sendable (SpaceReleaseScanProgress) -> Void = { _ in }
     ) async throws -> SpaceReleaseScanResult {
@@ -48,7 +49,7 @@ extension UploadModel {
         }
 
         progress(.connecting)
-        let status = try await releaseTarget(client, generation: generation, scope: nil)
+        let status = try await releaseTarget(client, generation: generation, scope: expectedScope)
         guard let targetId = status.targetId, let exportEnabled = status.exportEnabled else {
             throw PhotoReleaseError.unavailable
         }
@@ -607,7 +608,19 @@ extension UploadModel {
             ))
         }
 
+        // Preserve sample access even if the app exits between the system
+        // confirmation and the active-cache update. Fail closed on a full disk.
         try Task.checkCancellation()
+        try foreground.check()
+        let recoveryScope = try TransferStore.RecoveryScope(receiver: result.scope, device: NASClient.deviceId, token: client.token)
+        let save = Task.detached(priority: .userInitiated) { [store] in
+            try store.preserveForSampling(result.passed.map(\.record.receipt), scope: recoveryScope)
+        }
+        try await withTaskCancellationHandler { try await save.value } onCancel: { save.cancel() }
+        try Task.checkCancellation()
+        guard result.generation == queueGeneration, queueEndpoint == client.canonicalEndpoint,
+              queueEndpoint == CredentialStore.loadEndpoint(), client.token == CredentialStore.loadToken()
+        else { throw PhotoReleaseError.changed }
         guard UIApplication.shared.applicationState == .active else { throw PhotoReleaseError.background }
         try foreground.check()
         guard let oldestProof, oldestProof.duration(to: now()) < .seconds(600) else { throw PhotoReleaseError.expired }
@@ -616,12 +629,19 @@ extension UploadModel {
 
         progress(.refreshing)
         let removed = Set(local.map(\.id))
-        try? store.removeRecords(Array(removed), scope: result.scope)
+        var cacheRefreshFailed = false
+        do {
+            cachedCount = try await Task.detached(priority: .utility) { [store] in
+                try store.removeRecords(Array(removed), scope: result.scope)
+                return try store.count(scope: result.scope)
+            }.value
+        } catch {
+            // Photos already removed the originals. Report the actual outcome
+            // and retain the separate manifests even if cache maintenance fails.
+            cacheRefreshFailed = true
+        }
         results.removeAll { removed.contains($0.id) }
         rebuildIndexes()
-        if let count = try? store.count(scope: result.scope) {
-            cachedCount = count
-        }
         galleryChanges.invalidate()
         publishGalleryChanges()
 
@@ -629,11 +649,12 @@ extension UploadModel {
         let liveCount = result.liveCount
         let videoCount = result.videoCount
         var parts: [String] = []
-        if photoCount > 0 { parts.append("\(photoCount) 张照片") }
-        if liveCount > 0 { parts.append("\(liveCount) 张实况") }
-        if videoCount > 0 { parts.append("\(videoCount) 段视频") }
-        let detail = parts.isEmpty ? "\(removed.count) 项" : parts.joined(separator: "、")
-        message = "已从系统照片移除 \(detail)，NAS 原件已保留。"
+        if photoCount > 0 { parts.append(String(localized: "\(photoCount) 张照片")) }
+        if liveCount > 0 { parts.append(String(localized: "\(liveCount) 张实况")) }
+        if videoCount > 0 { parts.append(String(localized: "\(videoCount) 段视频")) }
+        let detail = parts.isEmpty ? String(localized: "\(removed.count) 项") : parts.joined(separator: String(localized: "、"))
+        message = String(localized: "已从系统照片移除 \(detail)，NAS 原件已保留。") +
+            PhotoSpaceSummary.recoveryNotice(cacheRefreshFailed: cacheRefreshFailed)
         await refreshLibrary(requestAccess: false)
 
         return PhotoReleasePlan(
@@ -642,7 +663,7 @@ extension UploadModel {
             photoCount: photoCount,
             liveCount: liveCount,
             videoCount: videoCount,
-            skipBuckets: result.skippedBuckets
+            skipBuckets: result.skippedBuckets, cacheRefreshFailed: cacheRefreshFailed
         )
     }
 }
@@ -661,6 +682,7 @@ struct PhotoSpaceSummary: Sendable {
     let skipBuckets: [SpaceReleaseSkipBucket]
     let precheckUsed: Bool
     let stoppedEarly: Bool
+    private let cacheRefreshFailed: Bool
 
     init(_ plan: PhotoReleasePlan, stage: Stage, precheckUsed: Bool = true, stoppedEarly: Bool = false) {
         self.stage = stage
@@ -674,6 +696,7 @@ struct PhotoSpaceSummary: Sendable {
         skipBuckets = plan.skipBuckets
         self.precheckUsed = precheckUsed
         self.stoppedEarly = stoppedEarly
+        cacheRefreshFailed = plan.cacheRefreshFailed
     }
 
     init(scan: SpaceReleaseScanResult, totals: SpaceReleaseTotals) {
@@ -688,38 +711,46 @@ struct PhotoSpaceSummary: Sendable {
         skipBuckets = scan.skipBuckets
         precheckUsed = scan.precheckUsed
         stoppedEarly = false
+        cacheRefreshFailed = false
     }
 
     var moved: Bool { stage == .finished && count > 0 }
 
     private var subjectUnit: String {
-        if videoCount > 0 && photoCount == 0 && liveCount == 0 { return "\(count) 段视频" }
-        if videoCount == 0 && liveCount == 0 && photoCount > 0 { return "\(count) 张照片" }
-        return "\(count) 项原件"
+        if videoCount > 0 && photoCount == 0 && liveCount == 0 { return String(localized: "\(count) 段视频") }
+        if videoCount == 0 && liveCount == 0 && photoCount > 0 { return String(localized: "\(count) 张照片") }
+        return String(localized: "\(count) 项原件")
     }
 
     var title: String {
-        if moved { return "已将 \(subjectUnit)移入「最近删除」" }
-        if stage == .finished { return "复核后没有符合条件的原件" }
-        if totalMatchedCount == 0 { return "暂无可释放的原件" }
-        if count == 0 { return "已取消全部勾选（共 \(totalMatchedCount) 项可释放）" }
-        return precheckUsed ? "可释放 \(subjectUnit)" : "已预筛 \(subjectUnit)（待完整核验）"
+        if moved { return String(localized: "已将 \(subjectUnit)移入「最近删除」") }
+        if stage == .finished { return String(localized: "复核后没有符合条件的原件") }
+        if totalMatchedCount == 0 { return String(localized: "暂无可释放的原件") }
+        if count == 0 { return String(localized: "已取消全部勾选（共 \(totalMatchedCount) 项可释放）") }
+        return precheckUsed ? String(localized: "可释放 \(subjectUnit)") : String(localized: "已预筛 \(subjectUnit)（待完整核验）")
     }
 
     // Device-wide free space changes independently of this batch.
     var actualStatus: String {
-        if moved { return "无法单独测量" }
-        return count == 0 ? "未移除原件" : "尚未移除"
+        if moved { return String(localized: "无法单独测量") }
+        return count == 0 ? String(localized: "未移除原件") : String(localized: "尚未移除")
+    }
+
+    static func recoveryNotice(cacheRefreshFailed: Bool) -> String {
+        cacheRefreshFailed
+            ? String(localized: "已保存恢复回执，但增量缓存未能刷新，请检查本机存储后重新连接。")
+            : String(localized: "可在「回执与高级核验」中抽样检查释放前的备份。")
     }
 
     var detail: String {
         if stage == .finished {
-            let extra = stoppedEarly ? "（已按中途已核验结果执行）" : ""
-            return "本次复核跳过 \(skipped) 项\(extra)。NAS 原件已保留。"
+            let extra = stoppedEarly ? String(localized: "（已按中途已核验结果执行）") : ""
+            return String(localized: "本次复核跳过 \(skipped) 项\(extra)。NAS 原件已保留。") +
+                (moved ? Self.recoveryNotice(cacheRefreshFailed: cacheRefreshFailed) : "")
         }
         if count < totalMatchedCount {
-            return "已选 \(count) / \(totalMatchedCount) 项 · 跳过 \(skipped) 条记录。"
+            return String(localized: "已选 \(count) / \(totalMatchedCount) 项 · 跳过 \(skipped) 条记录。")
         }
-        return "已检查 \(totalMatchedCount + skipped) 条备份记录，跳过 \(skipped) 条。"
+        return String(localized: "已检查 \(totalMatchedCount + skipped) 条备份记录，跳过 \(skipped) 条。")
     }
 }

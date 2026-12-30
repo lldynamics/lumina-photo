@@ -621,13 +621,21 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
     await scanner.queueLibraryScan(lib1Id);
 
     // Delete SoftDeletedParent with trash_contents
+    const previewParent = await app.inject({
+      method: 'POST',
+      url: '/api/folder-albums/delete/preview',
+      payload: { libraryId: lib1Id, folderPath: 'SoftDeletedParent' },
+    });
+    assert.equal(previewParent.statusCode, 200, previewParent.body);
+    assert.equal(previewParent.json().count, 1);
     const delRes = await app.inject({
       method: 'POST',
-      url: '/api/folder-albums/delete',
+      url: '/api/folder-albums/delete/checked',
       payload: {
         libraryId: lib1Id,
         folderPath: 'SoftDeletedParent',
         mode: 'trash_contents',
+        planId: previewParent.json().planId,
       },
     });
     assert.equal(delRes.statusCode, 200);

@@ -92,7 +92,6 @@ struct TransferView: View {
     }
     @State private var confirmUnlink = false
     @State private var sheet: Sheet?
-    @State private var exclusions = BackupPlanSettings()
     @State private var selecting = false
     @State var draft = ReceiverDraft()
     @State var endpoint = CredentialStore.loadEndpoint()
@@ -106,7 +105,13 @@ struct TransferView: View {
         let review: SelectionReview
     }
     @State private var pendingSelection: ManualReview?
-    @State private var selectionSummary: String?
+    private struct PickerCountRequest: Equatable {
+        let items: [PhotosPickerItem]
+        let filters: BackupAssetFilter
+        let access: PHAuthorizationStatus
+        let libraryRequest: UUID
+    }
+    @State private var pickerResult: (request: PickerCountRequest, review: SelectionReview)?
     @State private var queueLimit = 60
     @State private var queueFilter: QueueFilter = .all
     @State private var receiptDisplay = ReceiptDisplay()
@@ -119,8 +124,8 @@ struct TransferView: View {
     @State private var discoveryAttempt = 0
     @State private var nasLogin = false
     @Environment(\.scenePhase) private var backupScenePhase
-    @State var devices: BackupDeviceList?
-    @State var revoking: BackupDeviceList.Device?
+    @State var devices: (list: BackupDeviceList, scope: String)?
+    @State var revoking: (device: BackupDeviceList.Device, scope: String)?
     @State var deviceMessage = ""
     @State private var automaticSetup = false
     @State private var configureAuto = false
@@ -130,20 +135,53 @@ struct TransferView: View {
     var busy: Bool { pairing || work.running || work.preflighting || work.preparingQueue || selecting || manager.userPreparing || manager.autoRunning || manager.shareBusy }
     private var gallery: URL? { TransferRules.webURL(manager.rules.webLinks[endpoint] ?? "") }
 
-    private var canStartUpload: Bool {
-        guard !busy, !work.checkingStatus, !work.restoreFailed else { return false }
+    private var pickerCountRequest: PickerCountRequest? {
+        guard mode == .manual, !selection.isEmpty else { return nil }
+        return PickerCountRequest(items: selection, filters: work.countFilter.assets,
+                                  access: work.authStatus, libraryRequest: work.libraryRequest)
+    }
+
+    private var pickerReview: SelectionReview? {
+        guard let pickerResult, pickerResult.request == pickerCountRequest else { return nil }
+        return pickerResult.review
+    }
+
+    private func refreshPickerCount() async {
+        guard !selecting else { return }
+        pickerResult = nil
+        guard let request = pickerCountRequest, request.access == .authorized || request.access == .limited else { return }
+        let plan = work.uploadExclusions
+        let ids = request.items.map(\.itemIdentifier)
+        let review = await Task.detached(priority: .userInitiated) {
+            TransferAutomation.reviewPicker(ids, plan: plan)
+        }.value
+        guard !Task.isCancelled, !selecting, request == pickerCountRequest else { return }
+        pickerResult = (request, review)
+    }
+
+    private var uploadCount: Int? {
         switch mode {
-        case .allLibrary: return work.allLibraryCount > 0
-        case .albums: return !work.selectedAlbumIDs.isEmpty && work.selectedAlbumsAssetCount > 0
-        case .manual: return !selection.isEmpty
+        case .allLibrary: return work.refreshingCounts ? nil : work.allLibraryCount
+        case .albums: return work.refreshingCounts || work.countingAlbums ? nil : work.selectedAlbumsAssetCount
+        case .manual: return pickerReview?.targets.count
         }
     }
 
+    private var canStartUpload: Bool {
+        guard !busy, !work.checkingStatus, !work.restoreFailed else { return false }
+        if mode == .manual {
+            if work.authStatus == .notDetermined { return !selection.isEmpty }
+            return (work.authStatus == .authorized || work.authStatus == .limited) && pickerReview?.eligible == true
+        }
+        return (work.authStatus == .authorized || work.authStatus == .limited) && (uploadCount ?? 0) > 0
+    }
+
     private var uploadButtonTitle: String {
+        guard let count = uploadCount, count > 0 else { return String(localized: "核验并上传") }
         switch mode {
-        case .allLibrary: return work.allLibraryCount > 0 ? "核验并上传全部（\(work.allLibraryCount) 项）" : "核验并上传"
-        case .albums: return work.selectedAlbumsAssetCount > 0 ? "核验并上传所选相册（\(work.selectedAlbumsAssetCount) 项）" : "核验并上传"
-        case .manual: return selection.isEmpty ? "核验并上传" : "核验并上传（\(selection.count) 项）"
+        case .allLibrary: return String(localized: "核验并上传全部（\(count) 项）")
+        case .albums: return String(localized: "核验并上传所选相册（\(count) 项）")
+        case .manual: return String(localized: "核验并上传（\(count) 项）")
         }
     }
 
@@ -197,9 +235,9 @@ struct TransferView: View {
                 appliedPair = true
                 connect(confirmedPair)
             }
+            if !busy { work.uploadExclusions = manager.rules.automatic.enabled ? manager.rules.automatic : BackupPlanSettings() }
             if manager.rules.automatic.enabled {
                 let plan = manager.rules.automatic
-                exclusions = plan
                 mode = plan.allLibrary ? .allLibrary : .albums
                 if !busy {
                     work.selectedAlbumIDs = Set(plan.albumIDs)
@@ -221,16 +259,18 @@ struct TransferView: View {
             if phase == .active && endpoint.isEmpty && !pairing && !pairMessage.isEmpty {
                 discoveryAttempt &+= 1
             }
+            if phase == .active, path.contains(.upload), !work.loadingLibrary, !busy {
+                let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                if status == .limited || status != work.authStatus { refreshCounts() }
+            }
         }
-        .onChange(of: mode) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
+        .onChange(of: mode) { _, _ in work.preflight = nil; pendingSelection = nil }
         .onChange(of: work.statusError) { _, error in
             if error != nil { connectionExpanded = true }
         }
-        .onChange(of: work.mediaKindFilter) { _, _ in refreshCounts() }
-        .onChange(of: work.dateRangeFilter) { _, _ in refreshCounts() }
+        .onChange(of: work.countFilter) { _, _ in refreshCounts(); pendingSelection = nil }
         .onChange(of: work.selectedAlbumIDs) { _, _ in work.preflight = nil }
-        .onChange(of: selection) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
-        .onChange(of: exclusions) { _, _ in work.preflight = nil; selectionSummary = nil; pendingSelection = nil }
+        .onChange(of: selection) { _, _ in work.preflight = nil; pendingSelection = nil }
         .sheet(item: $sheet, onDismiss: {
             if !scannedOrigin.isEmpty { navigate(.home); nasLogin = true }
         }) { item in
@@ -243,14 +283,16 @@ struct TransferView: View {
     }
 
     private func perform(inspection: Bool? = nil, automatic: Bool = false, approved: ManualReview? = nil) {
-        guard !busy else { return }
+        guard canStartUpload else { return }
+        let initialMode = mode, initialFilter = work.countFilter, initialCount = uploadCount
+        let initialAlbums = work.selectedAlbumIDs
         useClient { client in
             selecting = true
             manager.userPreparing = true
             Task {
                 defer { selecting = false; manager.userPreparing = false }
                 do {
-                    var plan = exclusions
+                    var plan = work.uploadExclusions
                     plan.endpoint = endpoint
                     plan.allLibrary = mode == .allLibrary
                     plan.albumIDs = mode == .albums ? Array(work.selectedAlbumIDs) : []
@@ -280,23 +322,22 @@ struct TransferView: View {
                         let selected = selection.map(\.itemIdentifier)
                         work.preflight = nil
                         work.authStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                        let review = await Task.detached {
-                            let raw = selected.compactMap { $0 }.filter { !$0.isEmpty }.map { AssetUploadTarget(id: $0, albumName: nil) }
-                            return TransferAutomation.review(raw, plan: snapshot, manual: true, missingIdentifiers: selected.count - raw.count)
-                        }.value
-                        guard mode == .manual, selection.map(\.itemIdentifier) == selected,
+                        let review = await Task.detached { TransferAutomation.reviewPicker(selected, plan: snapshot) }.value
+                        guard mode == .manual, selection.map(\.itemIdentifier) == selected, initialFilter == work.countFilter,
                               approved == nil || approved?.identifiers == selected else {
                             work.message = "所选项目已变化，请重新确认。"
                             return
                         }
-                        selectionSummary = review.summary
+                        guard let request = pickerCountRequest else { return }
+                        pickerResult = (request, review)
                         guard review.eligible else {
                             work.message = review.unreadable > 0
                                 ? "部分项目没有可用标识或已不可读，本次未开始。请重新选择或在系统设置中调整访问范围。"
                                 : "已按条件排除全部项目，本次未开始。"
                             return
                         }
-                        if review.needsConfirmation(approved: approved?.review.targets.map(\.id)) {
+                        let changedCount = initialCount.map { $0 != review.targets.count } ?? false
+                        if changedCount || review.needsConfirmation(approved: approved?.review.targets.map(\.id)) {
                             pendingSelection = ManualReview(plan: snapshot, inspection: inspection, identifiers: selected, review: review)
                             return
                         }
@@ -307,6 +348,12 @@ struct TransferView: View {
                             ? try await work.resolveAllLibraryTargets(includeHidden: !plan.omitHidden)
                             : try await work.resolveAlbumTargets(includeHidden: !plan.omitHidden)
                         targets = await Task.detached { TransferAutomation.filtered(raw, plan: snapshot) }.value
+                        guard mode == initialMode, initialFilter == work.countFilter, initialCount == targets.count,
+                              mode != .albums || initialAlbums == work.selectedAlbumIDs else {
+                            work.message = String(localized: "图库或筛选条件已变化，请核对更新后的数量再试。")
+                            refreshCounts()
+                            return
+                        }
                     }
                     guard !targets.isEmpty else { work.message = "排除后没有可上传的项目。"; return }
                     if let inspection {
@@ -464,7 +511,7 @@ struct TransferView: View {
             if !manager.pendingShares.isEmpty {
                 ShareInboxSection(manager: manager, work: work, review: $shareReview,
                                   clientTitle: clientTitle, hasEndpoint: !endpoint.isEmpty, busy: busy,
-                                  useClient: useClient, currentClient: { try? NASClient(endpoint: endpoint, token: token) })
+                                  useClient: useClient)
             }
             if endpoint.isEmpty {
                 Section {
@@ -641,8 +688,8 @@ struct TransferView: View {
 
     private var upload: some View {
         Form {
-            UploadSelectionSection(work: work, mode: $mode, exclusions: $exclusions, selection: $selection,
-                                   automaticSetup: automaticSetup, selectionSummary: selectionSummary,
+            UploadSelectionSection(work: work, mode: $mode, exclusions: $work.uploadExclusions, selection: $selection,
+                                   automaticSetup: automaticSetup, selectionSummary: pickerReview?.summary,
                                    chooseAlbums: { sheet = .albums })
                 .disabled(busy)
             if automaticSetup {
@@ -686,6 +733,7 @@ struct TransferView: View {
             }
         }
         .galleryOLEDBackground()
+        .task(id: pickerCountRequest) { await refreshPickerCount() }
         .confirmationDialog("确认本次选片范围", isPresented: Binding(
             get: { pendingSelection != nil }, set: { if !$0 { pendingSelection = nil } }),
             titleVisibility: .visible, presenting: pendingSelection) { approval in

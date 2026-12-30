@@ -4,6 +4,20 @@ import Foundation
 import Network
 import os
 
+// AVFoundation may request through EOF even when requestedLength is zero.
+// Count already supplied bytes from the original offset when resuming a seek.
+enum PlaybackByteRange {
+    static func remaining(total: Int64, requestedOffset: Int64, currentOffset: Int64,
+                          requestedLength: Int, toEnd: Bool) -> Range<Int64>? {
+        guard requestedOffset >= 0, requestedOffset <= total, currentOffset >= 0,
+              toEnd || requestedLength >= 0 else { return nil }
+        let start = max(currentOffset, requestedOffset)
+        let end = toEnd ? total : requestedOffset + min(total - requestedOffset, Int64(requestedLength))
+        guard start <= end else { return nil }
+        return start..<end
+    }
+}
+
 enum MovieQuality: String, CaseIterable, Sendable {
     case original = "原画", fullHD = "1080p", hd = "720p", download = "下载播放"
     var transcoded: Bool { self == .fullHD || self == .hd }

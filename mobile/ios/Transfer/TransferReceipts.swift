@@ -24,6 +24,7 @@ struct TransferReceipts<ReleaseLink: View>: View {
     private struct SampleBatch: Identifiable {
         let id = UUID()
         let receipts: [Receipt]
+        var recovery = false
     }
     @State private var sample: SampleBatch?
     @State private var completedQuery: ReceiptQuery?
@@ -58,6 +59,35 @@ struct TransferReceipts<ReleaseLink: View>: View {
         guard completedQuery == query else { return [] }
         let current = work.results
         return indices.map { current[$0] }
+    }
+
+    private func recoveryScope() async throws -> TransferStore.RecoveryScope {
+        let (client, status) = try await TransferAutomation.shared.resolveReceiver(endpoint: endpoint, token: token)
+        let scope = client.scope(for: status)
+        guard scope.stable, !status.syntheticOnly else { throw TransferError.changedTarget }
+        return try TransferStore.RecoveryScope(receiver: scope.key, device: NASClient.deviceId, token: client.token)
+    }
+
+    private func forgetRecovery(_ handles: Set<String>) async throws {
+        let scope = try await recoveryScope()
+        guard !work.running else { throw TransferStore.ReleaseReadError.changed }
+        try await Task.detached(priority: .userInitiated) { [store = work.store] in
+            try store.forgetSamples(handles, scope: scope)
+        }.value
+    }
+
+    private func recoveryPage(_ cursor: TransferStore.RecoveryCursor?) async throws -> TransferStore.RecoveryPage {
+        let generation = work.queueGeneration
+        let scope = try await recoveryScope()
+        let page = try await Task.detached(priority: .userInitiated) { [store = work.store] in
+            try store.recoveryPage(scope: scope, after: cursor)
+        }.value
+        try Task.checkCancellation()
+        guard generation == work.queueGeneration, endpoint == work.queueEndpoint,
+              endpoint == CredentialStore.loadEndpoint(), token == (try CredentialStore.readToken()) else {
+            throw TransferError.changedTarget
+        }
+        return page
     }
 
     private func capacityMetricTile(title: String, size: String, count: Int, tint: Color) -> some View {
@@ -121,6 +151,11 @@ struct TransferReceipts<ReleaseLink: View>: View {
             }
             Section("历史回执") {
                 if reviewIDs == nil && !endpoint.isEmpty { releasePhotosLink }
+                if reviewIDs == nil && !endpoint.isEmpty {
+                    Button("抽样检查释放前的备份", systemImage: "archivebox") {
+                        sample = SampleBatch(receipts: [], recovery: true)
+                    }.disabled(busy).accessibilityIdentifier("backup.recovery")
+                }
                 if !summary.historical.isEmpty {
                     Button("复核历史原件（\(summary.historical.count) 项）") {
                         let candidates = rows(summary.historical)
@@ -158,10 +193,14 @@ struct TransferReceipts<ReleaseLink: View>: View {
         .galleryOLEDBackground()
         .sheet(item: $sample) { batch in
             let endpoint = self.endpoint, token = self.token
-            BackupSampleView(receipts: batch.receipts) { receipt in
-                try await NASClient(endpoint: endpoint, token: token).restoreSample(receipt)
+            BackupSampleView(receipts: batch.receipts, loadRecovery: batch.recovery ? recoveryPage : nil,
+                             forgetRecovery: batch.recovery ? forgetRecovery : nil) { receipt in
+                try await NASClient.restoreSample(receipt, endpoint: endpoint, token: token)
             }
         }
+        .onChange(of: work.queueGeneration) { sample = nil }
+        .onChange(of: token) { sample = nil }
+        .onChange(of: endpoint) { sample = nil }
         .sheet(item: $receiptInfo) { receipt in
             NavigationStack {
                 List {

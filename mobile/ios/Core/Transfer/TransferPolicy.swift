@@ -1,5 +1,19 @@
+import Combine
 import Foundation
 import Network
+import Photos
+
+extension NotificationCenter {
+    // ProcessInfo posts power and thermal changes on a global queue. Deliver on
+    // main before Swift 6 checks the observer's actor isolation at entry.
+    func powerChanges(for name: Notification.Name) -> Publishers.ReceiveOn<NotificationCenter.Publisher, DispatchQueue> {
+        if name == ProcessInfo.thermalStateDidChangeNotification {
+            // Foundation requires an initial read before subscribing.
+            _ = ProcessInfo.processInfo.thermalState
+        }
+        return publisher(for: name).receive(on: DispatchQueue.main)
+    }
+}
 
 struct BackupPlanSettings: Codable, Equatable, Sendable {
     var identity: String?
@@ -15,6 +29,53 @@ struct BackupPlanSettings: Codable, Equatable, Sendable {
     var omitRecordings = false
     var omitHidden = true
     var enabled: Bool { !endpoint.isEmpty && !scope.isEmpty && (allLibrary || !albumIDs.isEmpty) }
+}
+
+/// PhotoKit counts and the final per-asset check must agree, including on
+/// photos carrying additional flags (e.g. HDR Live Photos).
+struct BackupAssetFilter: Equatable, Sendable {
+    let omitHidden: Bool
+    let excludedSubtypes: PHAssetMediaSubtype
+
+    init(_ plan: BackupPlanSettings) {
+        omitHidden = plan.omitHidden
+        var excluded: PHAssetMediaSubtype = []
+        if plan.omitLive == true { excluded.insert(.photoLive) }
+        if plan.omitScreenshots { excluded.insert(.photoScreenshot) }
+        if plan.omitRecordings { excluded.insert(.videoScreenRecording) }
+        excludedSubtypes = excluded
+    }
+
+    func excludes(_ subtypes: PHAssetMediaSubtype, hidden: Bool) -> Bool {
+        (omitHidden && hidden) || !excludedSubtypes.isDisjoint(with: subtypes)
+    }
+
+    func apply(to options: Photos.PHFetchOptions) {
+        options.includeHiddenAssets = !omitHidden
+        guard !excludedSubtypes.isEmpty else { return }
+        let permitted = NSPredicate(format: "(mediaSubtypes & %llu) == 0", UInt64(excludedSubtypes.rawValue))
+        if let initial = options.predicate {
+            options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [initial, permitted])
+        } else {
+            options.predicate = permitted
+        }
+    }
+}
+
+// Older receivers reserve a single set of parts for a file across devices.
+// Only this specific chunk response is an item failure. Other 403s still
+// reach the queue as authorization failures and pause the whole upload.
+struct ChunkOwnerConflict: LocalizedError {
+    init?(statusCode: Int, reply: Data) {
+        struct Failure: Decodable { let error: String }
+        guard statusCode == 403, reply.count <= 4096,
+              let failure = try? JSONDecoder().decode(Failure.self, from: reply),
+              failure.error == "upload_owner_mismatch" else { return nil }
+    }
+
+    var errorDescription: String? {
+        String(localized: "此文件已有其他设备或旧配对的分片。请等待原任务完成，或更新 NAS 接收端后重试此项。")
+    }
 }
 
 struct ReceiverDraft: Equatable, Sendable {
@@ -47,6 +108,15 @@ struct TransferRules: Codable, Equatable, Sendable {
     // Never probe these unverified entries with a saved token.
     var alternateEndpoints: [String: String] = [:]
     var verifiedAlternates: [String: VerifiedAlternate] = [:]
+    // Pin the server and destination even with a single URL and no automatic plan.
+    // A connection check must never silently replace an existing pairing.
+    var receiverScopes: [String: String] = [:]
+
+    func expectedScope(for endpoint: String) -> String? {
+        if let saved = receiverScopes[endpoint] { return saved }
+        if automatic.endpoint == endpoint, !automatic.scope.isEmpty { return automatic.scope }
+        return verifiedAlternates[endpoint]?.scope
+    }
 
     func receiverDraft(primary: String, token: String) -> ReceiverDraft {
         ReceiverDraft(primary: primary, token: token, web: webLinks[primary] ?? "",
@@ -57,7 +127,7 @@ struct TransferRules: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case suspended, useMobile, night, automatic, onlyCharging, pauseOnLowPower, ssid,
-             notifications, live, maxParallel, webLinks, endpoints, alternateEndpoints, verifiedAlternates
+             notifications, live, maxParallel, webLinks, endpoints, alternateEndpoints, verifiedAlternates, receiverScopes
     }
 
     init(from decoder: Decoder) throws {
@@ -76,6 +146,7 @@ struct TransferRules: Codable, Equatable, Sendable {
         endpoints = try c.decodeIfPresent([String].self, forKey: .endpoints) ?? []
         alternateEndpoints = try c.decodeIfPresent([String: String].self, forKey: .alternateEndpoints) ?? [:]
         verifiedAlternates = try c.decodeIfPresent([String: VerifiedAlternate].self, forKey: .verifiedAlternates) ?? [:]
+        receiverScopes = try c.decodeIfPresent([String: String].self, forKey: .receiverScopes) ?? [:]
     }
 
     /// Returns candidate receiver endpoints ordered to prefer local LAN HTTPS when available, falling back to WAN.
@@ -111,9 +182,30 @@ struct TransferRules: Codable, Equatable, Sendable {
         }
     }
 
-    static func connectionError(_ error: Error) -> String {
-        guard let urlError = error as? URLError else { return error.localizedDescription }
+    static var nasStorageError: String {
+        String(localized: "NAS 存储空间不足（HTTP 507）。请检查目标卷的可用空间和预留容量，腾出空间后重试。")
+    }
+
+    static var pausedReasonPrefix: String { String(localized: "已暂停，") }
+
+    // Keep the original error for retry, permission and account handling. Do not
+    // interpolate the failing URL, file path or server response into these hints.
+    static func connectionError(_ error: Error, fallback: String? = nil) -> String {
+        let failure = error as NSError
+        if failure.domain == "LuminaAPI", failure.code == 507 { return nasStorageError }
+        if (error as? CocoaError)?.code == .fileWriteOutOfSpace || (error as? POSIXError)?.code == .ENOSPC {
+            return String(localized: "本机存储空间不足。请在系统设置中检查可用空间，腾出空间后重试。")
+        }
+        guard let urlError = error as? URLError else { return fallback ?? error.localizedDescription }
         switch urlError.code {
+        case .notConnectedToInternet:
+            return String(localized: "当前网络无法访问 NAS。请连接可访问 NAS 的网络后重试。")
+        case .networkConnectionLost:
+            return String(localized: "与 NAS 的连接中断。请检查网络，恢复连接后重试。")
+        case .cannotConnectToHost:
+            return String(localized: "无法连接 NAS。请核对地址和端口，并确认服务已启动。")
+        case .dataNotAllowed:
+            return String(localized: "当前网络不允许传输。请连接 Wi-Fi 或检查蜂窝数据设置。")
         case .cannotFindHost, .dnsLookupFailed:
             return String(localized: "无法解析 NAS 域名，请检查当前网络或 DNS 设置。")
         case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
@@ -121,7 +213,7 @@ struct TransferRules: Codable, Equatable, Sendable {
             return String(localized: "HTTPS 证书验证失败，请检查 NAS 证书、域名和有效期。")
         case .secureConnectionFailed:
             return String(localized: "无法建立 HTTPS 连接，请检查 NAS 证书和服务配置。")
-        default: return error.localizedDescription
+        default: return fallback ?? error.localizedDescription
         }
     }
 

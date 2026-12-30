@@ -167,6 +167,19 @@ final class GalleryUITests: XCTestCase {
         }
     }
 
+    @MainActor func testEncryptedMovieSeekAndFailure() throws {
+        try run("-VaultPlayback") { app in
+            let result = app.staticTexts["fixture.vault"]
+            let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "跨分块播放与跳转通过"), object: result)
+            XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 45), .completed, result.label)
+        }
+        try run("-VaultFailure") { app in
+            let issue = app.staticTexts["vault.playback.error"]
+            XCTAssertTrue(issue.waitForExistence(timeout: 10))
+            XCTAssertTrue(issue.label.contains("无法解密或播放视频"))
+        }
+    }
+
     @MainActor func testMovieStreamAndResume() throws {
         try run("-MovieStream", options: ["-gallery.download.wifi", "YES"]) { app in
             let counts = app.staticTexts["fixture.movie"]
@@ -637,6 +650,36 @@ final class GalleryUITests: XCTestCase {
             XCTAssertFalse(app.buttons["space.release"].exists)
             tap(app.buttons["space.configure"].firstMatch, app)
             XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+        }
+    }
+
+    @MainActor func testWelcomeGuideWithoutPhotoAccess() throws {
+        try run("-RealRoot") { app in
+            XCTAssertTrue(app.navigationBars["照片"].waitForExistence(timeout: 10))
+            let policy = app.descendants(matching: .any)["lumina.privacy"].firstMatch
+            reveal(policy, app)
+            XCTAssertTrue(policy.isHittable)
+            tap(app.buttons["welcome.guide"].firstMatch, app)
+            XCTAssertTrue(app.navigationBars["使用指南"].waitForExistence(timeout: 6))
+            XCTAssertTrue(app.buttons["连接 NAS 相册"].firstMatch.exists)
+            let backup = app.buttons["guide.backup"].firstMatch
+            reveal(backup, app)
+            tap(backup, app)
+            XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+        }
+    }
+
+    @MainActor func testAccountPrivacyAndDataGuide() throws {
+        try run("-RealRoot") { app in
+            XCTAssertTrue(app.navigationBars["照片"].waitForExistence(timeout: 10))
+            tap(libraryEntry("account", "我的", in: app), app)
+            let row = app.buttons["account.data"].firstMatch
+            reveal(row, app)
+            let policy = app.descendants(matching: .any)["lumina.privacy"].firstMatch
+            XCTAssertTrue(policy.isHittable)
+            tap(row, app)
+            XCTAssertTrue(app.navigationBars["数据存储与删除"].waitForExistence(timeout: 6))
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "iCloud")).firstMatch.exists)
         }
     }
 

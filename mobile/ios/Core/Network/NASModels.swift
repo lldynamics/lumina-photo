@@ -188,6 +188,18 @@ struct NASPurgeResult: Decodable, Equatable, Sendable {
     let errors: [String]
 }
 
+struct NASFolderDeletionPlan: Sendable {
+    let libraryId: Int
+    let folderPath: String
+    let scope: UUID
+    let planId: String
+    let count: Int
+
+    func accepts(_ result: NASFolderDeleteResult) -> Bool {
+        result.removedDir != nil && result.trashedMediaCount == count && count >= 0
+    }
+}
+
 struct NASFolderDeleteResult: Decodable, Equatable, Sendable {
     var deletedFolder: String? = nil
     var trashedCount: Int? = nil

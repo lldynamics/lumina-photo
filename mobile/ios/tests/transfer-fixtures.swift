@@ -1,10 +1,14 @@
 import Foundation
+import struct Photos.PHAssetMediaSubtype
 
 // Only the plan, queue, status check, scheduler, and dispatch are under test.
 // All external effects and the body of the transfer worker are replaced by fakes.
 enum MediaKindFilter:String {case all}
 enum DateRangeFilter:String {case all}
-enum TransferError:Error { case unavailable, changedTarget, permission, inaccessibleAsset, changedAsset }
+enum TransferError:Error {
+    case unavailable, changedTarget, permission, inaccessibleAsset, changedAsset
+    case pairingRequired
+}
 enum Access {case readWrite}
 enum Auth {case authorized,limited}
 enum PHPhotoLibrary {
@@ -52,8 +56,10 @@ struct NASClient:Sendable {
     }
     @MainActor static var answers:[String]=[]
     @MainActor static var probes: [String] = []
+    @MainActor static var duringProbe: (@MainActor () -> Void)?
     @MainActor func fetchStatus(timeout: TimeInterval = 15) async throws-> ServerStatus {
         Self.probes.append(base.absoluteString)
+        Self.duringProbe?()
         guard let first=Self.answers.first else {throw TransferError.changedTarget}
         Self.answers.removeFirst()
         if first == "offline" { throw URLError(.networkConnectionLost) }
@@ -70,6 +76,7 @@ struct NASClient:Sendable {
 struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
 
 @MainActor final class UploadModel {
+    var transferRules = TransferRules()
     var wifiAvailable=true,networkGeneration=0,transientFailure=false
     func refreshReceipts(client:NASClient,limitedTo:Set<String>) async {}
     var message="",queueEndpoint=CredentialStore.loadEndpoint()
@@ -108,11 +115,18 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     func updateFailures(){failures=queue.filter{$0.state == .failed}.map(\.id)}
     nonisolated static func includingAlbums(_ items:[AssetUploadTarget])->[AssetUploadTarget]{items}
     nonisolated static func fetchAllLibraryAssetIDs(kind:MediaKindFilter,dateRange:DateRangeFilter,includeHidden:Bool)->[String]{PHAsset.visible.keys.sorted()}
-    nonisolated static func fetchAssetTargets(forAlbumIDs:[String],kind:MediaKindFilter,dateRange:DateRangeFilter,includeHidden:Bool)->[AssetUploadTarget]{[]}
+    nonisolated static func fetchAssetTargets(forAlbumIDs:[String],kind:MediaKindFilter,dateRange:DateRangeFilter,includeHidden:Bool)->[AssetUploadTarget]{
+        PHAsset.visible.values.filter { !$0.albums.isDisjoint(with: forAlbumIDs) }
+            .map { AssetUploadTarget(id: $0.localIdentifier, albumName: nil) }.sorted { $0.id < $1.id }
+    }
     func process(_ item:QueueEntry,client:NASClient,hub:VerificationHub,scope:TransferScope,status:ServerStatus,useBackground:Bool)async {
         sessionChoices.append(useBackground)
         precondition(item.scope == scope.key && status.targetId == "A")
         workerTargets.append(item.id)
+        if mode == "reconnect" && workerTargets.count == 1 {
+            PHAsset.visible["two"]?.albums = []
+            networkGeneration += 1
+        }
         if mode == "failing" || mode == "paused" {
             if let i = queue.firstIndex(where: { $0.id == item.id }) {
                 queue[i].state = mode == "failing" ? .failed : .paused
@@ -131,7 +145,10 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
 }
 @MainActor final class TransferAutomation {
     let work=UploadModel()
-    var rules=TransferRules()
+    var rules: TransferRules {
+        get { work.transferRules }
+        set { work.transferRules = newValue }
+    }
     var userPreparing=false,autoRunning=false,shareBusy=false,interrupted=false
     var connection=""
     var holdReason:String?,problem:String?
@@ -145,7 +162,6 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     func checkNetwork(automatic:Bool)async->String?{networkBlock}
 }
 final class PHFetchOptions { var includeHiddenAssets = false; var includeAllBurstAssets = false }
-enum MediaSubtype:Hashable { case photoLive,photoScreenshot,videoScreenRecording }
 struct FetchResult {
     let values:[PHAsset]
     var firstObject:PHAsset? {values.first}
@@ -154,11 +170,12 @@ struct FetchResult {
     }
 }
 struct PHAsset:Sendable {
+    var albums = Set<String>()
     nonisolated(unsafe) static var visible:[String:PHAsset] = [:]
     let localIdentifier:String
     var modificationDate: Date?
     var isHidden=false
-    var mediaSubtypes=Set<MediaSubtype>()
+    var mediaSubtypes: PHAssetMediaSubtype = []
     static func fetchAssets(withLocalIdentifiers ids:[String],options:PHFetchOptions) -> FetchResult {
         FetchResult(values:ids.compactMap{visible[$0]}.filter{options.includeHiddenAssets || !$0.isHidden})
     }
@@ -209,6 +226,19 @@ struct TransferFixtures {
         PHAsset.visible = ["one": PHAsset(localIdentifier: "one", mediaSubtypes: [.photoScreenshot])]
         let mixed = TransferAutomation.review(items, plan: BackupPlanSettings(omitScreenshots: true), manual: true)
         precondition(mixed.unreadable == 1 && mixed.excluded == 1 && !mixed.eligible)
+        PHAsset.visible["keep"] = PHAsset(localIdentifier: "keep")
+        PHAsset.visible["live"] = PHAsset(localIdentifier: "live", mediaSubtypes: [.photoLive, .photoHDR])
+        PHAsset.visible["screen"] = PHAsset(localIdentifier: "screen", mediaSubtypes: [.videoScreenRecording])
+        PHAsset.visible["hidden"] = PHAsset(localIdentifier: "hidden", isHidden: true)
+        let omit = BackupPlanSettings(omitLive: true, omitScreenshots: true, omitRecordings: true)
+        let picker = ["keep", "one", "live", "screen", "hidden"]
+        let review = TransferAutomation.reviewPicker(picker, plan: omit)
+        let planned = TransferAutomation.filtered(picker.map { AssetUploadTarget(id: $0, albumName: nil) }, plan: omit)
+        precondition(review.targets.map(\.id) == ["keep"] && planned.map(\.id) == ["keep"])
+        precondition(review.selected == 5 && review.excluded == 4 && review.needsConfirmation(approved: nil))
+        let unavailable = TransferAutomation.reviewPicker(["keep", "keep", nil, ""], plan: omit)
+        precondition(!unavailable.eligible && unavailable.unreadable == 2 && unavailable.excluded == 1 && unavailable.selected == 4)
+        precondition(TransferAutomation.reviewPicker(picker, plan: includeHidden).targets.count == 5)
         print("Manual counts, lost access, missing ID, same-count change, hidden policy, edits and explicit inclusion passed")
     }
 
@@ -407,7 +437,10 @@ struct TransferFixtures {
         let endpoint = CredentialStore.loadEndpoint()
         let scope = TransferScope(endpoint: endpoint, serverId: "S", targetId: "A").key
         let plan = BackupPlanSettings(identity: "test-plan", endpoint: endpoint, scope: scope, allLibrary: true)
+        try await manualBinding(plan)
+        try await resumedAlbum(plan)
         try await receiverFailover(plan)
+        try await verifiedOperations(plan)
         let app = UIApplication.shared
         for mode in ["cancel","expire","longBackoff","recover"] {
             let automation = TransferAutomation()
@@ -481,5 +514,153 @@ struct TransferFixtures {
             }
         }
         print("Plan binding, waiting recovery, failed/paused retention, new photos, user suspension and manual queue isolation passed")
+    }
+}
+
+extension TransferFixtures {
+    @MainActor static func manualBinding(_ plan: BackupPlanSettings) async throws {
+        let client = try NASClient(endpoint: plan.endpoint, token: CredentialStore.loadToken())
+        let selected = [AssetUploadTarget(id: "one", albumName: nil)]
+        for source in ["paired", "plan", "secondary", "preflight", "legacy"] {
+            let work = UploadModel()
+            work.transferRules.endpoints = [plan.endpoint]
+            switch source {
+            case "paired": work.transferRules.receiverScopes[plan.endpoint] = plan.scope
+            case "plan": work.transferRules.automatic = plan
+            case "secondary":
+                work.transferRules.verifiedAlternates[plan.endpoint] = VerifiedAlternate(endpoint: "https://nas.local", scope: plan.scope)
+            case "preflight":
+                // A first successful preflight pins its identity even if an intervening
+                // connection failure subsequently clears serverStatus.
+                work.transferRules.endpoints = []
+                NASClient.answers = ["A", "dns"]
+                _ = try await work.fetchReceiverStatus(client)
+                do { _ = try await work.fetchReceiverStatus(client); preconditionFailure("expected DNS error") }
+                catch let error as URLError { precondition(error.code == .cannotFindHost) }
+                precondition(work.serverStatus == nil && work.transferRules.receiverScopes[plan.endpoint] == plan.scope)
+            default: break
+            }
+            NASClient.answers = ["B"]
+            await work.run(targets: selected, client: client)
+            precondition(work.workerTargets.isEmpty && work.serverStatus == nil, source)
+            if source == "legacy" {
+                precondition(work.queue.isEmpty && NASClient.answers == ["B"])
+                work.transferRules.receiverScopes[plan.endpoint] = plan.scope
+                NASClient.answers = ["A"]
+                await work.run(targets: selected, client: client)
+            } else {
+                let stored = try work.store.loadQueue(endpoint: plan.endpoint)
+                precondition(stored.count == 1 && stored.first?.scope == plan.scope && stored.first?.state == .waiting)
+                for changed in ["different-server", "unstable"] {
+                    NASClient.answers = [changed]
+                    await work.run(targets: [], client: client, resume: true)
+                    precondition(work.workerTargets.isEmpty && work.queue.first?.scope == plan.scope)
+                }
+                NASClient.answers = ["A"]
+                await work.run(targets: [], client: client, resume: true)
+            }
+            precondition(work.workerTargets == ["one"] && work.queue.isEmpty, source)
+        }
+        let unbound = UploadModel()
+        unbound.transferRules.receiverScopes[plan.endpoint] = plan.scope
+        let old = QueueEntry(target: selected[0], label: "legacy")
+        unbound.queue.append(old)
+        try unbound.store.saveQueue([old], endpoint: plan.endpoint)
+        NASClient.answers = ["A"]
+        await unbound.run(targets: [], client: client, resume: true)
+        let retained = try unbound.store.loadQueue(endpoint: plan.endpoint)
+        precondition(unbound.workerTargets.isEmpty && NASClient.answers == ["A"])
+        precondition(retained.count == 1 && retained[0].scope == nil && retained[0].state == .waiting)
+        print("Manual upload rejects changed receiver, target and missing identity across preflight, reconnect and queue restore")
+    }
+
+    @MainActor static func resumedAlbum(_ original: BackupPlanSettings) async throws {
+        var plan = original
+        plan.allLibrary = false
+        plan.albumIDs = ["family"]
+        plan.omitScreenshots = true
+        let client = try NASClient(endpoint: plan.endpoint, token: CredentialStore.loadToken())
+        for mode in ["resume", "retry", "automatic", "reconnect", "disabled"] {
+            let automation = TransferAutomation()
+            let work = automation.work
+            automation.rules.automatic = plan
+            automation.rules.receiverScopes[plan.endpoint] = plan.scope
+            work.mode = mode
+            PHAsset.visible = [
+                "one": PHAsset(albums: ["family"], localIdentifier: "one"),
+                "two": PHAsset(albums: mode == "reconnect" ? ["family"] : ["private"], localIdentifier: "two"),
+                "screen": PHAsset(albums: ["family"], localIdentifier: "screen", mediaSubtypes: [.photoScreenshot])
+            ]
+            let ids = mode == "reconnect" ? ["one", "two"] : ["one", "two", "screen"]
+            let rows = ids.map { QueueEntry(target: AssetUploadTarget(id: $0, albumName: nil), label: $0,
+                                            state: mode == "retry" ? .failed : .waiting, scope: plan.scope,
+                                            automaticID: plan.identity) }
+            try work.store.saveQueue(rows, endpoint: plan.endpoint)
+            work.queue = IndexedUploadQueue(try work.store.loadQueue(endpoint: plan.endpoint))
+            NASClient.answers = ["A", "A", "A"]
+            if mode == "automatic" || mode == "reconnect" {
+                if mode == "automatic" { PHAsset.visible["three"] = PHAsset(albums: ["family"], localIdentifier: "three") }
+                let done = await automation.runAutomatic()
+                precondition(!done)
+            } else if mode == "retry" {
+                work.retryFailed(client: client)
+                await work.activeTask?.value
+            } else {
+                if mode == "disabled" { automation.rules.automatic = BackupPlanSettings() }
+                work.resume(client: client)
+                await work.activeTask?.value
+            }
+            let expected: [String] = mode == "disabled" ? [] : mode == "automatic" ? ["one", "three"] : ["one"]
+            precondition(work.workerTargets == expected, mode)
+            let stored = try work.store.loadQueue(endpoint: plan.endpoint)
+            precondition(stored.map(\.id) == ids.filter { !expected.contains($0) }, mode)
+            precondition(stored.allSatisfy { $0.state == .paused && $0.automaticID == plan.identity && $0.reason != nil }, mode)
+        }
+        print("Automatic album membership and exclusions rechecked on retry, manual/automatic resume and reconnect")
+    }
+}
+
+extension TransferFixtures {
+    @MainActor static func verifiedOperations(_ plan: BackupPlanSettings) async throws {
+        let automation = TransferAutomation()
+        let primary = plan.endpoint, alternate = "https://secondary.invalid", token = CredentialStore.loadToken()
+        NASClient.probes = []
+        do {
+            _ = try await automation.resolveReceiver(endpoint: primary, token: token)
+            preconditionFailure("Missing pairing must block the probe")
+        } catch TransferError.pairingRequired {}
+        automation.rules.receiverScopes[primary] = plan.scope
+        automation.rules.verifiedAlternates[primary] = VerifiedAlternate(endpoint: alternate, scope: plan.scope)
+        for (credential, scope) in [("stale", plan.scope), (token, "other")] {
+            do {
+                _ = try await automation.resolveReceiver(endpoint: primary, token: credential, scope: scope)
+                preconditionFailure("Changed scope or credentials must block the probe")
+            } catch TransferError.changedTarget {}
+        }
+        precondition(NASClient.probes.isEmpty)
+        NASClient.answers = ["offline", "A"]
+        let fallback = try await automation.resolveReceiver(endpoint: primary, token: token, scope: plan.scope)
+        precondition(NASClient.probes == [primary, alternate])
+        precondition(fallback.client.base.absoluteString == alternate && fallback.client.canonicalEndpoint == primary)
+        precondition(fallback.client.scope(for: fallback.status).key == plan.scope)
+        precondition(automation.work.activeEndpoint == alternate)
+        NASClient.answers = ["A"]
+        let home = try await automation.resolveReceiver(endpoint: primary, token: token, scope: plan.scope)
+        precondition(home.client.base.absoluteString == primary && automation.work.activeEndpoint == primary)
+        for target in ["B", "different-server", "unstable"] {
+            NASClient.answers = ["offline", target]
+            do {
+                _ = try await automation.resolveReceiver(endpoint: primary, token: token, scope: plan.scope)
+                preconditionFailure("An alternate cannot replace the paired receiver or target")
+            } catch TransferError.changedTarget {}
+        }
+        NASClient.answers = ["A"]
+        NASClient.duringProbe = { automation.work.queueGeneration = UUID() }
+        defer { NASClient.duringProbe = nil }
+        do {
+            _ = try await automation.resolveReceiver(endpoint: primary, token: token, scope: plan.scope)
+            preconditionFailure("A re-pair during a probe must invalidate the result")
+        } catch TransferError.changedTarget {}
+        print("Paired backup operations: offline fallback, primary recovery, stale credentials and receiver changes passed")
     }
 }

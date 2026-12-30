@@ -519,6 +519,113 @@ struct MoveToFolderSheet: View {
     }
 }
 
+/// Tags and virtual albums both cascade on the NAS. The server binds the
+/// confirmation to the complete subtree, including other members' share links.
+struct NASCollectionDeletionSheet: View {
+    @Environment(GalleryStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let request: NASCollectionDeletion
+    let onDeleted: @MainActor () async -> Void
+    @State private var preview: NASCollectionDeletion.Preview?
+    @State private var issue: String?
+    @State private var retry = 0
+    @State private var confirming = false
+    @State private var busy = false
+
+    private var album: Bool { request.kind == .album }
+    private var allowed: Bool { !store.offline && request.api.matchesAccess(store.api) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(request.title).font(.headline)
+                    Text(request.api.session.displayName).foregroundStyle(.secondary)
+                }
+                if let preview {
+                    Section {
+                        if album {
+                            LabeledContent("一并删除的子相册", value: String(preview.childCount))
+                            LabeledContent("一并删除的分享链接", value: String(preview.shareCount))
+                        } else {
+                            LabeledContent("一并删除的子标签", value: String(preview.childCount))
+                        }
+                        LabeledContent("移除关联的项目", value: String(preview.mediaCount))
+                    } footer: {
+                        Text("包含所有下级和回收站中仍有关联的项目，同一项目只计一次。照片和视频原件会保留。")
+                    }
+                    Section {
+                        Button("继续删除", role: .destructive) { confirming = true }
+                            .disabled(busy || !allowed)
+                            .accessibilityIdentifier("collection.delete.review")
+                    } footer: {
+                        if album {
+                            Text("相册及所有子相册的分组和分享链接将永久删除，其他成员也会受到影响。")
+                        } else {
+                            Text("标签及所有子标签将从关联项目上永久移除，其他成员也会受到影响。")
+                        }
+                    }
+                    if busy { ProgressView("正在删除…") }
+                } else if let issue {
+                    Text(issue).foregroundStyle(.red)
+                    Button("重新核对删除范围") { retry += 1 }.disabled(!allowed)
+                } else {
+                    ProgressView("正在核对删除范围…")
+                }
+            }
+            .navigationTitle(album ? String(localized: "删除 NAS 相册") : String(localized: "删除 NAS 标签"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(busy)
+                }
+            }
+            .interactiveDismissDisabled(busy)
+            .alert("确认永久删除「\(request.title)」？", isPresented: $confirming, presenting: preview) { scope in
+                Button("取消", role: .cancel) {}
+                Button("永久删除", role: .destructive) { Task { await apply(scope) } }
+                    .disabled(busy || !allowed)
+            } message: { scope in
+                if album {
+                    Text("同时删除 \(scope.childCount) 个子相册和 \(scope.shareCount) 条分享链接，移除与 \(scope.mediaCount) 个项目的关联。原件保留。")
+                } else {
+                    Text("同时删除 \(scope.childCount) 个子标签，移除与 \(scope.mediaCount) 个项目的关联。原件保留。")
+                }
+            }
+            .task(id: retry) {
+                issue = nil
+                guard allowed else { dismiss(); return }
+                do {
+                    let scope = try await request.preview()
+                    guard allowed, !Task.isCancelled else { return }
+                    preview = scope
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    issue = error.localizedDescription
+                    await store.handle(error, scope: request.api.session.scope)
+                }
+            }
+            .onChange(of: allowed) { _, current in if !current && !busy { dismiss() } }
+        }
+    }
+
+    private func apply(_ scope: NASCollectionDeletion.Preview) async {
+        guard allowed, !busy, scope.version == preview?.version else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await request.delete(scope)
+            if allowed { await onDeleted() }
+            dismiss()
+        } catch {
+            preview = nil
+            issue = error.localizedDescription
+            await store.handle(error, scope: request.api.session.scope)
+            if !allowed { dismiss() }
+        }
+    }
+}
+
 @MainActor
 enum AlbumMembershipActions {
     static func canRemoveFrom(_ album: AlbumLink?) -> Bool {
@@ -526,42 +633,78 @@ enum AlbumMembershipActions {
         return album.editable || album.filter["albumId"] != nil
     }
 
-    static func remove(_ items: [GalleryItem], from album: AlbumLink, store: GalleryStore) async throws {
-        if let albumId = album.filter["albumId"] {
-            guard let api = store.api, !store.offline else { throw TransferError.unavailable }
-            let ids = items.compactMap { $0.remote?.id }
-            guard !ids.isEmpty else { return }
-            let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
-            guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
-            try await api.batchAlbum(albumId, mediaIds: ids, removing: true, expectedEditPages: pages)
-            await store.refreshRemote()
-        } else if let localID = album.localID, album.editable {
-            guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [localID], options: nil).firstObject else {
-                throw TransferError.permission
+    enum Removal {
+        case nas(GalleryAPI, String, DirectAlbumMembers)
+        case local(String, [String])
+
+        var count: Int {
+            switch self {
+            case .nas(_, _, let members): members.photos.count
+            case .local(_, let ids): ids.count
             }
-            let ids = items.compactMap { $0.local?.id }
-            guard !ids.isEmpty else { return }
-            let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetCollectionChangeRequest(for: collection)?.removeAssets(assets)
+        }
+        var skipped: Int {
+            if case .nas(_, _, let members) = self { return members.skipped }
+            return 0
+        }
+        var summary: String {
+            if skipped > 0 {
+                return String(localized: "已移出 \(count) 项，跳过 \(skipped) 个非直接成员。")
             }
-            store.scheduleRefresh(work: TransferAutomation.shared.work)
+            return String(localized: "已移出 \(count) 项")
+        }
+
+        @MainActor
+        func apply(to store: GalleryStore) async throws {
+            switch self {
+            case let .nas(api, albumID, members):
+                guard api.matchesAccess(store.api), !store.offline else { throw GalleryError.expired }
+                let pages = try await api.checkMetadataTargets(members.photos)
+                guard api.matchesAccess(store.api), !store.offline else { throw GalleryError.expired }
+                try await api.batchAlbum(albumID, mediaIds: members.photos.map(\.id), removing: true, expectedEditPages: pages)
+                if api.matchesAccess(store.api) { await store.refreshRemote() }
+            case let .local(localID, ids):
+                guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [localID], options: nil).firstObject else {
+                    throw TransferError.permission
+                }
+                let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+                guard assets.count == ids.count else { throw TransferError.permission }
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCollectionChangeRequest(for: collection)?.removeAssets(assets)
+                }
+                store.scheduleRefresh(work: TransferAutomation.shared.work)
+            }
         }
     }
 
-    static func deleteAlbum(_ album: AlbumLink, store: GalleryStore) async throws {
-        if let albumId = album.filter["albumId"] {
+    static func prepareRemoval(_ items: [GalleryItem], from album: AlbumLink, store: GalleryStore) async throws -> Removal {
+        guard canRemoveFrom(album), !items.isEmpty else { throw GalleryError.invalid }
+        if let id = album.filter["albumId"] {
             guard let api = store.api, !store.offline else { throw TransferError.unavailable }
-            try await api.deleteAlbum(albumId: albumId)
-            await store.refreshRemote()
-        } else if let localID = album.localID, album.editable {
-            guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [localID], options: nil).firstObject else {
-                throw TransferError.permission
+            guard !api.session.isReadOnly else { throw GalleryError.access }
+            let direct = try await api.selection(["albumId": id, "includeSubAlbums": "0"])
+            guard api.matchesAccess(store.api), !store.offline else { throw GalleryError.expired }
+            let members = try DirectAlbumMembers(selected: items, direct: direct)
+            guard !members.photos.isEmpty else {
+                throw NSError(domain: "LuminaAlbum", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: String(localized: "所选照片没有直接加入此相册。请打开所属子相册移出，或刷新后重试。")
+                ])
             }
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetCollectionChangeRequest.deleteAssetCollections([collection] as NSArray)
-            }
-            store.scheduleRefresh(work: TransferAutomation.shared.work)
+            return .nas(api, id, members)
         }
+        let ids = items.compactMap { $0.local?.id }
+        guard let localID = album.localID, ids.count == items.count else { throw GalleryError.mismatch }
+        return .local(localID, ids)
+    }
+
+    static func deleteLocalAlbum(_ album: AlbumLink, store: GalleryStore) async throws {
+        guard let localID = album.localID, album.editable, album.filter["albumId"] == nil,
+              let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [localID], options: nil).firstObject else {
+            throw TransferError.permission
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCollectionChangeRequest.deleteAssetCollections([collection] as NSArray)
+        }
+        store.scheduleRefresh(work: TransferAutomation.shared.work)
     }
 }

@@ -7,6 +7,7 @@ preflight and cleanup under the same managed simulator lock as test execution.
 from pathlib import Path
 from shutil import copytree, ignore_patterns
 import base64
+import os
 import subprocess
 import sys
 import uuid
@@ -16,8 +17,15 @@ src = here.parents[2]
 dst = Path(sys.argv[1]).resolve()
 if dst.exists() or src == dst or src in dst.parents:
     raise SystemExit("Specify a new directory outside mobile/")
+# The host's optional copy queue should cover only the tree copy, never
+# video synthesis, test preparation, compilation or device admission.
+if len(sys.argv) == 3 and sys.argv[2] == "--copy-only":
+    copytree(src, dst, ignore=ignore_patterns(".git", ".build", ".swiftpm", "build", "DerivedData", "xcuserdata", "node_modules", "project.xcworkspace"))
+    raise SystemExit(0)
+copy_runner = os.environ.get("LUMINA_COPY_RUNNER")
+subprocess.run(([copy_runner, "--"] if copy_runner else []) +
+               [sys.executable, "-B", str(Path(__file__).resolve()), str(dst), "--copy-only"], check=True)
 bundle = "org.lumina.fixture.g" + uuid.uuid4().hex[:16]
-copytree(src, dst, ignore=ignore_patterns(".git", ".build", ".swiftpm", "build", "DerivedData", "xcuserdata", "node_modules", "project.xcworkspace"))
 (dst / "fixture.bundle").write_text(bundle + "\n")
 for path in (dst / "ios").rglob("*"):
     if "tests" in path.relative_to(dst / "ios").parts or path.suffix not in (".swift", ".plist", ".entitlements"):
@@ -44,11 +52,17 @@ def combined_source(*names):
     return "\n".join((here / name).read_text() for name in names)
 
 
-fixture = combined_source("FixtureRequests.swift", "Fixture.swift", "RetentionFixture.swift")
+fixture = combined_source("FixtureRequests.swift", "Fixture.swift", "RetentionFixture.swift", "VaultPlaybackFixture.swift")
 # Generate silent video only for this disposable build. Other UI suites
 # can still be prepared on a Mac without the server's FFmpeg dependency.
 ffmpeg = src.parent / "server/node_modules/ffmpeg-static/ffmpeg"
 if ffmpeg.is_file():
+    # CBR padding places the final keyframes beyond the old 8 MiB read limit.
+    subprocess.run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi",
+        "-i", "testsrc2=size=192x128:rate=10", "-t", "12", "-an", "-c:v", "libx264",
+        "-threads", "1", "-g", "10", "-x264-params", "nal-hrd=cbr", "-b:v", "8M",
+        "-minrate", "8M", "-maxrate", "8M", "-bufsize", "4M", "-movflags", "+faststart",
+        str(dst / "VaultPlayback.mp4")], check=True)
     clip = subprocess.check_output([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi",
         "-i", "testsrc2=size=128x96:rate=5", "-t", "12", "-an", "-c:v", "libx264",
         "-g", "10", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
@@ -77,6 +91,14 @@ CC0000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 214748
 CC0000000000000000000006 = {isa = PBXTargetDependency; target = 100000000000000000000005; targetProxy = CC000000000000000000000A; };
 CC0000000000000000000009 = {isa = PBXBuildFile; fileRef = CC0000000000000000000002; };
 CC000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 100000000000000000000005; remoteInfo = LuminaTransfer; };
+"""
+if (dst / "VaultPlayback.mp4").is_file():
+    resources = "AB0000000000000000000032 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ("
+    assert s.count(resources) == 1
+    s = s.replace(resources, resources + "CC000000000000000000000B, ")
+    extra += """
+CC000000000000000000000B = {isa = PBXBuildFile; fileRef = CC000000000000000000000C; };
+CC000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = file; path = VaultPlayback.mp4; sourceTree = SOURCE_ROOT; };
 """
 for n,config in enumerate(['Debug','Release'],7):
  extra+=f'CC000000000000000000000{n} = {{isa = XCBuildConfiguration; name = {config}; buildSettings = {{GENERATE_INFOPLIST_FILE = YES; TEST_TARGET_NAME = LuminaTransfer; PRODUCT_BUNDLE_IDENTIFIER = "{bundle}.GalleryUITests"; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = "1,2"; SWIFT_VERSION = 5.0; }}; }};\n'

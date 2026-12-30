@@ -25,7 +25,7 @@ struct UploadSelectionSection: View {
                 HStack {
                     Label("整个照片图库（全部相册）", systemImage: "photo.stack")
                     Spacer()
-                    if work.loadingLibrary {
+                    if work.refreshingCounts {
                         ProgressView()
                     } else if work.authStatus == .notDetermined {
                         Text("待授权").foregroundStyle(.secondary)
@@ -50,27 +50,28 @@ struct UploadSelectionSection: View {
                     HStack {
                         Label("选择相册", systemImage: "rectangle.stack")
                         Spacer()
-                        Text(work.authStatus == .notDetermined
-                             ? "点击授权并选择"
-                             : work.selectedAlbumIDs.isEmpty
-                             ? "未选择（共 \(work.albums.count) 个相册）"
-                             : "已选 \(work.selectedAlbumIDs.count) 个 · \(work.selectedAlbumsAssetCount) 项")
-                            .foregroundStyle(Color(uiColor: .secondaryLabel))
+                        if work.refreshingCounts || work.countingAlbums {
+                            ProgressView()
+                        } else {
+                            Text(work.authStatus == .notDetermined
+                                 ? "点击授权并选择"
+                                 : work.selectedAlbumIDs.isEmpty
+                                 ? "未选择（共 \(work.albums.count) 个相册）"
+                                 : "已选 \(work.selectedAlbumIDs.count) 个 · \(work.selectedAlbumsAssetCount) 项")
+                                .foregroundStyle(Color(uiColor: .secondaryLabel))
+                        }
                     }
                 }.disabled(work.running)
                 HStack {
                     Button(work.albums.isEmpty || work.selectedAlbumIDs.count < work.albums.count ? "一键全选所有相册" : "取消全选相册") {
                         if work.albums.isEmpty {
-                            Task {
-                                await work.refreshLibrary(requestAccess: true)
-                                work.selectAllAlbums()
-                            }
+                            Task { await work.refreshLibrary(requestAccess: true, selectAll: true) }
                         } else if work.selectedAlbumIDs.count < work.albums.count {
                             work.selectAllAlbums()
                         } else {
                             work.clearAlbumSelection()
                         }
-                    }.disabled(work.running || work.loadingLibrary)
+                    }.disabled(work.running || work.refreshingCounts)
                     Spacer()
                     if !work.selectedAlbumIDs.isEmpty {
                         Text("自动去重").font(.footnote).foregroundStyle(.secondary)
@@ -113,7 +114,12 @@ struct UploadSelectionSection: View {
                         Button("选择更多可访问照片") {
                             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
                                let root = scene.keyWindow?.rootViewController {
-                                PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: root)
+                                PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: root) { @Sendable [work] _ in
+                                    Task { @MainActor in
+                                        work.preflight = nil
+                                        await work.refreshLibrary(requestAccess: false)
+                                    }
+                                }
                             }
                         }.font(.footnote)
                         Button("前往系统设置") {
