@@ -5,10 +5,12 @@ final class GalleryUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["测试包已有照片访问设置，停止测试"].exists)
     }
 
-    @MainActor private func run(_ argument: String, options: [String] = [], perform: (XCUIApplication) throws -> Void) throws {
+    @MainActor private func run(_ argument: String, options: [String] = [], english: Bool = false,
+                                perform: (XCUIApplication) throws -> Void) throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN",argument] + options
+        app.launchArguments = ["-AppleLanguages", english ? "(en)" : "(zh-Hans)",
+                               "-AppleLocale", english ? "en_US" : "zh_CN", argument] + options
         app.launchEnvironment["LUMINA_FIXTURE_SCOPE"] = UUID().uuidString
         app.launch()
         defer { app.terminate() }
@@ -650,6 +652,47 @@ final class GalleryUITests: XCTestCase {
             XCTAssertFalse(app.buttons["space.release"].exists)
             tap(app.buttons["space.configure"].firstMatch, app)
             XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
+        }
+    }
+
+    @MainActor func testRecoveryReceiptRemovalRequiresConfirmation() throws {
+        try run("-RecoveryReceipts") { app in
+            XCTAssertTrue(app.navigationBars["抽样检查释放前的备份"].waitForExistence(timeout: 8))
+            let footer = app.staticTexts["sample.chosen"]
+            let first = app.buttons["sample.row.r1"]
+            let second = app.buttons["sample.row.r2"]
+            let remove = app.buttons["移除所选恢复回执"]
+            XCTAssertFalse(remove.exists)
+            reveal(first, app, above: footer)
+            tap(first, app)
+            tap(remove, app)
+            let confirm = app.buttons["仅移除本机回执"].firstMatch
+            XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "NAS 原件和独立备份不受影响")).firstMatch.exists)
+            tap(confirm, app)
+            XCTAssertTrue(first.waitForNonExistence(timeout: 5))
+            XCTAssertFalse(remove.exists)
+            reveal(second, app, above: footer)
+            tap(second, app)
+            tap(app.buttons["sample.start"], app)
+            expect(app.staticTexts["sample.summary"], label: "通过 1 项 · 失败 0 项 · 未完成 0 项")
+        }
+    }
+
+    @MainActor func testEnglishPrivacyAndDeletionWarning() throws {
+        try run("-RealRoot", english: true) { app in
+            XCTAssertTrue(app.navigationBars["Photos"].waitForExistence(timeout: 10))
+            tap(libraryEntry("account", "Account", in: app), app)
+            let policy = app.descendants(matching: .any)["lumina.privacy"].firstMatch
+            reveal(policy, app)
+            XCTAssertTrue(policy.label.contains("Privacy Policy"))
+            let row = app.buttons["account.data"].firstMatch
+            reveal(row, app)
+            tap(row, app)
+            XCTAssertTrue(app.navigationBars["Data Storage and Deletion"].waitForExistence(timeout: 6))
+            let warning = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "iCloud Photos")).firstMatch
+            XCTAssertTrue(warning.waitForExistence(timeout: 5))
+            XCTAssertTrue(warning.label.contains("deletion syncs to your other devices"))
         }
     }
 

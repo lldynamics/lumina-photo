@@ -44,6 +44,7 @@ struct ServerStatus: Codable, Sendable {
     var maxResourceBytes: Int64?
     var serverId: String?
     var targetId: String?
+    var boundWritesSupported: Bool?
     var verifyBatchSupported: Bool?
     var precheckSupported: Bool?
     var receiptBatchSupported: Bool?

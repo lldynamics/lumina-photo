@@ -703,6 +703,20 @@ export async function receiver({
     let url;
     try { url = new URL(req.url,'http://localhost'); }
     catch { req.resume(); return json(res,400,{error:'bad_request'}); }
+    // The distinct route also fails closed if an older receiver replaces the
+    // one that answered /status. Check before reading or staging any body.
+    const bound = url.pathname.startsWith('/v1/bound/');
+    const expectedServer = req.headers['x-lumina-server-id'];
+    const expectedTarget = req.headers['x-lumina-target-id'];
+    if (bound || expectedServer !== undefined || expectedTarget !== undefined) {
+      if (expectedServer !== receipts.serverId || expectedTarget !== receipts.targetId) {
+        req.resume();
+        return json(res,412,{error:'target_mismatch'});
+      }
+      res.setHeader('X-Lumina-Server-ID',receipts.serverId);
+      res.setHeader('X-Lumina-Target-ID',receipts.targetId);
+      if (bound) url.pathname = '/v1/' + url.pathname.slice('/v1/bound/'.length);
+    }
     const pool = requestPool(url.pathname);
     if (running[pool] >= limits[pool]) { req.resume(); return json(res,503,{error:'busy'}); }
     running[pool]++;
@@ -757,6 +771,7 @@ export async function receiver({
           minFreeBytes,
           serverId:receipts.serverId,
           targetId:receipts.targetId,
+          boundWritesSupported:true,
           devicesSupported:master && Boolean(devices),
           verifyBatchSupported:true,
           precheckSupported:true,

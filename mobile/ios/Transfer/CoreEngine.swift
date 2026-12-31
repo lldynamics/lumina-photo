@@ -253,25 +253,6 @@ extension UploadModel {
         }
     }
 
-    func togglePause(_ id: String) {
-        guard !preparingQueue, let index = queue.position(of: id) else { return }
-        var row = queue[index]
-        guard row.state != .failed else { return }
-        if row.state == .paused {
-            guard workers[id] == nil else { return }
-            row.state = .waiting
-        } else {
-            row.state = .paused
-            workers[id]?.cancel()
-        }
-        do {
-            try store.update(row, endpoint: queueEndpoint)
-            queue[index] = row
-            libraryGeneration &+= 1
-            if !running { paused = true }
-        } catch { message = error.localizedDescription }
-    }
-
     func prioritize(_ id: String) {
         guard !preparingQueue, let index = queue.position(of: id), queue[index].state == .waiting else { return }
         do {
@@ -323,11 +304,6 @@ extension UploadModel {
         let endpoint = client.canonicalEndpoint
         do {
             try Task.checkCancellation()
-            if ProcessInfo.processInfo.thermalState == .critical {
-                message = "设备温度过高，已暂停上传，降温后可继续。"
-                pause()
-                return
-            }
             let omitHidden = entry.target.excludesHidden
             let asset = try Self.asset(id, omitHidden: omitHidden, selection: entry.target.selection)
             let access = AssetReadCheck(id: id, omitHidden: omitHidden, modified: asset.modificationDate)

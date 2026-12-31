@@ -291,7 +291,9 @@ struct SecureVideo: View {
     @State private var playbackID: UUID?
     @Environment(\.scenePhase) private var scene
     var body: some View {
-        Group {
+        // Keep the task and teardown attached to one stable container while
+        // verification, playback and the error message replace each other.
+        ZStack {
             if let issue { Text(issue).accessibilityIdentifier("vault.playback.error") }
             else if let player, let item = player.currentItem {
                 SecurePlayback(player: player)
@@ -316,8 +318,7 @@ struct SecureVideo: View {
                     try VaultArchive.VideoReader(file: url, key: key)
                 }
                 let reader = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
-                try Task.checkCancellation()
-                guard playbackID == id, scene != .background else { reader.close(); return }
+                guard !Task.isCancelled, playbackID == id, scene != .background else { reader.close(); return }
                 let streamLoader = VaultVideoLoader(reader: reader) {
                     Task { @MainActor in
                         if playbackID == id { failPlayback() }

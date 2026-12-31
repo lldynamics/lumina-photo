@@ -495,6 +495,55 @@ async function transferFixture(t, exportEnabled = true, observeRequest) {
   return {p,b,exp,connect,send:await connect()};
 }
 
+test('bound writes reject a new target on the same receiver before staging, retrying, cancelling or committing', async t => {
+  const {send,connect,p} = await transferFixture(t, false);
+  const first = await (await send('status')).json();
+  assert.equal(first.boundWritesSupported,true);
+  const headers = {'X-Lumina-Server-ID':first.serverId,'X-Lumina-Target-ID':first.targetId};
+  const photo = resource(data);
+  const path = 'bound/objects/'+photo.sha256;
+  const entry = {filename:'synthetic.jpg',deviceId:'test-device',resources:[photo]};
+  const other = await connect('new-library');
+  const second = await (await other('status')).json();
+  assert.equal(first.serverId,second.serverId);
+  assert.notEqual(first.targetId,second.targetId);
+
+  for (const invalid of [{},{'X-Lumina-Server-ID':first.serverId},{...headers,'X-Lumina-Server-ID':'different'}]) {
+    assert.equal((await send(path,data,invalid,'PUT')).status,412);
+  }
+  const rejected = await other(path,data,headers,'PUT');
+  assert.equal(rejected.status,412);
+  assert.deepEqual(await rejected.json(),{error:'target_mismatch'});
+  assert.equal((await other('bound/uploads',photo,headers)).status,412);
+  assert.deepEqual(await readdir(join(p,'.chunks')),[]);
+  assert.deepEqual(await readdir(join(p,'objects')),[]);
+
+  const session = await (await send('bound/uploads',photo,headers)).json();
+  const upload = 'bound/uploads/'+session.uploadId;
+  assert.equal((await other(upload+'/0',data,headers,'PUT')).status,412);
+  assert.deepEqual((await (await send('bound/uploads',photo,headers)).json()).uploadedChunks,[]);
+  assert.equal((await send(upload+'/0',data,headers,'PUT')).status,200);
+  assert.equal((await other(upload,undefined,headers,'DELETE')).status,412);
+  assert.equal((await other(upload+'/complete',{},headers)).status,412);
+  assert.deepEqual(await readdir(join(p,'objects')),[]);
+  assert.equal((await send(upload+'/complete',{},headers)).status,201);
+  assert.equal((await other(path,data,headers,'PUT')).status,412);
+  assert.equal((await other('bound/verify',entry,headers)).status,412);
+  assert.equal((await other('bound/items/commit',entry,headers)).status,412);
+  assert.deepEqual(await readdir(join(p,'manifests')),[]);
+  for (const reply of [await send(path,data,headers,'PUT'),await send('bound/verify',entry,headers),
+                       await send('bound/items/commit',entry,headers)]) {
+    assert.equal(reply.status,200);
+    for (const [name,value] of Object.entries(headers)) assert.equal(reply.headers.get(name),value);
+    const body = await reply.json();
+    if (reply.url.endsWith('/commit')) {
+      const expected = createHash('sha256').update(JSON.stringify([first.targetId,entry.deviceId,['photo:'+photo.sha256]])).digest('hex');
+      assert.equal(body.receiptId,expected);
+      assert.equal((await send('receipts/'+expected)).status,200);
+    }
+  }
+});
+
 test('verification saturation leaves eight uploads, receipt reads, prechecks and status available', {timeout:15000}, async t => {
   const pending = [];
   let received = 0;

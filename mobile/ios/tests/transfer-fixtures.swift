@@ -1,5 +1,6 @@
 import Foundation
 import struct Photos.PHAssetMediaSubtype
+import SQLite3
 
 // Only the plan, queue, status check, scheduler, and dispatch are under test.
 // All external effects and the body of the transfer worker are replaced by fakes.
@@ -43,12 +44,14 @@ struct ServerStatus: Sendable {
     var serverId:String? = "S"
     var targetId:String?
     var verifyBatchSupported:Bool?
+    var writeSupported = true
 }
 struct NASClient:Sendable {
     static func isRetryable(_ error:Error)->Bool {false}
     var base:URL
     let token:String
     var canonicalEndpoint:String
+    var boundScope: String?
     init(endpoint:String,token:String,canonicalEndpoint:String? = nil)throws {
         self.token = token
         base=URL(string:endpoint)!
@@ -67,10 +70,17 @@ struct NASClient:Sendable {
         if first == "cancelled" { throw URLError(.cancelled) }
         if first == "different-server" { return ServerStatus(serverId: "S2", targetId: "A") }
         if first == "unstable" { return ServerStatus(serverId: nil, targetId: "A") }
+        if first == "legacy-write" { return ServerStatus(targetId: "A", writeSupported: false) }
         return ServerStatus(targetId:first)
     }
     func scope(for status: ServerStatus) -> TransferScope {
         TransferScope(endpoint: canonicalEndpoint, serverId: status.serverId, targetId: status.targetId)
+    }
+    func boundForWriting(_ status: ServerStatus) throws -> NASClient {
+        guard status.writeSupported else { throw TransferError.changedTarget }
+        var copy = self
+        copy.boundScope = scope(for: status).key
+        return copy
     }
 }
 struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
@@ -94,7 +104,11 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     var runID=UUID()
     var progressDone=0,progressTotal=0,skippedRemoteCount=0,skippedCacheCount=0,uploadedItemCount=0
     var historyCursor: TransferStore.HistoryCursor?
-    var cachedCount=0,libraryGeneration=0,transferConcurrency=1,width=1
+    var cachedCount=0,libraryGeneration=0,transferConcurrency=1
+    var width: Int {
+        if mode == "thermalDispatch" || (mode == "thermalWorker" && queue.count(.active) > 0) { return 0 }
+        return 1
+    }
     var galleryChanges = TransferGalleryChanges()
     var galleryRevision = 0
     var uploadedBytes:Int64=0,bytesPerSecond:Double=0
@@ -110,7 +124,9 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     var useBackgroundSession = true
     var sessionChoices = [Bool]()
     var mode="normal"
-    let store=TransferStore(url:URL(fileURLWithPath: CommandLine.arguments[1]).appending(path:"review-queue-"+UUID().uuidString+".sqlite"))
+    let storeURL = URL(fileURLWithPath: CommandLine.arguments[1]).appending(path: "review-queue-" + UUID().uuidString + ".sqlite")
+    let store: TransferStore
+    init() { store = TransferStore(url: storeURL) }
     func restore(endpoint:String){preconditionFailure("unexpected endpoint")}
     func updateFailures(){failures=queue.filter{$0.state == .failed}.map(\.id)}
     nonisolated static func includingAlbums(_ items:[AssetUploadTarget])->[AssetUploadTarget]{items}
@@ -122,11 +138,25 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     func process(_ item:QueueEntry,client:NASClient,hub:VerificationHub,scope:TransferScope,status:ServerStatus,useBackground:Bool)async {
         sessionChoices.append(useBackground)
         precondition(item.scope == scope.key && status.targetId == "A")
+        precondition(client.boundScope == scope.key && hub.client.boundScope == scope.key)
         workerTargets.append(item.id)
         if mode == "reconnect" && workerTargets.count == 1 {
             PHAsset.visible["two"]?.albums = []
             networkGeneration += 1
         }
+        if mode == "pauseReconnect" && item.id == "one" {
+            networkGeneration += 1
+            togglePause("two")
+            precondition(queue.states["two"] == .paused)
+            PHAsset.visible["two"]?.albums = []
+        }
+        if mode == "pauseReconnect" && item.id == "three" {
+            let paused = queue[queue.position(of: "two")!]
+            precondition(paused.state == .paused && paused.reason != nil && !canTogglePause(paused))
+            togglePause("two")
+            precondition(queue.states["two"] == .paused)
+        }
+        if mode == "legacyReconnect" && item.id == "one" { networkGeneration += 1 }
         if mode == "failing" || mode == "paused" {
             if let i = queue.firstIndex(where: { $0.id == item.id }) {
                 queue[i].state = mode == "failing" ? .failed : .paused
@@ -439,6 +469,7 @@ struct TransferFixtures {
         let plan = BackupPlanSettings(identity: "test-plan", endpoint: endpoint, scope: scope, allLibrary: true)
         try await manualBinding(plan)
         try await resumedAlbum(plan)
+        try await interruptedDispatch(plan)
         try await receiverFailover(plan)
         try await verifiedOperations(plan)
         let app = UIApplication.shared
@@ -518,6 +549,79 @@ struct TransferFixtures {
 }
 
 extension TransferFixtures {
+    // loadQueue deliberately converts active to waiting on restart. Inspect
+    // the saved state before that recovery step can hide a stranded worker.
+    static func persistedWaitingCount(_ url: URL) -> Int {
+        var db: OpaquePointer?
+        precondition(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var query: OpaquePointer?
+        let sql = "SELECT count(*) FROM queue WHERE json_extract(payload, '$.state') = 'waiting'"
+        precondition(sqlite3_prepare_v2(db, sql, -1, &query, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(query) }
+        precondition(sqlite3_step(query) == SQLITE_ROW)
+        return Int(sqlite3_column_int(query, 0))
+    }
+
+    @MainActor static func interruptedDispatch(_ original: BackupPlanSettings) async throws {
+        var plan = original
+        plan.allLibrary = false
+        plan.albumIDs = ["family"]
+        let client = try NASClient(endpoint: plan.endpoint, token: CredentialStore.loadToken())
+        for mode in ["thermalDispatch", "thermalWorker", "pauseReconnect", "legacyWrite", "legacyReconnect"] {
+            let automation = TransferAutomation()
+            automation.rules.automatic = plan
+            let work = automation.work
+            work.mode = mode
+            let ids = ["one", "two", "three"]
+            PHAsset.visible = Dictionary(uniqueKeysWithValues: ids.map {
+                ($0, PHAsset(albums: ["family"], localIdentifier: $0))
+            })
+            let rows = ids.map { QueueEntry(target: AssetUploadTarget(id: $0, albumName: nil), label: $0,
+                                            scope: plan.scope, automaticID: plan.identity) }
+            try work.store.saveQueue(rows, endpoint: plan.endpoint)
+            work.queue = IndexedUploadQueue(rows)
+            NASClient.answers = ["A", mode == "legacyWrite" ? "legacy-write" : "A",
+                                 mode == "legacyReconnect" ? "legacy-write" : "A"]
+            let completed = await automation.runAutomatic()
+            precondition(!completed && work.paused && !work.running && work.workers.isEmpty, mode)
+            precondition(work.queue.count(.active) == 0 && work.queue.count(.failed) == 0, mode)
+            precondition(persistedWaitingCount(work.storeURL) == work.queue.count(.waiting), mode)
+            let stored = try work.store.loadQueue(endpoint: plan.endpoint)
+            precondition(stored.map(\.id) == work.queue.map(\.id), mode)
+            if mode == "pauseReconnect" {
+                precondition(work.workerTargets == ["one", "three"] && stored.count == 1)
+                precondition(stored[0].state == .paused && stored[0].reason != nil && work.canTogglePause(stored[0]))
+                work.togglePause("two")
+                NASClient.answers = ["A"]
+                await work.run(targets: [], client: client, resume: true)
+                precondition(work.queue.states["two"] == .paused && work.workerTargets == ["one", "three"])
+                PHAsset.visible["two"]?.albums = ["family"]
+                work.togglePause("two")
+            } else {
+                precondition(work.workerTargets == (mode == "legacyReconnect" ? ["one"] : []), mode)
+                precondition(work.queue.count(.waiting) == ids.count - work.workerTargets.count, mode)
+                precondition(stored.allSatisfy { $0.state == .waiting && $0.scope == plan.scope }, mode)
+                if mode == "thermalWorker" {
+                    precondition(work.queue.first?.forceReverify == true && stored.first?.forceReverify == true)
+                }
+            }
+            work.mode = "normal"
+            NASClient.answers = ["A", "A"]
+            if mode == "thermalDispatch" || mode == "legacyWrite" {
+                await work.run(targets: [], client: client, resume: true)
+            } else {
+                // Completed assets are already in the receipt cache in production.
+                // Keep only pending assets visible to this synthetic scan.
+                PHAsset.visible = PHAsset.visible.filter { work.queue.position(of: $0.key) != nil }
+                let resumed = await automation.runAutomatic()
+                precondition(resumed, mode)
+            }
+            precondition(work.workerTargets.sorted() == ids.sorted() && work.queue.isEmpty, mode)
+        }
+        print("Thermal admission, active recovery, paused album removal and write binding on reconnect passed")
+    }
+
     @MainActor static func manualBinding(_ plan: BackupPlanSettings) async throws {
         let client = try NASClient(endpoint: plan.endpoint, token: CredentialStore.loadToken())
         let selected = [AssetUploadTarget(id: "one", albumName: nil)]

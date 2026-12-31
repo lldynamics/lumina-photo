@@ -38,7 +38,13 @@ struct UploadModel {
     }
     static func hash(_ file:URL,role:String,filename:String)throws->String {filename}
 }
-struct State {let exportEnabled:Bool?=true;let chunkedUploadSupported:Bool?=false;let maxResourceBytes:Int64?=nil;let chunkSizeBytes:Int?=nil}
+struct State {
+    let exportEnabled:Bool?=true
+    let chunkedUploadSupported:Bool?=false
+    let maxResourceBytes:Int64?=nil
+    let chunkSizeBytes:Int?=nil
+    let supportsBinding: Bool
+}
 struct Verdict {var complete=true}
 struct Reply {let ingestStatus="imported"}
 @MainActor final class NASClient {
@@ -47,12 +53,19 @@ struct Reply {let ingestStatus="imported"}
     var token = "fake"
     var items=[String]()
     var target = "target"
+    var supportsBinding = true
+    var boundWrites = 0
     var rebindBeforeUpload = false
     var attempts = 0
     var failure = false
     func scope(for status: State) -> (stable: Bool, key: String) { (true, target) }
     init(_ f:@escaping ()throws->Void){didStart=f}
-    func fetchStatus() async throws->State {try didStart();return State()}
+    func fetchStatus() async throws->State {try didStart();return State(supportsBinding: supportsBinding)}
+    func boundForWriting(_ status: State) throws -> NASClient {
+        guard status.supportsBinding else { throw TransferError.unsupported }
+        boundWrites += 1
+        return self
+    }
     func verify(_ parts:[String])async throws->Verdict{
         if rebindBeforeUpload {
             target = "changed-after-hash"
@@ -141,13 +154,17 @@ struct Reply {let ingestStatus="imported"}
         precondition(model.pendingShares.count == 1 && fallback.items.isEmpty)
         let refreshed = try await model.prepareShares(model.pendingShares, client: client)
         model.route = fallback
+        fallback.supportsBinding = false
+        await model.sendShares(refreshed)
+        precondition(fallback.boundWrites == 0 && fallback.attempts == 0 && fallback.items.isEmpty && model.pendingShares.count == 1)
+        fallback.supportsBinding = true
         fallback.rebindBeforeUpload = true
         await model.sendShares(refreshed)
-        precondition(fallback.attempts == 0 && fallback.items.isEmpty && model.pendingShares.count == 1)
+        precondition(fallback.boundWrites == 1 && fallback.attempts == 0 && fallback.items.isEmpty && model.pendingShares.count == 1)
         fallback.rebindBeforeUpload = false
         fallback.target = "target"
         await model.sendShares(refreshed)
-        precondition(fallback.items == ["fallback.jpg"] && model.pendingShares.isEmpty)
+        precondition(fallback.boundWrites == 2 && fallback.items == ["fallback.jpg"] && model.pendingShares.isEmpty)
         print("Share inbox: frozen six of seven, progress, target changes, retry and batch copy-only discard passed")
     }
 }

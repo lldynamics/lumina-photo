@@ -288,8 +288,12 @@ struct StatusSheet: View {
         } catch {
             guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
             if action == .checkOriginal {
-                checkMessage = TransferRules.connectionError(error, fallback: error is URLError
-                    ? String(localized: "未能连接 NAS，原件状态尚未更新。请联网后重试。") : nil)
+                let notVerified = String(localized: "未能连接 NAS，原件状态尚未更新。请联网后重试。")
+                if (error as? URLError)?.code == .notConnectedToInternet {
+                    checkMessage = notVerified
+                } else {
+                    checkMessage = TransferRules.connectionError(error, fallback: error is URLError ? notVerified : nil)
+                }
             } else { downloadMessage = TransferRules.connectionError(error) }
             await store.handle(error, scope: api.session.scope)
         }

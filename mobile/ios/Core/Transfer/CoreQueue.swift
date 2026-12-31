@@ -563,6 +563,34 @@ struct TransferScope: Sendable {
     }
 }
 
+/// The selected receiver can change behind an unchanged URL between requests.
+/// Carry the same identity through retries and require the receiver to confirm it.
+struct ReceiverWriteBinding: Equatable, Sendable {
+    private static let serverHeader = "X-Lumina-Server-ID"
+    private static let targetHeader = "X-Lumina-Target-ID"
+    let serverID: String
+    let targetID: String
+
+    init?(serverID: String?, targetID: String?) {
+        guard let serverID, UUID(uuidString: serverID) != nil,
+              let targetID, AssetPart.hasDigestFormat(targetID) else { return nil }
+        self.serverID = serverID
+        self.targetID = targetID
+    }
+
+    func request(base: URL, path: String, timeout: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: base.appending(path: "v1/bound/" + path), timeoutInterval: timeout)
+        request.setValue(serverID, forHTTPHeaderField: Self.serverHeader)
+        request.setValue(targetID, forHTTPHeaderField: Self.targetHeader)
+        return request
+    }
+
+    func confirms(_ response: HTTPURLResponse) -> Bool {
+        response.value(forHTTPHeaderField: Self.serverHeader) == serverID &&
+        response.value(forHTTPHeaderField: Self.targetHeader) == targetID
+    }
+}
+
 // Accumulate committed writes until the gallery consumes them. A busy flag,
 // count comparison, or the last run's upload count cannot identify a change.
 struct TransferGalleryChanges: Equatable, Sendable {

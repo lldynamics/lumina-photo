@@ -135,9 +135,10 @@ extension TransferAutomation {
             // Revalidate the pairing on confirmation. The verified LAN/WAN
             // address may have changed while the user reviewed the files.
             guard work.queueGeneration == batch.generation else { throw TransferError.changedTarget }
-            let (client, initial) = try await resolveReceiver(
+            let (route, initial) = try await resolveReceiver(
                 endpoint: batch.client.canonicalEndpoint, token: batch.client.token, scope: batch.scope
             )
+            let client = try route.boundForWriting(initial)
             for (index, copy) in batch.copies.enumerated() {
                 try Task.checkCancellation()
                 if ProcessInfo.processInfo.thermalState == .critical {

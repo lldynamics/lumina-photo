@@ -97,11 +97,13 @@ enum DateRangeFilter: String, CaseIterable, Identifiable, Sendable {
 
 enum TransferError: LocalizedError {
     case pairingRequired
+    case receiverUpdateRequired
     case changedTarget, localStorage, ingestFailed, changedAsset, inaccessibleAsset
     case invalidServer, permission, unavailable, unsupported, rateLimited, insufficientStorage, rejected(Int), wrongReceipt
     var errorDescription: String? {
         switch self {
         case .pairingRequired: return String(localized: "尚未确认目标图库。请在备份设置中核对地址，点“保存并测试连接”后重试。")
+        case .receiverUpdateRequired: return String(localized: "当前 NAS 接收端不支持上传目标核对。请更新接收端后重试，原任务已保留。")
         case .changedTarget: return String(localized: "接收端或目标图库已变化，未传任务已保留。请恢复原目标。若确需更换图库，请解除配对后重新配对，并重新选择照片。")
         case .localStorage: return String(localized: "手机临时空间不足，已保留任务。请释放空间后继续。")
         case .ingestFailed: return String(localized: "NAS 原件已核验，收件箱入库尚未成功。请检查 NAS 后重试。")
@@ -218,6 +220,7 @@ struct NASClient: Sendable {
     /// even when traffic fails over between LAN and WAN addresses of the same NAS.
     var canonicalEndpoint: String
     var token: String
+    private var writeBinding: ReceiverWriteBinding?
 
     init(endpoint: String, token: String, canonicalEndpoint: String? = nil) throws {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -231,8 +234,19 @@ struct NASClient: Sendable {
         self.token = cleanToken
     }
 
+    func boundForWriting(_ status: ServerStatus) throws -> NASClient {
+        guard status.boundWritesSupported == true else { throw TransferError.receiverUpdateRequired }
+        guard status.ok, let binding = ReceiverWriteBinding(serverID: status.serverId, targetID: status.targetId),
+              writeBinding == nil || writeBinding == binding else { throw TransferError.changedTarget }
+        var client = self
+        client.writeBinding = binding
+        return client
+    }
+
     private func request(_ path: String, method: String, timeout: TimeInterval = 180) -> URLRequest {
-        var r = URLRequest(url: base.appending(path: path), timeoutInterval: timeout)
+        // Verification and status reads on a writer must see the same target too.
+        var r = writeBinding?.request(base: base, path: path, timeout: timeout)
+            ?? URLRequest(url: base.appending(path: "v1/" + path), timeoutInterval: timeout)
         r.httpMethod = method
         if method == "GET" { r.cachePolicy = .reloadIgnoringLocalCacheData }
         r.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
@@ -249,7 +263,14 @@ struct NASClient: Sendable {
     }
 
     private func validate(_ response: URLResponse, chunkReply: Data? = nil) throws {
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard let http = response as? HTTPURLResponse else { throw TransferError.wrongReceipt }
+        let code = http.statusCode
+        if let writeBinding {
+            if code == 412 { throw TransferError.changedTarget }
+            if (200..<300).contains(code) || code == 404 {
+                guard writeBinding.confirms(http) else { throw TransferError.changedTarget }
+            }
+        }
         if let chunkReply, let conflict = ChunkOwnerConflict(statusCode: code, reply: chunkReply) { throw conflict }
         if code == 429 { throw TransferError.rateLimited }
         if code == 507 { throw TransferError.insufficientStorage }
@@ -296,19 +317,19 @@ struct NASClient: Sendable {
     }
 
     func registeredDevices() async throws -> BackupDeviceList {
-        let data = try await send(request("v1/devices", method: "GET", timeout: 15))
+        let data = try await send(request("devices", method: "GET", timeout: 15))
         return try JSONDecoder().decode(BackupDeviceList.self, from: data)
     }
 
     func revokeDevice(_ id: String) async throws {
-        var req = request("v1/devices/revoke", method: "POST", timeout: 15)
+        var req = request("devices/revoke", method: "POST", timeout: 15)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["id": id])
         _ = try await send(req)
     }
 
     func fetchStatus(timeout: TimeInterval = 15) async throws -> ServerStatus {
-        let r = request("v1/status", method: "GET", timeout: timeout)
+        let r = request("status", method: "GET", timeout: timeout)
         let data = try await send(r)
         let status = try JSONDecoder().decode(ServerStatus.self, from: data)
         guard status.ok else { throw TransferError.wrongReceipt }
@@ -335,7 +356,7 @@ struct NASClient: Sendable {
     }
 
     func verify(_ parts: [AssetPart]) async throws -> Verdict {
-        var r = request("v1/verify", method: "POST", timeout: 1800)
+        var r = request("verify", method: "POST", timeout: 1800)
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSONEncoder().encode(Probe(parts))
         let v = try JSONDecoder().decode(Verdict.self, from: await send(r))
@@ -358,7 +379,7 @@ struct NASClient: Sendable {
         struct Batch: Encodable { var items: [Probe] }
         struct Results: Decodable { var items: [Verdict] }
         guard groups.count <= 16 else { throw TransferError.wrongReceipt }
-        var r = request("v1/verify/batch", method: "POST", timeout: 1800)
+        var r = request("verify/batch", method: "POST", timeout: 1800)
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSONEncoder().encode(Batch(items: groups.map(Probe.init)))
         let results = try JSONDecoder().decode(Results.self, from: await send(r)).items
@@ -381,7 +402,7 @@ struct NASClient: Sendable {
         for start in stride(from: 0, to: groups.count, by: 80) {
             try Task.checkCancellation()
             let slice = Array(groups[start..<min(start + 80, groups.count)])
-            var r = request("v1/verify/precheck", method: "POST", timeout: 60)
+            var r = request("verify/precheck", method: "POST", timeout: 60)
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONEncoder().encode(Batch(items: slice.map(Probe.init)))
             let decoded = try JSONDecoder().decode(Results.self, from: await send(r))
@@ -399,7 +420,8 @@ struct NASClient: Sendable {
 
     func upload(_ part: AssetPart, file: URL, useBackground: Bool = false, access: AssetReadCheck? = nil,
                 onProgress: (@Sendable (Int64) -> Void)? = nil) async throws {
-        var r = request("v1/objects/" + part.sha256, method: "PUT", timeout: 600)
+        guard writeBinding != nil else { throw TransferError.changedTarget }
+        var r = request("objects/" + part.sha256, method: "PUT", timeout: 600)
         r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         r.setValue(String(part.bytes), forHTTPHeaderField: "Content-Length")
         var lastErr: Error?
@@ -432,7 +454,7 @@ struct NASClient: Sendable {
         let chunk = stageDir.appending(path: "chunk-\(idx)-\(UUID().uuidString).part")
         defer { try? FileManager.default.removeItem(at: chunk) }
         let digest = try Self.extractChunk(from: file, offset: UInt64(idx * size), length: length, to: chunk)
-        var r = request("v1/uploads/\(id)/\(idx)", method: "PUT", timeout: 300)
+        var r = request("uploads/\(id)/\(idx)", method: "PUT", timeout: 300)
         r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         r.setValue(String(length), forHTTPHeaderField: "Content-Length")
         r.setValue(digest, forHTTPHeaderField: "X-Chunk-SHA256")
@@ -469,13 +491,14 @@ struct NASClient: Sendable {
         let minRequired = (part.bytes + 4095) / 4096
         let baseChunk = preferredChunkSize.map { min(16 * 1024 * 1024, max(64 * 1024, $0)) } ?? Self.chunkSizeBytes
         let requestedChunk = min(16 * 1024 * 1024, max(baseChunk, minRequired))
-        var initReq = request("v1/uploads", method: "POST", timeout: 1200)
+        guard writeBinding != nil else { throw TransferError.changedTarget }
+        var initReq = request("uploads", method: "POST", timeout: 1200)
         initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         initReq.httpBody = try JSONEncoder().encode(InitBody(sha256: part.sha256, bytes: part.bytes, chunkSize: requestedChunk))
         try access?.check()
         let session = try JSONDecoder().decode(ChunkInitResponse.self, from: await send(initReq, chunkRequest: true))
         if session.alreadyPresent == true || session.stored == true { return }
-        guard let uploadId = session.uploadId,
+        guard let uploadId = session.uploadId, Self.validUploadID(uploadId),
               let chunkSize = session.chunkSize, (64 * 1024 ... 16 * 1024 * 1024).contains(chunkSize),
               let totalChunks = session.totalChunks, totalChunks > 0, totalChunks <= 4096,
               totalChunks == (part.bytes - 1) / chunkSize + 1 else {
@@ -501,7 +524,7 @@ struct NASClient: Sendable {
                 }
             }
             try access?.check()
-            let req = request("v1/uploads/\(uploadId)/complete", method: "POST", timeout: 1200)
+            let req = request("uploads/\(uploadId)/complete", method: "POST", timeout: 1200)
             _ = try await send(req, chunkRequest: true)
         } catch {
             // Release server-side chunk slot immediately on permanent non-resumable asset errors.
@@ -572,13 +595,16 @@ struct NASClient: Sendable {
             var deviceId: String
             var deviceName: String
         }
-        var r = request("v1/items/commit", method: "POST", timeout: 1800)
+        guard let writeBinding else { throw TransferError.changedTarget }
+        var r = request("items/commit", method: "POST", timeout: 1800)
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = await CommitBody(filename: filename, albumName: albumName, mtimeMs: mtimeMs, resources: parts,
                                     albumPaths: albumPaths.isEmpty ? [albumName].compactMap { $0 } : albumPaths, favorite: favorite,
                                     deviceId: Self.deviceId, deviceName: UIDevice.current.model)
         r.httpBody = try JSONEncoder().encode(body)
         let receipt = try JSONDecoder().decode(CommitReceipt.self, from: await send(r))
+        let expected = try PhotoReleasePlan.receiptID(target: writeBinding.targetID, device: body.deviceId, parts: parts)
+        guard receipt.receiptId == expected else { throw TransferError.wrongReceipt }
         guard receipt.ingestStatus != "failed" else { throw TransferError.ingestFailed }
         return receipt
     }
@@ -592,18 +618,22 @@ struct NASClient: Sendable {
               let serverId = status.serverId, let targetId = status.targetId else { throw TransferError.changedTarget }
         guard status.restoreSampleSupported == true else { throw BackupSample.Issue.receiver }
         return try await BackupSample.restore(receipt, serverId: serverId, targetId: targetId, deviceId: Self.deviceId,
-            request: client.request("v1/restore/sample", method: "POST", timeout: 1800), session: GalleryTransport.shared)
+            request: client.request("restore/sample", method: "POST", timeout: 1800), session: GalleryTransport.shared)
+    }
+
+    private static func validUploadID(_ value: String) -> Bool {
+        !value.isEmpty && value.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
     }
 
     func abortUpload(_ uploadId: String) async {
-        guard uploadId.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "-") }), !uploadId.isEmpty else { return }
-        let req = request("v1/uploads/\(uploadId)", method: "DELETE", timeout: 30)
+        guard writeBinding != nil, Self.validUploadID(uploadId) else { return }
+        let req = request("uploads/\(uploadId)", method: "DELETE", timeout: 30)
         _ = try? await send(req)
     }
 
     func fetchReceipt(_ id: String) async throws -> CommitReceipt {
         guard Self.isHexSHA256(id) else { throw TransferError.wrongReceipt }
-        let r = request("v1/receipts/" + id, method: "GET", timeout: 30)
+        let r = request("receipts/" + id, method: "GET", timeout: 30)
         let receipt = try JSONDecoder().decode(CommitReceipt.self, from: await send(r))
         guard receipt.receiptId == id else { throw TransferError.wrongReceipt }
         return receipt
@@ -629,7 +659,7 @@ struct NASClient: Sendable {
             for start in stride(from: 0, to: unique.count, by: 100) {
                 try Task.checkCancellation()
                 let slice = Array(unique[start..<min(start + 100, unique.count)])
-                var r = request("v1/receipts/batch", method: "POST", timeout: 30)
+                var r = request("receipts/batch", method: "POST", timeout: 30)
                 r.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 r.httpBody = try JSONEncoder().encode(Batch(ids: slice))
                 let decoded = try JSONDecoder().decode(Results.self, from: await send(r))

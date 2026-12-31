@@ -283,6 +283,44 @@ extension UploadModel {
         for worker in workers.values { worker.cancel() }
     }
 
+    // An automatic item paused mid-batch can only return through a fresh
+    // album and filter check. A manual item can still rejoin the current run.
+    func canTogglePause(_ row: QueueEntry) -> Bool {
+        guard !preparingQueue, row.state != .failed else { return false }
+        return row.state != .paused || (workers[row.id] == nil && (!running || row.automaticID == nil))
+    }
+
+    func togglePause(_ id: String) {
+        guard let index = queue.position(of: id), canTogglePause(queue[index]) else { return }
+        var row = queue[index]
+        if row.state == .paused {
+            row.state = .waiting
+            row.reason = nil
+        } else {
+            row.state = .paused
+        }
+        do {
+            try store.update(row, endpoint: queueEndpoint)
+            queue[index] = row
+            if row.state == .paused { workers[id]?.cancel() }
+            libraryGeneration &+= 1
+            if !running { paused = true }
+        } catch { message = error.localizedDescription }
+    }
+
+    // A critical temperature can be reported after dispatch persisted .active
+    // but before the worker starts. Restore that reservation in this process.
+    private func pauseForHeat(reservedID: String? = nil) {
+        message = TransferRules.pausedReasonPrefix + String(localized: "设备温度过高，降温后可继续。")
+        pause()
+        guard let reservedID, let index = queue.position(of: reservedID), queue[index].state == .active else { return }
+        let waiting = queue[index].recoverable
+        queue[index] = waiting
+        libraryGeneration &+= 1
+        do { try store.update(waiting, endpoint: queueEndpoint) }
+        catch { message = TransferRules.pausedReasonPrefix + TransferRules.connectionError(error) }
+    }
+
     func resume(client: NASClient) {
         guard client.canonicalEndpoint == queueEndpoint else {
             message = TransferError.changedTarget.localizedDescription
@@ -295,7 +333,10 @@ extension UploadModel {
     // date/type filters and exclusions before resuming, including manual retries
     // and reconnects within an active batch. Keep rejected rows visible.
     private func recheckAutomaticRows(_ ids: Set<String>) async throws -> Set<String> {
-        let pending = queue.entries(matching: .waiting).filter { ids.contains($0.id) && $0.automaticID != nil }
+        var pending = queue.entries(matching: .waiting).filter { ids.contains($0.id) && $0.automaticID != nil }
+        // A user may have paused a selected item while the connection was down.
+        // Remove it from this batch as well if it no longer belongs to the plan.
+        pending += queue.entries(matching: .paused).filter { ids.contains($0.id) && $0.automaticID != nil }
         guard !pending.isEmpty else { return [] }
         let plan = transferRules.automatic
         let endpoint = queueEndpoint
@@ -456,7 +497,7 @@ extension UploadModel {
             message = "正在连接 NAS 并核对目标图库…"
             let beganOffline = !wifiAvailable
             let initialNetwork = networkGeneration
-            let status = try await connectedStatus(client)
+            var status = try await connectedStatus(client)
             var verifiedNetwork = networkGeneration
             let scope = client.scope(for: status)
             guard generation == queueGeneration, scope.stable, expected == nil || expected == scope.key,
@@ -494,7 +535,8 @@ extension UploadModel {
                 }.value
                 preparingQueue = false
             }
-            let hub = VerificationHub(client: client, enabled: status.verifyBatchSupported == true)
+            var writer = try client.boundForWriting(status)
+            var hub = VerificationHub(client: writer, enabled: status.verifyBatchSupported == true)
             await withTaskGroup(of: String.self) { group in
                 while !Task.isCancelled && !paused {
                     if !wifiAvailable || verifiedNetwork != networkGeneration {
@@ -508,6 +550,9 @@ extension UploadModel {
                             guard scope.stable, client.scope(for: fresh).key == scope.key else {
                                 throw TransferError.changedTarget
                             }
+                            writer = try client.boundForWriting(fresh)
+                            status = fresh
+                            hub = VerificationHub(client: writer, enabled: fresh.verifyBatchSupported == true)
                             verifiedNetwork = networkGeneration
                             receiverConnected(client, status: fresh, generation: generation)
                             let rejected = try await recheckAutomaticRows(ids)
@@ -521,7 +566,12 @@ extension UploadModel {
                             break
                         }
                     }
-                    while workers.count < width && !Task.isCancelled && !paused,
+                    let capacity = width
+                    guard capacity > 0 else {
+                        if !workers.isEmpty || queue.nextWaiting(in: ids) != nil { pauseForHeat() }
+                        break
+                    }
+                    while workers.count < capacity && !Task.isCancelled && !paused,
                           let index = queue.nextWaiting(in: ids) {
                         var item = queue[index]
                         item.state = .active
@@ -530,8 +580,9 @@ extension UploadModel {
                         queue[index] = item
                         libraryGeneration &+= 1
                         let id = item.id
-                        let worker = Task { [item] in
-                            await self.process(item, client: client, hub: hub, scope: scope, status: status, useBackground: useBackground)
+                        let worker = Task { [item, writer, hub, status] in
+                            guard self.width > 0 else { self.pauseForHeat(reservedID: id); return }
+                            await self.process(item, client: writer, hub: hub, scope: scope, status: status, useBackground: useBackground)
                         }
                         workers[id] = worker
                         group.addTask {

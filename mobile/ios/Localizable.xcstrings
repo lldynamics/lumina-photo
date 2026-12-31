@@ -16673,6 +16673,38 @@
         }
       }
     },
+    "当前 NAS 接收端不支持上传目标核对。请更新接收端后重试，原任务已保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This NAS receiver cannot verify the upload destination. Update the receiver and retry. Your tasks have been kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前 NAS 接收端不支持上传目标核对。请更新接收端后重试，原任务已保留。"
+          }
+        }
+      }
+    },
+    "设备温度过高，降温后可继续。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your device is too hot. Resume when it cools down."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备温度过高，降温后可继续。"
+          }
+        }
+      }
+    },
     "已暂停，": {
       "localizations": {
         "en": {

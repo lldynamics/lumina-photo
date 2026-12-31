@@ -43,7 +43,7 @@ private struct FixtureEntry: View {
             MovieFixture().environment(GalleryStore.shared)
         } else if arguments.contains("-VaultPlayback") || arguments.contains("-VaultFailure") {
             VaultPlaybackFixture(badKey: arguments.contains("-VaultFailure"))
-        } else if arguments.contains("-SampleRestore") || arguments.contains("-SampleCancel") {
+        } else if arguments.contains("-SampleRestore") || arguments.contains("-SampleCancel") || arguments.contains("-RecoveryReceipts") {
             let cancel = arguments.contains("-SampleCancel")
             let receipts = (1...6).map { number in
                 let part = AssetPart(sha256: String(repeating: "a", count: 64), bytes: 100, role: "photo")
@@ -52,10 +52,18 @@ private struct FixtureEntry: View {
                     serverEligible: false, syntheticOnly: true, ingestStatus: "pending",
                     receiptId: String(repeating: "f", count: 64), isVideo: false, scope: "test", resourceCount: 1)
             }
-            BackupSampleView(receipts: receipts) { row in
-                try await Task.sleep(for: .milliseconds(cancel ? 20_000 : 80))
-                if row.id == "r2" { throw BackupSample.Issue.missing }
-                return "照片已解码"
+            if arguments.contains("-RecoveryReceipts") {
+                BackupSampleView(receipts: [], loadRecovery: { _ in
+                    TransferStore.RecoveryPage(receipts: receipts, cursor: nil, invalid: 0)
+                }, forgetRecovery: { handles in
+                    guard handles == ["r1"] else { throw TransferStore.ReleaseReadError.changed }
+                }) { _ in "照片已解码" }
+            } else {
+                BackupSampleView(receipts: receipts) { row in
+                    try await Task.sleep(for: .milliseconds(cancel ? 20_000 : 80))
+                    if row.id == "r2" { throw BackupSample.Issue.missing }
+                    return "照片已解码"
+                }
             }
         } else if arguments.contains("-ConnectionStatus") {
             let work = TransferAutomation.shared.work

@@ -32,7 +32,7 @@ struct WallSelectionSheets: ViewModifier {
     @Bindable var sheets: WallSheets
     @Binding var selecting: Bool
     @Binding var chosen: Set<String>
-    @Binding var acrossPages: [GalleryItem]
+    @Binding var acrossPages: WallSelectionSnapshot
     let grid: GridSnapshot
     let album: AlbumLink?
     let bulk: SelectionSource?
@@ -100,10 +100,13 @@ struct WallSelectionSheets: ViewModifier {
             .sheet(item: $sheets.rangeRequest) { request in
                 RangeSelectionSheet(source: rangeSource, request: request) { result in
                     guard grid.revision == request.revision else { return }
-                    resetKeyboardRange()
-                    acrossPages = result
-                    chosen = Set(result.map(\.id))
-                    selecting = true
+                    do {
+                        let snapshot = try WallSelectionSnapshot(result, visible: rows)
+                        resetKeyboardRange()
+                        acrossPages = snapshot
+                        chosen = Set(snapshot.keys)
+                        selecting = true
+                    } catch { actions.message = error.localizedDescription }
                 }
             }
             .sheet(isPresented:$sheets.chooseDay,onDismiss:{ sheets.rangeStart = nil }) {

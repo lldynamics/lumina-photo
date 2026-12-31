@@ -102,6 +102,7 @@ struct TransferTaskList: View {
                                         Button("重试") { useClient { work.retryOne(item.id, client: $0) } }.disabled(busy)
                                     } else {
                                         Button(item.state == .paused ? "放回等待队列" : "暂停该项") { work.togglePause(item.id) }
+                                            .disabled(!work.canTogglePause(item))
                                         if item.state == .waiting { Button("优先上传") { work.prioritize(item.id) } }
                                     }
                                     if item.state != .active { Button("移出队列，保留原件", role: .destructive) { work.discard(item.id) } }

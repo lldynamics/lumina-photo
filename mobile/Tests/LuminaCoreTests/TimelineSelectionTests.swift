@@ -71,6 +71,68 @@ final class TimelineSelectionTests: XCTestCase {
         }
     }
 
+    func testDeselectVisibleCopyUsesExactNASIDForDeletionAndDownload() throws {
+        let phone = [local()]
+        let newer = remote(1, next, key: digest), older = remote(2, day, key: digest)
+        let all = GalleryItem.combined(local: phone, remote: [newer, older], sort: false, check: {})
+        let visible = GalleryItem.combined(local: phone, remote: [older], sort: false, check: {})
+        let tile = visible[0].id, index = [tile: 0]
+        XCTAssertEqual(tile, all[0].id)
+        let selection = try WallSelectionSnapshot(all, visible: visible)
+        var chosen = Set(selection.keys)
+        XCTAssertEqual(chosen.count, 2)
+        XCTAssertNotNil(chosen.remove(tile))
+        let kept = selection.resolve(chosen, visible: visible, index: index)
+        XCTAssertEqual(RemovalPlan(kept, session: nil).nas.map(\.id), [1])
+        XCTAssertTrue(PhotoSelection(kept, online: true).downloads.isEmpty)
+        chosen.insert(tile)
+        let restored = selection.resolve(chosen, visible: visible, index: index)
+        XCTAssertEqual(RemovalPlan(restored, session: nil).nas.map(\.id), [1, 2])
+        XCTAssertEqual(PhotoSelection(restored, online: true).downloads.compactMap { $0.remote?.id }, [2])
+    }
+
+    func testDateSelectionDoesNotCheckAnUnrelatedVisibleCopy() throws {
+        let phone = [local()]
+        let nas = [remote(1, next, key: digest), remote(2, day, key: digest)]
+        let visible = GalleryItem.combined(local: phone, remote: [nas[1]], sort: false, check: {})
+        let tile = visible[0].id
+        let newer = try select(next, local: phone, remote: nas)
+        let snapshot = try WallSelectionSnapshot(newer.items, visible: visible)
+        XCTAssertFalse(snapshot.keys.contains(tile))
+        let both = snapshot.resolve(Set(snapshot.keys).union([tile]), visible: visible, index: [tile: 0])
+        XCTAssertEqual(try SelectionPreview(both).local, 1)
+        XCTAssertEqual(both.compactMap { $0.remote?.id }, [1, 2])
+        let older = try select(day, local: phone, remote: nas)
+        let onlyVisible = try WallSelectionSnapshot(older.items, visible: visible)
+        XCTAssertEqual(onlyVisible.keys, [tile])
+        XCTAssertTrue(onlyVisible.resolve([], visible: visible, index: [tile: 0]).isEmpty)
+    }
+
+    func testAddingSecondLocalCopyKeepsOneOriginalPerRow() throws {
+        let phone = [local("first"), local("second")]
+        let nas = [remote(1, next, key: digest), remote(2, day, key: digest)]
+        let visible = GalleryItem.combined(local: phone, remote: [nas[1]], sort: false, check: {})
+        let index = [visible[0].id: 0, visible[1].id: 1]
+        let older = try select(day, local: phone, remote: nas)
+        let snapshot = try WallSelectionSnapshot(older.items, visible: visible)
+        XCTAssertEqual(snapshot.keys, [visible[0].id])
+        let selected = snapshot.resolve(Set(index.keys), visible: visible, index: index)
+        let preview = try SelectionPreview(selected)
+        XCTAssertEqual(preview.local, 1)
+        XCTAssertEqual(preview.nas, 1)
+        XCTAssertEqual(selected.compactMap { $0.remote?.id }, [2])
+        XCTAssertEqual(selected.compactMap { $0.local?.id }, ["second"])
+    }
+
+    func testSelectionRejectsReplacedVisibleVersion() {
+        var old = remote(1, day, key: digest)
+        old.sourceVersion = "before"
+        var replacement = old
+        replacement.sourceVersion = "after"
+        XCTAssertThrowsError(try WallSelectionSnapshot([GalleryItem(local: nil, remote: replacement)],
+                                                        visible: [GalleryItem(local: nil, remote: old)]))
+    }
+
     func testIntentionalCopiesRemainDistinctAcrossDays() throws {
         let nas = [remote(1, next, key: digest), remote(2, day, key: digest)]
         let single = try select(day, local: [local()], remote: nas)

@@ -64,7 +64,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     @State private var keys = WallKeyState()
     @State var focusID: String?
     @State private var keyboardTarget: String?
-    @State private var acrossPages = [GalleryItem]()
+    @State private var acrossPages = WallSelectionSnapshot()
     @State var pinch = 1.0
     @State var initialColumns: Int?
     @State var restoredKey = ""
@@ -705,16 +705,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
 
     private func finishSelection() {
         keys.resetRange()
-        selecting = false; chosen.removeAll(); acrossPages = []; boxMode = false; dragStart = nil; lastDragPair = nil; box = nil
+        selecting = false; chosen.removeAll(); acrossPages = WallSelectionSnapshot()
+        boxMode = false; dragStart = nil; lastDragPair = nil; box = nil
     }
 
     private func selectedRows(_ ids: Set<String>) -> [GalleryItem] {
-        if acrossPages.isEmpty { return ids.compactMap { grid.index[$0] }.sorted().map { rows[$0] } }
-        // Keep full-scope matches, including any other half of a matched pair
-        // that was outside the original 256-row page.
-        var remaining = ids
-        let bulk = acrossPages.filter { remaining.remove($0.id) != nil }
-        return bulk + remaining.compactMap { grid.index[$0] }.sorted().map { rows[$0] }
+        acrossPages.resolve(ids, visible: rows, index: grid.index)
     }
 
     private var selectedItems: [GalleryItem] { selectedRows(chosen) }
@@ -729,7 +725,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
                          requestRemoval: requestRemoval, beginRange: { beginRange($0) },
                          showTriage: { sheets.triageOpen = true }, chooseDates: { sheets.chooseDay = true },
                          selectLoaded: { invert in
-                             acrossPages = []
+                             acrossPages = WallSelectionSnapshot()
                              let loaded = Set(grid.index.keys)
                              chosen = invert ? loaded.subtracting(chosen) : loaded
                          }, finishSelection: finishSelection)

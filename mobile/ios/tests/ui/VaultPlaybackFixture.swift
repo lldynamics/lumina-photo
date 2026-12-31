@@ -10,7 +10,7 @@ struct VaultPlaybackFixture: View {
     @State private var key = SymmetricKey(size: .bits256)
 
     var body: some View {
-        Group {
+        ZStack {
             if let sample {
                 SecureVideo(url: sample, key: key)
             } else {

@@ -208,6 +208,69 @@ struct WallSelectionPages {
     }
 }
 
+/// A window can pair the same local photo with a different NAS copy than
+/// the full catalog. Bind each confirmed row to the tile for its NAS ID.
+struct WallSelectionSnapshot: Sendable {
+    private let items: [GalleryItem]
+    let keys: [String]
+    var isEmpty: Bool { items.isEmpty }
+
+    init() { items = []; keys = [] }
+
+    init(_ items: [GalleryItem], visible: [GalleryItem]) throws {
+        var byNAS = [Int: Int](), paired = Set<String>()
+        for (index, tile) in visible.enumerated() {
+            guard let photo = tile.remote else { continue }
+            guard byNAS.updateValue(index, forKey: photo.id) == nil else { throw GalleryError.invalid }
+            if tile.local != nil { paired.insert(tile.id) }
+        }
+        self.items = items
+        keys = try items.map { item in
+            if let photo = item.remote, let index = byNAS[photo.id], let shown = visible[index].remote {
+                guard photo.sameMetadata(as: shown),
+                      shown.sourceVersion == nil || shown.sourceVersion == photo.sourceVersion,
+                      shown.identity == nil || shown.identity == photo.identity else { throw GalleryError.mismatch }
+                return visible[index].id
+            }
+            // Reserve the visible key for the other copy, even when it was
+            // outside the requested dates and starts out unchecked.
+            return paired.contains(item.id) ? "hidden:" + item.id : item.id
+        }
+    }
+
+    func resolve(_ ids: Set<String>, visible: [GalleryItem], index: [String: Int]) -> [GalleryItem] {
+        if isEmpty { return ids.compactMap { index[$0] }.sorted().map { visible[$0] } }
+        var remaining = ids
+        var selected = [GalleryItem]()
+        for offset in items.indices where remaining.remove(keys[offset]) != nil {
+            selected.append(items[offset])
+        }
+        guard !remaining.isEmpty else { return selected }
+        // Additional taps must not assign a local original to two rows.
+        var assigned = Set<String>(), selectedByLocal = [String: Int]()
+        for item in items {
+            if let id = item.local?.id { assigned.insert(id) }
+        }
+        for (offset, item) in selected.enumerated() {
+            if let id = item.local?.id { selectedByLocal[id] = offset }
+        }
+        for offset in remaining.compactMap({ index[$0] }).sorted() {
+            let tile = visible[offset]
+            if let local = tile.local, assigned.contains(local.id) {
+                if let remote = tile.remote {
+                    selected.append(GalleryItem(local: nil, remote: remote))
+                    continue
+                }
+                if let match = selectedByLocal[local.id], let remote = selected[match].remote {
+                    selected[match] = GalleryItem(local: nil, remote: remote)
+                }
+            }
+            selected.append(tile)
+        }
+        return selected
+    }
+}
+
 struct SelectionPreview: Sendable {
     let items: [GalleryItem]
     let local: Int
